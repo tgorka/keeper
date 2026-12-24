@@ -6,7 +6,11 @@
  */
 import { lazy } from "react";
 
-export { DEFAULT_CHAT_AUDIENCE } from "./audience";
+export {
+  NOT_KEPT_CHAT_AUDIENCE,
+  resolveConversationAudience,
+  UNKNOWN_CHAT_AUDIENCE,
+} from "./audience";
 export type { CompanionChatHandle, DraftHandover } from "./companion-chat";
 
 export const LazyCompanionChat = lazy(() =>

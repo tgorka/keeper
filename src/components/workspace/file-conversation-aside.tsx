@@ -4,8 +4,9 @@
  *
  * Shows which conversation is docked beside the file, lets the person switch among recent local
  * conversations or open a new one in T3 Code, detaches to T3's window, states plainly when a
- * pinned conversation lives on a linked machine (offering it in T3's window), and mounts
- * `LazyCompanionChat` for the active local thread.
+ * pinned conversation lives on a linked machine (or says neither local nor linked when this
+ * machine's environment is unknown), and mounts `LazyCompanionChat` inside an error boundary
+ * so a chunk load failure never drops handed-over comments.
  */
 import {
   ChevronDown,
@@ -15,17 +16,16 @@ import {
   Pin,
   RefreshCw,
 } from "lucide-react";
-import { type RefObject, Suspense, useId, useState } from "react";
+import { Component, type ReactNode, type RefObject, Suspense, useId, useState } from "react";
 import {
   type CompanionChatHandle,
-  DEFAULT_CHAT_AUDIENCE,
   type DraftHandover,
   LazyCompanionChat,
 } from "@/components/companion-chat/lazy";
 import { Button } from "@/components/ui/button";
 import type { PinnedConversationVm } from "@/lib/ipc/client";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
-import { isPinnedLocal } from "./file-conversation-storage";
+import type { PinnedLocality } from "./file-conversation-storage";
 
 export interface FileConversationHeaderProps {
   /** Currently docked local thread id, or `null` when choosing. */
@@ -85,8 +85,14 @@ export interface FileConversationAsideProps {
   activeThreadId: string | null;
   /** Display title for the active thread, when known. */
   activeTitle: string | undefined;
-  /** Device's pinned conversation (local or linked), if any. */
+  /** Project id of the active thread, when known. */
+  activeProjectId?: string | null;
+  /** Saved `keeper://` link of the active thread, when known. */
+  activeSavedLink?: string | null;
+  /** Device's pinned conversation (local, linked, or unknown), if any. */
   pinned: PinnedConversationVm | null;
+  /** Where `pinned` lives relative to this device, or `null` when there is no pinned conversation. */
+  pinnedLocality: PinnedLocality | null;
   /** Recent local conversations from `companion.threads`. */
   recentThreads: readonly ThreadRowVm[];
   /** Whether the conversation picker overlay is open over an active chat. */
@@ -101,8 +107,93 @@ export interface FileConversationAsideProps {
   refreshing?: boolean;
   /** Latest draft hand-over from passage comments (story 1.4). */
   draftHandover: DraftHandover | null;
+  /** Called once `CompanionChat` confirms the draft holds `draftHandover`. */
+  onDraftHandoverApplied?: (id: string, threadId: string) => void;
+  /** Called if the lazy `CompanionChat` chunk fails to load. */
+  onChatLoadError?: (error: Error) => void;
+  /** Bumped to retry loading a failed chat chunk. */
+  chatRetryKey?: number;
   /** Imperative ref to the mounted `CompanionChat`. */
   chatRef: RefObject<CompanionChatHandle | null>;
+}
+
+interface ChatChunkBoundaryProps {
+  resetKey: string;
+  onError?: (error: Error) => void;
+  onOpenInCompanion(): void;
+  children: ReactNode;
+}
+
+interface ChatChunkBoundaryState {
+  failed: Error | null;
+  prevResetKey: string;
+}
+
+class ChatChunkBoundary extends Component<ChatChunkBoundaryProps, ChatChunkBoundaryState> {
+  state: ChatChunkBoundaryState = {
+    failed: null,
+    prevResetKey: this.props.resetKey,
+  };
+
+  static getDerivedStateFromProps(
+    props: ChatChunkBoundaryProps,
+    state: ChatChunkBoundaryState,
+  ): Partial<ChatChunkBoundaryState> | null {
+    if (props.resetKey !== state.prevResetKey) {
+      return { failed: null, prevResetKey: props.resetKey };
+    }
+    return null;
+  }
+
+  static getDerivedStateFromError(error: unknown): Partial<ChatChunkBoundaryState> {
+    return {
+      failed: error instanceof Error ? error : new Error("Could not load conversation view."),
+    };
+  }
+
+  componentDidCatch(error: unknown): void {
+    const err = error instanceof Error ? error : new Error("Could not load conversation view.");
+    this.props.onError?.(err);
+  }
+
+  render() {
+    if (this.state.failed !== null) {
+      return (
+        <div
+          role="alert"
+          data-testid="companion-chat-chunk-error"
+          className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-xs"
+        >
+          <p className="font-medium text-foreground">Could not open the conversation view.</p>
+          <p className="text-muted-foreground">
+            Open this conversation in T3 Code’s window or try again.
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 text-xs"
+              onClick={() => this.setState({ failed: null })}
+            >
+              Try again
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5 text-xs"
+              onClick={this.props.onOpenInCompanion}
+            >
+              <ExternalLink className="size-3.5" aria-hidden />
+              Open in T3 Code
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function LinkedPinnedNotice({ pinned, onOpen }: { pinned: PinnedConversationVm; onOpen(): void }) {
@@ -133,58 +224,84 @@ function LinkedPinnedNotice({ pinned, onOpen }: { pinned: PinnedConversationVm; 
   );
 }
 
+function UnknownPinnedNotice({ pinned, onOpen }: { pinned: PinnedConversationVm; onOpen(): void }) {
+  return (
+    <div
+      className="rounded-md border border-border bg-muted/40 p-2.5 text-xs"
+      data-testid="unknown-pinned-notice"
+    >
+      <p className="font-medium text-foreground">“{pinned.label}” is pinned.</p>
+      <p className="mt-1 text-muted-foreground">
+        Keeper cannot tell yet which machine it belongs to. Open it in T3 Code’s window, or choose a
+        conversation below.
+      </p>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="mt-2 h-7 gap-1.5 text-xs"
+        onClick={onOpen}
+      >
+        <ExternalLink className="size-3.5" aria-hidden />
+        Open “{pinned.label}” in T3 Code
+      </Button>
+    </div>
+  );
+}
+
 function ConversationChooser({
   activeThreadId,
   pinned,
+  pinnedLocality,
   recentThreads,
   onSelectThread,
   onOpenInCompanion,
   onRefreshThreads,
   refreshing = false,
-  showAudience,
 }: {
   activeThreadId: string | null;
   pinned: PinnedConversationVm | null;
+  pinnedLocality: PinnedLocality | null;
   recentThreads: readonly ThreadRowVm[];
   onSelectThread(threadId: string): void;
   onOpenInCompanion(target: { threadId?: string; environmentId?: string; prompt?: string }): void;
   onRefreshThreads(): void;
   refreshing?: boolean;
-  showAudience: boolean;
 }) {
   const listId = useId();
-  const pinnedIsLocal = isPinnedLocal(pinned, recentThreads);
-  const linkedPinned = pinned !== null && !pinnedIsLocal ? pinned : null;
 
   return (
     <div
       className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3 text-xs"
       data-testid="file-conversation-chooser"
     >
-      {showAudience && (
-        <p
-          className="rounded-md bg-muted/50 px-2.5 py-1.5 text-muted-foreground text-xs"
-          data-testid="companion-chat-audience"
-        >
-          {DEFAULT_CHAT_AUDIENCE}
-        </p>
-      )}
-
-      {linkedPinned !== null && (
+      {pinned !== null && pinnedLocality === "linked" && (
         <LinkedPinnedNotice
-          pinned={linkedPinned}
+          pinned={pinned}
           onOpen={() =>
             onOpenInCompanion({
-              threadId: linkedPinned.threadId,
-              environmentId: linkedPinned.environmentId ?? undefined,
+              threadId: pinned.threadId,
+              environmentId: pinned.environmentId ?? undefined,
             })
           }
         />
       )}
 
-      {pinned !== null && pinnedIsLocal && (
+      {pinned !== null && pinnedLocality === "unknown" && (
+        <UnknownPinnedNotice
+          pinned={pinned}
+          onOpen={() =>
+            onOpenInCompanion({
+              threadId: pinned.threadId,
+              environmentId: pinned.environmentId ?? undefined,
+            })
+          }
+        />
+      )}
+
+      {pinned !== null && pinnedLocality === "local" && (
         <div className="flex flex-col gap-1">
-          <div className="font-medium text-muted-foreground text-meta uppercase tracking-wide">
+          <div className="font-medium text-meta text-muted-foreground uppercase tracking-wide">
             Pinned on this device
           </div>
           <button
@@ -208,7 +325,7 @@ function ConversationChooser({
         <div className="flex items-center justify-between gap-2">
           <span
             id={listId}
-            className="font-medium text-muted-foreground text-meta uppercase tracking-wide"
+            className="font-medium text-meta text-muted-foreground uppercase tracking-wide"
           >
             Recent conversations
           </span>
@@ -277,7 +394,10 @@ function ConversationChooser({
 export function FileConversationAside({
   activeThreadId,
   activeTitle,
+  activeProjectId,
+  activeSavedLink,
   pinned,
+  pinnedLocality,
   recentThreads,
   pickerOpen,
   onClosePicker,
@@ -286,6 +406,9 @@ export function FileConversationAside({
   onRefreshThreads,
   refreshing,
   draftHandover,
+  onDraftHandoverApplied,
+  onChatLoadError,
+  chatRetryKey = 0,
   chatRef,
 }: FileConversationAsideProps) {
   const [openError, setOpenError] = useState<string | null>(null);
@@ -314,6 +437,7 @@ export function FileConversationAside({
         <ConversationChooser
           activeThreadId={activeThreadId}
           pinned={pinned}
+          pinnedLocality={pinnedLocality}
           recentThreads={recentThreads}
           onSelectThread={(threadId) => {
             onSelectThread(threadId);
@@ -322,33 +446,40 @@ export function FileConversationAside({
           onOpenInCompanion={handleOpenInCompanion}
           onRefreshThreads={onRefreshThreads}
           refreshing={refreshing}
-          showAudience={activeThreadId === null}
         />
       </div>
     );
   }
 
   return (
-    <Suspense
-      fallback={
-        <div
-          className="flex h-full items-center justify-center gap-2 text-muted-foreground text-xs"
-          role="status"
-          aria-busy="true"
-        >
-          <Loader2 className="size-4 animate-spin" aria-hidden />
-          <span>Opening conversation…</span>
-        </div>
-      }
+    <ChatChunkBoundary
+      resetKey={`${activeThreadId}:${chatRetryKey}`}
+      onError={onChatLoadError}
+      onOpenInCompanion={() => handleOpenInCompanion({ threadId: activeThreadId })}
     >
-      <LazyCompanionChat
-        ref={chatRef}
-        threadId={activeThreadId}
-        title={activeTitle}
-        draftHandover={draftHandover}
-        audience={DEFAULT_CHAT_AUDIENCE}
-        onOpenInCompanion={(id) => handleOpenInCompanion({ threadId: id })}
-      />
-    </Suspense>
+      <Suspense
+        fallback={
+          <div
+            className="flex h-full items-center justify-center gap-2 text-muted-foreground text-xs"
+            role="status"
+            aria-busy="true"
+          >
+            <Loader2 className="size-4 animate-spin" aria-hidden />
+            <span>Opening conversation…</span>
+          </div>
+        }
+      >
+        <LazyCompanionChat
+          ref={chatRef}
+          threadId={activeThreadId}
+          title={activeTitle}
+          projectId={activeProjectId}
+          savedLink={activeSavedLink}
+          draftHandover={draftHandover}
+          onDraftHandoverApplied={onDraftHandoverApplied}
+          onOpenInCompanion={(id) => handleOpenInCompanion({ threadId: id })}
+        />
+      </Suspense>
+    </ChatChunkBoundary>
   );
 }

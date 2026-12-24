@@ -3,17 +3,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearAppliedHandovers,
   clearChatDraft,
-  DEFAULT_CHAT_AUDIENCE,
+  NOT_KEPT_CHAT_AUDIENCE,
   writeChatDraft,
 } from "@/components/companion-chat";
 import { CommentsPanel } from "@/components/viewers/comments/comments-panel";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { PinnedConversationVm } from "@/lib/ipc/client";
+import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import { resetCompanionForTest } from "@/lib/stores/companion";
 import type { PassageComment } from "@/lib/viewers/comment-types";
-import { companionPage, companionStatus, companionThread } from "../../../dev/companion-fixture";
+import {
+  companionPage,
+  companionSettings,
+  companionStatus,
+  companionThread,
+} from "../../../dev/companion-fixture";
 import { resetFileConversationsForTest, writeFileConversation } from "./file-conversation-storage";
 import { OpenFileWorkspace } from "./open-file-workspace";
 import { resetWorkspacePrefsForTest } from "./workspace-prefs";
@@ -58,10 +65,12 @@ function makeTranscript(threadId: string, title: string): CompanionTranscriptVm 
 
 function setupMockCompanion(opts: {
   status?: CompanionStatusVm;
+  settings?: CompanionSettingsVm;
   threads?: ThreadRowVm[];
   onSend?: (input: Record<string, unknown>) => void;
 }) {
   const status = opts.status ?? companionStatus(null);
+  const settings = opts.settings ?? companionSettings(status, { choices: [] });
   const threads = opts.threads ?? [THREAD_BERTHS, THREAD_DATES];
   const onSend = opts.onSend ?? vi.fn();
   const transcriptCalls: string[] = [];
@@ -69,6 +78,7 @@ function setupMockCompanion(opts: {
   const client = {
     async call(operation: string, input: Record<string, unknown>) {
       if (operation === "companion.status") return status;
+      if (operation === "companion.settings") return settings;
       if (operation === "companion.threads") return companionPage(threads);
       if (operation === "companion.transcript") {
         const threadId = String(input.threadId ?? "");
@@ -94,6 +104,7 @@ function setupMockCompanion(opts: {
 }
 
 beforeEach(() => {
+  resetCompanionForTest(null);
   resetWorkspacePrefsForTest();
   resetFileConversationsForTest();
   clearChatDraft("t-berths");
@@ -103,6 +114,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetCompanionForTest(null);
   resetCoreClientForTest();
   resetWorkspacePrefsForTest();
   resetFileConversationsForTest();
@@ -151,7 +163,9 @@ describe("OpenFileWorkspace (story 1.5; C1-REQ-16, C1-REQ-17, CV/AD-3, CV/AD-5, 
 
     // C1-REQ-17: audience notice stands above the first message.
     const audience = within(chat).getByTestId("companion-chat-audience");
-    expect(audience).toHaveTextContent(DEFAULT_CHAT_AUDIENCE);
+    await waitFor(() => {
+      expect(audience).toHaveTextContent(NOT_KEPT_CHAT_AUDIENCE);
+    });
     const firstMsg = await within(chat).findByTestId("companion-chat-assistant-message");
     expect(
       audience.compareDocumentPosition(firstMsg) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -375,5 +389,109 @@ describe("OpenFileWorkspace (story 1.5; C1-REQ-16, C1-REQ-17, CV/AD-3, CV/AD-5, 
     );
     expect(screen.getByTestId("room-slot")).toHaveTextContent("Team room");
     expect(screen.getByRole("separator", { name: "Resize Room panel" })).toBeInTheDocument();
+  });
+
+  it("does not call a pinned conversation 'on a linked machine' when there are no recent conversations and no environmentId is known", async () => {
+    const { transcriptCalls } = setupMockCompanion({ threads: [] });
+    const openCompanion = vi.fn(async () => true);
+    const pinned: PinnedConversationVm = {
+      label: "Morning notes",
+      threadId: "t-morning",
+      environmentId: "env-local",
+    };
+
+    render(
+      <OpenFileWorkspace
+        label="Harbor guide"
+        fileLink={FILE_LINK}
+        openCompanion={openCompanion}
+        readPinnedCompanion={async () => pinned}
+      >
+        {() => <div>File body</div>}
+      </OpenFileWorkspace>,
+    );
+
+    const chooser = await screen.findByTestId("file-conversation-chooser");
+    expect(chooser).toHaveTextContent(/Morning notes/);
+    expect(chooser.textContent).not.toMatch(/linked machine/i);
+    expect(chooser.textContent).not.toMatch(/Pinned on this device/i);
+    expect(transcriptCalls).toEqual([]);
+  });
+
+  it("uses environmentId from companion.threads (2.6) to open a local pinned conversation even with zero recent conversations", async () => {
+    const status = companionStatus(null);
+    const client = {
+      async call(operation: string, input: Record<string, unknown>) {
+        if (operation === "companion.status") return status;
+        if (operation === "companion.threads") {
+          return { ...companionPage([]), environmentId: "env-local" };
+        }
+        if (operation === "companion.transcript") {
+          if (input.afterSequence !== undefined) return await new Promise(() => {});
+          return makeTranscript(String(input.threadId ?? ""), "Morning notes");
+        }
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    const pinned: PinnedConversationVm = {
+      label: "Morning notes",
+      threadId: "t-morning",
+      environmentId: "env-local",
+    };
+
+    render(
+      <OpenFileWorkspace
+        label="Harbor guide"
+        fileLink={FILE_LINK}
+        readPinnedCompanion={async () => pinned}
+      >
+        {() => <div>File body</div>}
+      </OpenFileWorkspace>,
+    );
+
+    const chat = await screen.findByTestId("companion-chat");
+    expect(chat).toHaveAttribute("data-thread-id", "t-morning");
+  });
+
+  it("classifies pinned locality using threadsPage.environmentId, status.environmentId, or rows, and returns unknown when none exist", async () => {
+    const { classifyPinnedLocality } = await import("./file-conversation-storage");
+    const pinned: PinnedConversationVm = {
+      label: "Notes",
+      threadId: "t-1",
+      environmentId: "env-a",
+    };
+
+    expect(
+      classifyPinnedLocality(pinned, {
+        threadsPage: { ...companionPage([]), environmentId: "env-a" },
+        localThreads: [],
+      }),
+    ).toBe("local");
+
+    expect(
+      classifyPinnedLocality(pinned, {
+        threadsPage: { ...companionPage([]), environmentId: "env-b" },
+        localThreads: [],
+      }),
+    ).toBe("linked");
+
+    expect(
+      classifyPinnedLocality(pinned, {
+        status: { ...companionStatus(null), environmentId: "env-a" },
+        localThreads: [],
+      }),
+    ).toBe("local");
+
+    expect(
+      classifyPinnedLocality(pinned, {
+        status: companionStatus(null),
+        threadsPage: companionPage([]),
+        localThreads: [],
+      }),
+    ).toBe("unknown");
   });
 });

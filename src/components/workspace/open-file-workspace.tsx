@@ -12,15 +12,17 @@ import { logFailure } from "@/lib/failure";
 import { companionOpen, type PinnedConversationVm } from "@/lib/ipc/client";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import type { PutCommentsInChat } from "@/lib/viewers/comment-types";
 import { FileConversationAside, FileConversationHeader } from "./file-conversation-aside";
 import {
-  isPinnedLocal,
+  classifyPinnedLocality,
   readFileConversation,
   resolveInitialConversation,
+  type WithOptionalEnvironmentId,
   writeFileConversation,
 } from "./file-conversation-storage";
 import { FileWorkspace } from "./file-workspace";
@@ -56,6 +58,8 @@ type CompanionLoadState =
   | { kind: "unavailable"; reason: CompanionStatusVm["reason"] | null; sentence: string }
   | {
       kind: "ready";
+      status: WithOptionalEnvironmentId<CompanionStatusVm>;
+      threadsPage: WithOptionalEnvironmentId<ThreadsPageVm> | null;
       threads: ThreadRowVm[];
       pinned: PinnedConversationVm | null;
     };
@@ -105,24 +109,49 @@ export function OpenFileWorkspace({
   const [refreshing, setRefreshing] = useState(false);
   const [draftHandover, setDraftHandover] = useState<DraftHandover | null>(null);
   const [revealAsideSeq, setRevealAsideSeq] = useState(0);
+  const [chatRetryKey, setChatRetryKey] = useState(0);
+
   const chatRef = useRef<CompanionChatHandle | null>(null);
   const activeThreadRef = useRef<string | null>(null);
   activeThreadRef.current = activeThreadId;
+  const pickerOpenRef = useRef(false);
+  pickerOpenRef.current = pickerOpen;
   const companionKindRef = useRef<CompanionLoadState["kind"]>("checking");
   companionKindRef.current = companionState.kind;
+  const chatChunkFailedRef = useRef(false);
+  const pendingHandoversRef = useRef(new Map<string, (placed: boolean) => void>());
+
+  const rejectPendingHandovers = useCallback(() => {
+    for (const resolve of pendingHandoversRef.current.values()) {
+      resolve(false);
+    }
+    pendingHandoversRef.current.clear();
+  }, []);
+
+  // Any pending hand-over that has not landed before unmounting stays false.
+  useEffect(() => {
+    return () => {
+      rejectPendingHandovers();
+    };
+  }, [rejectPendingHandovers]);
 
   // Probe local companion status, recent threads, and pinned conversation when a file opens.
   useEffect(() => {
     if (asideSlot !== undefined) return;
     let live = true;
+    rejectPendingHandovers();
     setCompanionState({ kind: "checking" });
     setActiveThreadId(null);
     setPickerOpen(false);
     setDraftHandover(null);
+    chatChunkFailedRef.current = false;
 
     void (async () => {
       try {
-        const status = await coreClient().call("companion.status", {});
+        const status = (await coreClient().call(
+          "companion.status",
+          {},
+        )) as WithOptionalEnvironmentId<CompanionStatusVm>;
         if (!live) return;
         if (!status.enabled || !status.connected) {
           setCompanionState({
@@ -137,14 +166,20 @@ export function OpenFileWorkspace({
           readPinnedCompanion(),
         ]);
         if (!live) return;
-        const threads = threadsRes.status === "fulfilled" ? threadsRes.value.rows : [];
+        const threadsPage =
+          threadsRes.status === "fulfilled"
+            ? (threadsRes.value as WithOptionalEnvironmentId<ThreadsPageVm>)
+            : null;
+        const threads = threadsPage?.rows ?? [];
         const pinned = pinnedRes.status === "fulfilled" ? pinnedRes.value : null;
         const resolved = resolveInitialConversation({
           lastThreadId: readFileConversation(fileLink),
           pinned,
+          threadsPage,
+          status,
           localThreads: threads,
         });
-        setCompanionState({ kind: "ready", threads, pinned });
+        setCompanionState({ kind: "ready", status, threadsPage, threads, pinned });
         setActiveThreadId(resolved.kind === "thread" ? resolved.threadId : null);
       } catch (raw: unknown) {
         if (!live) return;
@@ -163,15 +198,17 @@ export function OpenFileWorkspace({
     return () => {
       live = false;
     };
-  }, [fileLink, asideSlot, readPinnedCompanion]);
+  }, [fileLink, asideSlot, readPinnedCompanion, rejectPendingHandovers]);
 
   const handleSelectThread = useCallback(
     (threadId: string) => {
+      rejectPendingHandovers();
+      chatChunkFailedRef.current = false;
       writeFileConversation(fileLink, threadId);
       setActiveThreadId(threadId);
       setPickerOpen(false);
     },
-    [fileLink],
+    [fileLink, rejectPendingHandovers],
   );
 
   const handleRefreshThreads = useCallback(() => {
@@ -179,8 +216,11 @@ export function OpenFileWorkspace({
     void coreClient()
       .call("companion.threads", { shelf: "active", limit: 30 })
       .then((page) => {
+        const typedPage = page as WithOptionalEnvironmentId<ThreadsPageVm>;
         setCompanionState((prev) =>
-          prev.kind === "ready" ? { ...prev, threads: page.rows } : prev,
+          prev.kind === "ready"
+            ? { ...prev, threadsPage: typedPage, threads: typedPage.rows }
+            : prev,
         );
       })
       .catch(logFailure("workspace.companion.threads"))
@@ -194,7 +234,23 @@ export function OpenFileWorkspace({
     [openCompanion],
   );
 
+  const handleDraftHandoverApplied = useCallback((id: string) => {
+    chatChunkFailedRef.current = false;
+    const resolve = pendingHandoversRef.current.get(id);
+    if (resolve) {
+      pendingHandoversRef.current.delete(id);
+      chatRef.current?.focusComposer();
+      resolve(true);
+    }
+  }, []);
+
+  const handleChatLoadError = useCallback(() => {
+    chatChunkFailedRef.current = true;
+    rejectPendingHandovers();
+  }, [rejectPendingHandovers]);
+
   // Story 1.4 comments -> docked chat draft hand-over (once, below existing text, never sent).
+  // Answers `true` ONLY once the docked chat's draft actually holds the handed-over text.
   const onPutCommentsInChat = useCallback<PutCommentsInChat>(
     async (draftText) => {
       if (companionKindRef.current !== "ready") {
@@ -212,13 +268,26 @@ export function OpenFileWorkspace({
       const handoverId = `comments-${Date.now()}-${handoverSeq}`;
       writeFileConversation(fileLink, threadId);
       setRevealAsideSeq((n) => n + 1);
-      setPickerOpen(false);
-      setDraftHandover({ id: handoverId, text: draftText });
-      if (chatRef.current !== null) {
-        chatRef.current.handOverDraft(draftText, handoverId);
-        chatRef.current.focusComposer();
+
+      if (chatRef.current !== null && !pickerOpenRef.current) {
+        const placed = chatRef.current.handOverDraft(draftText, handoverId);
+        if (placed) {
+          chatRef.current.focusComposer();
+        }
+        return placed;
       }
-      return true;
+
+      // Lazy chat chunk is still loading, picker was open, or a previous load failed:
+      // wait until CompanionChat confirms the draft holds these comments (or fails to load).
+      return await new Promise<boolean>((resolve) => {
+        pendingHandoversRef.current.set(handoverId, resolve);
+        if (chatChunkFailedRef.current) {
+          chatChunkFailedRef.current = false;
+          setChatRetryKey((n) => n + 1);
+        }
+        setPickerOpen(false);
+        setDraftHandover({ id: handoverId, text: draftText });
+      });
     },
     [fileLink, openCompanion],
   );
@@ -241,12 +310,15 @@ export function OpenFileWorkspace({
   let asideQuietNode: ReactNode = null;
 
   if (companionState.kind === "ready") {
-    const { threads, pinned } = companionState;
-    const pinnedIsLocal = isPinnedLocal(pinned, threads);
+    const { status, threadsPage, threads, pinned } = companionState;
+    const pinnedLocality =
+      pinned !== null
+        ? classifyPinnedLocality(pinned, { threadsPage, status, localThreads: threads })
+        : null;
     const matchedRow =
       activeThreadId === null ? null : (threads.find((row) => row.id === activeThreadId) ?? null);
     const isActivePinned =
-      activeThreadId !== null && pinnedIsLocal && pinned?.threadId === activeThreadId;
+      activeThreadId !== null && pinnedLocality === "local" && pinned?.threadId === activeThreadId;
     const activeTitle =
       activeThreadId === null
         ? "Choose a conversation"
@@ -273,7 +345,10 @@ export function OpenFileWorkspace({
       <FileConversationAside
         activeThreadId={activeThreadId}
         activeTitle={matchedRow?.title.trim() || (isActivePinned ? pinned?.label : undefined)}
+        activeProjectId={matchedRow?.project.id ?? null}
+        activeSavedLink={matchedRow?.saved ?? null}
         pinned={pinned}
+        pinnedLocality={pinnedLocality}
         recentThreads={threads}
         pickerOpen={pickerOpen}
         onClosePicker={() => setPickerOpen(false)}
@@ -282,6 +357,9 @@ export function OpenFileWorkspace({
         onRefreshThreads={handleRefreshThreads}
         refreshing={refreshing}
         draftHandover={draftHandover}
+        onDraftHandoverApplied={handleDraftHandoverApplied}
+        onChatLoadError={handleChatLoadError}
+        chatRetryKey={chatRetryKey}
         chatRef={chatRef}
       />
     );

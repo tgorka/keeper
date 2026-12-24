@@ -101,7 +101,8 @@ export interface CompanionSessions {
   takeOut: typeof takeOut;
 }
 
-export interface CompanionPlaceState extends Omit<CompanionState, "wanted" | "told"> {
+export interface CompanionPlaceState
+  extends Omit<CompanionState, "wanted" | "told" | "settings" | "settingsSeq" | "keepSeq"> {
   /** Absent until they were read. */
   sessions?: CompanionSessions | null;
   /** The drives' sessions folders. */

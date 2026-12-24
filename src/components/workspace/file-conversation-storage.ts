@@ -5,12 +5,15 @@
  *
  * Resolution precedence:
  * 1. The conversation this file was last talked about in on this device;
- * 2. Else the device's pinned conversation when it is on the local T3 server;
- * 3. Else a choice of recent local conversations or starting a new one (with any
- *    pinned conversation on a linked machine offered plainly in T3's window).
+ * 2. Else the device's pinned conversation when it is known to be on the local T3 server;
+ * 3. Else a choice of recent local conversations or starting a new one (offering a linked-machine
+ *    pinned conversation in T3's window, and saying neither local nor linked when this machine's
+ *    environment is not yet known).
  */
 import type { PinnedConversationVm } from "@/lib/ipc/client";
+import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 
 const STORAGE_KEY = "keeper:file-conversations:v1";
 const MAX_REMEMBERED_FILES = 200;
@@ -121,49 +124,88 @@ export function resetFileConversationsForTest(): void {
   memoryFallback.delete(STORAGE_KEY);
 }
 
+/** Optional `environmentId` field supplied by story 2.6 on `ThreadsPageVm` or `CompanionStatusVm`. */
+export type WithOptionalEnvironmentId<T> = T & { environmentId?: string | null };
+
+export interface LocalEnvironmentContext {
+  threadsPage?: WithOptionalEnvironmentId<ThreadsPageVm> | null;
+  status?: WithOptionalEnvironmentId<CompanionStatusVm> | null;
+  localThreads?: readonly ThreadRowVm[];
+}
+
 /**
- * Whether `pinned` lives on this device's local T3 server.
- *
- * A pinned conversation with `environmentId === null` is local. When `environmentId` is present,
- * it is local only if it matches the local environment prefix of local `companion.threads` rows
- * (`project.key` starts with `<environmentId>/`). Any other `environmentId` is a linked machine
- * that keeper's docked chat cannot address directly (CV/AD-3, CV/AD-5).
+ * Determine this machine's T3 environment id in priority order:
+ * 1. `threadsPage.environmentId` (supplied by story 2.6 on `companion.threads`);
+ * 2. `status.environmentId` if provided by `companion.status`;
+ * 3. The environment prefix of a local `ThreadRowVm.project.key` (`<env>/<projectId>`).
+ * Returns `null` when nothing tells keeper this machine's environment yet.
  */
-export function isPinnedLocal(
-  pinned: PinnedConversationVm | null,
-  localThreads: readonly ThreadRowVm[],
-): boolean {
-  if (pinned === null) return false;
-  if (pinned.environmentId === null || pinned.environmentId.trim() === "") {
-    return true;
+export function readLocalEnvironmentId(context: LocalEnvironmentContext): string | null {
+  const fromPage = context.threadsPage?.environmentId?.trim();
+  if (fromPage) return fromPage;
+
+  const fromStatus = context.status?.environmentId?.trim();
+  if (fromStatus) return fromStatus;
+
+  const rows = context.localThreads ?? context.threadsPage?.rows ?? [];
+  for (const row of rows) {
+    const slash = row.project.key.indexOf("/");
+    if (slash > 0) {
+      const env = row.project.key.slice(0, slash).trim();
+      if (env !== "") return env;
+    }
   }
-  const localEnvs = new Set(
-    localThreads
-      .map((row) => row.project.key.split("/")[0]?.trim() ?? "")
-      .filter((env) => env !== ""),
-  );
-  return localEnvs.size > 0 && localEnvs.has(pinned.environmentId);
+  return null;
+}
+
+/** Where a pinned conversation lives relative to this device's local T3 server. */
+export type PinnedLocality = "local" | "linked" | "unknown";
+
+/**
+ * Classify whether `pinned` is on this device's local T3 server, on a linked machine,
+ * or not yet determinable (never guesses `"linked"` when no local environment id is known).
+ */
+export function classifyPinnedLocality(
+  pinned: PinnedConversationVm,
+  context: LocalEnvironmentContext,
+): PinnedLocality {
+  const pinnedEnv = pinned.environmentId?.trim() ?? "";
+  if (pinnedEnv === "") {
+    return "local";
+  }
+  const localEnv = readLocalEnvironmentId(context);
+  if (localEnv === null) {
+    return "unknown";
+  }
+  return pinnedEnv === localEnv ? "local" : "linked";
 }
 
 export type ResolvedFileConversation =
   | { kind: "thread"; threadId: string; source: "file" | "pinned" }
-  | { kind: "choose"; linkedPinned: PinnedConversationVm | null };
+  | {
+      kind: "choose";
+      pinnedLocality: PinnedLocality | null;
+      noticePinned: PinnedConversationVm | null;
+    };
 
 /** Resolve which conversation opens beside a file on this device. */
 export function resolveInitialConversation(input: {
   lastThreadId: string | null;
   pinned: PinnedConversationVm | null;
+  threadsPage?: WithOptionalEnvironmentId<ThreadsPageVm> | null;
+  status?: WithOptionalEnvironmentId<CompanionStatusVm> | null;
   localThreads: readonly ThreadRowVm[];
 }): ResolvedFileConversation {
-  const { lastThreadId, pinned, localThreads } = input;
+  const { lastThreadId, pinned, threadsPage, status, localThreads } = input;
   if (lastThreadId !== null && lastThreadId.trim() !== "") {
     return { kind: "thread", threadId: lastThreadId, source: "file" };
   }
-  if (pinned !== null && isPinnedLocal(pinned, localThreads)) {
-    return { kind: "thread", threadId: pinned.threadId, source: "pinned" };
+  if (pinned !== null) {
+    const locality = classifyPinnedLocality(pinned, { threadsPage, status, localThreads });
+    if (locality === "local") {
+      return { kind: "thread", threadId: pinned.threadId, source: "pinned" };
+    }
+    return { kind: "choose", pinnedLocality: locality, noticePinned: pinned };
   }
-  return {
-    kind: "choose",
-    linkedPinned: pinned !== null && !isPinnedLocal(pinned, localThreads) ? pinned : null,
-  };
+  return { kind: "choose", pinnedLocality: null, noticePinned: null };
 }

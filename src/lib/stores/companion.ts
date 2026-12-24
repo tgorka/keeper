@@ -17,6 +17,7 @@ import {
 } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { wireSettingsGet } from "@/lib/ipc/client";
+import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
@@ -50,6 +51,12 @@ export interface CompanionState {
   wanted: number;
   /** The conversations something is being done with: one thing at a time. */
   acting: readonly string[];
+  /** The last `companion.settings` answer read in this window; `null` until read or while off. */
+  settings: CompanionSettingsVm | null;
+  /** Rises whenever `companionSettingsSaid` or switch-off updates `settings`. */
+  settingsSeq: number;
+  /** Rises when `companion.keep` ran so open chats re-read `companion.settings`. */
+  keepSeq: number;
   /** Rises when Settings connected keeper: whoever shows the companion looks again. */
   told: number;
 }
@@ -62,11 +69,14 @@ const NOTHING = {
   archived: null,
   wanted: SHELF_STEP,
   acting: [],
-} as const satisfies Omit<CompanionState, "on" | "told">;
+  settings: null,
+} as const satisfies Omit<CompanionState, "on" | "told" | "settingsSeq" | "keepSeq">;
 
 export const companionStore = createStore<CompanionState>()(() => ({
   on: null,
   told: 0,
+  settingsSeq: 0,
+  keepSeq: 0,
   ...NOTHING,
 }));
 
@@ -90,7 +100,8 @@ export function companionSwitched(on: boolean): void {
   statusAtMs = 0;
   looking = null;
   waiting = null;
-  companionStore.setState({ on, ...NOTHING });
+  const { settingsSeq } = companionStore.getState();
+  companionStore.setState({ on, settingsSeq: settingsSeq + 1, ...NOTHING });
 }
 
 /** What Settings read of the companion, or was answered: the map need not ask it for that. */
@@ -103,6 +114,33 @@ export function companionSaid(status: CompanionStatusVm): void {
   statusAtMs = Date.now();
   const connected = status.connected && had?.connected !== true;
   companionStore.setState({ on: true, status, told: connected ? told + 1 : told });
+}
+
+/**
+ * Full `companion.settings` answer read in Settings › Companion (or after a keeping change):
+ * updates status and lets open chats update their audience notice at once (C1-REQ-17).
+ */
+export function companionSettingsSaid(settings: CompanionSettingsVm): void {
+  if (!settings.status.enabled) {
+    companionSwitched(false);
+    return;
+  }
+  const { status: had, told, settingsSeq } = companionStore.getState();
+  statusAtMs = Date.now();
+  const connected = settings.status.connected && had?.connected !== true;
+  companionStore.setState({
+    on: true,
+    status: settings.status,
+    settings,
+    settingsSeq: settingsSeq + 1,
+    told: connected ? told + 1 : told,
+  });
+}
+
+/** Tell open chats that keeping choices changed so they refresh who can read the conversation. */
+export function notifyCompanionKeepingChanged(): void {
+  const { keepSeq } = companionStore.getState();
+  companionStore.setState({ keepSeq: keepSeq + 1 });
 }
 
 /**
@@ -433,5 +471,5 @@ export const saveConversation = (threadId: string) =>
 /** Test-only: as a window that has read nothing. */
 export function resetCompanionForTest(on: boolean | null = null): void {
   companionSwitched(false);
-  companionStore.setState({ on });
+  companionStore.setState({ on, settings: null, settingsSeq: 0, keepSeq: 0, told: 0 });
 }

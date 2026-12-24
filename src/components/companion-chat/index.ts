@@ -15,8 +15,10 @@ export {
   CompanionChat,
   type CompanionChatHandle,
   type CompanionChatProps,
-  DEFAULT_CHAT_AUDIENCE,
   type DraftHandover,
+  NOT_KEPT_CHAT_AUDIENCE,
+  resolveConversationAudience,
+  UNKNOWN_CHAT_AUDIENCE,
 } from "./companion-chat";
 export {
   clearAppliedHandovers,
