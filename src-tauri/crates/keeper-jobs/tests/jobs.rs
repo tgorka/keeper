@@ -705,3 +705,70 @@ async fn queue_watch_wakes_on_local_cancel() {
     let exited = tokio::time::timeout(std::time::Duration::from_secs(1), handle).await;
     assert!(matches!(exited, Ok(Ok(()))));
 }
+
+/// Worker `progress` updates the job's note and checks bounds; `release` ends a
+/// cancel-requested job as `Cancelled`.
+#[test]
+fn worker_progress_and_release_after_cancel() {
+    let server = JobsServer::new("alpha");
+    let (person_src, person_replica) = server.device("ana", "c-ana", Role::Editor);
+    let (worker_src, worker_replica) = server.device("workflow-alpha", "c-wf", Role::Editor);
+    let person_dir = tempfile::tempdir().expect("person dir");
+    let worker_dir = tempfile::tempdir().expect("worker dir");
+    let person = Jobs::new(person_src, person_dir.path());
+    let worker = Jobs::new(worker_src, worker_dir.path());
+
+    let mut req = request(RunsOn::Node("workflow".to_owned()));
+    req.kind = "workflow.run".to_owned();
+    let sent = person.submit(req, NOW).expect("submit");
+    assert_eq!(sent.outcome, Outcome::Accepted);
+    person_replica.sync_now();
+    worker_replica.sync_now();
+
+    worker.declare("workflow").expect("declare");
+    let taken = worker
+        .claim(&sent.job_id, 360_000, std::time::Duration::from_secs(2))
+        .expect("claim");
+    let attempt = match taken {
+        keeper_jobs::worker::Taken::Held(attempt) => attempt,
+        other => panic!("expected Held, got {other:?}"),
+    };
+    let digest = server
+        .job(&sent.job_id)
+        .expect("server job")
+        .input_digest
+        .clone();
+
+    let note = r#"{"state":"running","step":"Classifying","run_id":"wf_01"}"#;
+    worker
+        .progress(&sent.job_id, &attempt, &digest, note)
+        .expect("progress");
+    assert_eq!(
+        server.job(&sent.job_id).expect("job").note.as_deref(),
+        Some(note)
+    );
+
+    // Oversized note is refused locally before reaching the server.
+    let too_long = "x".repeat(1_025);
+    assert!(matches!(
+        worker.progress(&sent.job_id, &attempt, &digest, &too_long),
+        Err(keeper_jobs::JobsError::Invalid(
+            keeper_jobs_api::Refusal::NoteTooLarge
+        ))
+    ));
+
+    // Person cancels -> renew returns cancel_requested -> worker releases -> Cancelled.
+    person_replica.sync_now();
+    let cancelled = person.cancel(&sent.job_id, NOW).expect("cancel");
+    assert_eq!(cancelled.outcome, Outcome::Accepted);
+    assert!(matches!(
+        worker.renew(&sent.job_id, &attempt),
+        Err(keeper_jobs::JobsError::Refused { ref code, .. }) if code == "cancel_requested"
+    ));
+
+    worker.release(&sent.job_id, &attempt).expect("release");
+    assert_eq!(
+        server.job(&sent.job_id).expect("job").state,
+        JobState::Cancelled
+    );
+}
