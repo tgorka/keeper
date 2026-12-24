@@ -4415,6 +4415,7 @@ dependencies = [
  "keeper-messages-api",
  "keeper-notes",
  "keeper-notes-api",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-rooms-api",

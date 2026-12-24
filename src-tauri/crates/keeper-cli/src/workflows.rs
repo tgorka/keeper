@@ -34,6 +34,17 @@
 //! - Credentials are read only from a `0600` file or an environment variable,
 //!   never an argv flag, never logged, and stripped (along with
 //!   `OP_SERVICE_ACCOUNT_TOKEN`) from `t3`'s environment.
+//! - Optional proposer credential (epic-workflows 5.5b, variant B): a domain
+//!   may configure `[domain.proposer]` (`actor`, `client`, `token_file` or
+//!   `token_env`, `reviewers`) and opt individual `[[domain.allow]]` rules in
+//!   with `may_suggest = true` (off by default). The proposer token is held by
+//!   the runner alone, stripped from `t3`'s environment, and never logged or
+//!   placed in notes/health files. A finished run's `result.suggestions` array
+//!   (`{domain, drive, entry_id, revision, folder?, tags?, reason}` — see
+//!   [`crate::workflows_proposer`] for the full shape and bounds) is validated
+//!   against the proposer's synced replica before submitting same-drive
+//!   `files.propose` moves and drive-topic `graph.propose` tags under
+//!   deterministic ULIDs derived from `(domain, job_id, entry_id, kind)`.
 //! - Job inputs are never logged.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -65,6 +76,10 @@ use crate::runner_common::{
     read_config_text, sanitize_single_line, sentence, sleep_or_shutdown, truncate_utf8,
     verify_domain_admitted, wait_for_shutdown_signal, write_json_atomic, BackoffState,
     ALWAYS_STRIPPED_ENV_VARS,
+};
+use crate::workflows_proposer::{
+    format_outcome_note, ProposalBatchOutcome, ProposerConfig, ProposerHandle, StopReason,
+    MAX_REVIEWERS,
 };
 use crate::{EXIT_FAILURE, EXIT_OK};
 
@@ -187,6 +202,20 @@ struct DomainConfigFile {
     token_env: Option<String>,
     #[serde(default)]
     allow: Vec<AllowedWorkflowFile>,
+    #[serde(default)]
+    proposer: Option<ProposerConfigFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposerConfigFile {
+    actor: String,
+    client: String,
+    #[serde(default)]
+    token_file: Option<PathBuf>,
+    #[serde(default)]
+    token_env: Option<String>,
+    reviewers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +223,8 @@ struct DomainConfigFile {
 struct AllowedWorkflowFile {
     workflow: String,
     versions: Vec<String>,
+    #[serde(default)]
+    may_suggest: bool,
 }
 
 /// Validated, immutable runner configuration loaded once at startup.
@@ -223,6 +254,8 @@ struct DomainConfig {
     client: String,
     token: String,
     allowlist: BTreeMap<String, BTreeSet<String>>,
+    suggest_allowlist: BTreeMap<String, BTreeSet<String>>,
+    proposer: Option<ProposerConfig>,
 }
 
 impl DomainConfig {
@@ -230,6 +263,14 @@ impl DomainConfig {
         self.allowlist
             .get(workflow)
             .is_some_and(|versions| versions.contains(version))
+    }
+
+    fn may_suggest(&self, workflow: &str, version: &str) -> bool {
+        self.proposer.is_some()
+            && self
+                .suggest_allowlist
+                .get(workflow)
+                .is_some_and(|versions| versions.contains(version))
     }
 }
 
@@ -482,7 +523,82 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
             &format!("domain `{}`", entry.name),
             &mut secret_env_vars,
         )?;
+        let proposer = if let Some(p) = entry.proposer {
+            if p.actor.trim().is_empty()
+                || p.actor != p.actor.trim()
+                || has_control_char(&p.actor)
+                || p.client.trim().is_empty()
+                || p.client != p.client.trim()
+                || has_control_char(&p.client)
+            {
+                return Err(err_config(
+                    "config",
+                    &format!(
+                        "domain `{}` proposer needs trimmed `actor` and `client`",
+                        entry.name
+                    ),
+                ));
+            }
+            if p.actor == entry.actor || p.client == entry.client {
+                return Err(err_config(
+                    "config",
+                    &format!(
+                        "domain `{}` proposer must use a distinct `actor` and `client` from the workflow credential",
+                        entry.name
+                    ),
+                ));
+            }
+            if p.reviewers.is_empty() || p.reviewers.len() > MAX_REVIEWERS {
+                return Err(err_config(
+                    "config",
+                    &format!(
+                        "domain `{}` proposer `reviewers` must list between 1 and {MAX_REVIEWERS} actors",
+                        entry.name
+                    ),
+                ));
+            }
+            let mut reviewers_set = BTreeSet::new();
+            for reviewer in p.reviewers {
+                if reviewer.trim().is_empty()
+                    || reviewer != reviewer.trim()
+                    || has_control_char(&reviewer)
+                {
+                    return Err(err_config(
+                        "config",
+                        &format!(
+                            "domain `{}` proposer has an invalid reviewer actor id",
+                            entry.name
+                        ),
+                    ));
+                }
+                if !reviewers_set.insert(reviewer) {
+                    return Err(err_config(
+                        "config",
+                        &format!(
+                            "domain `{}` proposer `reviewers` must not contain duplicates",
+                            entry.name
+                        ),
+                    ));
+                }
+            }
+            let p_token = load_token(
+                p.token_file.as_ref(),
+                p.token_env.as_ref(),
+                &format!("domain `{}` proposer", entry.name),
+                &mut secret_env_vars,
+            )?;
+            Some(ProposerConfig {
+                actor: p.actor,
+                client: p.client,
+                token: p_token,
+                reviewers: reviewers_set.into_iter().collect(),
+            })
+        } else {
+            None
+        };
+
         let mut allowlist: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut suggest_allowlist: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for rule in entry.allow {
             if !is_safe_workflow_name(&rule.workflow) {
                 return Err(err_config(
@@ -502,9 +618,18 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
                     ),
                 ));
             }
-            let set = allowlist.entry(rule.workflow).or_default();
-            for ver in rule.versions {
-                if !is_safe_version(&ver) {
+            if rule.may_suggest && proposer.is_none() {
+                return Err(err_config(
+                    "config",
+                    &format!(
+                        "domain `{}` allows suggestions for `{}` without a `[domain.proposer]` credential",
+                        entry.name, rule.workflow
+                    ),
+                ));
+            }
+            let set = allowlist.entry(rule.workflow.clone()).or_default();
+            for ver in &rule.versions {
+                if !is_safe_version(ver) {
                     return Err(err_config(
                         "config",
                         &format!(
@@ -513,7 +638,13 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
                         ),
                     ));
                 }
-                set.insert(ver);
+                set.insert(ver.clone());
+            }
+            if rule.may_suggest {
+                let sset = suggest_allowlist.entry(rule.workflow).or_default();
+                for ver in rule.versions {
+                    sset.insert(ver);
+                }
             }
         }
         domains.push(DomainConfig {
@@ -523,6 +654,8 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
             client: entry.client,
             token,
             allowlist,
+            suggest_allowlist,
+            proposer,
         });
     }
 
@@ -549,6 +682,7 @@ struct OpenedDomain {
     cfg: DomainConfig,
     source: Source,
     jobs: Jobs,
+    proposer: Option<Arc<ProposerHandle>>,
     pages_held: Mutex<Vec<String>>,
     nodes_set: Mutex<bool>,
     declared: Mutex<bool>,
@@ -558,6 +692,15 @@ struct OpenedDomain {
 
 impl OpenedDomain {
     fn open(cfg: DomainConfig, state: &Path, poll_interval: Duration) -> Result<Self, (u8, Value)> {
+        let proposer = match &cfg.proposer {
+            Some(pcfg) => Some(Arc::new(ProposerHandle::open(
+                &cfg.name,
+                &cfg.url,
+                pcfg.clone(),
+                state,
+            )?)),
+            None => None,
+        };
         let replica = SyncularReplica::open(ReplicaSpec {
             database: cfg.name.clone(),
             path: state.join(format!("{}.sqlite", cfg.name)),
@@ -585,6 +728,7 @@ impl OpenedDomain {
             cfg,
             source,
             jobs,
+            proposer,
             pages_held: Mutex::new(Vec::new()),
             nodes_set: Mutex::new(false),
             declared: Mutex::new(false),
@@ -594,6 +738,9 @@ impl OpenedDomain {
     }
 
     fn close(&self) {
+        if let Some(proposer) = &self.proposer {
+            proposer.close();
+        }
         self.source.replica.close();
         let _ = self.source.replica.join();
     }
@@ -1700,13 +1847,122 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                         }
                     }
                     "completed" | "skipped" => {
-                        let result = build_result(
+                        if is_cancel_requested_locally(&ctx.domain, &job.id).await {
+                            drive_release(&ctx.domain, &job.id, &attempt_id, &mut ctx.shutdown)
+                                .await;
+                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                            return;
+                        }
+                        let raw_suggestions = view
+                            .run
+                            .result
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .and_then(|o| o.get("suggestions"))
+                            .cloned();
+
+                        let mut proposer_outcome: Option<ProposalBatchOutcome> = None;
+                        let mut ignored_suggestions = false;
+
+                        if let Some(suggestions) = raw_suggestions {
+                            if ctx
+                                .domain
+                                .cfg
+                                .may_suggest(&validated.workflow, &validated.version)
+                            {
+                                if let Some(proposer) = ctx.domain.proposer.as_ref().map(Arc::clone)
+                                {
+                                    // Verify cancel status with the server right before
+                                    // submitting any proposals.
+                                    match renew_attempt(&ctx.domain, &job.id, &attempt_id).await {
+                                        RenewOutcome::CancelRequested => {
+                                            drive_release(
+                                                &ctx.domain,
+                                                &job.id,
+                                                &attempt_id,
+                                                &mut ctx.shutdown,
+                                            )
+                                            .await;
+                                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                            return;
+                                        }
+                                        RenewOutcome::Lost => {
+                                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                            return;
+                                        }
+                                        RenewOutcome::Ok | RenewOutcome::Transient => {}
+                                    }
+
+                                    let jid = job.id.clone();
+                                    let expected_drive = validated.expected_drive.clone();
+                                    let d_check = Arc::clone(&ctx.domain);
+                                    let shutdown_check = ctx.shutdown.clone();
+                                    let batch = tokio::task::spawn_blocking(move || {
+                                        proposer.apply_suggestions(
+                                            &jid,
+                                            expected_drive.as_deref(),
+                                            &suggestions,
+                                            || {
+                                                if *shutdown_check.borrow() {
+                                                    return Some(StopReason::Shutdown);
+                                                }
+                                                d_check.source.replica.sync_now();
+                                                let cancelled = d_check
+                                                    .jobs
+                                                    .jobs_of(WORKFLOW_KIND)
+                                                    .ok()
+                                                    .and_then(|rows| {
+                                                        rows.into_iter().find(|(j, _)| j.id == jid)
+                                                    })
+                                                    .is_some_and(|(j, _)| {
+                                                        j.cancel_requested_at_ms.is_some()
+                                                    });
+                                                cancelled.then_some(StopReason::Cancelled)
+                                            },
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| ProposalBatchOutcome {
+                                        stop: Some(StopReason::FailedHalfWay(
+                                            "proposer task failed".to_owned(),
+                                        )),
+                                        ..ProposalBatchOutcome::default()
+                                    });
+
+                                    match batch.stop {
+                                        Some(StopReason::Shutdown) => return,
+                                        Some(StopReason::Cancelled) => {
+                                            drive_release(
+                                                &ctx.domain,
+                                                &job.id,
+                                                &attempt_id,
+                                                &mut ctx.shutdown,
+                                            )
+                                            .await;
+                                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                            return;
+                                        }
+                                        _ => {
+                                            proposer_outcome = Some(batch);
+                                        }
+                                    }
+                                }
+                            } else if !suggestions.is_null()
+                                && suggestions.as_array().is_none_or(|a| !a.is_empty())
+                            {
+                                ignored_suggestions = true;
+                            }
+                        }
+
+                        let result = build_result_with_proposals(
                             &view,
                             &validated.workflow,
                             &validated.version,
                             &run_id,
                             run_url.as_deref(),
                             false,
+                            proposer_outcome.as_ref(),
+                            ignored_suggestions,
                         );
                         send_complete(
                             &ctx.domain,
@@ -2300,6 +2556,7 @@ struct ValidatedJobInput {
     workflow: String,
     version: String,
     input_json: String,
+    expected_drive: Option<String>,
 }
 
 fn validate_job_input(
@@ -2391,6 +2648,12 @@ fn validate_job_input(
     if person_json.len() > INLINE_MAX_BYTES {
         return Err((ERR_INVALID_INPUT, "workflow params.input exceeds 16 KiB"));
     }
+    let expected_drive = payload_map
+        .get("drive")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     // Stamp the claimed domain and job id after validating the person's 16 KiB
     // input so the workflow knows for sure which domain its job came from.
     payload_map.insert(
@@ -2410,6 +2673,7 @@ fn validate_job_input(
         workflow: workflow.to_owned(),
         version: version.to_owned(),
         input_json,
+        expected_drive,
     })
 }
 
@@ -2620,13 +2884,31 @@ fn build_result(
     run_url: Option<&str>,
     cancelled: bool,
 ) -> Value {
+    build_result_with_proposals(
+        view, workflow, version, run_id, run_url, cancelled, None, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_result_with_proposals(
+    view: &T3RunView,
+    workflow: &str,
+    version: &str,
+    run_id: &str,
+    run_url: Option<&str>,
+    cancelled: bool,
+    proposer_outcome: Option<&ProposalBatchOutcome>,
+    ignored_suggestions: bool,
+) -> Value {
     let raw_result = view.run.result.as_ref().and_then(Value::as_object);
+    let proposer_partial = proposer_outcome.is_some_and(|o| o.stop.is_some() || o.dropped > 0);
     let state = if cancelled {
         "cancelled"
-    } else if raw_result
-        .and_then(|o| o.get("state"))
-        .and_then(Value::as_str)
-        == Some("partial")
+    } else if proposer_partial
+        || raw_result
+            .and_then(|o| o.get("state"))
+            .and_then(Value::as_str)
+            == Some("partial")
     {
         "partial"
     } else {
@@ -2674,7 +2956,27 @@ fn build_result(
     }
 
     let mut proposals: Vec<Value> = Vec::new();
-    if let Some(arr) = raw_result
+    let mut seen_proposals: HashSet<(String, String)> = HashSet::new();
+    if let Some(batch) = proposer_outcome {
+        for p in &batch.made {
+            if !is_token_string(&p.id, 128)
+                || !seen_proposals.insert((p.kind.to_owned(), p.id.clone()))
+            {
+                continue;
+            }
+            let mut entry = Map::new();
+            entry.insert("id".to_owned(), Value::String(p.id.clone()));
+            entry.insert("kind".to_owned(), Value::String(p.kind.to_owned()));
+            let cleaned = p.summary.replace('\0', "");
+            if !cleaned.is_empty() && is_printable_text(&cleaned) {
+                entry.insert(
+                    "summary".to_owned(),
+                    Value::String(truncate_utf8(&cleaned, 512)),
+                );
+            }
+            proposals.push(Value::Object(entry));
+        }
+    } else if let Some(arr) = raw_result
         .and_then(|o| o.get("proposals"))
         .and_then(Value::as_array)
     {
@@ -2688,7 +2990,10 @@ fn build_result(
             let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
                 continue;
             };
-            if !is_token_string(id, 128) || !matches!(kind, "graph" | "file") {
+            if !is_token_string(id, 128)
+                || !matches!(kind, "graph" | "file")
+                || !seen_proposals.insert((kind.to_owned(), id.to_owned()))
+            {
                 continue;
             }
             let mut entry = Map::new();
@@ -2707,7 +3012,7 @@ fn build_result(
         }
     }
 
-    let mut summary = raw_result
+    let base_summary = raw_result
         .and_then(|o| o.get("summary"))
         .and_then(Value::as_str)
         .map(|s| s.replace('\0', ""))
@@ -2718,6 +3023,15 @@ fn build_result(
                 .filter(|d| !d.trim().is_empty())
                 .map(|d| d.replace('\0', ""))
         });
+    let extra_note = proposer_outcome.and_then(format_outcome_note).or_else(|| {
+        ignored_suggestions
+            .then(|| "Suggestions ignored (may_suggest is off for this workflow).".to_owned())
+    });
+    let mut summary = match (base_summary, extra_note) {
+        (Some(base), Some(note)) if !base.trim().is_empty() => Some(format!("{base} {note}")),
+        (_, Some(note)) => Some(note),
+        (base, None) => base,
+    };
 
     let build = |links: &[Value], proposals: &[Value], summary: Option<&str>| -> Value {
         let mut obj = Map::new();
@@ -3040,6 +3354,8 @@ mod tests {
             client: "workflow-alpha.runner".to_owned(),
             token: "secret-token".to_owned(),
             allowlist,
+            suggest_allowlist: BTreeMap::new(),
+            proposer: None,
         }
     }
 
@@ -3366,6 +3682,7 @@ mod tests {
             workflow: "inbox-triage".to_owned(),
             version: "1".to_owned(),
             input_json: "{}".to_owned(),
+            expected_drive: None,
         };
         let mk = |wf: &str, version: u64| T3RunView {
             run: T3Run {
@@ -3398,5 +3715,170 @@ mod tests {
             r#"{"state":"running","step":"x","run_id":"wf_01"}"#
         )));
         assert!(!note_is_starting(None));
+    }
+
+    #[test]
+    fn load_config_validates_proposer_and_may_suggest_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_wf = dir.path().join("wf.tok");
+        let tok_prop = dir.path().join("prop.tok");
+        std::fs::write(&tok_wf, "wf-secret\n").unwrap();
+        std::fs::write(&tok_prop, "prop-secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tok_wf, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&tok_prop, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let write_cfg = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+
+        // 1. Default: may_suggest omitted -> false; proposer omitted -> None.
+        let p1 = write_cfg(
+            "c1.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+"#,
+                tok_wf.display()
+            ),
+        );
+        let cfg1 = load_config(&p1).unwrap();
+        assert!(!cfg1.domains[0].may_suggest("inbox-triage", "1"));
+        assert!(cfg1.domains[0].proposer.is_none());
+
+        // 2. may_suggest = true without [domain.proposer] is rejected.
+        let p2 = write_cfg(
+            "c2.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display()
+            ),
+        );
+        assert!(load_config(&p2).is_err());
+
+        // 3. Valid [domain.proposer] with token_env records secret_env_vars and sorts reviewers.
+        std::env::set_var("KEEPER_TEST_PROPOSER_TOK_55B", "env-prop-secret");
+        let p3 = write_cfg(
+            "c3.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[domain.proposer]
+actor = "tool:prop"
+client = "tool:prop:1"
+token_env = "KEEPER_TEST_PROPOSER_TOK_55B"
+reviewers = ["bob", "alice"]
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display()
+            ),
+        );
+        let cfg3 = load_config(&p3).unwrap();
+        std::env::remove_var("KEEPER_TEST_PROPOSER_TOK_55B");
+        assert!(cfg3.domains[0].may_suggest("inbox-triage", "1"));
+        assert!(cfg3
+            .secret_env_vars
+            .iter()
+            .any(|v| v == "KEEPER_TEST_PROPOSER_TOK_55B"));
+        let prop = cfg3.domains[0].proposer.as_ref().unwrap();
+        assert_eq!(prop.reviewers, vec!["alice".to_owned(), "bob".to_owned()]);
+        // Debug formatting must never leak the token.
+        assert!(!format!("{prop:?}").contains("env-prop-secret"));
+
+        // 4. Same actor/client as workflow credential is rejected.
+        let p4 = write_cfg(
+            "c4.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[domain.proposer]
+actor = "tool:wf"
+client = "tool:prop:1"
+token_file = "{}"
+reviewers = ["alice"]
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display(),
+                tok_prop.display()
+            ),
+        );
+        assert!(load_config(&p4).is_err());
+
+        // 5. Empty or duplicate reviewers rejected.
+        let p5 = write_cfg(
+            "c5.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[domain.proposer]
+actor = "tool:prop"
+client = "tool:prop:1"
+token_file = "{}"
+reviewers = ["alice", "alice"]
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display(),
+                tok_prop.display()
+            ),
+        );
+        assert!(load_config(&p5).is_err());
     }
 }

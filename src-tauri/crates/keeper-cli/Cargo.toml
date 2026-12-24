@@ -47,6 +47,7 @@ keeper-replica = { path = "../keeper-replica" }
 # Since story 123.7 the module (`files.*` on the list; those verbs are generated).
 keeper-files = { path = "../keeper-files", features = ["module"] }
 keeper-files-api = { path = "../keeper-files-api" }
+keeper-paths = { path = "../keeper-paths" }
 # `app.home` (`home`): the home resolved from the domains opened here.
 keeper-settings = { path = "../keeper-settings", features = ["module"] }
 keeper-settings-api = { path = "../keeper-settings-api" }
