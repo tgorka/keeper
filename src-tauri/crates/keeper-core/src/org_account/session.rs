@@ -208,45 +208,11 @@ fn read_item<T: for<'de> Deserialize<'de>>(
     })
 }
 
-fn write_item<T: Serialize>(
-    platform: &dyn Platform,
-    key: &str,
-    item: &T,
-) -> Result<(), AccountError> {
-    let raw = serde_json::to_string(item)
-        .map_err(|e| AccountError::Internal(format!("could not encode the session: {e}")))?;
-    platform.keychain_set(key, &raw).map_err(keychain_error)
-}
-
 pub fn load_session(
     platform: &dyn Platform,
     account_id: &str,
 ) -> Result<Option<StoredSession>, AccountError> {
     read_item(platform, &session_key(account_id))
-}
-
-pub fn store_session(
-    platform: &dyn Platform,
-    account_id: &str,
-    session: &StoredSession,
-) -> Result<(), AccountError> {
-    write_item(platform, &session_key(account_id), session)
-}
-
-/// Delete both keychain items. Every delete is attempted; the first failure is
-/// reported after the second has run.
-pub fn delete_all(platform: &dyn Platform, account_id: &str) -> Result<(), AccountError> {
-    let session = platform.keychain_delete(&session_key(account_id));
-    let forge = platform.keychain_delete(&forge_key(account_id));
-    session.and(forge).map_err(keychain_error)
-}
-
-/// Delete only the forge item, so the next interactive sign-in connects the
-/// forge again (a forge that rejects its token, a different person).
-pub fn forget_forge(platform: &dyn Platform, account_id: &str) -> Result<(), AccountError> {
-    platform
-        .keychain_delete(&forge_key(account_id))
-        .map_err(keychain_error)
 }
 
 /// Whether a stored item may be used with `expected`; a mismatched item is
@@ -268,13 +234,13 @@ pub fn bound<T: for<'de> Deserialize<'de>>(
     if !foreign(&item) {
         return Ok(item);
     }
-    if let Some(_held) = try_hold(platform, key) {
+    if let Some(held) = try_hold(platform, key) {
         let now = read_item(platform, key)?;
         if !foreign(&now) {
             return Ok(now);
         }
         tracing::warn!(item = %key, "keychain item belongs to another sign-in setup; deleted");
-        platform.keychain_delete(key).map_err(keychain_error)?;
+        held.delete(platform)?;
     }
     Err(AccountError::NeedsSignIn(sentence.to_owned()))
 }
@@ -426,8 +392,11 @@ pub async fn settle() {
 }
 
 /// One keychain item, held: nobody else refreshes, replaces or deletes it
-/// until this drops, in this process or in another keeper beside it.
+/// until this drops, in this process or in another keeper beside it. An item
+/// is written and deleted by its hold alone ([`Held::store`],
+/// [`Held::delete`]): there is no other way to do either.
 pub struct Held {
+    key: String,
     // Dropped in this order: the other process may go on before the next
     // caller here does, never the other way round.
     beside: Beside,
@@ -458,6 +427,25 @@ impl Held {
             Beside::Locked(_) | Beside::Unlocked => Ok(self),
         }
     }
+
+    /// Replace the item with `item`.
+    pub fn store<T: Serialize>(
+        &self,
+        platform: &dyn Platform,
+        item: &T,
+    ) -> Result<(), AccountError> {
+        let raw = serde_json::to_string(item)
+            .map_err(|e| AccountError::Internal(format!("could not encode the session: {e}")))?;
+        platform
+            .keychain_set(&self.key, &raw)
+            .map_err(keychain_error)
+    }
+
+    /// Delete the item. Without the forge's the next interactive sign-in
+    /// connects the forge again.
+    pub fn delete(&self, platform: &dyn Platform) -> Result<(), AccountError> {
+        platform.keychain_delete(&self.key).map_err(keychain_error)
+    }
 }
 
 /// Hold `item_key` for a refresh, a sign-in's store or a sign-out.
@@ -484,6 +472,7 @@ pub async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
         _ => Beside::Unlocked,
     };
     Held {
+        key: item_key.to_owned(),
         beside,
         _here: here,
         _under_way: under_way,
@@ -491,7 +480,7 @@ pub async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
 }
 
 /// [`hold`], only where nobody has it now.
-fn try_hold(platform: &dyn Platform, item_key: &str) -> Option<Held> {
+pub fn try_hold(platform: &dyn Platform, item_key: &str) -> Option<Held> {
     let under_way = UnderWay::begin();
     let here = lock_here(item_key).try_lock_owned().ok()?;
     let beside = match platform.data_dir() {
@@ -502,6 +491,7 @@ fn try_hold(platform: &dyn Platform, item_key: &str) -> Option<Held> {
         _ => Beside::Unlocked,
     };
     (!matches!(beside, Beside::Taken)).then_some(Held {
+        key: item_key.to_owned(),
         beside,
         _here: here,
         _under_way: under_way,
@@ -656,6 +646,7 @@ mod tests {
     async fn a_refresh_is_refused_while_the_other_keeper_has_the_session() {
         let held = |beside| async {
             Held {
+                key: "account/refused/session".to_owned(),
                 beside,
                 _here: lock_here("account/refused/session").lock_owned().await,
                 _under_way: UnderWay::begin(),

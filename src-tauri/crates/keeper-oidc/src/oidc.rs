@@ -52,8 +52,8 @@ use keeper_core::org_account::descriptor::{
     AccountDescriptor, Endpoints, ForgeOauth, RepoAuthConfig,
 };
 use keeper_core::org_account::session::{
-    self, hold, load_bound_session, load_session, session_key, store_session, Binding, Identity,
-    SessionDraft, StoredSession,
+    hold, load_bound_session, load_session, session_key, Binding, Identity, SessionDraft,
+    StoredSession,
 };
 use keeper_core::org_account::AccountError;
 use keeper_core::platform::Platform;
@@ -61,9 +61,7 @@ use keeper_core::platform::Platform;
 use crate::claims;
 use crate::loopback::{self, Listener};
 use crate::oauth::{address_of, within_reach, OAuthCallback, OAuthFlowRegistry};
-use crate::session::{
-    forge_key, load_bound_forge, load_forge, store_forge, DeviceApp, StoredForge,
-};
+use crate::session::{forge_key, load_bound_forge, load_forge, DeviceApp, StoredForge};
 
 /// How long a sign-in waits for the browser to come back.
 pub const FLOW_TIMEOUT: Duration = Duration::from_secs(300);
@@ -1122,17 +1120,17 @@ async fn sign_in_within(
         },
     );
     {
-        let _held = hold(platform, &session_key(&d.id)).await;
+        let held = hold(platform, &session_key(&d.id)).await;
         // The forge token belongs to whoever signed in before. Another person
         // (or an item nobody can vouch for) must connect the forge anew, or
         // their directory is fetched and published with someone else's token.
         let previous = load_session(platform, &d.id).ok().flatten();
         let same_person = previous.is_some_and(|p| p.iss == session.iss && p.sub == session.sub);
         if !same_person {
-            let _forge_held = hold(platform, &forge_key(&d.id)).await;
-            session::forget_forge(platform, &d.id)?;
+            let forge = hold(platform, &forge_key(&d.id)).await;
+            forge.delete(platform)?;
         }
-        store_session(platform, &d.id, &session)?;
+        held.store(platform, &session)?;
     }
     tracing::info!(account = %d.id, "account signed in");
     Ok(session.identity())
@@ -1263,8 +1261,9 @@ async fn forge_connect_within(
         login,
         device_app,
     };
-    let _held = hold(platform, &forge_key(&d.id)).await;
-    store_forge(platform, &d.id, &stored)
+    hold(platform, &forge_key(&d.id))
+        .await
+        .store(platform, &stored)
 }
 
 /// What every authorization of one forge connection shares.
@@ -1490,7 +1489,7 @@ async fn forge_user_login(
 /// rotated refresh token is written to the keychain the moment the provider
 /// returns it — before the refreshed ID token is checked — because the
 /// provider has already retired the old one. A session issued under another
-/// sign-in setup is deleted ([`session::identity`]'s rule), and the
+/// sign-in setup is deleted (`keeper_core`'s `session::identity`'s rule), and the
 /// descriptor's `required_role` is checked against the stored roles on every
 /// call and re-derived from every refreshed ID token.
 pub async fn access_token(
@@ -1530,7 +1529,7 @@ async fn access_token_or_minted(
             }
         }
     }
-    let _held = hold(platform, &session_key(&d.id)).await.alone()?;
+    let held = hold(platform, &session_key(&d.id)).await.alone()?;
     // Re-read under the lock: the caller before us may have just refreshed.
     let mut session = load_bound_session(platform, d)?.ok_or_else(needs_sign_in)?;
     session.check_roles(d)?;
@@ -1555,7 +1554,7 @@ async fn access_token_or_minted(
         })?;
     if let Some(rotated) = tokens.refresh_token() {
         session.refresh_token = Some(rotated.secret().clone());
-        store_session(platform, &d.id, &session)?;
+        held.store(platform, &session)?;
     }
 
     if let Some(id_token) = tokens.id_token() {
@@ -1573,7 +1572,7 @@ async fn access_token_or_minted(
     }
     session.access_token = tokens.access_token().secret().clone();
     session.access_expires_ms = expiry_ms(tokens.expires_in());
-    store_session(platform, &d.id, &session)?;
+    held.store(platform, &session)?;
     // Stored first, so a restore sees the roles the provider now reports.
     session.check_roles(d)?;
     Ok(session.access_token)
@@ -1707,7 +1706,7 @@ async fn forge_token_with(
             }
         }
     }
-    let _held = hold(platform, &forge_key(&d.id)).await.alone()?;
+    let held = hold(platform, &forge_key(&d.id)).await.alone()?;
     let mut stored = load_bound_forge(platform, d)?.ok_or_else(reconnect)?;
     if !force && still_fresh(stored.expires_ms) {
         return Ok(stored.access_token);
@@ -1742,7 +1741,7 @@ async fn forge_token_with(
                     account = %d.id,
                     "account: the forge refused its refresh token; forgetting it so the next sign-in reconnects the repository"
                 );
-                session::forget_forge(platform, &d.id)?;
+                held.delete(platform)?;
             }
             return Err(answer);
         }
@@ -1752,7 +1751,7 @@ async fn forge_token_with(
     if let Some(rotated) = tokens.refresh_token() {
         stored.refresh_token = Some(rotated.secret().clone());
     }
-    store_forge(platform, &d.id, &stored)?;
+    held.store(platform, &stored)?;
     Ok(stored.access_token)
 }
 
@@ -1830,8 +1829,8 @@ pub async fn sign_out(
     http: &reqwest::Client,
     d: &AccountDescriptor,
 ) -> Result<Option<EndSession>, AccountError> {
-    let _session_held = hold(platform, &session_key(&d.id)).await;
-    let _forge_held = hold(platform, &forge_key(&d.id)).await;
+    let session_held = hold(platform, &session_key(&d.id)).await;
+    let forge_held = hold(platform, &forge_key(&d.id)).await;
 
     // An unreadable or foreign item must not stop the deletes below.
     let stored = load_session(platform, &d.id)
@@ -1878,7 +1877,10 @@ pub async fn sign_out(
     })
     .await;
 
-    session::delete_all(platform, &d.id)?;
+    // Both are attempted; the first failure is reported after the second ran.
+    let session_deleted = session_held.delete(platform);
+    let forge_deleted = forge_held.delete(platform);
+    session_deleted.and(forge_deleted)?;
     tracing::info!(account = %d.id, "account signed out");
     Ok(network.flatten())
 }
@@ -1939,6 +1941,7 @@ mod tests {
     use super::*;
     use keeper_core::error::CoreError;
     use keeper_core::org_account::descriptor;
+    use keeper_core::org_account::session;
     use keeper_core::vm::NotifyTarget;
 
     /// One RSA key per test binary, generated on first use. A key in the tree
@@ -2689,6 +2692,13 @@ mod tests {
         seed_session(p, d, Vec::new(), now_ms() - 1);
     }
 
+    fn seed(p: &FakePlatform, id: &str, item: &StoredSession) {
+        session::try_hold(p, &session_key(id))
+            .expect("nobody's now")
+            .store(p, item)
+            .expect("seed session");
+    }
+
     fn seed_session(p: &FakePlatform, d: &AccountDescriptor, roles: Vec<String>, expires_ms: i64) {
         let mut original = base_claims(&d.auth.issuer);
         original["nonce"] = "n0".into();
@@ -2708,7 +2718,7 @@ mod tests {
                 sign_in: Some("seeded".to_owned()),
             },
         );
-        store_session(p, &d.id, &session).expect("seed session");
+        seed(p, &d.id, &session);
     }
 
     // ---- sign-in ---------------------------------------------------------
@@ -3745,7 +3755,7 @@ mod tests {
             .expect("read")
             .expect("session");
         other.sub = "someone-else".to_owned();
-        store_session(&p, "handover", &other).expect("store");
+        seed(&p, "handover", &other);
         sign_in_at_fake(&p, &d).await.expect("sign in as sub-1");
         assert!(!session::forge_connected(&p, &d));
     }

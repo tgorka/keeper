@@ -70,18 +70,6 @@ pub(crate) fn load_forge(
     })
 }
 
-pub(crate) fn store_forge(
-    platform: &dyn Platform,
-    account_id: &str,
-    forge: &StoredForge,
-) -> Result<(), AccountError> {
-    let raw = serde_json::to_string(forge)
-        .map_err(|e| AccountError::Internal(format!("could not encode the session: {e}")))?;
-    platform
-        .keychain_set(&forge_key(account_id), &raw)
-        .map_err(keychain_error)
-}
-
 /// The forge item, when it was issued under `d`'s forge and repository.
 pub(crate) fn load_bound_forge(
     platform: &dyn Platform,
