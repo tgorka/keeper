@@ -21,6 +21,7 @@
  */
 import {
   AlertCircle,
+  ArrowDown,
   CheckCircle2,
   ChevronRight,
   ExternalLink,
@@ -30,7 +31,15 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { type KeyboardEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  forwardRef,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import { AgentAnswer } from "@/components/agents/agent-answer";
 import { Button } from "@/components/ui/button";
 import { coreClient, isCoreError } from "@/lib/core";
@@ -49,6 +58,10 @@ import {
 import {
   clearChatDraft,
   clearPendingSend,
+  clearSentFromDraft,
+  hasAppliedHandover,
+  markAppliedHandover,
+  mergeDraftText,
   mintCommandId,
   type PendingSend,
   readChatDraft,
@@ -62,6 +75,23 @@ export const DEFAULT_CHAT_AUDIENCE =
   "Private on this device — only you and T3 Code read this conversation.";
 
 const RETRY_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000];
+const BOTTOM_THRESHOLD_PX = 24;
+
+/** One text hand-over from a sibling view (e.g. story 1.4 comments via story 1.5). */
+export interface DraftHandover {
+  /** Stable id for this hand-over so it is appended once and never twice. */
+  id: string;
+  /** Draft text to place below any existing saved draft. */
+  text: string;
+}
+
+/** Imperative handle for a mounted chat (e.g. story 1.5 handing text to a docked chat). */
+export interface CompanionChatHandle {
+  /** Place handed-over text below the current draft (never auto-sends; deduplicated by `handoverId` when supplied). */
+  handOverDraft: (text: string, handoverId?: string) => void;
+  /** Move keyboard focus to the message composer. */
+  focusComposer: () => void;
+}
 
 export interface CompanionChatProps {
   /** The T3 conversation id to follow and talk in. */
@@ -69,10 +99,18 @@ export interface CompanionChatProps {
   /** Optional title override; defaults to the thread's title from T3. */
   title?: string;
   /**
-   * Optional prefilled draft (e.g. from a command or file comment). Never sent
-   * automatically — only stored in the composer for the person to send.
+   * Optional prefilled draft (e.g. from a command or file comments in story 1.4).
+   * Placed below any saved draft once (never twice for the same hand-over) and
+   * never sent automatically.
    */
   initialDraft?: string;
+  /** Optional identity for `initialDraft` so distinct hand-overs with equal text can each apply once. */
+  initialDraftKey?: string;
+  /**
+   * Prop-based hand-over for a mounted chat (story 1.5): whenever `id` is new,
+   * `text` is placed below the current draft once and never auto-sent.
+   */
+  draftHandover?: DraftHandover | null;
   /**
    * Who can read this conversation, displayed above the first message (CV/AD-8).
    */
@@ -233,376 +271,542 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-export function CompanionChat({
-  threadId,
-  title,
-  initialDraft,
-  audience = DEFAULT_CHAT_AUDIENCE,
-  onOpenInCompanion,
-  className,
-}: CompanionChatProps) {
-  const [chat, setChat] = useState<ChatViewState>(INITIAL_CHAT_STATE);
-  const [loaded, setLoaded] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [draft, setDraft] = useState<string>(() => {
-    const saved = readChatDraft(threadId);
-    if (saved.length > 0) return saved;
-    return initialDraft ?? "";
-  });
-  const [sending, setSending] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
+function applyHandoverToStorage(
+  threadId: string,
+  current: string,
+  incoming: string | undefined,
+  token: string | undefined,
+): string {
+  if (!incoming || incoming.trim().length === 0) {
+    return current;
+  }
+  if (token && hasAppliedHandover(threadId, token)) {
+    return current;
+  }
+  const merged = mergeDraftText(current, incoming);
+  writeChatDraft(threadId, merged);
+  if (token) {
+    markAppliedHandover(threadId, token);
+  }
+  return merged;
+}
 
-  const pendingSendRef = useRef<PendingSend | null>(readPendingSend(threadId));
-  const listRef = useRef<HTMLDivElement | null>(null);
-
-  // Restore saved draft when switching to another thread (never auto-sends).
-  useEffect(() => {
-    const saved = readChatDraft(threadId);
-    const nextDraft = saved.length > 0 ? saved : (initialDraft ?? "");
-    setDraft(nextDraft);
-    if (saved.length === 0 && initialDraft && initialDraft.length > 0) {
-      writeChatDraft(threadId, initialDraft);
-    }
-    pendingSendRef.current = readPendingSend(threadId);
-    setSendError(null);
-    setSending(false);
-    setStopping(false);
-  }, [threadId, initialDraft]);
-
-  // Stream transcript snapshots & live deltas via `companion.transcript` -> Protocol2ToAgUiAdapter -> reducer.
-  useEffect(() => {
-    let active = true;
-    const adapter = new Protocol2ToAgUiAdapter();
-    let afterSequence: number | undefined;
-    let failures = 0;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-
-    setChat(INITIAL_CHAT_STATE);
-    setLoaded(false);
-    setLoadError(null);
-
-    const wait = (ms: number) =>
-      new Promise<void>((resolve) => {
-        retryTimer = setTimeout(resolve, ms);
-      });
-
-    const follow = async () => {
-      while (active) {
-        try {
-          const vm = await coreClient().call("companion.transcript", {
-            threadId,
-            ...(afterSequence === undefined ? {} : { afterSequence }),
-          });
-          if (!active) return;
-          failures = 0;
-          setLoadError(null);
-          setLoaded(true);
-          afterSequence = vm.sequence;
-          const agUiEvents = adapter.adapt(vm);
-          setChat((prev) => reduceAgUiEvents(prev, agUiEvents));
-        } catch (err: unknown) {
-          if (!active) return;
-          const msg = errorMessage(err, "Could not load this conversation.");
-          if (
-            isCoreError(err) &&
-            (err.code === "NOT_FOUND" || err.reason === "off" || err.reason === "revoked")
-          ) {
-            setLoadError(msg);
-            setLoaded(true);
-            return;
-          }
-          setLoadError(msg);
-          setChat((prev) => (prev.live ? { ...prev, live: false } : prev));
-          const delay = RETRY_BACKOFF_MS[Math.min(failures, RETRY_BACKOFF_MS.length - 1)] ?? 5_000;
-          failures += 1;
-          await wait(delay);
-        }
+export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>(
+  function CompanionChat(
+    {
+      threadId,
+      title,
+      initialDraft,
+      initialDraftKey,
+      draftHandover,
+      audience = DEFAULT_CHAT_AUDIENCE,
+      onOpenInCompanion,
+      className,
+    },
+    ref,
+  ) {
+    const [chat, setChat] = useState<ChatViewState>(INITIAL_CHAT_STATE);
+    const [loaded, setLoaded] = useState(false);
+    const [loadError, setLoadError] = useState<string | null>(null);
+    const [draft, setDraft] = useState<string>(() => {
+      const saved = readChatDraft(threadId);
+      const initialToken =
+        initialDraft && initialDraft.trim().length > 0
+          ? initialDraftKey
+            ? `id:${initialDraftKey}`
+            : `text:${initialDraft}`
+          : undefined;
+      let next = applyHandoverToStorage(threadId, saved, initialDraft, initialToken);
+      if (draftHandover && draftHandover.text.trim().length > 0) {
+        next = applyHandoverToStorage(threadId, next, draftHandover.text, `id:${draftHandover.id}`);
       }
-    };
+      return next;
+    });
+    const [sending, setSending] = useState(false);
+    const [stopping, setStopping] = useState(false);
+    const [sendError, setSendError] = useState<string | null>(null);
+    const [atBottom, setAtBottom] = useState(true);
 
-    void follow();
+    const draftRef = useRef<string>(draft);
+    const threadIdRef = useRef<string>(threadId);
+    const pendingSendRef = useRef<PendingSend | null>(readPendingSend(threadId));
+    const listRef = useRef<HTMLDivElement | null>(null);
+    const inputRef = useRef<HTMLTextAreaElement | null>(null);
+    const atBottomRef = useRef<boolean>(true);
 
-    return () => {
-      active = false;
-      if (retryTimer !== null) clearTimeout(retryTimer);
-    };
-  }, [threadId]);
+    const setDraftSynced = useCallback((next: string) => {
+      draftRef.current = next;
+      setDraft(next);
+    }, []);
 
-  const handleOpenInCompanion = useCallback(() => {
-    if (onOpenInCompanion) {
-      void Promise.resolve(onOpenInCompanion(threadId)).catch(logFailure("companion.open"));
-      return;
-    }
-    void companionOpen({ threadId }).catch(logFailure("companion.open"));
-  }, [onOpenInCompanion, threadId]);
+    // Restore saved draft when switching to another thread (never auto-sends).
+    useEffect(() => {
+      threadIdRef.current = threadId;
+      const saved = readChatDraft(threadId);
+      setDraftSynced(saved);
+      pendingSendRef.current = readPendingSend(threadId);
+      setSendError(null);
+      setSending(false);
+      setStopping(false);
+      atBottomRef.current = true;
+      setAtBottom(true);
+    }, [threadId, setDraftSynced]);
 
-  const handleDraftChange = useCallback(
-    (value: string) => {
-      setDraft(value);
-      writeChatDraft(threadId, value);
-      // Editing text invalidates any failed send's idempotency id so a new
-      // message gets a fresh commandId; leaving it unchanged preserves it for retry.
-      if (pendingSendRef.current && pendingSendRef.current.text !== value.trim()) {
+    // Apply `initialDraft` below any saved draft once per hand-over (never twice).
+    useEffect(() => {
+      if (!initialDraft || initialDraft.trim().length === 0) return;
+      const token = initialDraftKey ? `id:${initialDraftKey}` : `text:${initialDraft}`;
+      const merged = applyHandoverToStorage(threadId, draftRef.current, initialDraft, token);
+      if (merged !== draftRef.current) {
+        setDraftSynced(merged);
         pendingSendRef.current = null;
         clearPendingSend(threadId);
+        setSendError(null);
       }
-      if (sendError !== null) setSendError(null);
-    },
-    [sendError, threadId],
-  );
+    }, [threadId, initialDraft, initialDraftKey, setDraftSynced]);
 
-  const dispatchSend = useCallback(async () => {
-    const trimmed = draft.trim();
-    if (trimmed.length === 0 || sending) return;
-
-    // C2-REQ-10: reuse the exact same commandId & messageId if retrying this text.
-    let pending = pendingSendRef.current;
-    if (!pending || pending.text !== trimmed) {
-      const id = mintCommandId();
-      pending = { text: trimmed, commandId: id, messageId: id };
-      pendingSendRef.current = pending;
-      writePendingSend(threadId, pending);
-    }
-
-    setSending(true);
-    setSendError(null);
-    try {
-      await coreClient().call("companion.send", {
-        threadId,
-        text: trimmed,
-        commandId: pending.commandId,
-        messageId: pending.messageId,
-      });
-      pendingSendRef.current = null;
-      clearPendingSend(threadId);
-      clearChatDraft(threadId);
-      setDraft("");
-    } catch (err: unknown) {
-      logFailure("companion.send")(err);
-      setSendError(errorMessage(err, "Message could not be sent."));
-    } finally {
-      setSending(false);
-    }
-  }, [draft, sending, threadId]);
-
-  const handleStop = useCallback(async () => {
-    if (stopping) return;
-    setStopping(true);
-    try {
-      await coreClient().call("companion.stop", {
-        threadId,
-        commandId: mintCommandId(),
-      });
-    } catch (err: unknown) {
-      logFailure("companion.stop")(err);
-      setSendError(errorMessage(err, "Could not stop the current turn."));
-    } finally {
-      setStopping(false);
-    }
-  }, [stopping, threadId]);
-
-  const handleKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-        event.preventDefault();
-        void dispatchSend();
+    // Apply prop-based hand-over for a mounted chat (story 1.5), once per id.
+    useEffect(() => {
+      if (!draftHandover || draftHandover.text.trim().length === 0) return;
+      const token = `id:${draftHandover.id}`;
+      const merged = applyHandoverToStorage(threadId, draftRef.current, draftHandover.text, token);
+      if (merged !== draftRef.current) {
+        setDraftSynced(merged);
+        pendingSendRef.current = null;
+        clearPendingSend(threadId);
+        setSendError(null);
       }
-    },
-    [dispatchSend],
-  );
+    }, [threadId, draftHandover, setDraftSynced]);
 
-  const heading = title ?? (chat.title.trim().length > 0 ? chat.title : "Conversation");
-  const isRunning = chat.runPhase === "running" || chat.runPhase === "waiting";
-  const statusText = runPhaseLabel(chat.runPhase, chat.live, loaded);
+    // Expose imperative hand-over & focus for a mounted chat (story 1.5).
+    useImperativeHandle(
+      ref,
+      () => ({
+        handOverDraft(text: string, handoverId?: string) {
+          if (text.trim().length === 0) return;
+          const activeThread = threadIdRef.current;
+          const token = handoverId ? `id:${handoverId}` : undefined;
+          const merged = applyHandoverToStorage(activeThread, draftRef.current, text, token);
+          if (merged !== draftRef.current) {
+            setDraftSynced(merged);
+            pendingSendRef.current = null;
+            clearPendingSend(activeThread);
+            setSendError(null);
+          }
+        },
+        focusComposer() {
+          inputRef.current?.focus();
+        },
+      }),
+      [setDraftSynced],
+    );
 
-  return (
-    <section
-      aria-label={heading}
-      data-testid="companion-chat"
-      data-thread-id={threadId}
-      data-run-phase={chat.runPhase}
-      className={cn("flex h-full min-h-0 flex-col bg-background text-foreground", className)}
-    >
-      {/* Header: title, run state, and link to T3 Code */}
-      <header className="flex shrink-0 items-center justify-between gap-2 border-border border-b px-3 py-2">
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate font-semibold text-sm">{heading}</h2>
-          <div
-            className="flex items-center gap-1.5 text-muted-foreground text-xs"
-            data-testid="companion-chat-status"
-          >
-            {isRunning && <Loader2 className="size-3 animate-spin" aria-hidden />}
-            <span>{statusText}</span>
-          </div>
-        </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-7 shrink-0 gap-1 px-2 text-xs"
-          onClick={handleOpenInCompanion}
-          title="Open in T3 Code"
-        >
-          <ExternalLink className="size-3.5" aria-hidden />
-          <span>T3 Code</span>
-        </Button>
-      </header>
+    const lastEntry = chat.entries[chat.entries.length - 1];
+    const timelineTailKey = `${chat.entries.length}:${
+      lastEntry?.kind === "message"
+        ? lastEntry.text.length
+        : lastEntry?.kind === "tool"
+          ? `${lastEntry.status}:${lastEntry.title ?? ""}`
+          : (lastEntry?.message.length ?? 0)
+    }:${chat.pending?.requestId ?? ""}:${chat.lastError ?? ""}`;
 
-      {/* Scrollable timeline */}
-      <div
-        ref={listRef}
-        className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-3"
-        data-testid="companion-chat-timeline"
+    // Follow newest text while the person is at the bottom of the timeline.
+    useEffect(() => {
+      if (!timelineTailKey || !atBottomRef.current) return;
+      const el = listRef.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+    }, [timelineTailKey]);
+
+    const handleTimelineScroll = useCallback(() => {
+      const el = listRef.current;
+      if (!el) return;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const nearBottom = distanceFromBottom <= BOTTOM_THRESHOLD_PX;
+      atBottomRef.current = nearBottom;
+      setAtBottom(nearBottom);
+    }, []);
+
+    const scrollToBottom = useCallback(() => {
+      const el = listRef.current;
+      if (!el) return;
+      el.scrollTop = el.scrollHeight;
+      atBottomRef.current = true;
+      setAtBottom(true);
+    }, []);
+
+    // Stream transcript snapshots & live deltas via `companion.transcript` -> Protocol2ToAgUiAdapter -> reducer.
+    useEffect(() => {
+      let active = true;
+      const adapter = new Protocol2ToAgUiAdapter();
+      let afterSequence: number | undefined;
+      let failures = 0;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+      setChat(INITIAL_CHAT_STATE);
+      setLoaded(false);
+      setLoadError(null);
+
+      const wait = (ms: number) =>
+        new Promise<void>((resolve) => {
+          retryTimer = setTimeout(resolve, ms);
+        });
+
+      const follow = async () => {
+        while (active) {
+          try {
+            const vm = await coreClient().call("companion.transcript", {
+              threadId,
+              ...(afterSequence === undefined ? {} : { afterSequence }),
+            });
+            if (!active) return;
+            failures = 0;
+            setLoadError(null);
+            setLoaded(true);
+            afterSequence = vm.sequence;
+            const agUiEvents = adapter.adapt(vm);
+            setChat((prev) => reduceAgUiEvents(prev, agUiEvents));
+          } catch (err: unknown) {
+            if (!active) return;
+            const msg = errorMessage(err, "Could not load this conversation.");
+            if (
+              isCoreError(err) &&
+              (err.code === "NOT_FOUND" || err.reason === "off" || err.reason === "revoked")
+            ) {
+              setLoadError(msg);
+              setLoaded(true);
+              return;
+            }
+            setLoadError(msg);
+            setChat((prev) => (prev.live ? { ...prev, live: false } : prev));
+            const delay =
+              RETRY_BACKOFF_MS[Math.min(failures, RETRY_BACKOFF_MS.length - 1)] ?? 5_000;
+            failures += 1;
+            await wait(delay);
+          }
+        }
+      };
+
+      void follow();
+
+      return () => {
+        active = false;
+        if (retryTimer !== null) clearTimeout(retryTimer);
+      };
+    }, [threadId]);
+
+    const handleOpenInCompanion = useCallback(() => {
+      if (onOpenInCompanion) {
+        void Promise.resolve(onOpenInCompanion(threadId)).catch(logFailure("companion.open"));
+        return;
+      }
+      void companionOpen({ threadId }).catch(logFailure("companion.open"));
+    }, [onOpenInCompanion, threadId]);
+
+    const handleDraftChange = useCallback(
+      (value: string) => {
+        setDraftSynced(value);
+        writeChatDraft(threadId, value);
+        // Editing text invalidates any failed send's idempotency id so a new
+        // message gets a fresh commandId; leaving it unchanged preserves it for retry.
+        if (pendingSendRef.current && pendingSendRef.current.text !== value.trim()) {
+          pendingSendRef.current = null;
+          clearPendingSend(threadId);
+        }
+        if (sendError !== null) setSendError(null);
+      },
+      [sendError, setDraftSynced, threadId],
+    );
+
+    const dispatchSend = useCallback(async () => {
+      const sentRaw = draftRef.current;
+      const trimmed = sentRaw.trim();
+      if (trimmed.length === 0 || sending) return;
+
+      const sendThreadId = threadId;
+
+      // C2-REQ-10: reuse the exact same commandId & messageId if retrying this text.
+      let pending = pendingSendRef.current;
+      if (!pending || pending.text !== trimmed) {
+        const id = mintCommandId();
+        pending = { text: trimmed, commandId: id, messageId: id };
+        pendingSendRef.current = pending;
+        writePendingSend(sendThreadId, pending);
+      }
+
+      setSending(true);
+      setSendError(null);
+      try {
+        await coreClient().call("companion.send", {
+          threadId: sendThreadId,
+          text: trimmed,
+          commandId: pending.commandId,
+          messageId: pending.messageId,
+        });
+        if (pendingSendRef.current?.commandId === pending.commandId) {
+          pendingSendRef.current = null;
+        }
+        clearPendingSend(sendThreadId);
+        // Clear only what was sent; preserve anything typed while the send was in flight.
+        const latest =
+          sendThreadId === threadIdRef.current ? draftRef.current : readChatDraft(sendThreadId);
+        const remaining = clearSentFromDraft(latest, sentRaw, trimmed);
+        if (remaining.length === 0) {
+          clearChatDraft(sendThreadId);
+        } else {
+          writeChatDraft(sendThreadId, remaining);
+        }
+        if (sendThreadId === threadIdRef.current) {
+          setDraftSynced(remaining);
+        }
+      } catch (err: unknown) {
+        logFailure("companion.send")(err);
+        if (sendThreadId === threadIdRef.current) {
+          setSendError(errorMessage(err, "Message could not be sent."));
+        }
+      } finally {
+        if (sendThreadId === threadIdRef.current) {
+          setSending(false);
+        }
+      }
+    }, [sending, setDraftSynced, threadId]);
+
+    const handleStop = useCallback(async () => {
+      if (stopping) return;
+      setStopping(true);
+      try {
+        await coreClient().call("companion.stop", {
+          threadId,
+          commandId: mintCommandId(),
+        });
+      } catch (err: unknown) {
+        logFailure("companion.stop")(err);
+        setSendError(errorMessage(err, "Could not stop the current turn."));
+      } finally {
+        setStopping(false);
+      }
+    }, [stopping, threadId]);
+
+    const handleKeyDown = useCallback(
+      (event: KeyboardEvent<HTMLTextAreaElement>) => {
+        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          void dispatchSend();
+        }
+      },
+      [dispatchSend],
+    );
+
+    const heading = title ?? (chat.title.trim().length > 0 ? chat.title : "Conversation");
+    const isRunning = chat.runPhase === "running" || chat.runPhase === "waiting";
+    const statusText = runPhaseLabel(chat.runPhase, chat.live, loaded);
+
+    return (
+      <section
+        aria-label={heading}
+        data-testid="companion-chat"
+        data-thread-id={threadId}
+        data-run-phase={chat.runPhase}
+        className={cn("flex h-full min-h-0 flex-col bg-background text-foreground", className)}
       >
-        {/* CV/AD-8: who can read this conversation stands above its first message */}
-        <p
-          className="rounded-md bg-muted/50 px-2.5 py-1.5 text-muted-foreground text-xs"
-          data-testid="companion-chat-audience"
-        >
-          {audience}
-        </p>
-
-        {loadError && (
-          <div
-            role="alert"
-            data-testid="companion-chat-load-error"
-            className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-destructive text-xs"
-          >
-            {loadError}
-          </div>
-        )}
-
-        {loaded && chat.entries.length === 0 && !loadError && (
-          <p className="py-4 text-center text-muted-foreground text-xs">
-            No messages yet. Write below to continue this conversation.
-          </p>
-        )}
-
-        {chat.entries.map((entry) => {
-          if (entry.kind === "tool") {
-            return <FoldedToolCall key={entry.id} entry={entry} />;
-          }
-          if (entry.kind === "error") {
-            return (
-              <div
-                key={entry.id}
-                role="alert"
-                className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
-              >
-                {entry.message}
-              </div>
-            );
-          }
-          if (entry.role === "user") {
-            return (
-              <div
-                key={entry.id}
-                data-testid="companion-chat-user-message"
-                className="ml-6 self-end rounded-xl bg-primary px-3 py-2 text-primary-foreground text-sm"
-              >
-                <p className="whitespace-pre-wrap break-words">{entry.text}</p>
-              </div>
-            );
-          }
-          return (
+        {/* Header: title, run state, and link to T3 Code */}
+        <header className="flex shrink-0 items-center justify-between gap-2 border-border border-b px-3 py-2">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate font-semibold text-sm">{heading}</h2>
             <div
-              key={entry.id}
-              data-testid="companion-chat-assistant-message"
-              data-streaming={entry.streaming ? "true" : "false"}
-              className="mr-4 rounded-xl bg-muted/60 px-3 py-2 text-foreground"
+              className="flex items-center gap-1.5 text-muted-foreground text-xs"
+              data-testid="companion-chat-status"
             >
-              <AgentAnswer body={entry.text} />
-              {entry.streaming && (
-                <span
-                  aria-hidden="true"
-                  className="mt-1 inline-block h-3 w-1.5 animate-pulse rounded-xs bg-foreground/60 align-middle"
-                />
-              )}
+              {isRunning && <Loader2 className="size-3 animate-spin" aria-hidden />}
+              <span>{statusText}</span>
             </div>
-          );
-        })}
-
-        {chat.pending !== null && (
-          <PendingApprovalLink pending={chat.pending} onOpen={handleOpenInCompanion} />
-        )}
-
-        {chat.runPhase === "failed" && chat.lastError && (
-          <div
-            role="alert"
-            className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
-          >
-            {chat.lastError}
           </div>
-        )}
-      </div>
-
-      {/* Composer footer */}
-      <footer className="flex shrink-0 flex-col gap-2 border-border border-t px-3 py-2.5">
-        {sendError && (
-          <div
-            role="alert"
-            data-testid="companion-chat-send-error"
-            className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 shrink-0 gap-1 px-2 text-xs"
+            onClick={handleOpenInCompanion}
+            title="Open in T3 Code"
           >
-            <span className="min-w-0 flex-1 break-words">{sendError}</span>
+            <ExternalLink className="size-3.5" aria-hidden />
+            <span>T3 Code</span>
+          </Button>
+        </header>
+
+        {/* Scrollable timeline */}
+        <div
+          ref={listRef}
+          onScroll={handleTimelineScroll}
+          className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-3"
+          data-testid="companion-chat-timeline"
+        >
+          {/* CV/AD-8: who can read this conversation stands above its first message */}
+          <p
+            className="rounded-md bg-muted/50 px-2.5 py-1.5 text-muted-foreground text-xs"
+            data-testid="companion-chat-audience"
+          >
+            {audience}
+          </p>
+
+          {loadError && (
+            <div
+              role="alert"
+              data-testid="companion-chat-load-error"
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-destructive text-xs"
+            >
+              {loadError}
+            </div>
+          )}
+
+          {loaded && chat.entries.length === 0 && !loadError && (
+            <p className="py-4 text-center text-muted-foreground text-xs">
+              No messages yet. Write below to continue this conversation.
+            </p>
+          )}
+
+          {chat.entries.map((entry) => {
+            if (entry.kind === "tool") {
+              return <FoldedToolCall key={entry.id} entry={entry} />;
+            }
+            if (entry.kind === "error") {
+              return (
+                <div
+                  key={entry.id}
+                  role="alert"
+                  className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
+                >
+                  {entry.message}
+                </div>
+              );
+            }
+            if (entry.role === "user") {
+              return (
+                <div
+                  key={entry.id}
+                  data-testid="companion-chat-user-message"
+                  className="ml-6 self-end rounded-xl bg-primary px-3 py-2 text-primary-foreground text-sm"
+                >
+                  <p className="whitespace-pre-wrap break-words">{entry.text}</p>
+                </div>
+              );
+            }
+            return (
+              <div
+                key={entry.id}
+                data-testid="companion-chat-assistant-message"
+                data-streaming={entry.streaming ? "true" : "false"}
+                className="mr-4 rounded-xl bg-muted/60 px-3 py-2 text-foreground"
+              >
+                <AgentAnswer body={entry.text} />
+                {entry.streaming && (
+                  <span
+                    aria-hidden="true"
+                    className="mt-1 inline-block h-3 w-1.5 animate-pulse rounded-xs bg-foreground/60 align-middle"
+                  />
+                )}
+              </div>
+            );
+          })}
+
+          {chat.pending !== null && (
+            <PendingApprovalLink pending={chat.pending} onOpen={handleOpenInCompanion} />
+          )}
+
+          {chat.runPhase === "failed" && chat.lastError && (
+            <div
+              role="alert"
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
+            >
+              {chat.lastError}
+            </div>
+          )}
+        </div>
+
+        {!atBottom && (
+          <div className="flex shrink-0 justify-center border-border/60 border-t bg-background px-3 py-1">
             <Button
               type="button"
-              size="sm"
               variant="outline"
-              className="h-6 shrink-0 px-2 text-xs"
-              disabled={sending}
-              onClick={() => void dispatchSend()}
+              size="sm"
+              className="h-7 gap-1 text-xs"
+              onClick={scrollToBottom}
+              data-testid="companion-chat-scroll-bottom"
             >
-              Retry
+              <ArrowDown className="size-3.5" aria-hidden />
+              Jump to latest
             </Button>
           </div>
         )}
 
-        <div className="flex items-end gap-2">
-          <textarea
-            aria-label="Message"
-            data-testid="companion-chat-input"
-            value={draft}
-            onChange={(event) => handleDraftChange(event.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Write a message…"
-            rows={2}
-            className="max-h-40 min-h-[2.5rem] flex-1 resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          />
-          <div className="flex shrink-0 flex-col gap-1">
-            {isRunning && (
+        {/* Composer footer */}
+        <footer className="flex shrink-0 flex-col gap-2 border-border border-t px-3 py-2.5">
+          {sendError && (
+            <div
+              role="alert"
+              data-testid="companion-chat-send-error"
+              className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs"
+            >
+              <span className="min-w-0 flex-1 break-words">{sendError}</span>
               <Button
                 type="button"
+                size="sm"
                 variant="outline"
+                className="h-6 shrink-0 px-2 text-xs"
+                disabled={sending}
+                onClick={() => void dispatchSend()}
+              >
+                Retry
+              </Button>
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
+            <textarea
+              ref={inputRef}
+              aria-label="Message"
+              data-testid="companion-chat-input"
+              value={draft}
+              onChange={(event) => handleDraftChange(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Write a message…"
+              rows={2}
+              className="max-h-40 min-h-[2.5rem] flex-1 resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+            <div className="flex shrink-0 flex-col gap-1">
+              {isRunning && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1 px-2.5 text-xs"
+                  disabled={stopping}
+                  onClick={() => void handleStop()}
+                  data-testid="companion-chat-stop"
+                >
+                  <Square className="size-3 fill-current" aria-hidden />
+                  Stop
+                </Button>
+              )}
+              <Button
+                type="button"
                 size="sm"
                 className="h-8 gap-1 px-2.5 text-xs"
-                disabled={stopping}
-                onClick={() => void handleStop()}
-                data-testid="companion-chat-stop"
+                disabled={sending || draft.trim().length === 0}
+                onClick={() => void dispatchSend()}
+                data-testid="companion-chat-send"
               >
-                <Square className="size-3 fill-current" aria-hidden />
-                Stop
+                {sending ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <Send className="size-3.5" aria-hidden />
+                )}
+                Send
               </Button>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              className="h-8 gap-1 px-2.5 text-xs"
-              disabled={sending || draft.trim().length === 0}
-              onClick={() => void dispatchSend()}
-              data-testid="companion-chat-send"
-            >
-              {sending ? (
-                <Loader2 className="size-3.5 animate-spin" aria-hidden />
-              ) : (
-                <Send className="size-3.5" aria-hidden />
-              )}
-              Send
-            </Button>
+            </div>
           </div>
-        </div>
-      </footer>
-    </section>
-  );
-}
+        </footer>
+      </section>
+    );
+  },
+);

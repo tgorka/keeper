@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
-import { CompanionChat, DEFAULT_CHAT_AUDIENCE } from "./companion-chat";
-import { clearChatDraft, clearPendingSend } from "./draft-storage";
+import { CompanionChat, type CompanionChatHandle, DEFAULT_CHAT_AUDIENCE } from "./companion-chat";
+import { clearAppliedHandovers, clearChatDraft, clearPendingSend } from "./draft-storage";
 
 // Node 25+ defines a global `localStorage` without `--localstorage-file` that shadows jsdom's.
 const jsdomWindow = (globalThis as { jsdom?: { window: Window } }).jsdom?.window;
@@ -74,12 +75,14 @@ describe("CompanionChat (story 2.4)", () => {
     mockCompanionOpen.mockClear();
     clearChatDraft("t-chat");
     clearPendingSend("t-chat");
+    clearAppliedHandovers("t-chat");
   });
 
   afterEach(() => {
     cleanup();
     clearChatDraft("t-chat");
     clearPendingSend("t-chat");
+    clearAppliedHandovers("t-chat");
   });
 
   it("streams text deltas, folds tool calls to a line, shows audience and supports stop", async () => {
@@ -153,7 +156,7 @@ describe("CompanionChat (story 2.4)", () => {
       );
     });
 
-    // Deliver streaming text delta over long poll.
+    // Deliver streaming whole-message updates over long poll.
     poll1.resolve(
       snapshotVm({
         reset: false,
@@ -163,11 +166,12 @@ describe("CompanionChat (story 2.4)", () => {
           {
             sequence: 11,
             delta: {
-              kind: "text_delta",
-              messageId: "a1",
-              offset: 0,
-              chunk: "First paragraph of the answer.",
-              done: false,
+              kind: "message_updated",
+              id: "a1",
+              role: "assistant",
+              text: "First paragraph of the answer.",
+              streaming: true,
+              atMs: 110,
             },
           },
         ],
@@ -191,11 +195,12 @@ describe("CompanionChat (story 2.4)", () => {
           {
             sequence: 12,
             delta: {
-              kind: "text_delta",
-              messageId: "a1",
-              offset: 30,
-              chunk: " Second sentence.",
-              done: true,
+              kind: "message_updated",
+              id: "a1",
+              role: "assistant",
+              text: "First paragraph of the answer. Second sentence.",
+              streaming: false,
+              atMs: 110,
             },
           },
         ],
@@ -378,5 +383,218 @@ describe("CompanionChat (story 2.4)", () => {
     expect(sentInputs[1]?.commandId).toBe(sentInputs[0]?.commandId);
     expect(sentInputs[1]?.messageId).toBe(sentInputs[0]?.messageId);
     expect(sentInputs[1]?.text).toBe("Survives restart");
+  });
+
+  it("clears only what was sent and keeps text typed while a send is in flight", async () => {
+    const send1 = deferred<{ commandId: string; messageId: string; sequence: number }>();
+    const send2 = deferred<{ commandId: string; messageId: string; sequence: number }>();
+    let sendCount = 0;
+
+    mockCall.mockImplementation((op: string, input: Record<string, unknown>) => {
+      if (op === "companion.transcript" && input.afterSequence === undefined) {
+        return Promise.resolve(snapshotVm());
+      }
+      if (op === "companion.transcript") return new Promise(() => {});
+      if (op === "companion.send") {
+        sendCount += 1;
+        return sendCount === 1 ? send1.promise : send2.promise;
+      }
+      return Promise.reject(new Error(`unexpected ${op}`));
+    });
+
+    render(<CompanionChat threadId="t-chat" />);
+    const input = await screen.findByTestId("companion-chat-input");
+
+    // Case 1: user appends text after the sent message while it is in flight.
+    fireEvent.change(input, { target: { value: "First message" } });
+    fireEvent.click(screen.getByTestId("companion-chat-send"));
+    fireEvent.change(input, { target: { value: "First message\nSecond thought" } });
+
+    send1.resolve({ commandId: "c1", messageId: "c1", sequence: 20 });
+    await waitFor(() => {
+      expect(input).toHaveValue("Second thought");
+    });
+
+    // Case 2: user replaces the draft completely while a send is in flight.
+    fireEvent.click(screen.getByTestId("companion-chat-send"));
+    fireEvent.change(input, { target: { value: "Completely new draft" } });
+
+    send2.resolve({ commandId: "c2", messageId: "c2", sequence: 21 });
+    await waitFor(() => {
+      expect(screen.getByTestId("companion-chat-send")).not.toBeDisabled();
+    });
+    expect(input).toHaveValue("Completely new draft");
+  });
+
+  it("puts initialDraft below a saved draft once and never twice for the same hand-over", async () => {
+    mockCall.mockImplementation((op: string, input: Record<string, unknown>) => {
+      if (op === "companion.transcript" && input.afterSequence === undefined) {
+        return Promise.resolve(snapshotVm());
+      }
+      return new Promise(() => {});
+    });
+
+    // Pre-existing saved draft on this thread.
+    window.localStorage.setItem("keeper:companion-chat-draft:t-chat", "Saved thought");
+
+    const view = render(
+      <CompanionChat threadId="t-chat" initialDraft="Comment from line 4: clarify berth width" />,
+    );
+    const input = await screen.findByTestId("companion-chat-input");
+    expect(input).toHaveValue("Saved thought\n\nComment from line 4: clarify berth width");
+
+    // Re-rendering or remounting with the same hand-over never appends it twice.
+    view.rerender(
+      <CompanionChat threadId="t-chat" initialDraft="Comment from line 4: clarify berth width" />,
+    );
+    expect(input).toHaveValue("Saved thought\n\nComment from line 4: clarify berth width");
+
+    view.unmount();
+    render(
+      <CompanionChat threadId="t-chat" initialDraft="Comment from line 4: clarify berth width" />,
+    );
+    expect(await screen.findByTestId("companion-chat-input")).toHaveValue(
+      "Saved thought\n\nComment from line 4: clarify berth width",
+    );
+  });
+
+  it("lets a host (story 1.5) hand text to an already-mounted chat via draftHandover prop or ref handle", async () => {
+    mockCall.mockImplementation((op: string, input: Record<string, unknown>) => {
+      if (op === "companion.transcript" && input.afterSequence === undefined) {
+        return Promise.resolve(snapshotVm());
+      }
+      return new Promise(() => {});
+    });
+
+    const chatRef = createRef<CompanionChatHandle>();
+    const view = render(<CompanionChat ref={chatRef} threadId="t-chat" />);
+    const input = await screen.findByTestId("companion-chat-input");
+
+    fireEvent.change(input, { target: { value: "Draft in progress" } });
+
+    // 1. Prop-based hand-over places text below the current draft once per id.
+    view.rerender(
+      <CompanionChat
+        ref={chatRef}
+        threadId="t-chat"
+        draftHandover={{ id: "ho-1", text: "From file comment #1" }}
+      />,
+    );
+    expect(input).toHaveValue("Draft in progress\n\nFrom file comment #1");
+
+    // Same id again on rerender is ignored.
+    view.rerender(
+      <CompanionChat
+        ref={chatRef}
+        threadId="t-chat"
+        draftHandover={{ id: "ho-1", text: "From file comment #1" }}
+      />,
+    );
+    expect(input).toHaveValue("Draft in progress\n\nFrom file comment #1");
+
+    // 2. Imperative ref hand-over also places text below and deduplicates by handoverId.
+    act(() => {
+      chatRef.current?.handOverDraft("From imperative comment #2", "ho-2");
+      chatRef.current?.handOverDraft("From imperative comment #2", "ho-2");
+    });
+    expect(input).toHaveValue(
+      "Draft in progress\n\nFrom file comment #1\n\nFrom imperative comment #2",
+    );
+  });
+
+  it("auto-follows newest streamed text at the bottom, stays put when scrolled up, and jumps back down", async () => {
+    const poll1 = deferred<CompanionTranscriptVm>();
+    const poll2 = deferred<CompanionTranscriptVm>();
+    let calls = 0;
+
+    mockCall.mockImplementation((op: string) => {
+      if (op === "companion.transcript") {
+        calls += 1;
+        if (calls === 1) return Promise.resolve(snapshotVm({ runPhase: "running" }));
+        if (calls === 2) return poll1.promise;
+        if (calls === 3) return poll2.promise;
+        return new Promise(() => {});
+      }
+      return Promise.resolve({});
+    });
+
+    render(<CompanionChat threadId="t-chat" />);
+    const timeline = await screen.findByTestId("companion-chat-timeline");
+
+    // Simulate a scrollable timeline container.
+    let scrollHeight = 500;
+    Object.defineProperty(timeline, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    timeline.scrollTop = 300; // at bottom (500 - 300 - 200 === 0)
+
+    // New streamed message arrives while at bottom -> follows to the new scrollHeight.
+    scrollHeight = 800;
+    poll1.resolve(
+      snapshotVm({
+        reset: false,
+        sequence: 11,
+        runPhase: "running",
+        events: [
+          {
+            sequence: 11,
+            delta: {
+              kind: "message_updated",
+              id: "a-scroll",
+              role: "assistant",
+              text: "First streamed paragraph.",
+              streaming: true,
+              atMs: 100,
+            },
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("First streamed paragraph.")).toBeInTheDocument();
+    });
+    expect(timeline.scrollTop).toBe(800);
+    expect(screen.queryByTestId("companion-chat-scroll-bottom")).toBeNull();
+
+    // User scrolls up away from the bottom.
+    timeline.scrollTop = 120;
+    fireEvent.scroll(timeline);
+    expect(screen.getByTestId("companion-chat-scroll-bottom")).toBeInTheDocument();
+
+    // More streamed text arrives -> scrollTop stays where the user left it.
+    scrollHeight = 1200;
+    poll2.resolve(
+      snapshotVm({
+        reset: false,
+        sequence: 12,
+        runPhase: "completed",
+        events: [
+          {
+            sequence: 12,
+            delta: {
+              kind: "message_updated",
+              id: "a-scroll",
+              role: "assistant",
+              text: "First streamed paragraph. More text arrived.",
+              streaming: false,
+              atMs: 200,
+            },
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("First streamed paragraph. More text arrived.")).toBeInTheDocument();
+    });
+    expect(timeline.scrollTop).toBe(120);
+
+    // Clicking the jump-to-latest button scrolls back to the bottom and hides itself.
+    fireEvent.click(screen.getByTestId("companion-chat-scroll-bottom"));
+    expect(timeline.scrollTop).toBe(1200);
+    expect(screen.queryByTestId("companion-chat-scroll-bottom")).toBeNull();
   });
 });

@@ -70,6 +70,12 @@ export const PENDING_APPROVAL_EVENT = "companion.pending_approval";
 /** Name of the AG-UI `CUSTOM` event carrying a non-fatal error item. */
 export const ERROR_ITEM_EVENT = "companion.error_item";
 
+/**
+ * Name of the AG-UI `CUSTOM` event replacing an existing message's full text
+ * (e.g. when redaction masks a split secret or T3 corrects earlier wording).
+ */
+export const MESSAGE_REPLACE_EVENT = "companion.message_replace";
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -475,6 +481,39 @@ export function reduceAgUiEvent(state: ChatViewState, event: AgUiEvent): ChatVie
           lastError: message,
           entries: [...state.entries, { kind: "error", id, message }],
         };
+      }
+      if (event.name === MESSAGE_REPLACE_EVENT && isRecord(event.value)) {
+        const messageId = typeof event.value.messageId === "string" ? event.value.messageId : "";
+        const text = typeof event.value.text === "string" ? event.value.text : "";
+        const role: "user" | "assistant" = event.value.role === "user" ? "user" : "assistant";
+        const streaming = event.value.streaming === true;
+        if (messageId.length === 0) return state;
+        const idx = state.entries.findIndex(
+          (entry) => entry.kind === "message" && entry.id === messageId,
+        );
+        if (idx === -1) {
+          return {
+            ...state,
+            entries: [
+              ...state.entries,
+              {
+                kind: "message",
+                id: messageId,
+                role,
+                text,
+                streaming,
+                inherited: false,
+                attachments: [],
+              },
+            ],
+          };
+        }
+        const next = [...state.entries];
+        const current = next[idx];
+        if (current?.kind === "message") {
+          next[idx] = { ...current, text, streaming };
+        }
+        return { ...state, entries: next };
       }
       return state;
     }

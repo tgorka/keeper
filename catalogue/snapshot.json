@@ -5930,36 +5930,6 @@
               },
               {
                 "properties": {
-                  "chunk": {
-                    "type": "string"
-                  },
-                  "done": {
-                    "type": "boolean"
-                  },
-                  "kind": {
-                    "const": "text_delta",
-                    "type": "string"
-                  },
-                  "messageId": {
-                    "type": "string"
-                  },
-                  "offset": {
-                    "format": "uint64",
-                    "minimum": 0,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "messageId",
-                  "offset",
-                  "chunk",
-                  "done"
-                ],
-                "type": "object"
-              },
-              {
-                "properties": {
                   "kind": {
                     "const": "tool_call_updated",
                     "type": "string"

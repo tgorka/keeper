@@ -44,27 +44,42 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_BUFFERED_EVENTS: usize = 512;
 
 /// Active per-thread live streams, owned by [`Companion`].
-#[derive(Default)]
 pub struct Slot {
     streams: Mutex<HashMap<String, Arc<ThreadStream>>>,
+    idle_timeout: Mutex<Duration>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            streams: Mutex::new(HashMap::new()),
+            idle_timeout: Mutex::new(IDLE_TIMEOUT),
+        }
+    }
 }
 
 impl Slot {
+    #[cfg(test)]
+    pub(crate) fn set_idle_timeout(&self, timeout: Duration) {
+        *lock(&self.idle_timeout) = timeout;
+    }
+
     fn get_or_start(
         &self,
         thread_id: &str,
         server: &Arc<dyn CompanionServer>,
-    ) -> Arc<ThreadStream> {
+    ) -> (Arc<ThreadStream>, bool) {
+        let idle_timeout = *lock(&self.idle_timeout);
         let mut map = lock(&self.streams);
         if let Some(existing) = map.get(thread_id) {
             if !existing.is_ended() {
                 existing.touch();
-                return Arc::clone(existing);
+                return (Arc::clone(existing), false);
             }
         }
-        let stream = ThreadStream::spawn(thread_id.to_owned(), Arc::clone(server));
+        let stream = ThreadStream::spawn(thread_id.to_owned(), Arc::clone(server), idle_timeout);
         map.insert(thread_id.to_owned(), Arc::clone(&stream));
-        stream
+        (stream, true)
     }
 
     fn remove_if_same(&self, thread_id: &str, stream: &Arc<ThreadStream>) {
@@ -94,8 +109,10 @@ struct StreamState {
     snapshot: Option<ThreadSnapshot>,
     /// Sequence of the most recent full snapshot applied.
     snapshot_at_seq: u64,
-    /// Highest sequence seen across snapshot and deltas.
+    /// Highest sequence seen across snapshot, deltas and live transitions.
     sequence: u64,
+    /// Sequence at which `live` most recently changed (`false <-> true`).
+    live_changed_at: u64,
     /// Highest sequence dropped from `events` due to buffer bound.
     dropped_before: u64,
     events: VecDeque<(u64, ThreadDelta)>,
@@ -109,15 +126,21 @@ struct ThreadStream {
     state: Mutex<StreamState>,
     moved: watch::Sender<u64>,
     task: Mutex<Option<JoinHandle<()>>>,
+    idle_timeout: Duration,
 }
 
 impl ThreadStream {
-    fn spawn(thread_id: String, server: Arc<dyn CompanionServer>) -> Arc<Self> {
+    fn spawn(
+        thread_id: String,
+        server: Arc<dyn CompanionServer>,
+        idle_timeout: Duration,
+    ) -> Arc<Self> {
         let stream = Arc::new(Self {
             state: Mutex::new(StreamState {
                 snapshot: None,
                 snapshot_at_seq: 0,
                 sequence: 0,
+                live_changed_at: 0,
                 dropped_before: 0,
                 events: VecDeque::new(),
                 live: false,
@@ -127,6 +150,7 @@ impl ThreadStream {
             }),
             moved: watch::Sender::new(0),
             task: Mutex::new(None),
+            idle_timeout,
         });
         let runner = Arc::clone(&stream);
         let handle = tokio::spawn(async move {
@@ -163,7 +187,7 @@ impl ThreadStream {
         loop {
             let remaining = {
                 let last = lock(&self.state).last_polled;
-                IDLE_TIMEOUT.saturating_sub(last.elapsed())
+                self.idle_timeout.saturating_sub(last.elapsed())
             };
             if remaining.is_zero() {
                 break;
@@ -171,7 +195,7 @@ impl ThreadStream {
             match tokio::time::timeout(remaining, upstream.next()).await {
                 Err(_) => {
                     // Check again in case another caller polled just before timeout.
-                    if lock(&self.state).last_polled.elapsed() >= IDLE_TIMEOUT {
+                    if lock(&self.state).last_polled.elapsed() >= self.idle_timeout {
                         break;
                     }
                 }
@@ -200,9 +224,13 @@ impl ThreadStream {
         let mut state = lock(&self.state);
         match event {
             ThreadWatchEvent::Snapshot(snapshot) => {
-                let seq = snapshot.sequence;
-                state.sequence = state.sequence.max(seq);
-                state.snapshot_at_seq = state.sequence;
+                let seq = if state.snapshot.is_some() {
+                    snapshot.sequence.max(state.sequence.saturating_add(1))
+                } else {
+                    state.sequence.max(snapshot.sequence)
+                };
+                state.sequence = seq;
+                state.snapshot_at_seq = seq;
                 state.events.clear();
                 state.dropped_before = 0;
                 state.fatal = None;
@@ -229,12 +257,28 @@ impl ThreadStream {
                 state.events.push_back((seq, delta));
             }
             ThreadWatchEvent::Live { sequence } => {
-                state.sequence = state.sequence.max(sequence);
+                let changed = !state.live;
                 state.live = true;
                 state.fatal = None;
+                if changed {
+                    let seq = if sequence > state.sequence {
+                        sequence
+                    } else {
+                        state.sequence.saturating_add(1)
+                    };
+                    state.sequence = seq;
+                    state.live_changed_at = seq;
+                } else {
+                    state.sequence = state.sequence.max(sequence);
+                }
             }
             ThreadWatchEvent::Lost(error) => {
+                let changed = state.live;
                 state.live = false;
+                if changed {
+                    state.sequence = state.sequence.saturating_add(1);
+                    state.live_changed_at = state.sequence;
+                }
                 let fatal = error.ends_watch()
                     || matches!(
                         error,
@@ -366,24 +410,33 @@ fn apply_delta(snapshot: &mut ThreadSnapshot, delta: &ThreadDelta) {
     }
 }
 
-/// Apply a UTF-8 safe text delta at `offset` (character offset or byte length).
+/// Apply a text delta at a UTF-16 code-unit `offset` (matching JavaScript's
+/// `string.length` emitted by T3's `ThreadStream.ts`).
+///
+/// Counts UTF-16 code units only; an offset past the end or inside a surrogate
+/// pair never drops any character standing before it.
 fn append_delta(text: &mut String, offset: usize, chunk: &str) {
     if chunk.is_empty() {
         return;
     }
-    if offset == text.len() {
-        text.push_str(chunk);
-        return;
+    let mut utf16 = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16 == offset {
+            text.truncate(byte_idx);
+            text.push_str(chunk);
+            return;
+        }
+        let ch_u16 = ch.len_utf16();
+        if offset < utf16 + ch_u16 {
+            // Offset lands inside a surrogate pair: keep the full scalar (and
+            // everything before it) intact, then append the incoming chunk.
+            text.truncate(byte_idx + ch.len_utf8());
+            text.push_str(chunk);
+            return;
+        }
+        utf16 += ch_u16;
     }
-    if offset < text.len() && text.is_char_boundary(offset) {
-        text.truncate(offset);
-        text.push_str(chunk);
-        return;
-    }
-    // Fallback: interpret offset as UTF-16/char index if smaller than char count.
-    if let Some((byte_idx, _)) = text.char_indices().nth(offset) {
-        text.truncate(byte_idx);
-    }
+    // Offset is at or past the end of `text`: never drop what stands before it.
     text.push_str(chunk);
 }
 
@@ -400,13 +453,16 @@ pub async fn transcript(
         });
     }
     let server = Arc::clone(companion.server().map_err(Fault::Unavailable)?);
-    let stream = companion
+    let (stream, started_new) = companion
         .transcripts()
         .get_or_start(&input.thread_id, &server);
     let mut rx = stream.moved.subscribe();
 
-    match input.after_sequence {
-        None => {
+    // A caller that opened a brand-new stream (e.g. after the previous stream
+    // ended on idle timeout) must receive a fresh snapshot (`reset: true`)
+    // because the old stream's sequence numbers no longer apply.
+    match (input.after_sequence, started_new) {
+        (None, _) | (Some(_), true) => {
             let until = tokio::time::Instant::now() + OPEN_WAIT;
             loop {
                 stream.touch();
@@ -428,7 +484,7 @@ pub async fn transcript(
                 }
             }
         }
-        Some(after) => {
+        (Some(after), false) => {
             let until = tokio::time::Instant::now() + POLL_WAIT;
             loop {
                 stream.touch();
@@ -488,7 +544,7 @@ fn read_incremental(
         }
     }
     let snapshot = state.snapshot.as_ref()?;
-    if state.snapshot_at_seq > after || state.dropped_before > after {
+    if state.snapshot_at_seq > after || state.dropped_before > after || after > state.sequence {
         return Some(Ok(snapshot_vm(
             companion,
             snapshot,
@@ -496,16 +552,43 @@ fn read_incremental(
             state.live,
         )));
     }
-    let events: Vec<TranscriptEventVm> = state
-        .events
-        .iter()
-        .filter(|(seq, _)| *seq > after)
-        .map(|(seq, delta)| TranscriptEventVm {
-            sequence: *seq,
-            delta: delta_vm(companion, delta),
-        })
-        .collect();
-    if events.is_empty() {
+    // Coalesce message deltas since `after`: emit one `message_updated` per
+    // changed message at its last change's sequence, redacted over the whole
+    // current message text so split secrets can never leak.
+    let mut last_seq_by_msg: HashMap<&str, u64> = HashMap::new();
+    for (seq, delta) in &state.events {
+        if *seq <= after {
+            continue;
+        }
+        if let Some(id) = message_delta_id(delta) {
+            last_seq_by_msg.insert(id, *seq);
+        }
+    }
+    let mut events = Vec::new();
+    for (seq, delta) in &state.events {
+        if *seq <= after {
+            continue;
+        }
+        if let Some(id) = message_delta_id(delta) {
+            if last_seq_by_msg.get(id).copied() != Some(*seq) {
+                continue;
+            }
+            if let Some(vm) = current_message_delta_vm(companion, snapshot, id) {
+                events.push(TranscriptEventVm {
+                    sequence: *seq,
+                    delta: vm,
+                });
+            }
+            continue;
+        }
+        if let Some(vm) = non_message_delta_vm(companion, delta) {
+            events.push(TranscriptEventVm {
+                sequence: *seq,
+                delta: vm,
+            });
+        }
+    }
+    if events.is_empty() && state.live_changed_at <= after {
         return None;
     }
     Some(Ok(CompanionTranscriptVm {
@@ -521,6 +604,38 @@ fn read_incremental(
         items: Vec::new(),
         events,
     }))
+}
+
+fn message_delta_id(delta: &ThreadDelta) -> Option<&str> {
+    match delta {
+        ThreadDelta::MessageUpdated { id, .. } => Some(id.as_str()),
+        ThreadDelta::TextDelta { message_id, .. } => Some(message_id.as_str()),
+        _ => None,
+    }
+}
+
+fn current_message_delta_vm(
+    companion: &Companion,
+    snapshot: &ThreadSnapshot,
+    message_id: &str,
+) -> Option<TranscriptDeltaVm> {
+    snapshot.items.iter().find_map(|item| match item {
+        ThreadItem::Message {
+            id,
+            role,
+            text,
+            streaming,
+            at_ms,
+            ..
+        } if id == message_id => Some(TranscriptDeltaVm::MessageUpdated {
+            id: id.clone(),
+            role: role_vm(*role),
+            text: companion.clean(text),
+            streaming: *streaming,
+            at_ms: *at_ms,
+        }),
+        _ => None,
+    })
 }
 
 fn read_timeout_reply(
@@ -659,51 +774,28 @@ fn item_vm(companion: &Companion, item: &ThreadItem) -> TranscriptItemVm {
     }
 }
 
-fn delta_vm(companion: &Companion, delta: &ThreadDelta) -> TranscriptDeltaVm {
+fn non_message_delta_vm(companion: &Companion, delta: &ThreadDelta) -> Option<TranscriptDeltaVm> {
     match delta {
         ThreadDelta::RunState {
             run_id,
             phase,
             error,
-        } => TranscriptDeltaVm::RunState {
+        } => Some(TranscriptDeltaVm::RunState {
             run_id: run_id.clone(),
             phase: run_phase_vm(*phase),
             error: error.as_deref().map(|e| companion.clean(e)),
-        },
-        ThreadDelta::MessageUpdated {
-            id,
-            role,
-            text,
-            streaming,
-            at_ms,
-        } => TranscriptDeltaVm::MessageUpdated {
-            id: id.clone(),
-            role: role_vm(*role),
-            text: companion.clean(text),
-            streaming: *streaming,
-            at_ms: *at_ms,
-        },
-        ThreadDelta::TextDelta {
-            message_id,
-            offset,
-            chunk,
-            done,
-        } => TranscriptDeltaVm::TextDelta {
-            message_id: message_id.clone(),
-            offset: u64::try_from(*offset).unwrap_or(u64::MAX),
-            chunk: companion.clean(chunk),
-            done: *done,
-        },
-        ThreadDelta::ToolCallUpdated(tool) => TranscriptDeltaVm::ToolCallUpdated {
+        }),
+        ThreadDelta::ToolCallUpdated(tool) => Some(TranscriptDeltaVm::ToolCallUpdated {
             tool: tool_vm(companion, tool),
-        },
-        ThreadDelta::PendingApproval(pending) => TranscriptDeltaVm::PendingApproval {
+        }),
+        ThreadDelta::PendingApproval(pending) => Some(TranscriptDeltaVm::PendingApproval {
             pending: pending.as_ref().map(|p| pending_vm(companion, p)),
-        },
-        ThreadDelta::Error { id, message, at_ms } => TranscriptDeltaVm::Error {
+        }),
+        ThreadDelta::Error { id, message, at_ms } => Some(TranscriptDeltaVm::Error {
             id: id.clone(),
             message: companion.clean(message),
             at_ms: *at_ms,
-        },
+        }),
+        ThreadDelta::MessageUpdated { .. } | ThreadDelta::TextDelta { .. } => None,
     }
 }

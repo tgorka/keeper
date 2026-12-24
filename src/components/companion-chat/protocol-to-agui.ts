@@ -10,7 +10,7 @@ import { type Event as AgUiEvent, EventType, type Message } from "@ag-ui/core";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import type { TranscriptDeltaVm } from "@/lib/ipc/gen/TranscriptDeltaVm";
 import type { TranscriptItemVm } from "@/lib/ipc/gen/TranscriptItemVm";
-import { ERROR_ITEM_EVENT, PENDING_APPROVAL_EVENT } from "./agui-reducer";
+import { ERROR_ITEM_EVENT, MESSAGE_REPLACE_EVENT, PENDING_APPROVAL_EVENT } from "./agui-reducer";
 
 function messagesFromItems(items: readonly TranscriptItemVm[]): Message[] {
   const messages: Message[] = [];
@@ -229,7 +229,24 @@ export class Protocol2ToAgUiAdapter {
             });
           }
           this.seenText.set(delta.id, delta.text);
+        } else if (delta.text === prev) {
+          if (delta.streaming && !this.openMessages.has(delta.id)) {
+            out.push({
+              type: EventType.TEXT_MESSAGE_START,
+              messageId: delta.id,
+              role,
+            });
+            this.openMessages.add(delta.id);
+          }
         } else if (delta.text.startsWith(prev) && delta.text.length > prev.length) {
+          if (delta.streaming && !this.openMessages.has(delta.id)) {
+            out.push({
+              type: EventType.TEXT_MESSAGE_START,
+              messageId: delta.id,
+              role,
+            });
+            this.openMessages.add(delta.id);
+          }
           const suffix = delta.text.slice(prev.length);
           out.push({
             type: EventType.TEXT_MESSAGE_CONTENT,
@@ -237,6 +254,25 @@ export class Protocol2ToAgUiAdapter {
             delta: suffix,
           });
           this.seenText.set(delta.id, delta.text);
+        } else {
+          // Redaction or server-side correction changed earlier text: replace
+          // the whole message text instead of freezing on the old prefix.
+          out.push({
+            type: EventType.CUSTOM,
+            name: MESSAGE_REPLACE_EVENT,
+            value: {
+              messageId: delta.id,
+              role,
+              text: delta.text,
+              streaming: delta.streaming,
+            },
+          });
+          this.seenText.set(delta.id, delta.text);
+          if (delta.streaming) {
+            this.openMessages.add(delta.id);
+          } else {
+            this.openMessages.delete(delta.id);
+          }
         }
         if (!delta.streaming && this.openMessages.has(delta.id)) {
           out.push({
@@ -244,43 +280,6 @@ export class Protocol2ToAgUiAdapter {
             messageId: delta.id,
           });
           this.openMessages.delete(delta.id);
-        }
-        break;
-      }
-
-      case "text_delta": {
-        const prev = this.seenText.get(delta.messageId);
-        if (prev === undefined) {
-          out.push({
-            type: EventType.TEXT_MESSAGE_START,
-            messageId: delta.messageId,
-            role: "assistant",
-          });
-          this.openMessages.add(delta.messageId);
-          this.seenText.set(delta.messageId, "");
-        }
-        if (delta.chunk.length > 0) {
-          const current = this.seenText.get(delta.messageId) ?? "";
-          // Avoid duplicating overlapping bytes if a delta repeats part of the prefix.
-          const append =
-            delta.offset < current.length
-              ? delta.chunk.slice(Math.max(0, current.length - delta.offset))
-              : delta.chunk;
-          if (append.length > 0) {
-            out.push({
-              type: EventType.TEXT_MESSAGE_CONTENT,
-              messageId: delta.messageId,
-              delta: append,
-            });
-            this.seenText.set(delta.messageId, current + append);
-          }
-        }
-        if (delta.done && this.openMessages.has(delta.messageId)) {
-          out.push({
-            type: EventType.TEXT_MESSAGE_END,
-            messageId: delta.messageId,
-          });
-          this.openMessages.delete(delta.messageId);
         }
         break;
       }

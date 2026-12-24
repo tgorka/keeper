@@ -102,7 +102,7 @@ describe("Protocol2ToAgUiAdapter + reduceAgUiEvents (CV/AD-4, C2-REQ-11)", () =>
     });
   });
 
-  it("streams incremental text_delta chunks into TEXT_MESSAGE_START/CONTENT/END", () => {
+  it("streams incremental message_updated events into TEXT_MESSAGE_START/CONTENT/END", () => {
     const adapter = new Protocol2ToAgUiAdapter();
     let state = reduceAgUiEvents(
       INITIAL_CHAT_STATE,
@@ -117,11 +117,12 @@ describe("Protocol2ToAgUiAdapter + reduceAgUiEvents (CV/AD-4, C2-REQ-11)", () =>
           {
             sequence: 2,
             delta: {
-              kind: "text_delta",
-              messageId: "m-stream",
-              offset: 0,
-              chunk: "Hello ",
-              done: false,
+              kind: "message_updated",
+              id: "m-stream",
+              role: "assistant",
+              text: "Hello ",
+              streaming: true,
+              atMs: 10,
             },
           },
         ],
@@ -148,11 +149,12 @@ describe("Protocol2ToAgUiAdapter + reduceAgUiEvents (CV/AD-4, C2-REQ-11)", () =>
           {
             sequence: 3,
             delta: {
-              kind: "text_delta",
-              messageId: "m-stream",
-              offset: 6,
-              chunk: "world!",
-              done: true,
+              kind: "message_updated",
+              id: "m-stream",
+              role: "assistant",
+              text: "Hello world!",
+              streaming: false,
+              atMs: 10,
             },
           },
           {
@@ -230,6 +232,96 @@ describe("Protocol2ToAgUiAdapter + reduceAgUiEvents (CV/AD-4, C2-REQ-11)", () =>
     expect(state.entries[0]).toMatchObject({
       kind: "message",
       text: "Part 1. Part 2.",
+      streaming: false,
+    });
+  });
+
+  it("replaces message text when message_updated does not begin with previous text (redaction or correction)", () => {
+    const adapter = new Protocol2ToAgUiAdapter();
+    let state = reduceAgUiEvents(
+      INITIAL_CHAT_STATE,
+      adapter.adapt(baseVm({ reset: true, sequence: 1, runPhase: "running" })),
+    );
+
+    state = reduceAgUiEvents(
+      state,
+      adapter.adapt(
+        baseVm({
+          sequence: 2,
+          runPhase: "running",
+          events: [
+            {
+              sequence: 2,
+              delta: {
+                kind: "message_updated",
+                id: "m-redact",
+                role: "assistant",
+                text: "Token is sk-part1",
+                streaming: true,
+                atMs: 10,
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    expect(state.entries[0]).toMatchObject({ kind: "message", text: "Token is sk-part1" });
+
+    // Redaction replaces the token; text no longer starts with previous string.
+    state = reduceAgUiEvents(
+      state,
+      adapter.adapt(
+        baseVm({
+          sequence: 3,
+          runPhase: "running",
+          events: [
+            {
+              sequence: 3,
+              delta: {
+                kind: "message_updated",
+                id: "m-redact",
+                role: "assistant",
+                text: "Token is [REDACTED]",
+                streaming: true,
+                atMs: 20,
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    expect(state.entries[0]).toMatchObject({
+      kind: "message",
+      text: "Token is [REDACTED]",
+      streaming: true,
+    });
+
+    // Subsequent streaming continues after replacement.
+    state = reduceAgUiEvents(
+      state,
+      adapter.adapt(
+        baseVm({
+          sequence: 4,
+          runPhase: "completed",
+          events: [
+            {
+              sequence: 4,
+              delta: {
+                kind: "message_updated",
+                id: "m-redact",
+                role: "assistant",
+                text: "Token is [REDACTED] — rotated.",
+                streaming: false,
+                atMs: 30,
+              },
+            },
+          ],
+        }),
+      ),
+    );
+    expect(state.entries[0]).toMatchObject({
+      kind: "message",
+      text: "Token is [REDACTED] — rotated.",
       streaming: false,
     });
   });

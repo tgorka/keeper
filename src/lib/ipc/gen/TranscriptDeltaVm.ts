@@ -7,4 +7,4 @@ import type { TranscriptRoleVm } from "./TranscriptRoleVm";
 /**
  * One incremental update on a live conversation. Every text has passed the redactor.
  */
-export type TranscriptDeltaVm = { "kind": "run_state", runId: string, phase: RunPhaseVm, error: string | null, } | { "kind": "message_updated", id: string, role: TranscriptRoleVm, text: string, streaming: boolean, atMs: number, } | { "kind": "text_delta", messageId: string, offset: number, chunk: string, done: boolean, } | { "kind": "tool_call_updated", tool: ToolCallVm, } | { "kind": "pending_approval", pending: PendingApprovalVm | null, } | { "kind": "error", id: string, message: string, atMs: number, };
+export type TranscriptDeltaVm = { "kind": "run_state", runId: string, phase: RunPhaseVm, error: string | null, } | { "kind": "message_updated", id: string, role: TranscriptRoleVm, text: string, streaming: boolean, atMs: number, } | { "kind": "tool_call_updated", tool: ToolCallVm, } | { "kind": "pending_approval", pending: PendingApprovalVm | null, } | { "kind": "error", id: string, message: string, atMs: number, };

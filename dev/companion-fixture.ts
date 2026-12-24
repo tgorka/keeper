@@ -305,27 +305,7 @@ export function companionFake(scene: string, now = Date.now()) {
     stream.sequence += 1;
     const seq = stream.sequence;
     stream.events.push({ sequence: seq, delta });
-    if (delta.kind === "text_delta") {
-      const existing = stream.items.find(
-        (item): item is Extract<TranscriptItemVm, { kind: "message" }> =>
-          item.kind === "message" && item.id === delta.messageId,
-      );
-      if (existing) {
-        existing.text += delta.chunk;
-        existing.streaming = !delta.done;
-      } else {
-        stream.items.push({
-          kind: "message",
-          id: delta.messageId,
-          role: "assistant",
-          text: delta.chunk,
-          streaming: !delta.done,
-          atMs: Date.now(),
-          inherited: false,
-          attachments: [],
-        });
-      }
-    } else if (delta.kind === "message_updated") {
+    if (delta.kind === "message_updated") {
       const existing = stream.items.find(
         (item): item is Extract<TranscriptItemVm, { kind: "message" }> =>
           item.kind === "message" && item.id === delta.id,
@@ -392,7 +372,8 @@ export function companionFake(scene: string, now = Date.now()) {
         atMs: Date.now(),
       },
     });
-    let offset = 0;
+    let accumulated = "";
+    const startedAtMs = Date.now();
     const stepMs = 450;
     const tTool = setTimeout(() => {
       stream.timers.delete(tTool);
@@ -411,17 +392,18 @@ export function companionFake(scene: string, now = Date.now()) {
 
     chunks.forEach((chunk, index) => {
       const isLast = index === chunks.length - 1;
-      const chunkOffset = offset;
-      offset += chunk.length;
+      accumulated += chunk;
+      const wholeText = accumulated;
       const timer = setTimeout(
         () => {
           stream.timers.delete(timer);
           pushStreamEvent(stream, {
-            kind: "text_delta",
-            messageId,
-            offset: chunkOffset,
-            chunk,
-            done: isLast,
+            kind: "message_updated",
+            id: messageId,
+            role: "assistant",
+            text: wholeText,
+            streaming: !isLast,
+            atMs: startedAtMs,
           });
           if (isLast) {
             pushStreamEvent(stream, {
@@ -750,9 +732,10 @@ export function companionFake(scene: string, now = Date.now()) {
           scheduleReply(
             stream,
             [
-              "Checking the latest north pier berth layout.\n\n",
-              "1. Berths 1–4 widened to **4.2 m** to clear the ferry fenders.\n",
-              "2. Utility hookups shifted to the east wall.\n\n",
+              "Sprawdzam układ nabrzeża północnego — zażółć ",
+              "gęślą jaźń 🚢\n\n",
+              "1. Stanowiska 1–4 poszerzono do **4,2 m** (berths widened for ferry fenders).\n",
+              "2. Przyłącza przeniesiono na ścianę wschodnią.\n\n",
               "See [berth schedule](https://harbor.example/berths) for the full table.",
             ],
             "run-berths-demo",

@@ -9,6 +9,8 @@
 
 const DRAFT_PREFIX = "keeper:companion-chat-draft:";
 const PENDING_PREFIX = "keeper:companion-chat-pending:";
+const HANDOVER_PREFIX = "keeper:companion-chat-handover:";
+const MAX_APPLIED_HANDOVERS = 32;
 
 export interface PendingSend {
   text: string;
@@ -112,6 +114,65 @@ export function writePendingSend(threadId: string, pending: PendingSend): void {
 export function clearPendingSend(threadId: string): void {
   try {
     storage()?.removeItem(`${PENDING_PREFIX}${threadId}`);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/** Put handed-over text below any existing saved draft without dropping either. */
+export function mergeDraftText(existing: string, incoming: string): string {
+  if (incoming.trim().length === 0) return existing;
+  if (existing.trim().length === 0) return incoming;
+  return `${existing.trimEnd()}\n\n${incoming}`;
+}
+
+/**
+ * Clear only what was sent from the composer draft, preserving anything the
+ * person appended or rewrote while `companion.send` was in flight.
+ */
+export function clearSentFromDraft(current: string, sentRaw: string, sentTrimmed: string): string {
+  if (current === sentRaw || current.trim() === sentTrimmed) {
+    return "";
+  }
+  if (sentRaw.length > 0 && current.startsWith(sentRaw)) {
+    return current.slice(sentRaw.length).replace(/^\s+/, "");
+  }
+  const leadingTrimmed = current.trimStart();
+  if (sentTrimmed.length > 0 && leadingTrimmed.startsWith(sentTrimmed)) {
+    return leadingTrimmed.slice(sentTrimmed.length).replace(/^\s+/, "");
+  }
+  return current;
+}
+
+function readHandoverTokens(threadId: string): string[] {
+  try {
+    const raw = storage()?.getItem(`${HANDOVER_PREFIX}${threadId}`);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+export function hasAppliedHandover(threadId: string, token: string): boolean {
+  return readHandoverTokens(threadId).includes(token);
+}
+
+export function markAppliedHandover(threadId: string, token: string): void {
+  try {
+    const existing = readHandoverTokens(threadId);
+    if (existing.includes(token)) return;
+    const next = [...existing, token].slice(-MAX_APPLIED_HANDOVERS);
+    storage()?.setItem(`${HANDOVER_PREFIX}${threadId}`, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function clearAppliedHandovers(threadId: string): void {
+  try {
+    storage()?.removeItem(`${HANDOVER_PREFIX}${threadId}`);
   } catch {
     // Ignore storage errors.
   }

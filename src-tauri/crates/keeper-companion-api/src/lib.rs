@@ -681,14 +681,6 @@ pub enum TranscriptDeltaVm {
         at_ms: u64,
     },
     #[serde(rename_all = "camelCase")]
-    TextDelta {
-        message_id: String,
-        #[ts(type = "number")]
-        offset: u64,
-        chunk: String,
-        done: bool,
-    },
-    #[serde(rename_all = "camelCase")]
     ToolCallUpdated { tool: ToolCallVm },
     #[serde(rename_all = "camelCase")]
     PendingApproval { pending: Option<PendingApprovalVm> },
