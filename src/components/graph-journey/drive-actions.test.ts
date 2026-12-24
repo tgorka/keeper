@@ -35,6 +35,12 @@ import {
   utf8ToBase64,
   withKeptExtension,
 } from "./drive-actions";
+import {
+  addAddressToInbox,
+  finalizeUploadedPaths,
+  resolveInboxDestination,
+  topLevelUploadedEntries,
+} from "./inbox-drop-actions";
 import type { JourneyFilesShell } from "./shell-port";
 
 const DOMAIN: DomainVm = {
@@ -1295,5 +1301,144 @@ describe("filing an item of the inbox", () => {
       { nodeId: "notes", title: "notes", within: "root" },
     ]);
     expect(await findPlaces(client, DOMAIN, "m-inbox", "  ")).toEqual([]);
+  });
+});
+
+describe("path-based inbox imports and addresses (Story 4.1)", () => {
+  it("extracts only direct children of inbox/new (top-level folders and loose files) for keeper:target", () => {
+    const entries = topLevelUploadedEntries("inbox/new", {
+      folders: [
+        { target: "inbox/new/Batch", entryId: "e-batch" },
+        { target: "inbox/new/Batch/sub-01", entryId: "e-sub" },
+      ],
+      outcomes: [
+        {
+          target: "inbox/new/Batch/sub-01/file-001.txt",
+          kind: "sent",
+          sentence: "Sent.",
+          entryId: "e-inner",
+        },
+        {
+          target: "inbox/new/archive-50mb.bin",
+          kind: "sent",
+          sentence: "Sent.",
+          entryId: "e-big",
+        },
+        {
+          target: "inbox/new/bad-link",
+          kind: "refused",
+          sentence: "It is a link; pick the file it points to instead.",
+        },
+      ],
+      sent: 2,
+      waiting: 0,
+      unconfirmed: 0,
+      refused: 1,
+      skipped: 0,
+      cancelled: false,
+      summary: "2 files sent, 1 not sent.",
+    });
+    expect(entries).toEqual([
+      { kind: "folder", target: "inbox/new/Batch", name: "Batch", entryId: "e-batch" },
+      {
+        kind: "file",
+        target: "inbox/new/archive-50mb.bin",
+        name: "archive-50mb.bin",
+        entryId: "e-big",
+      },
+    ]);
+  });
+
+  it("places top-level uploaded entries with keeper:target and lists every partial failure", async () => {
+    const drive = shapedDrive();
+    const destination = await resolveInboxDestination(drive.client, DOMAIN, "notes");
+    expect(destination).toMatchObject({
+      folder: { drive: "main", path: "inbox/new" },
+      meantFor: "notes",
+      waits: true,
+    });
+    const result = await finalizeUploadedPaths(drive.client, DOMAIN, destination, {
+      folders: [{ target: "inbox/new/Batch", entryId: "e-batch" }],
+      outcomes: [
+        {
+          target: "inbox/new/Batch/a.txt",
+          kind: "sent",
+          sentence: "Sent.",
+          entryId: "e-a",
+        },
+        {
+          target: "inbox/new/big.bin",
+          kind: "sent",
+          sentence: "Sent.",
+          entryId: "e-big",
+        },
+        {
+          target: "inbox/new/broken.link",
+          kind: "refused",
+          sentence: "It is a link; pick the file it points to instead.",
+        },
+      ],
+      sent: 2,
+      waiting: 0,
+      unconfirmed: 0,
+      refused: 1,
+      skipped: 0,
+      cancelled: false,
+      summary: "2 files sent, 1 not sent.",
+    });
+    expect(result.items.map(({ kind, entryId }) => ({ kind, entryId }))).toEqual([
+      { kind: "folder", entryId: "e-batch" },
+      { kind: "file", entryId: "e-big" },
+    ]);
+    expect(result.refused).toEqual([
+      {
+        name: "inbox/new/broken.link",
+        why: "It is a link; pick the file it points to instead.",
+      },
+    ]);
+    expect(drive.edits()).toEqual([
+      { kind: "add_entry", entry_id: "e-batch", text: undefined, target: "notes" },
+      { kind: "add_entry", entry_id: "e-big", text: undefined, target: "notes" },
+    ]);
+  });
+
+  it("puts a dropped web address (including Google Docs) into inbox/new and connects keeper:target", async () => {
+    const drive = shapedDrive();
+    const added = await addAddressToInbox(
+      drive.client,
+      DOMAIN,
+      "https://docs.google.com/document/d/1abc/edit",
+      "",
+      { targetNodeId: "notes" },
+    );
+    expect(added.inInbox).toBe(true);
+    expect(added.nodeId).toBe("n-made-0");
+    expect(added.title).toContain("docs.google.com");
+    expect(drive.edits()).toEqual([
+      {
+        kind: "add_entry",
+        entry_id: "e-new",
+        text: undefined,
+      },
+      {
+        kind: "connect",
+        node_id: "n-made-0",
+        relation: "contains",
+        outgoing: true,
+        target: {
+          kind: "new",
+          node_kind: "Resource",
+          title: added.title,
+          address: "https://docs.google.com/document/d/1abc/edit",
+        },
+      },
+      {
+        kind: "connect",
+        node_id: "n-made-0",
+        relation: "keeper:target",
+        outgoing: true,
+        target: { kind: "existing", id: "notes" },
+      },
+    ]);
   });
 });

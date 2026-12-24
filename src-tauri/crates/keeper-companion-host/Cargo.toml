@@ -1,0 +1,67 @@
+[package]
+name = "keeper-companion-host"
+description = "The companion window's host and child process (CO/AD-8): one window and web view without Tauri, plus keeper's side of its lifecycle, private web data and pairing"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# Desktop-only (macOS and Linux): iOS, Android and Windows compile this crate
+# as an empty rlib with no dependencies so `--workspace` checks on mobile
+# targets stay green and link nothing here.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keeper-companion-api = { path = "../keeper-companion-api" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
+dirs = { workspace = true }
+# `stdio`: the companion window's process moves its two ends off its standard
+# streams (`src/companion_process/`).
+rustix = { workspace = true, features = ["stdio"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The companion window's process (CO/AD-8, story companion E01 S5,
+# `src/companion_process/`): one window and one web view, without Tauri. The
+# versions Tauri already brings.
+tao = { version = "0.35.3", default-features = false, features = ["rwh_06"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+url = { workspace = true }
+wry = { version = "0.55.1", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The companion window's page (`src/companion_process/view_linux.rs`): what a
+# navigation came of, a script world of keeper's own and the windows a page
+# opens, none of which `wry` tells.
+gtk = { version = "0.18", features = ["v3_24"] }
+webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
+javascriptcore-rs = { version = "1.1.2", features = ["v2_28"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+# `WKUserScript`, `WKContentWorld`, `WKFrameInfo` and the controller they are
+# given to: the companion window's own script world
+# (`src/companion_process/view_macos.rs`).
+objc2-web-kit = { workspace = true, features = [
+    "WKContentWorld",
+    "WKFrameInfo",
+    "WKUserContentController",
+    "WKUserScript",
+    "WKWebViewConfiguration",
+    "block2",
+] }
+block2 = { workspace = true }
+# The companion window's question and its menu bar: the crates Tauri asks and
+# draws with.
+muda = { version = "0.19", default-features = false }
+rfd = { version = "0.16", default-features = false }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+keeper-daemon = { path = "../keeper-daemon", features = ["test-support"] }
+keeper-ports = { path = "../keeper-ports" }
+keeper-testkit = { path = "../keeper-testkit" }
+tempfile = { workspace = true }

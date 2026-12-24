@@ -4,4 +4,8 @@ import type { UploadOutcomeKind } from "./UploadOutcomeKind";
 /**
  * One file's outcome, worded.
  */
-export type UploadOutcomeVm = { target: string, kind: UploadOutcomeKind, sentence: string, };
+export type UploadOutcomeVm = { target: string, kind: UploadOutcomeKind, sentence: string, 
+/**
+ * The entry id created or replaced on the drive when the put reached it (`Sent` or `ConflictCopy`).
+ */
+entryId?: string, };

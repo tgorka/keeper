@@ -139,6 +139,12 @@ export function JourneyActionDialog({
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
   const [files, setFiles] = useState<readonly File[]>([]);
+  /** Absolute paths chosen via the desktop OS picker (files or folders, streamed by path). */
+  const [sourcePaths, setSourcePaths] = useState<readonly string[]>([]);
+  const canPickByPath =
+    filesShell?.pickSources !== undefined &&
+    filesShell?.uploadPlan !== undefined &&
+    filesShell?.uploadRun !== undefined;
   /** Whether the drive takes the address of a place in a program; `null` until that is known. */
   const [programs, setPrograms] = useState<boolean | null>(null);
   /** Where this goes unless it is put there now: whether it waits in the inbox, and for a place. */
@@ -234,6 +240,7 @@ export function JourneyActionDialog({
       setName(given);
       setPageTitle("");
       setFiles([]);
+      setSourcePaths([]);
       requestAnimationFrame(() => (given === "" ? inputRef : pageTitleRef).current?.focus());
       return;
     }
@@ -344,6 +351,47 @@ export function JourneyActionDialog({
     };
     try {
       if (request.kind === "add-files") {
+        if (
+          sourcePaths.length > 0 &&
+          filesShell?.uploadPlan !== undefined &&
+          filesShell?.uploadRun !== undefined
+        ) {
+          const { resolveInboxDestination, finalizeUploadedPaths } = await import(
+            "./inbox-drop-actions"
+          );
+          const dest = await resolveInboxDestination(client, domain, target, { now });
+          const plan = await filesShell.uploadPlan(
+            domain.domain,
+            dest.folder.drive,
+            dest.folder.path,
+            [...sourcePaths],
+          );
+          if (plan.refusal !== null) {
+            throw new Error(plan.refusal);
+          }
+          const runId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+            b.toString(16).padStart(2, "0"),
+          ).join("");
+          const run = await filesShell.uploadRun(
+            domain.domain,
+            dest.folder.drive,
+            dest.folder.path,
+            [...sourcePaths],
+            "keep_both",
+            runId,
+            () => {},
+          );
+          const { items, refused } = await finalizeUploadedPaths(client, domain, dest, run);
+          for (const item of items) onComplete({ kind: "created", item });
+          const said = [
+            ...refused.map(({ name: itemName, why }) => `${itemName}: ${why}`),
+            ...items.flatMap(({ name: itemName, notice: itemNotice }) =>
+              itemNotice === undefined ? [] : [`${itemName}: ${itemNotice}`],
+            ),
+          ];
+          finish(said.length === 0 ? undefined : said.join(" "));
+          return;
+        }
         const { items, refused } = await addDriveFiles(client, domain, target, files, { now });
         for (const item of items) onComplete({ kind: "created", item });
         const said = [
@@ -439,14 +487,14 @@ export function JourneyActionDialog({
     event.preventDefault();
     void submit(false);
   };
-  const plural = files.length > 1;
+  const plural = files.length + sourcePaths.length > 1;
   const kept = adding ? keptAddress(name) : "";
   /** The scheme of a program's address, which this drive may take or not. */
   const scheme = adding ? programScheme(kept) : null;
   const refused = scheme !== null && programs === false;
   const ready =
     request.kind === "add-files"
-      ? files.length > 0
+      ? files.length > 0 || sourcePaths.length > 0
       : name.trim() !== "" && (!adding || pageTitle.trim() !== "");
 
   return (
@@ -534,7 +582,9 @@ export function JourneyActionDialog({
             <div className="journey-action-body">
               <label htmlFor={inputId} className="journey-action-label">
                 {request.kind === "add-files"
-                  ? "Files (up to 2.9 MB each)"
+                  ? canPickByPath
+                    ? "Files or folders"
+                    : "Files (up to 2.9 MB each)"
                   : request.kind === "create-file"
                     ? "File name (defaults to .md)"
                     : request.kind === "create-folder"
@@ -545,7 +595,65 @@ export function JourneyActionDialog({
                           ? "Name of the variant"
                           : "New name"}
               </label>
-              {request.kind === "add-files" ? (
+              {request.kind === "add-files" && canPickByPath ? (
+                <div className="flex flex-col gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className="journey-action-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        void filesShell
+                          ?.pickSources?.(false)
+                          .then((picked) => {
+                            if (picked !== null) {
+                              setSourcePaths(picked);
+                              setFiles([]);
+                              if (error !== null) setError(null);
+                            }
+                          })
+                          .catch((err: unknown) =>
+                            setError(
+                              actionErrorSentence(err, "keeper could not open the file picker."),
+                            ),
+                          );
+                      }}
+                    >
+                      Choose files…
+                    </button>
+                    <button
+                      type="button"
+                      className="journey-action-btn"
+                      disabled={busy}
+                      onClick={() => {
+                        void filesShell
+                          ?.pickSources?.(true)
+                          .then((picked) => {
+                            if (picked !== null) {
+                              setSourcePaths(picked);
+                              setFiles([]);
+                              if (error !== null) setError(null);
+                            }
+                          })
+                          .catch((err: unknown) =>
+                            setError(
+                              actionErrorSentence(err, "keeper could not open the folder picker."),
+                            ),
+                          );
+                      }}
+                    >
+                      Choose folder…
+                    </button>
+                  </div>
+                  {sourcePaths.length > 0 && (
+                    <p className="journey-action-hint" role="status">
+                      {sourcePaths.length === 1
+                        ? `Selected: ${sourcePaths[0].split(/[\\/]/).pop() ?? sourcePaths[0]}`
+                        : `${sourcePaths.length} items selected`}
+                    </p>
+                  )}
+                </div>
+              ) : request.kind === "add-files" ? (
                 <input
                   id={inputId}
                   ref={inputRef}

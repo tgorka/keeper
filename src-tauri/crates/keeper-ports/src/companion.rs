@@ -192,13 +192,21 @@ pub enum Pending {
 }
 
 /// One project, as the server lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectRecord {
     pub id: String,
     pub title: String,
     /// The project's folder on this device.
     pub workspace_root: Option<String>,
+    pub pinned_at_ms: Option<u64>,
     pub archived: bool,
+}
+
+/// One conversation group, as the server names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadGroup {
+    pub id: String,
+    pub name: String,
 }
 
 /// A run that ended.
@@ -227,6 +235,12 @@ pub struct ThreadRecord {
     pub settled_at_ms: Option<u64>,
     pub snoozed_until_ms: Option<u64>,
     pub pinned_at_ms: Option<u64>,
+    /// The server's own sort key among pinned conversations.
+    pub pin_order_key: Option<String>,
+    /// The group this conversation belongs to in the server.
+    pub group: Option<ThreadGroup>,
+    /// Tags attached to this conversation in the server.
+    pub tags: Vec<String>,
     pub updated_at_ms: u64,
     pub created_at_ms: u64,
     /// The model it runs on, as the server names it.
@@ -385,10 +399,12 @@ pub enum WindowTarget {
     /// The server's own first page.
     #[default]
     Home,
-    /// One conversation.
-    Thread(String),
-    /// The server's own new-conversation page, with `prompt` filled in and
+    /// One conversation, optionally with `prompt` filled in as a draft and
     /// never sent.
+    Thread { id: String, prompt: Option<String> },
+    /// The server's own new-conversation page, with `prompt` filled in and
+    /// never sent; without text, opens a page the server accepts for a new
+    /// conversation.
     New {
         project_id: Option<String>,
         prompt: Option<String>,

@@ -385,6 +385,7 @@ async fn a_saved_conversation_is_clean_and_reads_as_keepers_own() {
                 id: "p1".to_owned(),
                 title: "Demo".to_owned(),
                 workspace_root: None,
+                pinned_at_ms: None,
                 archived: false,
             }],
             archived: vec![row.clone()],

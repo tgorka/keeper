@@ -1206,12 +1206,13 @@ export async function journeyOpenWindow(
 }
 
 /**
- * Open the companion window (CO/AD-4, CO/AD-8) at a conversation (`threadId`), or at a new one with
- * `prompt` filled in and never sent (empty: a new one with no text), or as it was. For keeper's app
- * window and the detached Atlas. Answers only whether it is open, never an address: `false` while
- * the window is not built. Rejects with the Core API's {@link CoreError}, whose `message` says why
- * nothing opened: a `companion.status` reason (`not_running`, `off`…), `INVALID_ARGUMENT` for both a
- * conversation and a text, or `UNSUPPORTED` where keeper hosts no companion.
+ * Open the companion window (CO/AD-4, CO/AD-8) at a conversation (`threadId`), at a new one with
+ * `prompt` filled in and never sent (empty: a new one with no text), at a conversation with
+ * `prompt` filled in as a draft, or as it was. For keeper's app window and the detached Atlas.
+ * Answers only whether it is open, never an address: `false` while the window is not built.
+ * Rejects with the Core API's {@link CoreError}, whose `message` says why nothing opened: a
+ * `companion.status` reason (`not_running`, `off`…), `INVALID_ARGUMENT` for an invalid id or
+ * overlong text, or `UNSUPPORTED` where keeper hosts no companion.
  */
 export async function companionOpen(
   target: { threadId?: string; prompt?: string } = {},

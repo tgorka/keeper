@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use keeper_companion_api::{CompanionReason, Shelf, ShelfCountsVm, ThreadsPageVm};
 use keeper_ports::companion::{ProjectRecord, ThreadRecord};
 
-use super::place::{Mark, Place};
+use super::place::{Mark, PinKey, Place};
 use super::state::{rank, row_vm, shelf_of, state, subagent_counts};
 use super::{More, Slot};
 use crate::{Companion, Fault, Listing};
@@ -15,10 +15,18 @@ use crate::{Companion, Fault, Listing};
 /// The most older settled conversations the server gives in one page.
 const OLDER_PAGE: usize = 50;
 
-/// The settled shelf's groups: what the server lists, then what is older than
-/// its list.
-const LISTED: u8 = 0;
-const OLDER: u8 = 1;
+/// The settled shelf's groups: pinned first (CO/AD-7), then what the server
+/// lists, then what is older than its list.
+const SETTLED_PINNED: u8 = 0;
+const LISTED: u8 = 1;
+const OLDER: u8 = 2;
+
+fn pin_key(row: &ThreadRecord) -> PinKey<'_> {
+    match (row.pinned_at_ms, row.pin_order_key.as_deref()) {
+        (Some(_), Some(key)) => PinKey::Key(key),
+        _ => PinKey::None,
+    }
+}
 
 /// One row taken out of the listing, with what it shows beside it.
 struct Taken {
@@ -239,10 +247,25 @@ fn take(
         let state = state(row, now_ms, false);
         match shelf_of(state) {
             Shelf::Active => {
-                let place = (rank(row, state), Reverse(Some(row.updated_at_ms)), &*row.id);
+                let place = (
+                    rank(row, state),
+                    pin_key(row),
+                    Reverse(Some(row.updated_at_ms)),
+                    &*row.id,
+                );
                 active.push((place, row));
             }
-            Shelf::Settled => settled.push(((LISTED, Reverse(row.settled_at_ms), &row.id), row)),
+            Shelf::Settled => {
+                let group = if row.pinned_at_ms.is_some() {
+                    SETTLED_PINNED
+                } else {
+                    LISTED
+                };
+                settled.push((
+                    (group, pin_key(row), Reverse(row.settled_at_ms), &row.id),
+                    row,
+                ));
+            }
             Shelf::Archived => {}
         }
     }
@@ -251,7 +274,13 @@ fn take(
     let archive_rows = || cached.archived().iter().filter(unlisted);
     let archived: Vec<(Place<'_>, &ThreadRecord)> = archive_rows()
         .filter(|row| row.subagent_of.is_none())
-        .map(|row| ((0, Reverse(row.archived_at_ms), &*row.id), row))
+        .map(|row| {
+            let group = u8::from(row.pinned_at_ms.is_none());
+            (
+                (group, pin_key(row), Reverse(row.archived_at_ms), &*row.id),
+                row,
+            )
+        })
         .collect();
     let more_on_server = match &cached.more {
         More::Unasked => listing.older_settled() > 0,
@@ -261,7 +290,12 @@ fn take(
     let any_settled = !settled.is_empty();
     let listed = settled.len();
     let older = cached.older.iter().filter(unlisted);
-    settled.extend(older.map(|row| ((OLDER, Reverse(row.settled_at_ms), &*row.id), row)));
+    settled.extend(older.map(|row| {
+        (
+            (OLDER, PinKey::None, Reverse(row.settled_at_ms), &*row.id),
+            row,
+        )
+    }));
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let counts = ShelfCountsVm {
         active: count(active.len()),

@@ -30,7 +30,7 @@ const GEOMETRY: &str = "companion/window.json";
 
 /// One connection's web data, by its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Store(u128);
+pub struct Store(u128);
 
 impl Store {
     fn name(self) -> String {
@@ -43,11 +43,13 @@ impl Store {
     }
 
     /// WebKit's name for it on macOS.
-    pub(crate) fn id(self) -> [u8; 16] {
+    #[must_use]
+    pub fn id(self) -> [u8; 16] {
         self.0.to_be_bytes()
     }
 
-    pub(crate) fn at(self, data_dir: &Path) -> PathBuf {
+    #[must_use]
+    pub fn at(self, data_dir: &Path) -> PathBuf {
         data_dir.join(STORES).join(self.name())
     }
 }
@@ -87,7 +89,7 @@ fn private(at: &Path) -> io::Result<()> {
 }
 
 /// The web data in use, private; `None` when there is none.
-pub(crate) fn current(data_dir: &Path) -> io::Result<Option<Store>> {
+pub fn current(data_dir: &Path) -> io::Result<Option<Store>> {
     if stores(data_dir)?.is_none() {
         return Ok(None);
     }
@@ -105,7 +107,7 @@ pub(crate) fn current(data_dir: &Path) -> io::Result<Option<Store>> {
 }
 
 /// New web data, in use from here on.
-pub(crate) fn make(data_dir: &Path) -> io::Result<Store> {
+pub fn make(data_dir: &Path) -> io::Result<Store> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut private_dir = std::fs::DirBuilder::new();
     private_dir.mode(0o700);
@@ -126,7 +128,7 @@ pub(crate) fn make(data_dir: &Path) -> io::Result<Store> {
 }
 
 /// No web data is in use from here on.
-pub(crate) fn let_go(data_dir: &Path) -> io::Result<()> {
+pub fn let_go(data_dir: &Path) -> io::Result<()> {
     if !folder(data_dir)? {
         return Ok(());
     }
@@ -134,10 +136,7 @@ pub(crate) fn let_go(data_dir: &Path) -> io::Result<()> {
 }
 
 /// What is there and is not `kept`, each with the store it is, if it is one.
-pub(crate) fn old(
-    data_dir: &Path,
-    kept: Option<Store>,
-) -> io::Result<Vec<(PathBuf, Option<Store>)>> {
+pub fn old(data_dir: &Path, kept: Option<Store>) -> io::Result<Vec<(PathBuf, Option<Store>)>> {
     let Some(stores) = stores(data_dir)? else {
         return Ok(Vec::new());
     };
@@ -154,7 +153,7 @@ pub(crate) fn old(
 
 /// Remove `at`, one of [`old`]'s, whole; nothing there is as good. A link is
 /// removed itself, never followed, and the way to it is looked at again.
-pub(crate) fn remove(data_dir: &Path, at: &Path) -> io::Result<()> {
+pub fn remove(data_dir: &Path, at: &Path) -> io::Result<()> {
     if stores(data_dir)?.as_deref() != at.parent() {
         return Err(io::Error::other("no web data of the window's"));
     }

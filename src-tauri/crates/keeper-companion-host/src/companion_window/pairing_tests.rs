@@ -7,9 +7,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use keeper_companion_api::WindowSignInVm;
+use keeper_companion_api::{WindowSignInVm, ASK_FIRST, WINDOW_SIGN_IN};
 use keeper_daemon::test_support::core_beside;
+use keeper_daemon::Core;
 use keeper_ports::companion::{GrantState, WindowSession};
+use keeper_runtime_api::ErrorCode;
 use keeper_testkit::companion::{Command, FakeCompanionServer, Script, WINDOW_CODE};
 use url::Url;
 
@@ -25,6 +27,7 @@ fn at(path: &str) -> Url {
 /// the person's answers, in order.
 #[derive(Default)]
 struct FakePage {
+    core: Option<Arc<Core>>,
     now: Mutex<Stands>,
     loaded: Mutex<Vec<Url>>,
     answers: Mutex<VecDeque<bool>>,
@@ -34,6 +37,12 @@ struct FakePage {
 }
 
 impl FakePage {
+    fn with_core(core: Arc<Core>) -> Self {
+        Self {
+            core: Some(core),
+            ..Self::default()
+        }
+    }
     fn loaded(&self) -> Vec<String> {
         let loaded = self.loaded.lock().expect("page");
         loaded.iter().map(|url| url.path().to_owned()).collect()
@@ -71,6 +80,17 @@ impl Page for FakePage {
             .pop_front()
             .expect("the test said what the person answers")
     }
+    async fn sign_in(&self, confirmed: bool) -> Result<SignIn, OpError> {
+        let core = self.core.as_ref().expect("a core");
+        let input = serde_json::json!({ "confirmed": confirmed });
+        match core.local().call(WINDOW_SIGN_IN, input).await {
+            Ok(answer) => serde_json::from_value(answer)
+                .map(SignIn::At)
+                .map_err(|_| OpError::new(ErrorCode::Internal, "native_answer", "bad answer")),
+            Err(refused) if refused.reason == ASK_FIRST => Ok(SignIn::AskFirst),
+            Err(refused) => Err(refused),
+        }
+    }
 }
 
 fn codes(server: &FakeCompanionServer) -> usize {
@@ -103,11 +123,10 @@ fn window(place: &str) -> Mutex<Pairing> {
 async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     let dir = tempfile::tempdir().expect("dir");
     let server = FakeCompanionServer::new(Script::connected());
-    let core = core_beside(dir.path(), Arc::new(server.clone()));
-    crate::shell_registry::serve_for_test(Arc::new(core));
+    let core = Arc::new(core_beside(dir.path(), Arc::new(server.clone())));
 
     // The first time after connecting: signed in without asking, once.
-    let (page, pairing) = (FakePage::default(), window("/thread/t1"));
+    let (page, pairing) = (FakePage::with_core(Arc::clone(&core)), window("/thread/t1"));
     through(&pairing, &page, &["/thread/t1", "/pair"]).await;
     assert_eq!(
         (codes(&server), page.codes_loaded(), page.asked()),
@@ -122,7 +141,7 @@ async fn the_window_is_signed_in_once_and_asks_only_when_taken_back() {
     assert_eq!((codes(&server), page.asked()), (1, 0));
 
     // keeper restarts; the window's web data kept its session.
-    let (page, pairing) = (FakePage::default(), window("/thread/t1"));
+    let (page, pairing) = (FakePage::with_core(Arc::clone(&core)), window("/thread/t1"));
     through(&pairing, &page, &["/thread/t1"]).await;
     assert_eq!((codes(&server), page.asked()), (1, 0));
     assert!(page.loaded().is_empty());
@@ -165,9 +184,8 @@ async fn a_disconnected_companion_signs_nothing_in() {
         window: WindowSession::Never,
         ..Script::connected()
     });
-    let core = core_beside(dir.path(), Arc::new(server.clone()));
-    crate::shell_registry::serve_for_test(Arc::new(core));
-    let (page, pairing) = (FakePage::default(), window("/"));
+    let core = Arc::new(core_beside(dir.path(), Arc::new(server.clone())));
+    let (page, pairing) = (FakePage::with_core(core), window("/"));
     through(&pairing, &page, &["/pair", "/pair"]).await;
     assert_eq!((codes(&server), page.asked()), (0, 0));
     assert!(page.loaded().is_empty());
