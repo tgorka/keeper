@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "8535b1369ee2606c5d657cf7c84adaea0d4715795b7ca63da7eca5e352a70904";
+export const CATALOGUE_DIGEST = "b24cb3e9d6a5eea83a741b3669ac704f6eb7084a4fa7ce5f704af7bab4c9aad7";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -921,8 +921,8 @@ export type CompareInput = {
    */
   to: string;
   /**
-   * The file `to` is a revision of, by its entry, where that is another one:
-   * the text from outside beside this file.
+   * The entry `to` is a revision of, if another: the text from outside
+   * beside this file.
    */
   to_entry?: string | null;
 };

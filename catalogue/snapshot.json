@@ -5811,7 +5811,7 @@
             "type": "string"
           },
           "to_entry": {
-            "description": "The file `to` is a revision of, by its entry, where that is another one:\nthe text from outside beside this file.",
+            "description": "The entry `to` is a revision of, if another: the text from outside\nbeside this file.",
             "type": [
               "string",
               "null"
