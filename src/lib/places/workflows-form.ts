@@ -73,7 +73,7 @@ export function validateWorkflowJsonInput(raw: string): CheckedInput {
     return { ok: false, error: 'Input must be a JSON object (for example {"drive": "alpha"}).' };
   }
   const value = parsed as Record<string, unknown>;
-  if (Object.hasOwn(value, RESERVED_INPUT_FIELD)) {
+  if (Object.keys(value).includes(RESERVED_INPUT_FIELD)) {
     return { ok: false, error: RESERVED_KEEPER_ERROR };
   }
   const json = JSON.stringify(value);
@@ -96,7 +96,7 @@ export function validateJobInputEnvelope(
   version: string,
   input: Record<string, unknown>,
 ): string | null {
-  if (Object.hasOwn(input, RESERVED_INPUT_FIELD)) {
+  if (Object.keys(input).includes(RESERVED_INPUT_FIELD)) {
     return RESERVED_KEEPER_ERROR;
   }
   const envelope = JSON.stringify({
@@ -175,7 +175,7 @@ export function validateSchemaFormValues(
       return { ok: false, error: RESERVED_KEEPER_ERROR };
     }
     const label = prop.title?.trim() || key;
-    const hasExplicit = Object.hasOwn(values, key);
+    const hasExplicit = Object.keys(values).includes(key);
     const raw = hasExplicit ? values[key] : prop.default !== undefined ? String(prop.default) : "";
     const trimmed = raw.trim();
 
