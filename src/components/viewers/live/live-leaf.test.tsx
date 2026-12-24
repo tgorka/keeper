@@ -575,9 +575,9 @@ describe("LeafViewer live co-editing integration", () => {
     // Wait until `files.live_join` has started (and is still pending) AND the editor is mounted.
     await waitFor(() => {
       expect(resolveJoin).not.toBeNull();
+      expect(document.querySelector(".cm-editor")).not.toBeNull();
     });
     const cmEditor = document.querySelector<HTMLElement>(".cm-editor");
-    expect(cmEditor).not.toBeNull();
 
     // User edits the document WHILE `files.live_join` is still in flight!
     const cmView = cmEditor ? EditorView.findFromDOM(cmEditor) : null;

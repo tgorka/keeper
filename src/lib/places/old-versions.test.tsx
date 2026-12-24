@@ -430,7 +430,8 @@ describe("the start (E09-REQ-14)", () => {
     await ask();
     answer("Remove 3 old versions");
     await said(STARTED_SENTENCE);
-    expect(looks()).toHaveLength(1);
+    // The look starts in the effect after the sentence is on the page.
+    await waitFor(() => expect(looks()).toHaveLength(1));
     await lookNow(looks());
     expect(page()).toHaveTextContent(STARTED_SENTENCE);
     expect(rows("Due now, the largest first")).toHaveLength(DUE);

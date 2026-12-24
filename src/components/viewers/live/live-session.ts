@@ -11,6 +11,7 @@
  */
 import type { ChangeSet } from "@codemirror/state";
 import type { CoreClient } from "@/lib/core";
+import { logFailure, sayFailure } from "@/lib/failure";
 import { CollabDocState } from "./collab-state";
 import type {
   LiveEditorBridge,
@@ -33,6 +34,9 @@ export const LIVE_MESSAGES = {
     "You no longer have permission to edit this file. You can keep editing or copying your text here — it stays as a local draft and will not sync to the drive.",
   noEligibleWriter:
     "Nobody who can save this file still has edit permission. The file stays open and unsaved here — save it if your role is restored, or copy your text.",
+  notFollowed: "Changes other people make to this file could not be followed. Reopen the file.",
+  notUndone: "The last change could not be undone.",
+  notRedone: "The change could not be made again.",
   offline: "Offline — your edits stay here and will merge when you reconnect.",
   entryDeleted:
     "This file was removed from the drive. Your text stays open and unsaved here so nothing is lost.",
@@ -505,7 +509,11 @@ export class LiveFileSession {
         onEnd: () => {},
       },
     );
-    handle.started.catch(() => {});
+    handle.started.catch((error: unknown) => {
+      if (!this.disposed) {
+        sayFailure("files.live_follow", LIVE_MESSAGES.notFollowed)(error);
+      }
+    });
     this.stopWatch = () => handle.stop();
   }
 
@@ -580,8 +588,9 @@ export class LiveFileSession {
               splices: [],
               flush: true,
             });
-          } catch {
-            // Surface via follow stream.
+          } catch (error) {
+            // The follow stream tells the person; the letters stay in the core.
+            logFailure("files.live_flush")(error);
           }
         }
         break;
@@ -708,7 +717,7 @@ export class LiveFileSession {
         entry_id: this.entryId,
         anchor: mappedAnchor,
         head: mappedHead,
-      }).catch(() => {});
+      }).catch(logFailure("files.live_presence"));
     };
     if (mappedAnchor === null && mappedHead === null) {
       send();
@@ -740,8 +749,10 @@ export class LiveFileSession {
         peers: this.collab.mapPeersToView(this.rawPeers),
       });
       this.dispatchRemoteViewChange(viewChange);
-    } catch {
-      // Ignored if session already closed.
+    } catch (error) {
+      if (!this.disposed) {
+        sayFailure("files.live_undo", LIVE_MESSAGES.notUndone)(error);
+      }
     }
   }
 
@@ -768,8 +779,10 @@ export class LiveFileSession {
         peers: this.collab.mapPeersToView(this.rawPeers),
       });
       this.dispatchRemoteViewChange(viewChange);
-    } catch {
-      // Ignored if session already closed.
+    } catch (error) {
+      if (!this.disposed) {
+        sayFailure("files.live_redo", LIVE_MESSAGES.notRedone)(error);
+      }
     }
   }
 
