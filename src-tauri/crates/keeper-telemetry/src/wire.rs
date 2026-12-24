@@ -224,7 +224,7 @@ pub(super) fn logs(record: &Record) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::{TelemetryEventKind, TelemetryEventReq};
+    use crate::{TelemetryEventKind, TelemetryEventReq};
 
     #[test]
     fn exported_log_and_span_share_w3c_ids_and_only_closed_attributes() {
@@ -262,10 +262,10 @@ mod tests {
             duration_ms: None,
             surface: None,
         });
-        parent.operation = crate::telemetry::Operation::RemoteConfig;
+        parent.operation = crate::Operation::RemoteConfig;
         let child = Record {
-            operation: crate::telemetry::Operation::FlagsRequest,
-            span_id: crate::telemetry::random_id::<8>(),
+            operation: crate::Operation::FlagsRequest,
+            span_id: crate::random_id::<8>(),
             parent_span_id: Some(parent.span_id.clone()),
             trace_id: parent.trace_id.clone(),
             start: parent.start,

@@ -179,59 +179,6 @@ pub fn resolve_token(
     platform.keychain_get(&provider_token_key(provider_id))
 }
 
-/// The bearer token for `provider_id`, honouring the provider's credential
-/// source (Epic 82, AD-315).
-///
-/// `account` is the shell's in-memory view of the configured account. With
-/// none, this is exactly [`resolve_token`]: no registry row is read, so an
-/// install without an account pays nothing and cannot fail on the database.
-/// A provider opted into *this* account
-/// (`bots.provider_credential_source.<id> = account:<account id>`) sends the
-/// account's access token — refreshed as needed, never stored under the
-/// provider — and fails with the account's own error when it cannot give one,
-/// so the caller can say "Sign in again" rather than "the token went missing".
-pub async fn resolve_credential(
-    platform: &dyn Platform,
-    http: &reqwest::Client,
-    account: Option<&crate::org_account::descriptor::AccountDescriptor>,
-    provider_id: &str,
-) -> Result<Option<String>, crate::org_account::AccountError> {
-    resolve_credential_with(platform, http, account, provider_id, || {
-        resolve_token(platform, provider_id)
-    })
-    .await
-}
-
-/// [`resolve_credential`] with the keychain read supplied by the caller — the
-/// one place the account-or-keychain decision is made, whichever key the
-/// keychain half reads.
-pub async fn resolve_credential_with(
-    platform: &dyn Platform,
-    http: &reqwest::Client,
-    account: Option<&crate::org_account::descriptor::AccountDescriptor>,
-    provider_id: &str,
-    keychain: impl FnOnce() -> Result<Option<String>, CoreError>,
-) -> Result<Option<String>, crate::org_account::AccountError> {
-    use crate::org_account::AccountError;
-    let internal = |e: CoreError| AccountError::Internal(e.to_string());
-    let Some(account) = account else {
-        return keychain().map_err(internal);
-    };
-    let data_dir = platform.data_dir().map_err(internal)?;
-    let source = crate::registry::get_bots_provider_credential_source(
-        &data_dir,
-        provider_id,
-        Some(&account.id),
-    )
-    .map_err(internal)?;
-    if source.is_none() {
-        return keychain().map_err(internal);
-    }
-    crate::org_account::oidc::access_token(platform, http, account)
-        .await
-        .map(Some)
-}
-
 /// Store a provider's credential behind the secret port (Story 61.1, FR-370).
 ///
 /// The only writer of that key, so "where is the token" has one answer. Never

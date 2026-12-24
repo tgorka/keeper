@@ -13,7 +13,7 @@
 //!
 //! # The data key
 //!
-//! The secrets themselves are `keeper_core::secret_file`'s: one AEAD file in
+//! The secrets themselves are `crate::secret_file`'s: one AEAD file in
 //! the data directory. Its key comes from `KeystorePlugin.kt`, a Tauri plugin
 //! in the app module that generates a random data key once, keeps it only
 //! wrapped by a non-exportable AES key in the Android Keystore, and unwraps
@@ -27,9 +27,9 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use crate::secret_file::{key_from_hex, KeyProvider, KEY_LEN};
 use keeper_core::error::CoreError;
 use keeper_core::org_account::layout::DeviceClass;
-use keeper_core::secret_file::{key_from_hex, KeyProvider, KEY_LEN};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::Wry;
 

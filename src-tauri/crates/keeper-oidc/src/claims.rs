@@ -3,7 +3,8 @@
 
 use serde_json::Value;
 
-use super::AccountError;
+pub use keeper_core::org_account::session::require_role;
+use keeper_core::org_account::AccountError;
 
 const MAX_USERNAME: usize = 64;
 
@@ -74,22 +75,6 @@ pub fn roles(claims: &Value, claim: &str) -> Vec<String> {
     roles.sort();
     roles.dedup();
     roles
-}
-
-/// The descriptor's `required_role` gate, as a sentence the person can act on.
-pub fn require_role(
-    roles: &[String],
-    required: Option<&str>,
-    account_name: &str,
-) -> Result<(), AccountError> {
-    match required {
-        Some(role) if !roles.iter().any(|held| held == role) => {
-            Err(AccountError::Refused(format!(
-            "Your {account_name} account does not have the {role} role. Ask your administrator."
-        )))
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]

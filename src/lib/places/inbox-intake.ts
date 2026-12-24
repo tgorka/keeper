@@ -16,11 +16,30 @@ import type { PlaceAct, PlaceFace, PlaceRow } from "@/components/graph-journey/p
 import { coreClient } from "@/lib/core";
 import type { Inbox, InboxFolder } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
-import { filesUploadCancel, filesUploadPlan, filesUploadRun } from "@/lib/ipc/client";
+import {
+  connectionChange,
+  connectionsSubscribe,
+  connectionsUnsubscribe,
+  filesUploadCancel,
+  filesUploadPlan,
+  filesUploadRun,
+} from "@/lib/ipc/client";
 import type { Collide } from "@/lib/ipc/gen/Collide";
+import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
+import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
+import { isIpcError } from "@/lib/panel-kinds";
 import { classifyAddress } from "@/lib/sources/classify-address";
+import { type GoogleAddress, googleAddressLabel } from "@/lib/sources/google-address";
+import {
+  buildGoogleFollowChange,
+  evaluateFollowOutcome,
+  googlePickerNotice,
+  inspectGoogleFollow,
+  snapshotGoogleDocuments,
+} from "@/lib/sources/google-follow";
+import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { platformStore } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { driveName } from "./drive-name";
@@ -31,6 +50,11 @@ import type { NodeAt } from "./module-nodes";
 export interface ReadyInbox {
   at: NodeAt;
   inbox: Inbox & { lists: { new: InboxFolder } };
+}
+
+export interface IntakeConnections {
+  vm: ConnectionsVm | null;
+  error: string | null;
 }
 
 export type IntakeAsk =
@@ -44,17 +68,37 @@ export type IntakeAsk =
     }
   | { kind: "running"; plan: UploadPlanVm; progress: UploadProgressVm | null; runId: string }
   | { kind: "result"; summary: string; failed: readonly { name: string; why: string }[] }
-  | { kind: "address"; address: string; title: string; drive: string | null };
+  | {
+      kind: "address";
+      address: string;
+      title: string;
+      drive: string | null;
+      connection: string | null;
+    }
+  | {
+      kind: "google-follow";
+      address: string;
+      title: string;
+      drive: string;
+      google: GoogleAddress;
+      connectionName: string;
+      phase: "sending" | "submitted" | "refused";
+      refusedSentence?: string;
+    };
 
 export interface IntakeState {
   acts: PlaceAct[];
   ask: IntakeAsk | null;
+  connections: IntakeConnections;
   do: {
     chooseDrive(domain: string): void;
+    chooseConnection(name: string): void;
     chooseCollide(collide: Collide): void;
     setAddress(value: string): void;
     setTitle(value: string): void;
     answer(): Promise<string | null>;
+    followGoogle(): Promise<string | null>;
+    connectGoogle(): null;
     stop(): void;
     cancel(): void;
   };
@@ -83,6 +127,7 @@ export function intakeFace(
   ask: IntakeAsk,
   ready: readonly ReadyInbox[],
   acts: IntakeState["do"],
+  connections: IntakeConnections = { vm: null, error: null },
 ): Partial<PlaceFace> {
   const driveOptions = () => {
     const all = ready.map(({ at, inbox }) => ({ domain: at.domain, drive: inbox.drive }));
@@ -198,9 +243,287 @@ export function intakeFace(
     };
   }
 
+  if (ask.kind === "google-follow") {
+    if (ask.phase === "sending") {
+      return {
+        lead: `Sending to ${ask.connectionName}… keeper will confirm once the server accepts this change.`,
+        cancel: acts.cancel,
+        acts: [
+          {
+            id: "keep-link",
+            label: "Keep a link",
+            icon: "plus",
+            off: "Waiting for the server.",
+            run: acts.answer,
+          },
+        ],
+        rows: [],
+        empty: "",
+      };
+    }
+    if (ask.phase === "refused") {
+      return {
+        lead: `Could not follow this ${ask.google.kind}. You can still keep a link in the inbox.`,
+        cancel: acts.cancel,
+        acts: [
+          {
+            id: "keep-link",
+            label: "Keep a link",
+            icon: "plus",
+            main: true,
+            run: acts.answer,
+          },
+        ],
+        rows: [
+          {
+            id: "google-refused",
+            title: ask.refusedSentence ?? "The change was refused.",
+            icon: "warning",
+            tone: "warn",
+          },
+        ],
+        empty: "",
+      };
+    }
+    const outcome = evaluateFollowOutcome(
+      connections.vm,
+      ask.drive,
+      ask.connectionName,
+      ask.google,
+    );
+    if (outcome.phase === "followed") {
+      return {
+        lead: outcome.sentence,
+        done: true,
+        cancel: acts.cancel,
+        acts: [],
+        rows: [
+          {
+            id: "google-picker",
+            title: "Allow in Google's picker",
+            detail: outcome.pickerNotice,
+            icon: "warning",
+            tone: "quiet",
+          },
+        ],
+        empty: "",
+      };
+    }
+    if (outcome.phase === "refused") {
+      return {
+        lead: `Could not follow this ${ask.google.kind}. You can still keep a link in the inbox.`,
+        cancel: acts.cancel,
+        acts: [
+          {
+            id: "keep-link",
+            label: "Keep a link",
+            icon: "plus",
+            main: true,
+            run: acts.answer,
+          },
+        ],
+        rows: [
+          {
+            id: "google-refused",
+            title: outcome.sentence,
+            icon: "warning",
+            tone: "warn",
+          },
+        ],
+        empty: "",
+      };
+    }
+    return {
+      lead: outcome.sentence,
+      note: outcome.phase === "waiting" ? outcome.pickerNotice : null,
+      cancel: acts.cancel,
+      acts: [
+        {
+          id: "keep-link",
+          label: "Keep a link",
+          icon: "plus",
+          run: acts.answer,
+        },
+      ],
+      rows: [],
+      empty: "",
+    };
+  }
+
   // kind === "address"
   const needDrive = ready.length > 1;
   const classified = classifyAddress(ask.address);
+  const driveChoice = needDrive
+    ? {
+        id: "inbox-address-drive",
+        label: "Drive",
+        value: ask.drive,
+        options: driveOptions(),
+        choose: acts.chooseDrive,
+      }
+    : null;
+  const fields = [
+    {
+      id: "inbox-address",
+      label: "Address",
+      value: ask.address,
+      placeholder: "https://",
+      change: acts.setAddress,
+    },
+    {
+      id: "inbox-address-title",
+      label: "Title",
+      value: ask.title,
+      placeholder: classified?.defaultTitle ?? "Optional",
+      change: acts.setTitle,
+    },
+  ];
+
+  if (classified?.kind === "google") {
+    const { google } = classified;
+    const label = googleAddressLabel(google);
+    const domain = ready.length === 1 ? ready[0].at.domain : ask.drive;
+    const linkOff = domain === null ? "Choose a drive." : null;
+    if (domain === null) {
+      return {
+        lead: `Recognised ${label} (${google.include}). Choose a drive to follow it or keep a link.`,
+        ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+        fields,
+        cancel: acts.cancel,
+        acts: [
+          {
+            id: "keep-link",
+            label: "Keep a link",
+            icon: "plus",
+            off: linkOff,
+            run: acts.answer,
+          },
+        ],
+        rows: [],
+        empty: "",
+      };
+    }
+
+    const availability = inspectGoogleFollow(connections.vm, connections.error, domain, google);
+    if (availability.status === "loading") {
+      return {
+        lead: `Recognised ${label} (${google.include}). Checking Google connections for ${domain}…`,
+        ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+        fields,
+        cancel: acts.cancel,
+        acts: [{ id: "keep-link", label: "Keep a link", icon: "plus", run: acts.answer }],
+        rows: [],
+        empty: "",
+      };
+    }
+    if (availability.status === "error") {
+      return {
+        lead: availability.message,
+        ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+        fields,
+        cancel: acts.cancel,
+        acts: [
+          { id: "keep-link", label: "Keep a link", icon: "plus", main: true, run: acts.answer },
+        ],
+        rows: [],
+        empty: "",
+      };
+    }
+    if (availability.status === "already") {
+      return {
+        lead: `Already followed by ${availability.connection.name} (into ${availability.connection.document.target}).`,
+        note: availability.pickerNotice,
+        ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+        fields,
+        cancel: acts.cancel,
+        acts: [
+          { id: "keep-link", label: "Keep a link", icon: "plus", main: true, run: acts.answer },
+        ],
+        rows: [],
+        empty: "",
+      };
+    }
+    if (availability.status === "fixed") {
+      return {
+        lead: availability.reason,
+        ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+        fields,
+        cancel: acts.cancel,
+        acts: [
+          { id: "keep-link", label: "Keep a link", icon: "plus", main: true, run: acts.answer },
+        ],
+        rows: [],
+        empty: "",
+      };
+    }
+    if (availability.status === "none") {
+      return {
+        lead: `Recognised ${label} (${google.include}). This drive has no Google connection yet.`,
+        note: availability.pickerNotice,
+        ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+        fields,
+        cancel: acts.cancel,
+        acts: [
+          { id: "keep-link", label: "Keep a link", icon: "plus", run: acts.answer },
+          {
+            id: "connect-google",
+            label: "Connect Google…",
+            icon: "gear",
+            main: true,
+            run: acts.connectGoogle,
+          },
+        ],
+        rows: [],
+        empty: "",
+      };
+    }
+
+    // availability.status === "ready"
+    const only = availability.connections.length === 1 ? availability.connections[0] : null;
+    const selected =
+      only ?? availability.connections.find((one) => one.name === ask.connection) ?? null;
+    const choices = [
+      ...(driveChoice === null ? [] : [driveChoice]),
+      ...(only === null
+        ? [
+            {
+              id: "inbox-google-connection",
+              label: "Google connection",
+              value: ask.connection,
+              options: availability.connections.map((one) => ({
+                id: one.name,
+                label: `${one.name} — ${one.document.account}, into ${one.document.target}`,
+              })),
+              choose: acts.chooseConnection,
+            },
+          ]
+        : []),
+    ];
+    return {
+      lead:
+        only !== null
+          ? `Recognised ${label} (${google.include}). Follow in ${only.name} (into ${only.document.target}), or keep a link?`
+          : `Recognised ${label} (${google.include}). Choose a Google connection to follow it, or keep a link.`,
+      note: googlePickerNotice(google.kind, selected ?? undefined),
+      ...(choices.length === 0 ? {} : { choices }),
+      fields,
+      cancel: acts.cancel,
+      acts: [
+        { id: "keep-link", label: "Keep a link", icon: "plus", run: acts.answer },
+        {
+          id: "follow-google",
+          label: "Follow",
+          icon: "check",
+          main: true,
+          off: selected === null ? "Choose a Google connection." : null,
+          run: acts.followGoogle,
+        },
+      ],
+      rows: [],
+      empty: "",
+    };
+  }
+
   const off =
     ask.address.trim() === ""
       ? "Enter a web address."
@@ -211,35 +534,8 @@ export function intakeFace(
           : null;
   return {
     lead: "Add a web address to the inbox.",
-    ...(needDrive
-      ? {
-          choices: [
-            {
-              id: "inbox-address-drive",
-              label: "Drive",
-              value: ask.drive,
-              options: driveOptions(),
-              choose: acts.chooseDrive,
-            },
-          ],
-        }
-      : {}),
-    fields: [
-      {
-        id: "inbox-address",
-        label: "Address",
-        value: ask.address,
-        placeholder: "https://",
-        change: acts.setAddress,
-      },
-      {
-        id: "inbox-address-title",
-        label: "Title",
-        value: ask.title,
-        placeholder: classified?.defaultTitle ?? "Optional",
-        change: acts.setTitle,
-      },
-    ],
+    ...(driveChoice === null ? {} : { choices: [driveChoice] }),
+    fields,
     cancel: acts.cancel,
     acts: [
       {
@@ -272,6 +568,59 @@ export function useInboxIntake(
     setAsk(next);
   }, []);
   const activeRunId = useRef<string | null>(null);
+
+  const [connections, setConnections] = useState<IntakeConnections>({ vm: null, error: null });
+  const connectionsRef = useRef(connections);
+  connectionsRef.current = connections;
+  const snapshotsRef = useRef<Map<string, Map<string, ConnectionDocumentVm>>>(new Map());
+
+  const needsConnections = useMemo(() => {
+    if (ask === null) return false;
+    if (ask.kind === "google-follow") return true;
+    if (ask.kind === "address") return classifyAddress(ask.address)?.kind === "google";
+    return false;
+  }, [ask]);
+
+  useEffect(() => {
+    if (!needsConnections) {
+      snapshotsRef.current.clear();
+      setConnections({ vm: null, error: null });
+      return;
+    }
+    let active = true;
+    let subId: string | null = null;
+    const ended = logFailure("places.inbox.connections.close");
+    connectionsSubscribe((vm) => {
+      if (!active) return;
+      for (const drive of vm.drives) {
+        if (!snapshotsRef.current.has(drive.domain)) {
+          snapshotsRef.current.set(drive.domain, snapshotGoogleDocuments(drive));
+        }
+      }
+      setConnections({ vm, error: null });
+    }).then(
+      (opened) => {
+        if (active) subId = opened;
+        else connectionsUnsubscribe(opened).catch(ended);
+      },
+      (raw: unknown) => {
+        if (!active) return;
+        if (isIpcError(raw) && raw.code === "unsupported") {
+          setConnections({ vm: { drives: [], shapes: [] }, error: null });
+          return;
+        }
+        logFailure("places.inbox.connections")(raw);
+        setConnections({
+          vm: null,
+          error: syncErrorMessage(raw, "What your drives follow could not be read."),
+        });
+      },
+    );
+    return () => {
+      active = false;
+      if (subId !== null) connectionsUnsubscribe(subId).catch(ended);
+    };
+  }, [needsConnections]);
 
   const runUpload = useCallback(
     async (
@@ -388,7 +737,11 @@ export function useInboxIntake(
       chooseDrive(domain) {
         const cur = askRef.current;
         if (cur?.kind === "drive") put({ ...cur, chosen: domain });
-        else if (cur?.kind === "address") put({ ...cur, drive: domain });
+        else if (cur?.kind === "address") put({ ...cur, drive: domain, connection: null });
+      },
+      chooseConnection(name) {
+        const cur = askRef.current;
+        if (cur?.kind === "address") put({ ...cur, connection: name });
       },
       chooseCollide(chosen) {
         const cur = askRef.current;
@@ -396,7 +749,7 @@ export function useInboxIntake(
       },
       setAddress(address) {
         const cur = askRef.current;
-        if (cur?.kind === "address") put({ ...cur, address });
+        if (cur?.kind === "address") put({ ...cur, address, connection: null });
       },
       setTitle(title) {
         const cur = askRef.current;
@@ -413,12 +766,13 @@ export function useInboxIntake(
         if (cur.kind === "collide") {
           return runUpload(cur.ready, cur.sources, cur.plan, cur.chosen);
         }
-        if (cur.kind === "address") {
+        if (cur.kind === "address" || cur.kind === "google-follow") {
           const available = readyRef.current;
+          const domain = cur.kind === "google-follow" ? cur.drive : cur.drive;
           const target =
             available.length === 1
               ? available[0]
-              : available.find(({ at }) => at.domain === cur.drive);
+              : available.find(({ at }) => at.domain === domain);
           if (target === undefined) return "Choose a drive.";
           try {
             const added = await addAddressToInbox(coreClient(), target.at, cur.address, cur.title, {
@@ -432,6 +786,79 @@ export function useInboxIntake(
             return syncErrorMessage(raw, "keeper could not add this address to the inbox.");
           }
         }
+        return null;
+      },
+      async followGoogle() {
+        const cur = askRef.current;
+        if (cur?.kind !== "address") return null;
+        const classified = classifyAddress(cur.address);
+        if (classified?.kind !== "google") return null;
+        const available = readyRef.current;
+        const target =
+          available.length === 1
+            ? available[0]
+            : available.find(({ at }) => at.domain === cur.drive);
+        if (target === undefined) return "Choose a drive.";
+        const domain = target.at.domain;
+        const { vm, error } = connectionsRef.current;
+        const availability = inspectGoogleFollow(vm, error, domain, classified.google);
+        if (availability.status !== "ready") return null;
+        const conn =
+          availability.connections.length === 1
+            ? availability.connections[0]
+            : availability.connections.find((one) => one.name === cur.connection);
+        if (conn === undefined) return "Choose a Google connection.";
+        const was = snapshotsRef.current.get(domain)?.get(conn.name) ?? conn.document;
+        const change = buildGoogleFollowChange(conn.name, was, classified.google);
+        if (change === null) return null;
+        put({
+          kind: "google-follow",
+          address: classified.address,
+          title: cur.title,
+          drive: domain,
+          google: classified.google,
+          connectionName: conn.name,
+          phase: "sending",
+        });
+        try {
+          const refused = await connectionChange(domain, change);
+          const now = askRef.current;
+          if (now?.kind !== "google-follow" || now.connectionName !== conn.name) return null;
+          if (refused !== null) {
+            put({ ...now, phase: "refused", refusedSentence: refused.sentence });
+          } else {
+            put({ ...now, phase: "submitted" });
+          }
+          return null;
+        } catch (raw: unknown) {
+          logFailure("places.inbox.followGoogle")(raw);
+          const sentence = syncErrorMessage(raw, "The connection could not be updated.");
+          const now = askRef.current;
+          if (now?.kind === "google-follow" && now.connectionName === conn.name) {
+            put({ ...now, phase: "refused", refusedSentence: sentence });
+          }
+          return null;
+        }
+      },
+      connectGoogle() {
+        const cur = askRef.current;
+        if (cur?.kind !== "address") return null;
+        const classified = classifyAddress(cur.address);
+        if (classified?.kind !== "google") return null;
+        const available = readyRef.current;
+        const target =
+          available.length === 1
+            ? available[0]
+            : available.find(({ at }) => at.domain === cur.drive);
+        if (target === undefined) return null;
+        const opened = leadToNewGoogleConnection({
+          domain: target.at.domain,
+          provider: "google",
+          include: classified.google.include,
+          address: classified.address,
+          googleKind: classified.google.kind,
+        });
+        if (opened) put(null);
         return null;
       },
       stop() {
@@ -470,6 +897,7 @@ export function useInboxIntake(
           address: "",
           title: "",
           drive: available.length === 1 ? available[0].at.domain : null,
+          connection: null,
         });
         return null;
       },
@@ -477,5 +905,8 @@ export function useInboxIntake(
     return list;
   }, [ready.length, phone, pick, put]);
 
-  return useMemo(() => ({ acts, ask, do: actions }), [acts, ask, actions]);
+  return useMemo(
+    () => ({ acts, ask, connections, do: actions }),
+    [acts, ask, connections, actions],
+  );
 }

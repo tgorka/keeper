@@ -9,6 +9,7 @@
  * and none may be made.
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { ConnectionForm } from "@/components/settings/connection-form";
 import { Button } from "@/components/ui/button";
 import { useConnections } from "@/hooks/use-connections";
@@ -21,6 +22,11 @@ import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
 import type { ConnectionRefusedVm } from "@/lib/ipc/gen/ConnectionRefusedVm";
 import type { ConnectionVm } from "@/lib/ipc/gen/ConnectionVm";
 import type { DriveConnectionsVm } from "@/lib/ipc/gen/DriveConnectionsVm";
+import {
+  clearPendingConnection,
+  type PendingConnectionDraft,
+  pendingConnectionStore,
+} from "@/lib/stores/pending-connection";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const CONNECTIONS_TITLE = "Connections";
@@ -206,10 +212,19 @@ interface Gone {
   document: ConnectionDocumentVm | null;
 }
 
-function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly RegExp[] }) {
+function Drive({
+  drive,
+  shapes,
+  pending,
+}: {
+  drive: DriveConnectionsVm;
+  shapes: readonly RegExp[];
+  pending: PendingConnectionDraft | null;
+}) {
   const id = useId();
   const { domain, displayName, connections, fixed, again, said } = drive;
   const [adding, setAdding] = useState(false);
+  const [prefill, setPrefill] = useState<PendingConnectionDraft | null>(null);
   const [gone, setGone] = useState<Gone | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   /** The person tries in spite of what the server said of them once. */
@@ -219,6 +234,13 @@ function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly 
     if (fixed === null) setTrying(false);
   }, [fixed]);
   const open = fixed === null || (again && trying);
+
+  useEffect(() => {
+    if (pending === null || pending.domain !== domain || !open) return;
+    setPrefill(pending);
+    setAdding(true);
+    clearPendingConnection();
+  }, [pending, domain, open]);
 
   const send: Send = async (change) => {
     setGone(null);
@@ -258,6 +280,11 @@ function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly 
           )}
         </p>
       )}
+      {fixed !== null && pending !== null && pending.domain === domain && (
+        <p className="text-muted-foreground text-xs [overflow-wrap:anywhere]">
+          Kept address: {pending.address} ({pending.include})
+        </p>
+      )}
       {connections.length === 0 ? (
         <p className="text-muted-foreground text-xs">This drive follows nothing outside keeper.</p>
       ) : (
@@ -293,11 +320,14 @@ function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly 
       {adding && (
         // Also once the server said that they are no owner: what they typed is not thrown away.
         <ConnectionForm
+          key={prefill === null ? "new" : `prefill:${prefill.include}`}
           of={null}
+          initial={prefill ?? undefined}
           shapes={shapes}
           send={send}
           onClose={() => {
             setAdding(false);
+            setPrefill(null);
             requestAnimationFrame(() => add.current?.focus());
           }}
         />
@@ -322,6 +352,7 @@ function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly 
 export function ConnectionsSection({ open }: { open: boolean }) {
   const id = useId();
   const { vm, failed } = useConnections(open);
+  const pending = useStore(pendingConnectionStore, (s) => s.draft);
   const shapes = useMemo(() => (vm?.shapes ?? []).map((shape) => new RegExp(shape)), [vm?.shapes]);
   // A drive nobody here can connect, and that follows nothing, has nothing to say.
   const drives = vm?.drives.filter(
@@ -344,7 +375,7 @@ export function ConnectionsSection({ open }: { open: boolean }) {
       )}
       {drives === undefined && failed === null && <p>{CONNECTIONS_READING}</p>}
       {drives?.map((drive) => (
-        <Drive key={drive.domain} drive={drive} shapes={shapes} />
+        <Drive key={drive.domain} drive={drive} shapes={shapes} pending={pending} />
       ))}
     </section>
   );

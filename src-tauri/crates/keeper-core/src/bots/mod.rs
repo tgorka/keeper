@@ -139,31 +139,6 @@ pub fn resolve_token(
     platform.keychain_get(&provider_token_key(provider_id))
 }
 
-/// The bearer token for `(provider_id, bot)`, honouring the provider's
-/// credential source (Epic 82, AD-315).
-///
-/// `account` is the shell's in-memory view of the configured account. With
-/// none, this is exactly [`resolve_token`]: no registry row is read, so an
-/// install without an account pays nothing and cannot fail on the database.
-/// A provider opted into *this* account
-/// (`bots.provider_credential_source.<id> = account:<account id>`) sends the
-/// account's access token — refreshed as needed, never stored under the
-/// provider — and fails with the account's own error when it cannot give one,
-/// so the caller can say "Sign in again" rather than "the token went missing".
-/// A row bound to another account is not this account's to answer.
-pub async fn resolve_credential(
-    platform: &dyn Platform,
-    http: &reqwest::Client,
-    account: Option<&crate::org_account::descriptor::AccountDescriptor>,
-    provider_id: &str,
-    bot: Option<&str>,
-) -> Result<Option<String>, crate::org_account::AccountError> {
-    crate::providers::resolve_credential_with(platform, http, account, provider_id, || {
-        resolve_token(platform, provider_id, bot)
-    })
-    .await
-}
-
 /// Store the credential for one bot of a provider (Story 61.1, FR-370) — the
 /// Hermes named-profile case [`bot_token_key`] explains.
 pub fn save_bot_token(

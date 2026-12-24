@@ -117,27 +117,29 @@ pub fn signed_in_account(
     p: &FakePlatform,
     extra: &str,
 ) -> crate::org_account::descriptor::AccountDescriptor {
-    use crate::org_account::session::{store_session, Binding, StoredSession};
+    use crate::org_account::session::{store_session, SessionDraft, StoredSession};
     let d = crate::org_account::descriptor::parse_json(&format!(
         r#"{{ "version": 1, "id": "acme", "name": "Acme",
              "auth": {{ "issuer": "https://id.acme.dev", "client_id": "keeper" }},
              "config": {{ "url": "https://git.acme.dev/people/keeper-config.git" }} {extra} }}"#
     ))
     .expect("descriptor");
-    let session = StoredSession {
-        binding: Binding::session(&d),
-        iss: d.auth.issuer.clone(),
-        sub: "sub-1".to_owned(),
-        refresh_token: None,
-        access_token: "account-token".to_owned(),
-        access_expires_ms: Some(chrono::Utc::now().timestamp_millis() + 3_600_000),
-        id_token: String::new(),
-        login: "tgorka".to_owned(),
-        display_name: "tgorka".to_owned(),
-        email: None,
-        roles: Vec::new(),
-        sign_in: Some("seeded".to_owned()),
-    };
+    let session = StoredSession::new(
+        &d,
+        SessionDraft {
+            iss: d.auth.issuer.clone(),
+            sub: "sub-1".to_owned(),
+            refresh_token: None,
+            access_token: "account-token".to_owned(),
+            access_expires_ms: Some(chrono::Utc::now().timestamp_millis() + 3_600_000),
+            id_token: String::new(),
+            login: "tgorka".to_owned(),
+            display_name: "tgorka".to_owned(),
+            email: None,
+            roles: Vec::new(),
+            sign_in: Some("seeded".to_owned()),
+        },
+    );
     store_session(p, &d.id, &session).expect("seed session");
     d
 }
