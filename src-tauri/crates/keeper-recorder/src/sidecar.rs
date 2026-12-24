@@ -19,13 +19,13 @@
 //! non-test build sees the port as dead code — an intentional, allowed seam.
 #![allow(dead_code)]
 
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::Arc;
 
 use keeper_core::error::CoreError;
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use keeper_core::platform::Platform;
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use keeper_core::recording::{
     capabilities_request, list_sources_request, parse_capabilities_result, parse_event, parse_log,
     parse_request_camera_result, parse_request_microphone_result,
@@ -39,7 +39,7 @@ use keeper_core::vm::{RecordingCapabilitiesVm, RecordingSourcesVm, TccPermission
 /// The logical sidecar name for the first-party Swift capture sidecar (Story 16.1).
 /// Resolved per-arch next to the executable via [`Platform::sidecar_path`]
 /// (`keeper-rec-aarch64-apple-darwin`).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const KEEPER_REC_SIDECAR_NAME: &str = "keeper-rec";
 
 /// Aborts the wrapped task when dropped — tears down the `keeper-rec` stdout reader
@@ -49,10 +49,10 @@ const KEEPER_REC_SIDECAR_NAME: &str = "keeper-rec";
 /// daemon must never be orphaned when the session future is cancelled — unlike the
 /// short-lived launch-and-leave `bbctl` CLI); on the normal EOF path the process is
 /// reaped and its exit status inspected below.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -62,37 +62,37 @@ impl Drop for AbortOnDrop {
 /// The fixed correlation id for the one-shot `getCapabilities` round-trip. Each
 /// request/response call spawns a fresh sidecar, so a constant id is unambiguous
 /// (a persistent multi-request session is 16.6's concern).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const CAPABILITIES_REQUEST_ID: u64 = 1;
 
 /// The fixed correlation id for the one-shot `listSources` round-trip.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const LIST_SOURCES_REQUEST_ID: u64 = 2;
 
 /// The fixed correlation id for the one-shot `requestScreenRecording` round-trip
 /// (Story 16.5).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const REQUEST_SCREEN_RECORDING_REQUEST_ID: u64 = 3;
 
 /// The fixed correlation id for the session-opening `startRecording` request
 /// (Story 16.6). Each session is a fresh sidecar spawn, so a constant is
 /// unambiguous; the id-carrying acknowledgement is skipped by the event reader
 /// ([`parse_event`] recognizes only `event` lines).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const START_RECORDING_REQUEST_ID: u64 = 4;
 
 /// The fixed correlation id for the session-closing `stop` request (Story 16.6).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const STOP_RECORDING_REQUEST_ID: u64 = 5;
 
 /// The fixed correlation id for the one-shot `requestMicrophone` round-trip
 /// (Story 19.3).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const REQUEST_MICROPHONE_REQUEST_ID: u64 = 6;
 
 /// The fixed correlation id for the one-shot `requestCamera` round-trip
 /// (Story 20.1).
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const REQUEST_CAMERA_REQUEST_ID: u64 = 7;
 
 /// The bound on one permission pre-flight round-trip against the sidecar (Story
@@ -103,7 +103,7 @@ const REQUEST_CAMERA_REQUEST_ID: u64 = 7;
 /// expected millisecond round-trip (`CGRequestScreenCaptureAccess` returns
 /// immediately; the OS prompt is posted asynchronously), tight enough that the
 /// Recording view recovers promptly.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The bound on the `requestMicrophone` round-trip (Story 19.3, AD-36). Unlike
@@ -113,7 +113,7 @@ const PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 /// pre-flight's 5 s bound would kill the sidecar mid-prompt. Two minutes is
 /// generous for a modal prompt while still guaranteeing a wedged sidecar
 /// resolves a clean error instead of pending forever.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 const MIC_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Bound a pre-flight round-trip future with `timeout` (Story 16.5): on expiry
@@ -121,7 +121,7 @@ const MIC_PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// [`RecordingError::SidecarFailed`](keeper_core::error::RecordingError::SidecarFailed)
 /// names the unanswered method. The timeout lives here in the shell only;
 /// `keeper-core` stays tokio-free.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn bounded<T>(
     method: &str,
     timeout: std::time::Duration,
@@ -155,7 +155,7 @@ async fn bounded<T>(
 /// [`RecordingError::Protocol`](keeper_core::error::RecordingError::Protocol).
 /// Never a panic. (`run_session` pipes stdin too since 16.6 — it carries the
 /// start/stop requests — but stays a separate, streaming code path.)
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn request_response(
     path: &std::path::Path,
     request_line: &str,
@@ -270,7 +270,7 @@ async fn request_response(
 /// executable harness can drive the real body without a bundled sidecar.
 /// Bounded by `timeout` (Story 16.5) — the trait method passes
 /// [`PREFLIGHT_TIMEOUT`]; tests pass a short bound to exercise the hang path.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn fetch_capabilities(
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -303,7 +303,7 @@ async fn fetch_capabilities(
 /// error rather than hanging the picker's ~3s poll — the same anti-spinner
 /// guard [`fetch_capabilities`] uses. Split from the trait method so the
 /// fake-executable harness can drive the real body.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn fetch_sources(
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -326,7 +326,7 @@ async fn fetch_sources(
 /// the request to keeper because the sidecar is keeper's own child process) and
 /// answers `{granted}`. Bounded by `timeout` like [`fetch_capabilities`]. Split
 /// from the trait method so the fake-executable harness can drive the real body.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn fetch_request_screen_recording(
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -354,7 +354,7 @@ async fn fetch_request_screen_recording(
 /// [`MIC_PROMPT_TIMEOUT`], not the millisecond-scale pre-flight bound, because
 /// the answer legitimately waits on a human. Split from the trait method so
 /// the fake-executable harness can drive the real body.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn fetch_request_microphone(
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -382,7 +382,7 @@ async fn fetch_request_microphone(
 /// `timeout` — the trait method reuses the [`MIC_PROMPT_TIMEOUT`] human-scale
 /// bound, because the answer legitimately waits on a human. Split from the
 /// trait method so the fake-executable harness can drive the real body.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn fetch_request_camera(
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -404,12 +404,12 @@ async fn fetch_request_camera(
 /// 16.2, AD-24). `is_available` is simply whether the `keeper-rec` sidecar resolves;
 /// `run_session` spawns it via `tokio::process` on the resolved path — no
 /// `tauri-plugin-shell`, no new capability.
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub struct DesktopRecorder {
     platform: Arc<dyn Platform>,
 }
 
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl DesktopRecorder {
     /// Construct a recorder sharing the app's platform port (for sidecar resolution).
     pub fn new(platform: Arc<dyn Platform>) -> Self {
@@ -417,7 +417,7 @@ impl DesktopRecorder {
     }
 }
 
-#[cfg(desktop)]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl keeper_core::recording::Recorder for DesktopRecorder {
     fn is_available(&self) -> bool {
         self.platform.sidecar_path(KEEPER_REC_SIDECAR_NAME).is_ok()
@@ -609,19 +609,16 @@ impl keeper_core::recording::Recorder for DesktopRecorder {
 /// an iPhone or an Android device never records, so this is honest about its
 /// absence: `is_available` is `false` and `run_session` returns
 /// [`CoreError::Unsupported`], never a spawn, never a panic.
-#[cfg(mobile)]
 pub struct MobileRecorder;
 
-#[cfg(mobile)]
 impl MobileRecorder {
     /// The one refusal every phone and tablet gives for recording — this
     /// recorder's and `ipc::device_ulid`'s mobile twin's alike.
-    pub(crate) fn refused() -> CoreError {
+    pub fn refused() -> CoreError {
         CoreError::Unsupported("recording is not available on a phone or tablet".to_owned())
     }
 }
 
-#[cfg(mobile)]
 impl keeper_core::recording::Recorder for MobileRecorder {
     fn is_available(&self) -> bool {
         false
@@ -657,11 +654,50 @@ impl keeper_core::recording::Recorder for MobileRecorder {
     }
 }
 
-#[cfg(all(test, desktop))]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 mod tests {
     use super::*;
-    use crate::ipc::DesktopPlatform;
     use keeper_core::recording::Recorder;
+    use keeper_core::vm::NotifyTarget;
+
+    struct NoSidecarPlatform;
+
+    impl Platform for NoSidecarPlatform {
+        fn data_dir(&self) -> Result<std::path::PathBuf, CoreError> {
+            Err(CoreError::Unsupported("test".to_owned()))
+        }
+        fn keychain_set(&self, _key: &str, _value: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn keychain_get(&self, _key: &str) -> Result<Option<String>, CoreError> {
+            Ok(None)
+        }
+        fn keychain_delete(&self, _key: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn open_url(&self, _url: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn notify(
+            &self,
+            _title: &str,
+            _body: &str,
+            _target: &NotifyTarget,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, name: &str) -> Result<std::path::PathBuf, CoreError> {
+            Err(CoreError::Unsupported(format!(
+                "sidecar {name:?} not found next to the executable"
+            )))
+        }
+        fn exclude_from_backup(&self, _path: &std::path::Path) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _count: Option<u32>) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
 
     /// In the dev/CI test env there is no bundled `keeper-rec` sidecar next to the
     /// test binary, so `sidecar_path("keeper-rec")` returns `Unsupported` and the
@@ -670,7 +706,7 @@ mod tests {
     /// same env is covered by the AC; it is not spawned here.)
     #[test]
     fn desktop_recorder_is_unavailable_without_bundled_sidecar() {
-        let recorder = DesktopRecorder::new(Arc::new(DesktopPlatform));
+        let recorder = DesktopRecorder::new(Arc::new(NoSidecarPlatform));
         assert!(
             !recorder.is_available(),
             "no bundled keeper-rec in the test env → is_available() must be false"
@@ -686,8 +722,10 @@ mod tests {
 
     /// Write a minimal executable shell script to the OS temp dir and return its
     /// path. Removed by [`FakeSidecar`]'s `Drop` even when an assertion fails.
+    #[cfg(unix)]
     struct FakeSidecar(std::path::PathBuf);
 
+    #[cfg(unix)]
     impl FakeSidecar {
         fn write(name: &str, body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
@@ -704,6 +742,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for FakeSidecar {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -711,8 +750,10 @@ mod tests {
     }
 
     /// A canned, protocol-matching `getCapabilities` response body (id 1).
+    #[cfg(unix)]
     const CANNED_CAPABILITIES: &str = r#"{"id":1,"result":{"protocolVersion":1,"macos":"15.5.0","features":{"systemAudio":true,"microphone":false,"camera":false},"permissions":{"screenRecording":"granted","microphone":"notDetermined","camera":"notDetermined"}}}"#;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_response_skips_interleaved_lines_and_reaps() {
         // The script echoes an unsolicited event line and a garbage line BEFORE the
@@ -728,6 +769,7 @@ mod tests {
         assert_eq!(line, CANNED_CAPABILITIES);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_response_honors_response_despite_late_nonzero_exit() {
         // A response that arrived is the contract — a late non-zero exit after the
@@ -740,6 +782,7 @@ mod tests {
         assert_eq!(line, CANNED_CAPABILITIES);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_response_surfaces_a_silent_clean_exit_as_protocol_fault() {
         // A sidecar that exits 0 without ever answering is a protocol fault, not a
@@ -758,6 +801,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn mismatched_protocol_version_resolves_unsupported() {
         // The real `fetch_capabilities` body against a sidecar reporting version 2:
@@ -775,6 +819,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn future_version_with_a_changed_shape_still_resolves_unsupported() {
         // A realistic v2 bump also changes the result shape. The handshake must
@@ -793,6 +838,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_request_screen_recording_round_trips_the_fake_sidecar() {
         // The real `fetch_request_screen_recording` body against a fake sidecar
@@ -808,6 +854,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_sidecar_resolves_a_clean_timeout_error_not_a_spinner() {
         // The spinner guard (Story 16.5): a sidecar that reads the request and then
@@ -845,6 +892,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_request_microphone_round_trips_the_fake_sidecar() {
         // Story 19.3: the real `fetch_request_microphone` body against a fake
@@ -865,6 +913,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_request_microphone_resolves_a_clean_timeout_error() {
         // Story 19.3: even with the generous human-scale prompt bound in
@@ -886,6 +935,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_request_camera_round_trips_the_fake_sidecar() {
         // Story 20.1: the real `fetch_request_camera` body against a fake
@@ -907,6 +957,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_request_camera_resolves_a_clean_timeout_error() {
         // Story 20.1: even with the generous human-scale prompt bound in
@@ -928,6 +979,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_sources_round_trips_the_fake_sidecar() {
         // Story 19.1: the sources round-trip now carries real applications
@@ -947,6 +999,7 @@ mod tests {
         assert!(vm.applications[0].icon.is_some());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_list_sources_resolves_a_clean_timeout_error_not_a_spinner() {
         // Story 19.1: `listSources` enumeration is async on the sidecar

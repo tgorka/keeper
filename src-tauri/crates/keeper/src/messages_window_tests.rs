@@ -330,7 +330,7 @@ fn the_shell_denies_new_windows_and_tells_of_a_sign_out() {
         assert!(next.contains(&format!("LIFE.on({said}")), "{heard} {next}");
     }
 
-    let commands = include_str!("ipc.rs");
+    let commands = include_str!("ipc/matrix_auth_crypto.rs");
     let from = commands
         .find("pub async fn sign_out(")
         .expect("the command");
