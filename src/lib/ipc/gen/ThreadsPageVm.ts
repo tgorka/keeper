@@ -9,7 +9,13 @@ export type ThreadsPageVm = {
 /**
  * The index's revision this page was read at.
  */
-revision: number, counts: ShelfCountsVm, rows: Array<ThreadRowVm>, 
+revision: number, 
+/**
+ * The companion server's environment id: lets keeper tell a saved
+ * conversation of this machine's T3 from another machine's even when this
+ * shelf is empty.
+ */
+environmentId?: string, counts: ShelfCountsVm, rows: Array<ThreadRowVm>, 
 /**
  * The cursor of the next page; `null` on the last.
  */

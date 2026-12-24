@@ -617,6 +617,35 @@ pub async fn mobile_only_twin() {}
         except ValueError as error:
             if "no shared: or desktop: command list" not in str(error):
                 failures.append(f"modular empty domain: wrong error: {error}")
+        # Directory module facade (`ipc/mod.rs` with `pub use sub::*;`, `super::` calls,
+        # and `ipc/tests/*.rs` skipped): commands registered as `ipc::*` resolve cleanly.
+        (modular / "commands/alpha.rs").write_text(
+            "command_domain! { shared: [ ipc::reexported_cmd, ], desktop: [], mobile: [], }\n"
+        )
+        (modular / "lib.rs").write_text(
+            "mod commands;\nmod ipc;\nmod hq_ipc;\nmod files_drives;\nmod shell_mode;\n"
+            "fn run_with() { let _ = tauri::Builder::default().invoke_handler(window_gate::gated(commands::dispatch)); }\n"
+        )
+        (modular / "ipc").mkdir(exist_ok=True)
+        (modular / "ipc/tests").mkdir(exist_ok=True)
+        (modular / "ipc/mod.rs").write_text(
+            "mod helper;\nmod sub;\npub use sub::*;\n#[cfg(test)]\nmod tests;\n"
+        )
+        (modular / "ipc/helper.rs").write_text(
+            "pub(crate) fn touch() { let _ = crate::files_drives::held(); }\n"
+            "pub(crate) fn via_val(_: ()) { let _ = crate::hq_ipc::service(); }\n"
+        )
+        (modular / "ipc/sub.rs").write_text(
+            "use super::helper::{touch, via_val};\n#[tauri::command]\npub async fn reexported_cmd() { touch(); let _ = Some(()).map(via_val); }\n"
+        )
+        (modular / "ipc/tests/ignored.rs").write_text(
+            "fn t() { crate::hq_ipc::service(); }\n"
+        )
+        d_found, d_commands = gate.reaches(inert=["hq_ipc::end"], src=modular)
+        if d_commands != 1:
+            failures.append(f"directory facade commands read: {d_commands} (expected 1)")
+        if set(d_found) != {"reexported_cmd:drives", "reexported_cmd:hq"}:
+            failures.append(f"directory facade reaches: {sorted(d_found)}")
     finally:
         shutil.rmtree(modular, ignore_errors=True)
 

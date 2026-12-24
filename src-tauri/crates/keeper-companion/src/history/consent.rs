@@ -153,6 +153,7 @@ async fn take_back(companion: &Companion, scope: ConsentScope) -> Result<Compani
     }
     if any {
         companion.notices().say(Notice::HistoryChanged);
+        companion.notices().moved();
     }
     Ok(crate::status::status(companion).await)
 }
@@ -225,6 +226,7 @@ pub async fn keep(companion: &Companion, input: KeepInput) -> Result<CompanionSt
     .await?;
     mend(companion, environment).await;
     companion.notices().say(Notice::HistoryChanged);
+    companion.notices().moved();
     Ok(crate::status::status(companion).await)
 }
 

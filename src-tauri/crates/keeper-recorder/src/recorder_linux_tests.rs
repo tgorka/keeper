@@ -17,7 +17,7 @@ use keeper_core::recording::{
 use tokio::sync::oneshot;
 
 use super::{Format, LinuxAudioRecorder, Microphone, Sound, SoundServer};
-use crate::recording_audio::{Loudness, PauseControl};
+use crate::pause::{Loudness, PauseControl};
 
 /// A room with tones in it. `first` breaks after so many buffers of ten milliseconds,
 /// and is then gone from the list, as an unplugged microphone is.
@@ -166,7 +166,7 @@ struct Live {
 }
 
 fn now_ms() -> u64 {
-    crate::ipc::epoch_ms_now()
+    crate::error::epoch_ms_now()
 }
 
 impl Live {

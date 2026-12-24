@@ -223,7 +223,7 @@ mod tests {
     /// that gives a staged copy back says so, and every window's events are heard.
     #[test]
     fn the_shell_asks_before_it_reads_and_hears_every_window() {
-        let commands = include_str!("ipc.rs");
+        let commands = include_str!("ipc/matrix_chat.rs");
         let body = |name: &str| {
             let from = commands
                 .find(&format!("pub async fn {name}("))

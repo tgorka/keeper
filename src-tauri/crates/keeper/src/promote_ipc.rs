@@ -7,6 +7,119 @@
 //! lives in `keeper_agent::promote`.
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use serde::Serialize;
+
+/// Where the promotion panel opens for a node on the map (story 2.6): a
+/// session's folder node, or a saved conversation node inside one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteTargetVm {
+    /// Registered sessions root id (`files-<hex>`), or `None` when promotion
+    /// is unavailable on this device.
+    pub root_id: Option<String>,
+    /// Session id (`SessionRowVm.id`), or `None` when unavailable on this device.
+    pub session_id: Option<String>,
+    /// Human-readable session title (README H1 or folder name).
+    pub title: String,
+    /// Zone-relative session folder path (`active/<name>` or `archive/<year>/<name>`).
+    pub session_path: String,
+    /// Plain reason why promotion cannot open on this device, or `None` when ready.
+    pub unavailable: Option<String>,
+}
+
+/// Resolve a drive path on the map to its promotion target (story 2.6):
+/// returns `Ok(None)` when the path is neither a session folder nor inside
+/// one; returns `Ok(Some(target))` with either `(rootId, sessionId)` ready or
+/// a plain `unavailable` sentence when the sessions zone or folder is not kept
+/// on this device. Main window only.
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn sessions_promote_target(
+    domain: String,
+    drive: String,
+    path: String,
+    allow_inside: Option<bool>,
+) -> Result<Option<PromoteTargetVm>, IpcError> {
+    let held = crate::files_drives::held();
+    let matched = held
+        .into_iter()
+        .find(|one| one.domain == domain && (drive.is_empty() || one.drive == drive));
+    let Some(held_drive) = matched else {
+        return Ok(None);
+    };
+    let Some(zone_subpath) = held_drive
+        .roles
+        .get(keeper_files_api::roles::SESSIONS)
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let Some(session_path) = crate::sessions_root::session_rel_in_zone(
+        &zone_subpath,
+        &path,
+        allow_inside.unwrap_or(false),
+    ) else {
+        return Ok(None);
+    };
+    let fallback_title = session_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&session_path)
+        .to_owned();
+    let root_id = held_drive.id();
+    if crate::sessions_root::zone_of(&root_id).is_none() {
+        return Ok(Some(PromoteTargetVm {
+            root_id: None,
+            session_id: None,
+            title: fallback_title,
+            session_path,
+            unavailable: Some(
+                "Keep this drive's sessions folder on this device to promote files from this session."
+                    .to_owned(),
+            ),
+        }));
+    }
+    let root_id_scan = root_id.clone();
+    let rel_scan = session_path.clone();
+    let row = tauri::async_runtime::spawn_blocking(move || {
+        crate::sessions_root::ensure_row_by_path(&root_id_scan, &rel_scan)
+    })
+    .await
+    .map_err(|join| IpcError {
+        code: IpcErrorCode::Internal,
+        message: format!("promote-target task failed: {join}"),
+        account_id: None,
+        retriable: false,
+    })?;
+    match row {
+        Some(row) => Ok(Some(PromoteTargetVm {
+            root_id: Some(root_id),
+            session_id: Some(row.id),
+            title: row.title,
+            session_path: row.path,
+            unavailable: None,
+        })),
+        None => Ok(Some(PromoteTargetVm {
+            root_id: None,
+            session_id: None,
+            title: fallback_title,
+            session_path,
+            unavailable: Some("This session folder is not kept on this device yet.".to_owned()),
+        })),
+    }
+}
+
+#[cfg(not(desktop))]
+#[tauri::command]
+pub fn sessions_promote_target(
+    domain: String,
+    drive: String,
+    path: String,
+    allow_inside: Option<bool>,
+) -> Result<Option<PromoteTargetVm>, IpcError> {
+    let _ = (domain, drive, path, allow_inside);
+    Err(unsupported())
+}
 
 #[cfg(desktop)]
 fn root_error(root_id: &str) -> IpcError {

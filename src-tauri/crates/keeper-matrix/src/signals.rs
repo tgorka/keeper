@@ -322,7 +322,12 @@ mod tests {
         collect_rs(&matrix_src, &mut sources);
         collect_rs(&core_src, &mut sources);
         collect_rs(&ipc_src, &mut sources);
-        for sibling in ["keeper-oidc", "keeper-telemetry", "keeper-document"] {
+        for sibling in [
+            "keeper-oidc",
+            "keeper-telemetry",
+            "keeper-document",
+            "keeper-recorder",
+        ] {
             let dir = manifest.join(format!("../{sibling}/src"));
             assert!(
                 dir.is_dir(),

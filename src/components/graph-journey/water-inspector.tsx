@@ -6,11 +6,13 @@
  * AgentSlot) without leaving the map.
  */
 import {
+  ArrowUpRight,
   ChevronDown,
   ChevronUp,
   CircleCheck,
   CornerDownRight,
   Database,
+  ExternalLink,
   FilePlus,
   FileText,
   FolderOpen,
@@ -18,6 +20,7 @@ import {
   Info,
   Link2,
   Lock,
+  MessageSquare,
   Pencil,
   ScrollText,
   ShieldAlert,
@@ -36,6 +39,7 @@ import {
 } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import { SourceCard } from "@/components/viewers/source-card";
+import { coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphInspectorPropertyVm,
@@ -46,6 +50,11 @@ import type {
   GraphStoneMode,
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
+import {
+  conversationOriginNote,
+  conversationRefOf,
+  isOtherMachineConversation,
+} from "@/lib/places/conversation-ref";
 import { type OpenAddress, openInTab } from "@/lib/sources/open-source";
 import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
@@ -53,8 +62,10 @@ import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
+import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
+import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
 import {
   anyPending,
   type Draft,
@@ -477,6 +488,23 @@ export interface WaterInspectorProps {
   onRules?(node: GraphRiverNodeVm): void;
   onRenameNode?(node: GraphRiverNodeVm, currentName: string): void;
   onDeleteNode?(node: GraphRiverNodeVm): void;
+  /** Conversation opener for a saved conversation node (story 2.6). */
+  conversation?: JourneyConversationShell;
+  /** Promotion panel bridge for a session folder or saved conversation inside one (story 2.6). */
+  promote?: JourneyPromoteShell;
+  onOpenChat?(request: {
+    node: GraphRiverNodeVm;
+    threadId: string;
+    environmentId: string;
+    title: string;
+  }): void;
+  onOpenPromote?(request: {
+    node: GraphRiverNodeVm;
+    rootId: string;
+    sessionId: string;
+    sessionTitle: string;
+  }): void;
+  onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
 }
 
@@ -525,6 +553,38 @@ export function WaterInspector(props: WaterInspectorProps) {
   });
 
   const isExpanded = expanded || inspector.editing;
+  const savedConversation =
+    model === null || model.node.kind === "Collection" ? null : conversationRefOf(model);
+  const localEnv = props.conversation?.localEnvironment() ?? null;
+  const otherMachineConversation =
+    savedConversation !== null && isOtherMachineConversation(savedConversation, localEnv);
+  const conversationOrigin =
+    savedConversation === null ? null : conversationOriginNote(savedConversation, localEnv);
+  const isSavedConversation = savedConversation !== null;
+  const [promoteTarget, setPromoteTarget] = useState<PromoteTarget | null>(null);
+  const promoteShell = props.promote;
+  useEffect(() => {
+    if (model === null || drive === null || promoteShell === undefined) {
+      setPromoteTarget(null);
+      return;
+    }
+    const eligible = model.node.kind === "Collection" || isSavedConversation;
+    if (!eligible) {
+      setPromoteTarget(null);
+      return;
+    }
+    let live = true;
+    setPromoteTarget(null);
+    void resolveNodePromote(coreClient(), drive, model, promoteShell, isSavedConversation).then(
+      (target) => {
+        if (live) setPromoteTarget(target);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [model, drive, promoteShell, isSavedConversation]);
+
   const locator = model === null ? undefined : propertyOf(model, LOCATOR_KEY);
   /** The address of what stands outside keeper, and what can be done with it. */
   const source =
@@ -641,6 +701,65 @@ export function WaterInspector(props: WaterInspectorProps) {
           )}
           <span className="journey-water-rule" aria-hidden />
           <div className="journey-water-head-actions">
+            {!inspector.editing && model !== null && savedConversation !== null && (
+              <button
+                type="button"
+                className="journey-water-btn"
+                data-testid="inspector-open-conversation"
+                disabled={props.conversation === undefined}
+                title={
+                  props.conversation === undefined
+                    ? "Open this conversation in keeper on your computer."
+                    : (conversationOrigin ?? undefined)
+                }
+                onClick={() => {
+                  if (props.onOpenChat === undefined) return;
+                  openSavedConversation(model.node, savedConversation, props.conversation, {
+                    openChat: props.onOpenChat,
+                    refuse: (sentence) => props.onRefuse?.(sentence),
+                  });
+                }}
+              >
+                {otherMachineConversation ? (
+                  <ExternalLink className="size-3.5" aria-hidden />
+                ) : (
+                  <MessageSquare className="size-3.5" aria-hidden />
+                )}
+                {otherMachineConversation
+                  ? "Open conversation (another machine)"
+                  : "Open conversation"}
+              </button>
+            )}
+            {!inspector.editing && model !== null && promoteTarget !== null && (
+              <button
+                type="button"
+                className="journey-water-btn"
+                data-testid="inspector-promote"
+                disabled={
+                  promoteTarget.rootId === null ||
+                  promoteTarget.sessionId === null ||
+                  promoteTarget.unavailable !== null
+                }
+                title={promoteTarget.unavailable ?? `Promote from “${promoteTarget.title}”`}
+                onClick={() => {
+                  if (
+                    promoteTarget.rootId !== null &&
+                    promoteTarget.sessionId !== null &&
+                    promoteTarget.unavailable === null
+                  ) {
+                    props.onOpenPromote?.({
+                      node: model.node,
+                      rootId: promoteTarget.rootId,
+                      sessionId: promoteTarget.sessionId,
+                      sessionTitle: promoteTarget.title,
+                    });
+                  }
+                }}
+              >
+                <ArrowUpRight className="size-3.5" aria-hidden />
+                Promote…
+              </button>
+            )}
             {!inspector.editing && model !== null && isCollection && (
               <>
                 {props.onNewFile !== undefined && (
@@ -890,12 +1009,22 @@ export function WaterInspector(props: WaterInspectorProps) {
                 </div>
 
                 <div className="journey-water-end">
-                  <SummaryHighlight
-                    model={model}
-                    shown={shown}
-                    onOpenLink={props.onOpenLink}
-                    source={source}
-                  />
+                  {conversationOrigin !== null ? (
+                    <div
+                      className="journey-water-detail"
+                      data-testid="inspector-conversation-origin"
+                    >
+                      <span className="journey-water-label">Conversation</span>
+                      <p className="journey-water-quiet">{conversationOrigin}</p>
+                    </div>
+                  ) : (
+                    <SummaryHighlight
+                      model={model}
+                      shown={shown}
+                      onOpenLink={props.onOpenLink}
+                      source={source}
+                    />
+                  )}
                 </div>
               </div>
             </>
@@ -1019,6 +1148,17 @@ export function WaterInspector(props: WaterInspectorProps) {
                   ))}
                 </dl>
               </section>
+
+              {conversationOrigin !== null && (
+                <section
+                  className="journey-water-subsec"
+                  aria-label="Conversation"
+                  data-testid="inspector-conversation-section"
+                >
+                  <h4>Conversation</h4>
+                  <p className="journey-water-quiet">{conversationOrigin}</p>
+                </section>
+              )}
 
               {model.description != null && model.description.trim() !== "" && (
                 <section className="journey-water-subsec" aria-label="Description">
