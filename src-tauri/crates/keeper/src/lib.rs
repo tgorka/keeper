@@ -781,7 +781,10 @@ pub fn run_with(mode: Mode) {
             // The files success edge: pins and release under each drive's
             // mode, inside keeper-files (119.1).
             #[cfg(desktop)]
-            files_ipc::spawn_round_driver();
+            files_ipc::spawn_round_driver({
+                let app = app.handle().clone();
+                move || files_ipc::held_differ(&app)
+            });
             // Write-back: a pinned folder is real files; what a person saves,
             // moves or deletes there reaches the drive (119.2).
             #[cfg(desktop)]

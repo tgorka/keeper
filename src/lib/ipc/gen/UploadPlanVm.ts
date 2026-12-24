@@ -13,7 +13,11 @@ folder: string, items: Array<UploadItemVm>,
 /**
  * Files that will be sent (not refused).
  */
-files: number, bytes: number, collisions: number, refused: number, 
+files: number, 
+/**
+ * Folders that will be created or populated (including empty folders).
+ */
+folders: number, bytes: number, collisions: number, refused: number, 
 /**
  * Why the whole upload is refused (nothing is sent), when it is.
  */
