@@ -4233,7 +4233,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "similar",
- "sysinfo",
  "tao",
  "tauri",
  "tauri-build",
@@ -4587,6 +4586,7 @@ dependencies = [
  "command-fds",
  "dbus-secret-service",
  "dirs 6.0.0",
+ "fs4",
  "futures-core",
  "keeper-a2ui",
  "keeper-a2ui-api",
@@ -4630,10 +4630,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ts-rs",
  "ulid 1.2.1",
 ]
 

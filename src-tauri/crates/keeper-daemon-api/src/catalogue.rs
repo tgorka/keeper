@@ -105,6 +105,10 @@ pub struct SettingsAnswer {
     /// The companion's switch (`companion.enabled`, CO/AD-2).
     #[serde(default)]
     pub companion: bool,
+    /// This device shares what it uses with the person's others
+    /// (`device.share_figures`, D-91).
+    #[serde(default)]
+    pub share_figures: bool,
     /// Which process hosts keeper's core on this device.
     pub daemon_mode: DaemonMode,
     /// Which process hosts it now.
@@ -157,6 +161,10 @@ pub struct SettingsChange {
     /// alone, as the socket's is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion: Option<bool>,
+    /// Whether this device shares what it uses (`device.share_figures`, D-91):
+    /// the person's alone too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_figures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mode: Option<DaemonMode>,
 }

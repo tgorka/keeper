@@ -101,6 +101,7 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     surfaces: false,
     web: false,
     companion: false,
+    shareFigures: false,
     host: "embedded",
     panelsLocal: false,
     ...overrides,

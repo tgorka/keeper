@@ -4533,6 +4533,8 @@ async fn discovery_sets_and_updates_store_slots_in_place() {
     hq.shutdown().await;
 }
 
+#[path = "figures_tests.rs"]
+mod figures_tests;
 #[path = "home_tests.rs"]
 mod home_tests;
 #[path = "publish_tests.rs"]

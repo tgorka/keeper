@@ -190,6 +190,9 @@ pub struct WireSettingsVm {
     /// server on this device (CO/AD-2). Read here, the companion itself is
     /// asked nothing.
     pub companion: bool,
+    /// `device.share_figures`: this device tells the person's others what it
+    /// uses (D-91).
+    pub share_figures: bool,
     /// Which process hosts keeper's core now (KD/AD-1, story E02 S3):
     /// `daemon` (keeper's background service), `embedded` (this app), or
     /// `embedded_fallback` (this app, because the background service did not

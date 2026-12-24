@@ -85,6 +85,7 @@ mod coverage {
         // CO/AD-2 (story companion E01 S1): the companion's switch, kept
         // beside `wire.enabled` and read by keeper-daemon alone.
         ("companion.enabled", STATE_DB),
+        ("device.share_figures", STATE_DB),
     ];
 
     const STATE_DB: &str =

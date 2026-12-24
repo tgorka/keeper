@@ -92,15 +92,38 @@ function windows(): KeeperWindowVm[] {
   return [main, ...opened.values()].map((one) => ({ ...one, focused: one.label === front }));
 }
 
-/** Listed with the two of `?hq=connected` until the server's directory forgets it: last on the Devices stone. */
-export const REMOVED_DEVICES: readonly HqDeviceVm[] = [
-  {
-    clientId: "ana.1c2d3e4f",
-    name: "keeper on an old laptop",
-    addedAtMs: Date.UTC(2025, 2, 3),
-    thisDevice: false,
-    revoked: true,
-  },
+const device = (clientId: string, name: string, over: Partial<HqDeviceVm>): HqDeviceVm => ({
+  clientId,
+  name,
+  addedAtMs: Date.UTC(2025, 2, 3),
+  thisDevice: false,
+  revoked: false,
+  sharing: "nothing",
+  figures: null,
+  ...over,
+});
+
+/**
+ * Listed on the Devices stone with the two of `?hq=connected`: one that shares its figures, one that did, one whose
+ * document this keeper cannot read, and one that is listed until the server's directory forgets it.
+ */
+export const MORE_DEVICES: readonly HqDeviceVm[] = [
+  device("ana.2d3e4f5a", "keeper on desk", {
+    sharing: "shares",
+    figures: {
+      atMs: Date.now() - 40_000,
+      cpuPercent: 61.2,
+      memoryUsedBytes: 21.5 * 1024 ** 3,
+      memoryTotalBytes: 32 * 1024 ** 3,
+      diskFreeBytes: 1.1e12,
+      diskTotalBytes: 2e12,
+      keeperCpuPercent: 0.4,
+      keeperMemoryBytes: 690 * 1024 ** 2,
+    },
+  }),
+  device("ana.3e4f5a6b", "keeper on studio", { sharing: "away" }),
+  device("ana.4f5a6b7c", "keeper on workshop", { sharing: "shares" }),
+  device("ana.1c2d3e4f", "keeper on an old laptop", { revoked: true }),
 ];
 
 /** A machine that is a little busy, never the same twice. */

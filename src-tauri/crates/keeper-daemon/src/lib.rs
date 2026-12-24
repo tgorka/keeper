@@ -53,6 +53,9 @@ pub mod companion;
 pub mod daemon_hq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
+// Every computer: a phone reads nothing of itself and links no `sysinfo`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod device_figures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod document_facts;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

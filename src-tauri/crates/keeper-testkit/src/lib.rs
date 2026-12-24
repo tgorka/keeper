@@ -113,6 +113,8 @@ pub struct FakeReplica {
     store: Mutex<Store>,
     /// Commits written so far: the next commit's id.
     commits: AtomicUsize,
+    /// Who is present on each key ([`FakeReplica::set_peers`]).
+    peers: Mutex<BTreeMap<String, Vec<Peer>>>,
     state: watch::Sender<ReplicaState>,
 }
 
@@ -122,6 +124,13 @@ impl FakeReplica {
     }
     pub fn set_presence_known(&self, known: bool) {
         self.state.send_modify(|state| state.presence_known = known);
+    }
+    /// Who is present on `key` from now on, as a frame of the socket says it.
+    pub fn set_peers(&self, key: &str, peers: Vec<Peer>) {
+        if let Ok(mut held) = self.peers.lock() {
+            held.insert(key.to_owned(), peers);
+        }
+        self.state.send_modify(|state| state.presence += 1);
     }
     /// Say `outbox` commits wait to be taken by the server.
     pub fn set_outbox(&self, outbox: usize) {
@@ -260,8 +269,9 @@ impl Replica for FakeReplica {
     fn set_presence(&self, _: &str, _: Option<Value>) -> Result<(), ReplicaError> {
         Ok(())
     }
-    fn presence(&self, _: &str) -> Result<Vec<Peer>, ReplicaError> {
-        Ok(Vec::new())
+    fn presence(&self, key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        let peers = self.peers.lock().map_err(|_| ReplicaError::Closed)?;
+        Ok(peers.get(key).cloned().unwrap_or_default())
     }
     /// Stages and commits as one step, as the adapter does: a body whose
     /// bytes are not at its address, or a commit with no operation, fails
@@ -425,6 +435,7 @@ impl Opener for FakeOpener {
             fetched_blobs: Mutex::new(Vec::new()),
             store: Mutex::new(Store::default()),
             commits: AtomicUsize::new(0),
+            peers: Mutex::default(),
             state,
         });
         self.opened

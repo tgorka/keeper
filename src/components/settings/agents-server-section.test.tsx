@@ -106,6 +106,8 @@ describe("AgentsServerSection (UX-DR-E106-1)", () => {
       addedAtMs: null,
       thisDevice: false,
       revoked: false,
+      sharing: "nothing" as const,
+      figures: null,
     };
     const paired: HqStatusVm = {
       server: "https://agents.example.org",
@@ -129,6 +131,8 @@ describe("AgentsServerSection (UX-DR-E106-1)", () => {
           addedAtMs: null,
           thisDevice: true,
           revoked: false,
+          sharing: "nothing",
+          figures: null,
         },
         kalypso,
       ],

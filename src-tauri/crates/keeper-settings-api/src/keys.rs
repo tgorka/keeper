@@ -1371,6 +1371,22 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether keeper speaks to your own coding-agent server on this device (the companion), over loopback only. While it is off keeper reads nothing of the companion's and opens no connection.",
         example: "",
     },
+    // D-91 (graph-modules E05 S3): the person's switch for sharing what this
+    // device uses; kept in `wire/state.db` beside `companion.enabled`, on only
+    // when it is `1`, surrounding spaces ignored.
+    KeySpec {
+        key: "device.share_figures",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "what a device uses is shared only from that device, by you; no file can switch it on",
+        ),
+        shape: Shape::Flag01,
+        default: "0",
+        summary: "Whether this device tells your other devices what it uses: processor, memory, disk, and what keeper takes of them, with no process by name. Once a minute, through your own drive, where your agents are connected too; the server passes it on and keeps nothing. Off, nothing of it leaves the device.",
+        example: "",
+    },
     // ---- wire ------------------------------------------------------------
     KeySpec {
         key: "wire.enabled",
@@ -1746,7 +1762,8 @@ daemon mode, and keeper's window itself otherwise, so both modes read the same
 switches. The first time a host holds the data directory's lock and finds no
 `state.db`, it copies those keys once from `keeper.db`, read-only and only when
 `keeper.db` exists; a key `keeper.db` lacks stays absent, and `keeper.db` is
-never read for them again.
+never read for them again. `companion.enabled` and `device.share_figures` stand
+there by the same rules and were never in `keeper.db`.
 
 The agents server's own settings — `agents.server_url`, `agents.default`,
 `agents.view_mode`, `device.name` and `ui.default_agent_chooser_dismissed` —

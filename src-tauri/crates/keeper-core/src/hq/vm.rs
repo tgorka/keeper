@@ -66,7 +66,7 @@ pub struct HqThisDeviceVm {
 }
 
 /// The agents server as Settings shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HqStatusVm {
@@ -148,7 +148,7 @@ pub struct HqEnrolmentVm {
 }
 
 /// One of the person's devices, read from a database's `clients` rows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HqDeviceVm {
@@ -160,6 +160,56 @@ pub struct HqDeviceVm {
     pub this_device: bool,
     /// Removed: listed until the directory forgets it, never revocable again.
     pub revoked: bool,
+    /// Whether it shares what it uses, as far as this device hears.
+    #[serde(default)]
+    pub sharing: HqSharing,
+    /// What it shares now. `null` where it shares nothing, and where this
+    /// keeper cannot read what it shares.
+    #[serde(default)]
+    pub figures: Option<DeviceFiguresVm>,
+}
+
+/// Whether one of the person's devices shares its figures (D-91).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum HqSharing {
+    /// This device does not hear the others now: it has no connection to a
+    /// drive that is the person's own.
+    #[default]
+    Unknown,
+    /// None was heard of it since keeper started.
+    Nothing,
+    /// It shared and is not heard any more. Nothing says why: it is away, or
+    /// its person switched it off there.
+    Away,
+    Shares,
+}
+
+/// What one of the person's devices says it uses, measured at `atMs` by its
+/// own clock. A figure it could not read is `null`, never 0, and no process is
+/// named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DeviceFiguresVm {
+    #[ts(type = "number")]
+    pub at_ms: i64,
+    /// Of the whole device, 0 to 100, as keeper's own below.
+    pub cpu_percent: Option<f32>,
+    #[ts(type = "number | null")]
+    pub memory_used_bytes: Option<u64>,
+    #[ts(type = "number | null")]
+    pub memory_total_bytes: Option<u64>,
+    /// Of the disk that holds keeper's data.
+    #[ts(type = "number | null")]
+    pub disk_free_bytes: Option<u64>,
+    #[ts(type = "number | null")]
+    pub disk_total_bytes: Option<u64>,
+    /// Of keeper and everything it started, together.
+    pub keeper_cpu_percent: Option<f32>,
+    #[ts(type = "number | null")]
+    pub keeper_memory_bytes: Option<u64>,
 }
 
 /// A code another device of this person can redeem.
