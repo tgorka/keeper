@@ -316,6 +316,26 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
     for effect in [Effect::Write, Effect::Decide, Effect::Present] {
         assert!(refused_effects.contains(&effect), "{effect:?}");
     }
+    // The removal of old versions, which nothing undoes, is keeper's app window's
+    // alone: no other window starts it (D-97).
+    let start = keeper_files_api::catalogue::OPERATIONS
+        .iter()
+        .find(|spec| spec.id == "files.start_removal")
+        .expect("files.start_removal");
+    assert!(admit_effect("main", start.id, Some(start.effect)).is_ok());
+    for label in [
+        journey.as_str(),
+        crate::messages_window::LABEL,
+        "voice",
+        "print-a1",
+        "quick-capture",
+        "companion",
+    ] {
+        assert!(
+            admit_effect(label, start.id, Some(start.effect)).is_err(),
+            "{label}"
+        );
+    }
     let edit = keeper_graph_api::OPERATIONS
         .iter()
         .find(|spec| spec.id == "graph.edit")

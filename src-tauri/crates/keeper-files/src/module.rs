@@ -25,9 +25,9 @@ use keeper_files_api::catalogue::{
     drive_root_refused, AcknowledgeInput, CompareInput, ContextCheckAnswer, ContextCheckInput,
     ContextReadAnswer, ContextReadInput, CopyInput, DecideInput, DeleteInput, DomainTarget,
     DrivesInput, EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput,
-    MkdirInput, MoveInput, ProposalInput, ProposalsInput, ProposeInput, PutInput, RestoreInput,
-    UnreviewedInput, VersionsInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES,
-    WIRE_PROPOSAL_INLINE_MAX_BYTES,
+    MkdirInput, MoveInput, OldVersionsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
+    RestoreInput, StartRemovalInput, UnreviewedInput, VersionsInput, MODULE, OPERATIONS,
+    PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
@@ -667,7 +667,18 @@ pub fn mkdir(files: &Files, input: &MkdirInput) -> Result<Value, OpError> {
     }))
 }
 
-/// One operation's own answer, by id, over an opened [`Files`].
+/// Why a command line hears that the start of a removal is no operation.
+pub const NOT_BY_A_COMMAND: &str =
+    "old versions are removed from keeper's own window, by the drive's owner, and nowhere else";
+
+/// There is no such operation: also said of the one that is for the person at
+/// keeper's own window alone, in the words an unknown id gets (D-97).
+fn unknown_operation(id: &str) -> OpError {
+    OpError::new(ErrorCode::NotFound, "unknown_operation", id)
+}
+
+/// One operation's own answer, by id, over an opened [`Files`]. A command line
+/// asks here, which an agent may run, so it never starts a removal.
 ///
 /// # Errors
 /// `input` is not the operation's, the id is not the module's, or the
@@ -706,6 +717,11 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.versions" => versions::versions(files, &read(input)?),
         "files.compare" => versions::compare(files, &read(input)?),
         "files.restore" => versions::restore(files, &read(input)?),
+        "files.old_versions" => versions::old_versions(files, &read(input)?),
+        "files.start_removal" => Err(OpError {
+            detail: NOT_BY_A_COMMAND.to_owned(),
+            ..unknown_operation(id)
+        }),
         "files.copy" => versions::copy(files, &read(input)?),
         "files.proposals" => review::proposals(files, &read(input)?),
         "files.proposal" => review::proposal(files, &read(input)?),
@@ -1026,6 +1042,36 @@ impl Module for FilesModule {
             versions::restore
         );
         bind!(write, Write, "files.copy", CopyInput, versions::copy);
+        bind!(
+            read,
+            Read,
+            "files.old_versions",
+            OldVersionsInput,
+            versions::old_versions
+        );
+        // The one act nothing undoes is the person's at keeper's own window. To
+        // whoever else asks it does not exist, whatever they sent with it.
+        let held = Arc::clone(&self.bindings);
+        let editing = self.editing;
+        bindings.decide(
+            "files.start_removal",
+            move |ctx: CallContext<Decide>, raw: Value| {
+                let held = Arc::clone(&held);
+                let theirs = editing && ctx.caller().is_local();
+                async move {
+                    if !theirs {
+                        return Err(unknown_operation("files.start_removal"));
+                    }
+                    let input: StartRemovalInput =
+                        serde_json::from_value(raw).map_err(|e| usage(&e.to_string()))?;
+                    let target = input.target.clone();
+                    blocking(&held, target, run_round, move |files| {
+                        versions::start_removal(files, &input)
+                    })
+                    .await
+                }
+            },
+        );
         bind!(
             read,
             Read,

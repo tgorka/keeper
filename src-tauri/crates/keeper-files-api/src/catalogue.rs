@@ -16,7 +16,10 @@
 //! file in `inbox/review`, the place it is meant for and what it was made from.
 //! `files.versions` and `files.compare` (read) and `files.restore` (write, no
 //! proposal form either) are a file's versions (graph-modules E09), read from
-//! `files.history`.
+//! `files.history`. `files.old_versions` (read) lists which of them may go, and
+//! `files.start_removal` (decide) starts that: the one act nothing undoes, so it
+//! is for the person at keeper's own window, and every other caller, the command
+//! line too, hears that there is no such operation (D-97).
 //!
 //! Behind the `catalogue` feature, off by default: keeper-hq pins this crate
 //! and builds none of it (`scripts/check-catalogue-coverage.py`).
@@ -36,7 +39,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hand_in::HandIn;
-use crate::versions::{FileVersion, NotCompared, OutsideText, TextComparison};
+use crate::retention::{Layer, Setting, State, Sum};
+use crate::versions::{FileVersion, NotCompared, OldFileVersion, OutsideText, TextComparison};
 use crate::{live_view, memory};
 
 /// The module's id.
@@ -693,6 +697,36 @@ pub struct CopyInput {
     pub beside: Option<String>,
 }
 
+const fn old_versions_page() -> u32 {
+    crate::retention::PAGE_MAX
+}
+
+/// `files.old_versions`' input: a page of a drive's old versions that may go, or
+/// of those of one file, with the ones that went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OldVersionsInput {
+    pub target: DomainTarget,
+    /// One file's alone, by its entry id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The page after this one: the `next` of the page before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum number of versions to return, up to 100.
+    #[serde(default = "old_versions_page")]
+    pub limit: u32,
+}
+
+/// `files.start_removal`' input: what the drive's owner was shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartRemovalInput {
+    pub target: DomainTarget,
+    /// The `setting` of `files.old_versions`, as it was answered.
+    pub setting: Setting,
+}
+
 /// `files.unreviewed`' input: one page of the unreviewed agent-, tool- and
 /// job-origin events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -818,9 +852,39 @@ answer!(
 answer!(
     /// `files.restore`' answer: `restored`, or nothing was written, because the
     /// file has another version by now (`changed`), holds that content already
-    /// (`unchanged`), or has changes on this device that were not sent yet
-    /// (`unsent`).
-    RestoreAnswer { outcome: String }
+    /// (`unchanged`), has changes on this device that were not sent yet
+    /// (`unsent`), or the version's content was removed (`removed`, and when).
+    RestoreAnswer {
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed_at_ms: Option<i64>,
+    }
+);
+
+answer!(
+    /// `files.old_versions`' answer, as the server judged it: those that are due
+    /// first, then those that wait, then the removed; in each the largest first.
+    OldVersionsAnswer {
+        /// False: an older server, which keeps every version for ever.
+        known: bool,
+        /// Null beside a `layer`: a document nobody can follow now.
+        setting: Option<Setting>,
+        // Whose document that is; null: nobody's, and everything is kept.
+        layer: Option<Layer>,
+        state: State,
+        /// The server's time: count from it.
+        now_ms: Option<i64>,
+        due: Sum,
+        waiting: Sum,
+        versions: Vec<OldFileVersion>,
+        next: Option<String>,
+    }
+);
+
+answer!(
+    /// `files.start_removal`' answer: `started`, or nothing was, because the drive
+    /// goes by another setting by now (`moved`).
+    StartRemovalAnswer { outcome: String }
 );
 
 answer!(
@@ -1134,6 +1198,13 @@ const EVENTS: Option<PageSpec> = Some(PageSpec {
 /// `files.versions`: the page's `next`.
 const VERSIONS: Option<PageSpec> = Some(PageSpec {
     cursor: "/before",
+    limit: "/limit",
+    next: "/next",
+});
+
+/// `files.old_versions`: the page's `next`.
+const OLD: Option<PageSpec> = Some(PageSpec {
+    cursor: "/after",
     limit: "/limit",
     next: "/next",
 });
@@ -1530,6 +1601,33 @@ pub static OPERATIONS: &[OperationSpec] = &[
         CliHint {
             words: &["files", "restore"],
             positional: &["/path"],
+        },
+        &[],
+    ),
+    OperationSpec {
+        page: OLD,
+        ..op(
+            "files.old_versions",
+            (Kind::Query, Effect::Read),
+            "which old versions of a drive's files may go, how large they are and by which \
+             setting; of one file also what was removed",
+            (schema::<OldVersionsInput>, schema::<OldVersionsAnswer>),
+            CliHint {
+                words: &["files", "old-versions"],
+                positional: &[],
+            },
+            &[],
+        )
+    },
+    op(
+        "files.start_removal",
+        (Kind::Command, Effect::Decide),
+        "start the removal of a drive's old versions by the setting its owner was shown; only \
+         from keeper's own window",
+        (schema::<StartRemovalInput>, schema::<StartRemovalAnswer>),
+        CliHint {
+            words: &["files", "start-removal"],
+            positional: &[],
         },
         &[],
     ),

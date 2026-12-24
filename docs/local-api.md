@@ -513,6 +513,9 @@ The dispatcher enforces these rules on every request arriving over the local soc
 
 - `decide` and `secret` operations do not exist for a wire caller. Calling one returns `NOT_FOUND`
   with the exact bytes of an unknown id.
+- The start of the removal of old versions, `files.start_removal`, is a decision that even `keeper-cli` with keeper quit does not
+  have: it belongs to the person at keeper's own window ([D-97](decisions.md)). `files.old_versions` is a read and says which
+  versions may go.
 - Writes follow `wire.writes`, which defaults to `refuse`. Under `propose`, a write becomes a graph
   proposal whose only reviewer is the person, decided in keeper's Settings list. Under `apply`, a
   write lands as the person's own.

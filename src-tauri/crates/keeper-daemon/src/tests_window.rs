@@ -855,10 +855,10 @@ async fn the_window_follows_keeperds_connections() {
     let answer = call(&channel, "connection_sync_now", gone.clone()).await;
     let none = json!("This connection is not there any more.");
     assert_eq!(answer.expect("an answer"), none);
-    let keep = json!({
+    let side = json!({
         "domain": "tgdrive", "name": "code", "entry_id": "e", "keep": "outside",
     });
-    let answer = call(&channel, "connection_keep", keep.clone()).await;
+    let answer = call(&channel, "connection_keep", side.clone()).await;
     assert_eq!(answer.expect("an answer"), none);
     let origin = json!({"domain": "tgdrive", "entry_id": "e", "text": null});
     let answer = call(&channel, "connection_origin", origin).await;
@@ -868,13 +868,30 @@ async fn the_window_follows_keeperds_connections() {
     let refused = answer.expect("an answer")["sentence"].clone();
     assert_eq!(refused, json!("This drive is no longer on this device."));
 
+    // graph-modules E09 S5: how long the drive keeps old versions, beside them.
+    let kept = call(&channel, "old_versions_setting", json!({"domain": null})).await;
+    let kept = kept.expect("an answer");
+    assert_eq!(
+        (&kept[0]["domain"], &kept[0]["layer"]),
+        (&json!("tgdrive"), &json!(null))
+    );
+    let keep = json!({"domain": "elsewhere", "was": null,
+                      "keep": {"keepDays": 90, "scope": "media"}});
+    let answer = call(&channel, "old_versions_keep", keep.clone()).await;
+    assert_eq!(
+        answer.expect("an answer"),
+        json!(null),
+        "no such drive here"
+    );
+
     let wire = Client::connect(dir.path(), "keeperd-window-test")
         .await
         .expect("wire.sock");
     let press = json!({"command": "connection_sync_now", "args": gone});
-    let choice = json!({"command": "connection_keep", "args": keep});
+    let choice = json!({"command": "connection_keep", "args": side});
+    let change = json!({"command": "old_versions_keep", "args": keep});
     for each in [Door::Cli, Door::Mcp] {
-        for one in [&press, &choice] {
+        for one in [&press, &choice, &change] {
             let refused = wire
                 .call("window.call", one.clone(), door(each))
                 .await

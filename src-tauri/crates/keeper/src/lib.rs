@@ -248,6 +248,8 @@ mod wire;
 mod a2ui_store;
 // What a drive follows outside keeper, and its runs (D-88): every target.
 mod connections_ipc;
+// How long a drive keeps old versions (D-97): every target.
+mod old_versions_ipc;
 // The webview's door to the Core API (KD/AD-2, E01 S2): `core_call`,
 // `core_watch`, `core_cancel` and `core_describe` over the live runtime's
 // local dispatcher, on every target.
@@ -1381,6 +1383,9 @@ pub fn run_with(mode: Mode) {
                 connections_ipc::connection_sync_now,
                 connections_ipc::connection_keep,
                 connections_ipc::connection_origin,
+                // How long a drive keeps old versions, seen and changed (D-97).
+                old_versions_ipc::old_versions_setting,
+                old_versions_ipc::old_versions_keep,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,

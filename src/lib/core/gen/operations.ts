@@ -28,6 +28,7 @@ import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
 export const CATALOGUE_DIGEST = "14aca3b4225e668a046ee1f94367f2e692841bcf46b0d79ddb12b990259951a8";
 export const CATALOGUE_DIGEST = "80db781e7c2acbb2cc40c840e5d8b5071e5975033252c5eec911e927f13ba837";
+export const CATALOGUE_DIGEST = "92cd534c7886131d2bfbd57ab2e682badc11984e211ce94175a67fd9d39882f0";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1532,6 +1533,11 @@ export type FileVersion = {
    * a `job`; absent where nobody can tell.
    */
   origin?: string | null;
+  /**
+   * When its content was removed, in milliseconds since the Unix epoch; absent
+   * while it is there. Nothing brings a removed one back.
+   */
+  removed_at_ms?: number | null;
   /**
    * The file's revision that gave it this content: what a version is named by.
    */
@@ -4009,6 +4015,126 @@ export type NotesRenameNoteRef = {
  */
 export type NothingInput = Record<string, never>;
 
+export type OldFileVersion = {
+  drive?: string | null;
+  /**
+   * Its days are over: it goes with the removal.
+   */
+  due: boolean;
+  /**
+   * The last moment it is kept.
+   */
+  due_at_ms?: number | null;
+  entry_id: string;
+  path?: string | null;
+  removed_at_ms?: number | null;
+  /**
+   * When a newer version replaced it.
+   */
+  replaced_at_ms: number;
+  revision: string;
+  size: number;
+};
+
+/**
+ * `files.old_versions`' answer, as the server judged it: those that are due
+ * first, then those that wait, then the removed; in each the largest first.
+ */
+export type OldVersionsAnswer = {
+  at: AtAnswer;
+  due: OldVersionsSum;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  /**
+   * False: an older server, which keeps every version for ever.
+   */
+  known: boolean;
+  layer?: OldVersionsLayer | null;
+  next?: string | null;
+  /**
+   * The server's time: count from it.
+   */
+  now_ms?: number | null;
+  round?: unknown;
+  round_error?: unknown;
+  /**
+   * Null beside a `layer`: a document nobody can follow now.
+   */
+  setting?: OldVersionsSetting | null;
+  state: OldVersionsState;
+  versions: Array<OldFileVersion>;
+  waiting: OldVersionsSum;
+};
+
+/**
+ * A folder with days of its own, for what its connection brought there.
+ */
+export type OldVersionsFolder = {
+  /**
+   * 0: for ever; null: as the rest of the drive.
+   */
+  keep_days?: number | null;
+  /**
+   * Its path in the drive.
+   */
+  path: string;
+};
+
+/**
+ * `files.old_versions`' input: a page of a drive's old versions that may go, or
+ * of those of one file, with the ones that went.
+ */
+export type OldVersionsInput = {
+  /**
+   * The page after this one: the `next` of the page before.
+   */
+  after?: string | null;
+  /**
+   * One file's alone, by its entry id.
+   */
+  entry?: string | null;
+  /**
+   * Maximum number of versions to return, up to 100.
+   */
+  limit?: number;
+  target: FilesDomainTarget;
+};
+
+/**
+ * Which document a drive's setting is from.
+ */
+export type OldVersionsLayer = "drive" | "general";
+
+/**
+ * Which files a setting speaks of.
+ */
+export type OldVersionsScope = "all" | "media";
+
+/**
+ * What a drive goes by.
+ */
+export type OldVersionsSetting = {
+  folders?: Array<OldVersionsFolder>;
+  /**
+   * 0 keeps every version.
+   */
+  keep_days: number;
+  scope: OldVersionsScope;
+};
+
+/**
+ * How far the removal is in a domain.
+ */
+export type OldVersionsState = "off" | "listed" | "started";
+
+/**
+ * How many versions, and what their removal frees.
+ */
+export type OldVersionsSum = {
+  bytes: number;
+  count: number;
+};
+
 export type Omission = "query_encoder" | "missing_vectors" | "quarantined_vectors" | "result_limit" | "excerpt_budget" | "source_budget" | "graph_id_budget" | "memory_budget";
 
 export type OperationAvailabilityVm = {
@@ -4422,14 +4548,15 @@ export type Request = {
 /**
  * `files.restore`' answer: `restored`, or nothing was written, because the
  * file has another version by now (`changed`), holds that content already
- * (`unchanged`), or has changes on this device that were not sent yet
- * (`unsent`).
+ * (`unchanged`), has changes on this device that were not sent yet
+ * (`unsent`), or the version's content was removed (`removed`, and when).
  */
 export type RestoreAnswer = {
   at: AtAnswer;
   flush_error?: unknown;
   flushed: Array<unknown>;
   outcome: string;
+  removed_at_ms?: number | null;
   round?: unknown;
   round_error?: unknown;
 };
@@ -4841,6 +4968,30 @@ export type ShowAnswer = {
   domain: string;
   flush_error?: Array<string>;
   job: JobDetailAnswer;
+};
+
+/**
+ * `files.start_removal`' answer: `started`, or nothing was, because the drive
+ * goes by another setting by now (`moved`).
+ */
+export type StartRemovalAnswer = {
+  at: AtAnswer;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  outcome: string;
+  round?: unknown;
+  round_error?: unknown;
+};
+
+/**
+ * `files.start_removal`' input: what the drive's owner was shown.
+ */
+export type StartRemovalInput = {
+  /**
+   * The `setting` of `files.old_versions`, as it was answered.
+   */
+  setting: OldVersionsSetting;
+  target: FilesDomainTarget;
 };
 
 export type State = "pending" | "approved" | "rejected" | "withdrawn" | "corrected" | "superseded" | "stale";
@@ -5966,6 +6117,12 @@ export interface CoreOperations {
     input: MoveInput;
     output: CommittedOrProposedAnswer;
   };
+  "files.old_versions": {
+    kind: "query";
+    effect: "read";
+    input: OldVersionsInput;
+    output: OldVersionsAnswer;
+  };
   "files.preview_reversal": {
     kind: "query";
     effect: "read";
@@ -6007,6 +6164,12 @@ export interface CoreOperations {
     effect: "decide";
     input: EventInput;
     output: FilesReverseCommittedAnswer;
+  };
+  "files.start_removal": {
+    kind: "command";
+    effect: "decide";
+    input: StartRemovalInput;
+    output: StartRemovalAnswer;
   };
   "files.unreviewed": {
     kind: "query";

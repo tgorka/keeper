@@ -28,6 +28,8 @@ export const PLACE_ORDER = [
   "logs",
   "activity",
   "windows",
+  "media",
+  "versions",
 ] as const;
 
 const rank = (id: string): number => {

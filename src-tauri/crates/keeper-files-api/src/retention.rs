@@ -59,6 +59,11 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Which files a setting speaks of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(rename = "OldVersionsScope")
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
     /// Audio and video.
@@ -70,12 +75,24 @@ pub enum Scope {
 /// runner brought there. For what anybody else wrote it can only add days to the
 /// drive's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(
+        rename = "OldVersionsFolder",
+        description = "A folder with days of its own, for what its connection brought there."
+    )
+)]
 #[serde(deny_unknown_fields)]
 pub struct Folder {
     /// Its path in the drive.
     pub path: String,
     /// 0 keeps every version; `None` leaves the folder to the drive's own
     /// days and scope, also below another folder of the list.
+    #[cfg_attr(
+        feature = "catalogue",
+        schemars(description = "0: for ever; null: as the rest of the drive.")
+    )]
     #[serde(deserialize_with = "Option::deserialize")]
     pub keep_days: Option<u32>,
 }
@@ -83,6 +100,11 @@ pub struct Folder {
 /// What a drive goes by. It holds only what the contract admits: any other
 /// value has no `Setting`, and without one nothing goes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(rename = "OldVersionsSetting", description = "What a drive goes by.")
+)]
 #[serde(try_from = "Raw")]
 pub struct Setting {
     keep_days: u32,
@@ -100,8 +122,14 @@ pub const OFFERED: Setting = Setting {
 };
 
 #[derive(Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(rename = "OldVersionsSetting", description = "What a drive goes by.")
+)]
 #[serde(deny_unknown_fields)]
 struct Raw {
+    /// 0 keeps every version.
     keep_days: u32,
     scope: Scope,
     #[serde(default)]
@@ -568,6 +596,11 @@ fn revision(text: &str) -> Option<u64> {
 
 /// Which document a drive's setting is from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(rename = "OldVersionsLayer")
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
     /// The domain's own.
@@ -578,6 +611,11 @@ pub enum Layer {
 
 /// How far the removal is in a domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(rename = "OldVersionsState")
+)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// There is no setting to go by, or it keeps everything.
@@ -696,6 +734,14 @@ pub fn parse_old_versions(caller: &Caller, params: &Value) -> Result<OldVersions
 /// A number of versions, and the bytes their removal frees: a content that
 /// several of them have is counted once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "catalogue",
+    derive(schemars::JsonSchema),
+    schemars(
+        rename = "OldVersionsSum",
+        description = "How many versions, and what their removal frees."
+    )
+)]
 #[serde(deny_unknown_fields)]
 pub struct Sum {
     pub count: u64,

@@ -222,6 +222,7 @@ import {
   placesMockHandlers,
   talkOnDisk,
 } from "./mock-places";
+import { oldVersionsCall, oldVersionsMockHandlers } from "./old-versions-fixture";
 import { proposedTextsMockHandlers } from "./proposed-texts-fixture";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import {
@@ -10398,6 +10399,8 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
  * `?search=building` has an index still being built, `?search=words` no meaning model.
+ * Which old versions of its drives may go, and what each removes, is `dev/old-versions-fixture.ts`'s
+ * (`?old=started`, `member`, `older`, `away`, `moved`, `none`, `broken`).
  * `?late=neuradrive` keeps that drive from this device for half a minute; with `?fails=neuradrive`
  * it answers no search and no query, and with `?stops=neuradrive` every query takes too long there.
  */
@@ -10427,6 +10430,8 @@ const RIVER_OPERATIONS = [
   "files.versions",
   "files.compare",
   "files.restore",
+  "files.old_versions",
+  "files.start_removal",
   "files.copy",
   "graph.edit_version",
 ];
@@ -10447,7 +10452,7 @@ const mockSources = sourcesFake({
 const riverFake = riverTransport({
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
-    const versions = versionsCall(operation, input);
+    const versions = versionsCall(operation, input) ?? oldVersionsCall(operation, input);
     if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
     if (target?.domain === failingDrive && (run || operation === "graph.search")) {
@@ -10812,6 +10817,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...placesMockHandlers(),
   ...logsHandlers,
   ...leftOutMockHandlers,
+  ...oldVersionsMockHandlers,
   ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
   ...connectionsMockHandlers,
   ...sessionHandlers,

@@ -22,6 +22,7 @@ import {
   RESTORE_UNREACHABLE,
   RESTORE_UNSENT_SENTENCE,
   RESTORED_SENTENCE,
+  removedSentence,
   TOO_LARGE_SENTENCE,
   VERSION_BACK_LABEL,
   VERSION_COMPARE_NOW_LABEL,
@@ -578,6 +579,54 @@ describe("a version put back (E09-REQ-06)", () => {
     fireEvent.click(await row(held[0]));
     expect(await screen.findByRole("button", { name: VERSION_RESTORE_LABEL })).toBeDisabled();
     expect(screen.getByText("Save your changes first.")).toBeInTheDocument();
+  });
+});
+
+describe("a version whose content was removed (E09-REQ-16, E09-REQ-17)", () => {
+  const GONE = Date.UTC(2027, 2, 3, 12);
+  const day = new Date(GONE).toLocaleDateString(undefined, { dateStyle: "medium" });
+
+  it("says so with its date, keeps who, when and how large, and has nothing to press", async () => {
+    held[0] = version(1, {
+      removed_at_ms: GONE,
+      names: [{ revision: "1", name: "sent" }],
+    });
+    open();
+    const last = (await rows()).pop() as HTMLElement;
+    expect(last).toHaveTextContent(`Content removed on ${day}`);
+    expect(last).toHaveTextContent(versionTime(held[0]));
+    expect(last).toHaveTextContent("Created · ana · 1.0 kB");
+    expect(last).toHaveTextContent("sent");
+    expect(within(last).queryByRole("button")).toBeNull();
+    expect(within(last).queryByRole("checkbox")).toBeNull();
+    // The two that are there are read and compared as ever.
+    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+    fireEvent.click(await row(held[1]));
+    expect(await screen.findByRole("button", { name: VERSION_RESTORE_LABEL })).toBeInTheDocument();
+  });
+
+  it("leaves one version alone with nothing to compare it with", async () => {
+    held = [version(1, { removed_at_ms: GONE }), version(2)];
+    open();
+    expect(await rows()).toHaveLength(2);
+    expect(screen.queryByRole("checkbox")).toBeNull();
+  });
+
+  it("wanted back by a window that did not know yet: the sentence with the date, and the row then", async () => {
+    open();
+    fireEvent.click(await row(held[0]));
+    stands["files.restore"] = () => {
+      held[0] = version(1, { removed_at_ms: GONE });
+      return { outcome: "removed", removed_at_ms: GONE };
+    };
+    fireEvent.click(await screen.findByRole("button", { name: VERSION_RESTORE_LABEL }));
+    fireEvent.click(screen.getByRole("button", { name: VERSION_RESTORE_CONFIRM }));
+    expect(await screen.findByText(removedSentence(GONE))).toHaveTextContent(`removed on ${day}`);
+    await waitFor(async () =>
+      expect((await rows()).pop()).toHaveTextContent(`Content removed on ${day}`),
+    );
+    expect(asked("files.restore")).toHaveLength(1);
+    await fileIsShown();
   });
 });
 

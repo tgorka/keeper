@@ -348,6 +348,7 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         | "not_a_file"
         | "left"
         | "left_out"
+        | "unknown_operation"
         | "sync.credential_refused" => EXIT_CONFIG,
         code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
             serde_json::to_value(known)

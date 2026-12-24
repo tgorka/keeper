@@ -75,6 +75,10 @@ pub struct FileVersion {
     pub size: Option<u64>,
     /// What it holds: two versions of one content id hold the same bytes.
     pub content_id: String,
+    /// When its content was removed, in milliseconds since the Unix epoch; absent
+    /// while it is there. Nothing brings a removed one back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at_ms: Option<i64>,
     /// The names it was given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<VersionName>,
@@ -90,6 +94,33 @@ pub struct OutsideText {
     /// It stands beside the file now, and a person is to choose.
     pub now: bool,
     pub version: FileVersion,
+}
+
+// One version that may go, or went (graph-modules E09 S5): as the server judged
+// it, and where its file lies as this device has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OldFileVersion {
+    pub entry_id: String,
+    // The one that gave the file this content: what a version is named by.
+    pub revision: String,
+    pub size: u64,
+    /// When a newer version replaced it.
+    pub replaced_at_ms: i64,
+    /// Its days are over: it goes with the removal.
+    pub due: bool,
+    /// The last moment it is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at_ms: Option<i64>,
+    // Absent while its content is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at_ms: Option<i64>,
+    // Its file's, where this device has the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// How a text ends its lines; `none` has one line and no end.

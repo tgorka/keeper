@@ -201,7 +201,7 @@ fn text_of(own: Option<String>, general: General<'_>) -> Result<Option<String>, 
     match (own, general) {
         (Some(text), _) => Ok(Some(text)),
         (None, None) => Ok(None),
-        (None, Some(general)) => match text_in(general) {
+        (None, Some(general)) => match text_in(general, SEARCH_KEY) {
             None if !is_here(general) => Err(()),
             text => Ok(text),
         },
@@ -316,11 +316,11 @@ const TAGGED: &str = "WITH RECURSIVE above (parent, path, depth) AS ( \
      SELECT a.path AS path FROM above a JOIN files_entries p ON p.id = a.parent \
      WHERE p.id = p.parent_id";
 
-/// The document's text in the general domain's replica.
-fn text_in(replica: &dyn Replica) -> Option<String> {
+/// The text of the document `key` in the general domain's replica.
+pub(crate) fn text_in(replica: &dyn Replica, key: &str) -> Option<String> {
     let sql = "SELECT key, value, value_blob FROM config_values WHERE key = ?1";
-    let rows = replica.query(sql, &[json!(SEARCH_KEY)]).ok()?;
-    let row = rows.iter().find(|row| text(row, "key") == SEARCH_KEY)?;
+    let rows = replica.query(sql, &[json!(key)]).ok()?;
+    let row = rows.iter().find(|row| text(row, "key") == key)?;
     row_text(row, |blob| replica.cached_blob(blob)).ok()
 }
 

@@ -4670,6 +4670,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
+ "keeper-runtime",
  "keeper-runtime-api",
  "keeper-settings-api",
  "keeper-testkit",

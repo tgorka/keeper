@@ -81,6 +81,20 @@ export const INBOX_SIGN = {
   cloth: "amber",
 } as const satisfies PlaceSign;
 
+export const MEDIA_SIGN = {
+  id: "media",
+  title: "Media",
+  icon: "play",
+  cloth: "blue",
+} as const satisfies PlaceSign;
+
+export const VERSIONS_SIGN = {
+  id: "versions",
+  title: "Old versions",
+  icon: "disk",
+  cloth: "green",
+} as const satisfies PlaceSign;
+
 const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
   ...sign,
   folders: [],

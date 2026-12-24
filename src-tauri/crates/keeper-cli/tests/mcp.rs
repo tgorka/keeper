@@ -929,12 +929,21 @@ async fn ac5_app_composition_caps_the_door_at_propose() {
         "graph.discard",
         "graph.acknowledge",
         "graph.reverse",
+        "files.start_removal",
     ] {
         assert!(catalogue.iter().all(|l| l["id"] != id), "{id} is listed");
         let described = door
             .call("describe_operation", json!({"operation": id}))
             .await;
         assert!(is_error(&described) && text(&described).starts_with("NOT_FOUND"));
+        let target = json!({"server": "local", "domain": "a"});
+        let called = door
+            .call(
+                "call_operation",
+                json!({"operation": id, "arguments": {"target": target}}),
+            )
+            .await;
+        assert!(is_error(&called) && text(&called).starts_with("NOT_FOUND"));
     }
     let sync = door
         .call(
