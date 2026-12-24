@@ -67,6 +67,15 @@ export const RULES_DIALOG = pressedPart("this dialog", () =>
 export const BUNDLE_DIALOG = pressedPart("this dialog", () =>
   import("./bundle-dialog").then((module) => module.BundleDialog),
 );
+export const PROMOTE_DIALOG = pressedPart("the promotion panel", () =>
+  import("./promote-dialog").then((module) => module.PromoteDialog),
+);
+export const CONVERSATION_CHAT_DIALOG = pressedPart("the conversation", () =>
+  import("./conversation-chat-dialog").then((module) => module.ConversationChatDialog),
+);
+export const NODE_COMPANION_ENTRIES = pressedPart("conversation actions", () =>
+  import("./node-companion-entries").then((module) => module.nodeCompanionEntries),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );

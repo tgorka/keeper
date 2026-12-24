@@ -2,6 +2,7 @@
 
 command_domain! {
     shared: [
+        promote_ipc::sessions_promote_target,
         promote_ipc::sessions_promote_panel,
         promote_ipc::sessions_promote,
         promote_ipc::sessions_promote_to,

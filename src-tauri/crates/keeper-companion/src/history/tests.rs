@@ -2255,3 +2255,263 @@ async fn what_the_person_calls_things_is_in_no_log() {
     let leaks: Vec<&str> = log.lines().filter(|l| l.contains("sentinel")).collect();
     assert!(leaks.is_empty(), "{leaks:#?}");
 }
+
+/// C2-REQ-18: an unkept conversation leaves no trace in any drive, history
+/// store, or log (title, id, folder). Keeping it writes it at once with
+/// `t3_environment`, `t3_project`, `t3_thread`; ceasing to keep wakes the
+/// index at once and writes nothing for subsequent conversations.
+#[tokio::test(start_paused = true)]
+async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_once() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Line(String);
+            impl tracing::field::Visit for Line {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{field}={value:?} "));
+                }
+            }
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            crate::lock(&self.0).push(line.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let drive = Drive::new();
+    let entries_of = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        fn walk(base: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(base).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                }
+                out.push(path);
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out.sort();
+        out
+    };
+    let before_entries = entries_of(drive.root.path());
+
+    let unkept_id = "unkept-canary-98765432";
+    let unkept_title = "UnkeptSecretTitleCanary";
+    let unkept_folder = "/home/alpha/unkept-folder-canary";
+    let unkept_project = ProjectRecord {
+        id: "proj-unkept".to_owned(),
+        title: "UnkeptProjectCanary".to_owned(),
+        workspace_root: Some(unkept_folder.to_owned()),
+        ..ProjectRecord::default()
+    };
+    let unkept = ThreadRecord {
+        id: unkept_id.to_owned(),
+        project_id: unkept_project.id.clone(),
+        title: unkept_title.to_owned(),
+        created_at_ms: SINCE + 100,
+        updated_at_ms: SINCE + 200,
+        finished: Some(FinishedRun {
+            id: "r1".to_owned(),
+            ended_at_ms: SINCE + 200,
+        }),
+        ..thread(unkept_id)
+    };
+    drive.bench.fake.script(|script| {
+        script.projects = vec![unkept_project.clone()];
+        script.threads = vec![unkept.clone()];
+    });
+    drive.say(unkept_id, &turn(2));
+
+    let running = drive.companion().start();
+    drive.bench.fake.called("snapshot", 1).await;
+    settle().await;
+    drive.companion().notices().say(ended(&unkept));
+    drive
+        .companion()
+        .notices()
+        .say(Notice::Settled(Box::new(unkept.clone())));
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    settle().await;
+
+    // 1. Nothing reached the drive, the history store, or any log.
+    assert!(drive.conversations().is_empty(), "no conversation file");
+    assert_eq!(
+        entries_of(drive.root.path()),
+        before_entries,
+        "drive root stays untouched while unkept"
+    );
+    assert!(drive
+        .bench
+        .history
+        .all_written(ENVIRONMENT)
+        .expect("written")
+        .is_empty());
+    assert!(drive
+        .bench
+        .history
+        .consents(ENVIRONMENT)
+        .expect("consents")
+        .is_empty());
+    let page = crate::index::threads(
+        drive.companion(),
+        keeper_companion_api::ThreadsInput {
+            shelf: keeper_companion_api::Shelf::Active,
+            cursor: None,
+            limit: None,
+        },
+    )
+    .await
+    .expect("threads page");
+    assert_eq!(page.environment_id.as_deref(), Some(ENVIRONMENT));
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].saved, None);
+    let logged = crate::lock(&capture.0).join("\n").to_lowercase();
+    for needle in [
+        "unkeptsecrettitlecanary",
+        "unkept-canary",
+        "unkept-folder-canary",
+        "unkeptprojectcanary",
+    ] {
+        assert!(
+            !logged.contains(needle),
+            "unkept canary leaked into logs: {needle}\n{logged}"
+        );
+    }
+
+    // 2. Keeping it moves the index at once and writes the file with t3_* metadata.
+    let before_rev = page.revision;
+    let next_wait = {
+        let companion = Arc::clone(drive.companion());
+        tokio::spawn(async move {
+            crate::index::next(
+                &companion,
+                keeper_companion_api::NextInput {
+                    revision: before_rev,
+                    shelf: keeper_companion_api::Shelf::Active,
+                    limit: None,
+                },
+            )
+            .await
+        })
+    };
+    settle().await;
+    crate::history::keep(
+        drive.companion(),
+        keeper_companion_api::KeepInput {
+            scope: keeper_companion_api::KeepScope::Project,
+            project_id: Some(unkept_project.id.clone()),
+            drive: Some(DRIVE.to_owned()),
+            readers_seen: vec!["ana".to_owned()],
+        },
+    )
+    .await
+    .expect("consent given");
+    let after_keep = next_wait
+        .await
+        .expect("joined")
+        .expect("companion.next woke on consent");
+    assert!(after_keep.revision > before_rev);
+
+    let saved = drive
+        .save(drive.companion(), unkept_id)
+        .await
+        .expect("saved");
+    assert!(saved.starts_with("keeper://d/work/path/"));
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let body = drive.read(&files[0]);
+    assert_eq!(field(&body, "t3_environment"), format!("\"{ENVIRONMENT}\""));
+    assert_eq!(field(&body, "t3_project"), "\"proj-unkept\"");
+    assert_eq!(field(&body, "t3_thread"), format!("\"{unkept_id}\""));
+
+    // 3. Ceasing to keep wakes companion.next at once and stops further writes.
+    let rev_before_revoke = drive.companion().notices().revision();
+    let revoke_wait = {
+        let companion = Arc::clone(drive.companion());
+        tokio::spawn(async move {
+            crate::index::next(
+                &companion,
+                keeper_companion_api::NextInput {
+                    revision: rev_before_revoke,
+                    shelf: keeper_companion_api::Shelf::Active,
+                    limit: None,
+                },
+            )
+            .await
+        })
+    };
+    settle().await;
+    let status = crate::history::keep(
+        drive.companion(),
+        keeper_companion_api::KeepInput {
+            scope: keeper_companion_api::KeepScope::Project,
+            project_id: Some(unkept_project.id.clone()),
+            drive: None,
+            readers_seen: Vec::new(),
+        },
+    )
+    .await
+    .expect("consent revoked");
+    assert_eq!(
+        status.history,
+        keeper_companion_api::HistoryState::NotChosen
+    );
+    let after_revoke = revoke_wait
+        .await
+        .expect("joined")
+        .expect("companion.next woke on revoke");
+    assert!(after_revoke.revision > rev_before_revoke);
+
+    // A second unkept conversation after revoking consent writes nothing at all.
+    let later_id = "after-revoke-canary-1234";
+    let later = ThreadRecord {
+        id: later_id.to_owned(),
+        project_id: unkept_project.id.clone(),
+        title: "AfterRevokeTitleCanary".to_owned(),
+        created_at_ms: SINCE + 500,
+        updated_at_ms: SINCE + 600,
+        finished: Some(FinishedRun {
+            id: "r2".to_owned(),
+            ended_at_ms: SINCE + 600,
+        }),
+        ..thread(later_id)
+    };
+    drive.say(later_id, &turn(2));
+    drive.companion().notices().say(ended(&later));
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        drive.conversations().len(),
+        1,
+        "second conversation not written"
+    );
+    assert!(drive
+        .bench
+        .history
+        .written(ENVIRONMENT, later_id)
+        .expect("read")
+        .is_none());
+    let logged_after = crate::lock(&capture.0).join("\n").to_lowercase();
+    assert!(!logged_after.contains("afterrevoketitlecanary"));
+    assert!(!logged_after.contains("after-revoke-canary"));
+
+    drive.companion().stop(running).await;
+}
