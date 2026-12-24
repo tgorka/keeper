@@ -41,7 +41,7 @@ threads-required = "num-test-threads"
 # 150 ms over 200 round trips through a spawned `keeper-cli mcp`; it runs
 # alone for the same reason.
 [[profile.default.overrides]]
-filter = 'package(keeper-cli) & test(=bench_state_patch_through_the_mcp_door)'
+filter = 'package(keeper-cli) & test(=a2ui::bench_state_patch_through_the_mcp_door)'
 threads-required = "num-test-threads"
 
 # keeper-search's questions to a real embedding model (`tests/across.rs`) and its

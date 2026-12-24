@@ -3,6 +3,8 @@
 //! test leaves no listener behind, nor the build lock a child may have
 //! inherited (story 123.5, 123.7). Wrap the child before anything can panic.
 
+#![allow(dead_code)]
+
 use std::ops::{Deref, DerefMut};
 use std::process::Child;
 

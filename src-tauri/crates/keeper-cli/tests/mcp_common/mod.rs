@@ -1,6 +1,6 @@
-//! What the process tests of `keeper-cli mcp` share (`tests/mcp.rs`, and the
-//! atlas card's `atlas_facts.rs` and `atlas_open.rs`): the official SDK's
-//! client driving the program as a child process, with every JSON-RPC line
+//! What the process tests of `keeper-cli mcp` share (`tests/integration_wire/mcp.rs`,
+//! `tests/integration_wire/atlas_facts.rs`, and `tests/integration_wire/atlas_open.rs`):
+//! the official SDK's client driving the program as a child process, with every JSON-RPC line
 //! both ways tapped into a transcript; a real `keeper-cli serve`; and a
 //! fixture listener, a real `keeper-wire` server whose answers, missing
 //! operations and window a test chooses. No test calls the program's
@@ -35,10 +35,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, Command};
 
-#[path = "../reaped/mod.rs"]
-pub mod reaped;
-#[path = "../standin/mod.rs"]
-pub mod standin;
+// Shared sibling modules declared by each test root (`integration_wire` and `atlas_card_live`).
+pub(crate) use super::{reaped, standin};
 use reaped::Reaped;
 
 /// The server address `keeper-cli serve` is started for; nothing listens.
