@@ -564,8 +564,8 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
     try {
       await navigator.clipboard?.writeText(draft);
       setCopiedDraft(true);
-    } catch {
-      // Clipboard unavailable; the textarea remains selectable.
+    } catch (error) {
+      logFailure("rooms.copyDraft")(error);
     }
   };
 
