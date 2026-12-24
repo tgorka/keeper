@@ -1,0 +1,569 @@
+/**
+ * Story 4.1 (epic-inbox-drop) tests:
+ * - C4-REQ-01: Inbox place, flag, and stone take files, folders, and web addresses by drop & paste.
+ * - C4-REQ-02: Desktop OS drops go by path via `filesShell.uploadPlan` / `uploadRun`.
+ * - C4-REQ-03: Drops on another stone go to `inbox/new` with `keeper:target` pointing to that stone.
+ * - C4-REQ-04: Partial failures name every item that did not arrive.
+ * - C4-REQ-05 & INV-1: Multiple drives ask the person to choose and never cross domains.
+ */
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useRef } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CoreClient } from "@/lib/core";
+import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
+import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import type { Atlas } from "./atlas";
+import { InboxDropDialog } from "./inbox-drop-dialog";
+import { hitDropTarget } from "./inbox-drop-resolve";
+import type { PlaceVm } from "./places/contract";
+import type { JourneyFilesShell, WindowFileDropEvent } from "./shell-port";
+import { type InboxDropRequest, useInboxDrop } from "./use-inbox-drop";
+
+const ALPHA: DomainVm = { server: "https://hq.example", domain: "alpha" };
+const BETA: DomainVm = { server: "https://hq.example", domain: "beta" };
+
+function makeStone(id: string, title: string, module?: string): GraphRiverStoneVm {
+  return {
+    node: {
+      id,
+      title,
+      kind: "Collection",
+      link: `keeper://d/alpha/node/${id}`,
+      priority: "normal",
+      module: module ?? null,
+    },
+    entries: 0,
+    collections: 0,
+    below_priority: 0,
+    hidden_edges: 0,
+    hidden_nodes: 0,
+    role: "child",
+    unfolded: false,
+    view: { mode: "names", rows: 0, sort: "priority", stored: false },
+    rows: [],
+  };
+}
+
+function makeInboxClient() {
+  const edits: Array<{ domain: string; edit: unknown }> = [];
+  let made = 0;
+  const call = vi.fn(async (op: string, input: Record<string, unknown>) => {
+    const target = input.target as { server: string; domain: string };
+    const dom = target.domain;
+    if (op === "graph.find" && input.kind === "Collection") {
+      return {
+        count: 1,
+        groups: [
+          {
+            collection: null,
+            path: [],
+            hits: [{ node: { id: `n-${dom}-inbox`, title: "Inbox" } }],
+          },
+        ],
+      };
+    }
+    if (op === "graph.find" && input.kind === "Vocabulary") {
+      return { count: 1, groups: [] };
+    }
+    if (op === "graph.view_node") {
+      const node = String(input.node);
+      if (node === `n-${dom}-inbox`) {
+        return {
+          node: { id: node, kind: "Collection", title: "Inbox" },
+          parent: { id: `n-${dom}-root` },
+          properties: [{ key: "okf:directory", value: `files:${dom}/e-${dom}-inbox` }],
+        };
+      }
+      return {
+        node: { id: node, kind: "Collection", title: "Projects" },
+        parent: { id: `n-${dom}-root` },
+        properties: [{ key: "okf:directory", value: `files:${dom}/e-${dom}-projects` }],
+      };
+    }
+    if (op === "files.ls") {
+      const entry = String(input.entry);
+      if (entry === `e-${dom}-inbox`) {
+        return {
+          folder: {
+            id: entry,
+            drive: "main",
+            path: "inbox",
+            name: "inbox",
+            kind: "dir",
+            parent_id: `e-${dom}-root`,
+          },
+          entries: [
+            {
+              id: `e-${dom}-new`,
+              drive: "main",
+              path: "inbox/new",
+              name: "new",
+              kind: "dir",
+              parent_id: entry,
+              node: { id: `n-${dom}-new`, title: "new", lifecycle: "active" },
+            },
+          ],
+        };
+      }
+      if (entry === `e-${dom}-projects`) {
+        return {
+          folder: {
+            id: entry,
+            drive: "main",
+            path: "Projects",
+            name: "Projects",
+            kind: "dir",
+            parent_id: `e-${dom}-root`,
+          },
+          entries: [],
+        };
+      }
+      return {
+        folder: { id: entry, drive: "main", path: "inbox/new", name: "new", kind: "dir" },
+        entries: [],
+      };
+    }
+    if (op === "graph.edit") {
+      made += 1;
+      edits.push({ domain: dom, edit: input.edit });
+      return { ok: true, kept: true, created_node: `n-${dom}-made-${made}`, sentence: "Added." };
+    }
+    throw new Error(`unexpected op ${op}`);
+  });
+  return { client: { call } as unknown as CoreClient, edits };
+}
+
+function makePlan(overrides: Partial<UploadPlanVm> = {}): UploadPlanVm {
+  return {
+    domain: "alpha",
+    drive: "main",
+    folder: "inbox/new",
+    items: [
+      {
+        target: "inbox/new/archive-50mb.bin",
+        size: 50 * 1024 * 1024,
+        collides: false,
+        refusal: null,
+      },
+    ],
+    files: 1,
+    folders: 0,
+    bytes: 50 * 1024 * 1024,
+    collisions: 0,
+    refused: 0,
+    refusal: null,
+    summary: "1 file, 52.4 MB, into “new”.",
+    question: null,
+    choices: [],
+    ...overrides,
+  };
+}
+
+function makeRun(overrides: Partial<UploadRunVm> = {}): UploadRunVm {
+  return {
+    outcomes: [
+      {
+        target: "inbox/new/archive-50mb.bin",
+        kind: "sent",
+        sentence: "Sent.",
+        entryId: "e-big-50mb",
+      },
+    ],
+    folders: [],
+    sent: 1,
+    waiting: 0,
+    unconfirmed: 0,
+    refused: 0,
+    skipped: 0,
+    cancelled: false,
+    summary: "1 file sent.",
+    ...overrides,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("hitDropTarget", () => {
+  it("recognises Inbox place stone, Inbox strip, pinned Inbox flag, Inbox folder stone, and other stones", () => {
+    const stones = [makeStone("n-inbox", "Inbox", "inbox"), makeStone("n-proj", "Projects")];
+    const container = document.createElement("div");
+    container.innerHTML = `
+      <div data-place-stone="inbox"><span id="in-place"></span></div>
+      <div data-place-strip="inbox"><span id="in-strip"></span></div>
+      <div data-place-pin="inbox"><span id="in-pin"></span></div>
+      <li data-stone="n-inbox"><span id="in-inbox-stone"></span></li>
+      <li data-stone="n-proj"><span id="in-proj"></span></li>
+      <li data-stone="journey-search"><span id="in-search"></span></li>
+    `;
+    const ctx = { stones, placeHereId: null, inFolderId: null, viewEl: container };
+    expect(hitDropTarget(container.querySelector("#in-place"), ctx)?.kind).toBe("inbox");
+    expect(hitDropTarget(container.querySelector("#in-strip"), ctx)?.kind).toBe("inbox");
+    expect(hitDropTarget(container.querySelector("#in-pin"), ctx)?.kind).toBe("inbox");
+    expect(hitDropTarget(container.querySelector("#in-inbox-stone"), ctx)).toMatchObject({
+      kind: "inbox",
+      stoneId: "n-inbox",
+    });
+    expect(hitDropTarget(container.querySelector("#in-proj"), ctx)).toMatchObject({
+      kind: "stone",
+      stoneId: "n-proj",
+      title: "Projects",
+    });
+    expect(hitDropTarget(container.querySelector("#in-search"), ctx)).toBeNull();
+  });
+});
+
+describe("InboxDropDialog", () => {
+  it("uploads dropped folder & large file by path into inbox/new with keeper:target on another stone (C4-REQ-02, C4-REQ-03)", async () => {
+    const { client, edits } = makeInboxClient();
+    const uploadPlan = vi.fn(async () =>
+      makePlan({
+        files: 201,
+        folders: 1,
+        summary: "201 files, 55 MB, into “new”.",
+      }),
+    );
+    const uploadRun = vi.fn(async () =>
+      makeRun({
+        folders: [{ target: "inbox/new/Batch", entryId: "e-batch" }],
+        outcomes: [
+          {
+            target: "inbox/new/Batch/file-001.txt",
+            kind: "sent",
+            sentence: "Sent.",
+            entryId: "e-inner",
+          },
+          {
+            target: "inbox/new/archive-50mb.bin",
+            kind: "sent",
+            sentence: "Sent.",
+            entryId: "e-big",
+          },
+        ],
+        sent: 201,
+        summary: "201 files sent.",
+      }),
+    );
+    const shell: JourneyFilesShell = {
+      rename: vi.fn(),
+      deletePlan: vi.fn(),
+      delete: vi.fn(),
+      uploadPlan,
+      uploadRun,
+      uploadCancel: vi.fn(),
+    };
+    const onDone = vi.fn();
+    const onClose = vi.fn();
+    const request: InboxDropRequest = {
+      kind: "paths",
+      sources: ["/tmp/Batch", "/tmp/archive-50mb.bin"],
+      targetTitle: "Projects",
+      places: [{ drive: ALPHA, id: "n-alpha-projects" }],
+    };
+
+    render(
+      <InboxDropDialog
+        request={request}
+        client={client}
+        filesShell={shell}
+        onClose={onClose}
+        onDone={onDone}
+      />,
+    );
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(uploadPlan).toHaveBeenCalledWith("alpha", "main", "inbox/new", [
+      "/tmp/Batch",
+      "/tmp/archive-50mb.bin",
+    ]);
+    expect(uploadRun).toHaveBeenCalledTimes(1);
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(edits).toEqual([
+      {
+        domain: "alpha",
+        edit: {
+          kind: "add_entry",
+          entry_id: "e-batch",
+          text: undefined,
+          target: "n-alpha-projects",
+        },
+      },
+      {
+        domain: "alpha",
+        edit: {
+          kind: "add_entry",
+          entry_id: "e-big",
+          text: undefined,
+          target: "n-alpha-projects",
+        },
+      },
+    ]);
+  });
+
+  it("names every item that did not arrive on partial failure (C4-REQ-04)", async () => {
+    const { client } = makeInboxClient();
+    const shell: JourneyFilesShell = {
+      rename: vi.fn(),
+      deletePlan: vi.fn(),
+      delete: vi.fn(),
+      uploadPlan: vi.fn(async () => makePlan({ refused: 1 })),
+      uploadRun: vi.fn(async () =>
+        makeRun({
+          outcomes: [
+            { target: "inbox/new/good.txt", kind: "sent", sentence: "Sent.", entryId: "e-good" },
+            {
+              target: "inbox/new/bad-link",
+              kind: "refused",
+              sentence: "It is a link; pick the file it points to instead.",
+            },
+          ],
+          sent: 1,
+          refused: 1,
+          summary: "1 file sent, 1 not sent.",
+        }),
+      ),
+    };
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "paths",
+          sources: ["/tmp/good.txt", "/tmp/bad-link"],
+          targetTitle: null,
+          places: [{ drive: ALPHA, id: null }],
+        }}
+        client={client}
+        filesShell={shell}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+
+    const list = await screen.findByRole("list", { name: "Items that did not arrive" });
+    expect(list.textContent).toContain("inbox/new/bad-link");
+    expect(list.textContent).toContain("It is a link");
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("asks the person to choose a drive when more than one drive matches and keeps domain isolation (C4-REQ-05, INV-1)", async () => {
+    const { client, edits } = makeInboxClient();
+    const uploadPlan = vi.fn(async () => makePlan({ domain: "beta" }));
+    const uploadRun = vi.fn(async () => makeRun());
+    const shell: JourneyFilesShell = {
+      rename: vi.fn(),
+      deletePlan: vi.fn(),
+      delete: vi.fn(),
+      uploadPlan,
+      uploadRun,
+    };
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "paths",
+          sources: ["/tmp/archive-50mb.bin"],
+          targetTitle: "Projects",
+          places: [
+            { drive: ALPHA, id: "n-alpha-projects" },
+            { drive: BETA, id: "n-beta-projects" },
+          ],
+        }}
+        client={client}
+        filesShell={shell}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+
+    expect(uploadPlan).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText(/beta/i));
+    fireEvent.click(screen.getByRole("button", { name: "Add to inbox" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(uploadPlan).toHaveBeenCalledWith("beta", "main", "inbox/new", ["/tmp/archive-50mb.bin"]);
+    // INV-1: every graph edit stayed inside beta with beta's target node.
+    expect(edits).toEqual([
+      {
+        domain: "beta",
+        edit: {
+          kind: "add_entry",
+          entry_id: "e-big-50mb",
+          text: undefined,
+          target: "n-beta-projects",
+        },
+      },
+    ]);
+  });
+
+  it("puts a dropped web address (including Google Docs) into inbox/new with target stone (C4-REQ-01, C4-REQ-03)", async () => {
+    const { client, edits } = makeInboxClient();
+    const onClose = vi.fn();
+    render(
+      <InboxDropDialog
+        request={{
+          kind: "address",
+          address: "https://docs.google.com/document/d/1xyz/edit",
+          defaultTitle: "docs.google.com — 1xyz",
+          targetTitle: "Projects",
+          places: [{ drive: ALPHA, id: "n-alpha-projects" }],
+        }}
+        client={client}
+        onClose={onClose}
+        onDone={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add to inbox" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(edits).toEqual([
+      {
+        domain: "alpha",
+        edit: {
+          kind: "connect",
+          node_id: "n-alpha-new",
+          relation: "contains",
+          outgoing: true,
+          target: {
+            kind: "new",
+            node_kind: "Resource",
+            title: "docs.google.com — 1xyz",
+            address: "https://docs.google.com/document/d/1xyz/edit",
+          },
+        },
+      },
+      {
+        domain: "alpha",
+        edit: {
+          kind: "connect",
+          node_id: "n-alpha-made-1",
+          relation: "keeper:target",
+          outgoing: true,
+          target: { kind: "existing", id: "n-alpha-projects" },
+        },
+      },
+    ]);
+  });
+});
+
+describe("useInboxDrop", () => {
+  it("opens an inbox drop request on desktop OS file drop, URL drop, and paste on Inbox place", async () => {
+    const capture: {
+      fireOsDrop: ((event: WindowFileDropEvent) => void) | null;
+      latestRequest: InboxDropRequest | null;
+    } = { fireOsDrop: null, latestRequest: null };
+    const onPasteStoneAddress = vi.fn();
+    const stones = [makeStone("n-proj", "Projects")];
+    const inboxPlace: PlaceVm = {
+      id: "inbox",
+      title: "Inbox",
+      icon: "download",
+      cloth: "amber",
+      folders: ["keeper://d/alpha/node/n-alpha-inbox", "keeper://d/beta/node/n-beta-inbox"],
+      reading: { tone: "quiet", text: "Nothing waits" },
+      face: { acts: [], rows: [], links: [], empty: "" },
+      ties: [],
+    };
+    const atlas = {
+      drives: [ALPHA, BETA],
+      foldersOf: (id: string) => (id === "n-proj" ? [{ drive: ALPHA, id: "n-alpha-proj" }] : []),
+    } as unknown as Atlas;
+
+    function Harness({ placeHere }: { placeHere: PlaceVm | null }) {
+      const viewRef = useRef<HTMLElement>(null);
+      const drop = useInboxDrop({
+        viewRef,
+        atlas,
+        hiddenDrives: [],
+        stones,
+        current: stones[0],
+        standing: false,
+        placeHere,
+        inFolder: null,
+        inboxPlace,
+        modalOpen: false,
+        filesShell: {
+          rename: vi.fn(),
+          deletePlan: vi.fn(),
+          delete: vi.fn(),
+          onFileDrop: async (cb) => {
+            capture.fireOsDrop = cb;
+            return () => {};
+          },
+        },
+        onRefuse: vi.fn(),
+        onPasteStoneAddress,
+      });
+      capture.latestRequest = drop.request;
+      return (
+        <section ref={viewRef} {...drop.dragProps}>
+          <div data-place-stone="inbox">Inbox</div>
+          <div data-stone="n-proj">Projects</div>
+        </section>
+      );
+    }
+
+    const { rerender } = render(<Harness placeHere={inboxPlace} />);
+    await waitFor(() => expect(capture.fireOsDrop).not.toBeNull());
+
+    // 1. OS drop on Inbox place with two drives -> opens paths request with both drives.
+    const inboxEl = screen.getByText("Inbox");
+    const origElementFromPoint = document.elementFromPoint;
+    document.elementFromPoint = () => inboxEl;
+    try {
+      capture.fireOsDrop?.({ type: "drop", paths: ["/tmp/folder"], position: { x: 10, y: 10 } });
+    } finally {
+      document.elementFromPoint = origElementFromPoint;
+    }
+    await waitFor(() => expect(capture.latestRequest?.kind).toBe("paths"));
+    expect(capture.latestRequest?.places.map((p) => p.drive.domain)).toEqual(["alpha", "beta"]);
+
+    // 2. Paste a web address while standing on Inbox place -> opens address request.
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: {
+        files: [],
+        getData: (t: string) => (t === "text/plain" ? "https://example.org/a" : ""),
+      },
+    });
+    inboxEl.dispatchEvent(pasteEvent);
+    await waitFor(() => expect(capture.latestRequest?.kind).toBe("address"));
+    expect(capture.latestRequest).toMatchObject({
+      kind: "address",
+      address: "https://example.org/a",
+      targetTitle: null,
+    });
+
+    // 3. DOM drop of a URL on Projects stone -> opens address request with Projects as target.
+    rerender(<Harness placeHere={null} />);
+    const projEl = screen.getByText("Projects");
+    fireEvent.drop(projEl, {
+      dataTransfer: {
+        types: ["text/uri-list"],
+        files: [],
+        getData: (t: string) => (t === "text/uri-list" ? "https://example.org/spec" : ""),
+      },
+    });
+    await waitFor(() => expect(capture.latestRequest?.targetTitle).toBe("Projects"));
+    expect(capture.latestRequest).toMatchObject({
+      kind: "address",
+      address: "https://example.org/spec",
+      places: [{ drive: ALPHA, id: "n-alpha-proj" }],
+    });
+
+    // 4. Paste a web address on Projects stone -> delegates to existing onPasteStoneAddress.
+    const pasteOnStone = new Event("paste", { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteOnStone, "clipboardData", {
+      value: {
+        files: [],
+        getData: (t: string) => (t === "text/plain" ? "https://example.org/b" : ""),
+      },
+    });
+    projEl.dispatchEvent(pasteOnStone);
+    expect(onPasteStoneAddress).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "n-proj" }) as GraphRiverNodeVm,
+      "https://example.org/b",
+    );
+  });
+});

@@ -1009,3 +1009,225 @@ fn a_picked_temp_folder_below_the_root_is_uploaded() {
     assert_eq!(run.sent, 1);
     assert_eq!(content_at(&dev, "Docs/temp/a.txt"), Some(sha(b"ordinary")));
 }
+
+/// Story 4.1 (C4-REQ-02, C4-REQ-03, C4-REQ-04): an upload's answer carries the
+/// entry ids for every sent file and every created/existing folder so the inbox
+/// can tie top-level dropped items to `keeper:target`, while partial failures
+/// still name what did not arrive.
+#[test]
+fn upload_run_carries_entry_ids_for_files_and_folders_and_names_partial_failures() {
+    let world = World::new();
+    let root = world.server.entry(&world.docs).expect("Docs").parent_id;
+    let inbox = world.server.mkdir("owner", &root, "inbox");
+    let _new_dir = world.server.mkdir("owner", &inbox, "new");
+    let dev = device(&world);
+    write(dev.picks.path(), "drop.txt", b"hello");
+    write(dev.picks.path(), "Pack/a.txt", b"alpha");
+    write(dev.picks.path(), "Pack/sub/b.txt", b"beta");
+    fs::create_dir_all(dev.picks.path().join("Empty")).expect("empty dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        dev.picks.path().join("drop.txt"),
+        dev.picks.path().join("bad-link"),
+    )
+    .expect("symlink");
+
+    let mut sources = vec![
+        source(&dev, "drop.txt"),
+        source(&dev, "Pack"),
+        source(&dev, "Empty"),
+    ];
+    #[cfg(unix)]
+    sources.push(source(&dev, "bad-link"));
+
+    let plan = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "inbox/new", &sources)
+        .expect("plan");
+    assert_eq!(plan.vm().files, 3);
+    assert_eq!(plan.vm().folders, 3, "Pack, Pack/sub, and Empty");
+
+    let run = dev
+        .files
+        .upload_run(plan, Collide::KeepBoth, &mut |_| {}, &|| false)
+        .expect("run");
+    assert_eq!(run.sent, 3);
+    #[cfg(unix)]
+    assert_eq!(run.refused, 1);
+
+    dev.replica.pull();
+    let drop_entry = dev
+        .files
+        .resolve_path(DRIVE, "inbox/new/drop.txt")
+        .expect("drop.txt in manifest");
+    let pack_entry = dev
+        .files
+        .resolve_path(DRIVE, "inbox/new/Pack")
+        .expect("Pack in manifest");
+    let empty_entry = dev
+        .files
+        .resolve_path(DRIVE, "inbox/new/Empty")
+        .expect("Empty in manifest");
+
+    let drop_outcome = run
+        .outcomes
+        .iter()
+        .find(|o| o.target == "inbox/new/drop.txt")
+        .expect("drop outcome");
+    assert_eq!(drop_outcome.kind, UploadOutcomeKind::Sent);
+    assert_eq!(
+        drop_outcome.entry_id.as_deref(),
+        Some(drop_entry.id.as_str())
+    );
+
+    let folder_map: std::collections::HashMap<&str, &str> = run
+        .folders
+        .iter()
+        .map(|f| (f.target.as_str(), f.entry_id.as_str()))
+        .collect();
+    assert_eq!(
+        folder_map.get("inbox/new/Pack"),
+        Some(&pack_entry.id.as_str())
+    );
+    assert_eq!(
+        folder_map.get("inbox/new/Empty"),
+        Some(&empty_entry.id.as_str())
+    );
+
+    #[cfg(unix)]
+    {
+        let refused = run
+            .outcomes
+            .iter()
+            .find(|o| o.target == "inbox/new/bad-link")
+            .expect("refused symlink outcome");
+        assert_eq!(refused.kind, UploadOutcomeKind::Refused);
+        assert_eq!(refused.entry_id, None);
+        assert!(refused.sentence.contains("link"), "{}", refused.sentence);
+    }
+}
+
+/// Story 4.1 verification (C4-REQ-02): a folder of 200 files and a 50 MB file
+/// stream by path through `keeper_files::organise` and arrive whole.
+#[test]
+fn a_folder_of_200_files_and_a_50_mb_file_arrive_whole() {
+    let world = World::new();
+    let root = world.server.entry(&world.docs).expect("Docs").parent_id;
+    let inbox = world.server.mkdir("owner", &root, "inbox");
+    let _new_dir = world.server.mkdir("owner", &inbox, "new");
+
+    // Use the contract's 5 MiB part size so the 50 MB file exercises multipart
+    // streaming in 10 parts instead of 800 tiny test parts.
+    let dir = TempDir::new().expect("tempdir");
+    let replica = FilesReplica::new(Arc::clone(&world.server), "ana", "ana.1", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "ana", "ana.1") {
+        replica.subscribe(unit).expect("subscribe unit");
+    }
+    replica.pull();
+    let slot = StoreSlot::default();
+    slot.set(
+        announced_store(
+            &world.store.server_url(),
+            DOMAIN,
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("announced store"),
+    );
+    let grants = Arc::new(
+        HttpGrants::new(
+            &world.store.base_url(),
+            world.store.token(),
+            Duration::from_secs(5),
+        )
+        .expect("http grants"),
+    );
+    let config = TransferConfig::contract(dir.path().join("plans"));
+    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+        StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
+    );
+    let files = Files::new(
+        SERVER_URL,
+        replica.source(DOMAIN),
+        Some(transfer),
+        &Layout::under(dir.path()),
+    )
+    .expect("open files")
+    .with_receipt_wait(Duration::from_secs(5));
+    files.subscribe_drives().expect("subscribe drives");
+    replica.pull();
+    let picks = TempDir::new().expect("picks");
+
+    // 1. Folder of 200 files across 10 subfolders.
+    for idx in 0..200_usize {
+        let rel = format!("Batch/sub-{:02}/file-{:03}.txt", idx / 20, idx);
+        let body = format!("payload-{idx}");
+        write(picks.path(), &rel, body.as_bytes());
+    }
+
+    // 2. A 50 MB file written in 1 MB chunks, tracking its SHA-256 on the fly.
+    let big_path = picks.path().join("archive-50mb.bin");
+    let mut hasher = Sha256::new();
+    {
+        use std::io::Write;
+        let mut out = fs::File::create(&big_path).expect("create 50 MB file");
+        for chunk_idx in 0..50_u8 {
+            let chunk = vec![chunk_idx.wrapping_mul(37).wrapping_add(11); 1024 * 1024];
+            hasher.update(&chunk);
+            out.write_all(&chunk).expect("write chunk");
+        }
+        out.flush().expect("flush");
+    }
+    let big_sha = format!("sha256:{}", hex::encode(hasher.finalize()));
+
+    let sources = vec![
+        picks.path().join("Batch").display().to_string(),
+        big_path.display().to_string(),
+    ];
+    let plan = files
+        .upload_plan(OPEN, DRIVE, "inbox/new", &sources)
+        .expect("plan");
+    assert_eq!(plan.vm().files, 201);
+    assert_eq!(plan.vm().refused, 0);
+
+    let run = files
+        .upload_run(plan, Collide::KeepBoth, &mut |_| {}, &|| false)
+        .expect("run");
+    assert_eq!(
+        (run.sent, run.waiting, run.refused, run.skipped),
+        (201, 0, 0, 0)
+    );
+
+    replica.pull();
+    let big_entry = files
+        .resolve_path(DRIVE, "inbox/new/archive-50mb.bin")
+        .expect("50 MB file in manifest");
+    assert_eq!(big_entry.content_id.as_deref(), Some(big_sha.as_str()));
+    assert_eq!(big_entry.size, Some(50 * 1024 * 1024));
+    let big_outcome = run
+        .outcomes
+        .iter()
+        .find(|o| o.target == "inbox/new/archive-50mb.bin")
+        .expect("50 MB outcome");
+    assert_eq!(big_outcome.entry_id.as_deref(), Some(big_entry.id.as_str()));
+
+    let batch_entry = files
+        .resolve_path(DRIVE, "inbox/new/Batch")
+        .expect("Batch folder in manifest");
+    assert!(
+        run.folders
+            .iter()
+            .any(|f| f.target == "inbox/new/Batch" && f.entry_id == batch_entry.id),
+        "top-level folder entry_id returned for keeper:target"
+    );
+
+    // Spot-check first, middle, and last of the 200 files.
+    for idx in [0_usize, 99, 199] {
+        let rel = format!("inbox/new/Batch/sub-{:02}/file-{:03}.txt", idx / 20, idx);
+        let entry = files.resolve_path(DRIVE, &rel).expect("batch file");
+        assert_eq!(
+            entry.content_id.as_deref(),
+            Some(sha(format!("payload-{idx}").as_bytes()).as_str())
+        );
+    }
+}

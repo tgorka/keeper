@@ -31,6 +31,8 @@ export interface InboxFolder {
   drive: string;
   /** Drive-relative. */
   path: string;
+  /** The graph collection node standing for this folder, when the map holds one. */
+  nodeId?: string | null;
 }
 
 /** A drive's inbox: its own folder, and those of the three it has. */
@@ -43,13 +45,13 @@ export interface InboxItem extends InboxFolder {
   list: InboxList;
   domain: string;
   server: string;
-  /** Its name on the drive. */
+  /** Its name on the drive (or title for an external address). */
   name: string;
   /** Its node; `null` while the map holds none. */
   nodeId: string | null;
   title: string;
   folder: boolean;
-  /** In bytes; `null` for a folder. */
+  /** In bytes; `null` for a folder or an external address. */
   size?: number | null;
   /** When its file was last written. */
   atMs: number | null;
@@ -57,6 +59,8 @@ export interface InboxItem extends InboxFolder {
   target: { nodeId: string; title: string } | null;
   /** The map has it somewhere else: keeper stopped as it was taken back, or it was moved here by hand. */
   astray?: boolean;
+  /** External address kind/locator label when this item is a web page or program address (no drive file). */
+  source?: string;
 }
 
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -120,10 +124,15 @@ async function inboxAt(client: CoreClient, at: DomainVm, node: string): Promise<
   for (const name of INBOX_LISTS) {
     const found = inside.find((one) => one.dir && one.name.toLowerCase() === name);
     if (found !== undefined) {
-      lists[name] = { entryId: found.entryId, drive: found.drive, path: found.path };
+      lists[name] = {
+        entryId: found.entryId,
+        drive: found.drive,
+        path: found.path,
+        nodeId: found.node?.id ?? null,
+      };
     }
   }
-  return { entryId: own.entryId, drive: own.drive, path: own.path, lists };
+  return { entryId: own.entryId, drive: own.drive, path: own.path, nodeId: node, lists };
 }
 
 /**
@@ -179,15 +188,21 @@ export interface LeftBehind {
   title: string;
 }
 
-/** What the map has in the folders `lists`, by node, of the inbox `node`: each one's title. */
+interface HeldNode {
+  title: string;
+  list: InboxList;
+  source?: string;
+}
+
+/** What the map has in the folders `lists`, by node, of the inbox `node`: each one's title, list, and source. */
 async function onTheMap(
   client: CoreClient,
   at: DomainVm,
   node: string,
-  lists: ReadonlySet<string>,
-): Promise<{ held: Map<string, string>; whole: boolean }> {
+  listByNode: ReadonlyMap<string, InboxList>,
+): Promise<{ held: Map<string, HeldNode>; whole: boolean }> {
   const target = { server: at.server, domain: at.domain };
-  const held = new Map<string, string>();
+  const held = new Map<string, HeldNode>();
   let after: string | null = null;
   for (let page = 0; page < MOST_PAGES; page += 1) {
     const found: GraphFindOutput = await client.call("graph.find", {
@@ -198,8 +213,15 @@ async function onTheMap(
       ...(after === null ? {} : { after }),
     });
     for (const { collection, hits } of found.groups) {
-      if (!lists.has(collection?.id ?? "")) continue;
-      for (const { node } of hits) held.set(node.id, node.title);
+      const listName = listByNode.get(collection?.id ?? "");
+      if (listName === undefined) continue;
+      for (const { node: hitNode } of hits) {
+        held.set(hitNode.id, {
+          title: hitNode.title,
+          list: listName,
+          ...(hitNode.source === undefined ? {} : { source: hitNode.source }),
+        });
+      }
     }
     after = found.next ?? null;
     if (after === null) return { held, whole: true };
@@ -235,7 +257,7 @@ export async function readInbox(
   const inbox = await inboxAt(client, at, node);
   if (inbox === null) throw new Error("This inbox has no folder on its drive.");
   const meant = await targets(client, at);
-  const nodes = new Set<string>();
+  const listByNode = new Map<string, InboxList>();
   /** Every node whose file lies in a list, the hidden ones among them. */
   const here = new Set<string>();
   const lists = await Promise.all(
@@ -243,7 +265,7 @@ export async function readInbox(
       const folder = inbox.lists[name];
       if (folder === undefined) return [];
       const { own, inside } = await list(client, at, folder.entryId);
-      if (own.node !== null) nodes.add(own.node.id);
+      if (own.node !== null) listByNode.set(own.node.id, name);
       for (const { node } of inside) if (node !== null) here.add(node.id);
       return inside
         .filter((one) => !one.name.startsWith("."))
@@ -265,17 +287,47 @@ export async function readInbox(
     }),
   );
   const items = lists.flat();
+  const { held, whole } = await onTheMap(client, at, node, listByNode);
+  // External web-page and program-address items live in the graph's inbox lists without a drive file.
+  for (const [nodeId, meta] of held) {
+    if (here.has(nodeId) || meta.source === undefined) continue;
+    const listFolder = inbox.lists[meta.list];
+    items.push({
+      list: meta.list,
+      domain: at.domain,
+      server: at.server,
+      drive: listFolder?.drive ?? inbox.drive,
+      path: listFolder?.path ?? inbox.path,
+      entryId: "",
+      name: meta.title,
+      nodeId,
+      title: meta.title,
+      folder: false,
+      size: null,
+      atMs: null,
+      target: meant.get(nodeId) ?? null,
+      source: meta.source,
+    });
+  }
   items.sort((a, b) => (b.atMs ?? 0) - (a.atMs ?? 0) || (a.name < b.name ? -1 : 1));
-  const { held, whole } = await onTheMap(client, at, node, nodes);
   // Of what was not read whole nobody can say what is missing.
   for (const item of items) {
-    if (whole && nodes.size > 0 && item.nodeId !== null) item.astray = !held.has(item.nodeId);
+    if (whole && listByNode.size > 0 && item.nodeId !== null && item.source === undefined) {
+      item.astray = !held.has(item.nodeId);
+    }
   }
-  const gone = [...held].filter(([nodeId]) => !here.has(nodeId)).slice(0, MOST_LEFT);
+  const gone = [...held]
+    .filter(([nodeId, meta]) => !here.has(nodeId) && meta.source === undefined)
+    .slice(0, MOST_LEFT);
   const there = await Promise.all(gone.map(([nodeId]) => stillThere(client, at, nodeId)));
   const left = gone
     .filter((_, n) => there[n])
-    .map(([nodeId, title]) => ({ domain: at.domain, server: at.server, nodeId, title }));
+    .map(([nodeId, meta]) => ({
+      domain: at.domain,
+      server: at.server,
+      nodeId,
+      title: meta.title,
+    }));
   return { inbox, items, left };
 }
 

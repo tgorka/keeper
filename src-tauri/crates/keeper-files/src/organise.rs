@@ -259,6 +259,8 @@ pub struct UploadPlanVm {
     pub items: Vec<UploadItemVm>,
     /// Files that will be sent (not refused).
     pub files: u32,
+    /// Folders that will be created or populated (including empty folders).
+    pub folders: u32,
     #[ts(type = "number")]
     pub bytes: u64,
     pub collisions: u32,
@@ -324,6 +326,19 @@ pub struct UploadOutcomeVm {
     pub target: String,
     pub kind: UploadOutcomeKind,
     pub sentence: String,
+    /// The entry id created or replaced on the drive when the put reached it (`Sent` or `ConflictCopy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub entry_id: Option<String>,
+}
+
+/// One folder created or already present during an upload, with its drive entry id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UploadFolderVm {
+    pub target: String,
+    pub entry_id: String,
 }
 
 /// What an upload did.
@@ -332,6 +347,8 @@ pub struct UploadOutcomeVm {
 #[ts(export)]
 pub struct UploadRunVm {
     pub outcomes: Vec<UploadOutcomeVm>,
+    /// Folders created or already present during the upload, parents first, with their entry ids.
+    pub folders: Vec<UploadFolderVm>,
     pub sent: u32,
     pub waiting: u32,
     pub unconfirmed: u32,
@@ -589,6 +606,7 @@ impl Files {
             folder: folder.clone(),
             items: Vec::new(),
             files: 0,
+            folders: 0,
             bytes: 0,
             collisions: 0,
             refused: 0,
@@ -710,8 +728,20 @@ impl Files {
                 }
             }
         }
-        vm.summary = if vm.files == 0 {
+        vm.folders = u32::try_from(
+            folders
+                .iter()
+                .filter(|(_, state)| !matches!(state, FolderState::Blocked(_)))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        vm.summary = if vm.files == 0 && vm.folders == 0 {
             format!("Nothing here can be uploaded into “{shown}”.")
+        } else if vm.files == 0 {
+            format!(
+                "{}, into “{shown}”.",
+                count_text(count_of(vm.folders), "folder", "folders")
+            )
         } else {
             format!(
                 "{}, {}, into “{shown}”.",
@@ -861,6 +891,7 @@ impl Files {
         let files = plan.vm.files;
         let mut run = UploadRunVm {
             outcomes: Vec::new(),
+            folders: Vec::new(),
             sent: 0,
             waiting: 0,
             unconfirmed: 0,
@@ -869,6 +900,31 @@ impl Files {
             cancelled: false,
             summary: String::new(),
         };
+        for (rel, _) in &plan.folders {
+            match ids.get(rel) {
+                Some(Ok(id)) => run.folders.push(UploadFolderVm {
+                    target: rel.clone(),
+                    entry_id: id.clone(),
+                }),
+                Some(Err(why)) => {
+                    let prefix = format!("{rel}/");
+                    let has_file = plan
+                        .items
+                        .iter()
+                        .any(|item| item.parent == *rel || item.parent.starts_with(&prefix));
+                    if !has_file {
+                        run.refused += 1;
+                        run.outcomes.push(UploadOutcomeVm {
+                            target: rel.clone(),
+                            kind: UploadOutcomeKind::Refused,
+                            sentence: why.clone(),
+                            entry_id: None,
+                        });
+                    }
+                }
+                None => {}
+            }
+        }
         let mut done_before = 0_u64;
         let mut index = 0_u32;
         // A free name beside a taken one avoids the folder's live names, the
@@ -884,24 +940,26 @@ impl Files {
         }
         let mut taken: HashMap<String, HashSet<String>> = HashMap::new();
         for item in &plan.items {
-            let (kind, said) = 'item: {
+            let (kind, said, entry_id) = 'item: {
                 if let Some(why) = &item.refusal {
-                    break 'item (UploadOutcomeKind::Refused, why.clone());
+                    break 'item (UploadOutcomeKind::Refused, why.clone(), None);
                 }
                 if run.cancelled || cancelled() {
                     run.cancelled = true;
                     break 'item (
                         UploadOutcomeKind::Skipped,
                         "Not sent: the upload was cancelled.".to_owned(),
+                        None,
                     );
                 }
                 let parent_id = match ids.get(&item.parent) {
                     Some(Ok(id)) => id.clone(),
-                    Some(Err(why)) => break 'item (UploadOutcomeKind::Refused, why.clone()),
+                    Some(Err(why)) => break 'item (UploadOutcomeKind::Refused, why.clone(), None),
                     None => {
                         break 'item (
                             UploadOutcomeKind::Refused,
                             format!("The folder “{}” is not here.", item.parent),
+                            None,
                         )
                     }
                 };
@@ -910,6 +968,7 @@ impl Files {
                         break 'item (
                             UploadOutcomeKind::Skipped,
                             "Skipped: a file of this name is already here.".to_owned(),
+                            None,
                         )
                     }
                     (None, true, Collide::Skip) => {
@@ -917,6 +976,7 @@ impl Files {
                             UploadOutcomeKind::Skipped,
                             "Skipped: a file of this name is already waiting to be sent here."
                                 .to_owned(),
+                            None,
                         )
                     }
                     (Some(existing), _, Collide::Replace) => PendingOp::Replace {
@@ -950,6 +1010,7 @@ impl Files {
                             break 'item (
                                 UploadOutcomeKind::Refused,
                                 format!("No free name beside “{}” was found.", item.name),
+                                None,
                             );
                         };
                         folds.insert(keeper_files_api::names::fold(&name));
@@ -999,8 +1060,8 @@ impl Files {
                 );
                 done_before += size;
                 match put {
-                    Ok(put) => put_said(put.outcome, kept_as),
-                    Err(error) => (UploadOutcomeKind::Refused, sentence(&error)),
+                    Ok(put) => put_said(put.outcome, put.entry_id, kept_as),
+                    Err(error) => (UploadOutcomeKind::Refused, sentence(&error), None),
                 }
             };
             match kind {
@@ -1014,6 +1075,7 @@ impl Files {
                 target: item.target.clone(),
                 kind,
                 sentence: said,
+                entry_id,
             });
         }
         run.summary = run_summary(&run);
@@ -1021,44 +1083,63 @@ impl Files {
     }
 }
 
-/// A put's outcome in the upload's words.
-fn put_said(outcome: PutOutcome, kept_as: Option<String>) -> (UploadOutcomeKind, String) {
+/// A put's outcome in the upload's words, with the committed entry id when it reached the drive.
+fn put_said(
+    outcome: PutOutcome,
+    entry_id: String,
+    kept_as: Option<String>,
+) -> (UploadOutcomeKind, String, Option<String>) {
     match outcome {
         PutOutcome::Accepted => (
             UploadOutcomeKind::Sent,
             kept_as.map_or_else(|| "Sent.".to_owned(), |name| format!("Sent as “{name}”.")),
+            Some(entry_id),
         ),
-        PutOutcome::ConflictCopy { name, .. } => (
+        PutOutcome::ConflictCopy {
+            entry_id: copy_id,
+            name,
+            ..
+        } => (
             UploadOutcomeKind::ConflictCopy,
             format!("Sent as a conflict copy, “{name}”: the file was changed elsewhere first."),
+            Some(copy_id),
         ),
-        PutOutcome::Recreated { .. } => (
+        PutOutcome::Recreated {
+            entry_id: new_id, ..
+        } => (
             UploadOutcomeKind::Sent,
             "Sent: the file had been deleted elsewhere, so it is back.".to_owned(),
+            Some(new_id),
         ),
         PutOutcome::Queued => (
             UploadOutcomeKind::Waiting,
             "Waiting for the network: it is sent with the next sync.".to_owned(),
+            None,
         ),
         PutOutcome::Sent => (
             UploadOutcomeKind::Unconfirmed,
             "Sent; the server's answer has not arrived yet. The next sync asks again.".to_owned(),
+            None,
         ),
         PutOutcome::Refused { reason } => (
             UploadOutcomeKind::Refused,
             format!("The server refused it ({reason}); it is sent again with the next sync."),
+            None,
         ),
         PutOutcome::Dropped(Dropped::SourceGone) => (
             UploadOutcomeKind::Refused,
             "Not sent: the file is no longer where it was picked.".to_owned(),
+            None,
         ),
         PutOutcome::Dropped(Dropped::SourceChanged) => (
             UploadOutcomeKind::Refused,
             "Not sent: the file changed while it was read. Upload it again.".to_owned(),
+            None,
         ),
         PutOutcome::Dropped(Dropped::StaysHere) => (
             UploadOutcomeKind::Refused,
             format!("Not sent: {TEMP_SENTENCE}"),
+            None,
         ),
     }
 }
@@ -1082,6 +1163,12 @@ fn run_summary(run: &UploadRunVm) -> String {
     }
     if run.skipped > 0 {
         parts.push(format!("{} skipped", run.skipped));
+    }
+    if parts.is_empty() && !run.folders.is_empty() {
+        parts.push(format!(
+            "{} created",
+            count_text(run.folders.len(), "folder", "folders")
+        ));
     }
     let mut line = if parts.is_empty() {
         "Nothing was uploaded.".to_owned()
@@ -1536,14 +1623,17 @@ mod tests {
 
     #[test]
     fn a_put_sent_without_its_answer_is_not_counted_as_waiting_for_the_network() {
-        let (kind, said) = put_said(PutOutcome::Sent, None);
+        let (kind, said, entry_id) = put_said(PutOutcome::Sent, "e1".to_owned(), None);
         assert_eq!(kind, UploadOutcomeKind::Unconfirmed);
+        assert_eq!(entry_id, None);
         let run = super::UploadRunVm {
             outcomes: vec![super::UploadOutcomeVm {
                 target: "a.txt".to_owned(),
                 kind,
                 sentence: said,
+                entry_id,
             }],
+            folders: Vec::new(),
             sent: 0,
             waiting: 0,
             unconfirmed: 1,
