@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
-import { linkListen } from "@/lib/ipc/client";
+import { linkListen, windowShowListen } from "@/lib/ipc/client";
+import { agentShowStore } from "@/lib/links/agent-show";
 import { openLinkTarget } from "@/lib/links/open-link";
 
 /**
@@ -11,6 +12,9 @@ import { openLinkTarget } from "@/lib/links/open-link";
  * StrictMode mounts twice, and the shell hands a pending target once), and so is a target sent on
  * this mount's channel after its cleanup (the shell sends on it until a later mount's
  * `link_listen` replaces it): the store both land in is the module's, not the mount's.
+ *
+ * Also listens for `window.show` events (CV/AD-7) on `window_show_listen` into
+ * {@link agentShowStore}.
  */
 export function useKeeperLink(): void {
   useEffect(() => {
@@ -21,5 +25,12 @@ export function useKeeperLink(): void {
         }
       })
       .catch(logFailure("link.listen"));
+    void windowShowListen((event) => agentShowStore.getState().receive(event))
+      .then((pending) => {
+        if (pending !== null) {
+          agentShowStore.getState().receive(pending);
+        }
+      })
+      .catch(logFailure("window.show.listen"));
   }, []);
 }

@@ -126,7 +126,7 @@ impl ProviderState {
 impl DeviceStateFile {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())?;
-        let file: DeviceStateFile = crate::toml_order::from_str(text)
+        let file: DeviceStateFile = keeper_notes::toml_order::from_str(text)
             .map_err(|error| format!("it cannot be read: {}", error.message()))?;
         file.check()?;
         Ok(file)
@@ -184,7 +184,7 @@ impl DeviceStateFile {
             .drives
             .iter()
             .map(|drive| {
-                let mut drive = crate::toml_order::sorted_table(drive);
+                let mut drive = keeper_notes::toml_order::sorted_table(drive);
                 if let Some(toml::Value::String(remote)) = drive.get_mut("remote_url") {
                     if let Some(portable) = manifest::portable_remote(remote) {
                         *remote = portable;

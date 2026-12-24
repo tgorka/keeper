@@ -398,7 +398,7 @@ pub fn zone_skeleton(date: &str, id: &str) -> Vec<TemplateFile> {
 }
 
 /// Whether a name a person typed folds to a directory name at all — the
-/// question that has to be asked *before* [`crate::notes::naming::slug`], not
+/// question that has to be asked *before* [`keeper_notes::naming::slug`], not
 /// after it.
 ///
 /// `slug` must always answer with a usable filename, because a note it refused
@@ -415,7 +415,7 @@ pub fn zone_skeleton(date: &str, id: &str) -> Vec<TemplateFile> {
 /// slugs to nothing. Asking the stem is the only test that cannot drift from
 /// what the slugger will actually do.
 pub fn nameable(name: &str) -> bool {
-    !crate::notes::naming::slug_stem(name).is_empty()
+    !keeper_notes::naming::slug_stem(name).is_empty()
 }
 
 /// Write this template into a zone's `_template/` — the verb that updates the
@@ -638,7 +638,7 @@ pub fn entry_rel(rel: &str) -> Result<String, EntryError> {
 /// The name one entry inside a template gets from a name a person typed: the
 /// **stem** folds to a slug, and the **extension survives**.
 ///
-/// [`crate::notes::naming::slug`] alone is wrong here, and wrong in a way nobody
+/// [`keeper_notes::naming::slug`] alone is wrong here, and wrong in a way nobody
 /// would notice until a template stopped opening: it folds every character that
 /// is not alphanumeric, the dot included, so `Kick Off.md` becomes `kick-off-md`
 /// — a file with no extension, which the room still lists and which no editor
@@ -675,7 +675,7 @@ pub fn entry_name(typed: &str, fallback_ext: Option<&str>) -> Option<String> {
         }
         _ => (typed, fallback_ext.map(str::to_ascii_lowercase)),
     };
-    let stem = crate::notes::naming::slug_stem(stem);
+    let stem = keeper_notes::naming::slug_stem(stem);
     if stem.is_empty() {
         return None;
     }
@@ -934,9 +934,9 @@ pub fn compile_entry_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::frontmatter::Frontmatter;
-    use crate::notes::tags::note_tags;
     use crate::sessions::shape::{shape, KindTag, Shape, ABOUT};
+    use keeper_notes::frontmatter::Frontmatter;
+    use keeper_notes::tags::note_tags;
 
     fn rendered() -> Vec<TemplateFile> {
         default_template(
@@ -1168,7 +1168,7 @@ mod tests {
         assert!(!nameable("   "));
         assert!(!nameable("🎉"));
         // …and this is why the test cannot be "did the slug come back empty".
-        assert_eq!(crate::notes::naming::slug("###"), "untitled");
+        assert_eq!(keeper_notes::naming::slug("###"), "untitled");
         // A name somebody really typed still passes, fallback word included.
         assert!(nameable("Kick Off"));
         assert!(nameable("untitled"));

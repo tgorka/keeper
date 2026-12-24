@@ -42,9 +42,16 @@ import {
 } from "react";
 import { AgentAnswer } from "@/components/agents/agent-answer";
 import { Button } from "@/components/ui/button";
+import {
+  DictationMic,
+  insertDictatedText,
+  type SelectionRange,
+} from "@/components/voice/dictation-mic";
 import { coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { companionOpen } from "@/lib/ipc/client";
+import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
+import { useCompanion } from "@/lib/stores/companion";
 import { cn } from "@/lib/utils";
 import {
   type ChatEntry,
@@ -55,6 +62,11 @@ import {
   INITIAL_CHAT_STATE,
   reduceAgUiEvents,
 } from "./agui-reducer";
+import {
+  NOT_KEPT_CHAT_AUDIENCE,
+  resolveConversationAudience,
+  UNKNOWN_CHAT_AUDIENCE,
+} from "./audience";
 import {
   clearChatDraft,
   clearPendingSend,
@@ -71,8 +83,7 @@ import {
 } from "./draft-storage";
 import { Protocol2ToAgUiAdapter } from "./protocol-to-agui";
 
-export const DEFAULT_CHAT_AUDIENCE =
-  "Private on this device — only you and T3 Code read this conversation.";
+export { NOT_KEPT_CHAT_AUDIENCE, resolveConversationAudience, UNKNOWN_CHAT_AUDIENCE };
 
 const RETRY_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000];
 const BOTTOM_THRESHOLD_PX = 24;
@@ -87,8 +98,11 @@ export interface DraftHandover {
 
 /** Imperative handle for a mounted chat (e.g. story 1.5 handing text to a docked chat). */
 export interface CompanionChatHandle {
-  /** Place handed-over text below the current draft (never auto-sends; deduplicated by `handoverId` when supplied). */
-  handOverDraft: (text: string, handoverId?: string) => void;
+  /**
+   * Place handed-over text below the current draft (never auto-sends; deduplicated by `handoverId`
+   * when supplied). Returns `true` only once the draft holds the handed-over text.
+   */
+  handOverDraft: (text: string, handoverId?: string) => boolean;
   /** Move keyboard focus to the message composer. */
   focusComposer: () => void;
 }
@@ -98,6 +112,10 @@ export interface CompanionChatProps {
   threadId: string;
   /** Optional title override; defaults to the thread's title from T3. */
   title?: string;
+  /** Optional project id of this conversation when known by the host (used for audience notice). */
+  projectId?: string | null;
+  /** Optional `keeper://` saved link when known by the host (used for audience notice). */
+  savedLink?: string | null;
   /**
    * Optional prefilled draft (e.g. from a command or file comments in story 1.4).
    * Placed below any saved draft once (never twice for the same hand-over) and
@@ -111,8 +129,11 @@ export interface CompanionChatProps {
    * `text` is placed below the current draft once and never auto-sent.
    */
   draftHandover?: DraftHandover | null;
+  /** Called once a `draftHandover` is held by this chat's composer draft. */
+  onDraftHandoverApplied?: (id: string, threadId: string) => void;
   /**
-   * Who can read this conversation, displayed above the first message (CV/AD-8).
+   * Optional explicit audience override; when omitted, `CompanionChat` computes the
+   * truthful audience notice from keeper's keeping settings and drive readers (C1-REQ-17).
    */
   audience?: string;
   /**
@@ -291,20 +312,196 @@ function applyHandoverToStorage(
   return merged;
 }
 
+/**
+ * Live audience notice for a conversation (C1-REQ-17): reads `companion.settings`,
+ * reacts immediately when keeping is turned on or off in Settings › Companion (via
+ * `companionStore`), and never defaults to claiming privacy when unknown.
+ */
+function useConversationAudience(
+  threadId: string,
+  projectIdProp: string | null | undefined,
+  savedLinkProp: string | null | undefined,
+  audienceOverride: string | undefined,
+): string {
+  const storeSettings = useCompanion((state) => state.settings);
+  const storeSettingsSeq = useCompanion((state) => state.settingsSeq);
+  const keepSeq = useCompanion((state) => state.keepSeq);
+  const statusHistory = useCompanion((state) => state.status?.history ?? null);
+  const statusReason = useCompanion((state) => state.status?.reason ?? null);
+  const told = useCompanion((state) => state.told);
+  const storeRow = useCompanion(
+    (state) =>
+      state.active?.rows.find((row) => row.id === threadId) ??
+      state.other?.page?.rows.find((row) => row.id === threadId) ??
+      null,
+  );
+
+  const [settings, setSettings] = useState<CompanionSettingsVm | null>(storeSettings);
+  const [fetchedRow, setFetchedRow] = useState<{
+    threadId: string;
+    projectId: string;
+    saved: string | null;
+  } | null>(null);
+  const settingsSeqRef = useRef(storeSettingsSeq);
+  const prevStatusTriggerRef = useRef(`${statusHistory}:${statusReason}:${told}`);
+  const prevKeepSeqRef = useRef(keepSeq);
+
+  // Reflect keeping updates from Settings › Companion at once.
+  useEffect(() => {
+    if (storeSettingsSeq !== settingsSeqRef.current) {
+      settingsSeqRef.current = storeSettingsSeq;
+      setSettings(storeSettings);
+    }
+  }, [storeSettings, storeSettingsSeq]);
+
+  // Read fresh `companion.settings` on mount, thread switch, or window focus.
+  useEffect(() => {
+    if (audienceOverride !== undefined || threadId === "") return;
+    let live = true;
+    const refresh = () => {
+      const seqAtStart = settingsSeqRef.current;
+      void coreClient()
+        .call("companion.settings", {})
+        .then((next) => {
+          if (live && settingsSeqRef.current === seqAtStart) {
+            setSettings(next);
+          }
+        })
+        .catch(() => {
+          if (live && settingsSeqRef.current === seqAtStart) {
+            setSettings(null);
+          }
+        });
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [audienceOverride, threadId]);
+
+  // Re-read when keeping changed directly (`companion.keep`) or background status shifted
+  // without an accompanying `companionSettingsSaid` update.
+  useEffect(() => {
+    if (audienceOverride !== undefined) return;
+    const nextStatusTrigger = `${statusHistory}:${statusReason}:${told}`;
+    const keepChanged = keepSeq !== prevKeepSeqRef.current;
+    const statusChanged = nextStatusTrigger !== prevStatusTriggerRef.current;
+    prevKeepSeqRef.current = keepSeq;
+    prevStatusTriggerRef.current = nextStatusTrigger;
+    if (!keepChanged && !statusChanged) return;
+    // If `storeSettingsSeq` just advanced for the same state transition, `storeSettings` is already fresh.
+    if (!keepChanged && storeSettings !== null && settingsSeqRef.current === storeSettingsSeq) {
+      return;
+    }
+    let live = true;
+    const seqAtStart = settingsSeqRef.current;
+    void coreClient()
+      .call("companion.settings", {})
+      .then((next) => {
+        if (live && settingsSeqRef.current === seqAtStart) {
+          setSettings(next);
+        }
+      })
+      .catch(() => {
+        if (live && settingsSeqRef.current === seqAtStart) {
+          setSettings(null);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [
+    audienceOverride,
+    keepSeq,
+    statusHistory,
+    statusReason,
+    told,
+    storeSettings,
+    storeSettingsSeq,
+  ]);
+
+  // Look up the thread's project & saved status when not supplied by props or `companionStore`.
+  const hasKnownRow = projectIdProp !== undefined || storeRow !== null;
+  useEffect(() => {
+    if (audienceOverride !== undefined || hasKnownRow) return;
+    let live = true;
+    void (async () => {
+      try {
+        const activePage = await coreClient().call("companion.threads", {
+          shelf: "active",
+          limit: 200,
+        });
+        if (!live || !Array.isArray(activePage?.rows)) return;
+        const foundActive = activePage.rows.find((row) => row.id === threadId);
+        if (foundActive) {
+          setFetchedRow({
+            threadId,
+            projectId: foundActive.project.id,
+            saved: foundActive.saved,
+          });
+          return;
+        }
+        if ((activePage.counts?.settled ?? 0) > 0) {
+          const settledPage = await coreClient().call("companion.threads", {
+            shelf: "settled",
+            limit: 200,
+          });
+          if (!live || !Array.isArray(settledPage?.rows)) return;
+          const foundSettled = settledPage.rows.find((row) => row.id === threadId);
+          if (foundSettled) {
+            setFetchedRow({
+              threadId,
+              projectId: foundSettled.project.id,
+              saved: foundSettled.saved,
+            });
+          }
+        }
+      } catch (raw: unknown) {
+        // Leave projectId/saved unknown; resolver will never falsely claim privacy if ambiguous.
+        if (live) logFailure("companion.chat.threads")(raw);
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [audienceOverride, hasKnownRow, threadId]);
+
+  if (audienceOverride !== undefined) {
+    return audienceOverride;
+  }
+
+  const matchedFetched = fetchedRow?.threadId === threadId ? fetchedRow : null;
+  const resolvedProjectId =
+    projectIdProp ?? storeRow?.project.id ?? matchedFetched?.projectId ?? null;
+  const resolvedSavedLink = savedLinkProp ?? storeRow?.saved ?? matchedFetched?.saved ?? null;
+
+  return resolveConversationAudience({
+    settings,
+    projectId: resolvedProjectId,
+    savedLink: resolvedSavedLink,
+  });
+}
+
 export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>(
   function CompanionChat(
     {
       threadId,
       title,
+      projectId,
+      savedLink,
       initialDraft,
       initialDraftKey,
       draftHandover,
-      audience = DEFAULT_CHAT_AUDIENCE,
+      onDraftHandoverApplied,
+      audience: audienceOverride,
       onOpenInCompanion,
       className,
     },
     ref,
   ) {
+    const audience = useConversationAudience(threadId, projectId, savedLink, audienceOverride);
     const [chat, setChat] = useState<ChatViewState>(INITIAL_CHAT_STATE);
     const [loaded, setLoaded] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
@@ -332,6 +529,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
     const pendingSendRef = useRef<PendingSend | null>(readPendingSend(threadId));
     const listRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLTextAreaElement | null>(null);
+    const selectionRef = useRef<SelectionRange | null>(null);
     const atBottomRef = useRef<boolean>(true);
 
     const setDraftSynced = useCallback((next: string) => {
@@ -365,7 +563,10 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
       }
     }, [threadId, initialDraft, initialDraftKey, setDraftSynced]);
 
-    // Apply prop-based hand-over for a mounted chat (story 1.5), once per id.
+    const reportedHandoversRef = useRef<Set<string>>(new Set());
+
+    // Apply prop-based hand-over for a mounted chat (story 1.5), once per id, and
+    // confirm to the host only once the draft actually holds the handed-over text.
     useEffect(() => {
       if (!draftHandover || draftHandover.text.trim().length === 0) return;
       const token = `id:${draftHandover.id}`;
@@ -376,14 +577,21 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
         clearPendingSend(threadId);
         setSendError(null);
       }
-    }, [threadId, draftHandover, setDraftSynced]);
+      const held =
+        draftRef.current.includes(draftHandover.text) || hasAppliedHandover(threadId, token);
+      if (held && !reportedHandoversRef.current.has(draftHandover.id)) {
+        reportedHandoversRef.current.add(draftHandover.id);
+        inputRef.current?.focus();
+        onDraftHandoverApplied?.(draftHandover.id, threadId);
+      }
+    }, [threadId, draftHandover, onDraftHandoverApplied, setDraftSynced]);
 
     // Expose imperative hand-over & focus for a mounted chat (story 1.5).
     useImperativeHandle(
       ref,
       () => ({
-        handOverDraft(text: string, handoverId?: string) {
-          if (text.trim().length === 0) return;
+        handOverDraft(text: string, handoverId?: string): boolean {
+          if (text.trim().length === 0) return false;
           const activeThread = threadIdRef.current;
           const token = handoverId ? `id:${handoverId}` : undefined;
           const merged = applyHandoverToStorage(activeThread, draftRef.current, text, token);
@@ -393,6 +601,13 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
             clearPendingSend(activeThread);
             setSendError(null);
           }
+          const held =
+            draftRef.current.includes(text) ||
+            (token !== undefined && hasAppliedHandover(activeThread, token));
+          if (held && handoverId) {
+            reportedHandoversRef.current.add(handoverId);
+          }
+          return held;
         },
         focusComposer() {
           inputRef.current?.focus();
@@ -516,6 +731,38 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
         if (sendError !== null) setSendError(null);
       },
       [sendError, setDraftSynced, threadId],
+    );
+
+    const recordSelection = useCallback(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      selectionRef.current = {
+        start: el.selectionStart ?? el.value.length,
+        end: el.selectionEnd ?? el.value.length,
+      };
+    }, []);
+
+    const handleDictated = useCallback(
+      (text: string) => {
+        const el = inputRef.current;
+        const activeSelection =
+          el && document.activeElement === el
+            ? {
+                start: el.selectionStart ?? el.value.length,
+                end: el.selectionEnd ?? el.value.length,
+              }
+            : selectionRef.current;
+        const { value, cursor } = insertDictatedText(draftRef.current, text, activeSelection);
+        handleDraftChange(value);
+        selectionRef.current = { start: cursor, end: cursor };
+        requestAnimationFrame(() => {
+          const target = inputRef.current;
+          if (!target) return;
+          target.focus();
+          target.setSelectionRange(cursor, cursor);
+        });
+      },
+      [handleDraftChange],
     );
 
     const dispatchSend = useCallback(async () => {
@@ -767,7 +1014,16 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
               aria-label="Message"
               data-testid="companion-chat-input"
               value={draft}
-              onChange={(event) => handleDraftChange(event.target.value)}
+              onChange={(event) => {
+                selectionRef.current = {
+                  start: event.target.selectionStart ?? event.target.value.length,
+                  end: event.target.selectionEnd ?? event.target.value.length,
+                };
+                handleDraftChange(event.target.value);
+              }}
+              onSelect={recordSelection}
+              onKeyUp={recordSelection}
+              onClick={recordSelection}
               onKeyDown={handleKeyDown}
               placeholder="Write a message…"
               rows={2}
@@ -805,6 +1061,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
               </Button>
             </div>
           </div>
+          <DictationMic onDictated={handleDictated} disabled={sending} />
         </footer>
       </section>
     );

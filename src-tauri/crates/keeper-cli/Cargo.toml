@@ -53,6 +53,7 @@ keeper-settings-api = { path = "../keeper-settings-api" }
 # serve --node-context's in-process evidence assembler, and what a device is
 # called and which class it has (`home`).
 keeper-core = { path = "../keeper-core" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
@@ -125,6 +126,8 @@ keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-messages-api = { path = "../keeper-messages-api" }
 # The calendar module's catalogue (D-62), as the messages module's.
 keeper-calendar-api = { path = "../keeper-calendar-api" }
+# The rooms module's catalogue (CV/AD-10, story 6.3), as the sessions module's.
+keeper-rooms-api = { path = "../keeper-rooms-api" }
 # E02 (A2UI/AD-12): the process tests list the real a2ui module over one real
 # store behind a real socket, as the shell does. Dev-only: keeper-cli's
 # normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).

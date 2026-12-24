@@ -8,8 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use keeper_files_api::recording::{OutsideRecording, DOCUMENT, MANIFEST};
-use serde::{Deserialize, Serialize};
-use ts_rs::TS;
+pub use keeper_notes::transcription::TrackOrigin;
 
 use super::engine::{AudioTrackInfo, TrackSelect};
 use super::model::SourceKind;
@@ -34,20 +33,6 @@ const FILE_TRANSCRIPT_MD_SUFFIX: &str = ".transcript.md";
 const MEDIA_EXTENSIONS: [&str; 11] = [
     "mov", "mp4", "m4a", "mp3", "wav", "aac", "flac", "m4v", "caf", "aiff", "aif",
 ];
-
-/// What a track was heard as.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(export)]
-pub enum TrackOrigin {
-    /// A recording's system audio: the far end, diarized.
-    System,
-    /// A recording's own microphone beside system audio: the person recording.
-    Microphone,
-    /// Everything else: one room, or a file's tracks mixed, diarized.
-    #[default]
-    Mixed,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionPlan {

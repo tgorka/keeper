@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use keeper_core::notes::node_facts;
-use keeper_core::notes::vm::NoteFieldsReq;
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_graph::ui::{DocumentFacts, DocumentRules};
+use keeper_notes::node_facts;
+use keeper_notes::vm::NoteFieldsReq;
 use keeper_ports::{Replica, ReplicaSpec, RowOp, Source};
 use keeper_runtime_api::BoxFuture;
 use keeper_testkit::graph::GraphServer;

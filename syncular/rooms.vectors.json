@@ -1636,6 +1636,123 @@
       "expect": { "outcome": "rejected", "code": "rooms.addressee_not_member" }
     },
     {
+      "name": "accept message in later commit to invited actor whose membership row is not written yet (C6-REQ-06, CV/AD-10)",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["person-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000024",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-b"],
+            "reply_to_id": null,
+            "body": "Follow-up message while invite reaction is still catching up.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "refuse agent addressing an invited agent whose membership row is not written yet (C6-REQ-06, CV/AD-10)",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "agent-a": { "kind": "agent" },
+          "agent-b": { "kind": "agent" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["agent-a", "agent-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "agent-a",
+            "role": "agent",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "agent-a", "client_id": "bridge-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000027",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "agent",
+            "to_actors": ["agent-b"],
+            "reply_to_id": null,
+            "body": "Loop attempt against invited agent.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "agent-a",
+            "author_client": "bridge-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.agent_cannot_address_agent" }
+    },
+    {
       "name": "refuse agent addressing another agent (C6-REQ-06, CV/AD-10)",
       "state": {
         "now_ms": 1792454420000,

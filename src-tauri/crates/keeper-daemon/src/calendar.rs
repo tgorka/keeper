@@ -119,25 +119,35 @@ fn text_of(files: &Files, path: &str, entry: &Entry) -> Result<String, String> {
     })
 }
 
-impl Held {
-    /// Its files, with what brings one here. While the server is away they are read as
-    /// they stand here: asking it for each would hold back what is here already.
-    fn files(&self) -> Result<Files, String> {
-        let domain = &self.source.database;
-        let link = self.source.replica.state().link;
-        if !matches!(link, LinkState::Connected | LinkState::Connecting) && !self.was_left() {
-            return self.shell.open_files_here(&self.hq, domain);
+/// Whether the person left `source`'s domain on this device.
+fn was_left(hq: &Hq, source: &Source) -> bool {
+    let domain = &source.database;
+    hq.files_state(domain).is_some_and(|(server, state)| {
+        keeper_files::local::has_left(&Layout::under(&state), &server, domain)
+    })
+}
+
+/// The files of `source`'s domain, with what brings one here. While the server is away they
+/// are read as they stand here: asking it for each would hold back what is here already.
+pub(crate) fn files_of(shell: &dyn Shell, hq: &Arc<Hq>, source: &Source) -> Result<Files, String> {
+    let domain = &source.database;
+    let link = source.replica.state().link;
+    if !matches!(link, LinkState::Connected | LinkState::Connecting) && !was_left(hq, source) {
+        return shell.open_files_here(hq, domain);
+    }
+    shell.open_files(hq, domain).or_else(|why| {
+        // Opening its files takes back that the person left it: one that was left is
+        // not opened to look.
+        if was_left(hq, source) {
+            return Err(why);
         }
-        self.shell.open_files(&self.hq, domain).or_else(|why| {
-            // Opening its files takes back that the person left it: one that was left is
-            // not opened to look.
-            if self.was_left() {
-                return Err(why);
-            }
-            self.shell
-                .open_files_here(&self.hq, domain)
-                .map_err(|_| why)
-        })
+        shell.open_files_here(hq, domain).map_err(|_| why)
+    })
+}
+
+impl Held {
+    fn files(&self) -> Result<Files, String> {
+        files_of(self.shell.as_ref(), &self.hq, &self.source)
     }
 
     /// Its files as they stand here, with nothing asked of the server.
@@ -164,13 +174,6 @@ impl Held {
             .replica
             .granted(table, variable)
             .is_ok_and(|units| units.iter().any(|one| one == unit))
-    }
-
-    fn was_left(&self) -> bool {
-        let domain = &self.source.database;
-        self.hq.files_state(domain).is_some_and(|(server, state)| {
-            keeper_files::local::has_left(&Layout::under(&state), &server, domain)
-        })
     }
 
     /// The drive its agendas are in; `None` when it has none.

@@ -23,7 +23,7 @@ id: string | null,
 name: string, query: string, 
 /**
  * How the space orders what it lists: `<key> <dir>`, the text
- * [`crate::notes::sort::read`] accepts. The editor sends the canonical
+ * [`crate::sort::read`] accepts. The editor sends the canonical
  * spelling of whatever it had selected, which is the one place a value
  * keeper could not read *is* rewritten — the form showed the fallback and
  * said why, so pressing Save is a repair the user watched happen rather

@@ -394,4 +394,32 @@ describe("JobsSection", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe("This job has already ended.");
   });
+
+  it("renders workflow.run step and question notes in words rather than raw JSON", async () => {
+    shows({
+      domains: [
+        {
+          domain: "alpha",
+          freshness: "current",
+          asOfMs: null,
+          jobs: [
+            job({
+              id: "01WF",
+              kind: "workflow.run",
+              state: "claimed",
+              endedAtMs: null,
+              result: null,
+              note: "confirm-archive — Archive 12 notes?",
+            }),
+          ],
+          pending: [],
+        },
+      ],
+    });
+
+    render(<JobsSection open />);
+
+    expect(await screen.findByText("Step: confirm-archive — Archive 12 notes?")).toBeTruthy();
+    expect(document.body.textContent).not.toContain('{"state"');
+  });
 });

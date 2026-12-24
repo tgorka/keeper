@@ -120,7 +120,7 @@ impl Values {
     /// what a person is halfway through editing.
     pub fn parse(bytes: &[u8], file: SyncedFile) -> Result<Values, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())?;
-        let mut other: toml::Table = crate::toml_order::from_str(text)
+        let mut other: toml::Table = keeper_notes::toml_order::from_str(text)
             .map_err(|error| format!("it is not valid TOML: {}", error.message()))?;
         let mut parsed = Values::default();
         match other.remove("settings") {
@@ -167,7 +167,7 @@ impl Values {
         }
         let mut document = self.other.clone();
         document.insert("settings".to_owned(), toml::Value::Table(settings));
-        let body = toml::to_string(&crate::toml_order::sorted_table(&document))
+        let body = toml::to_string(&keeper_notes::toml_order::sorted_table(&document))
             .map_err(|error| error.to_string())?;
         Ok(format!("{HEADER}{body}"))
     }

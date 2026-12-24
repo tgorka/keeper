@@ -14,21 +14,31 @@
 
 use crate::core_ipc::CoreError;
 
-/// Open the companion window at `thread_id`, or at a new conversation with
-/// `prompt` filled in and never sent, or as it was: answers whether it is
-/// open. Rejects with why not when keeper cannot ask the companion server.
+/// Open the companion window at `thread_id`, at a new conversation with
+/// `prompt` filled in and never sent, at a local or linked workflow run
+/// (`workflow_run_id`, optional `environment_id` and `workflow_question_id`),
+/// or as it was: answers whether it is open. Rejects with why not when keeper
+/// cannot ask the companion server.
 #[tauri::command]
 pub async fn companion_open(
     webview: tauri::Webview,
     thread_id: Option<String>,
     environment_id: Option<String>,
     prompt: Option<String>,
+    workflow_run_id: Option<String>,
+    workflow_question_id: Option<String>,
 ) -> Result<bool, CoreError> {
     crate::core_ipc::admit(webview.label())?;
     // Where keeper hosts no companion: said before the input is looked at.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (&thread_id, &environment_id, &prompt);
+        let _ = (
+            &thread_id,
+            &environment_id,
+            &prompt,
+            &workflow_run_id,
+            &workflow_question_id,
+        );
         return Err(CoreError {
             code: "UNSUPPORTED".to_owned(),
             reason: "desktop_only".to_owned(),
@@ -39,7 +49,15 @@ pub async fn companion_open(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use tauri::Manager as _;
-        open_target(webview.app_handle(), thread_id, environment_id, prompt).await
+        open_target(
+            webview.app_handle(),
+            thread_id,
+            environment_id,
+            prompt,
+            workflow_run_id,
+            workflow_question_id,
+        )
+        .await
     }
 }
 
@@ -51,8 +69,17 @@ pub(crate) async fn open_target(
     thread_id: Option<String>,
     environment_id: Option<String>,
     prompt: Option<String>,
+    workflow_run_id: Option<String>,
+    workflow_question_id: Option<String>,
 ) -> Result<bool, CoreError> {
-    let place = linked::place(thread_id, environment_id, prompt).await?;
+    let place = linked::place(
+        thread_id,
+        environment_id,
+        prompt,
+        workflow_run_id,
+        workflow_question_id,
+    )
+    .await?;
     crate::companion_window::open(app, place).await
 }
 
@@ -118,6 +145,8 @@ mod linked {
         thread_id: Option<String>,
         environment_id: Option<String>,
         prompt: Option<String>,
+        workflow_run_id: Option<String>,
+        workflow_question_id: Option<String>,
     ) -> Result<WindowPlaceVm, CoreError> {
         native_call(
             WINDOW,
@@ -125,6 +154,8 @@ mod linked {
                 thread_id,
                 environment_id,
                 prompt,
+                workflow_run_id,
+                workflow_question_id,
             }),
         )
         .await?

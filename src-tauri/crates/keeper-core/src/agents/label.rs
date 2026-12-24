@@ -22,8 +22,8 @@ use ts_rs::TS;
 
 use crate::agents::drive::DriveDecl;
 use crate::agents::tier::Tier;
-use crate::notes::frontmatter::Frontmatter;
-use crate::notes::okf;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::okf;
 
 /// How far content can be trusted. The derived order is the lattice's:
 /// `Untrusted < Agent < Peer < Owner`, and a join takes the minimum.

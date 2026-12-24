@@ -23,16 +23,18 @@
 pub mod arrivals;
 pub mod calls;
 pub mod drives;
+pub mod show;
 pub mod streams;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use keeper_daemon_api::window::{
-    WindowCall, WindowDone, WindowError, WindowNext, WindowSubscribe, WindowUnsubscribe,
-    WINDOW_MODULE, WINDOW_OPERATIONS,
+    WindowCall, WindowDone, WindowError, WindowNext, WindowShowInput, WindowSubscribe,
+    WindowUnsubscribe, WINDOW_MODULE, WINDOW_OPERATIONS, WINDOW_SHOW,
 };
 use keeper_hq_client::{Hq, HqError};
+use keeper_runtime::LocalDispatcher;
 use keeper_runtime_api::{Bindings, Contributions, ErrorCode, Manifest, Module, OpError};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +42,7 @@ use crate::drives::Drives;
 use crate::state::StateStore;
 use crate::Core;
 
+pub use show::{ShowDeliver, ShowHost};
 pub use streams::{Bounds, Subscriptions};
 
 /// What the window's commands run over in `keeperd`.
@@ -376,18 +379,42 @@ impl From<DeviceDirectory> for keeper_core::device_name::DirectoryRead {
     }
 }
 
-/// The `window` module, keeperd's alone.
+/// The `window` module: keeperd's four person-only window operations plus
+/// `window.show` (CV/AD-7). In embedded mode, composed with `host: None` so
+/// `window.show` runs over the embedded core while `window.call`/`subscribe`/
+/// `next`/`unsubscribe` remain local-only and answer `no_agents_server`.
 pub struct WindowModule {
-    host: Arc<WindowHost>,
-    subscriptions: Arc<Subscriptions>,
+    host: Option<Arc<WindowHost>>,
+    subscriptions: Option<Arc<Subscriptions>>,
+    local: Option<Arc<OnceLock<LocalDispatcher>>>,
+    show: Arc<ShowHost>,
 }
 
 impl WindowModule {
     #[must_use]
-    pub fn new(host: Arc<WindowHost>, subscriptions: Arc<Subscriptions>) -> Self {
+    pub fn new(
+        host: Arc<WindowHost>,
+        subscriptions: Arc<Subscriptions>,
+        show: Arc<ShowHost>,
+    ) -> Self {
         Self {
-            host,
-            subscriptions,
+            host: Some(host),
+            subscriptions: Some(subscriptions),
+            local: None,
+            show,
+        }
+    }
+
+    /// Embedded mode: `window.show` runs against the core's live local
+    /// dispatcher (`local`), while the daemon-only `window.call`/`subscribe`/
+    /// `next`/`unsubscribe` answer `no_agents_server`.
+    #[must_use]
+    pub fn show_only(local: Arc<OnceLock<LocalDispatcher>>, show: Arc<ShowHost>) -> Self {
+        Self {
+            host: None,
+            subscriptions: None,
+            local: Some(local),
+            show,
         }
     }
 }
@@ -403,25 +430,76 @@ impl Module for WindowModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let host = Arc::clone(&self.host);
+        let host = self.host.clone();
         bindings.decide("window.call", move |_, input: WindowCall| {
-            let host = Arc::clone(&host);
-            async move { calls::call(&host, input).await }
+            let host = host.clone();
+            async move {
+                match host {
+                    Some(host) => calls::call(&host, input).await,
+                    None => Ok(keeper_daemon_api::WindowCalled {
+                        output: serde_json::Value::Null,
+                        error: Some(no_agents_server()),
+                    }),
+                }
+            }
         });
-        let (host, subscriptions) = (Arc::clone(&self.host), Arc::clone(&self.subscriptions));
+        let (host, subscriptions) = (self.host.clone(), self.subscriptions.clone());
         bindings.decide("window.subscribe", move |_, input: WindowSubscribe| {
-            let (host, subscriptions) = (Arc::clone(&host), Arc::clone(&subscriptions));
-            async move { streams::subscribe(&host, &subscriptions, input) }
+            let (host, subscriptions) = (host.clone(), subscriptions.clone());
+            async move {
+                match (host, subscriptions) {
+                    (Some(host), Some(subscriptions)) => {
+                        streams::subscribe(&host, &subscriptions, input)
+                    }
+                    _ => Ok(keeper_daemon_api::WindowSubscribed {
+                        subscription: String::new(),
+                        error: Some(no_agents_server()),
+                    }),
+                }
+            }
         });
-        let subscriptions = Arc::clone(&self.subscriptions);
+        let subscriptions = self.subscriptions.clone();
         bindings.secret("window.next", move |_, input: WindowNext| {
-            let subscriptions = Arc::clone(&subscriptions);
-            async move { subscriptions.next(&input.subscription, input.after).await }
+            let subscriptions = subscriptions.clone();
+            async move {
+                match subscriptions {
+                    Some(subscriptions) => {
+                        subscriptions.next(&input.subscription, input.after).await
+                    }
+                    None => Ok(keeper_daemon_api::WindowItems {
+                        items: Vec::new(),
+                        end: Some(keeper_daemon_api::WindowEnd {
+                            error: Some(no_agents_server()),
+                        }),
+                    }),
+                }
+            }
         });
-        let subscriptions = Arc::clone(&self.subscriptions);
+        let subscriptions = self.subscriptions.clone();
         bindings.decide("window.unsubscribe", move |_, input: WindowUnsubscribe| {
-            subscriptions.unsubscribe(&input.subscription);
+            if let Some(subscriptions) = &subscriptions {
+                subscriptions.unsubscribe(&input.subscription);
+            }
             async move { Ok::<_, OpError>(WindowDone {}) }
+        });
+        let (host, local_slot, show) = (
+            self.host.clone(),
+            self.local.clone(),
+            Arc::clone(&self.show),
+        );
+        bindings.present(WINDOW_SHOW, move |ctx, input: WindowShowInput| {
+            let (host, local_slot, show) = (host.clone(), local_slot.clone(), Arc::clone(&show));
+            let caller = ctx.caller().clone();
+            async move {
+                let local = if let Some(host) = host {
+                    host.inner.local()
+                } else if let Some(local) = local_slot.and_then(|slot| slot.get().cloned()) {
+                    local
+                } else {
+                    return Err(crate::shell::window_closed());
+                };
+                show.show(&local, &caller, input).await
+            }
         });
     }
 }

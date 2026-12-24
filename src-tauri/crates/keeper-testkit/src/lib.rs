@@ -17,6 +17,7 @@ pub mod graph;
 pub mod harness;
 pub mod hub;
 pub mod jobs;
+pub mod rooms;
 pub mod scripted;
 pub mod store;
 

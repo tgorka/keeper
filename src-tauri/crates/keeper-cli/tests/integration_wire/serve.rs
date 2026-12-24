@@ -936,7 +936,7 @@ mod fresh_state_standin {
     }
 
     fn resource_snapshot(root: &str, revision: &str) -> Value {
-        use keeper_core::notes::chunk::{chunk_body, embedding_text};
+        use keeper_notes::chunk::{chunk_body, embedding_text};
         use sha2::{Digest, Sha256};
 
         let entry = "00000000000000000000000002";

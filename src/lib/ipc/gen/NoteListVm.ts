@@ -15,7 +15,7 @@ rows: Array<NoteRowVm>,
  * viewport never rendered (Story 44.11).
  *
  * Never a count of rendered rows and never a count of the page: it is
- * [`crate::notes::counts::Selection::total`], taken over the whole matched
+ * [`crate::counts::Selection::total`], taken over the whole matched
  * set before any offset or window.
  */
 total: number, 

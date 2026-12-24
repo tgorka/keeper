@@ -106,7 +106,7 @@ pub fn shape(top_level: &[String]) -> Shape {
 /// The kinds a session markdown file can declare, as tags rather than folders
 /// (AD-120).
 ///
-/// A closed set, like [`crate::notes::query`]'s flag list is closed: these five
+/// A closed set, like [`keeper_notes::query`]'s flag list is closed: these five
 /// are what the zone's predefined spaces select, and an open set would mean the
 /// board could not name its own columns. A file may of course carry any other
 /// tags it likes — they are ordinary tags and the query language reaches them;
@@ -150,7 +150,7 @@ impl KindTag {
 
     /// The kind a normalised tag list declares, or `None` for an unfiled file.
     ///
-    /// Tags arrive from [`crate::notes::tags::note_tags`], already normalised
+    /// Tags arrive from [`keeper_notes::tags::note_tags`], already normalised
     /// and sorted, so this compares against the normalised spelling.
     ///
     /// **First match in [`KINDS`] order wins.** A file tagged both `log` and

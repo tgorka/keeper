@@ -11,7 +11,7 @@
 //!
 //! It is also the only place the work is testable. The Tauri shell does not
 //! build on a Linux developer machine (AD-55, AD-56, and the same reasoning
-//! `keeper_core::text_file` spells out), so a parser living in `sync_ipc.rs` would
+//! `keeper_notes::text_file` spells out), so a parser living in `sync_ipc.rs` would
 //! be a parser nobody could run until macOS. Everything below is proved over a
 //! temp directory on any machine.
 //!
@@ -77,7 +77,7 @@ use keeper_core::size::format_file_size;
 ///
 /// 50 MB decimal, so it renders through [`format_file_size`] as `50.0 MB` and a
 /// person can compare it to the size in the same banner without arithmetic —
-/// the alignment `keeper_core::text_file::TEXT_EDIT_MAX_BYTES` chose for the same
+/// the alignment `keeper_notes::text_file::TEXT_EDIT_MAX_BYTES` chose for the same
 /// reason.
 ///
 /// This bounds the *container*, which is the number that decides whether keeper
@@ -201,7 +201,7 @@ pub struct DocumentVm {
     /// The file's real size in bytes.
     ///
     /// `number` rather than ts-rs's `bigint` for `u64`, the reading
-    /// `keeper_core::text_file::TextFileVm::size_bytes` takes: Tauri delivers JSON,
+    /// `keeper_notes::text_file::TextFileVm::size_bytes` takes: Tauri delivers JSON,
     /// a JSON number loses precision above 2^53, and 2^53 bytes is nine
     /// petabytes.
     #[ts(type = "number")]
@@ -574,7 +574,7 @@ fn ooxml_format<R: io::Read + io::Seek>(
 /// Read at most `limit` bytes from the head of a file.
 ///
 /// `Read::take` rather than `fs::read` followed by a slice, the same reasoning
-/// `keeper_core::text_file` gives: the point is not to hold the whole file for even
+/// `keeper_notes::text_file` gives: the point is not to hold the whole file for even
 /// an instant.
 fn read_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;

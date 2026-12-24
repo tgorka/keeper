@@ -34,7 +34,7 @@ import { FILE_FORMATS } from "@/lib/viewers";
 // `src/test/no-user-agent-gating.test.ts` already uses.
 const CLASSIFIER_SOURCE = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  "../../../src-tauri/crates/keeper-core/src/archive/recordings_fts.rs",
+  "../../../src-tauri/crates/keeper-notes/src/file_kind.rs",
 );
 
 const source = readFileSync(CLASSIFIER_SOURCE, "utf8");

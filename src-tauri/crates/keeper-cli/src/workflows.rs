@@ -24,6 +24,12 @@
 //! - No job may name a file, command, model, tool or permission: `refs` must be
 //!   empty, `input_blob` absent, `params` restricted to `{workflow, version,
 //!   input}`, and inline input bounded at 16 KiB.
+//! - Before `t3 workflow start` (and on any re-attach by key), the runner
+//!   stamps `"keeper": {"domain": "<claimed domain>", "job_id": "<job id>"}`
+//!   into the input so a workflow knows for sure which domain its job came
+//!   from. Any job whose `params.input` already contains a `"keeper"` key is
+//!   refused `workflow.run.invalid_input` before anything starts; the 16 KiB
+//!   bound applies to the person's part and the stamp comes on top.
 //! - `t3` is always spawned directly with an argument vector (never a shell).
 //! - Credentials are read only from a `0600` file or an environment variable,
 //!   never an argv flag, never logged, and stripped (along with
@@ -2558,9 +2564,9 @@ fn validate_job_input(
             "workflow or version is not on this domain's allowlist",
         ));
     }
-    let payload_obj = match params.get("input") {
-        None => Value::Object(Map::new()),
-        Some(obj @ Value::Object(_)) => obj.clone(),
+    let mut payload_map = match params.get("input") {
+        None => Map::new(),
+        Some(Value::Object(obj)) => obj.clone(),
         Some(_) => {
             return Err((
                 ERR_INVALID_INPUT,
@@ -2568,15 +2574,36 @@ fn validate_job_input(
             ));
         }
     };
-    let input_json = serde_json::to_string(&payload_obj).map_err(|_| {
+    if payload_map.contains_key("keeper") {
+        return Err((
+            ERR_INVALID_INPUT,
+            "workflow params.input must not contain reserved key \"keeper\"",
+        ));
+    }
+    let person_json = serde_json::to_string(&Value::Object(payload_map.clone())).map_err(|_| {
         (
             ERR_INVALID_INPUT,
             "workflow params.input could not be encoded",
         )
     })?;
-    if input_json.len() > INLINE_MAX_BYTES {
+    if person_json.len() > INLINE_MAX_BYTES {
         return Err((ERR_INVALID_INPUT, "workflow params.input exceeds 16 KiB"));
     }
+    // Stamp the claimed domain and job id after validating the person's 16 KiB
+    // input so the workflow knows for sure which domain its job came from.
+    payload_map.insert(
+        "keeper".to_owned(),
+        json!({
+            "domain": domain.name,
+            "job_id": job.id,
+        }),
+    );
+    let input_json = serde_json::to_string(&Value::Object(payload_map)).map_err(|_| {
+        (
+            ERR_INVALID_INPUT,
+            "workflow params.input could not be encoded",
+        )
+    })?;
     Ok(ValidatedJobInput {
         workflow: workflow.to_owned(),
         version: version.to_owned(),
@@ -3394,6 +3421,100 @@ mod tests {
             validate_job_input(&huge, &domain).unwrap_err().0,
             ERR_INVALID_INPUT
         );
+    }
+
+    #[test]
+    fn stamps_claimed_domain_and_job_id_and_leaves_caller_keys_unchanged() {
+        let domain = sample_domain(&[("inbox-triage", &["1"])]);
+        let job = job_with_input(Some(json!({
+            "refs": [],
+            "params": {
+                "workflow": "inbox-triage",
+                "version": "1",
+                "input": {
+                    "target": "notes/inbox",
+                    "dry_run": true,
+                    "limit": 5
+                }
+            }
+        })));
+        let validated = validate_job_input(&job, &domain).expect("valid input accepted");
+        let decoded: Value = serde_json::from_str(&validated.input_json).unwrap();
+        assert_eq!(
+            decoded["keeper"],
+            json!({
+                "domain": domain.name,
+                "job_id": job.id,
+            })
+        );
+        // All caller keys stay unchanged; no extra keys beyond the stamp.
+        assert_eq!(decoded["target"], "notes/inbox");
+        assert_eq!(decoded["dry_run"], true);
+        assert_eq!(decoded["limit"], 5);
+        assert_eq!(decoded.as_object().unwrap().len(), 4);
+
+        // Empty/omitted params.input still gets stamped.
+        let omitted = job_with_input(Some(json!({
+            "refs": [],
+            "params": { "workflow": "inbox-triage", "version": "1" }
+        })));
+        let validated_omitted =
+            validate_job_input(&omitted, &domain).expect("omitted input accepted");
+        let decoded_omitted: Value = serde_json::from_str(&validated_omitted.input_json).unwrap();
+        assert_eq!(
+            decoded_omitted,
+            json!({
+                "keeper": {
+                    "domain": domain.name,
+                    "job_id": omitted.id,
+                }
+            })
+        );
+
+        // The 16 KiB bound applies to the person's input; the keeper stamp comes on top.
+        let envelope_overhead = canonical(&json!({
+            "refs": [],
+            "params": { "workflow": "inbox-triage", "version": "1", "input": { "p": "" } }
+        }))
+        .unwrap()
+        .len();
+        let max_pad = INLINE_MAX_BYTES - envelope_overhead;
+        let at_limit = job_with_input(Some(json!({
+            "refs": [],
+            "params": {
+                "workflow": "inbox-triage",
+                "version": "1",
+                "input": { "p": "a".repeat(max_pad) }
+            }
+        })));
+        let validated_limit =
+            validate_job_input(&at_limit, &domain).expect("16 KiB person input + stamp accepted");
+        assert!(validated_limit.input_json.len() <= INLINE_MAX_BYTES + 256);
+        let decoded_limit: Value = serde_json::from_str(&validated_limit.input_json).unwrap();
+        assert_eq!(decoded_limit["p"].as_str().unwrap().len(), max_pad);
+        assert_eq!(decoded_limit["keeper"]["domain"], domain.name);
+        assert_eq!(decoded_limit["keeper"]["job_id"], at_limit.id);
+    }
+
+    #[test]
+    fn refuses_job_input_containing_reserved_keeper_key() {
+        let domain = sample_domain(&[("inbox-triage", &["1"])]);
+        for bad_keeper in [
+            json!({ "domain": "other-domain", "job_id": "forged" }),
+            json!(null),
+            json!("spoof"),
+        ] {
+            let job = job_with_input(Some(json!({
+                "refs": [],
+                "params": {
+                    "workflow": "inbox-triage",
+                    "version": "1",
+                    "input": { "keeper": bad_keeper, "ok": 1 }
+                }
+            })));
+            let err = validate_job_input(&job, &domain).unwrap_err();
+            assert_eq!(err.0, ERR_INVALID_INPUT);
+        }
     }
 
     #[test]

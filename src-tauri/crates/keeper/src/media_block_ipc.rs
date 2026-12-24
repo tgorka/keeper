@@ -1,5 +1,5 @@
 //! The `keeper-media` block's command surface (Epic 88, AD-351…AD-357): a
-//! call site over `keeper_core::notes::media_block` and
+//! call site over `keeper_notes::media_block` and
 //! `keeper_core::transcription::media`.
 //!
 //! The editor hands every command a block's body verbatim, or a note's text,
@@ -12,12 +12,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use keeper_core::notes::frontmatter::Frontmatter;
-use keeper_core::notes::media_block::{
-    self, Adoption, BlockRefusal, ClipWindow, LineEditVm, MarkerEditReq, MediaAdoptionVm,
-    MediaClipVm, MediaMarkerHitVm, MediaPickReq, Source,
-};
-use keeper_core::notes::recording_note::{self, SESSION_KEY};
 use keeper_core::platform::Platform;
 use keeper_core::recording::SessionManifest;
 use keeper_core::transcription::media::{self, MediaLookup, RecordingPlace};
@@ -25,6 +19,12 @@ use keeper_core::transcription::plan::{transcript_paths_for, SESSION_TRANSCRIPT_
 use keeper_core::transcription::vm::MediaBlockVm;
 use keeper_core::transcription::Transcript;
 use keeper_core::vm::{IpcError, RecordingNoteTargetKind};
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::media_block::{
+    self, Adoption, BlockRefusal, ClipWindow, LineEditVm, MarkerEditReq, MediaAdoptionVm,
+    MediaClipVm, MediaMarkerHitVm, MediaPickReq, Source,
+};
+use keeper_notes::recording_note::{self, SESSION_KEY};
 use tauri::State;
 
 use crate::ipc::AppState;

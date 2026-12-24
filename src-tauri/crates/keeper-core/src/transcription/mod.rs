@@ -32,13 +32,11 @@ pub mod corrections;
 pub mod dictionary;
 pub mod engine;
 pub mod media;
-pub mod model;
+pub use keeper_notes::transcription::{model, render, words};
 pub mod models;
 pub mod plan;
 pub mod progress;
-pub mod render;
 pub mod vm;
-pub mod words;
 
 pub use assemble::{assemble, best_clip, AssembleContext, PartResult, LINK, SAME_VOICE};
 pub use bank::{

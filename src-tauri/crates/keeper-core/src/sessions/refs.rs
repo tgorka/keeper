@@ -16,16 +16,16 @@
 //!
 //! Every one is somebody else's rule, asked rather than restated:
 //!
-//! - **note** — the vault index resolves it ([`crate::notes::index::IndexSnapshot::resolve_link`],
+//! - **note** — the vault index resolves it ([`keeper_notes::index::IndexSnapshot::resolve_link`],
 //!   which is what backlinks are built from). One resolver, or a link opens one
 //!   note and appears in another note's backlinks.
 //! - **recording** — a note whose frontmatter carries `session:`
-//!   ([`crate::notes::recording_note::is_recording_note`]). **Not an extension.**
+//!   ([`keeper_notes::recording_note::is_recording_note`]). **Not an extension.**
 //!   A loose `.m4a` is a file; a recording is a session keeper minted an id for,
 //!   and classifying by suffix would be the second predicate that module spends
 //!   ten lines warning against.
 //! - **file** — a path that exists on disk, session-relative first, then
-//!   profile-relative ([`crate::notes::embed::candidates`]' shape, session-sized).
+//!   profile-relative ([`keeper_notes::embed::candidates`]' shape, session-sized).
 //! - **session** — a file that turned out to be another session's folder. The
 //!   lineage chips already carry `continues`/`continued-by`; this is the other
 //!   way sessions reference each other, by path, in prose.
@@ -50,12 +50,12 @@
 //!
 //! Pure, like everything else in [`super`]: bytes and a probe in, values out.
 //! The probe is a trait rather than three closures because the shell answers all
-//! three from the same registries, and [`crate::notes::export::plan`] set the
+//! three from the same registries, and [`keeper_notes::export::plan`] set the
 //! precedent of handing the rules an `exists` rather than a filesystem.
 
-use crate::notes::export::names_a_note;
-use crate::notes::links;
-use crate::notes::tags::{code_spans, in_code};
+use keeper_notes::export::names_a_note;
+use keeper_notes::links;
+use keeper_notes::tags::{code_spans, in_code};
 
 /// One pointer, exactly as the author wrote it, before anything resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub enum RefKind {
 
 impl RefKind {
     /// The wire spelling — one word, the vocabulary the rest of the product
-    /// already uses (`missing` is [`crate::notes::export::NoteExportPlan`]'s).
+    /// already uses (`missing` is [`keeper_notes::export::NoteExportPlan`]'s).
     pub fn as_str(self) -> &'static str {
         match self {
             RefKind::Note => "note",
@@ -314,7 +314,7 @@ fn quoted_paths(body: &str, code: &[(usize, usize)]) -> Vec<(usize, RawRef)> {
 /// rule two renderers can disagree about.
 ///
 /// One row per target: a file linked five times is one thing that either
-/// resolves or does not ([`crate::notes::export::plan`]'s rule, for the same
+/// resolves or does not ([`keeper_notes::export::plan`]'s rule, for the same
 /// reason). The first source wins, because that is where a person will start
 /// looking.
 pub fn plan(found: &[(String, RawRef)], prefix: &str, probe: &dyn RefProbe) -> Vec<ResolvedRef> {
@@ -450,7 +450,7 @@ fn pick_label(title: &str, raw: &RawRef) -> String {
 /// up in [`missing_notice`], so a miss names each place rather than only the
 /// first.
 ///
-/// [`crate::notes::embed::candidates`]' shape rather than its function: that one folds in the
+/// [`keeper_notes::embed::candidates`]' shape rather than its function: that one folds in the
 /// vault's `attachments/` folder, which a session does not have.
 fn candidates(target: &str, prefix: &str, source_dir: &str) -> Vec<String> {
     let clean = target.trim_start_matches("./");
@@ -476,7 +476,7 @@ fn candidates(target: &str, prefix: &str, source_dir: &str) -> Vec<String> {
 }
 
 /// The sentence a missing row carries, naming what keeper looked for — the
-/// acceptance criterion [`crate::notes::embed::not_found_notice`] was written to, applied to
+/// acceptance criterion [`keeper_notes::embed::not_found_notice`] was written to, applied to
 /// a session's own frame.
 pub fn missing_notice(target: &str, looked: &[String]) -> String {
     let paths = looked.join(" and ");

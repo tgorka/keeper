@@ -1565,4 +1565,44 @@ pub(crate) mod tests {
         assert!((clip.end - clip.start - CLIP_MAX_S).abs() < 1e-9);
         assert_eq!(clip.track, None);
     }
+
+    #[test]
+    fn assembled_transcript_renders_markdown_with_speakers_and_stamps() {
+        let mut context = ctx(&[]);
+        context.source.files = vec!["screen-0000.mov".to_owned()];
+        let mut t = assemble(
+            &[
+                PartResult {
+                    offset: 3600.0,
+                    origin: TrackOrigin::System,
+                    asr: asr("hello from far away", 61.0, 0.5),
+                    diar: None,
+                },
+                PartResult {
+                    offset: 3600.0,
+                    origin: TrackOrigin::Microphone,
+                    asr: asr("and hello from here", 70.0, 0.5),
+                    diar: None,
+                },
+            ],
+            None,
+            &[],
+            context,
+        );
+        t.speakers[1].name = Some("Ada".to_owned());
+        let md = crate::transcription::render::markdown(&t);
+        let lines: Vec<&str> = md.lines().collect();
+        assert_eq!(lines[0], "# Transcript: screen-0000.mov");
+        assert!(lines.contains(&"- Duration: 01:01:11"), "{md}");
+        assert!(lines.contains(&"- **You** (ME, microphone)"), "{md}");
+        assert!(lines.contains(&"- **Ada** (S1, not recognized)"), "{md}");
+        assert!(
+            lines.contains(&"**[01:01:01] Ada:** hello from far away"),
+            "{md}"
+        );
+        assert!(
+            lines.contains(&"**[01:01:10] You:** and hello from here"),
+            "{md}"
+        );
+    }
 }

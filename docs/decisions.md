@@ -2704,6 +2704,20 @@ companion's architecture names these decisions CO/AD-1, 2, 4 and 8.
 
 ## D-51 — A card in a conversation is keeper's own page, and an agent passes only links
 
+> **Amended by CV/AD-7 (2026-12-24, initiative-conversations, story 3.2):** an agent may also ask
+> keeper's window to show a node, a path, a plain search or a read-only Cypher query of one domain
+> through one typed `present` operation, `window.show`. It is checked against what that caller may
+> read, gated by `wire.surfaces` on this device alone (never through the web door, never as a
+> proposal), rate-limited on the `present` budget, and shares `open_window`'s foreground budget
+> (past which the window waits quietly with a sign). Out of reach, missing and other-domain targets
+> answer the same `NOT_FOUND` with uniform rate counts, logs and timing floor; the answer is
+> `{"status":"shown"}` alone — no result set, title or count comes back. The window marks what was
+> shown with keeper's own knowledge of the caller (never a caller-supplied name), keeps drafts,
+> selection and place with one press back, never steals focus from somebody typing, treats agent
+> search text as literal data (never HTML, never a bar command), and shows/runs a Cypher query only
+> when it passes the composer's read-only check. The entry below is kept as written for the atlas
+> card.
+
 An agent that talks about the person's stones can show them in the conversation. MCP Apps lets an MCP
 server give a client a page to draw, and T3 Code draws such pages; it also lets a server send any
 HTML. Story companion E04 S1 fixes how much of that keeper uses; the companion's architecture names

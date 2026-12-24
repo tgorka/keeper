@@ -982,7 +982,7 @@ describe("schema 20 contract: rooms and live files (C6-REQ-01..04)", () => {
               created_at_ms: Number(row.created_at_ms),
               last_activity_ms: Number(row.last_activity_ms),
             });
-            const set = new Set<string>([caller.actor_id, ...seen]);
+            const set = new Set<string>([caller.actor_id]);
             candidateMembers.set(id, set);
           } else {
             const stored = rooms.get(id);
@@ -1043,6 +1043,12 @@ describe("schema 20 contract: rooms and live files (C6-REQ-01..04)", () => {
             if (nextTotal > limitsMap.roomMaxMembers) {
               return { outcome: "rejected", code: "rooms.invalid_invite" };
             }
+            rooms.set(id, {
+              ...stored,
+              title,
+              invite: [...nextInvite],
+              archived: Boolean(row.archived),
+            });
           }
         } else if (op.table === "room_members") {
           const roomId = String(row.room_id ?? "");
@@ -1138,8 +1144,9 @@ describe("schema 20 contract: rooms and live files (C6-REQ-01..04)", () => {
           if (seenAddressees.has(caller.actor_id)) {
             return { outcome: "rejected", code: "rooms.self_addressed" };
           }
+          const addresseeSet = new Set<string>([...roomMembersSet, ...room.invite]);
           for (const to of seenAddressees) {
-            if (!roomMembersSet.has(to)) {
+            if (!addresseeSet.has(to)) {
               return { outcome: "rejected", code: "rooms.addressee_not_member" };
             }
             if (actorInfo.kind === "agent" && c.state.actors[to]?.kind === "agent") {

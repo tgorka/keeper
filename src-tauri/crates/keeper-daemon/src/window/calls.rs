@@ -155,6 +155,7 @@ pub const COMMANDS: &[&str] = &[
     "old_versions_keep",
     "hq_blob",
     "hq_blob_thumbnail",
+    "jobs_placement",
 ];
 
 /// A command's answer: its output, or its refusal (in words).
@@ -597,6 +598,18 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
                     .await
                     .map(|()| Value::Null)
                     .map_err(|error| hq_refusal(&error)),
+                Err(error) => Err(error),
+            }
+        }
+        "jobs_placement" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct DomainArg {
+                domain: String,
+            }
+            let DomainArg { domain } = read_args(args)?;
+            match host.hq() {
+                Ok(hq) => output(hq.jobs_placement(&domain).await),
                 Err(error) => Err(error),
             }
         }

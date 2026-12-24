@@ -259,13 +259,15 @@ async fn no_wire_door_reaches_the_window_module() {
             })
             .await
             .expect("describe");
-        assert!(
-            described
-                .operations
-                .iter()
-                .all(|e| !e.id.starts_with("window.")),
-            "{d:?}"
-        );
+        let window_ops: Vec<&str> = described
+            .operations
+            .iter()
+            .filter(|e| e.id.starts_with("window."))
+            .map(|e| e.id.as_str())
+            .collect();
+        // CV/AD-7: `window.show` is the one wire-reachable window operation (present);
+        // `window.call`, `window.subscribe`, `window.next`, `window.unsubscribe` stay local-only.
+        assert_eq!(window_ops, vec!["window.show"], "{d:?}");
     }
     // The pair lists them: the person's.
     let described = channel.describe(Detail::Concise).await.expect("describe");

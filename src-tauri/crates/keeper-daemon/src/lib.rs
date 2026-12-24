@@ -357,6 +357,10 @@ pub struct Core {
     /// The search index of the live binding's domains ([`search::Search`]).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     search: Arc<search::Search>,
+    /// Shared state for `window.show` (CV/AD-7): monotonic sequence counter,
+    /// foreground-rate bucket shared with `open_window`, and delivery sink.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    show: Arc<window::ShowHost>,
 }
 
 impl Core {
@@ -370,7 +374,13 @@ impl Core {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let messages = messages::MessagesHost::new(start.state);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let (extra, wired) = desktop::extra_modules(start.a2ui, start.state, &companion, &messages);
+        let show = Arc::new(window::ShowHost::new(
+            keeper_wire::WindowOpens::default(),
+            None,
+        ));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (extra, wired) =
+            desktop::extra_modules(start.a2ui, start.state, &companion, &messages, &show);
         // A phone composes none of them.
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let (extra, wired): (Vec<Arc<dyn Module>>, Wired) = (Vec::new(), Box::new(|_| {}));
@@ -417,6 +427,8 @@ impl Core {
             registry: tokio::sync::watch::channel(0).0,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             search: Arc::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            show,
         })
     }
 

@@ -21,7 +21,7 @@
 //! is taken from the row that supplies it rather than invented:
 //!
 //! - `Note` carries `vault_id` **and** `note_id` because a note id is scoped to
-//!   its vault — [`crate::notes::vm::NoteRefVm`], which every mutating notes
+//!   its vault — [`keeper_notes::vm::NoteRefVm`], which every mutating notes
 //!   command already returns, carries both for exactly that reason. AD-90 spells
 //!   the address `note:<id>`; the id alone would be ambiguous the moment a second
 //!   vault is configured, which is a supported configuration today.
@@ -57,7 +57,7 @@ use ts_rs::TS;
 /// Externally tagged as `{"kind": "...", ...}` rather than serde's default
 /// external tagging, so a TypeScript consumer narrows on `target.kind` — the
 /// idiom every other tagged VM in this codebase already uses
-/// ([`crate::notes::vm::NoteBodyBatch`], [`crate::notes::vm::NoteListOp`]) and
+/// ([`keeper_notes::vm::NoteBodyBatch`], [`keeper_notes::vm::NoteListOp`]) and
 /// the one a `switch` statement can be exhaustive over.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(

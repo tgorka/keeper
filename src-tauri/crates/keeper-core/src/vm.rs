@@ -10,8 +10,8 @@ use keeper_files_api::recording::OutsideRecordingVm;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::notes::export::NoteExportPlan;
 use crate::providers::{ProviderHealthState, ProviderKind};
+use keeper_notes::export::NoteExportPlan;
 
 /// The scope that decided the effective Incognito policy (Story 8.1).
 ///
@@ -3592,7 +3592,7 @@ pub struct RecordingSessionMetaFieldVm {
 
 /// The note stub the stop surface presents (Story 42.4, FR-142).
 ///
-/// Composed by [`crate::notes::recording_note::compose`] at finalize and written
+/// Composed by [`keeper_notes::recording_note::compose`] at finalize and written
 /// to disk by the shell, so by the time this VM exists there is a real file at
 /// [`Self::path`]. `None` on the summary side means only "no stub file for this
 /// session" — never written, or already dismissed — and the surface renders
@@ -4111,51 +4111,7 @@ pub struct RecordingSearchVm {
     pub total: u32,
 }
 
-/// What one [`RecordingNoteTargetVm`] is (Story 42.4, FR-142; widened by Story
-/// 43.5, FR-150, AD-73).
-///
-/// **One vocabulary, because there is one question.** A surface holding a
-/// target asks *what is this file and how should it be shown*, and every
-/// answer keeper has — offer Preview, put a `<video>` in the note, put an
-/// `<img>` there, serve the bytes over `keeper-recording://` — is a reading of
-/// that one answer. Story 42.4 could answer it with `video` versus everything
-/// else because the only consumer was a Preview item. Story 43.5 renders four
-/// different elements, and the alternative to widening this was each surface
-/// growing a private extension table: three tables that drift, so a file plays
-/// in the note and offers no Preview in the panel.
-///
-/// Decided by extension in exactly one place —
-/// [`crate::archive::recordings_fts::kind_for_file_name`] — and never by
-/// reading the file. See that function for why sniffing is the wrong cost.
-///
-/// The order below is the vocabulary from most specific claim to least: the
-/// three kinds keeper renders inline, then the two it can only act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub enum RecordingNoteTargetKind {
-    /// A file a `<video>` can play, and the one kind Preview is offered for.
-    Video,
-    /// A file an `<img>` can show.
-    Image,
-    /// A file an `<audio>` can play.
-    Audio,
-    /// Any file keeper does not render inline: the session's `manifest.json`, a
-    /// PDF, an archive, a `.partial` from a rotation in flight, an
-    /// extensionless dotfile. Reveal and Copy path, and nothing that claims to
-    /// play it.
-    ///
-    /// Named for what keeper is claiming — that it is a file — and not for what
-    /// it might contain. It is the catch-all, so an extension nobody
-    /// anticipated is an attachment with working actions rather than a broken
-    /// player: Story 42.6's rule that a dead player is worse than a plain link,
-    /// applied to every file the tables above do not name.
-    File,
-    /// The session folder itself — the target of the note's `recording:` line.
-    /// Never produced by extension: the caller knows a directory when it lists
-    /// one.
-    Folder,
-}
+pub use keeper_notes::file_kind::RecordingNoteTargetKind;
 
 /// One thing the reader of a recording note can act on: the session's folder,
 /// or one file inside it (Story 42.4, FR-142, FR-145, AD-65).
@@ -4200,7 +4156,7 @@ pub struct RecordingNoteTargetVm {
 /// The tag vocabulary a completion surface offers: every known tag, flat, with
 /// its count (Story 42.5, FR-143).
 ///
-/// **Flat, where [`crate::notes::vm::NoteTagTreeVm`] is nested, and that is the
+/// **Flat, where [`keeper_notes::vm::NoteTagTreeVm`] is nested, and that is the
 /// only difference between them.** Both are projected from the same posting map
 /// in the same snapshot, so they can never disagree about what a tag is or how
 /// many things carry it. The tree exists because the sidebar renders a
@@ -4390,7 +4346,7 @@ impl FilesEntrySyncVm {
 ///
 /// **Both halves, and the label is not derivable from the bytes by the
 /// caller.** `bytes` is the exact count, for a tooltip, a sort, or a threshold
-/// a viewer applies. `label` is [`crate::size::format_file_size`]'s answer,
+/// a viewer applies. `label` is [`keeper_notes::size::format_file_size`]'s answer,
 /// computed here so that the Files pane, 45.2's unknown viewer, 45.3's delete
 /// confirmation and any later surface all show the same string for the same
 /// file. A frontend handed only `bytes` would divide by something, and the six
@@ -4408,7 +4364,7 @@ pub struct FileSizeVm {
     /// nobody reaches for this field to carry something that is not a size.
     #[ts(type = "number")]
     pub bytes: u64,
-    /// The rendered size, decimal, from [`crate::size::format_file_size`]. The
+    /// The rendered size, decimal, from [`keeper_notes::size::format_file_size`]. The
     /// only string any surface shows for this file's size.
     pub label: String,
 }
@@ -4418,7 +4374,7 @@ impl FileSizeVm {
     pub fn new(bytes: u64) -> Self {
         Self {
             bytes,
-            label: crate::size::format_file_size(bytes),
+            label: keeper_notes::size::format_file_size(bytes),
         }
     }
 }

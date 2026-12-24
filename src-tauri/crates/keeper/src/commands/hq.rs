@@ -10,6 +10,7 @@ command_domain! {
         hq_ipc::home_unsubscribe,
         jobs_ipc::jobs_subscribe,
         jobs_ipc::jobs_unsubscribe,
+        jobs_ipc::jobs_placement,
         hq_ipc::hq_server_set,
         hq_ipc::hq_server_forget,
         hq_ipc::hq_pair_start,

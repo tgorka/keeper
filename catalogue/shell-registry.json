@@ -606,6 +606,15 @@
           }
         },
         {
+          "id": "rooms.open",
+          "module": "app",
+          "component": "rooms.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "source.open",
           "module": "app",
           "component": "source.open",

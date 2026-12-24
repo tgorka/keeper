@@ -61,8 +61,8 @@ use super::grant::{
     NO_GRANT_NO_TOOLS,
 };
 use super::{Endpoint, ProviderKind};
-use crate::notes::frontmatter::Frontmatter;
-use crate::notes::okf::{self, ActorKind};
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::okf::{self, ActorKind};
 
 // ---------------------------------------------------------------------------
 // The bounds. Every one of them named, and every one of them justified.
@@ -74,7 +74,7 @@ use crate::notes::okf::{self, ActorKind};
 /// enough to answer a question about a file, and small enough that a handful of
 /// reads in one conversation does not consume the context window the answer has
 /// to fit in. It sits deliberately *below*
-/// [`crate::text_file::TEXT_EDIT_MAX_BYTES`] (1 MB, what a human editor will
+/// [`keeper_notes::text_file::TEXT_EDIT_MAX_BYTES`] (1 MB, what a human editor will
 /// open): a person scrolls, a model pays for every token.
 pub const MAX_READ_BYTES: u64 = 64 * 1024;
 
@@ -117,7 +117,7 @@ pub const MAX_WALK_ENTRIES: usize = 20_000;
 /// The most bytes one `write` or `edit` puts on disk.
 ///
 /// One megabyte, decimal, the same number
-/// [`crate::text_file::TEXT_EDIT_MAX_BYTES`] uses so a file a model writes is
+/// [`keeper_notes::text_file::TEXT_EDIT_MAX_BYTES`] uses so a file a model writes is
 /// one a person can still open in keeper's own editor. A model that needs to
 /// write more than a megabyte in one call is not writing a document.
 pub const MAX_WRITE_BYTES: u64 = 1_000_000;
@@ -279,7 +279,7 @@ pub struct EntryLine {
 /// The OKF facts a note read carries alongside its body (FR-391).
 ///
 /// **The one thing keeper can offer here that a generic filesystem tool
-/// cannot.** `keeper_core::notes::okf` already parses OKF, and its trust
+/// cannot.** `keeper_notes::okf` already parses OKF, and its trust
 /// family carries the question a reader actually asks — did a *person* look at
 /// this, or only a model (`notes/okf.rs:22-25`). Handing that to the model
 /// beside the body is provenance separation of exactly the kind the injection
