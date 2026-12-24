@@ -10,6 +10,7 @@ import {
   buildHtmlView,
   HTML_ADDRESS_CLASS,
   scanTextRuns,
+  spliceRun,
   spliceText,
   TEXT_RUN_ATTR,
 } from "./html-view";
@@ -174,6 +175,116 @@ describe("splicing an edit back", () => {
   it("accepts an empty replacement, which is a reader deleting a paragraph's text", () => {
     const runs = scanTextRuns(source);
     expect(spliceText(source, runs[0], "")).toEqual({ ok: true, text: "<p></p><p>beta</p>" });
+  });
+
+  it("escapes typed <, > and & so markup cannot corrupt the source (C1-REQ-03)", () => {
+    const runs = scanTextRuns(source);
+    expect(spliceText(source, runs[0], "a < b & c > d")).toEqual({
+      ok: true,
+      text: "<p>a &lt; b &amp; c &gt; d</p><p>beta</p>",
+    });
+    expect(spliceText(source, runs[1], "<script>alert(1)</script>")).toEqual({
+      ok: true,
+      text: "<p>alpha</p><p>&lt;script&gt;alert(1)&lt;/script&gt;</p>",
+    });
+  });
+});
+
+describe("full HTML documents and body range alignment (C1-REQ-01)", () => {
+  const FULL_DOCUMENT = [
+    "<!DOCTYPE html>",
+    '<html lang="en">',
+    "<head>",
+    '  <meta charset="utf-8">',
+    "  <title>Harbor &amp; Tide</title>",
+    "  <style>.lead { color: red; }</style>",
+    "  <!-- head comment -->",
+    "</head>",
+    "<body>",
+    '  <h1 class="lead">Heading</h1>',
+    "  <p>Tom &amp; Jerry</p>",
+    "  <p>Second paragraph</p>",
+    "</body>",
+    "</html>",
+  ].join("\n");
+
+  it("does not shift body ranges when head holds title, meta, styles and comments", () => {
+    const view = buildHtmlView(FULL_DOCUMENT);
+    const host = document.createElement("div");
+    host.appendChild(view.node);
+
+    const spans = Array.from(host.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`)).filter(
+      (span) => (span.textContent ?? "").trim() !== "",
+    );
+    expect(spans.map((span) => span.textContent)).toEqual([
+      "Heading",
+      "Tom & Jerry",
+      "Second paragraph",
+    ]);
+
+    const headingRun = view.runs[Number(spans[0].getAttribute(TEXT_RUN_ATTR))];
+    const entitiesRun = view.runs[Number(spans[1].getAttribute(TEXT_RUN_ATTR))];
+    const secondRun = view.runs[Number(spans[2].getAttribute(TEXT_RUN_ATTR))];
+
+    expect(FULL_DOCUMENT.slice(headingRun.from, headingRun.to)).toBe("Heading");
+    expect(FULL_DOCUMENT.slice(entitiesRun.from, entitiesRun.to)).toBe("Tom &amp; Jerry");
+    expect(FULL_DOCUMENT.slice(secondRun.from, secondRun.to)).toBe("Second paragraph");
+  });
+
+  it("keeps body runs aligned when head or leading style has no explicit body tag", () => {
+    for (const source of [
+      "<head><title>Title</title></head>\n<p>Body text</p>",
+      "<style>.lead{color:red}</style>\n<p>Body text</p>",
+      "<title>Only title</title><p>Body text</p>",
+    ]) {
+      const view = buildHtmlView(source);
+      const host = document.createElement("div");
+      host.appendChild(view.node);
+      const span = Array.from(host.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`)).find(
+        (el) => el.textContent === "Body text",
+      );
+      expect(span, source).toBeDefined();
+      const run = view.runs[Number(span?.getAttribute(TEXT_RUN_ATTR))];
+      expect(source.slice(run.from, run.to), source).toBe("Body text");
+    }
+  });
+
+  it("does not shift later runs past inline SVG text, void embed tags or quoted > in attributes", () => {
+    const source =
+      '<svg viewBox="0 0 10 10"><text>Label</text></svg>' +
+      '<embed src="x">' +
+      '<p title="1 > 0">After</p>';
+    const view = buildHtmlView(source);
+    const host = document.createElement("div");
+    host.appendChild(view.node);
+
+    const span = Array.from(host.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`)).find(
+      (el) => el.textContent === "After",
+    );
+    expect(span).toBeDefined();
+    const run = view.runs[Number(span?.getAttribute(TEXT_RUN_ATTR))];
+    expect(source.slice(run.from, run.to)).toBe("After");
+  });
+
+  it("keeps stray < inside text intact and updates every later run offset across spliceRun (C1-REQ-02)", () => {
+    const initial = "<p>1 < 2</p><p>tail</p>";
+    const view = buildHtmlView(initial);
+    expect(view.runs.map((r) => r.raw)).toEqual(["1 < 2", "tail"]);
+
+    const first = spliceRun(initial, view.runs, 0, "");
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(first.text).toBe("<p></p><p>tail</p>");
+
+    const second = spliceRun(first.text, first.runs, 0, "a & b < c");
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.text).toBe("<p>a &amp; b &lt; c</p><p>tail</p>");
+
+    const third = spliceRun(second.text, second.runs, 1, "end > start");
+    expect(third.ok).toBe(true);
+    if (!third.ok) return;
+    expect(third.text).toBe("<p>a &amp; b &lt; c</p><p>end &gt; start</p>");
   });
 });
 
