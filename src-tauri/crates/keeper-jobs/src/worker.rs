@@ -245,6 +245,32 @@ impl Jobs {
         self.send_now(Descriptor::Renew, payload)
     }
 
+    /// Record a bounded progress note for the current attempt, bound to the
+    /// job's `input_digest`.
+    pub fn progress(
+        &self,
+        job_id: &str,
+        attempt_id: &AttemptId,
+        input_digest: &str,
+        note: &str,
+    ) -> Result<(), JobsError> {
+        let payload = json!({
+            "job_id": job_id,
+            "attempt_id": attempt_id,
+            "note": note,
+            "input_digest": input_digest,
+        });
+        self.send_now(Descriptor::Progress, payload)
+    }
+
+    /// Give back the current attempt: when cancellation was requested on the
+    /// job, this ends the job `cancelled`; otherwise it re-queues the job
+    /// while attempts remain.
+    pub fn release(&self, job_id: &str, attempt_id: &AttemptId) -> Result<(), JobsError> {
+        let payload = json!({"job_id": job_id, "attempt_id": attempt_id});
+        self.send_now(Descriptor::Release, payload)
+    }
+
     /// End the attempt with `result`.
     pub fn complete(
         &self,

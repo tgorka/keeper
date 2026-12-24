@@ -65,6 +65,7 @@ dirs = { workspace = true }
 schemars = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
+toml = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 # `serve` (story 123.3): the local socket and the state's lock.
 keeper-wire = { path = "../keeper-wire" }
