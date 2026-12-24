@@ -6,6 +6,17 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Inbox, InboxItem } from "@/lib/drive-inbox";
+import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
+import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
+import { clearPendingConnection, pendingConnectionStore } from "@/lib/stores/pending-connection";
+import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
+import {
+  connectionFixture,
+  connectionsFixture,
+  documentFixture,
+  followingFixture,
+} from "@/test/connections-fixture";
 import { InboxPlace, type InboxRead, inboxVm } from "./inbox";
 import type { NodeAt } from "./module-nodes";
 import { publishedStore } from "./published";
@@ -17,6 +28,9 @@ const mocks = vi.hoisted(() => ({
   uploadPlan: vi.fn(),
   uploadRun: vi.fn(),
   uploadCancel: vi.fn(),
+  connectionsSubscribe: vi.fn(),
+  connectionsUnsubscribe: vi.fn(async () => undefined),
+  connectionChange: vi.fn(),
 }));
 
 vi.mock("@/lib/core", async (original) => ({
@@ -29,6 +43,9 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesUploadPlan: mocks.uploadPlan,
   filesUploadRun: mocks.uploadRun,
   filesUploadCancel: mocks.uploadCancel,
+  connectionsSubscribe: mocks.connectionsSubscribe,
+  connectionsUnsubscribe: mocks.connectionsUnsubscribe,
+  connectionChange: mocks.connectionChange,
 }));
 vi.mock("@/lib/failure", () => ({ logFailure: () => () => {}, sayFailure: () => () => {} }));
 
@@ -93,8 +110,36 @@ function setupCoreForDrives() {
   });
 }
 
+let hearConnections: ((vm: ConnectionsVm) => void) | null = null;
+
+function googleDoc(more: Partial<ConnectionDocumentVm> = {}): ConnectionDocumentVm {
+  return documentFixture({
+    provider: "google",
+    account: "ada",
+    secret: "op://connections/ada",
+    include: ["contacts", "folder:1existing"],
+    branch: null,
+    direction: "both",
+    every: "1h",
+    runner: "runner-1",
+    target: "files/papers",
+    keepDays: null,
+    trusted: false,
+    ...more,
+  });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  clearPendingConnection();
+  settingsUiStore.getState().clearReveal();
+  primaryViewStore.getState().setView("graph");
+  hearConnections = null;
+  mocks.connectionsSubscribe.mockImplementation(async (onVm: (vm: ConnectionsVm) => void) => {
+    hearConnections = onVm;
+    return "sub-1";
+  });
+  mocks.connectionChange.mockResolvedValue(null);
   setupCoreForDrives();
 });
 
@@ -219,7 +264,7 @@ describe("InboxPlace picker and address intake (Story 4.1)", () => {
     ]);
   });
 
-  it("adds a Google Docs address as an ordinary web-page item in the inbox (C4-REQ-01, 4.2 seam)", async () => {
+  it("adds an ordinary web address without asking to follow (C4-REQ-01)", async () => {
     render(<InboxPlace at={[ALPHA]} />);
     await waitFor(() => {
       const vm = inboxPlace();
@@ -232,10 +277,12 @@ describe("InboxPlace picker and address intake (Story 4.1)", () => {
     });
     act(() => {
       const fields = inboxPlace()?.face.fields ?? [];
-      fields[0]?.change("https://docs.google.com/document/d/1doc/edit");
+      fields[0]?.change("https://example.org/spec");
     });
 
+    expect(mocks.connectionsSubscribe).not.toHaveBeenCalled();
     const submit = inboxPlace()?.face.acts.find((a) => a.id === "add-address-submit");
+    expect(submit).toBeDefined();
     await act(async () => {
       await submit?.run();
     });
@@ -251,10 +298,152 @@ describe("InboxPlace picker and address intake (Story 4.1)", () => {
           target: expect.objectContaining({
             kind: "new",
             node_kind: "Resource",
-            address: "https://docs.google.com/document/d/1doc/edit",
+            address: "https://example.org/spec",
           }),
         }),
       }),
     );
+  });
+
+  it("asks to follow or keep a link when adding a Google Docs address on the Inbox stone, and confirms only after the server accepts (C4-REQ-06..08)", async () => {
+    const doc = googleDoc();
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => {
+      expect(inboxPlace()?.face.acts.some((a) => a.id === "add-address")).toBe(true);
+    });
+
+    act(() => {
+      void inboxPlace()
+        ?.face.acts.find((a) => a.id === "add-address")
+        ?.run();
+    });
+    act(() => {
+      inboxPlace()?.face.fields?.[0]?.change("https://docs.google.com/document/d/1docStone/edit");
+    });
+    await waitFor(() => expect(mocks.connectionsSubscribe).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      hearConnections?.(
+        connectionsFixture(
+          followingFixture("alpha", [connectionFixture({ name: "papers", document: doc })]),
+        ),
+      );
+    });
+
+    expect(inboxPlace()?.face.lead).toContain("Follow in papers");
+    expect(inboxPlace()?.face.note).toContain("Google's own picker");
+    expect(inboxPlace()?.face.acts.map((a) => a.id)).toEqual(["keep-link", "follow-google"]);
+
+    const followAct = inboxPlace()?.face.acts.find((a) => a.id === "follow-google");
+    await act(async () => {
+      await followAct?.run();
+    });
+    expect(mocks.connectionChange).toHaveBeenCalledWith("alpha", {
+      kind: "replace",
+      name: "papers",
+      was: doc,
+      document: { ...doc, include: ["contacts", "folder:1existing", "file:1docStone"] },
+    });
+    // Still confirming before server pushes updated ConnectionsVm.
+    expect(inboxPlace()?.face.lead).toContain("Waiting for the server to confirm");
+    expect(inboxPlace()?.face.done).not.toBe(true);
+
+    // Server confirms.
+    act(() => {
+      hearConnections?.(
+        connectionsFixture(
+          followingFixture("alpha", [
+            connectionFixture({
+              name: "papers",
+              document: { ...doc, include: ["contacts", "folder:1existing", "file:1docStone"] },
+              said: null,
+            }),
+          ]),
+        ),
+      );
+    });
+    expect(inboxPlace()?.face.done).toBe(true);
+    expect(inboxPlace()?.face.lead).toBe("Followed by papers (into files/papers).");
+    expect(inboxPlace()?.face.rows[0]?.detail).toContain("Google's own picker");
+  });
+
+  it("shows server refusal on the Inbox stone with Keep a link still open, and leads to Settings when no Google connection exists", async () => {
+    const doc = googleDoc();
+    mocks.connectionChange.mockResolvedValue({
+      key: null,
+      sentence: "Not saved. The server did not accept it.",
+    });
+    render(<InboxPlace at={[ALPHA]} />);
+    await waitFor(() => {
+      expect(inboxPlace()?.face.acts.some((a) => a.id === "add-address")).toBe(true);
+    });
+
+    act(() => {
+      void inboxPlace()
+        ?.face.acts.find((a) => a.id === "add-address")
+        ?.run();
+    });
+    act(() => {
+      inboxPlace()?.face.fields?.[0]?.change("https://docs.google.com/document/d/1docRefused/edit");
+    });
+    await waitFor(() => expect(mocks.connectionsSubscribe).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      hearConnections?.(
+        connectionsFixture(
+          followingFixture("alpha", [connectionFixture({ name: "papers", document: doc })]),
+        ),
+      );
+    });
+
+    await act(async () => {
+      await inboxPlace()
+        ?.face.acts.find((a) => a.id === "follow-google")
+        ?.run();
+    });
+    expect(inboxPlace()?.face.rows[0]?.title).toBe("Not saved. The server did not accept it.");
+    const keepLink = inboxPlace()?.face.acts.find((a) => a.id === "keep-link");
+    expect(keepLink).toBeDefined();
+    await act(async () => {
+      await keepLink?.run();
+    });
+    expect(mocks.call).toHaveBeenCalledWith(
+      "graph.edit",
+      expect.objectContaining({
+        edit: expect.objectContaining({
+          target: expect.objectContaining({
+            address: "https://docs.google.com/document/d/1docRefused/edit",
+          }),
+        }),
+      }),
+    );
+
+    // No Google connection -> Connect Google… opens Settings › Connections with address kept.
+    act(() => {
+      void inboxPlace()
+        ?.face.acts.find((a) => a.id === "add-address")
+        ?.run();
+    });
+    act(() => {
+      inboxPlace()?.face.fields?.[0]?.change("https://drive.google.com/drive/folders/1noConn");
+    });
+    await waitFor(() => expect(mocks.connectionsSubscribe).toHaveBeenCalledTimes(2));
+    act(() => {
+      hearConnections?.(connectionsFixture(followingFixture("alpha", [])));
+    });
+    const connectAct = inboxPlace()?.face.acts.find((a) => a.id === "connect-google");
+    expect(connectAct).toBeDefined();
+    act(() => {
+      void connectAct?.run();
+    });
+    expect(pendingConnectionStore.getState().draft).toEqual({
+      domain: "alpha",
+      provider: "google",
+      include: "folder:1noConn",
+      address: "https://drive.google.com/drive/folders/1noConn",
+      googleKind: "folder",
+    });
+    expect(settingsUiStore.getState().reveal?.section).toBe("connections");
+    expect(primaryViewStore.getState().view).toBe("settings");
   });
 });

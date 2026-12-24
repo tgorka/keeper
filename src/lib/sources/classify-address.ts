@@ -1,13 +1,16 @@
 /**
  * How a dropped, pasted, or entered address is classified before it enters the inbox or a stone.
  *
- * Story 4.1 treats every accepted web address — including Google Docs, Sheets, Slides, Forms and
- * Drive URLs — as an ordinary web-page item. Story 4.2 extends {@link classifyAddress} to
- * recognise Google addresses so the owner can choose to follow them or keep a link.
+ * Story 4.2 recognises Google Docs, Sheets, Slides, Forms and Drive addresses via
+ * {@link parseGoogleAddress} so the person can choose to follow them in a Google connection or
+ * keep a link. Published-only Google URLs without a usable Drive ID and all other web addresses
+ * stay ordinary `web-page` items.
  */
+import { type GoogleAddress, parseGoogleAddress } from "./google-address";
 import { keptAddress, oneAddress, programScheme } from "./program";
 
 export type ClassifiedAddress =
+  | { kind: "google"; address: string; defaultTitle: string; google: GoogleAddress }
   | { kind: "web-page"; address: string; defaultTitle: string }
   | { kind: "program"; address: string; scheme: string; defaultTitle: string };
 
@@ -73,6 +76,15 @@ export function classifyAddress(raw: string): ClassifiedAddress | null {
       address,
       scheme,
       defaultTitle: defaultTitleForAddress(address),
+    };
+  }
+  const google = parseGoogleAddress(address);
+  if (google !== null) {
+    return {
+      kind: "google",
+      address,
+      defaultTitle: defaultTitleForAddress(address),
+      google,
     };
   }
   return {
