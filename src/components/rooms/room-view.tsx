@@ -490,16 +490,16 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
           ) : (
             <div className="flex min-w-0 items-center gap-2">
               <h2 className="truncate font-semibold text-sm">{view.title}</h2>
-              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-meta text-muted-foreground">
                 {view.domain}
               </span>
               {view.archived && (
-                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-meta text-muted-foreground">
                   Archived
                 </span>
               )}
               {view.pendingRoomWrite && (
-                <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+                <span className="shrink-0 rounded bg-held px-1.5 py-0.5 text-meta text-held-foreground">
                   Waiting to sync…
                 </span>
               )}
@@ -597,10 +597,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
         data-testid="room-privacy-banner"
       >
         <div className="flex items-start gap-1.5">
-          <ShieldAlert
-            className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
-            aria-hidden
-          />
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-bridge-degraded" aria-hidden />
           <div className="min-w-0 space-y-0.5">
             <p className="font-medium text-foreground">{view.encryptionNotice}</p>
             <p className="text-muted-foreground">{view.readersSummary}</p>
@@ -662,7 +659,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                   <span
                     className={cn(
                       "inline-block size-2 shrink-0 rounded-full",
-                      member.present ? "bg-emerald-500" : "bg-muted-foreground/30",
+                      member.present ? "bg-bridge-healthy" : "bg-muted-foreground/30",
                     )}
                     title={member.present ? "Here now" : "Away"}
                     aria-hidden
@@ -676,10 +673,8 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                         : "Person"}
                   </span>
                   {member.me && <span className="text-muted-foreground">(you)</span>}
-                  {member.joining && <span className="text-amber-600">Joining…</span>}
-                  {member.present && (
-                    <span className="text-emerald-700 dark:text-emerald-400">Here now</span>
-                  )}
+                  {member.joining && <span className="text-bridge-degraded">Joining…</span>}
+                  {member.present && <span className="text-bridge-healthy">Here now</span>}
                 </div>
                 {member.canRemove && (
                   <Button
@@ -770,7 +765,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-semibold text-foreground">{msg.authorName}</span>
                     {msg.authorKind === "agent" && (
-                      <span className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
+                      <span className="rounded bg-muted px-1 py-0.5 text-meta text-muted-foreground">
                         Agent
                       </span>
                     )}
@@ -780,7 +775,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                   </div>
                   <div className="flex items-center gap-2 text-muted-foreground">
                     {msg.delivery === "waiting" && (
-                      <span className="text-amber-700 dark:text-amber-300">Waiting to sync…</span>
+                      <span className="text-bridge-degraded">Waiting to sync…</span>
                     )}
                     {msg.delivery === "refused" && (
                       <span className="font-medium text-destructive">Not sent</span>
@@ -881,7 +876,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                       aria-pressed={active}
                       onClick={() => toggleMention(m.actorId)}
                       className={cn(
-                        "rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                        "rounded-full border px-2 py-0.5 text-meta transition-colors",
                         active
                           ? "border-primary bg-primary/10 font-medium text-primary"
                           : "border-border text-muted-foreground hover:text-foreground",

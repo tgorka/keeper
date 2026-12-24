@@ -127,10 +127,7 @@ export function CreateRoomForm({
       data-testid="create-room-form"
     >
       <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-2.5 text-xs">
-        <ShieldAlert
-          className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
-          aria-hidden
-        />
+        <ShieldAlert className="mt-0.5 size-4 shrink-0 text-bridge-degraded" aria-hidden />
         <p>{NOT_E2EE}</p>
       </div>
 
