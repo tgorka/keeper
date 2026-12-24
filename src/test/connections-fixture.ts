@@ -2,6 +2,7 @@
 import type { ConnectionDocumentVm } from "@/lib/ipc/gen/ConnectionDocumentVm";
 import type { ConnectionFindVm } from "@/lib/ipc/gen/ConnectionFindVm";
 import type { ConnectionRunsVm } from "@/lib/ipc/gen/ConnectionRunsVm";
+import type { ConnectionSettleVm } from "@/lib/ipc/gen/ConnectionSettleVm";
 import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { ConnectionVm } from "@/lib/ipc/gen/ConnectionVm";
 import type { DriveConnectionsVm } from "@/lib/ipc/gen/DriveConnectionsVm";
@@ -82,6 +83,7 @@ export const findFixture = (path: string, more: Partial<ConnectionFindVm> = {}) 
   why: null,
   entryId: null,
   file: null,
+  settle: null,
   ...more,
 });
 
@@ -103,4 +105,33 @@ export const followingFixture = (
 export const connectionsFixture = (...drives: DriveConnectionsVm[]): ConnectionsVm => ({
   drives,
   shapes: SHAPES,
+});
+
+/** A note changed on two sides, with the outside text beside it (graph-modules E12 S4). */
+export const conflictFixture = (
+  settle: Partial<ConnectionSettleVm> = {},
+  more: Partial<ConnectionFindVm> = {},
+): ConnectionFindVm => ({
+  path: "Plan.md",
+  kind: "changed_both",
+  why: "Changed here and at the source",
+  entryId: "e-plan",
+  file: { drive: "main", folder: "files/papers", name: "Plan.md", entryId: "e-plan", node: null },
+  settle: {
+    revision: "4",
+    outside: { entryId: "e-plan-outside", revision: "1" },
+    keeps: ["here", "outside"],
+    chosen: null,
+    again: null,
+    ...settle,
+  },
+  ...more,
+});
+
+/** What {@link conflictFixture} looks like while its choice waits for the runner. */
+export const chosenFixture = (
+  keep: "here" | "outside" = "outside",
+): Partial<ConnectionSettleVm> => ({
+  keeps: [],
+  chosen: { keep, state: "waiting", runner: "runner-1", sinceMs: NOON },
 });

@@ -26,8 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "0e0015360ce87eebc990ad1112255728c2ca091729f1934846a0c149c35d1001";
-export const CATALOGUE_DIGEST = "ab462cd8fee20b486bada4cc70f374683117a777735e18c41500d13b57c71081";
+export const CATALOGUE_DIGEST = "80db781e7c2acbb2cc40c840e5d8b5071e5975033252c5eec911e927f13ba837";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -921,6 +920,11 @@ export type CompareInput = {
    * The newer version's revision.
    */
   to: string;
+  /**
+   * The file `to` is a revision of, by its entry, where that is another one:
+   * the text from outside beside this file.
+   */
+  to_entry?: string | null;
 };
 
 /**
@@ -3911,6 +3915,21 @@ export type Outline = {
   target: GraphAcknowledgeTarget;
 };
 
+/**
+ * A text a connection's runner put beside a file that was changed on two sides.
+ */
+export type OutsideText = {
+  /**
+   * The entry it is a version of: its own, not the file's.
+   */
+  entry_id: string;
+  /**
+   * It stands beside the file now, and a person is to choose.
+   */
+  now: boolean;
+  version: FileVersion;
+};
+
 export type Packet = {
   budget: number;
   complete: boolean;
@@ -5177,7 +5196,8 @@ export type VersionVm = {
 /**
  * `files.versions`' answer: the newest first, each a content the file held.
  * `next` is what `before` is on the next page; `newest` is the version the
- * file holds now, on every page.
+ * file holds now, on every page. `outside`, with the first page: the texts
+ * from outside that stand or stood beside the file and that it never held.
  */
 export type VersionsAnswer = {
   at: AtAnswer;
@@ -5186,6 +5206,7 @@ export type VersionsAnswer = {
   flushed: Array<unknown>;
   newest?: string | null;
   next?: string | null;
+  outside?: Array<OutsideText>;
   round?: unknown;
   round_error?: unknown;
   versions: Array<FileVersion>;

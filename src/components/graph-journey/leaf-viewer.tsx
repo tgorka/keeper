@@ -50,6 +50,7 @@ import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
+  connectionKeep,
   type EditedFile,
   filesDelete,
   filesDeletePlan,
@@ -60,8 +61,10 @@ import {
   journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
+import { cn } from "@/lib/utils";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import { readsBody } from "@/lib/viewers/from-cache";
+import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
 import { extensionOf, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
@@ -74,6 +77,7 @@ import {
   wantsNativeContextMenu,
 } from "./context-menu";
 import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
+import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import {
   JourneyActionDialog,
   type JourneyActionOutcome,
@@ -81,6 +85,8 @@ import {
 } from "./journey-action-dialog";
 import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
+
+export { leafViewerKind };
 
 /** A row with no drive file behind it. */
 export const NO_FILE_SENTENCE = "This entry has no file to show.";
@@ -90,6 +96,8 @@ export const UNREADABLE_SENTENCE = "keeper could not bring this file to this dev
 export const NOT_HERE_SENTENCE = "keeper cannot show this kind of file here.";
 /** Why no older version may be put back while the file has unsaved text. */
 export const RESTORE_AFTER_SAVE = "Save your changes first, or reload the file to discard them.";
+/** Why no text may be chosen while the file has unsaved text of its own. */
+export const CHOOSE_AFTER_SAVE = "Save your changes first, or reload the file to discard them.";
 /** A version came back while the person went on writing: their text stays, and is not saved. */
 export const RESTORED_UNDER_EDIT =
   "An older version was restored while you were writing. Here is your text, not the file's: save it to make it the newest version, or reload the file.";
@@ -150,39 +158,6 @@ const FORMAT_EXTENSIONS: Record<string, string> = {
   "audio/mp4": "m4a",
   "audio/x-m4a": "m4a",
 };
-
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "heic", "heif"]);
-const VIDEO_EXTS = new Set(["mp4", "webm", "mov", "m4v", "mkv", "ogv"]);
-const AUDIO_EXTS = new Set(["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"]);
-
-/**
- * The viewer `kind` for a leaf file: images, videos and audio MUST carry their media kind so
- * `resolveViewer` routes them to `MediaViewer` (registry.ts never matches media extensions under
- * `kind: "file"`).
- */
-export function leafViewerKind(
-  name: string,
-  format: string | null | undefined,
-  mediaType?: string | null,
-): ViewerFile["kind"] {
-  const mime = (mediaType ?? "").trim().toLowerCase();
-  if (mime.startsWith("image/") && mime !== "image/svg+xml") return "image";
-  if (mime.startsWith("video/")) return "video";
-  if (mime.startsWith("audio/")) return "audio";
-
-  const fmt = (format ?? "").trim().toLowerCase();
-  if (fmt === "image" || (fmt.startsWith("image/") && fmt !== "image/svg+xml")) return "image";
-  if (fmt === "video" || fmt.startsWith("video/")) return "video";
-  if (fmt === "audio" || fmt.startsWith("audio/")) return "audio";
-
-  const ext = extensionOf(name);
-  if (ext !== null) {
-    if (IMAGE_EXTS.has(ext)) return "image";
-    if (VIDEO_EXTS.has(ext)) return "video";
-    if (AUDIO_EXTS.has(ext)) return "audio";
-  }
-  return "file";
-}
 
 /**
  * The file name the registry resolves a row on. The locator's format (or Rust entry media_type /
@@ -641,6 +616,9 @@ export function LeafViewer({
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
+  const [bothOpen, setBothOpen] = useState(false);
+  /** A choice between its two texts was on its way when that was told last. */
+  const waited = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const discardBarRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
@@ -667,6 +645,8 @@ export function LeafViewer({
   useEffect(() => {
     setDisplayNameOverride(null);
     setVersionsOpen(false);
+    setBothOpen(false);
+    waited.current = false;
     openedRef.current = null;
     restoredOverRef.current = null;
   }, [node.id]);
@@ -880,6 +860,12 @@ export function LeafViewer({
       if (!saving) setPendingNav(null);
       return;
     }
+    if (bothOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      setBothOpen(false);
+      return;
+    }
     if (standalone) return;
     event.preventDefault();
     event.stopPropagation();
@@ -891,7 +877,44 @@ export function LeafViewer({
   // The list stays while the file is read again, as after a restore.
   const versionsOf = versionsOpen ? (openedFile ?? openedRef.current) : null;
   const canManageFile = openedFile !== null;
-  const toggleVersions = () => setVersionsOpen((open) => !open);
+  const toggleVersions = () => {
+    setBothOpen(false);
+    setVersionsOpen((open) => !open);
+  };
+  const [told, askOrigin] = useOrigin(
+    domain.domain,
+    openedFile?.entryId ?? null,
+    openedFile?.kind === "text" ? savedText : null,
+    saves + attempt,
+  );
+  const origin = told ?? null;
+  const conflict = origin?.conflict ?? null;
+  const conflictOf = origin?.connection ?? null;
+  const bothShown =
+    bothOpen && origin !== null && conflict !== null && conflictOf !== null && openedFile !== null
+      ? {
+          provider: origin.provider,
+          conflict,
+          name: openedFile.file.name,
+          kind: openedFile.file.kind,
+          keep: async (side: "here" | "outside") => {
+            const why = await connectionKeep(domain.domain, conflictOf, openedFile.entryId, side);
+            askOrigin();
+            return why;
+          },
+        }
+      : null;
+  // A choice that was made is over: what the file holds may be the other text now.
+  useEffect(() => {
+    if (told === undefined) return;
+    // A file no run lists has nothing to tell once its conflict is over, not even where it is from.
+    const left = told?.conflict ?? null;
+    if (waited.current && left === null) {
+      setBothOpen(false);
+      if (!dirtyRef.current) setAttempt((n) => n + 1);
+    }
+    waited.current = left?.settle?.chosen != null;
+  }, [told]);
 
   const onViewerContextMenu = (event: MouseEvent<HTMLElement>) => {
     if (wantsNativeContextMenu(event.target)) return;
@@ -1061,6 +1084,19 @@ export function LeafViewer({
           onJump={(crumb, depth) => guardNav({ kind: "jump", node: crumb, depth })}
         />
       </div>
+      {origin !== null && (
+        <div inert={modalLocked}>
+          <FileOrigin
+            origin={origin}
+            bothOpen={bothOpen}
+            onBoth={() => {
+              setVersionsOpen(false);
+              setBothOpen((open) => !open);
+            }}
+            onOriginal={(url) => openExternal(url).catch(logFailure("journey.viewer.original"))}
+          />
+        </div>
+      )}
       {(saveMessage !== null || saveError !== null) && (
         <div
           className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
@@ -1135,8 +1171,24 @@ export function LeafViewer({
           onCancel={() => setExternal(null)}
         />
       )}
+      {bothShown !== null && (
+        <div
+          className="flex min-h-0 flex-1 flex-col"
+          inert={modalLocked}
+          onClickCapture={onLinkClick}
+          onAuxClickCapture={onLinkClick}
+        >
+          <BothTexts
+            {...bothShown}
+            domain={domain.domain}
+            server={domain.server}
+            off={dirty || saving ? CHOOSE_AFTER_SAVE : null}
+          />
+        </div>
+      )}
       <div
-        className="flex min-h-0 flex-1 flex-col"
+        // The file keeps its text and its place while both texts stand there.
+        className={cn("min-h-0 flex-1 flex-col", bothShown === null ? "flex" : "hidden")}
         inert={modalLocked}
         onClickCapture={onLinkClick}
         onAuxClickCapture={onLinkClick}

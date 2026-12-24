@@ -191,6 +191,27 @@ fn only_the_windows_of_the_map_open_what_is_outside_keeper() {
     }
 }
 
+/// The window of a file says where that is from and takes a person's choice
+/// between its two texts, which writes neither (D-95). What the drives follow, and
+/// a change of it, stay in keeper's app window.
+#[test]
+fn a_files_own_window_reads_its_origin_and_sends_a_choice() {
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
+    for name in ["connection_origin", "connection_keep"] {
+        assert!(admits("main", name) && admits(&journey, name), "{name}");
+        for label in ["messages", "quick-capture", "voice", "print-a1", "nobody"] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+    for name in [
+        "connections_subscribe",
+        "connection_change",
+        "connection_sync_now",
+    ] {
+        assert!(!admits(&journey, name), "{name}");
+    }
+}
+
 /// The gate is the handler: `lib.rs` wraps the one registration with it.
 #[test]
 fn the_one_registration_passes_the_gate() {

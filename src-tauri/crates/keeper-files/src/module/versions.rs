@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use keeper_files_api::catalogue::{CompareInput, RestoreInput, VersionsInput};
+use keeper_files_api::rows::Entry;
 use keeper_files_api::versions::{
     ComparedLine, ComparedPart, FileVersion, LineChange, LineEnds, NotCompared, TextComparison,
     TextEnds, PAGE_MAX, TEXT_MAX_BYTES,
@@ -15,7 +16,7 @@ use serde_json::{json, Value};
 use similar::{capture_diff_slices_deadline, group_diff_ops, Algorithm, DiffTag};
 
 use super::{no_text, op_error, target, usage};
-use crate::{Files, FilesError, Restored};
+use crate::{Files, FilesError, Restored, Target};
 
 /// How many lines stand before and after what changed.
 const AROUND: usize = 3;
@@ -46,12 +47,21 @@ pub fn versions(files: &Files, input: &VersionsInput) -> Result<Value, OpError> 
     let page = files
         .versions(&at, input.before.as_deref(), limit)
         .map_err(|e| op_error(&e))?;
-    Ok(json!({
+    let mut answer = json!({
         "entry": page.entry,
         "versions": page.versions,
         "next": page.next,
         "newest": page.newest,
-    }))
+    });
+    // Told with the first page alone, and never in the way of the list.
+    if input.before.is_none() {
+        match files.outside_texts(&at) {
+            Ok(texts) if texts.is_empty() => {}
+            Ok(texts) => answer["outside"] = json!(texts),
+            Err(error) => tracing::warn!(%error, "files: the texts from outside were not read"),
+        }
+    }
+    Ok(answer)
 }
 
 /// `files.restore`: a version put back over the newest one.
@@ -77,9 +87,10 @@ pub fn restore(files: &Files, input: &RestoreInput) -> Result<Value, OpError> {
     }))
 }
 
-/// `files.compare`: two versions of a file, and what differs between their
-/// lines when they are texts of a size the text viewer shows. Nothing is
-/// fetched of a file that is known to be neither.
+/// `files.compare`: two versions of a file, or one of it and one of the text
+/// from outside beside it, and what differs between their lines when they are
+/// texts of a size the text viewer shows. Nothing is fetched of a file that is
+/// known to be neither.
 ///
 /// # Errors
 /// A usage error, the history or a version cannot be read.
@@ -89,24 +100,39 @@ pub fn compare(files: &Files, input: &CompareInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let (entry, [from, to]) = files
-        .versions_at(&at, [&input.from, &input.to])
-        .map_err(|e| op_error(&e))?;
+    let ((entry, from), (other, to)) = match &input.to_entry {
+        None => {
+            let (entry, [from, to]) = files
+                .versions_at(&at, [&input.from, &input.to])
+                .map_err(|e| op_error(&e))?;
+            ((entry.clone(), from), (entry, to))
+        }
+        Some(other) => {
+            let side = |target: &Target, revision: &str| {
+                files.version_at(target, revision).map_err(|e| op_error(&e))
+            };
+            (
+                side(&at, &input.from)?,
+                side(&Target::Entry(other.clone()), &input.to)?,
+            )
+        }
+    };
     let too_large = |version: &FileVersion| version.size.is_some_and(|size| size > TEXT_MAX_BYTES);
-    let compared = if entry.media_type.as_deref().is_some_and(no_text) {
+    let is_no_text = |file: &Entry| file.media_type.as_deref().is_some_and(no_text);
+    let compared = if is_no_text(&entry) || is_no_text(&other) {
         Err(NotCompared::NotText)
     } else if too_large(&from) || too_large(&to) {
         Err(NotCompared::TooLarge)
     } else {
-        let read = |version: &FileVersion| -> Result<Option<String>, FilesError> {
-            let fetched = files.get_version(&entry, version, &mut |_| {})?;
+        let read = |file: &Entry, version: &FileVersion| -> Result<Option<String>, FilesError> {
+            let fetched = files.get_version(file, version, &mut |_| {})?;
             let bytes = std::fs::read(&fetched.file)
                 .map_err(|error| FilesError::storage("read a version", &error))?;
             Ok(text_of(bytes))
         };
         match (
-            read(&from).map_err(|e| op_error(&e))?,
-            read(&to).map_err(|e| op_error(&e))?,
+            read(&entry, &from).map_err(|e| op_error(&e))?,
+            read(&other, &to).map_err(|e| op_error(&e))?,
         ) {
             (Some(before), Some(after)) => Ok(between(&before, &after)),
             _ => Err(NotCompared::NotText),

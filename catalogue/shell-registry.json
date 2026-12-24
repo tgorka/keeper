@@ -626,6 +626,15 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "sync.open",
+          "module": "app",
+          "component": "sync.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },

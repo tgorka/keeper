@@ -214,6 +214,58 @@ fn each_line_says_how_many_files_it_leaves_out() {
     source.replica.join();
 }
 
+/// INV-2: a text from outside is counted with the file it stands beside, in a
+/// folder's number and in a tag's (E12 S4, D-95).
+#[test]
+fn a_text_from_outside_is_counted_with_its_file() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let source = drive(dir.path());
+    let to = target(&source, DomainKind::Personal, dir.path());
+    let counted = |author: &str| {
+        let mut text = entry(17, 4, "13.outside.md", "file", "live");
+        if let RowOp::Upsert { values, .. } = &mut text {
+            values.insert("author_actor".to_owned(), json!(author));
+        }
+        source.replica.mutate(vec![text]).expect("rows");
+        let own = read(&to, "Mine", None, None).expect("reads");
+        let counts: Vec<Option<u32>> = own.lines.iter().map(|line| line.files).collect();
+        counts[2..].to_vec()
+    };
+    let brings = "version = 1\nprovider = \"google\"\naccount = \"ana\"\n\
+        secret = \"op://connections/ana\"\ninclude = [\"file:doc\"]\nrunner = \"runner-1\"\n\
+        target = \"files/code\"\ndirection = \"both\"\n";
+    let mut connection = object(document("own", brings));
+    connection.insert("key".to_owned(), json!("connections/papers.toml"));
+    let rows = vec![
+        upsert("config_values", document("own", LINES)),
+        upsert("config_values", Value::Object(connection)),
+        upsert(
+            "actors",
+            json!({
+                "id": "ana", "kind": "person", "display_name": "Ana", "family": null,
+                "dir": "own", "created_at_ms": 1, "author_actor": "server",
+                "author_client": "server",
+            }),
+        ),
+        // The import gave it a node with the tag its file has.
+        upsert(
+            "kg_file_refs",
+            json!({"entry_id": id(17), "graph": "own", "node_id": id(53),
+                   "node_kind": "Resource"}),
+        ),
+        upsert(
+            "kg_node_tags",
+            json!({"graph": "own", "id": id(62), "node_id": id(53), "tag_id": id(60),
+                   "created_event_id": "e", "author_actor": "server", "author_client": "server"}),
+        ),
+    ];
+    source.replica.mutate(rows).expect("rows");
+    assert_eq!(counted("connection-own"), [Some(3), Some(1)]);
+    assert_eq!(counted("ana"), [Some(4), Some(2)], "a person's own file");
+    source.replica.close();
+    source.replica.join();
+}
+
 // ── What is written ───────────────────────────────────────────────────────
 
 struct Device {

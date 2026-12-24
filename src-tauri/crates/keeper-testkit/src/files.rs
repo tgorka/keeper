@@ -1275,6 +1275,32 @@ impl FilesReplica {
         .expect("insert files_entry_sources");
     }
 
+    /// Hold the rows by which a device knows a text from outside (D-95): the
+    /// `document` of a connection of `domain`, and `people`, the persons and
+    /// agents its directory names. A tool stands in no directory.
+    pub fn hold_connection(&self, domain: &str, document: &str, people: &[&str]) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS config_values \
+             (key TEXT PRIMARY KEY, dir TEXT, value TEXT, value_blob TEXT); \
+             CREATE TABLE IF NOT EXISTS actors (id TEXT PRIMARY KEY, dir TEXT, kind TEXT)",
+        )
+        .expect("create the directory's tables");
+        let key = "connections/papers.toml";
+        db.execute(
+            "INSERT OR REPLACE INTO config_values (key, dir, value) VALUES (?1, ?2, ?3)",
+            [key, domain, &serde_json::json!(document).to_string()],
+        )
+        .expect("insert a connection");
+        for id in people {
+            db.execute(
+                "INSERT OR REPLACE INTO actors (id, dir, kind) VALUES (?1, ?2, 'person')",
+                [*id, domain],
+            )
+            .expect("insert an actor");
+        }
+    }
+
     /// Say of the file reference of `entry_id` here that it is of `graph`, as a
     /// row of another domain's graph would be; until the next pull.
     pub fn set_graph(&self, entry_id: &str, graph: &str) {

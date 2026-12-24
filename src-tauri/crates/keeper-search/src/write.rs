@@ -9,7 +9,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
-use keeper_ports::Source;
+use keeper_ports::{outside, ReplicaError, Source};
+use keeper_settings_api::connections::both_ways;
 use keeper_settings_api::search::{is_temp, Reach, SearchDoc};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde_json::{json, Map, Value};
@@ -177,7 +178,7 @@ pub fn look(drive: &Drive, stopping: Stopping<'_>) -> Result<Looked, Trouble> {
         "CAST(revision AS INTEGER) % 1000000007",
         "CAST(updated_seq AS INTEGER) % 1000000007",
     ];
-    const GRAPH: [(&str, &str); 4] = [
+    const GRAPH: [(&str, &str); 6] = [
         (
             "kg_nodes",
             "id || revision || '.' || lifecycle_revision || lifecycle || coalesce(merged_into_id, '')",
@@ -185,6 +186,12 @@ pub fn look(drive: &Drive, stopping: Stopping<'_>) -> Result<Looked, Trouble> {
         ("kg_tags", "id || revision"),
         ("kg_node_tags", "id || node_id || tag_id"),
         ("kg_file_refs", "entry_id || node_id"),
+        // What tells a text from outside from any other file ([`besides`]).
+        ("actors", "id"),
+        (
+            "config_values",
+            "CASE WHEN key LIKE 'connections/%' THEN key || revision END",
+        ),
     ];
     let mut looked = Looked::default();
     let sql = format!(
@@ -503,6 +510,9 @@ fn take_node(
     let thing: i64 = tx
         .prepare_cached("SELECT id FROM things WHERE node = ?1")?
         .query_row([id], |row| row.get(0))?;
+    let home: i64 = tx
+        .prepare_cached("SELECT home FROM things WHERE id = ?1")?
+        .query_row([thing], |row| row.get(0))?;
     tx.prepare_cached(
         "INSERT OR REPLACE INTO words (rowid, title, tags, description) VALUES (?1, ?2, ?3, ?4)",
     )?
@@ -514,7 +524,7 @@ fn take_node(
     ])?;
     changes.push(Change::Thing {
         thing,
-        known: Known::new(0, 0, changed, true, title),
+        known: Known::new(0, home, changed, true, title),
     });
     if reach < Reach::Meaning {
         forget_now(tx, thing, true)?;
@@ -1067,7 +1077,35 @@ fn bytes(size: i64) -> u64 {
     u64::try_from(size).unwrap_or_default()
 }
 
-/// Which node each file is of.
+/// The texts from outside that stand beside another file (D-95), each as the
+/// thing it is and the thing that file is.
+fn besides(drive: &Drive, db: &Connection) -> Result<Vec<(i64, i64)>, Trouble> {
+    let named: Vec<String> = db
+        .prepare_cached(
+            "SELECT entry FROM things WHERE entry IS NOT NULL AND instr(title, ?1) > 0",
+        )?
+        .query_map([outside::MARK], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (replica, domain) = (drive.source.replica.as_ref(), &drive.source.database);
+    let failed = |error: ReplicaError| Trouble::Replica(error.to_string());
+    let kept = outside::folders(replica, both_ways).map_err(failed)?;
+    let among = outside::Among::Files(&named);
+    let besides = outside::beside(replica, domain, &kept, among).map_err(failed)?;
+    let mut thing = db.prepare_cached("SELECT id FROM things WHERE entry = ?1")?;
+    let mut found = Vec::with_capacity(besides.len());
+    for one in besides {
+        let text: Option<i64> = thing.query_row([&one.text], |row| row.get(0)).optional()?;
+        let of: Option<i64> = thing.query_row([&one.of], |row| row.get(0)).optional()?;
+        found.extend(text.zip(of));
+    }
+    Ok(found)
+}
+
+/// Which node each file is of, and which file each text from outside: that one
+/// is found as a part of the file it stands beside, and so is a node made of it.
 fn homes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<bool, Trouble> {
     let mut held: HashMap<i64, i64> = HashMap::new();
     {
@@ -1077,7 +1115,7 @@ fn homes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<b
             held.insert(row.get(0)?, row.get(1)?);
         }
     }
-    let mut changed: Vec<(i64, i64)> = Vec::new();
+    let mut homes: HashMap<i64, i64> = HashMap::new();
     {
         let mut of = db.prepare_cached(
             "SELECT f.id, n.id FROM things f JOIN things n ON n.node = ?2 WHERE f.entry = ?1",
@@ -1097,11 +1135,7 @@ fn homes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<b
                         Ok((row.get(0)?, row.get(1)?))
                     })
                     .optional()?;
-                if let Some((file, node)) = found {
-                    if held.remove(&file) != Some(node) {
-                        changed.push((file, node));
-                    }
-                }
+                homes.extend(found);
             }
             match page.last() {
                 Some(last) if page.len() == PAGE => after = text(last, "entry_id").to_owned(),
@@ -1109,6 +1143,16 @@ fn homes(drive: &Drive, db: &mut Connection, stopping: Stopping<'_>) -> Result<b
             }
         }
     }
+    for (text, of) in besides(drive, db)? {
+        let home = homes.get(&of).copied().unwrap_or(of);
+        if let Some(node) = homes.insert(text, home).filter(|node| *node != home) {
+            homes.insert(node, home);
+        }
+    }
+    let mut changed: Vec<(i64, i64)> = homes
+        .into_iter()
+        .filter(|(thing, home)| held.remove(thing) != Some(*home))
+        .collect();
     changed.extend(held.into_keys().map(|file| (file, 0)));
     for part in changed.chunks(ROWS) {
         batch(drive, db, |tx, changes| {

@@ -557,6 +557,20 @@ impl Reader<'_> {
         self.graph.query(sql, params)
     }
 
+    /// [`held`] without what stands for a text from outside: that one is a part of
+    /// the file beside it, and is neither listed nor counted.
+    fn held(&self, owner: &Item) -> (String, Vec<Value>) {
+        let (held, mut bound) = held(owner, self.domain);
+        let (left_out, ids) = ui::left_out("m.to_id", self.graph.texts_from_outside());
+        if ids.is_none() {
+            return (held, bound);
+        }
+        bound.extend(ids);
+        let all =
+            format!("(SELECT m.graph, m.to_id, m.properties FROM {held} m WHERE 1{left_out})");
+        (all, bound)
+    }
+
     pub(crate) fn items(&self, rows: &Rows) -> Vec<Item> {
         rows.iter()
             .filter_map(|row| Item::of(row, self.domain))
@@ -770,7 +784,7 @@ impl Reader<'_> {
         }
         let band = band_sql();
         let (key, direction, path) = sort.sql();
-        let (held, bound) = held(owner, self.domain);
+        let (held, bound) = self.held(owner);
         let sql = format!(
             "SELECT {NODE}, MIN({key}) AS sort_key FROM {held} e \
                CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
@@ -791,7 +805,7 @@ impl Reader<'_> {
     /// members of a topic are what only carries its tag too (D-58); that has no
     /// place in the drive's own order, and where nothing has, titles are it.
     fn unchosen(&self, owner: &Item) -> Result<Sort, ReadError> {
-        let (held, bound) = held(owner, self.domain);
+        let (held, bound) = self.held(owner);
         let (key, ..) = Sort::Order.sql();
         let sql = format!(
             "SELECT COUNT({key}) AS placed, COUNT({NUMBER}) AS numbered FROM {held} e \
@@ -856,7 +870,7 @@ impl Reader<'_> {
 
     /// Those of `nodes`, active ones, that are members of `owner`.
     fn of(&self, owner: &Item, nodes: &[String]) -> Result<HashSet<String>, ReadError> {
-        let (held, mut params) = held(owner, self.domain);
+        let (held, mut params) = self.held(owner);
         let sql = format!(
             "SELECT DISTINCT e.to_id AS id FROM {held} e \
              WHERE e.to_id IN (SELECT value FROM json_each(?))"
@@ -878,16 +892,18 @@ impl Reader<'_> {
         let (topics, plain): (Vec<&Item>, Vec<&Item>) =
             owners.iter().partition(|owner| owner.node.tag.is_some());
         let plain: Vec<String> = plain.iter().map(|owner| owner.node.id.clone()).collect();
+        let (left_out, outside) = ui::left_out("e.to_id", self.graph.texts_from_outside());
         for chunk in plain.chunks(CHUNK) {
             let sql = format!(
                 "SELECT e.from_id AS owner, {columns} \
                  FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
                  WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
-                 AND {ACTIVE} AND e.from_id IN ({}) GROUP BY e.from_id",
+                 AND {ACTIVE} AND e.from_id IN ({}){left_out} GROUP BY e.from_id",
                 placeholders(chunk.len())
             );
             let mut params = vec![json!(threshold), json!(threshold), json!(self.domain)];
             params.extend(ids(chunk));
+            params.extend(outside.clone());
             for row in self.query(&sql, &params)? {
                 if let Some(owner) = text(&row, "owner") {
                     out.insert(owner, Counts::of(&row));
@@ -895,7 +911,7 @@ impl Reader<'_> {
             }
         }
         for topic in topics {
-            let (held, bound) = held(topic, self.domain);
+            let (held, bound) = self.held(topic);
             let sql = format!(
                 "SELECT {columns} FROM {held} e \
                  CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id WHERE {ACTIVE}"
@@ -1070,7 +1086,7 @@ impl Reader<'_> {
     /// The active `okf:links_to` edges ending on `owner`'s member
     /// collections that are not among `drawn`.
     fn bank_links(&self, owner: &Item, drawn: &[String]) -> Result<u32, ReadError> {
-        let (held, bound) = held(owner, self.domain);
+        let (held, bound) = self.held(owner);
         let sql = format!(
             "SELECT COUNT(DISTINCT l.id) AS n FROM {held} c CROSS JOIN kg_nodes n \
                ON n.graph = c.graph AND n.id = c.to_id \

@@ -11,6 +11,7 @@ import {
   ReadOnlyRootBrowser,
   ReadOnlyRootsSection,
   readOnlyAsOfText,
+  TWO_TEXTS_LABEL,
 } from "@/components/files/read-only-root";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
@@ -210,6 +211,21 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
     expect(within(summary).queryByRole("status")).toBeNull();
 
     await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+  });
+
+  it("shows a file and the text from outside beside it as one row (E12-REQ-12)", async () => {
+    const [, notes] = TREE[""];
+    filesReadonlyList.mockImplementation(async (domain, drive, path) => ({
+      ...makeListing(domain, drive, path),
+      entries: [notes, { ...notes, id: "e-plan", name: "Plan.md", outside: "e-plan-outside" }],
+    }));
+    render(
+      <ReadOnlyRootsSection roots={[root({ asOfMs: null, state: "current", sentence: null })]} />,
+    );
+    const pair = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-plan`);
+    expect(pair).toHaveTextContent(`Plan.md${TWO_TEXTS_LABEL}`);
+    expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`)).toHaveTextContent(/^notes.txt$/);
+    expect(screen.queryByText("Plan.outside.md")).toBeNull();
   });
 
   it("says the copy is stale, or that its last update failed, in Rust's words", async () => {

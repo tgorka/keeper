@@ -24,6 +24,8 @@ use serde_json::{json, Value};
 
 use crate::command::{refusal, Delivered};
 use crate::editor::Unmarked;
+#[cfg(feature = "module")]
+use crate::outside::Side;
 use crate::queue::{Pending, PendingOp};
 use crate::tree::Listed;
 use crate::{Fetched, Files, FilesError, Target};
@@ -270,6 +272,33 @@ impl Files {
         Ok((entry, both))
     }
 
+    /// The version that stood at `revision` of the file `target` names, and the
+    /// file, also of one that was removed ([`Files::file_ever`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Files::versions_at`].
+    #[cfg(feature = "module")]
+    pub(crate) fn version_at(&self, target: &Target, revision: &str) -> Result<Side, FilesError> {
+        let entry = self.file_ever(target)?;
+        let past = self.past(&entry.id)?;
+        let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
+        let version = self.names().shown(stood);
+        Ok((entry, version))
+    }
+
+    /// Every version of the file `entry`, the newest first.
+    pub(crate) fn versions_of(&self, entry: &Entry) -> Result<Vec<FileVersion>, FilesError> {
+        let past = self.past(&entry.id)?;
+        let mut names = self.names();
+        Ok(past
+            .versions
+            .iter()
+            .rev()
+            .map(|one| names.shown(one))
+            .collect())
+    }
+
     /// The bytes the file `target` names held at `revision`, in the cache:
     /// [`Files::get`] of that version, under the same rules, and which version
     /// it is. Without a revision, and at the one the file has now, it is
@@ -285,7 +314,7 @@ impl Files {
         revision: Option<&str>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(Fetched, Option<FileVersion>), FilesError> {
-        let entry = self.file_at(target)?;
+        let entry = self.file_ever(target)?;
         let Some(revision) = revision.filter(|asked| *asked != entry.revision) else {
             return self.get(target, progress).map(|fetched| (fetched, None));
         };

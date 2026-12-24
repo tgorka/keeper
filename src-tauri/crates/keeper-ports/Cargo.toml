@@ -11,6 +11,8 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+# The names of the texts from outside (`outside`).
+keeper-paths = { path = "../keeper-paths" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

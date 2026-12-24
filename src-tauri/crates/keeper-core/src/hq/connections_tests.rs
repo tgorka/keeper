@@ -9,7 +9,7 @@ use keeper_settings::connections::{
     ConnectionChange as Change, ConnectionDocumentVm, ConnectionEnd, ConnectionOpenState as Open,
     ConnectionRunsVm, ConnectionsVm,
 };
-use keeper_settings_api::connections::{Direction, Every, Provider, LEASE_MS};
+use keeper_settings_api::connections::{Direction, Every, Keep, Provider, LEASE_MS};
 use keeper_testkit::jobs::{JobsReplica, JobsServer, Role};
 
 use super::*;
@@ -239,6 +239,151 @@ async fn a_press_is_one_run_of_the_named_runner() {
     assert_eq!(hq.sync_connection("own", "gone").as_deref(), {
         Some("This connection is not there any more.")
     });
+}
+
+/// E12-REQ-13: *Keep the outside one* is one `asked` job of the connection's
+/// runner whose `resolve` names the file, also while another run is under way; its
+/// end settles the conflict, or has it there again with what the runner said.
+#[tokio::test]
+async fn a_choice_is_one_run_that_names_the_file() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"], Role::Editor);
+    let hq = device(&world, &server).await;
+    let hub = server.domains["own"].hub();
+    let entry = |id: &str, parent: &str, name: &str, kind: &str, author: &str| {
+        let row = serde_json::json!({
+            "id": id, "domain": "own", "drive_key": "own/main", "parent_id": parent,
+            "name": name, "name_fold": name, "kind": kind, "lifecycle": "live",
+            "revision": "7", "author_actor": author,
+        });
+        hub.put("files_entries", row.as_object().expect("a row").clone());
+    };
+    entry("root", "root", "main", "dir", "ana");
+    entry("papers", "root", "papers", "dir", "ana");
+    entry("plan", "papers", "Plan.md", "file", "ana");
+    entry("text", "papers", "Plan.outside.md", "file", TOOL.0);
+    let ana = serde_json::json!({"id": "ana", "kind": "person"});
+    hub.put("actors", ana.as_object().expect("a row").clone());
+    let drive = Unit::of("files_drive", "own/main");
+    server.device("own").subscribe(drive).expect("asked");
+    let papers = Change::Add {
+        name: "papers".to_owned(),
+        document: ConnectionDocumentVm {
+            provider: Provider::Google,
+            secret: Some("op://connections/ada".to_owned()),
+            include: vec!["file:doc".to_owned()],
+            direction: Direction::Both,
+            target: "papers".to_owned(),
+            ..code()
+        },
+    };
+    assert_eq!(hq.change_connection("own", &papers), None);
+    let declared = serde_json::json!({"capabilities": ["connection"]});
+    server.runner("jobs.declare_capability", declared);
+    let keep = |entry: &str, side: Keep| hq.keep_side("own", "papers", entry, side);
+    // A runner takes one run after the other, so no two end at one time.
+    let (start, taken) = (now(), std::cell::Cell::new(0));
+    let claims = |job: &str| {
+        taken.set(taken.get() + 1);
+        server.domains["own"].set_now(start + taken.get());
+        let claim = serde_json::json!({
+            "job_id": job, "expected_claim_revision": 0, "lease_ms": LEASE_MS,
+        });
+        server.runner("jobs.claim", claim).expect("an attempt")
+    };
+    let ends = |job: &str, attempt: &str, conflicts: Value| {
+        let done = serde_json::json!({
+            "job_id": job, "attempt_id": attempt, "effects": [], "result": {
+                "connection": "papers", "outcome": "partial", "conflicts": conflicts,
+                "items": [{"name": "Plan", "revision": "r", "path": "Plan.md",
+                           "url": "https://docs.google.com/document/d/doc/edit"}],
+            },
+        });
+        server.runner("jobs.complete", done);
+    };
+    let settle = || {
+        let found = runs(&hq).found.expect("a run told");
+        found
+            .conflicts
+            .into_iter()
+            .next()
+            .and_then(|one| one.settle)
+    };
+    let open = |but: &[String]| {
+        let jobs = server.jobs("own").into_iter();
+        jobs.map(|job| job.id)
+            .find(|id| !but.contains(id))
+            .expect("a new job")
+    };
+
+    assert_eq!(
+        keep("plan", Keep::Outside).as_deref(),
+        Some("This conflict is over: no run names it any more.")
+    );
+    assert_eq!(hq.sync_connection("own", "papers"), None);
+    let first = open(&[]);
+    let attempt = claims(&first);
+    let both = serde_json::json!([
+        {"path": "Plan.md", "entry_id": "plan", "kind": "changed_both"},
+    ]);
+    ends(&first, &attempt, both.clone());
+    assert_eq!(
+        settle().expect("a conflict").keeps,
+        [Keep::Here, Keep::Outside]
+    );
+    let origin = hq.connection_origin("own", "plan", None).expect("a copy");
+    assert!(origin.sends && origin.conflict.is_some());
+    let head =
+        "---\ngoogle:\n  id: \"x\"\n  url: \"https://docs.google.com/forms/d/x/edit\"\n---\n";
+    assert!(hq.connection_origin("own", "text", Some(head)).is_some());
+    assert_eq!(hq.connection_origin("own", "text", Some("# No head")), None);
+
+    // Another run is under way: it began without the choice, which waits its turn.
+    assert_eq!(hq.sync_connection("own", "papers"), None);
+    let second = open(std::slice::from_ref(&first));
+    let attempt = claims(&second);
+    assert_eq!(keep("plan", Keep::Outside), None);
+    let third = open(&[first.clone(), second.clone()]);
+    let jobs = server.jobs("own");
+    assert_eq!(jobs.len(), 3);
+    let choice = jobs.iter().find(|job| job.id == third).expect("the choice");
+    assert_eq!(choice.kind, "connection.sync");
+    assert_eq!(
+        choice.input.as_ref().expect("an input")["params"],
+        serde_json::json!({
+            "connection": "papers", "runner": "runner-1", "reason": "asked",
+            "resolve": [{"entry_id": "plan", "keep": "outside"}],
+        })
+    );
+    let again = keep("plan", Keep::Here);
+    assert_eq!(again.as_deref(), Some("One of the two was chosen already."));
+    assert_eq!(server.jobs("own").len(), 3);
+    ends(&second, &attempt, both.clone());
+    let chosen = settle().and_then(|settle| settle.chosen).expect("it waits");
+    assert_eq!(
+        (chosen.state, chosen.runner.as_str()),
+        (Open::Waiting, "runner-1")
+    );
+
+    // It fails: the conflict is there again, with the runner's own sentence.
+    let attempt = claims(&third);
+    let failed = serde_json::json!({
+        "job_id": third, "attempt_id": attempt, "error_code": "connection.sync.signed_out",
+        "sentence": "Google wants the account to sign in again.", "retryable": false,
+    });
+    server.runner("jobs.fail", failed);
+    let left = settle().expect("a conflict");
+    assert_eq!((left.keeps.len(), left.chosen), (2, None));
+    assert!(left.again.is_some_and(|why| why.contains("sign in again")));
+
+    // And the next one settles it.
+    assert_eq!(keep("plan", Keep::Outside), None);
+    let fourth = open(&[first, second, third]);
+    let attempt = claims(&fourth);
+    ends(&fourth, &attempt, serde_json::json!([]));
+    assert_eq!(settle(), None);
+    // keeper wrote neither text: the rows are the runner's to change.
+    assert_eq!(hub.rows("files_entries").len(), 4);
 }
 
 /// Without a link the press is kept, told as on its way, and goes out once.

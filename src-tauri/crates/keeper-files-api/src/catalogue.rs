@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hand_in::HandIn;
-use crate::versions::{FileVersion, NotCompared, TextComparison};
+use crate::versions::{FileVersion, NotCompared, OutsideText, TextComparison};
 use crate::{live_view, memory};
 
 /// The module's id.
@@ -642,6 +642,10 @@ pub struct CompareInput {
     pub from: String,
     /// The newer version's revision.
     pub to: String,
+    /// The file `to` is a revision of, by its entry, where that is another one:
+    /// the text from outside beside this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_entry: Option<String>,
 }
 
 /// `files.restore`' input: the version of one file to put back.
@@ -759,12 +763,15 @@ answer!(
 answer!(
     /// `files.versions`' answer: the newest first, each a content the file held.
     /// `next` is what `before` is on the next page; `newest` is the version the
-    /// file holds now, on every page.
+    /// file holds now, on every page. `outside`, with the first page: the texts
+    /// from outside that stand or stood beside the file and that it never held.
     VersionsAnswer {
         entry: Value,
         versions: Vec<FileVersion>,
         next: Option<String>,
         newest: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outside: Vec<OutsideText>,
     }
 );
 

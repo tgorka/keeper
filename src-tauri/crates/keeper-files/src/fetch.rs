@@ -97,7 +97,9 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
         taken: &dyn Fn(&str),
     ) -> Result<Fetched, FilesError> {
-        let own = entry.content_id.as_deref() == Some(content_id);
+        // A file that was removed is in nobody's use, whatever of it is read.
+        let own = entry.lifecycle == keeper_files_api::rows::Lifecycle::Live
+            && entry.content_id.as_deref() == Some(content_id);
         let used = || -> Result<(), FilesError> {
             if own {
                 self.local.note_use(&entry.id, self.now())?;

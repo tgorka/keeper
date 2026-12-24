@@ -46,4 +46,9 @@ node: NodeMark | null,
 /**
  * Its node's tags.
  */
-tags: Array<string>, };
+tags: Array<string>, 
+/**
+ * The entry of the text from outside that stands beside it until a person
+ * chooses one of the two (D-95). That one has no row of its own.
+ */
+outside?: string, };
