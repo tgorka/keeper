@@ -33,6 +33,7 @@ use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Clock, CompanionError, CompanionServer, Cursor, Grant,
     GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, ThreadWatchEvent,
     Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
+    WorkflowsWatchEvent,
 };
 use serde_json::{json, Value};
 
@@ -48,6 +49,7 @@ mod thread_watch;
 #[cfg(unix)]
 mod trust;
 mod watch;
+mod workflows_watch;
 
 use credential::Credential;
 use discover::Found;
@@ -375,6 +377,11 @@ impl T3Server {
 
     /// A socket opened with the credential, on the server found now.
     pub(crate) async fn open(&self) -> Result<socket::Socket, CompanionError> {
+        self.open_with_env().await.map(|(_, socket)| socket)
+    }
+
+    /// [`T3Server::open`], and the environment id of the server found now.
+    pub(crate) async fn open_with_env(&self) -> Result<(String, socket::Socket), CompanionError> {
         let (found, Credential { token, session_id }) = self.connected().await?;
         let timing = &self.inner.timing;
         let opened = bounded(timing.connect, async {
@@ -390,7 +397,8 @@ impl T3Server {
         })
         .await;
         drop(token);
-        self.answered(&found, &session_id, opened).await
+        let socket = self.answered(&found, &session_id, opened).await?;
+        Ok((found.facts.environment_id, socket))
     }
 
     /// One socket call on a connection of its own.
@@ -539,6 +547,102 @@ impl T3Server {
             .probe_linked_thread(environment_id, thread_id, self.inner.timing.check)
             .await
     }
+    /// Verify through the local loopback T3 server that `environment_id` (by
+    /// environment id or paired label) is paired and reachable right now
+    /// (C5-REQ-11, matching 2.3). Returns the resolved paired `environmentId`.
+    async fn resolve_and_check_linked_peer(
+        &self,
+        target_env: &str,
+    ) -> Result<String, CompanionError> {
+        let mut socket = self.open().await?;
+        let names = socket.call("peerLinks.names", json!({})).await?;
+        let resolved = names
+            .get("links")
+            .and_then(Value::as_array)
+            .and_then(|links| {
+                links
+                    .iter()
+                    .find(|link| {
+                        link.get("environmentId").and_then(Value::as_str) == Some(target_env)
+                    })
+                    .or_else(|| {
+                        links.iter().find(|link| {
+                            link.get("label").and_then(Value::as_str) == Some(target_env)
+                        })
+                    })
+                    .and_then(|link| link.get("environmentId").and_then(Value::as_str))
+                    .map(str::to_owned)
+            })
+            .ok_or(CompanionError::LinkNotPaired)?;
+        socket
+            .probe_linked_peer(&resolved, self.inner.timing.check)
+            .await?;
+        Ok(resolved)
+    }
+
+    /// Answer an open question of a local workflow run (`workflows.answer`),
+    /// retrying on transient disconnect. T3 v0.1.17 keys the signal on the
+    /// question's token (`answer:${wait.token}`) and drops duplicates once the
+    /// wait closes, so retrying after a lost connection never answers twice.
+    async fn answer_workflow_once(
+        &self,
+        run_id: &str,
+        name: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> Result<(), CompanionError> {
+        const ATTEMPTS: u32 = 3;
+        let mut payload = json!({
+            "runId": run_id,
+            "name": name,
+            "choice": choice,
+        });
+        if let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+            payload["reason"] = json!(reason);
+        }
+        let mut attempt = 1;
+        loop {
+            match self.call("workflows.answer", payload.clone()).await {
+                Err(CompanionError::Unreachable | CompanionError::NotRunning)
+                    if attempt < ATTEMPTS =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(self.inner.timing.backoff_first).await;
+                }
+                Ok(_) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Cancel a local workflow run (`workflows.cancel`).
+    async fn cancel_workflow_once(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), CompanionError> {
+        let mut payload = json!({ "runId": run_id });
+        if let Some(reason) = reason.filter(|r| !r.trim().is_empty()) {
+            payload["reason"] = json!(reason);
+        }
+        self.call("workflows.cancel", payload).await.map(drop)
+    }
+
+    /// Start a local workflow via T3's trusted command line (`t3 workflow start`)
+    /// since protocol 2 of T3 v0.1.17 exposes no WebSocket RPC to start one.
+    async fn start_workflow_cli(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> Result<String, CompanionError> {
+        let (found, _) = self.connected().await?;
+        let program = cli::resolve(&self.inner.config.environment, &found.home, self.inner.uid)?;
+        let cli = cli::Cli::new(program, found.home, self.inner.timing.cli);
+        cli.start_workflow(workflow, idempotency_key, input_json)
+            .await
+    }
+
     async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
         match &target {
             WindowTarget::Thread { id, .. } if !discover::thread_id(id) => {
@@ -548,6 +652,16 @@ impl T3Server {
                 environment_id, id, ..
             } if !discover::plain_id(environment_id) || !discover::thread_id(id) => {
                 return Err(CompanionError::ThreadNotFound);
+            }
+            WindowTarget::Workflow { run_id, .. } if !discover::plain_id(run_id) => {
+                return Err(refused("not a workflow run id"));
+            }
+            WindowTarget::LinkedWorkflow {
+                environment_id,
+                run_id,
+                ..
+            } if !discover::plain_id(environment_id) || !discover::plain_id(run_id) => {
+                return Err(refused("not a linked workflow run target"));
             }
             _ => {}
         }
@@ -594,8 +708,39 @@ impl T3Server {
                 // `/` opens a new draft in the most recent project (`_chat.index.tsx`).
                 None => format!("{origin}/"),
             },
+            WindowTarget::Workflow {
+                run_id,
+                question_id,
+            } => {
+                let query =
+                    workflow_query(&found.facts.environment_id, &run_id, question_id.is_some());
+                found.base.url(&["workflows"], Some(&query)).to_string()
+            }
+            WindowTarget::LinkedWorkflow {
+                environment_id,
+                run_id,
+                question_id,
+            } => {
+                let resolved_env = if environment_id == found.facts.environment_id {
+                    environment_id
+                } else {
+                    self.resolve_and_check_linked_peer(&environment_id).await?
+                };
+                let query = workflow_query(&resolved_env, &run_id, question_id.is_some());
+                found.base.url(&["workflows"], Some(&query)).to_string()
+            }
         };
         Ok(WindowPlace { url, origin })
+    }
+}
+
+fn workflow_query(environment_id: &str, run_id: &str, open_queue: bool) -> String {
+    let env: String = url::form_urlencoded::byte_serialize(environment_id.as_bytes()).collect();
+    let run: String = url::form_urlencoded::byte_serialize(run_id.as_bytes()).collect();
+    if open_queue {
+        format!("env={env}&run={run}&view=queue")
+    } else {
+        format!("env={env}&run={run}")
     }
 }
 
@@ -714,6 +859,52 @@ impl CompanionServer for T3Server {
         let thread_id = thread_id.to_owned();
         let command_id = command_id.to_owned();
         Box::pin(async move { self.stop_once(&thread_id, &command_id).await })
+    }
+
+    fn watch_workflows(&self) -> BoxStream<'static, WorkflowsWatchEvent> {
+        workflows_watch::stream(self.clone())
+    }
+
+    fn answer_workflow_question(
+        &self,
+        run_id: &str,
+        name: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        let run_id = run_id.to_owned();
+        let name = name.to_owned();
+        let choice = choice.to_owned();
+        let reason = reason.map(str::to_owned);
+        Box::pin(async move {
+            self.answer_workflow_once(&run_id, &name, &choice, reason.as_deref())
+                .await
+        })
+    }
+
+    fn cancel_workflow_run(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        let run_id = run_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        Box::pin(async move { self.cancel_workflow_once(&run_id, reason.as_deref()).await })
+    }
+
+    fn start_workflow(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> BoxFuture<'_, Result<String, CompanionError>> {
+        let workflow = workflow.to_owned();
+        let idempotency_key = idempotency_key.to_owned();
+        let input_json = input_json.to_owned();
+        Box::pin(async move {
+            self.start_workflow_cli(&workflow, &idempotency_key, &input_json)
+                .await
+        })
     }
 
     fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {

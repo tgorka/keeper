@@ -983,6 +983,10 @@ mod daemon_mode {
             ("companion.transcript", true),
             ("companion.send", true),
             ("companion.stop", true),
+            ("companion.workflows", true),
+            ("companion.workflow_answer", true),
+            ("companion.workflow_cancel", true),
+            ("companion.workflow_start", true),
             ("companion.connect", false),
             ("companion.disconnect", false),
             ("companion.keep", false),
@@ -1026,6 +1030,10 @@ mod daemon_mode {
         assert_eq!(effect_of("companion.transcript"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.send"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.stop"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.workflows"), Some(Effect::Secret));
+        assert_eq!(effect_of("companion.workflow_answer"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.workflow_cancel"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.workflow_start"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.window"), Some(Effect::Secret));
         // keeper's window refuses `companion.window` at `person_call`,
         // before it travels.

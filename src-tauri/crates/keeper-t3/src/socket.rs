@@ -245,6 +245,25 @@ impl Socket {
         }
     }
 
+    /// Check whether a paired linked environment answers right now (awake and
+    /// reachable) through this local loopback T3 server (`peerLinks.subscribeThread`
+    /// with a probe thread id). `thread_not_found` proves the remote machine
+    /// answered; `unreachable` or timeout maps to `PeerUnreachable`; revoked/unpaired
+    /// links map to `LinkNotPaired` (C5-REQ-11, matching 2.3).
+    pub async fn probe_linked_peer(
+        &mut self,
+        environment_id: &str,
+        limit: Duration,
+    ) -> Result<(), CompanionError> {
+        match self
+            .probe_linked_thread(environment_id, "__keeper_workflow_probe__", limit)
+            .await
+        {
+            Ok(()) | Err(CompanionError::ThreadNotFound) => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+
     /// One call: its `Exit`'s value. Frames of other requests are passed by,
     /// and give it no more time.
     pub async fn call(&mut self, tag: &str, payload: Value) -> Result<Value, CompanionError> {

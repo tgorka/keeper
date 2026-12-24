@@ -74,6 +74,14 @@ fn input(operation: &str) -> Value {
         "companion.transcript" => json!({"threadId": "t1"}),
         "companion.send" => json!({"threadId": "t1", "text": "hello", "commandId": "cmd-1"}),
         "companion.stop" => json!({"threadId": "t1", "commandId": "cmd-stop-1"}),
+        "companion.workflows" => json!({}),
+        "companion.workflow_answer" => {
+            json!({"runId": "wf-1", "name": "q1", "choice": "Approve", "answerId": "ans-1"})
+        }
+        "companion.workflow_cancel" => json!({"runId": "wf-1"}),
+        "companion.workflow_start" => {
+            json!({"workflow": "triage", "idempotencyKey": "k-1", "inputJson": "{}"})
+        }
         "companion.window_sign_in" => json!({"confirmed": true}),
         _ => json!({}),
     }
@@ -197,9 +205,15 @@ async fn native_is_answered(server: &FakeCompanionServer) {
         (Some("t1"), Some("write"), "/thread/t1?prompt=write"),
         (None, Some("write"), "/new?prompt=write"),
     ] {
-        let place = place(thread.map(str::to_owned), None, prompt.map(str::to_owned))
-            .await
-            .expect("a place");
+        let place = place(
+            thread.map(str::to_owned),
+            None,
+            prompt.map(str::to_owned),
+            None,
+            None,
+        )
+        .await
+        .expect("a place");
         assert!(place.url.ends_with(ends), "{}", place.url);
         assert!(place.fresh, "no window was signed in yet");
     }
@@ -208,6 +222,8 @@ async fn native_is_answered(server: &FakeCompanionServer) {
         Some("t1".to_owned()),
         Some("env-peer".to_owned()),
         Some("draft".to_owned()),
+        None,
+        None,
     )
     .await
     .expect("linked place");
@@ -218,9 +234,31 @@ async fn native_is_answered(server: &FakeCompanionServer) {
         "{}",
         linked_place.url
     );
-    let invalid = place(Some(" ".to_owned()), None, Some("write".to_owned()))
-        .await
-        .expect_err("blank threadId");
+    let linked_wf = place(
+        None,
+        Some("env-peer".to_owned()),
+        None,
+        Some("wf-99".to_owned()),
+        Some("q-1".to_owned()),
+    )
+    .await
+    .expect("linked workflow place");
+    assert!(
+        linked_wf
+            .url
+            .ends_with("/workflows?env=env-peer&run=wf-99&view=queue"),
+        "{}",
+        linked_wf.url
+    );
+    let invalid = place(
+        Some(" ".to_owned()),
+        None,
+        Some("write".to_owned()),
+        None,
+        None,
+    )
+    .await
+    .expect_err("blank threadId");
     assert_eq!(invalid.code, "INVALID_ARGUMENT");
 
     let SignIn::At(code) = sign_in(false).await.expect("the first time") else {
@@ -229,11 +267,18 @@ async fn native_is_answered(server: &FakeCompanionServer) {
     assert!(code.url.contains(WINDOW_CODE));
     assert_eq!(sign_in(false).await.ok(), Some(SignIn::AskFirst));
     assert!(matches!(sign_in(true).await, Ok(SignIn::At(_))));
-    assert!(!place(None, None, None).await.expect("a place").fresh);
+    assert!(
+        !place(None, None, None, None, None)
+            .await
+            .expect("a place")
+            .fresh
+    );
     assert_eq!(loopback().await.as_deref(), Some("http://127.0.0.1:1"));
 
     server.script(|script| script.facts = Err(CompanionError::NotRunning));
-    let down = place(None, None, None).await.expect_err("not running");
+    let down = place(None, None, None, None, None)
+        .await
+        .expect_err("not running");
     assert_eq!(down.reason, "not_running", "said, and no empty window");
     assert_eq!(loopback().await, None);
 }
@@ -276,7 +321,12 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
         if reason.is_none() {
             // Whatever is left on this device: a keeper started later is told
             // that its window is a first one.
-            assert!(place(None, None, None).await.expect("a place").fresh);
+            assert!(
+                place(None, None, None, None, None)
+                    .await
+                    .expect("a place")
+                    .fresh
+            );
         }
         let commands = server.commands();
         assert_eq!(

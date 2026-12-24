@@ -43,6 +43,7 @@ fn job(id: &str, state: JobState, ended_at_ms: Option<u64>) -> JobVm {
         cancel: None,
         note: Some(SECRET.to_owned()),
         can_cancel: true,
+        workflow: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn view(freshness: JobsFreshness, as_of_ms: Option<u64>, jobs: Vec<JobVm>) -> Do
         as_of_ms,
         jobs,
         pending: Vec::new(),
+        capabilities: Vec::new(),
     }
 }
 

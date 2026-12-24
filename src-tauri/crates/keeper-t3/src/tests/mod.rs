@@ -18,6 +18,7 @@ mod far_end;
 mod hostile;
 mod inv;
 mod watching;
+mod workflows;
 
 use fake::{at, body, fixture, me, Owners, Resp, Scene, ENVIRONMENT, SESSION, TOKEN};
 

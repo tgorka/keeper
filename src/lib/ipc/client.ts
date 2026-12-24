@@ -52,6 +52,7 @@ import type { GraphSuggestField } from "./gen/GraphSuggestField";
 import type { GraphSuggestionsVm } from "./gen/GraphSuggestionsVm";
 import type { GraphSyncLineVm } from "./gen/GraphSyncLineVm";
 import type { IpcError } from "./gen/IpcError";
+import type { JobsPlacementVm } from "./gen/JobsPlacementVm";
 import type { JobsVm } from "./gen/JobsVm";
 import type { JourneyPlacesChangeVm } from "./gen/JourneyPlacesChangeVm";
 import type { JourneyPlacesVm } from "./gen/JourneyPlacesVm";
@@ -628,6 +629,7 @@ export type { JobFailureVm } from "./gen/JobFailureVm";
 export type { JobResultVm } from "./gen/JobResultVm";
 export type { JobSubmitterVm } from "./gen/JobSubmitterVm";
 export type { JobsFreshness } from "./gen/JobsFreshness";
+export type { JobsPlacementVm } from "./gen/JobsPlacementVm";
 export type { JobsVm } from "./gen/JobsVm";
 export type { JobVm } from "./gen/JobVm";
 export type { KnowledgeNoteVm } from "./gen/KnowledgeNoteVm";
@@ -880,6 +882,10 @@ export type { WordBlockStyle } from "./gen/WordBlockStyle";
 export type { WordBlockVm } from "./gen/WordBlockVm";
 export type { WordRunVm } from "./gen/WordRunVm";
 export type { WordsVm } from "./gen/WordsVm";
+export type { WorkflowJobLinkVm } from "./gen/WorkflowJobLinkVm";
+export type { WorkflowJobProposalVm } from "./gen/WorkflowJobProposalVm";
+export type { WorkflowJobQuestionVm } from "./gen/WorkflowJobQuestionVm";
+export type { WorkflowJobVm } from "./gen/WorkflowJobVm";
 // The Sync pane's drives (`keeper_files::sync_view`).
 export type { DrivesSyncVm, SyncNowVm };
 
@@ -1196,7 +1202,13 @@ export async function journeyOpenWindow(
  * overlong text, or `UNSUPPORTED` where keeper hosts no companion.
  */
 export async function companionOpen(
-  target: { threadId?: string; environmentId?: string; prompt?: string } = {},
+  target: {
+    threadId?: string;
+    environmentId?: string;
+    prompt?: string;
+    workflowRunId?: string;
+    workflowQuestionId?: string;
+  } = {},
 ): Promise<boolean> {
   return await invoke<boolean>("companion_open", target);
 }
@@ -4817,6 +4829,14 @@ export async function jobsSubscribe(onJobs: (jobs: JobsVm) => void): Promise<str
 /** End a {@link jobsSubscribe} stream. */
 export async function jobsUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("jobs_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Read-only check of a domain's node placement switch (`GET /<domain>/jobs/placement`)
+ * for pre-form workflow submission eligibility (story 5.4, C5-REQ-12).
+ */
+export async function jobsPlacement(domain: string): Promise<JobsPlacementVm> {
+  return await invoke<JobsPlacementVm>("jobs_placement", { domain });
 }
 
 /**

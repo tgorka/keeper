@@ -45,6 +45,7 @@ pub mod settings;
 pub mod status;
 pub mod transcript;
 pub mod window;
+pub mod workflows;
 
 #[cfg(feature = "module")]
 pub mod module;
@@ -115,6 +116,7 @@ pub struct Companion {
     index: index::Slot,
     history: history::Slot,
     transcripts: transcript::Slot,
+    workflows: workflows::Slot,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,6 +135,7 @@ impl Companion {
             index: index::Slot::default(),
             history: history::Slot::default(),
             transcripts: transcript::Slot::default(),
+            workflows: workflows::Slot::default(),
         })
     }
 
@@ -185,6 +188,12 @@ impl Companion {
     #[must_use]
     pub fn transcripts(&self) -> &transcript::Slot {
         &self.transcripts
+    }
+
+    /// Active local workflows stream and answer deduplication state.
+    #[must_use]
+    pub fn workflows(&self) -> &workflows::Slot {
+        &self.workflows
     }
 
     /// History's memory across restarts. It reads this device's store on the

@@ -6,7 +6,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use keeper_ports::companion::{
     Archived, CompanionError, Cursor, FinishedRun, Message, Page, Pending, PendingApproval,
     ProjectRecord, Role, RunPhase, Snapshot, ThreadDelta, ThreadGroup, ThreadItem, ThreadRecord,
-    ThreadSnapshot, ToolCallRecord, ToolCallStatus, Transcript,
+    ThreadSnapshot, ToolCallRecord, ToolCallStatus, Transcript, WorkflowAskKindRecord,
+    WorkflowQuestionChoiceRecord, WorkflowQuestionLinkRecord, WorkflowQuestionRecord,
+    WorkflowRunRecord, WorkflowRunStepRecord, WorkflowSummaryRecord, WorkflowsSnapshot,
 };
 use serde_json::{json, Value};
 
@@ -715,5 +717,279 @@ pub(crate) fn thread_delta(item: &Value) -> Option<(u64, ThreadDelta)> {
             }
         }
         _ => None,
+    }
+}
+
+fn is_http_or_https(url: &str) -> bool {
+    let trimmed = url.trim();
+    !trimmed.is_empty()
+        && trimmed == url
+        && !trimmed
+            .chars()
+            .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+}
+
+fn u32_field(value: &Value, field: &str) -> u32 {
+    value
+        .get(field)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn workflow_summary(value: &Value) -> Option<WorkflowSummaryRecord> {
+    let name = owned(value, "name").filter(|n| !n.trim().is_empty())?;
+    let version = u32_field(value, "version");
+    let triggers = rows(value, "triggers")
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let asks = rows(value, "asks")
+        .filter_map(|ask| {
+            let kind = owned(ask, "kind").filter(|s| !s.trim().is_empty())?;
+            let label = owned(ask, "label").filter(|s| !s.trim().is_empty())?;
+            Some(WorkflowAskKindRecord { kind, label })
+        })
+        .collect();
+    Some(WorkflowSummaryRecord {
+        name,
+        version,
+        triggers,
+        asks,
+    })
+}
+
+fn result_preview(value: Option<&Value>) -> Option<String> {
+    let raw = value?;
+    match raw {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(map) => map
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Some(raw.to_string())),
+        other => Some(other.to_string()),
+    }
+}
+
+fn workflow_run(value: &Value) -> Option<WorkflowRunRecord> {
+    let run_id = owned(value, "runId").filter(|id| !id.trim().is_empty())?;
+    let workflow = owned(value, "workflow").unwrap_or_default();
+    let version = u32_field(value, "version");
+    let title = owned(value, "title").unwrap_or_default();
+    let status = owned(value, "status").unwrap_or_default();
+    let detail = owned(value, "detail").filter(|s| !s.trim().is_empty());
+    let pauses = u32_field(value, "pauses");
+    let retired = value
+        .get("retired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resumes_at_ms = time(value, "resumesAt");
+    let parent_run_id = owned(value, "parentRunId").filter(|s| !s.trim().is_empty());
+    let tags = rows(value, "tags")
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let progress = value.get("progress");
+    let done_steps = progress.map_or(0, |p| u32_field(p, "done"));
+    let failed_steps = progress.map_or(0, |p| u32_field(p, "failed"));
+    let current_step = progress
+        .and_then(|p| p.get("step"))
+        .filter(|s| s.is_object())
+        .and_then(|step| {
+            let name = owned(step, "name").filter(|s| !s.trim().is_empty())?;
+            let kind = owned(step, "kind").unwrap_or_default();
+            let status = owned(step, "status").unwrap_or_default();
+            let started_at_ms = time(step, "startedAt");
+            Some(WorkflowRunStepRecord {
+                name,
+                kind,
+                status,
+                started_at_ms,
+            })
+        });
+    Some(WorkflowRunRecord {
+        run_id,
+        workflow,
+        version,
+        title,
+        status,
+        detail,
+        result_preview: result_preview(value.get("result")),
+        pauses,
+        retired,
+        resumes_at_ms,
+        parent_run_id,
+        tags,
+        done_steps,
+        failed_steps,
+        current_step,
+        started_at_ms: time(value, "startedAt").unwrap_or_default(),
+        updated_at_ms: time(value, "updatedAt").unwrap_or_default(),
+        ended_at_ms: time(value, "endedAt"),
+    })
+}
+
+fn workflow_question(value: &Value) -> Option<WorkflowQuestionRecord> {
+    let run_id = owned(value, "runId").filter(|id| !id.trim().is_empty())?;
+    let name = owned(value, "name").filter(|n| !n.trim().is_empty())?;
+    let kind = owned(value, "kind").filter(|s| !s.trim().is_empty());
+    let request = value.get("request").unwrap_or(&Value::Null);
+    let title = owned(request, "title")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| name.clone());
+    let details: Vec<&Value> = rows(request, "choiceDetails").collect();
+    let choices = rows(request, "choices")
+        .filter_map(|choice| match choice {
+            Value::String(val) => {
+                let detail = details
+                    .iter()
+                    .copied()
+                    .find(|d| text(d, "value") == Some(val.as_str()));
+                Some(WorkflowQuestionChoiceRecord {
+                    value: val.clone(),
+                    description: detail
+                        .and_then(|d| owned(d, "description"))
+                        .filter(|s| !s.trim().is_empty()),
+                    require_reason: detail
+                        .and_then(|d| d.get("requireReason"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            }
+            Value::Object(_) => {
+                let val = owned(choice, "value").filter(|s| !s.is_empty())?;
+                Some(WorkflowQuestionChoiceRecord {
+                    value: val,
+                    description: owned(choice, "description").filter(|s| !s.trim().is_empty()),
+                    require_reason: choice
+                        .get("requireReason")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let body = request
+        .get("data")
+        .and_then(|d| owned(d, "body"))
+        .filter(|s| !s.trim().is_empty());
+    let links = rows(request, "links")
+        .filter_map(|link| {
+            let label = owned(link, "label").filter(|s| !s.trim().is_empty())?;
+            let url = owned(link, "url").filter(|u| is_http_or_https(u))?;
+            Some(WorkflowQuestionLinkRecord { label, url })
+        })
+        .collect();
+    let thread = value.get("thread").filter(|t| t.is_object());
+    let thread_id = thread
+        .and_then(|t| owned(t, "threadId"))
+        .filter(|s| !s.trim().is_empty());
+    let thread_environment_id = thread
+        .and_then(|t| owned(t, "environmentId"))
+        .filter(|s| !s.trim().is_empty());
+    Some(WorkflowQuestionRecord {
+        run_id,
+        name,
+        kind,
+        title,
+        choices,
+        body,
+        links,
+        asked_at_ms: time(value, "askedAt").unwrap_or_default(),
+        thread_id,
+        thread_environment_id,
+    })
+}
+
+/// Decode a `WorkflowRunsSnapshot` frame from `workflows.subscribe`.
+pub(crate) fn workflows_snapshot(
+    environment_id: String,
+    value: &Value,
+) -> Result<WorkflowsSnapshot, CompanionError> {
+    if !value.is_object() {
+        return Err(CompanionError::Protocol);
+    }
+    let workflows = rows(value, "workflows")
+        .filter_map(workflow_summary)
+        .collect();
+    let runs = rows(value, "runs").filter_map(workflow_run).collect();
+    let questions = rows(value, "questions")
+        .filter_map(workflow_question)
+        .collect();
+    let definition_problem = value
+        .get("definition")
+        .and_then(|d| owned(d, "problem"))
+        .filter(|s| !s.trim().is_empty());
+    let unlisted = value.get("unlisted");
+    let unlisted_runs = unlisted.map_or(0, |u| u32_field(u, "runs"));
+    let unlisted_questions = unlisted.map_or(0, |u| u32_field(u, "questions"));
+    Ok(WorkflowsSnapshot {
+        environment_id,
+        workflows,
+        runs,
+        questions,
+        definition_problem,
+        unlisted_runs,
+        unlisted_questions,
+    })
+}
+
+/// Apply an incremental `WorkflowRunsChange` (`_tag: "changed"`) onto `snapshot`.
+pub(crate) fn apply_workflows_change(snapshot: &mut WorkflowsSnapshot, change: &Value) {
+    let removed: std::collections::HashSet<&str> =
+        rows(change, "removed").filter_map(Value::as_str).collect();
+    let fresh_runs: Vec<WorkflowRunRecord> =
+        rows(change, "runs").filter_map(workflow_run).collect();
+    let fresh_run_ids: std::collections::HashSet<&str> =
+        fresh_runs.iter().map(|r| r.run_id.as_str()).collect();
+    snapshot.runs.retain(|r| {
+        !removed.contains(r.run_id.as_str()) && !fresh_run_ids.contains(r.run_id.as_str())
+    });
+    snapshot.runs.extend(fresh_runs);
+    snapshot
+        .runs
+        .sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+
+    let closed: std::collections::HashSet<(&str, &str)> = rows(change, "closed")
+        .filter_map(|c| Some((text(c, "runId")?, text(c, "name")?)))
+        .collect();
+    let fresh_questions: Vec<WorkflowQuestionRecord> = rows(change, "questions")
+        .filter_map(workflow_question)
+        .collect();
+    let fresh_q_keys: std::collections::HashSet<(&str, &str)> = fresh_questions
+        .iter()
+        .map(|q| (q.run_id.as_str(), q.name.as_str()))
+        .collect();
+    snapshot.questions.retain(|q| {
+        let key = (q.run_id.as_str(), q.name.as_str());
+        !closed.contains(&key) && !fresh_q_keys.contains(&key)
+    });
+    snapshot.questions.extend(fresh_questions);
+    snapshot.questions.sort_by(|a, b| {
+        a.asked_at_ms
+            .cmp(&b.asked_at_ms)
+            .then_with(|| a.run_id.cmp(&b.run_id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    if let Some(unlisted) = change.get("unlisted") {
+        snapshot.unlisted_runs = u32_field(unlisted, "runs");
+        snapshot.unlisted_questions = u32_field(unlisted, "questions");
+    } else {
+        snapshot.unlisted_runs = 0;
+        snapshot.unlisted_questions = 0;
     }
 }

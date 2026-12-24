@@ -372,4 +372,36 @@ impl Cli {
     pub async fn unpair(&self, id: &str) -> Result<(), CompanionError> {
         self.run(&["auth", "pairing", "revoke", id]).await.map(drop)
     }
+
+    /// `workflow start <workflow> --key <idempotency_key> --input <input_json> --json`:
+    /// protocol 2 of T3 v0.1.17 exposes no WebSocket RPC for starting a local workflow,
+    /// so starting a local workflow runs T3's trusted command line with an idempotency
+    /// key so retries attach to the same run (C5-REQ-12).
+    pub async fn start_workflow(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> Result<String, CompanionError> {
+        let value = self
+            .json(&[
+                "workflow",
+                "start",
+                workflow,
+                "--key",
+                idempotency_key,
+                "--input",
+                input_json,
+                "--json",
+            ])
+            .await?;
+        value
+            .get("run")
+            .and_then(|run| run.get("runId"))
+            .or_else(|| value.get("runId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(CompanionError::Protocol)
+    }
 }

@@ -6227,11 +6227,11 @@
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Where the companion window goes: a conversation, a new conversation with\n`prompt` filled in as a draft, or a conversation with `prompt` filled in as\na draft. Neither shows the window as it is, or the server's first page.",
+        "description": "Where the companion window goes: a conversation, a new conversation with\n`prompt` filled in as a draft, a conversation with `prompt` filled in as\na draft, or a workflow run (local or on a linked environment). Neither shows\nthe window as it is, or the server's first page.",
         "properties": {
           "environmentId": {
             "default": null,
-            "description": "The environment holding `threadId`, when it is not this device's own\ncompanion server (CV/AD-5): opened on the same loopback origin at\n`/linked/<via>/<environment>/<thread>?connect=true`.",
+            "description": "The environment holding `threadId` or `workflowRunId`, when it is not\nthis device's own companion server (CV/AD-5, C5-REQ-11).",
             "type": [
               "string",
               "null"
@@ -6248,6 +6248,22 @@
           "threadId": {
             "default": null,
             "description": "A conversation to show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflowQuestionId": {
+            "default": null,
+            "description": "Optional question id for `workflowRunId` (opens the workflow question queue).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflowRunId": {
+            "default": null,
+            "description": "A workflow run id to open in the companion window's Workflows view.",
             "type": [
               "string",
               "null"
@@ -6342,6 +6358,609 @@
       "proposal": "none",
       "scope": "app",
       "summary": "a one-time code that signs the companion window in, for keeper's own native opener",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflow-answer"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.workflow_answer",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflow_answer`'s input (C5-REQ-11): answer an open local workflow\nquestion once, keyed by caller-chosen `answerId`.",
+        "properties": {
+          "answerId": {
+            "description": "Caller-chosen idempotency id (UUID), reused on retry so a lost connection\nnever answers twice.",
+            "type": "string"
+          },
+          "choice": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "name",
+          "choice",
+          "answerId"
+        ],
+        "title": "WorkflowAnswerInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflow_answer`'s answer.",
+        "properties": {
+          "alreadyAnswered": {
+            "type": "boolean"
+          },
+          "answerId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answerId",
+          "alreadyAnswered"
+        ],
+        "title": "WorkflowAnsweredVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "answer an open question of a local companion workflow run once per answer id, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflow-cancel"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.workflow_cancel",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflow_cancel`'s input (C5-REQ-10): cancel a local workflow run.",
+        "properties": {
+          "reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "title": "WorkflowCancelInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflow_cancel`'s answer.",
+        "properties": {
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "title": "WorkflowCancelledVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "cancel a local companion workflow run, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflow-start"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.workflow_start",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflow_start`'s input (C5-REQ-12): start a local workflow with\nan idempotency key and plain JSON object input (<= 16 KiB).",
+        "properties": {
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "inputJson": {
+            "description": "Serialized JSON object (`{...}`), checked to parse as a plain JSON object\nand fit within 16 KiB before T3 is invoked.",
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow",
+          "idempotencyKey",
+          "inputJson"
+        ],
+        "title": "WorkflowStartInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflow_start`'s answer.",
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "workflow"
+        ],
+        "title": "WorkflowStartedVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "start a local companion workflow run with an idempotency key and JSON object input, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflows"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.workflows",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflows`'s input (C5-REQ-10, C5-REQ-11): read the current local\nworkflows snapshot or long-poll for changes past `afterRevision`.",
+        "properties": {
+          "afterRevision": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "WorkflowsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "WorkflowAskKindVm": {
+            "description": "One declared question kind of a registered workflow.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "label"
+            ],
+            "type": "object"
+          },
+          "WorkflowQuestionChoiceVm": {
+            "description": "One choice offered by an open local workflow question.",
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requireReason": {
+                "type": "boolean"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "requireReason"
+            ],
+            "type": "object"
+          },
+          "WorkflowQuestionLinkVm": {
+            "description": "One safe `http`/`https` link attached to an open local workflow question.",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "url"
+            ],
+            "type": "object"
+          },
+          "WorkflowQuestionVm": {
+            "description": "One open question asked by a local workflow run. Every text has passed the redactor.",
+            "properties": {
+              "askedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "body": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "choices": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowQuestionChoiceVm"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "links": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowQuestionLinkVm"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "threadEnvironmentId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threadId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runId",
+              "name",
+              "title",
+              "choices",
+              "links",
+              "askedAtMs"
+            ],
+            "type": "object"
+          },
+          "WorkflowRunStepVm": {
+            "description": "The current step of a local workflow run.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "status"
+            ],
+            "type": "object"
+          },
+          "WorkflowRunVm": {
+            "description": "One local workflow run. Every text has passed the redactor.",
+            "properties": {
+              "currentStep": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowRunStepVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "doneSteps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "endedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "failedSteps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parentRunId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pauses": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resultPreview": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resumesAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "retired": {
+                "type": "boolean"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runId",
+              "workflow",
+              "version",
+              "title",
+              "status",
+              "pauses",
+              "retired",
+              "tags",
+              "doneSteps",
+              "failedSteps",
+              "startedAtMs",
+              "updatedAtMs"
+            ],
+            "type": "object"
+          },
+          "WorkflowSummaryVm": {
+            "description": "One workflow registered on the local companion server.",
+            "properties": {
+              "asks": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowAskKindVm"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "triggers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "triggers",
+              "asks"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflows`'s answer: registered workflows, recent runs and open\nquestions on this device's companion server.",
+        "properties": {
+          "definitionProblem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environmentId": {
+            "type": "string"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/$defs/WorkflowQuestionVm"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/$defs/WorkflowRunVm"
+            },
+            "type": "array"
+          },
+          "unlistedQuestions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unlistedRuns": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workflows": {
+            "items": {
+              "$ref": "#/$defs/WorkflowSummaryVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "environmentId",
+          "revision",
+          "live",
+          "workflows",
+          "runs",
+          "questions",
+          "unlistedRuns",
+          "unlistedQuestions"
+        ],
+        "title": "CompanionWorkflowsVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "local companion workflows, recent runs and open questions, or a long poll for changes, for keeper's own windows alone",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -22014,6 +22633,13 @@
                   "null"
                 ]
               },
+              "capabilities": {
+                "description": "Capabilities declared by runners in this domain.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "domain": {
                 "type": "string"
               },
@@ -22178,6 +22804,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "workflow": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowJobAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Structured workflow metadata when the job is a `workflow.run` or carries a\n`docs/jobs.md` workflow note."
               }
             },
             "required": [
@@ -22327,6 +22964,146 @@
               "ok",
               "code",
               "error"
+            ],
+            "type": "object"
+          },
+          "WorkflowJobAnswer": {
+            "additionalProperties": false,
+            "description": "Structured workflow progress, question and result for a `workflow.run` job.",
+            "properties": {
+              "links": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowJobLinkAnswer"
+                },
+                "type": "array"
+              },
+              "proposals": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowJobProposalAnswer"
+                },
+                "type": "array"
+              },
+              "question": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowJobQuestionAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "runId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflowName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "WorkflowJobLinkAnswer": {
+            "additionalProperties": false,
+            "description": "A safe link produced in a `workflow.run` job's inline result.",
+            "properties": {
+              "href": {
+                "type": "string"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "href"
+            ],
+            "type": "object"
+          },
+          "WorkflowJobProposalAnswer": {
+            "additionalProperties": false,
+            "description": "A proposal referenced by a `workflow.run` job's inline result.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "WorkflowJobQuestionAnswer": {
+            "additionalProperties": false,
+            "description": "A pending question reported in a `workflow.run` job's note.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "prompt"
             ],
             "type": "object"
           }
@@ -22578,6 +23355,17 @@
                   "string",
                   "null"
                 ]
+              },
+              "workflow": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowJobAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Structured workflow metadata when the job is a `workflow.run` or carries a\n`docs/jobs.md` workflow note."
               }
             },
             "required": [
@@ -22671,6 +23459,146 @@
             "required": [
               "actorId",
               "client"
+            ],
+            "type": "object"
+          },
+          "WorkflowJobAnswer": {
+            "additionalProperties": false,
+            "description": "Structured workflow progress, question and result for a `workflow.run` job.",
+            "properties": {
+              "links": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowJobLinkAnswer"
+                },
+                "type": "array"
+              },
+              "proposals": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowJobProposalAnswer"
+                },
+                "type": "array"
+              },
+              "question": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowJobQuestionAnswer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "runId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflowName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "WorkflowJobLinkAnswer": {
+            "additionalProperties": false,
+            "description": "A safe link produced in a `workflow.run` job's inline result.",
+            "properties": {
+              "href": {
+                "type": "string"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "href"
+            ],
+            "type": "object"
+          },
+          "WorkflowJobProposalAnswer": {
+            "additionalProperties": false,
+            "description": "A proposal referenced by a `workflow.run` job's inline result.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "WorkflowJobQuestionAnswer": {
+            "additionalProperties": false,
+            "description": "A pending question reported in a `workflow.run` job's note.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "prompt"
             ],
             "type": "object"
           }

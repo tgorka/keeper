@@ -36,11 +36,12 @@ export const PARTS: readonly string[] = [
   "devices",
   "tokens",
   "jobs",
+  "workflows",
   "notifications",
   "logs",
 ];
-/** The two whose reading is Activity's own too: what one of them needs, the sum does not call quiet. */
-const SUMMED: readonly string[] = ["jobs", "sync"];
+/** Those whose reading is Activity's own too: what one of them needs, the sum does not call quiet. */
+const SUMMED: readonly string[] = ["workflows", "jobs", "sync"];
 
 /** A module below, as it says itself, and where that stands. */
 type Part = Pick<PlaceVm, "id" | "title" | "icon" | "reading"> & { target: PlaceTarget };

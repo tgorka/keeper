@@ -2,8 +2,9 @@
 
 /**
  * Where the companion window goes: a conversation, a new conversation with
- * `prompt` filled in as a draft, or a conversation with `prompt` filled in as
- * a draft. Neither shows the window as it is, or the server's first page.
+ * `prompt` filled in as a draft, a conversation with `prompt` filled in as
+ * a draft, or a workflow run (local or on a linked environment). Neither shows
+ * the window as it is, or the server's first page.
  */
 export type WindowInput = { 
 /**
@@ -11,13 +12,20 @@ export type WindowInput = {
  */
 threadId?: string, 
 /**
- * The environment holding `threadId`, when it is not this device's own
- * companion server (CV/AD-5): opened on the same loopback origin at
- * `/linked/<via>/<environment>/<thread>?connect=true`.
+ * The environment holding `threadId` or `workflowRunId`, when it is not
+ * this device's own companion server (CV/AD-5, C5-REQ-11).
  */
 environmentId?: string, 
 /**
  * Draft text filled in and never sent; without `threadId`, empty opens a
  * new conversation with no text.
  */
-prompt?: string, };
+prompt?: string, 
+/**
+ * A workflow run id to open in the companion window's Workflows view.
+ */
+workflowRunId?: string, 
+/**
+ * Optional question id for `workflowRunId` (opens the workflow question queue).
+ */
+workflowQuestionId?: string, };

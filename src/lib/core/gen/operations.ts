@@ -5,6 +5,7 @@ import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
+import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { KeepInput } from "@/lib/ipc/gen/KeepInput";
 import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
@@ -30,14 +31,22 @@ import type { WindowInput } from "@/lib/ipc/gen/WindowInput";
 import type { WindowPlaceVm } from "@/lib/ipc/gen/WindowPlaceVm";
 import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
+import type { WorkflowAnswerInput } from "@/lib/ipc/gen/WorkflowAnswerInput";
+import type { WorkflowAnsweredVm } from "@/lib/ipc/gen/WorkflowAnsweredVm";
+import type { WorkflowCancelInput } from "@/lib/ipc/gen/WorkflowCancelInput";
+import type { WorkflowCancelledVm } from "@/lib/ipc/gen/WorkflowCancelledVm";
+import type { WorkflowStartInput } from "@/lib/ipc/gen/WorkflowStartInput";
+import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
+import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a4bbe1a23ef267309f9a7d981d749f9109ac3bfde8371952ab1823ebe6e44535";
+export const CATALOGUE_DIGEST = "625436c13356f6475a7282359c685dda421f5127d265441790114eecfd522a35";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
 export type { CompanionStatusVm };
 export type { CompanionTranscriptVm };
+export type { CompanionWorkflowsVm };
 export type { KeepInput };
 export type { LinkResolveInput };
 export type { LinkTargetVm };
@@ -63,6 +72,13 @@ export type { WindowInput };
 export type { WindowPlaceVm };
 export type { WindowSignInInput };
 export type { WindowSignInVm };
+export type { WorkflowAnswerInput };
+export type { WorkflowAnsweredVm };
+export type { WorkflowCancelInput };
+export type { WorkflowCancelledVm };
+export type { WorkflowStartInput };
+export type { WorkflowStartedVm };
+export type { WorkflowsInput };
 
 /**
  * `(server, domain)`: the one domain a caller asks about (SR-7).
@@ -1351,6 +1367,10 @@ export type DomainJobsAnswer = {
    * When this device last held the server's state; never, `null`.
    */
   asOfMs?: number | null;
+  /**
+   * Capabilities declared by runners in this domain.
+   */
+  capabilities?: Array<string>;
   domain: string;
   freshness: FreshnessAnswer;
   /**
@@ -3437,6 +3457,11 @@ export type JobAnswer = {
    * What it waits on that no claimant can take.
    */
   waiting?: string | null;
+  /**
+   * Structured workflow metadata when the job is a `workflow.run` or carries a
+   * `docs/jobs.md` workflow note.
+   */
+  workflow?: WorkflowJobAnswer | null;
 };
 
 /**
@@ -5917,6 +5942,49 @@ export type WireSettingsChange = {
 };
 
 /**
+ * Structured workflow progress, question and result for a `workflow.run` job.
+ */
+export type WorkflowJobAnswer = {
+  links?: Array<WorkflowJobLinkAnswer>;
+  proposals?: Array<WorkflowJobProposalAnswer>;
+  question?: WorkflowJobQuestionAnswer | null;
+  runId?: string | null;
+  state?: string | null;
+  step?: string | null;
+  summary?: string | null;
+  url?: string | null;
+  version?: string | null;
+  workflowName?: string | null;
+};
+
+/**
+ * A safe link produced in a `workflow.run` job's inline result.
+ */
+export type WorkflowJobLinkAnswer = {
+  href: string;
+  kind?: string | null;
+  label: string;
+};
+
+/**
+ * A proposal referenced by a `workflow.run` job's inline result.
+ */
+export type WorkflowJobProposalAnswer = {
+  id: string;
+  kind: string;
+  summary?: string | null;
+};
+
+/**
+ * A pending question reported in a `workflow.run` job's note.
+ */
+export type WorkflowJobQuestionAnswer = {
+  id: string;
+  prompt: string;
+  url?: string | null;
+};
+
+/**
  * How a write through the wire is treated (`wire.writes`).
  */
 export type WriteModeName = "refuse" | "propose" | "apply";
@@ -6162,6 +6230,30 @@ export interface CoreOperations {
     effect: "secret";
     input: WindowSignInInput;
     output: WindowSignInVm;
+  };
+  "companion.workflow_answer": {
+    kind: "command";
+    effect: "decide";
+    input: WorkflowAnswerInput;
+    output: WorkflowAnsweredVm;
+  };
+  "companion.workflow_cancel": {
+    kind: "command";
+    effect: "decide";
+    input: WorkflowCancelInput;
+    output: WorkflowCancelledVm;
+  };
+  "companion.workflow_start": {
+    kind: "command";
+    effect: "decide";
+    input: WorkflowStartInput;
+    output: WorkflowStartedVm;
+  };
+  "companion.workflows": {
+    kind: "query";
+    effect: "secret";
+    input: WorkflowsInput;
+    output: CompanionWorkflowsVm;
   };
   "files.acknowledge": {
     kind: "command";

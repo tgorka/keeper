@@ -1448,9 +1448,10 @@ pub fn run_with(mode: Mode) {
                 files_organise_ipc::files_open_here,
                 files_organise_ipc::files_reveal_here,
                 files_phone::files_phone_round,
-                // The jobs of the domains this device holds (122.4).
+                // The jobs of the domains this device holds (122.4, 5.4).
                 jobs_ipc::jobs_subscribe,
                 jobs_ipc::jobs_unsubscribe,
+                jobs_ipc::jobs_placement,
                 hq_ipc::hq_server_set,
                 hq_ipc::hq_server_forget,
                 hq_ipc::hq_pair_start,

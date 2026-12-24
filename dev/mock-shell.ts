@@ -9802,6 +9802,7 @@ function jobsFixture(): JobsVm {
     client: { clientId: "c-mac", name: "hesperia" },
   };
   const worker = { clientId: "c-worker", name: "keeper-hq worker" };
+  const remoteRunner = { clientId: "c-remote", name: "remote-node" };
   const base = {
     kind: "test.annotate",
     attempts: 1,
@@ -9822,7 +9823,75 @@ function jobsFixture(): JobsVm {
         domain: "neuradrive",
         freshness: "current",
         asOfMs: now,
+        capabilities: ["workflow"],
         jobs: [
+          {
+            ...base,
+            id: "01JMOCKWFREMOTE00000000000",
+            kind: "workflow.run",
+            state: "claimed",
+            runsOn: "node:workflow",
+            ranOn: remoteRunner,
+            submittedAtMs: now - 480_000,
+            updatedAtMs: now - 90_000,
+            endedAtMs: null,
+            note: "confirm-archive — Archive 14 stale notes from last quarter?",
+            canCancel: true,
+            workflow: {
+              workflowName: "nightly-sync",
+              version: "2",
+              runId: "wf-remote-42",
+              state: "waiting",
+              step: "confirm-archive",
+              url: "/linked/t3/remote-node/wf-remote-42",
+              question: {
+                id: "q-archive",
+                prompt: "Archive 14 stale notes from last quarter?",
+                url: "/linked/t3/remote-node/wf-remote-42?question=q-archive",
+              },
+              links: [],
+              proposals: [],
+            },
+          },
+          {
+            ...base,
+            id: "01JMOCKWFENDED000000000000",
+            kind: "workflow.run",
+            state: "succeeded",
+            runsOn: "node:workflow",
+            ranOn: remoteRunner,
+            submittedAtMs: now - 5_400_000,
+            updatedAtMs: now - 5_100_000,
+            endedAtMs: now - 5_100_000,
+            result: { blobId: null, bytes: 184 },
+            note: "Sorted 6 items and drafted 1 proposal.",
+            workflow: {
+              workflowName: "triage",
+              version: "1",
+              runId: "wf-remote-ended",
+              state: "succeeded",
+              summary: "Sorted 6 items and drafted 1 proposal.",
+              links: [
+                {
+                  label: "Run in remote T3",
+                  href: "/linked/t3/remote-node/wf-remote-ended",
+                  kind: "run",
+                },
+                {
+                  label: "Triage report",
+                  href: "https://docs.example/reports/triage-12",
+                  kind: "report",
+                },
+              ],
+              proposals: [
+                {
+                  id: "prop-7",
+                  kind: "move",
+                  summary: "Move 3 settled drafts to archive",
+                },
+              ],
+            },
+          },
           {
             ...base,
             id: "01JMOCKQUEUED00000000000000",
@@ -9905,6 +9974,17 @@ function jobsFixture(): JobsVm {
   };
 }
 
+let mockJobsState: JobsVm | null = null;
+const mockJobsWatchers = new Map<string, MockChannel<JobsVm>>();
+function currentMockJobs(): JobsVm {
+  if (mockJobsState === null) mockJobsState = jobsFixture();
+  return mockJobsState;
+}
+function publishMockJobs(next: JobsVm): void {
+  mockJobsState = next;
+  for (const ch of mockJobsWatchers.values()) ch.onmessage?.(next);
+}
+
 const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   hq_status_subscribe: (payload) => {
     const id = `hq-subscription-${hqWatchers.size + 1}`;
@@ -9933,11 +10013,24 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
   // Settings › Sync & drives › Jobs (122.4): one domain current with a job in each state the view
   // draws, and one offline with the last state held. A viewing aid: Rust decides every word.
   jobs_subscribe: (payload) => {
+    const id = `jobs-${mockJobsWatchers.size + 1}`;
     const channel = payload.channel as MockChannel<JobsVm>;
-    channel.onmessage?.(jobsFixture());
-    return "jobs";
+    mockJobsWatchers.set(id, channel);
+    channel.onmessage?.(currentMockJobs());
+    return id;
   },
-  jobs_unsubscribe: () => null,
+  jobs_unsubscribe: (payload) => {
+    mockJobsWatchers.delete(String(payload.subscriptionId ?? ""));
+    return null;
+  },
+  jobs_placement: (payload) => {
+    const domain = String(payload.domain ?? payload.database ?? "");
+    return {
+      domain,
+      nodePlacement: domain !== "makidrive",
+      forbidden: false,
+    };
+  },
   hq_server_set: (payload) => {
     const typed = String(payload.url ?? "").trim();
     if (typed === "") return hqPublish({ ...hqNone, waitingHere: 0 });
@@ -10677,6 +10770,90 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
     }
+    if (operation === "jobs.submit") {
+      const inp = (payload.input ?? {}) as {
+        target?: { domain?: string };
+        kind?: string;
+        runs_on?: string;
+        input?: { params?: { workflow?: string; version?: string } };
+      };
+      const domainName = inp.target?.domain ?? "neuradrive";
+      const now = Date.now();
+      const jobId = `01JMOCKSUBMIT${now}`;
+      const wfName = inp.input?.params?.workflow;
+      const wfVer = inp.input?.params?.version;
+      const current = currentMockJobs();
+      publishMockJobs({
+        domains: current.domains.map((d) =>
+          d.domain === domainName
+            ? {
+                ...d,
+                jobs: [
+                  {
+                    id: jobId,
+                    kind: inp.kind ?? "workflow.run",
+                    state: "queued",
+                    attempts: 0,
+                    maxAttempts: 3,
+                    runsOn: inp.runs_on ?? "node:workflow",
+                    ranOn: null,
+                    submitter: {
+                      actorId: "ada",
+                      name: "Ada",
+                      client: { clientId: "c-laptop", name: "laptop" },
+                    },
+                    submittedAtMs: now,
+                    updatedAtMs: now,
+                    endedAtMs: null,
+                    cancelRequestedAtMs: null,
+                    result: null,
+                    failure: null,
+                    waiting: "waits for a node with workflow",
+                    cancel: null,
+                    note: null,
+                    canCancel: true,
+                    ...(wfName
+                      ? {
+                          workflow: {
+                            workflowName: wfName,
+                            ...(wfVer ? { version: wfVer } : {}),
+                            state: "queued",
+                            links: [],
+                            proposals: [],
+                          },
+                        }
+                      : {}),
+                  },
+                  ...d.jobs,
+                ],
+              }
+            : d,
+        ),
+      });
+      return { outcome: "accepted", job_id: jobId, sentence: "Submitted." };
+    }
+    if (operation === "jobs.cancel") {
+      const inp = (payload.input ?? {}) as { job_id?: string };
+      const now = Date.now();
+      const current = currentMockJobs();
+      publishMockJobs({
+        domains: current.domains.map((d) => ({
+          ...d,
+          jobs: d.jobs.map((j) =>
+            j.id === inp.job_id
+              ? {
+                  ...j,
+                  state: j.state === "queued" ? "cancelled" : j.state,
+                  cancelRequestedAtMs: now,
+                  cancel: "Cancel requested: it ends at the attempt's next renewal.",
+                  canCancel: false,
+                }
+              : j,
+          ),
+        })),
+      });
+      return { outcome: "accepted", sentence: "Cancel requested." };
+    }
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
@@ -10793,6 +10970,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     console.info("[mock-shell] the companion window opens at", payload);
     const record = {
       threadId: typeof payload.threadId === "string" ? payload.threadId : undefined,
+      environmentId: typeof payload.environmentId === "string" ? payload.environmentId : undefined,
+      workflowRunId: typeof payload.workflowRunId === "string" ? payload.workflowRunId : undefined,
+      workflowQuestionId:
+        typeof payload.workflowQuestionId === "string" ? payload.workflowQuestionId : undefined,
       prompt,
     };
     const holder = window as Window & { __keeperMockCompanionOpens?: (typeof record)[] };

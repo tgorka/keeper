@@ -22,6 +22,10 @@ fn every_operation_has_its_effect() {
         (TRANSCRIPT, Effect::Secret),
         (SEND, Effect::Decide),
         (STOP, Effect::Decide),
+        (WORKFLOWS, Effect::Secret),
+        (WORKFLOW_ANSWER, Effect::Decide),
+        (WORKFLOW_CANCEL, Effect::Decide),
+        (WORKFLOW_START, Effect::Decide),
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
@@ -52,7 +56,20 @@ fn every_operation_has_its_effect() {
 fn the_atlas_list_is_the_five_marked_operations() {
     assert_eq!(
         DETACHED_ATLAS,
-        &[STATUS, THREADS, NEXT, ORGANIZE, SAVE, TRANSCRIPT, SEND, STOP]
+        &[
+            STATUS,
+            THREADS,
+            NEXT,
+            ORGANIZE,
+            SAVE,
+            TRANSCRIPT,
+            SEND,
+            STOP,
+            WORKFLOWS,
+            WORKFLOW_ANSWER,
+            WORKFLOW_CANCEL,
+            WORKFLOW_START,
+        ]
     );
     for id in [WINDOW, WINDOW_SIGN_IN, SETTINGS, CONNECT, DISCONNECT, KEEP] {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
