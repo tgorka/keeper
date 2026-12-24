@@ -226,6 +226,8 @@ describe("what keeper does, on the drives' nodes", () => {
       expect(lines(strip())).toEqual([
         ["Sync", "Up to date"],
         ["Devices", "Processor 34%"],
+        // The rig calls both drives the person's own and sums nothing.
+        ["Tokens", "alpha: Not known; beta: Not known"],
         ["Jobs", "1 job failed"],
         // What was seen is not known in this window, so none is called new.
         ["Notifications", "1 notice"],
