@@ -16,6 +16,7 @@
  */
 import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
 import { accountsStore } from "@/lib/stores/accounts";
@@ -337,12 +338,13 @@ async function checkRecordedPath(
           return { exists: true, nodeId };
         }
       } catch (raw) {
-        if (isCoreError(raw) && (raw.code === "NOT_FOUND" || raw.reason === "not_a_folder")) {
+        if (!(isCoreError(raw) && (raw.code === "NOT_FOUND" || raw.reason === "not_a_folder"))) {
+          logFailure("places.companion.savedList")(raw);
         }
       }
     }
-  } catch {
-    // Drive listing unavailable: treat as not confirmed on disk.
+  } catch (raw) {
+    logFailure("places.companion.savedDrives")(raw);
   }
   return { exists: false, nodeId: null };
 }
