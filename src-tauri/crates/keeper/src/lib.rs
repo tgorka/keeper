@@ -1877,6 +1877,7 @@ pub fn run_with(mode: Mode) {
                 // `WriteScope::route` decides read and write.
                 files_entry_ipc::sync_read_frontmatter,
                 files_entry_ipc::sync_write_frontmatter,
+                promote_ipc::sessions_promote_target,
                 promote_ipc::sessions_promote_panel,
                 promote_ipc::sessions_promote,
                 promote_ipc::sessions_promote_to,

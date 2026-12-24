@@ -22,6 +22,7 @@ import type { OrganizeChange } from "@/lib/ipc/gen/OrganizeChange";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { isIpcError } from "@/lib/panel-kinds";
+import { environmentOfProject } from "@/lib/places/conversation-ref";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** The most rows the operation gives in one page. */
@@ -72,6 +73,25 @@ export const companionStore = createStore<CompanionState>()(() => ({
 
 export function useCompanion<T>(select: (state: CompanionState) => T): T {
   return useStore(companionStore, select);
+}
+
+/**
+ * This device's connected T3 environment id, read from the latest companion page (or its rows'
+ * `project.key` when a fixture omits `environmentId`); `null` when disconnected or unknown.
+ */
+export function companionLocalEnvironment(): string | null {
+  const { status, active, other } = companionStore.getState();
+  if (status?.connected !== true) return null;
+  for (const page of [active, other?.page]) {
+    if (page == null) continue;
+    const direct = page.environmentId?.trim();
+    if (direct) return direct;
+    for (const row of page.rows) {
+      const fromProject = environmentOfProject(row.project);
+      if (fromProject !== null) return fromProject;
+    }
+  }
+  return null;
 }
 
 /** Rises whenever what was read is forgotten: an answer to an older question is then dropped. */
@@ -363,7 +383,7 @@ export function watchCompanion(): () => void {
       if (moved) await readOther();
       if (!follows()) return;
       const turned = active !== null && active.live !== before?.live;
-      if (failed || turned || Date.now() - statusAtMs > STATUS_EVERY_MS) {
+      if (failed || turned || moved || Date.now() - statusAtMs > STATUS_EVERY_MS) {
         await readCompanionStatus();
       }
       if (!follows()) return;

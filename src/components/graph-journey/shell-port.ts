@@ -62,6 +62,50 @@ export interface NodeOpenProps {
   onClose(): void;
 }
 
+/** Where the promotion panel opens for a session folder or a saved conversation inside one (story 2.6). */
+export interface PromoteTarget {
+  rootId: string | null;
+  sessionId: string | null;
+  title: string;
+  sessionPath: string;
+  unavailable: string | null;
+}
+
+export interface PromotePanelProps {
+  rootId: string;
+  sessionId: string;
+}
+
+/** Desktop main-window bridge for the session promotion panel (story 2.6). */
+export interface JourneyPromoteShell {
+  target(
+    domain: string,
+    drive: string,
+    path: string,
+    allowInside?: boolean,
+  ): Promise<PromoteTarget | null>;
+  panel(): Promise<ComponentType<PromotePanelProps>>;
+}
+
+export interface ConversationChatProps {
+  threadId: string;
+  title?: string;
+  onOpenInCompanion?: (threadId: string) => void | Promise<void>;
+  className?: string;
+}
+
+/** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17). */
+export interface JourneyConversationShell {
+  /** This device's connected T3 environment id; `null` while disconnected or unknown. */
+  localEnvironment(): string | null;
+  /** Whether keeper's own chat view can talk to local T3 right now. */
+  canChat(): boolean;
+  /** Open a local or linked conversation in T3's window (`companion_open`). */
+  openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
+  chat?(): Promise<ComponentType<ConversationChatProps>>;
+}
+
 /**
  * What the river bar's commands need from the shell (epic-commands, CV/AD-6):
  * opening Nixi as a draft (never sent by itself; INV-2) and preparing a module's
@@ -134,4 +178,8 @@ export interface JourneyShell {
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
   /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
   commands?: JourneyCommandsShell;
+  /** Promotion panel door on session folders and saved conversations inside them (main window only). */
+  promote?: JourneyPromoteShell;
+  /** Conversation opener from a saved conversation's node (desktop / detached shell). */
+  conversation?: JourneyConversationShell;
 }

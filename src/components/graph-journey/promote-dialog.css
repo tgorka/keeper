@@ -1,0 +1,28 @@
+.journey-promote-dialog {
+  width: min(44rem, calc(100vw - 2rem));
+  max-height: min(85vh, 52rem);
+  display: flex;
+  flex-direction: column;
+}
+
+.journey-promote-body {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.journey-chat-dialog {
+  width: min(44rem, calc(100vw - 2rem));
+  height: min(82vh, 48rem);
+  display: flex;
+  flex-direction: column;
+}
+
+.journey-chat-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  padding: 0;
+}

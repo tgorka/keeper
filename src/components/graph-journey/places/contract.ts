@@ -135,6 +135,8 @@ export interface PlaceAct {
   main?: boolean;
   /** Why it cannot be done now, as one sentence; the control is drawn disabled with it. */
   off?: string | null;
+  /** Optional map target this act navigates to (e.g. a saved conversation's node on the map). */
+  target?: PlaceTarget;
   /** Do it. A sentence is a refusal to show; nothing is success. */
   run(): Promise<string | null | undefined> | string | null | undefined;
 }

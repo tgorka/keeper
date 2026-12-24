@@ -181,10 +181,13 @@ import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
   BUNDLE_DIALOG,
+  CONVERSATION_CHAT_DIALOG,
   came,
   FEATURE_STONE,
   LEAVE_OUT,
+  NODE_COMPANION_ENTRIES,
   openerOf,
+  PROMOTE_DIALOG,
   RELATION_NOTE,
   RIVER_MENU,
   RULES_DIALOG,
@@ -1506,7 +1509,11 @@ export default function RiverView({
         ? RULES_DIALOG
         : actionDialog?.kind === "export"
           ? BUNDLE_DIALOG
-          : ACTION_DIALOG;
+          : actionDialog?.kind === "promote"
+            ? PROMOTE_DIALOG
+            : actionDialog?.kind === "chat"
+              ? CONVERSATION_CHAT_DIALOG
+              : ACTION_DIALOG;
   const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
@@ -3588,10 +3595,36 @@ export default function RiverView({
     const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
     return (await TOPIC_ENTRIES.get()?.(asking, places, node, ask)) ?? [];
   };
+  /** Saved conversation & session promotion entries (story 2.6), loaded lazily for a menu. */
+  const companionNodeOf = async (
+    node: GraphRiverNodeVm,
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    if (shell?.conversation === undefined && shell?.promote === undefined) return [];
+    await NODE_COMPANION_ENTRIES.load();
+    const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+    return (
+      (await NODE_COMPANION_ENTRIES.get()?.(
+        asking,
+        places,
+        node,
+        shell?.conversation,
+        shell?.promote,
+        {
+          openChat: (req) => setActionDialog({ kind: "chat", ...req }),
+          openPromote: (req) => setActionDialog({ kind: "promote", ...req }),
+          refuse: setRefusal,
+        },
+      )) ?? []
+    );
+  };
   const topicEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
     kind: "later",
     id: "topics",
-    load: () => topicsOf(node),
+    load: async () => {
+      const all = await Promise.allSettled([companionNodeOf(node), topicsOf(node)]);
+      return all.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
+    },
   });
   /** Opened for `only`, the drive the inspector shows, or for each drive that has the place. */
   const writeRules = (node: GraphRiverNodeVm, only?: Place) => {
@@ -3748,6 +3781,7 @@ export default function RiverView({
       await VARIANT_ENTRIES.load().catch(logRiverFailure);
       const asking = VARIANT_ENTRIES.get()?.askingOnce(client) ?? client;
       const all = await Promise.allSettled([
+        companionNodeOf(node, asking),
         variantsOf(node, path, undefined, asking),
         topicsOf(node, asking),
       ]);
@@ -4447,6 +4481,11 @@ export default function RiverView({
                     inspectedAt !== null &&
                     change("delete", { ...node, id: inspected ?? node.id }, [inspectedAt])
                   }
+                  conversation={shell?.conversation}
+                  promote={shell?.promote}
+                  onOpenChat={(req) => setActionDialog({ kind: "chat", ...req })}
+                  onOpenPromote={(req) => setActionDialog({ kind: "promote", ...req })}
+                  onRefuse={setRefusal}
                   agentResolver={agentResolver}
                 />
               )}
@@ -4473,6 +4512,8 @@ export default function RiverView({
             filesShell={shell?.files}
             leftOut={shell?.leftOut}
             pickFolder={shell?.pickFolder}
+            promote={shell?.promote}
+            conversation={shell?.conversation}
             onClose={() => setActionDialog(null)}
             onComplete={(outcome) => {
               if (outcome.kind === "added") {

@@ -313,9 +313,13 @@ async fn changed_in<T>(said: &mut watch::Receiver<T>) {
     }
 }
 
-/// A row's link changed; or so many notices came that one may have been missed.
+/// A row's link or history consent changed; or so many notices came that one
+/// may have been missed.
 fn heard(companion: &Companion, notice: &Notice) {
-    if matches!(notice, Notice::Saved { .. } | Notice::Listed) {
+    if matches!(
+        notice,
+        Notice::Saved { .. } | Notice::HistoryChanged | Notice::Listed
+    ) {
         companion.notices().moved();
     }
 }
