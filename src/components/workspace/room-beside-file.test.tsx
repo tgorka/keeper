@@ -414,6 +414,8 @@ describe("Story 6.7 — A room stands beside a file (C6-REQ-16, C6-REQ-17)", () 
       name: "Room title",
     }) as HTMLInputElement;
     expect(titleInput.value).toContain(FILE_NAME);
+    expect(form).toHaveTextContent("Everybody in the room sees its title");
+    expect(form).toHaveTextContent(/who may read this file/);
 
     // Proposed people from the domain's directory are unpressed (none invited without a press).
     const anaBtn = within(form).getByRole("button", { name: /^Ana$/ });
@@ -436,6 +438,41 @@ describe("Story 6.7 — A room stands beside a file (C6-REQ-16, C6-REQ-17)", () 
       entry_id: FILE_ENTRY_ID,
       invite: ["ben"],
     });
+  });
+
+  it("says so when it does not know who may read the file", async () => {
+    const standin = makeStandin();
+    const { fallback } = makeCompanionFallback();
+    const client = standin.clientFor("clara", fallback);
+    const call = client.call.bind(client) as (
+      operation: string,
+      input: unknown,
+    ) => Promise<unknown>;
+    resetCoreClientForTest({
+      ...client,
+      call: ((operation: string, input: unknown) =>
+        operation === "accounts.domains"
+          ? Promise.reject(new Error("not here"))
+          : call(operation, input)) as typeof client.call,
+      watch: client.watch.bind(client),
+      describe: client.describe.bind(client),
+    });
+    render(
+      <OpenFileWorkspace
+        label={FILE_NAME}
+        fileLink={FILE_LINK}
+        domain={TARGET}
+        entryId={FILE_ENTRY_ID}
+        initialSide="rooms"
+      >
+        {() => <div>Plan body for Clara</div>}
+      </OpenFileWorkspace>,
+    );
+    const empty = await screen.findByTestId("file-rooms-empty");
+    fireEvent.click(within(empty).getByRole("button", { name: /start a room/i }));
+    const form = await screen.findByTestId("create-room-form");
+    expect(form).toHaveTextContent("Keeper does not know who of them may read this file");
+    expect(form).not.toHaveTextContent("who may read this file Choose");
   });
 
   it("C6-REQ-17: Ask privately opens the person's own chat with nothing of the room carried over, and only carries a passage or file link on explicit press", async () => {

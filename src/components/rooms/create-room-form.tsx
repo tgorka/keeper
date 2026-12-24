@@ -29,6 +29,8 @@ export interface CreateRoomFormProps {
   initialTitle?: string;
   /** Optional directory people known to read this file (never pre-selected). */
   proposedReaders?: readonly RoomActor[];
+  /** Whether keeper knows that `proposedReaders` may read the file, or only that they are here. */
+  readersKnown?: boolean;
   /** Optional cancel handler when embedded in a docked file workspace. */
   onCancel?: () => void;
   /** Called once the room is created (locally or confirmed). */
@@ -43,6 +45,7 @@ export function CreateRoomForm({
   fileName = null,
   initialTitle,
   proposedReaders,
+  readersKnown = false,
   onCancel,
   onCreated,
   className,
@@ -132,7 +135,7 @@ export function CreateRoomForm({
 
   const inviteable = actors.filter((a) => a.actorId !== selfActorId);
   const proposedPeople: readonly RoomActor[] =
-    proposedReaders && proposedReaders.length > 0
+    proposedReaders !== undefined
       ? proposedReaders.filter((a) => a.actorId !== selfActorId)
       : inviteable.filter((a) => a.kind === "person");
   const inviteableAgents = inviteable.filter((a) => a.kind === "agent");
@@ -159,6 +162,11 @@ export function CreateRoomForm({
             Linked to file: <strong className="font-medium text-foreground">{fileName}</strong>
           </span>
         </div>
+      )}
+      {forFile && (
+        <p className="text-meta text-muted-foreground">
+          Everybody in the room sees its title, also who may not read the file.
+        </p>
       )}
 
       {domains.length > 1 && (
@@ -196,10 +204,14 @@ export function CreateRoomForm({
           {proposedPeople.length > 0 && (
             <fieldset className="space-y-1.5">
               <legend className="font-medium text-xs">
-                People in {target.domain} who may read this file
+                {readersKnown
+                  ? `People in ${target.domain} who may read this file`
+                  : `People in ${target.domain}`}
               </legend>
               <p className="text-meta text-muted-foreground">
-                Choose who to invite. Nobody is invited unless you select them.
+                {readersKnown
+                  ? "Choose who to invite. Nobody is invited unless you select them."
+                  : "Keeper does not know who of them may read this file. Nobody is invited unless you select them."}
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {proposedPeople.map((actor) => {

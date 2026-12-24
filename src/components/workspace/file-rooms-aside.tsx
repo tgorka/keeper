@@ -266,12 +266,21 @@ export const FileRoomsAside = forwardRef<FileRoomsAsideHandle, FileRoomsAsidePro
       };
     }, [fKey, loadRooms]);
 
-    const proposedReaders = useMemo(() => {
-      const people = actors.filter((a) => a.kind === "person" && a.actorId !== selfActorId);
-      if (domainMemberIds === null || domainMemberIds.size === 0) return people;
-      const inDomain = people.filter((p) => domainMemberIds.has(p.actorId));
-      return inDomain.length > 0 ? inDomain : people;
-    }, [actors, selfActorId, domainMemberIds]);
+    // Who holds a role in the domain reads its drives. Without that list keeper proposes the
+    // directory's people, and says that it does not know who of them may read the file.
+    const readersKnown = domainMemberIds !== null && domainMemberIds.size > 0;
+    const proposedReaders = useMemo(
+      () =>
+        actors.filter(
+          (a) =>
+            a.kind === "person" &&
+            a.actorId !== selfActorId &&
+            (domainMemberIds === null ||
+              domainMemberIds.size === 0 ||
+              domainMemberIds.has(a.actorId)),
+        ),
+      [actors, selfActorId, domainMemberIds],
+    );
 
     const handleSelectRoom = useCallback(
       (roomId: string) => {
@@ -364,6 +373,7 @@ export const FileRoomsAside = forwardRef<FileRoomsAsideHandle, FileRoomsAsidePro
             fileName={fileName}
             initialTitle={fileName ?? undefined}
             proposedReaders={proposedReaders}
+            readersKnown={readersKnown}
             onCancel={() => {
               if (activeRoomId && rooms.some((r) => r.id === activeRoomId)) {
                 setMode("room");
