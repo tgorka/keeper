@@ -28,6 +28,7 @@ KEEPER_CATALOGUE_MANIFEST, KEEPER_CATALOGUE_ROLES, KEEPER_CATALOGUE_PENDING and
 KEEPER_CATALOGUE_SNAPSHOT select fixtures (scripts/check-catalogue-coverage-test.py). A failed
 cargo command never prints 'passed'.
 """
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -60,27 +61,27 @@ def cargo(*args):
     return result.stdout
 
 
-def code(path):
-    """`path`'s source with its comments dropped and its literals kept."""
-    return TOKENS.sub(lambda m: " " if m.group(0)[0] == "/" else m.group(0),
-                      path.read_text(encoding="utf-8"))
-
-
-def sources(package):
+def sources(package, needle=None):
     src = Path(package["manifest_path"]).parent / "src"
-    return [code(path) for path in sorted(src.rglob("*.rs"))]
+    out = []
+    for path in sorted(src.rglob("*.rs")):
+        raw = path.read_text(encoding="utf-8")
+        if needle is not None and needle not in raw:
+            continue
+        out.append(TOKENS.sub(lambda m: " " if m.group(0)[0] == "/" else m.group(0), raw))
+    return out
 
 
 def declares_operations(package):
-    return any(OPERATIONS.search(text) for text in sources(package))
+    return any(OPERATIONS.search(text) for text in sources(package, "OperationSpec"))
 
 
 def exposes_operations(package):
-    return any(EXPOSED.search(text) for text in sources(package))
+    return any(EXPOSED.search(text) for text in sources(package, "OperationSpec"))
 
 
 def module_of(package):
-    return next((m.group(1) for text in sources(package) if (m := MODULE.search(text))), None)
+    return next((m.group(1) for text in sources(package, "MODULE") if (m := MODULE.search(text))), None)
 
 
 def runtime_edge(package):
@@ -99,7 +100,101 @@ def runtime_edge(package):
     return "catalogue"
 
 
-def lean(name):
+def default_reachable_names(root_id, pkgs_by_id, nodes_by_id):
+    """Conservative superset of crates reachable from `root_id` with default features
+    over normal and build dependencies across all targets."""
+    active_pkgs = {root_id}
+    active_feats = {root_id: set()}
+    queue_feats = deque()
+    resolved_deps_cache = {}
+    activated_deps = {}
+    pending_weak = {}
+
+    def enable_feat(pid, feat):
+        seen = active_feats.setdefault(pid, set())
+        if feat not in seen:
+            seen.add(feat)
+            queue_feats.append((pid, feat))
+
+    def get_resolved_deps(pid):
+        if pid not in resolved_deps_cache:
+            node = nodes_by_id.get(pid, {})
+            by_name = {}
+            for dep in node.get("deps", ()):
+                if any(dk.get("kind") in (None, "build") for dk in dep.get("dep_kinds", ())):
+                    dep_pkg_id = dep["pkg"]
+                    dep_pkg_name = pkgs_by_id[dep_pkg_id]["name"]
+                    by_name.setdefault(dep_pkg_name, []).append(dep_pkg_id)
+            resolved_deps_cache[pid] = by_name
+        return resolved_deps_cache[pid]
+
+    def activate_dep(pid, dep):
+        dep_key = dep.get("rename") or dep["name"]
+        activated_deps.setdefault(pid, set()).add(dep_key)
+        for tid in get_resolved_deps(pid).get(dep["name"], ()):
+            if tid not in active_pkgs:
+                active_pkgs.add(tid)
+                activate_pkg(tid)
+            if dep.get("uses_default_features", True) and "default" in pkgs_by_id[tid].get("features", {}):
+                enable_feat(tid, "default")
+            for feat in dep.get("features", ()):
+                enable_feat(tid, feat)
+            for weak_feat in pending_weak.get((pid, dep_key), ()):
+                enable_feat(tid, weak_feat)
+
+    def activate_pkg(pid):
+        for dep in pkgs_by_id[pid].get("dependencies", ()):
+            if dep.get("kind") in (None, "build") and not dep.get("optional", False):
+                activate_dep(pid, dep)
+
+    activate_pkg(root_id)
+    if "default" in pkgs_by_id[root_id].get("features", {}):
+        enable_feat(root_id, "default")
+
+    while queue_feats:
+        pid, feat = queue_feats.popleft()
+        pkg = pkgs_by_id[pid]
+        feats_map = pkg.get("features", {})
+        deps_by_key = {}
+        for dep in pkg.get("dependencies", ()):
+            if dep.get("kind") in (None, "build"):
+                key = dep.get("rename") or dep["name"]
+                deps_by_key.setdefault(key, []).append(dep)
+        for item in feats_map.get(feat, ()):
+            if item.startswith("dep:"):
+                for dep in deps_by_key.get(item[4:], ()):
+                    activate_dep(pid, dep)
+            elif "/" in item:
+                left, right = item.split("/", 1)
+                weak = left.endswith("?")
+                key = left[:-1] if weak else left
+                if weak:
+                    pending_weak.setdefault((pid, key), set()).add(right)
+                    if key in activated_deps.get(pid, set()):
+                        for dep in deps_by_key.get(key, ()):
+                            for tid in get_resolved_deps(pid).get(dep["name"], ()):
+                                enable_feat(tid, right)
+                else:
+                    if key in feats_map:
+                        enable_feat(pid, key)
+                    for dep in deps_by_key.get(key, ()):
+                        activate_dep(pid, dep)
+                        for tid in get_resolved_deps(pid).get(dep["name"], ()):
+                            enable_feat(tid, right)
+            else:
+                if item in feats_map:
+                    enable_feat(pid, item)
+                if item in deps_by_key:
+                    for dep in deps_by_key[item]:
+                        activate_dep(pid, dep)
+
+    return {pkgs_by_id[pid]["name"] for pid in active_pkgs}
+
+
+def lean(name, pkg_id, pkgs_by_id, nodes_by_id):
+    # Fast superset check from single-pass `cargo metadata`; confirm any hit with `cargo tree`.
+    if not default_reachable_names(pkg_id, pkgs_by_id, nodes_by_id).intersection(LEAN_FORBIDDEN):
+        return []
     out = cargo("tree", "-p", name, "-e", "normal,build", "--prefix", "none")
     found = {m.group(1) for line in out.splitlines()
              if (m := re.match(r"^(\S+) v\S+", line))}
@@ -108,7 +203,9 @@ def lean(name):
 
 roles = json.loads(ROLES.read_text())
 pending = tomllib.loads(PENDING.read_text()) if PENDING.exists() else {}
-metadata = json.loads(cargo("metadata", "--no-deps", "--format-version", "1"))
+metadata = json.loads(cargo("metadata", "--format-version", "1"))
+pkgs_by_id = {p["id"]: p for p in metadata["packages"]}
+nodes_by_id = {n["id"]: n for n in metadata["resolve"]["nodes"]}
 member_ids = set(metadata["workspace_members"])
 packages = {p["name"]: p for p in metadata["packages"] if p["id"] in member_ids}
 contracts = sorted(n for n in packages if roles.get(n) == "contract" and n != RUNTIME_API)
@@ -165,7 +262,7 @@ for name in contracts:
 
 for name in contracts:
     if runtime_edge(packages[name]) != "always":
-        if leaked := lean(name):
+        if leaked := lean(name, packages[name]["id"], pkgs_by_id, nodes_by_id):
             errors.append(f"{name}: its default features resolve {', '.join(leaked)} (DR-14)")
 
 if errors:

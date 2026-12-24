@@ -88,8 +88,10 @@ futures-core = "0.3"
 # Async runtime + observability
 # `fs` was added for the folder-sync phase: the LFS transfer path streams
 # multi-GB objects off disk inside an async body, and `std::fs` there would
-# block the reactor for every chunk (AD-46, NFR-23).
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "fs"] }
+# block the reactor for every chunk (AD-46, NFR-23). `net`, `io-std`, and
+# `signal` are unified here so workspace crates share one tokio feature set
+# across `-p` selections instead of triggering duplicate rebuilds.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "fs", "net", "io-std", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
@@ -259,7 +261,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
 # syncular-client >= 0.58 requires it (story 115.6), and matrix-sdk-sqlite 0.20
 # does; 0.21 is on 0.43, so the two move together or not at all.
 ulid = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 # The agents' database (AD-418, AD-421): the person's own syncular server, one
 # local replica per database the device's token opens. Consumed by keeper-replica
 # and by keeper-core's and keeper-graph's tests only, behind keeper-ports. Apache-2.0; its `native-transport`
@@ -504,6 +506,12 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = [
 # (`num-complex`, `num-integer`, `num-traits`, `primal-check`, `strength_reduce`,
 # `transpose`) are MIT OR Apache-2.0 — on deny.toml's allow-list.
 rustfft = "6.4"
+
+# `debug = 0` cuts dev/test link I/O and disk usage and keeps dev/test/clippy
+# profile hashes unified (`[profile.test]` inherits `debug = 0` from `dev`).
+# Set `CARGO_PROFILE_DEV_DEBUG=2` when attaching a debugger.
+[profile.dev]
+debug = 0
 
 # The graph worker (`keeper-graph-query`) is built with this profile only:
 # `cargo build --profile graph-worker -p keeper-graph-query --bins`, output in

@@ -20,7 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(_) => "pub const LEDGER: Option<&str> = None;\n".to_owned(),
     };
-    std::fs::write(out, body)?;
+    if std::fs::read_to_string(&out).ok().as_deref() != Some(body.as_str()) {
+        std::fs::write(&out, &body)?;
+    }
     emit_build_sha()?;
     Ok(())
 }
@@ -33,12 +35,19 @@ fn emit_build_sha() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build_identity.rs");
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let stamp = manifest_dir.join("../keeper/build-sha.txt");
-    println!("cargo:rerun-if-changed={}", stamp.display());
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    if is_release || stamp.exists() {
+        println!("cargo:rerun-if-changed={}", stamp.display());
+    }
     let root = manifest_dir.join("../../..");
     // `-e`, not a directory test: in a worktree `.git` is a file. Without
     // a `.git` of its own the tree is a copy (an rsync, a tarball), and a
     // probe would answer for whatever repository it sits inside.
-    let probed = if root.join(".git").exists() {
+    let dot_git = root.join(".git");
+    let probed = if dot_git.exists() {
+        if dot_git.is_file() {
+            println!("cargo:rerun-if-changed={}", dot_git.display());
+        }
         probe_git(&manifest_dir, &root)
     } else {
         None
@@ -79,11 +88,42 @@ fn probe_git(manifest_dir: &Path, root: &Path) -> Option<String> {
     }
     if let Some(git_dir) = git(manifest_dir, &["rev-parse", "--absolute-git-dir"]) {
         let git_dir = PathBuf::from(git_dir);
-        println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            git_dir.join("logs/HEAD").display()
-        );
+        for rel in ["HEAD", "logs/HEAD"] {
+            let path = git_dir.join(rel);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+        if let Some(head_ref) = git(manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
+            if let Some(ref_path) = git(
+                manifest_dir,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    &head_ref,
+                ],
+            ) {
+                let path = PathBuf::from(ref_path);
+                if path.exists() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
+        }
+        if let Some(packed) = git(
+            manifest_dir,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "packed-refs",
+            ],
+        ) {
+            let path = PathBuf::from(packed);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
     }
     let sha = git(manifest_dir, &["rev-parse", "--short=12", "HEAD"]).filter(|s| !s.is_empty())?;
     let dirty = git(

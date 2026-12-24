@@ -30,10 +30,12 @@
 //! `.git` that has since moved on unless the two disagree, in which case the
 //! moving one is right and the build says so.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    validate_public_observability_config();
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    validate_public_observability_config(is_release);
     // A FILE beside this script, not only an environment variable: the iOS
     // build reaches `cargo` through an Xcode build phase dispatched into a GUI
     // login session, and an export that survives every hop of that is not
@@ -41,9 +43,16 @@ fn main() {
     // `KEEPER_BUILD_SHA` exported into the payload, the macOS build took it and
     // the iOS bundle still carried the stale probe. A file in the rsynced tree
     // is immune to env plumbing, and `rerun-if-changed` below makes a new sha
-    // rebuild this script's output.
-    println!("cargo:rerun-if-changed=build-sha.txt");
+    // rebuild this script's output. Only watch missing optional stamp files in
+    // release builds so dev/test builds do not treat a nonexistent file as
+    // permanently dirty (debug callers that create stamp files on an existing
+    // unstamped target dir also set KEEPER_BUILD_SHA / KEEPER_STAMP_TIME=1).
+    if is_release || Path::new("build-sha.txt").exists() {
+        println!("cargo:rerun-if-changed=build-sha.txt");
+    }
     println!("cargo:rerun-if-env-changed=KEEPER_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=KEEPER_STAMP_TIME");
+    println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
     let (sha, source) = build_sha();
     // The binary says WHERE its sha came from, and the build says so too. A
     // stamp file is believed over `git` by design, which means a stale stamp
@@ -55,13 +64,20 @@ fn main() {
     println!("cargo:warning=keeper build sha {sha} from {source}");
     println!("cargo:rustc-env=KEEPER_BUILD_SHA={sha}");
     println!("cargo:rustc-env=KEEPER_BUILD_SHA_SOURCE={source}");
-    println!(
-        "cargo:rustc-env=KEEPER_BUILD_TIME={}",
+    // Unstamped dev/test builds emit a deterministic timestamp ("0") so the
+    // build script does not invalidate downstream compilation on every run.
+    let build_time = if is_release
+        || matches!(source, "file" | "env")
+        || std::env::var("KEEPER_STAMP_TIME").as_deref() == Ok("1")
+    {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
-    );
+    } else {
+        0
+    };
+    println!("cargo:rustc-env=KEEPER_BUILD_TIME={build_time}");
     // On iOS the crate is linked into the app as a staticlib, and the four
     // `keeper_island_*` symbols `voice_island.rs` calls are defined by the
     // app target's Swift (`gen/apple/Sources/keeper/KeeperIsland.swift`), so
@@ -88,8 +104,49 @@ fn main() {
     // changes on a checkout or a branch switch; a plain commit on the SAME
     // branch leaves it untouched and moves only the ref it points at, which
     // is why the reflog is watched too — every commit appends a line there.
-    println!("cargo:rerun-if-changed=../../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../../.git/logs/HEAD");
+    // Resolve the actual git dir so worktrees (where `../../../.git` is a file)
+    // watch existing paths rather than nonexistent `../../../.git/HEAD`.
+    let dot_git = Path::new("../../../.git");
+    if dot_git.exists() {
+        if dot_git.is_file() {
+            println!("cargo:rerun-if-changed=../../../.git");
+        }
+        if let Some(git_dir) = git(&["rev-parse", "--absolute-git-dir"]) {
+            let git_dir = PathBuf::from(git_dir);
+            for rel in ["HEAD", "logs/HEAD"] {
+                let path = git_dir.join(rel);
+                if path.exists() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
+            // Also watch the active branch ref and packed-refs so commits on the
+            // same branch invalidate the sha even when reflogs are disabled.
+            if let Some(head_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
+                if let Some(ref_path) = git(&[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    &head_ref,
+                ]) {
+                    let path = PathBuf::from(ref_path);
+                    if path.exists() {
+                        println!("cargo:rerun-if-changed={}", path.display());
+                    }
+                }
+            }
+            if let Some(packed) = git(&[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "packed-refs",
+            ]) {
+                let path = PathBuf::from(packed);
+                if path.exists() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
+        }
+    }
     println!("cargo:rerun-if-changed=build.rs");
     tauri_build::build()
 }
@@ -174,17 +231,18 @@ fn build_sha() -> (String, &'static str) {
     }
 }
 
+fn git(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
 /// What `git` says about the tree this script runs in: the short head, with
 /// `-dirty` when tracked files differ from it. `None` when it cannot say.
 fn probe_git() -> Option<String> {
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
     let sha = git(&["rev-parse", "--short=12", "HEAD"]).filter(|sha| !sha.is_empty())?;
     // Dirty is worth knowing: a build from a modified tree is not the commit it
     // names, and a log that claimed it was would send the next person to the
@@ -205,10 +263,12 @@ fn probe_git() -> Option<String> {
 /// script phase nor a long-lived Gradle daemon reliably passes an export
 /// through. A pair read from the file is handed to `option_env!` as
 /// `rustc-env`.
-fn validate_public_observability_config() {
+fn validate_public_observability_config(is_release: bool) {
     println!("cargo:rerun-if-env-changed=KEEPER_POSTHOG_HOST");
     println!("cargo:rerun-if-env-changed=KEEPER_POSTHOG_PROJECT_TOKEN");
-    println!("cargo:rerun-if-changed=posthog-client.env");
+    if is_release || Path::new("posthog-client.env").exists() {
+        println!("cargo:rerun-if-changed=posthog-client.env");
+    }
     let host = std::env::var("KEEPER_POSTHOG_HOST");
     let token = std::env::var("KEEPER_POSTHOG_PROJECT_TOKEN");
     if matches!(&host, Err(std::env::VarError::NotPresent))
