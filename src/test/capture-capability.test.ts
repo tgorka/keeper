@@ -83,6 +83,11 @@ const LIB_RS = readFileSync(
   "utf8",
 );
 
+const NOTES_COMMANDS_RS = readFileSync(
+  resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/commands/notes.rs"),
+  "utf8",
+);
+
 /**
  * One Rust function's body out of a shell-crate source, so an assertion about
  * WHERE a call sits cannot be satisfied by the same call somewhere else.
@@ -237,7 +242,7 @@ describe("the quick-capture capability", () => {
     // alone; the window plugin's take the label of any window.
     for (const command of ["notes_capture_hide", "notes_capture_close"]) {
       expect(CLIENT_TS).toContain(`"${command}"`);
-      expect(LIB_RS).toContain(`::${command},`);
+      expect(NOTES_COMMANDS_RS).toContain(`::${command},`);
     }
   });
 

@@ -14,7 +14,7 @@
  *
  * And the window is created by Rust on demand, never declared statically.
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -28,6 +28,11 @@ const JOURNEY_WINDOW_RS = file("src-tauri/crates/keeper/src/journey_window.rs");
 const CORE_IPC_RS = file("src-tauri/crates/keeper/src/core_ipc.rs");
 const LINK_IPC_RS = file("src-tauri/crates/keeper/src/link_ipc.rs");
 const LIB_RS = file("src-tauri/crates/keeper/src/lib.rs");
+const COMMANDS_RS = readdirSync(resolve(ROOT, "src-tauri/crates/keeper/src/commands"))
+  .filter((name) => name.endsWith(".rs") && name !== "mod.rs")
+  .sort()
+  .map((name) => file(`src-tauri/crates/keeper/src/commands/${name}`))
+  .join("\n");
 const FILES_READONLY_RS = file("src-tauri/crates/keeper/src/files_readonly_ipc.rs");
 const CLIENT_TS = file("src/lib/ipc/client.ts");
 const VITE_CONFIG = file("vite.config.ts");
@@ -99,7 +104,7 @@ describe("the detached journey window", () => {
 
   it("passes every invoke through the window gate before its command runs", () => {
     expect(LIB_RS.match(/\.invoke_handler\(/g)).toHaveLength(1);
-    expect(LIB_RS).toContain(".invoke_handler(window_gate::gated(tauri::generate_handler![");
+    expect(LIB_RS).toContain(".invoke_handler(window_gate::gated(commands::dispatch))");
   });
 
   it("has its commands registered and invoked under one spelling", () => {
@@ -110,7 +115,7 @@ describe("the detached journey window", () => {
       "journey_places_watch",
       "files_readonly_text",
     ]) {
-      expect(LIB_RS).toMatch(new RegExp(`::${command},`));
+      expect(COMMANDS_RS).toMatch(new RegExp(`::${command},`));
       expect(CLIENT_TS).toContain(`"${command}"`);
     }
   });
