@@ -9,6 +9,7 @@
  *   says of itself). In a drive with an `inbox` a file waits there, tied to the place it was made on
  *   (graph-modules E04), unless it is put there now; a folder never waits;
  * - Rename: the drive entry, its extension kept, then the node's title;
+ * - Add a web page: a node alone, which stands for its address (D-83); no drive has a part in it;
  * - Delete: the entry (desktop `keeper_files::organise` deletes a folder with everything in it),
  *   then `archive_tree` (the node and what only it holds).
  * A drive step that landed is never reported as failed: what the map could not take is said as a
@@ -27,7 +28,7 @@ import type {
 import { directoryEntry, inboxOf, liesIn } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
 import type { JourneyFilesShell } from "./shell-port";
-import { verdictOf } from "./use-inspector";
+import { PROPOSED_SENTENCE, verdictOf } from "./use-inspector";
 
 const logDriveAction = logFailure("journey.driveActions");
 
@@ -395,6 +396,22 @@ export async function resolveNodeDriveTarget(
   return { view, driveTarget: null };
 }
 
+/**
+ * What the document of `nodeId` says of itself, onto its node, after its text became another: `null`
+ * once the map holds it, else why not.
+ */
+export async function describeAnew(
+  client: CoreClient,
+  domain: DomainVm,
+  { nodeId, before }: SavedDocument,
+  text: string,
+): Promise<string | null> {
+  const target = { server: domain.server, domain: domain.domain };
+  const edit: GraphEditVm = { kind: "sync_document", node_id: nodeId, before, text };
+  const refused = await graphStep(client, target, edit);
+  return refused === null ? null : `The map could not take its new details: ${refused}`;
+}
+
 /** Save UTF-8 text into an existing drive file entry, then its details onto its node. */
 export async function saveFileText(
   client: CoreClient,
@@ -462,23 +479,13 @@ export async function saveFileText(
           : "Saved.";
   const savedEntryId = stringField(answer, "entry_id") ?? entryId;
   // What the document now says of itself; a proposal says nothing until it is accepted.
-  const refused =
+  const notice =
     document === undefined || outcome === "proposed"
       ? null
-      : await graphStep(client, target, {
-          kind: "sync_document",
-          node_id: document.nodeId,
-          before: document.before,
-          text,
-        });
-  return refused === null
+      : await describeAnew(client, domain, document, text);
+  return notice === null
     ? { outcome, sentence, entryId: savedEntryId }
-    : {
-        outcome,
-        sentence,
-        entryId: savedEntryId,
-        notice: `The map could not take its new details: ${refused}`,
-      };
+    : { outcome, sentence, entryId: savedEntryId, notice };
 }
 
 /**
@@ -644,6 +651,52 @@ function placedFor<P extends { notice?: string }>(placed: P, meantFor: string | 
   return { ...placed, notice: `${placed.notice} In the inbox it stands without its place then.` };
 }
 
+/** A web page put on a place, and what the person is told of it. */
+export interface AddedPage {
+  /** The node that stands for it: made now, or standing there before. A proposal has none yet. */
+  nodeId: string | null;
+  /** The place had this address already: nothing was made. */
+  stood: boolean;
+  sentence: string;
+}
+
+/**
+ * Add the web page at `address` to the place `placeId` (D-83): one node, which the place holds. What an
+ * address may be, and whether the place has it already, is Rust's to say (`source_edits.rs`). The page is
+ * not asked for anything.
+ */
+export async function addWebPage(
+  client: CoreClient,
+  domain: DomainVm,
+  placeId: string,
+  address: string,
+  title: string,
+): Promise<AddedPage> {
+  const answer: unknown = await client.call("graph.edit", {
+    target: { server: domain.server, domain: domain.domain },
+    edit: {
+      kind: "connect",
+      node_id: placeId,
+      relation: "contains",
+      outgoing: true,
+      target: { kind: "new", node_kind: "Resource", title, address },
+    },
+  });
+  const nodeId = stringField(answer, "created_node");
+  const sentence = stringField(answer, "sentence") ?? "";
+  if (isRecord(answer) && answer.ok === true && answer.kept === false) {
+    return { nodeId, stood: true, sentence };
+  }
+  const verdict = verdictOf(answer);
+  if (verdict.kind === "refused") {
+    throw new Error(verdict.sentence || "keeper could not add this page.");
+  }
+  if (verdict.kind === "proposed") {
+    return { nodeId: null, stood: false, sentence: `${PROPOSED_SENTENCE}.` };
+  }
+  return { nodeId, stood: false, sentence };
+}
+
 /** The files added, and those that were not, each with why. */
 export interface AddedFiles {
   items: CreatedItem[];
@@ -757,7 +810,11 @@ export async function renameJourneyNode(
   rawName: string,
   shell?: JourneyFilesShell,
 ): Promise<RenamedItem> {
-  const typed = normalizeSingleName(rawName);
+  // What stands for something outside keeper has a title and no name of a file: any text will do.
+  const typed =
+    node.source !== undefined && rawName.trim() !== ""
+      ? rawName.trim()
+      : normalizeSingleName(rawName);
   const target = { server: domain.server, domain: domain.domain };
   const { view, driveTarget } = await resolveNodeDriveTarget(client, domain, node.id, false);
 

@@ -59,6 +59,8 @@ pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
 #[path = "notes.rs"]
 pub(crate) mod notes;
+#[path = "source_edits.rs"]
+pub(crate) mod source_edits;
 #[path = "topic_edits.rs"]
 mod topic_edits;
 pub use topic_edits::PLAIN_TAG;
@@ -1357,10 +1359,11 @@ pub const PARENT_LOCK: &str = "Set by the drive's path.";
 
 /// Whether a node with `properties` stands for a drive's file or folder
 /// (`$locator`, `okf:directory`), so its `contains` parent is
-/// [`PARENT_LOCK`]ed.
+/// [`PARENT_LOCK`]ed. No path places what is outside keeper: a person does.
 pub(crate) fn parent_locked(properties: &Map<String, Value>) -> bool {
-    properties.contains_key(crate::protocol::locator::MEMBER)
-        || properties.contains_key(file_ref::DIRECTORY)
+    properties.contains_key(file_ref::DIRECTORY)
+        || (properties.contains_key(crate::protocol::locator::MEMBER)
+            && !source_edits::outside(properties))
 }
 
 /// The sentence of an edit refused because it would move a node
@@ -1401,7 +1404,11 @@ fn display(value: &Value) -> (String, GraphValueKind) {
 
 fn property_vm(key: &str, value: &Value, pending: Option<&str>) -> GraphPropertyVm {
     let (display, value_kind) = display(value);
-    let kept = kept_key(key);
+    let kept = if key == crate::protocol::locator::MEMBER && source_edits::outside_kind(value) {
+        Some("Names what this node stands for outside keeper.")
+    } else {
+        kept_key(key)
+    };
     let structured = value_kind == GraphValueKind::Structured;
     let mark = key == WRITTEN;
     GraphPropertyVm {
@@ -2532,7 +2539,29 @@ pub fn plan(
                     other_locked = parent_locked(&other.node.properties);
                     (id.clone(), other.node.title, Some(other.lifecycle_revision))
                 }
-                GraphTargetVm::New { title, node_kind } => {
+                GraphTargetVm::New {
+                    title,
+                    node_kind,
+                    address,
+                } => {
+                    let mut properties = Map::new();
+                    if let Some(address) = address {
+                        let held = *outgoing
+                            && relation == CONTAINS
+                            && node_kind == "Resource"
+                            && now.node.kind == "Collection";
+                        if !held {
+                            return Err(source_edits::NO_PLACE.to_owned());
+                        }
+                        let page = source_edits::web_page(address)?;
+                        if source_edits::standing(graph, overlay, node_id, address)
+                            .map_err(|e| e.sentence())?
+                            .is_some()
+                        {
+                            return Err(source_edits::STANDS.to_owned());
+                        }
+                        properties.insert(crate::protocol::locator::MEMBER.to_owned(), page);
+                    }
                     let title = title.trim();
                     if title.is_empty() {
                         return Err("A new node needs a title.".to_owned());
@@ -2544,7 +2573,7 @@ pub fn plan(
                         kind: node_kind.clone(),
                         title: title.to_owned(),
                         description: None,
-                        properties: Map::new(),
+                        properties,
                     });
                     created_node = Some(id.clone());
                     (id, title.to_owned(), None)
@@ -2911,6 +2940,22 @@ pub fn plan_tie(
     }
     let (ops, summary, created_node) = ties::plan(graph, overlay, tie, mint)?;
     // A marked node of a waiting edit it joins is kept beside the queue already.
+    let made = (created_node, Vec::new());
+    planned(graph, overlay, ops, summary, made, false)
+}
+
+/// The change that ties a result handed in (D-80), as [`plan`] says an edit's;
+/// [`UNCHANGED`] when nothing is left of it.
+pub fn plan_hand_in(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    asked: &keeper_files_api::hand_in::HandIn,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
+    let (created_node, ops, summary) = entry_edits::handed_in(graph, overlay, asked, mint)?;
     let made = (created_node, Vec::new());
     planned(graph, overlay, ops, summary, made, false)
 }

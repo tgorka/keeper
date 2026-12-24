@@ -36,6 +36,7 @@ import { homeVm } from "@/test/home-vm";
 import { publishedStore, showPlaces } from "./published";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
 import { SAID_MS, SyncPlace, syncVm } from "./sync";
+import { syncSettings } from "./sync-settings";
 import { NOT_READ, type SyncRead } from "./sync-state";
 
 /** What every keeper but a Mac's answers a question to its own graph with. */
@@ -61,8 +62,7 @@ const row = (title: string) => place()?.face.rows.find((one) => one.title === ti
 const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 
 describe("syncVm", () => {
-  const idle = { running: false, said: null } as const;
-  const vmOf = (read: Partial<SyncRead>) => syncVm({ ...NOT_READ, ...read }, idle, () => null);
+  const vmOf = (read: Partial<SyncRead>) => syncVm({ ...NOT_READ, ...read }, [], () => null);
 
   it("is not on the map before the first answer, nor where no drive is kept in step", () => {
     expect(vmOf({})).toBeNull();
@@ -154,6 +154,128 @@ describe("syncVm", () => {
       "No drive can be synced now.",
     );
     expect(vmOf({ vm: conflicted() })?.face.acts[0].off).toBeNull();
+  });
+});
+
+describe("Sync on one drive's node (E05-REQ-07)", () => {
+  const read: SyncRead = {
+    ...NOT_READ,
+    vm: overviewFixture(
+      domainFixture("alpha"),
+      domainFixture("beta", { drives: [driveFixture("main", { conflicts: [BRIEF] })] }),
+    ),
+  };
+  const run = vi.fn(() => null);
+  const at = [{ domain: "alpha", server: SYNC_SERVER, node: "a-sync" }];
+
+  it("has no row and no word of another drive", () => {
+    const vm = syncVm(read, [], run, { at });
+    expect(vm?.folders).toEqual(["keeper://d/alpha/node/a-sync"]);
+    expect(vm?.reading.text).toBe("1 conflict");
+    expect(vm?.face.rows.map(({ drive }) => drive?.domain)).toEqual(["alpha", "beta", "beta"]);
+    const alone = vm?.within?.(["alpha"]);
+    expect(alone?.reading).toMatchObject({ tone: "quiet", text: "Up to date" });
+    expect(alone?.face.rows.map(({ title, detail }) => [title, detail])).toEqual([
+      ["alpha", "Up to date"],
+    ]);
+    expect(JSON.stringify(alone)).not.toContain("beta");
+    expect(vm?.within?.(["gamma"])).toBeNull();
+  });
+
+  it("syncs that drive alone, and does not tell what another sent", () => {
+    const sent = { running: false, said: "Sent 2 waiting files.", of: ["beta"] };
+    const vm = syncVm(read, [sent], run, { at });
+    expect(vm?.face.note).toBe("Sent 2 waiting files.");
+    const alone = vm?.within?.(["alpha"]);
+    expect(alone?.face.note).toBeNull();
+    void alone?.face.acts[0].run();
+    expect(run).toHaveBeenLastCalledWith([{ domain: "alpha" }]);
+    expect(vm?.within?.(["beta"])?.face.note).toBe("Sent 2 waiting files.");
+    // What was sent for both is one count, and none of alpha's alone.
+    const both = syncVm(read, [{ ...sent, of: ["alpha", "beta"] }], run, { at });
+    expect(both?.face.note).toBe("Sent 2 waiting files.");
+    expect(both?.within?.(["alpha"])?.face.note).toBeNull();
+  });
+
+  it("does not tell that another drive is syncing now, and can sync meanwhile", () => {
+    const vm = syncVm(read, [{ running: true, said: null, of: ["beta"] }], run, { at });
+    expect(vm?.face.acts[0].off).toBe("Syncing now.");
+    expect(vm?.within?.(["beta"])?.face.acts[0].off).toBe("Syncing now.");
+    expect(vm?.within?.(["alpha"])?.face.acts[0].off).toBeNull();
+  });
+
+  it("says that a drive was not checked, never that it is in step (E05-REQ-06)", () => {
+    const vm = syncVm({ ...read, failed: "No answer." }, [], run);
+    const alone = vm?.within?.(["alpha"]);
+    expect(alone?.reading).toMatchObject({ tone: "warn", text: "Not checked" });
+    expect(alone?.face.rows[0].detail).toBe("Not checked. No answer.");
+  });
+});
+
+describe("what this device keeps of each drive (E05-REQ-04)", () => {
+  const kept = driveFixture("main");
+  const loose = driveFixture(
+    "main",
+    {},
+    {
+      hasFolder: false,
+      folderLine: "No folder on this device.",
+      card: {
+        ...driveFixture("main").card,
+        pinned: 0,
+        mode: { mode: "manual" },
+      },
+      releaseSentence: "Release: only when you ask",
+    },
+  );
+  const read: SyncRead = {
+    ...NOT_READ,
+    vm: overviewFixture(
+      domainFixture("alpha", { drives: [kept] }),
+      domainFixture("beta", { drives: [loose] }),
+    ),
+  };
+
+  it("is said with whose choice each is", () => {
+    const { settings, note } = syncSettings(read);
+    expect(settings?.map(({ label, value, layer }) => [label, value, layer])).toEqual([
+      ["Folder of alpha", "/home/ana/Drives/main", "this device"],
+      ["Kept of alpha", "12 files on this device (3.4 MB) · 2 pinned", "this device"],
+      ["Release in alpha", "Automatic", "keeper's own"],
+      ["Folder of beta", "No folder on this device.", "keeper's own"],
+      ["Kept of beta", "12 files on this device (3.4 MB) · 2 pinned", "keeper's own"],
+      ["Release in beta", "Only when you ask", "this device"],
+    ]);
+    expect(settings?.every(({ control, off }) => control === null && off)).toBe(true);
+    expect(note).toBeNull();
+  });
+
+  it("does not call a choice keeper's that does not read, and says when it is old", () => {
+    const card = { ...kept.card, modeSentence: "This drive's choice could not be read." };
+    const vm = overviewFixture(domainFixture("alpha", { drives: [{ ...kept, card }] }));
+    const { settings, note } = syncSettings({ ...NOT_READ, vm, failed: "No answer." });
+    expect(settings?.[2]).toMatchObject({
+      value: "This drive's choice could not be read.",
+      layer: "not known",
+    });
+    expect(note).toBe("This could not be read again: it is as it was read last.");
+    expect(syncSettings({ ...NOT_READ, failed: "No answer." })).toMatchObject({
+      settings: [],
+      note: "The drives on this device could not be read.",
+    });
+  });
+
+  it("stands on a drive's node with that drive's alone", () => {
+    const face = { ...syncSettings(read), acts: [], rows: [], empty: "" };
+    const settings = { act: { id: "settings", label: "Settings", run: () => null }, face };
+    const vm = syncVm(read, [], () => null, { settings });
+    expect(vm?.face.settings).toHaveLength(6);
+    const alone = vm?.within?.(["alpha"])?.face;
+    expect(alone?.settings?.map(({ label }) => label)).toEqual([
+      "Folder of alpha",
+      "Kept of alpha",
+      "Release in alpha",
+    ]);
   });
 });
 
@@ -394,5 +516,34 @@ describe("SyncPlace", () => {
     expect(place()?.face.note).toBe("Sent 2 waiting files.");
     await later(SAID_MS - SYNC_EVERY_MS * 3);
     expect(place()?.face.note).toBeNull();
+  });
+
+  it("keeps two runs apart: one that ends does not end the other's", async () => {
+    vi.mocked(filesSyncOverview).mockResolvedValue(
+      overviewFixture(domainFixture("alpha"), domainFixture("beta")),
+    );
+    render(<SyncPlace />);
+    await later(0);
+    const finish = new Map<string, () => void>();
+    vi.mocked(filesSyncNow).mockImplementation(async (domain) => {
+      await new Promise<void>((resolve) => finish.set(domain, resolve));
+      return { sent: 1, waiting: 0, refused: 0, dropped: 0, sentence: "", domain };
+    });
+    const act0 = (domain: string) => place()?.within?.([domain])?.face.acts[0];
+    const note = (domain: string) => place()?.within?.([domain])?.face.note;
+    void act0("alpha")?.run();
+    await later(0);
+    expect([act0("alpha")?.off, act0("beta")?.off]).toEqual(["Syncing now.", null]);
+    void act0("beta")?.run();
+    await later(0);
+    finish.get("alpha")?.();
+    await later(0);
+    expect([act0("alpha")?.off, act0("beta")?.off]).toEqual([null, "Syncing now."]);
+    expect([note("alpha"), note("beta")]).toEqual(["Sent 1 waiting file.", null]);
+    finish.get("beta")?.();
+    await later(0);
+    expect(note("beta")).toBe("Sent 1 waiting file.");
+    await later(SAID_MS);
+    expect([note("alpha"), note("beta")]).toEqual([null, null]);
   });
 });

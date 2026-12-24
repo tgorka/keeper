@@ -33,6 +33,13 @@ use crate::{Files, FilesError, Target};
 pub enum Change {
     /// Create a new file or replace an existing file's bytes from `file`.
     Put { file: PathBuf, target: Target },
+    /// Create the new file `name` in the folder `parent_id` from `file`, and
+    /// replace nothing: where the name is taken by then, the server refuses it.
+    New {
+        file: PathBuf,
+        parent_id: String,
+        name: String,
+    },
     /// Move or rename `target` to `to`.
     Move { target: Target, to: Target },
     /// Delete `target`.
@@ -102,12 +109,23 @@ fn proposal_of(row: &Map<String, Value>) -> Result<Proposal, FilesError> {
 }
 
 impl Files {
-    /// Plan `change` against the replica into one [`WireOp`]; a `Put` uploads
-    /// its bytes to the store first.
+    /// Plan `change` against the replica into one [`WireOp`]; a `Put` and a
+    /// `New` upload their bytes to the store first.
     pub fn operation(&self, change: &Change) -> Result<WireOp, FilesError> {
         match change {
-            Change::Put { file, target } => {
-                let (_, op) = self.plan(target)?;
+            Change::Put { file, .. } | Change::New { file, .. } => {
+                let op = match change {
+                    Change::New {
+                        parent_id, name, ..
+                    } => PendingOp::Create {
+                        entry_id: ulid::Ulid::new().to_string(),
+                        parent_id: parent_id.clone(),
+                        name: name.clone(),
+                    },
+                    Change::Put { target, .. }
+                    | Change::Move { target, .. }
+                    | Change::Delete { target } => self.plan(target)?.1,
+                };
                 let transfer = self
                     .transfer
                     .as_ref()
@@ -190,7 +208,7 @@ impl Files {
         change_set_id: Option<&str>,
     ) -> Result<Committed, FilesError> {
         let (descriptor, op) = match change {
-            Change::Put { .. } => {
+            Change::Put { .. } | Change::New { .. } => {
                 return Err(FilesError::Storage(
                     "put goes through Files::put".to_owned(),
                 ));

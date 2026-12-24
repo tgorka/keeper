@@ -540,6 +540,7 @@ async fn a_node_archived_before_it_was_sent_was_never_made() {
         target: GraphTargetVm::New {
             title: "New".to_owned(),
             node_kind: "Collection".to_owned(),
+            address: None,
         },
     };
     let mut mint = minter();
@@ -572,6 +573,261 @@ async fn a_node_archived_before_it_was_sent_was_never_made() {
     let gone = GraphEditVm::ArchiveNode { node_id: node };
     let back = plan(&graph, &waits(), &gone, &mut mint).expect("planned");
     assert!(back.takes_back, "{:?}", back.change.ops());
+}
+
+/// The page at `address` added to the place `n`.
+fn add_page(n: u32, address: &str, title: &str) -> GraphEditVm {
+    GraphEditVm::Connect {
+        node_id: id(n),
+        relation: "contains".to_owned(),
+        outgoing: true,
+        target: GraphTargetVm::New {
+            title: title.to_owned(),
+            node_kind: "Resource".to_owned(),
+            address: Some(address.to_owned()),
+        },
+    }
+}
+
+/// `edit` asked of the graph module, as keeper's own window asks it.
+async fn edited(d: &keeper_runtime::LocalDispatcher, edit: &GraphEditVm) -> Value {
+    d.call("graph.edit", json!({"target": target(), "edit": edit}))
+        .await
+        .expect("an answer")
+}
+
+const PAGE: &str = "https://example.org/a?b=c#d";
+
+/// E07-REQ-01: a web page is one node its place holds, its address whole in the
+/// locator; the same address there again is that node, in another place a node of
+/// its own, and archiving it takes it back (graph-modules 7.1).
+#[tokio::test(flavor = "current_thread")]
+async fn a_web_page_is_added_once_to_a_place_and_taken_back() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    replica
+        .mutate(vec![node_row(&node(7, "Collection", "Reading"))])
+        .expect("another place");
+    let d = dispatcher(dir.path(), &replica);
+    let made = edited(&d, &add_page(4, PAGE, " Harbor guide ")).await;
+    assert_eq!((&made["ok"], &made["kept"]), (&json!(true), &json!(true)));
+    let page = made["created_node"].as_str().expect("a node").to_owned();
+    let [(_, _, payload)] = &open_entries(dir.path())[..] else {
+        panic!("one edit waits");
+    };
+    let ops = serde_json::from_str::<Value>(payload).expect("json")["ops"].clone();
+    assert_eq!(ops.as_array().expect("ops").len(), 2);
+    assert_eq!(
+        (
+            &ops[0]["op"],
+            &ops[0]["kind"],
+            &ops[0]["title"],
+            &ops[0]["properties"]
+        ),
+        (
+            &json!("create_node"),
+            &json!("Resource"),
+            &json!("Harbor guide"),
+            &json!({"$locator": {"kind": "https", "management": "external", "locator": PAGE,
+                "selector": null, "version": null, "format": null}})
+        )
+    );
+    assert_eq!(
+        (&ops[1]["type"], &ops[1]["from_id"], &ops[1]["to_id"]),
+        (&json!("contains"), &json!(id(4)), &json!(page))
+    );
+
+    // The same address there again, while the first still waits: that node, and nothing kept.
+    let again = edited(&d, &add_page(4, PAGE, "Another title")).await;
+    assert_eq!(
+        again,
+        json!({"ok": true, "kept": false, "request_id": null, "created_node": page,
+            "sentence": crate::ui::source_edits::STANDS})
+    );
+    assert_eq!(open_entries(dir.path()).len(), 1);
+    // A place of its own has a page of its own, and so has another address.
+    let there = edited(&d, &add_page(7, PAGE, "Harbor guide")).await;
+    assert_eq!(there["kept"], json!(true));
+    assert_ne!(there["created_node"], json!(page));
+    let slash = edited(&d, &add_page(4, "https://example.org/a/?b=c#d", "Slash")).await;
+    assert_eq!(slash["kept"], json!(true));
+
+    // Taken back, its address is free there again.
+    let back = GraphEditVm::ArchiveNode {
+        node_id: page.clone(),
+    };
+    assert_eq!(edited(&d, &back).await["ok"], json!(true));
+    let later = edited(&d, &add_page(4, PAGE, "Harbor guide")).await;
+    assert_eq!(later["kept"], json!(true));
+    assert_ne!(later["created_node"], json!(page));
+}
+
+/// A page the server has counts like one that waits, one archived or on its way
+/// there does not; a proposal of an address that stands names that node too.
+#[tokio::test(flavor = "current_thread")]
+async fn an_address_that_stands_in_a_place_is_found_among_the_accepted_nodes() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let page = |n: u32, lifecycle: &'static str| {
+        node_row(&Node {
+            properties: json!({"$locator": {"kind": "https", "management": "external",
+                "locator": PAGE, "selector": null, "version": null, "format": null}}),
+            lifecycle,
+            ..node(n, "Resource", "Harbor guide")
+        })
+    };
+    replica
+        .mutate(vec![
+            page(30, "archived"),
+            edge_row(31, "contains", 4, 30, "active"),
+            page(32, "active"),
+            edge_row(33, "contains", 4, 32, "active"),
+        ])
+        .expect("pages");
+    let graph = Graph::new(replica.as_ref(), DB);
+    let shown = node_answer(&graph, &Overlay::empty(), &id(32), &no_files);
+    let shown = shown.node.expect("a node");
+    let locator = shown.properties.iter().find(|p| p.key == "$locator");
+    let reason = locator.and_then(|p| p.reason.as_deref()).expect("locked");
+    assert!(reason.contains("outside keeper"), "{reason}");
+    let d = dispatcher(dir.path(), &replica);
+    let again = edited(&d, &add_page(4, PAGE, "Again")).await;
+    assert_eq!(
+        (&again["kept"], &again["created_node"]),
+        (&json!(false), &json!(id(32)))
+    );
+    let proposed = d
+        .call(
+            "graph.propose",
+            json!({"target": target(), "proposal_id": id(900), "base_revision": "1",
+                "reviewers": ["ana"], "edit": add_page(4, PAGE, "Again")}),
+        )
+        .await
+        .expect("an answer");
+    assert_eq!(
+        proposed,
+        json!({"ok": true, "kept": false, "created_node": id(32),
+            "sentence": crate::ui::source_edits::STANDS})
+    );
+    // A person puts it elsewhere: no path of a drive holds it.
+    let out = GraphEditVm::ArchiveConnection { edge_id: id(33) };
+    plan(&graph, &Overlay::empty(), &out, &mut minter()).expect("a person's to move");
+    let gone = GraphEditVm::ArchiveNode { node_id: id(32) };
+    assert_eq!(edited(&d, &gone).await["kept"], json!(true));
+    let new = edited(&d, &add_page(4, PAGE, "Again")).await;
+    assert_eq!(new["kept"], json!(true));
+}
+
+/// Offline, a page brought to another place stands there, and one let go of there
+/// or taken up again is as the edit that waits leaves it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_page_an_edit_brings_to_a_place_stands_there_before_it_is_sent() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let page = |n: u32, lifecycle: &'static str| {
+        node_row(&Node {
+            properties: json!({"$locator": {"kind": "https", "management": "external",
+                "locator": format!("https://example.org/{n}"), "selector": null,
+                "version": null, "format": null}}),
+            lifecycle,
+            ..node(n, "Resource", "Harbor guide")
+        })
+    };
+    replica
+        .mutate(vec![
+            node_row(&node(7, "Collection", "Reading")),
+            page(40, "active"),
+            edge_row(41, "contains", 4, 40, "active"),
+            page(42, "archived"),
+            edge_row(43, "contains", 7, 42, "active"),
+            page(44, "active"),
+            edge_row(45, "contains", 7, 44, "archived"),
+        ])
+        .expect("pages");
+    let d = dispatcher(dir.path(), &replica);
+    let stands = |place: u32, n: u32| {
+        let graph = Graph::new(replica.as_ref(), DB);
+        let intents = queue(dir.path()).intents().expect("intents");
+        let overlay = Overlay::new(&graph, intents, &BTreeMap::new());
+        let address = format!("https://example.org/{n}");
+        crate::ui::source_edits::standing(&graph, &overlay, &id(place), &address).expect("read")
+            == Some(id(n))
+    };
+    assert!(stands(4, 40));
+    for (place, n) in [(7, 40), (7, 42), (7, 44)] {
+        assert!(!stands(place, n), "{n}");
+    }
+    let bring = GraphEditVm::Connect {
+        node_id: id(7),
+        relation: "contains".to_owned(),
+        outgoing: true,
+        target: GraphTargetVm::Existing { id: id(40) },
+    };
+    let again = GraphEditVm::RestoreNode { node_id: id(42) };
+    let back = GraphEditVm::RestoreConnection { edge_id: id(45) };
+    for (edit, n) in [(bring, 40), (again, 42), (back, 44)] {
+        assert_eq!(edited(&d, &edit).await["kept"], json!(true), "{n}");
+        assert!(stands(7, n), "{n}");
+    }
+    let leave = GraphEditVm::ArchiveConnection { edge_id: id(41) };
+    assert_eq!(edited(&d, &leave).await["kept"], json!(true));
+    assert!(!stands(4, 40));
+}
+
+/// E07-REQ-02: an address no node may have keeps nothing, in words; and only a
+/// page of a place has one.
+#[tokio::test(flavor = "current_thread")]
+async fn an_address_keeper_refuses_makes_no_node() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    seeded(&replica);
+    let d = dispatcher(dir.path(), &replica);
+    let mut sentences = std::collections::BTreeSet::new();
+    for address in [
+        "http://example.org/a",
+        "https://me:pw@host/",
+        "https://host/?access_token=x",
+        "https://host/a b",
+    ] {
+        let answer = edited(&d, &add_page(4, address, "Page")).await;
+        assert_eq!(
+            (&answer["ok"], &answer["kept"]),
+            (&json!(false), &json!(false))
+        );
+        assert_eq!(answer["created_node"], Value::Null);
+        sentences.insert(answer["sentence"].as_str().expect("why").to_owned());
+    }
+    assert_eq!(sentences.len(), 4, "{sentences:?}");
+    let graph = Graph::new(replica.as_ref(), DB);
+    let refuse = |change: &dyn Fn(&mut GraphEditVm)| {
+        let mut edit = add_page(4, PAGE, "Page");
+        change(&mut edit);
+        plan(&graph, &Overlay::empty(), &edit, &mut minter()).expect_err("refused")
+    };
+    let nowhere = [
+        refuse(&|edit| {
+            if let GraphEditVm::Connect { relation, .. } = edit {
+                "ex:about".clone_into(relation);
+            }
+        }),
+        refuse(&|edit| {
+            if let GraphEditVm::Connect { outgoing, .. } = edit {
+                *outgoing = false;
+            }
+        }),
+        refuse(&|edit| {
+            if let GraphEditVm::Connect { node_id, .. } = edit {
+                *node_id = id(2);
+            }
+        }),
+    ];
+    for said in nowhere {
+        assert_eq!(said, crate::ui::source_edits::NO_PLACE);
+    }
+    assert!(open_entries(dir.path()).is_empty());
 }
 
 /// A in flight: B of the same node is refused with Rust's sentence and
@@ -660,6 +916,7 @@ fn a_node_only_a_waiting_edit_creates_is_shown_pending_and_edits_join_it() {
             target: GraphTargetVm::New {
                 title: "Margins".to_owned(),
                 node_kind: "Concept".to_owned(),
+                address: None,
             },
         },
         &mut mint,

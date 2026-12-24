@@ -115,6 +115,13 @@ reason = "read (CO/AD-4): whether the companion is switched on, found, its versi
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "files.compare"
+change = "added"
+reviewer = "graph-modules E09 S1, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: two versions of one file of a held domain and, for a text of at most 2 MiB, the lines that differ, at most 5,000 of them and 1 MiB; both bodies come under the entry's own download grant, as files.get's does, and nothing is fetched of a file known to be no text; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
 id = "files.delete"
 change = "added"
 reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -234,10 +241,24 @@ reason = "write: puts a file and commits it (queued while offline), as the devic
 sha256 = "b2890a5239e305687fc80b7683c0b961a56f3baf206cf0dcb594d274bfd02bee"
 
 [[classified]]
+id = "files.restore"
+change = "added"
+reviewer = "graph-modules E09 S1, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: one file given the content of an older version of its own (the contract's files.put replace at the file's present revision, naming a content the server holds; no bytes and no device path are read), as the device's actor in the domain at /target; the server judges the grant; nothing is written when the file has a newer version than the one the caller names; every version is kept, so it is undone by another; the mark that a note is its person's own writing goes first (D-59); never queued; proposal \"none\", so a wire caller under propose is refused it, wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
 id = "files.unreviewed"
 change = "added"
 reviewer = "123.7 files-propose rung, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
 reason = "read: one page of the domain's unreviewed agent-, tool- and job-origin events as keeper-hq answers the person (116.6); proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "files.versions"
+change = "added"
+reviewer = "graph-modules E09 S1, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "read: one page of the versions of one file of a held domain, read from keeper-hq's files.history as it answers this device's person: when, whose, how large, what kind of change; a wire caller names one listed domain at /target; proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
@@ -743,3 +764,31 @@ change = "added"
 reviewer = "graph-modules E06 S3, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "read: what the map says of the Markdown files in one folder of a drive and below it (D-75): each file's path, entry, newest version and node with its title, description, tags and dates, read from this device's replica alone with this device's own waiting edits laid over it; no file is opened, no text of a note is answered and nothing is written; at most 2000 files a page; scope Domain, so an unlisted domain answers the bytes of an unknown one; proposal \"none\", wire_forbid []"
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "files.hand_in"
+change = "added"
+reviewer = "graph-modules E04 S5, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "write, proposal \"itself\" (D-80): a program's finished result as one proposal in every write mode but refuse, apply included: one create of a new file in inbox/review of a drive of the domain at /target, as the device's actor, recorded and decided in Settings through files.decide, never over the socket; it never names an entry to replace, and a name taken there or by another open proposal of this person's gets a number, which the answer says; wire_fix /reviewers = the device's person, /expires_at_ms = now + 7 days; wire_forbid ['/reviewers', '/expires_at_ms']; bytes inline only, at most 768 KiB, counted against the open-proposal caps by the input's size; place and up to eight sources are keeper:// links to active nodes of that same domain: one to another domain, to a node this device does not hold and no link at all are refused by the same NOT_FOUND; they are kept by node id in this device's record of the proposal, shown in Settings, and tied by the person's own graph edit only after they approved it there; a call that comes from no door is refused, since nothing would keep them; no vectors: it has neither to_proposal nor wire_gate"
+sha256 = "6fb903ef35e6e8700504bd988aef7478e39522e892acb5b447b845c5256d76e7"
+
+[[classified]]
+id = "files.put"
+change = "vectors"
+reviewer = "graph-modules E04 S5, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: catalogue/vectors/files.put.wire_gate.json added for the new gate, five cases: a file in the inbox by path and by entry, one elsewhere or new, one that cannot be looked up, and a put that names no file; files.put.to_proposal.json unchanged"
+sha256 = "8fc78a07cc76f5f959fd2476436cc62b05596eb962f8cfec5dd91d5623432a64"
+
+[[classified]]
+id = "files.put"
+change = "wire_rules"
+reviewer = "graph-modules E04 S5, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "write: files.put gains a wire_gate (put_gate, D-80, E04-REQ-20): under apply a put over a live file that lies in its drive's inbox is proposed through files.propose, by path or by entry, each name by its fold; one this device cannot look up counts as one there. Stricter only: nothing that was refused or proposed before is applied now, and a new file, or a put elsewhere, follows the write mode as before; wire_forbid, to_proposal and proposal unchanged"
+sha256 = "3eaf504af85edcb06fb0867a75cd729a940d930dcf79154ea4253cd08e9a8f2e"
+
+[[classified]]
+id = "graph.edit"
+change = "vectors"
+reviewer = "graph-modules E07 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "vectors: cases added, none changed. connect's new node gains one optional member, address (the web page a Resource stands for, held by a collection; D-83): it goes to graph.propose as it is, is gated by the place as every connect is, so an unknown one is only proposed, and a locator the caller words itself is refused. The address is kept as text in the node's $locator, by the contract's grammar as it is; neither this nor any other operation opens or fetches one, and a refusal never repeats it. The answer's created_node names the node that stands there where the place has the address already. Proposal and wire_forbid unchanged"
+sha256 = "0410f7f1cebd21e7a7ab6f8b1ff2ad8b55c3b767fcf720a2c30cf85bb2c9f1c0"

@@ -100,6 +100,8 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Activity", module: /\/src\/lib\/places\/activity\.tsx$/ },
+  { name: "Jobs", module: /\/src\/lib\/places\/jobs\.tsx$/ },
+  { name: "Devices", module: /\/src\/lib\/places\/devices\.tsx$/ },
   { name: "Calendar", module: /\/src\/lib\/places\/calendar\.tsx$/ },
   { name: "Inbox", module: /\/src\/lib\/places\/inbox\.tsx$/ },
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
@@ -110,10 +112,12 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
 
 /** What only a press on a feature's stone loads, from the feature's own folder. */
 export const PRESSED_PLACES: readonly RegExp[] = [
-  /\/src\/lib\/places\/recordings-settings\.ts$/,
+  /\/src\/lib\/places\/(recordings|sync|devices|notifications)-settings\.ts$/,
   /\/src\/lib\/places\/recordings-open\.tsx$/,
   // The frame a module opens its own in (`node/open/v1`), which that press brings too.
   /\/src\/lib\/contributions\/node-open\.tsx$/,
+  // What opens a node that stands for something outside keeper, and its address in that frame.
+  /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
 ];
 
 const KB = 1024;

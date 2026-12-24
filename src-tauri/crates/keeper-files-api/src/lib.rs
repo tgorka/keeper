@@ -7,6 +7,8 @@
 //! - [`rows`]: the synced rows — entries, events, operations, the head.
 //! - [`reversal`]: `files.preview_reversal`'s answer (story 116.3).
 //! - [`history`]: `files.history`'s params and pages (story 116.3).
+//! - [`versions`]: a file's versions as keeper shows them, read from it, and
+//!   what differs between two.
 //! - [`review`]: proposals, decisions, reviews and their reads (story 116.6).
 //! - [`agent_write`]: an agent's own drive write (story 120.2): the
 //!   qualified approval, its outcome, the three reads and the label's drive part.
@@ -25,6 +27,7 @@
 //!   `files.record_facts`' reference rule.
 //! - [`outside`]: whose text a file in `inbox` is (D-59) — the person's own
 //!   or outside content, from plain facts.
+//! - [`hand_in`]: what a result an agent handed in is tied to (D-80).
 //! - [`retention`]: which old versions of a file may go (D-76) — the rule, the
 //!   setting it goes by, the read of what is due and the owner's start.
 //! - [`recording`]: a recording another program made (D-66) — its
@@ -40,6 +43,7 @@ pub mod catalogue;
 pub mod drive_file;
 pub mod evidence;
 pub mod facts;
+pub mod hand_in;
 pub mod history;
 pub mod ids;
 #[cfg(feature = "catalogue")]
@@ -57,6 +61,7 @@ pub mod review;
 pub mod roles;
 pub mod rows;
 pub mod rules;
+pub mod versions;
 pub mod view;
 pub mod wire;
 

@@ -45,8 +45,12 @@ keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 keeper-app-api = { path = "../keeper-app-api", optional = true, features = ["catalogue"] }
 # The port the graph's levels read a file's text through.
 keeper-graph-api = { path = "../keeper-graph-api", optional = true }
+# The one link grammar, for what a hand-in is tied to (D-80).
+keeper-link-api = { path = "../keeper-link-api", optional = true }
 # A put's inline bytes (`content`, story 123.7): base64 in its input.
 base64 = { workspace = true, optional = true }
+# Which lines differ between two versions of a text (graph-modules E09).
+similar = { workspace = true, optional = true }
 
 [features]
 # The files module of keeper's runtime: the `files.*` operations bound to the
@@ -57,7 +61,9 @@ module = [
     "dep:keeper-runtime-api",
     "dep:keeper-app-api",
     "dep:base64",
+    "dep:similar",
     "dep:keeper-graph-api",
+    "dep:keeper-link-api",
 ]
 
 # Write-back (119.2): a drive folder is checked and walked through one open

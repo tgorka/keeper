@@ -522,6 +522,9 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - A change that creates or names a `Guidance` or `Vocabulary` node, a `guidance_scope` edge, or an
   id the replica does not know becomes a proposal even under `apply`. On `keeper-cli serve` it is
   refused.
+- So does a `files.put` over a file that lies in a drive's `inbox` (D-80): what waits there may be the
+  person's own words. A new file there, and a put anywhere else, follow the write mode. One that would take the place of
+  a note still on its way to the drive is refused with `CONFLICT`: asked again a little later, it is a proposal.
 - A caller can never set `approval_id`, `event_time_ms`, or a proposal's reviewers, base revision,
   id, or expiry.
 - Reachable domains are `wire.domains` intersected with domains the person holds and domains
@@ -684,6 +687,33 @@ yet observe what they hand to the model.
 - Streams are not offered.
 - "Never applies" is true of this program only. An MCP client that can also run commands, as
   Claude Code can, can run `keeper-cli` and has whatever this device's setting gives.
+
+### Handing in a result, `files.hand_in`
+
+An agent that has finished something hands it in with one call, and you decide once (D-80):
+
+```json
+{"target": {"server": "https://hq.example", "domain": "harbor"},
+ "name": "Ferry report.md",
+ "content": "<base64>",
+ "place": "keeper://d/harbor/node/01J…",
+ "sources": ["keeper://d/harbor/node/01J…"]}
+```
+
+- `place` is the folder or other collection it is meant for, `sources` up to eight nodes it was made from; both are
+  links to nodes of that domain, and both may be left out. `drive` names the drive where the domain has several and
+  no place says which; without either it is the first one with an `inbox/review` folder.
+- It is one proposal under `propose` and under `apply` alike, and refused under `refuse`. It counts to the 20 open
+  proposals and the 4 MiB, and its bytes are at most 768 KiB, as every file proposed through the socket.
+- It never replaces a file. Where the name is taken in `inbox/review`, or by a hand-in that still waits, a numbered one is
+  proposed, and the answer says so: `name`, `path` and `renamed`.
+- A link to another domain, to a node this device does not hold and to nothing at all get the same `NOT_FOUND`.
+- Settings lists it with its place and its sources. Approved there, the file is created in `inbox/review` and its node is
+  tied to them; that is a change of the graph of its own, sent within seconds. Rejected, nothing is left.
+- The place and the sources wait in this device's record of the proposal (`wire/proposals.jsonl`), since a file's proposal has
+  no room for them. Approved on another device, the file stands in `review` without a place.
+- What was handed in stays outside content for agents until you file it, also after you approved it.
+- `keeper-cli files hand-in` does the same against a running keeper; a command line on a state of its own is refused.
 
 ### Reading by level, `graph.level`
 

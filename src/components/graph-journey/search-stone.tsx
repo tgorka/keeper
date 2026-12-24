@@ -538,7 +538,12 @@ function Found({
   const { placed, file, reasons } = hit;
   const title = hitTitle(hit);
   const collection = placed?.node.kind === "Collection";
-  const { Icon, tone } = fileType({ title, collection, extension: placed?.fileExtension });
+  const { Icon, tone } = fileType({
+    title,
+    collection,
+    extension: placed?.fileExtension,
+    source: placed?.node.source,
+  });
   const held = useNodeDrives(placed?.node.id ?? null);
   const drives = placed === null ? [hit.drive] : held;
   return (
@@ -559,7 +564,7 @@ function Found({
           : canOpen
             ? {
                 enter: false,
-                label: `Open ${title}${windowsOpen === "desktop" && file === null ? " in window" : ""}`,
+                label: `Open ${title}${windowsOpen === "desktop" && file === null && placed?.node.source === undefined ? " in window" : ""}`,
                 title: `Open ${title}`,
                 run: onOpen,
               }

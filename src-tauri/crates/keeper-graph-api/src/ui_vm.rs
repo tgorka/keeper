@@ -290,8 +290,19 @@ pub struct GraphSuggestionsVm {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum GraphTargetVm {
-    Existing { id: String },
-    New { title: String, node_kind: String },
+    Existing {
+        id: String,
+    },
+    New {
+        title: String,
+        node_kind: String,
+        /// The web page it stands for, by its `https` address (D-83): a
+        /// `Resource` held by a collection has one, and nothing else.
+        #[serde(default)]
+        #[schemars(with = "String")]
+        #[ts(optional)]
+        address: Option<String>,
+    },
 }
 
 /// A value typed into the properties editor.

@@ -45,7 +45,7 @@ pub use module::{
 };
 pub use schema::{enums, has_pointer, snapshot_entry};
 pub use spec::{
-    CliHint, EdgeFacts, Effect, Facts, Fixed, Gate, GateFn, Kind, OperationSpec, PageSpec,
+    CliHint, EdgeFacts, Effect, Facts, FileAt, Fixed, Gate, GateFn, Kind, OperationSpec, PageSpec,
     ProposalForm, Scope, ToProposalFn, WireRefuseFn,
 };
 pub use stream::{opening_complete, opening_count, OPENING_COMPLETE};

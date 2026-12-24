@@ -1450,8 +1450,9 @@ fn mirrors<T: serde::de::DeserializeOwned + serde::Serialize>(value: &Value) {
 #[test]
 fn the_answer_schemas_are_the_module_s_answers() {
     use keeper_files_api::catalogue::{
-        DecideAnswer, DrivesAnswer, EventsAnswer, GetAnswer, LsAnswer, MkdirAnswer, ProposalAnswer,
-        ProposalsAnswer, ProposedAnswer, PutOrProposedAnswer,
+        CompareAnswer, DecideAnswer, DrivesAnswer, EventsAnswer, GetAnswer, LsAnswer, MkdirAnswer,
+        ProposalAnswer, ProposalsAnswer, ProposedAnswer, PutOrProposedAnswer, RestoreAnswer,
+        VersionsAnswer,
     };
 
     let world = World::new();
@@ -1529,6 +1530,33 @@ fn the_answer_schemas_are_the_module_s_answers() {
     assert_eq!(decided["outcome"], "accepted", "{decided}");
     mirrors::<DecideAnswer>(&decided);
     mirrors::<EventsAnswer>(&called(&ed.files, &["history"]));
+    // A file's versions (graph-modules E09), by the path the person types.
+    let own = write_local(ed.dir.path(), "own.txt", b"one\n");
+    let at = ["--drive", DRIVE, "A/own.txt"];
+    let put = |body: &[u8]| {
+        fs::write(&own, body).expect("write");
+        let file = own.to_str().expect("utf8");
+        called(&ed.files, &[&["put", "--file", file], &at[..]].concat())
+    };
+    put(b"one\n");
+    put(b"two\n");
+    let list = called(&ed.files, &[&["versions"], &at[..]].concat());
+    mirrors::<VersionsAnswer>(&list);
+    assert_eq!(list["newest"], "2", "{list}");
+    let two = ["--from", "1", "--to", "2"];
+    let compared = called(&ed.files, &[&["compare"], &at[..], &two[..]].concat());
+    mirrors::<CompareAnswer>(&compared);
+    assert_eq!(compared["text"]["added"], 1, "{compared}");
+    let older = called(
+        &ed.files,
+        &[&["get"], &at[..], &["--revision", "1"]].concat(),
+    );
+    mirrors::<GetAnswer>(&older);
+    assert_eq!(older["version"]["revision"], "1", "{older}");
+    let first = ["--revision", "1", "--over", "2"];
+    let restored = called(&ed.files, &[&["restore"], &at[..], &first[..]].concat());
+    mirrors::<RestoreAnswer>(&restored);
+    assert_eq!(restored["outcome"], "restored", "{restored}");
     mirrors::<EventsAnswer>(&called(&reviewer.files, &["unreviewed"]));
     let again = write_local(tool.dir.path(), "q2.txt", b"again\n");
     let proposed = called(

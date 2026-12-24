@@ -1,0 +1,57 @@
+{
+  "about": "CR-5: committed vectors of keeper-files-api's put_gate for files.put (graph-modules E04 S5, D-80); `waits` is what the replica answers of the file the input names: a live file in its drive's inbox, not one, or null where it cannot be read; the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "a-file-that-waits-in-the-inbox-is-proposed",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K",
+        "drive": "notes",
+        "path": "inbox/new/idea.md"
+      },
+      "waits": true,
+      "expect": "propose_only"
+    },
+    {
+      "id": "the-same-named-by-its-entry",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K",
+        "entry": "01JF0000000000000000000007"
+      },
+      "waits": true,
+      "expect": "propose_only"
+    },
+    {
+      "id": "a-new-file-or-one-elsewhere-passes",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K",
+        "drive": "notes",
+        "path": "A/hello.txt"
+      },
+      "waits": false,
+      "expect": "pass"
+    },
+    {
+      "id": "what-cannot-be-looked-up-is-proposed",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K",
+        "drive": "notes",
+        "path": "A/hello.txt"
+      },
+      "waits": null,
+      "expect": "propose_only"
+    },
+    {
+      "id": "a-put-that-names-no-file-is-the-puts-to-refuse",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K"
+      },
+      "waits": null,
+      "expect": "pass"
+    }
+  ]
+}

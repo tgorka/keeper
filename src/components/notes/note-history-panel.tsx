@@ -18,11 +18,18 @@
  * revision of its own and is itself undoable — which is why it needs no
  * confirmation dialog and gets a two-step press instead: nothing here is
  * destructive, but nothing here should be one stray click away either.
+ *
+ * **A note of a drive** is a file like any other there, so it shows the list every file of a drive
+ * shows (`file-versions.tsx`, graph-modules E09). What is described above is a vault outside the
+ * drives.
  */
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { WithVersions } from "@/components/viewers/with-versions";
 import { logFailure } from "@/lib/failure";
 import {
+  type DriveOfVm,
+  filesDriveOf,
   type NoteDiffVm,
   type NoteRevisionVm,
   notesDiff,
@@ -30,6 +37,7 @@ import {
   notesRestoreRevision,
 } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import type { ProfileFilePath } from "@/lib/vault-link";
 
 /** Bounded by decision: a 400-revision note paginates rather than revwalking
  *  itself into memory. */
@@ -52,14 +60,99 @@ export const RESTORE_REVISION_CONFIRM = "Restore — press again";
 /** What restore says when the write did not happen. */
 export const RESTORE_REVISION_FAILED = "keeper couldn't restore that version.";
 
+/** What stands where a version will, before one is picked. */
+export const PICK_A_VERSION = "Press a version to read it. The note itself is in the editor.";
+
 export interface NoteHistoryPanelProps {
   vaultId: string;
   noteId: string;
+  /** Where the note lies under its profile, when that is known: a drive's list is asked by it. */
+  file?: ProfileFilePath | null;
   /** Return to the editor at the caret it left. */
   onBack: () => void;
 }
 
-export function NoteHistoryPanel({ vaultId, noteId, onBack }: NoteHistoryPanelProps) {
+export function NoteHistoryPanel({ file = null, ...note }: NoteHistoryPanelProps) {
+  const profileId = file?.profileId ?? null;
+  // `undefined` while it is asked: neither list is drawn for the other's note.
+  const [drive, setDrive] = useState<DriveOfVm | null | undefined>(
+    profileId === null ? null : undefined,
+  );
+  useEffect(() => {
+    if (profileId === null) {
+      setDrive(null);
+      return;
+    }
+    let live = true;
+    setDrive(undefined);
+    filesDriveOf(profileId).then(
+      (found) => {
+        if (live) setDrive(found ?? null);
+      },
+      (raw: unknown) => {
+        logFailure("notes.driveOf")(raw);
+        if (live) setDrive(null);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [profileId]);
+
+  if (file !== null && drive === undefined) {
+    return <section aria-label="Note history" aria-busy="true" className="h-full" />;
+  }
+  return file === null || drive == null ? (
+    <VaultNoteHistory {...note} />
+  ) : (
+    <DriveNoteVersions drive={drive} path={file.relativePath} onBack={note.onBack} />
+  );
+}
+
+/** The versions of a note that lies in a drive. */
+function DriveNoteVersions({
+  drive,
+  path,
+  onBack,
+}: {
+  drive: DriveOfVm;
+  path: string;
+  onBack: () => void;
+}) {
+  return (
+    // Escape is `Back to editor` here too.
+    <section
+      aria-label="Note history"
+      className="flex h-full flex-col"
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        onBack();
+      }}
+    >
+      <div className="flex items-center border-b px-3 py-1.5">
+        <Button size="sm" variant="ghost" onClick={onBack}>
+          Back to editor
+        </Button>
+      </div>
+      <WithVersions
+        versions={{
+          file: {
+            domain: drive.domain,
+            at: { drive: drive.drive, path },
+            name: path.slice(path.lastIndexOf("/") + 1),
+            kind: "file",
+          },
+          canRestore: true,
+        }}
+      >
+        <p className="px-3 py-2 text-xs text-muted-foreground">{PICK_A_VERSION}</p>
+      </WithVersions>
+    </section>
+  );
+}
+
+function VaultNoteHistory({ vaultId, noteId, onBack }: Omit<NoteHistoryPanelProps, "file">) {
   const [revisions, setRevisions] = useState<NoteRevisionVm[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [diff, setDiff] = useState<NoteDiffVm | null>(null);

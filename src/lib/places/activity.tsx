@@ -1,252 +1,184 @@
 /**
- * Activity on the river map (epic-journey-places, E06-REQ-18): the agents at work, the jobs that run
- * or failed, and what this device and keeper use of it, each figure with its age. A figure that could
- * not be read says so; it is never a zero.
+ * Activity on the river map (epic-journey-places, E06-REQ-18; graph-modules E05 S1): the agents at work,
+ * and in one line each what the modules below it say, on the drives' nodes of the module `activity`.
+ *
+ * It reads nothing of theirs: a line is what the module itself published, so the sum and its part never
+ * say two things. A module is listed once it has a place here, by its id alone ({@link PARTS}).
  */
 import { useEffect, useMemo } from "react";
+import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 import type {
-  Live,
-  PlaceLink,
   PlaceReading,
   PlaceRow,
+  PlaceSaid,
+  PlaceTarget,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
-import { formatFileSize } from "@/lib/file-size";
-import type { AgentSessionRowVm, JobsVm } from "@/lib/ipc/client";
-import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
-import { usePlatformStore } from "@/lib/stores/platform";
+import type { AgentSessionRowVm } from "@/lib/ipc/client";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { ACTIVITY_SIGN } from "./later";
 import { leadTo } from "./leads";
-import { publishPlace } from "./published";
-import {
-  type DeviceRead,
-  deviceSignal,
-  type Heard,
-  jobsSignal,
-  useAgentsRead,
-  useSignal,
-} from "./signals";
-import {
-  FAILED_SAID_MS,
-  failedJobs,
-  failureWords,
-  jobName,
-  type ListedJob,
-  runningJobs,
-  sessionName,
-} from "./work";
+import { type NodeAt, stonesOf } from "./module-nodes";
+import { publishedStore, publishPlace } from "./published";
+import { type Heard, syncSignal, useAgentsRead, useSignal } from "./signals";
+import { heardIn } from "./within";
+import { sessionName } from "./work";
 
-function runningWords({ job, current }: ListedJob): string {
-  if (!current) return "Was running when its domain was last in reach";
-  if (job.cancel !== null) return job.cancel;
-  const where = job.ranOn?.name == null ? "" : ` on ${job.ranOn.name}`;
-  return `Running${where}${job.attempts > 1 ? `, attempt ${job.attempts} of ${job.maxAttempts}` : ""}`;
-}
+const ID = "activity";
 
-function endedWords({ job }: ListedJob): string {
-  const ended = job.state === "dead" ? "Gave up" : "Failed";
-  const why = failureWords(job);
-  return why === null ? ended : `${ended}: ${why}`;
-}
+/** The modules that lie below `activity`, in the order of a drive's shape. */
+export const PARTS: readonly string[] = [
+  "sync",
+  "devices",
+  "tokens",
+  "jobs",
+  "notifications",
+  "logs",
+];
+/** The two whose reading is Activity's own too: what one of them needs, the sum does not call quiet. */
+const SUMMED: readonly string[] = ["jobs", "sync"];
 
-function jobRow(listed: ListedJob): PlaceRow {
-  const { domain, job, atMs, current } = listed;
-  const running = job.state === "claimed";
-  return {
-    id: `job:${job.id}`,
-    title: jobName(job.kind),
-    detail: running ? runningWords(listed) : endedWords(listed),
-    icon: "job",
-    tone: running ? (current ? "live" : "quiet") : "warn",
-    drive: { domain },
-    atMs,
-    target: leadTo({ to: "section", section: "jobs" }),
-  };
-}
-
-// ── This device ──────────────────────────────────────────────────────────────────────────────
-
-const NOT_KNOWN = "not known";
-/** For the half second a processor takes to be seen working. */
-const READING = "Reading";
-const MIB = 1024 ** 2;
-const GIB = 1024 ** 3;
-
-/** Memory counted as it is sold: 16 GB is 16 times 1024³. */
-function gib(bytes: number): string {
-  const value = bytes / GIB;
-  return value < 10 ? String(Math.floor(value * 10) / 10) : String(Math.round(value));
-}
-
-const memoryWords = (bytes: number): string =>
-  bytes < GIB ? `${Math.ceil(bytes / MIB)} MB` : `${gib(bytes)} GB`;
-
-const percent = (value: number): string =>
-  value > 0 && value < 1 ? "under 1%" : `${Math.round(value)}%`;
-
-/** The app and its background service together; `null` when neither could be found. */
-function keeperWords(processes: DeviceFactsVm["keeper"]): string | null {
-  if (processes.length === 0) return null;
-  const cpu = processes.reduce((sum, one) => sum + one.cpuPercent, 0);
-  const memory = processes.reduce((sum, one) => sum + one.memoryBytes, 0);
-  return `${percent(cpu)} of the processor, ${memoryWords(memory)} of memory`;
-}
-
-function deviceRows({ facts, failed }: DeviceRead): PlaceRow[] {
-  const none = facts === null && !failed ? READING : NOT_KNOWN;
-  const {
-    cpuPercent = null,
-    memoryUsedBytes: used = null,
-    memoryTotalBytes: total = null,
-  } = facts ?? {};
-  const { diskFreeBytes: free = null, diskTotalBytes: disk = null } = facts ?? {};
-  return [
-    {
-      id: "device:cpu",
-      title: "Processor",
-      detail: cpuPercent === null ? none : `${percent(cpuPercent)} in use`,
-      icon: "pulse",
-    },
-    {
-      id: "device:memory",
-      title: "Memory",
-      detail:
-        used === null ? none : `${gib(used)}${total === null ? "" : ` of ${gib(total)}`} GB in use`,
-      icon: "memory",
-    },
-    {
-      id: "device:disk",
-      title: "Disk",
-      detail:
-        free === null
-          ? none
-          : `${formatFileSize(free)} free${disk === null ? "" : ` of ${formatFileSize(disk)}`}`,
-      icon: "disk",
-    },
-    {
-      id: "device:keeper",
-      title: "keeper",
-      detail: keeperWords(facts?.keeper ?? []) ?? none,
-      icon: "computer",
-    },
-  ];
-}
-
-/** Figures older than this were not read when their turn came. */
-const OLD_MS = 15_000;
-
-function ago(ms: number): string {
-  const seconds = Math.floor(ms / 1_000);
-  if (seconds < 1) return "just now";
-  const of = (count: number, one: string) => `${countLabel(count, { one, many: `${one}s` })} ago`;
-  if (seconds < 60) return of(seconds, "second");
-  if (seconds < 3_600) return of(Math.floor(seconds / 60), "minute");
-  if (seconds < 86_400) return of(Math.floor(seconds / 3_600), "hour");
-  return of(Math.floor(seconds / 86_400), "day");
-}
-
-/** How old the figures are: `Read 4 seconds ago.`, `Last read 8 minutes ago.` */
-export function ageWords({ facts, failed, nowMs }: DeviceRead): string | null {
-  if (facts === null) return failed ? "What this device uses could not be read." : null;
-  const age = Math.max(0, nowMs - facts.atMs);
-  return `${age > OLD_MS ? "Last read" : "Read"} ${ago(age)}.`;
-}
-
-// ── The place ────────────────────────────────────────────────────────────────────────────────
+/** A module below, as it says itself, and where that stands. */
+type Part = Pick<PlaceVm, "id" | "title" | "icon" | "reading"> & { target: PlaceTarget };
 
 export interface ActivityRead {
   agents: Heard<readonly AgentSessionRowVm[]>;
-  jobs: Heard<JobsVm>;
-  /** `null` where keeper cannot ask: a phone does not say what it uses. */
-  device: DeviceRead | null;
+  parts: readonly PlaceVm[];
+  /** Sync has no place before its first answer, and so no line: until then nobody knows that it is quiet. */
+  waits?: boolean;
+  at?: readonly NodeAt[];
 }
 
-function reading({ agents, jobs }: ActivityRead, working: number, nowMs: number): PlaceReading {
-  const failed = failedJobs(jobs.value, nowMs).filter(({ atMs }) => nowMs - atMs < FAILED_SAID_MS);
-  if (failed.length > 0) {
-    const text = `${countLabel(failed.length, { one: "job", many: "jobs" })} failed`;
-    return { tone: "warn", text, icon: "warning" };
-  }
+function reading(
+  { agents, waits }: Pick<ActivityRead, "agents" | "waits">,
+  parts: readonly Part[],
+  working: number,
+): PlaceReading {
+  const summed = SUMMED.flatMap((id) => parts.filter((part) => part.id === id));
+  const says = (tone: PlaceReading["tone"]) => summed.find((part) => part.reading.tone === tone);
+  const { tone, text, icon } = says("warn")?.reading ?? {};
+  if (tone !== undefined && text !== undefined) return { tone, text, icon };
   if (working > 0) {
-    const text = `${countLabel(working, { one: "agent", many: "agents" })} working`;
-    return { tone: "live", text, icon: "agent" };
+    const many = countLabel(working, { one: "agent", many: "agents" });
+    return { tone: "live", text: `${many} working`, icon: "agent" };
   }
-  const running = runningJobs(jobs.value).filter(({ current }) => current).length;
-  if (running > 0) {
-    const text = `${countLabel(running, { one: "job", many: "jobs" })} running`;
-    return { tone: "live", text, icon: "job" };
+  const live = says("live")?.reading;
+  if (live !== undefined) return { tone: "live", text: live.text, icon: live.icon };
+  if (agents.failed !== null) return { tone: "warn", text: "Not checked", icon: "warning" };
+  // While one of them has not answered nobody knows that it is quiet.
+  const unknown = (when: PlaceReading["unknown"]) =>
+    summed.find((part) => part.reading.unknown === when)?.reading;
+  if (waits || agents.value === null || unknown("yet") !== undefined) {
+    return { tone: "quiet", text: "Checking", icon: "pulse", unknown: "yet" };
   }
-  if (agents.failed !== null || jobs.failed !== null) {
-    return { tone: "warn", text: "Not checked", icon: "warning" };
-  }
-  if (agents.value === null || jobs.value === null) {
-    return { tone: "quiet", text: "Checking", icon: "pulse" };
-  }
-  return { tone: "quiet", text: "Quiet", icon: "pulse" };
+  // Nor where one cannot be known: how old it is, it says itself.
+  return unknown("now") ?? { tone: "quiet", text: "Quiet", icon: "pulse" };
 }
 
-export function activityVm(read: ActivityRead, nowMs: number): PlaceVm {
-  const { agents, jobs, device } = read;
+const partRow = ({ id, title, icon, reading: { text, tone }, target }: Part): PlaceRow => ({
+  id: `part:${id}`,
+  title,
+  detail: text,
+  icon,
+  tone,
+  part: id,
+  target,
+});
+
+/** What `place` says of all, on its own stone or where its flag leads. */
+const whole = (place: PlaceVm): Part => ({ ...place, target: { to: "place", id: place.id } });
+
+/**
+ * What it says of `domains`. It leads to the module's node among them where that says the same, and else to
+ * the module's own stone: the drive it speaks of may have no such node.
+ */
+function partIn(place: PlaceVm, domains: readonly string[]): Part[] {
+  const of = (some: readonly string[]) => (place.within === undefined ? place : place.within(some));
+  const said = of(domains);
+  if (said === null) return [];
+  const { id, folders } = place;
+  const node = (domain: string) => folders.find((link) => link.startsWith(nodeLink(domain, "")));
+  const there = domains.filter((domain) => node(domain) !== undefined);
+  const link = there.length === 0 ? undefined : node(there[0]);
+  const same = link !== undefined && of(there)?.reading.text === said.reading.text;
+  const target: PlaceTarget = same ? { to: "node", link } : { to: "place", id, own: true };
+  return [{ ...whole(place), reading: said.reading, target }];
+}
+
+const agentRow = (session: AgentSessionRowVm): PlaceRow => ({
+  id: `agent:${session.database}:${session.sessionId}`,
+  title: session.agentName,
+  detail: `Working on ${sessionName(session)}`,
+  icon: "agent",
+  tone: "live",
+  drive: { domain: session.database },
+  atMs: session.lastActivityMs,
+  target: leadTo({ to: "session", database: session.database, sessionId: session.sessionId }),
+});
+
+function said(
+  { agents, waits }: Pick<ActivityRead, "agents" | "waits">,
+  parts: readonly Part[],
+): PlaceSaid {
   const working = (agents.value ?? [])
     .filter(({ attention }) => attention === "working")
     .sort((a, b) => b.lastActivityMs - a.lastActivityMs);
-  const failed = failedJobs(jobs.value, nowMs);
-  const to = (verb: string, id: string, title: string, icon: PlaceLink["icon"]): PlaceLink => {
-    return { id, verb, title, icon, target: { to: "place", id } };
-  };
   return {
-    ...ACTIVITY_SIGN,
-    folders: [],
-    reading: reading(read, working.length, nowMs),
+    reading: reading({ agents, waits }, parts, working.length),
     face: {
       // What could not be read is said; the rest is listed all the same.
-      lead: [agents.failed, jobs.failed].filter((why) => why !== null).join(" ") || null,
+      lead: agents.failed,
       acts: [],
-      rows: [
-        ...working.map(
-          (session): PlaceRow => ({
-            id: `agent:${session.database}:${session.sessionId}`,
-            title: session.agentName,
-            detail: `Working on ${sessionName(session)}`,
-            icon: "agent",
-            tone: "live",
-            drive: { domain: session.database },
-            atMs: session.lastActivityMs,
-            target: leadTo({
-              to: "session",
-              database: session.database,
-              sessionId: session.sessionId,
-            }),
-          }),
-        ),
-        ...runningJobs(jobs.value).map(jobRow),
-        ...failed.map(jobRow),
-        ...(device === null ? [] : deviceRows(device)),
-      ],
+      rows: [...parts.map(partRow), ...working.map(agentRow)],
       empty: "Nothing runs now.",
-      links: [
-        ...(working.length > 0 ? [to("Answers in", "messages", "Messages", "mail")] : []),
-        ...(failed.length > 0 ? [to("Raises", "notifications", "Notifications", "bell")] : []),
-      ],
-      note: device === null ? null : ageWords(device),
+      links:
+        working.length === 0
+          ? []
+          : [
+              {
+                id: "messages",
+                verb: "Answers in",
+                title: "Messages",
+                icon: "mail",
+                target: { to: "place", id: "messages" },
+              },
+            ],
     },
-    ties: [],
   };
 }
 
-const NO_DEVICE: Live<null> = { get: () => null, subscribe: () => () => {} };
+export function activityVm({ agents, parts, waits = false, at = [] }: ActivityRead): PlaceVm {
+  return {
+    ...ACTIVITY_SIGN,
+    folders: stonesOf(at, []),
+    ...said({ agents, waits }, parts.map(whole)),
+    ties: [],
+    within: (domains) =>
+      said(
+        { agents: heardIn(agents, ({ database }) => database, domains), waits },
+        parts.flatMap((part) => partIn(part, domains)),
+      ),
+  };
+}
 
-export function ActivityPlace() {
-  const desktop = usePlatformStore((state) => state.disclosure === null);
+export function ActivityPlace({ at }: Pick<NodeSlotProps, "at">) {
   const agents = useAgentsRead();
-  const jobs = useSignal(jobsSignal);
-  const device = useSignal<DeviceRead | null>(desktop ? deviceSignal : NO_DEVICE);
-  const vm = useMemo(
-    () => activityVm({ agents, jobs, device }, Date.now()),
-    [agents, jobs, device],
+  // The same places are the same value: what another feature says moves nothing here.
+  const parts = useStore(
+    publishedStore,
+    useShallow(({ places }) =>
+      PARTS.flatMap((id) => places.find((place) => place.id === id) ?? []),
+    ),
   );
-  useEffect(() => publishPlace("activity", vm), [vm]);
-  useEffect(() => () => publishPlace("activity", null), []);
+  const sync = useSignal(syncSignal);
+  const hidden = useHiddenViews().includes("sync");
+  const waits = !hidden && sync.vm === null && sync.failed === null;
+  const vm = useMemo(() => activityVm({ agents, parts, waits, at }), [agents, parts, waits, at]);
+  useEffect(() => publishPlace(ID, vm), [vm]);
+  useEffect(() => () => publishPlace(ID, null), []);
   return null;
 }

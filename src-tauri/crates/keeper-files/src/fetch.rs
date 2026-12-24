@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use keeper_files_api::ids::EMPTY_CONTENT_ID;
-use keeper_files_api::rows::Kind;
+use keeper_files_api::rows::{Entry, Kind};
 use keeper_folder::platform::OpenFileState;
 use keeper_ports::transfer::{DownloadReference, Progress};
 use keeper_ports::ReplicaError;
@@ -80,10 +80,31 @@ impl Files {
         if entry.kind != Kind::File {
             return Err(FilesError::NotAFile(entry.id));
         }
-        let listed = self.listed(&entry)?;
         let (Some(content_id), Some(size)) = (entry.content_id.as_deref(), entry.size) else {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
+        self.obtain_body(&entry, content_id, size, progress, taken)
+    }
+
+    /// [`Files::obtain`] for a content the live file `entry` holds or held. An
+    /// older one is asked for, handed out and refused like the file's own, but it
+    /// is no use of the file: no pin keeps it, and nobody hears that it came.
+    pub(crate) fn obtain_body(
+        &self,
+        entry: &Entry,
+        content_id: &str,
+        size: u64,
+        progress: &mut dyn FnMut(Progress),
+        taken: &dyn Fn(&str),
+    ) -> Result<Fetched, FilesError> {
+        let own = entry.content_id.as_deref() == Some(content_id);
+        let used = || -> Result<(), FilesError> {
+            if own {
+                self.local.note_use(&entry.id, self.now())?;
+            }
+            Ok(())
+        };
+        let listed = self.listed(entry)?;
         taken(content_id);
         let empty = content_id == EMPTY_CONTENT_ID;
         let cached = if empty {
@@ -103,7 +124,7 @@ impl Files {
                 }
                 None => self.cache.store_empty()?,
             };
-            self.local.note_use(&entry.id, self.now())?;
+            used()?;
             return Ok(Fetched {
                 entry: listed,
                 file,
@@ -115,10 +136,11 @@ impl Files {
         if self.labelled_entries()?.contains(&entry.id) {
             return Err(FilesError::Labelled(listed.path));
         }
-        if !self
-            .pinned_by(&listed.entry.drive, &entry, &listed.path)?
-            .is_pinned()
-        {
+        let pinned = own
+            && self
+                .pinned_by(&listed.entry.drive, entry, &listed.path)?
+                .is_pinned();
+        if !pinned {
             self.admit_fetch(&listed.path, size)?;
         }
         let transfer = self
@@ -144,7 +166,7 @@ impl Files {
                 Ok(crate::cache::Room::Warm(body)) => {
                     taken(content_id);
                     crate::cache::Cache::touch(&body);
-                    self.local.note_use(&entry.id, self.now())?;
+                    used()?;
                     return Ok(Fetched {
                         entry: listed,
                         file: body,
@@ -177,7 +199,7 @@ impl Files {
             // the second, which was granted it as well.
             Err(ReplicaError::Client(_)) if self.cache.valid(content_id, size)?.is_some() => {
                 taken(content_id);
-                self.local.note_use(&entry.id, self.now())?;
+                used()?;
                 return Ok(Fetched {
                     entry: listed,
                     file,
@@ -189,8 +211,10 @@ impl Files {
             Err(error) => return Err(labelled_or(error, &listed.path)),
         };
         taken(content_id);
-        crate::readers::arrived(&self.at.server, &self.at.domain, &entry.id);
-        self.local.note_use(&entry.id, self.now())?;
+        if own {
+            crate::readers::arrived(&self.at.server, &self.at.domain, &entry.id);
+        }
+        used()?;
         Ok(Fetched {
             entry: listed,
             file,
@@ -218,22 +242,33 @@ impl Files {
         reference: DownloadReference<'_>,
         path: &str,
     ) -> Result<(), FilesError> {
+        self.server_lets(content_id, reference, path).map(|_| ())
+    }
+
+    /// [`Files::may_hand_out`], and whether it was the server that said so:
+    /// `false` when it could not be asked.
+    pub(crate) fn server_lets(
+        &self,
+        content_id: &str,
+        reference: DownloadReference<'_>,
+        path: &str,
+    ) -> Result<bool, FilesError> {
         if let DownloadReference::Entry { entry_id } = reference {
             if self.labelled_entries()?.contains(entry_id) {
                 return Err(FilesError::Labelled(path.to_owned()));
             }
         }
         let Some(transfer) = self.transfer.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         match transfer.prove_held(content_id, reference) {
-            Ok(()) => Ok(()),
-            Err(error) if crate::command::unreachable(&error) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if crate::command::unreachable(&error) => Ok(false),
             Err(ReplicaError::Remote { code, .. })
                 if content_id == EMPTY_CONTENT_ID
                     && matches!(code.as_str(), "files.not_found" | "blob.not_found") =>
             {
-                Ok(())
+                Ok(true)
             }
             Err(error) => Err(labelled_or(error, path)),
         }

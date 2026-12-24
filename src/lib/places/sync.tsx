@@ -1,22 +1,27 @@
 /**
  * Sync on the river map (epic-journey-places, E06-REQ-17): a row a drive with its one state, and
  * under it its files in two versions and the ones that were not sent, each leading to the file on
- * the map or to where it is settled. Everything else about a drive's sync is the Sync view's.
+ * the map or to where it is settled. Everything else about a drive's sync is the Sync view's. It
+ * stands on the drives' nodes of the module `sync`, on each with that drive's alone (graph-modules E05 S1).
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   PlaceAct,
   PlaceLink,
   PlaceRow,
+  PlaceSaid,
   PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
 import { logFailure } from "@/lib/failure";
 import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { leadTo } from "./leads";
+import { type NodeAt, stonesOf } from "./module-nodes";
+import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { publishPlace } from "./published";
 import { CONFLICTS_LISTED, readSyncAgain, syncSignal, useSignal } from "./signals";
 import {
@@ -33,15 +38,31 @@ import {
   syncReading,
   versionsWords,
 } from "./sync-state";
+import { settingsIn, syncIn } from "./within";
 
 const SYNC_VIEW = { to: "view", view: "sync" } as const;
 /** The right bank holds about four stones: some files in two versions, and the notices. */
 const CONFLICTS_ON_THE_BANK = 3;
 
-/** What *Sync now* is doing, and what it did, for long enough to read ({@link SAID_MS}). */
-export interface SyncNow {
-  running: boolean;
+/** One press of *Sync now*: the domains it is about, and what it did, for long enough to read ({@link SAID_MS}). */
+export interface SyncRun {
+  of: readonly string[];
+  /** `null` while it runs. */
   said: string | null;
+  running: boolean;
+}
+
+/**
+ * What the runs come to on the stone of `domains`, or on the one of all: a run of others is not told there,
+ * and what one did for some others too is not either, since it counts them together.
+ */
+function runsIn(runs: readonly SyncRun[], domains: readonly string[] | null) {
+  const its = (one: string) => domains === null || domains.includes(one);
+  const said = runs.filter(({ of }) => of.every(its)).flatMap((run) => run.said ?? []);
+  return {
+    running: runs.some(({ running, of }) => running && of.some(its)),
+    said: said.join(" ") || null,
+  };
 }
 
 /** Whatever changes meanwhile: an upload alone says something new every few seconds. */
@@ -161,15 +182,25 @@ function onTheMap(read: SyncRead, drives: readonly ListedDrive[]) {
   return [...links].map(([link, at]) => ({ link, ...at }));
 }
 
+/** Where it stands, and its settings, where it has them. */
+interface SyncStands {
+  at?: readonly NodeAt[];
+  settings?: SettingsHere | null;
+  /** The drives it is said of; `null` of all of them. */
+  of?: readonly string[] | null;
+}
+
 /** `null` where this device keeps no drive in step with a server. */
 export function syncVm(
   read: SyncRead,
-  now: SyncNow,
+  runs: readonly SyncRun[],
   run: (domains: Domains) => ReturnType<PlaceAct["run"]>,
+  { at = [], settings = null, of = null }: SyncStands = {},
 ): PlaceVm | null {
   const { vm, failed } = read;
   if (vm === null ? failed === null : vm.domains.length === 0) return null;
   const drives = listedDrives(read);
+  const now = runsIn(runs, of);
   const able = (vm?.domains ?? [])
     .filter(({ error, link }) => error === null && link !== "stopped")
     .map(({ domain }) => ({ domain }));
@@ -180,9 +211,9 @@ export function syncVm(
     title: "Sync",
     icon: "sync",
     cloth: "jade",
-    folders: [],
+    folders: stonesOf(at, []),
     reading: syncReading(read),
-    face: {
+    face: settings?.face ?? {
       lead: failed ?? vm?.serverSentence ?? null,
       acts: [
         {
@@ -193,6 +224,7 @@ export function syncVm(
           off: now.running ? "Syncing now." : off,
           run: () => run(able),
         },
+        ...(settings === null ? [] : [settings.act]),
       ],
       rows: drives.flatMap((one) => [driveRow(read, one), ...filesUnder(read, one)]),
       empty: failed === null ? "No drive is on this device." : "What was not read is not listed.",
@@ -218,28 +250,51 @@ export function syncVm(
       note: now.said,
     },
     ties: conflicts.map(({ link }): PlaceTie => ({ link, verb: "Two versions" })),
+    within(domains): PlaceSaid | null {
+      const vm = syncVm(syncIn(read, domains), runs, run, { at, settings, of: domains });
+      return vm && { reading: vm.reading, face: settingsIn(vm.face, domains) };
+    },
   };
 }
 
-export function SyncPlace() {
+const NOWHERE: readonly NodeAt[] = [];
+
+export function SyncPlace({ at = NOWHERE }: Partial<Pick<NodeSlotProps, "at">>) {
   const read = useSignal(syncSignal);
   const hidden = useHiddenViews().includes("sync");
-  const [now, setNow] = useState<SyncNow>({ running: false, said: null });
+  const settings = useSettingsHere("sync");
+  const [runs, setRuns] = useState<readonly SyncRun[]>([]);
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   useEffect(() => {
-    if (now.said === null) return;
-    const timer = setTimeout(() => setNow({ running: false, said: null }), SAID_MS);
-    return () => clearTimeout(timer);
-  }, [now]);
+    const set = timers.current;
+    return () => {
+      for (const timer of set) clearTimeout(timer);
+      set.clear();
+    };
+  }, []);
   const vm = useMemo(() => {
     if (hidden) return null;
-    return syncVm(read, now, async (domains) => {
-      setNow({ running: true, said: null });
+    const run = async (domains: Domains) => {
+      const of = domains.map(({ domain }) => domain);
+      const mine: SyncRun = { of, said: null, running: true };
+      // What an earlier one did for any of them is over.
+      setRuns((all) => [
+        ...all.filter((one) => one.running || !one.of.some((domain) => of.includes(domain))),
+        mine,
+      ]);
       const { said, refused } = await syncNow(domains);
       await readSyncAgain();
-      setNow({ running: false, said });
+      const done: SyncRun = { of, said, running: false };
+      setRuns((all) => all.map((one) => (one === mine ? done : one)));
+      const timer = setTimeout(() => {
+        timers.current.delete(timer);
+        setRuns((all) => all.filter((one) => one !== done));
+      }, SAID_MS);
+      timers.current.add(timer);
       return refused;
-    });
-  }, [read, now, hidden]);
+    };
+    return syncVm(read, runs, run, { at, settings });
+  }, [read, runs, hidden, at, settings]);
   useEffect(() => publishPlace("sync", vm), [vm]);
   useEffect(() => () => publishPlace("sync", null), []);
   return null;

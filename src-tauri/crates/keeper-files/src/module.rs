@@ -10,20 +10,23 @@
 //! each call flushes the queue and runs the device's round, as 116.4's verbs
 //! did. The answers are the JSON those verbs printed, without `ok`.
 
+mod hand_in;
 mod live_view;
 mod memory;
 mod review;
+mod versions;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
-    drive_root_refused, AcknowledgeInput, ContextCheckAnswer, ContextCheckInput, ContextReadAnswer,
-    ContextReadInput, DecideInput, DeleteInput, DomainTarget, DrivesInput, EventInput,
-    FilesWritesInput, GetInput, HistoryInput, LsInput, MkdirInput, MoveInput, ProposalInput,
-    ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
-    PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
+    drive_root_refused, AcknowledgeInput, CompareInput, ContextCheckAnswer, ContextCheckInput,
+    ContextReadAnswer, ContextReadInput, DecideInput, DeleteInput, DomainTarget, DrivesInput,
+    EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput, MkdirInput,
+    MoveInput, ProposalInput, ProposalsInput, ProposeInput, PutInput, RestoreInput,
+    UnreviewedInput, VersionsInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES,
+    WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
@@ -471,7 +474,8 @@ pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
     }))
 }
 
-/// `files.get`: the file into the cache, and a copy to `out`.
+/// `files.get`: the file, or one of its versions, into the cache, and a copy
+/// to `out`.
 ///
 /// # Errors
 /// A usage error, or the file cannot be fetched or copied.
@@ -481,19 +485,25 @@ pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let fetched = files.get(&at, &mut |_| {}).map_err(|e| op_error(&e))?;
+    let (fetched, version) = files
+        .get_at(&at, input.revision.as_deref(), &mut |_| {})
+        .map_err(|e| op_error(&e))?;
     if let Some(out) = &input.out {
         std::fs::copy(&fetched.file, out)
             .map_err(|e| OpError::new(ErrorCode::Internal, "storage", e.to_string()))?;
     }
-    Ok(json!({
+    let mut answer = json!({
         "entry": fetched.entry,
         "file": fetched.file,
         "out": input.out,
         "fetched": fetched.fetched,
         "bytes_fetched": fetched.bytes_fetched,
         "grants": fetched.grants,
-    }))
+    });
+    if let Some(version) = version {
+        answer["version"] = json!(version);
+    }
+    Ok(answer)
 }
 
 /// A put's inline bytes (`content`), decoded: base64, at most
@@ -593,6 +603,12 @@ fn source_of(
 /// # Errors
 /// A usage error, or the put or the proposal fails.
 pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
+    put_as(files, input, false)
+}
+
+/// [`put`], for a program on the socket when `wire` is set: then it never
+/// writes over a file that waits in the inbox.
+fn put_as(files: &Files, input: &PutInput, wire: bool) -> Result<Value, OpError> {
     let at = target(
         input.drive.as_ref(),
         input.entry.as_ref(),
@@ -612,9 +628,22 @@ pub fn put(files: &Files, input: &PutInput) -> Result<Value, OpError> {
             .map_err(|e| op_error(&e))?;
         return Ok(proposed_answer(&proposed));
     }
-    let report = files
-        .put_by(&file, &at, input.written, &mut |_| {})
-        .map_err(|e| op_error(&e))?;
+    let report = if wire {
+        files
+            .put_by_a_program(&file, &at, &mut |_| {})
+            .map_err(|e| op_error(&e))?
+            .ok_or_else(|| {
+                OpError::new(
+                    ErrorCode::Conflict,
+                    "waits_in_inbox",
+                    "a file waits there in the inbox by now, which only the person replaces",
+                )
+            })?
+    } else {
+        files
+            .put_by(&file, &at, input.written, &mut |_| {})
+            .map_err(|e| op_error(&e))?
+    };
     Ok(put_answer(&report))
 }
 
@@ -667,10 +696,14 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.get" => get(files, &read(input)?),
         "files.put" => put(files, &read(input)?),
         "files.propose" => review::propose(files, &read(input)?),
+        "files.hand_in" => Err(hand_in::elsewhere()),
         "files.move" => review::move_entry(files, &read(input)?),
         "files.delete" => review::delete_entry(files, &read(input)?),
         "files.mkdir" => mkdir(files, &read(input)?),
         "files.history" => review::history(files, &read(input)?),
+        "files.versions" => versions::versions(files, &read(input)?),
+        "files.compare" => versions::compare(files, &read(input)?),
+        "files.restore" => versions::restore(files, &read(input)?),
         "files.proposals" => review::proposals(files, &read(input)?),
         "files.proposal" => review::proposal(files, &read(input)?),
         "files.unreviewed" => review::unreviewed(files, &read(input)?),
@@ -962,6 +995,21 @@ impl Module for FilesModule {
         bind!(
             read,
             Read,
+            "files.versions",
+            VersionsInput,
+            versions::versions
+        );
+        bind!(read, Read, "files.compare", CompareInput, versions::compare);
+        bind!(
+            write,
+            Write,
+            "files.restore",
+            RestoreInput,
+            versions::restore
+        );
+        bind!(
+            read,
+            Read,
             "files.proposals",
             ProposalsInput,
             review::proposals
@@ -994,10 +1042,14 @@ impl Module for FilesModule {
             "files.put",
             move |ctx: CallContext<Write>, mut input: PutInput| {
                 let held = Arc::clone(&held);
-                input.written &= editing && ctx.caller().is_local();
+                let wire = !ctx.caller().is_local();
+                input.written &= editing && !wire;
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| put(files, &input)).await
+                    blocking(&held, target, run_round, move |files| {
+                        put_as(files, &input, wire)
+                    })
+                    .await
                 }
             },
         );
@@ -1038,6 +1090,28 @@ impl Module for FilesModule {
                             not_a_root(files, drive, entry, input.path.as_ref())?;
                         }
                         review::delete_entry(files, &input)
+                    })
+                    .await
+                }
+            },
+        );
+        // A result handed in is a program's: from the socket alone, where the
+        // host keeps its place and its sources (D-80).
+        let held = Arc::clone(&self.bindings);
+        bindings.write(
+            "files.hand_in",
+            move |ctx: CallContext<Write>, input: HandInInput| {
+                let held = Arc::clone(&held);
+                let refused = if ctx.caller().is_local() {
+                    Err(hand_in::elsewhere())
+                } else {
+                    wire_proposal_bound(Some(&input.content))
+                };
+                async move {
+                    refused?;
+                    let target = input.target.clone();
+                    blocking(&held, target, run_round, move |files| {
+                        hand_in::hand_in(files, &input)
                     })
                     .await
                 }
@@ -1306,6 +1380,42 @@ mod tests {
                 let parsed: Result<ProposeInput, _> = serde_json::from_value(fixed);
                 assert!(parsed.is_ok(), "{}: {parsed:?}", case["id"]);
             }
+        }
+    }
+
+    /// CR-5, E04-REQ-20: `files.put`'s `wire_gate` over its committed vectors:
+    /// a file that waits in the inbox, or one nobody could look up, is proposed.
+    #[test]
+    fn put_gate_over_its_vectors() {
+        use keeper_files_api::catalogue::{put_gate, PUT_WIRE_GATE_VECTORS};
+        use keeper_runtime_api::{EdgeFacts, Facts, FileAt, Gate};
+        struct Said(Option<bool>);
+        impl Facts for Said {
+            fn node_kind(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn edge(&self, _: &str) -> Option<EdgeFacts> {
+                None
+            }
+            fn waits_in_inbox(&self, _: FileAt<'_>) -> Option<bool> {
+                self.0
+            }
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(PUT_WIRE_GATE_VECTORS);
+        let text = std::fs::read_to_string(&path).expect("the vectors file");
+        let vectors: Value = serde_json::from_str(&text).expect("json");
+        let cases = vectors["cases"].as_array().expect("cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let gate = put_gate(&case["input"], &Said(case["waits"].as_bool()));
+            let said = match gate {
+                Gate::Pass => "pass",
+                Gate::Refuse(_) => "refuse",
+                Gate::ProposeOnly(_) => "propose_only",
+            };
+            assert_eq!(said, case["expect"], "{}", case["id"]);
         }
     }
 }

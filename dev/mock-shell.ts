@@ -223,12 +223,14 @@ import {
 } from "./recording-open-fixture";
 import { stopped } from "./river-cypher-fixture";
 import {
+  doingsRiver,
   growRiver,
   MODULE_IDS,
   RIVER_DOMAIN,
   RIVER_DRIVES,
   riverLeafText,
   shapeRiver,
+  sourceRiver,
   studyRiver,
   TEAM_DOMAIN,
   TOPIC_DRIVES,
@@ -238,6 +240,7 @@ import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
+import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
 
 /** Roughly now, so relative timestamps read as "3 min ago" rather than 1970. */
 const NOW = Date.now();
@@ -10145,6 +10148,38 @@ let wireProposals: WireProposalsVm = {
             ],
             counts: [{ kind: "create", count: 1 }],
           }),
+          // A result an agent handed in (D-80): the file, and what approving it ties it to.
+          wireEntry("01J0000000000000000000000A", {
+            module: "files",
+            door: "mcp",
+            operations: [
+              {
+                kind: "create",
+                names: [
+                  { id: "01J0000000000000000000000G", title: "Ferry report.md" },
+                  { id: "01J0000000000000000000000H", title: "review" },
+                ],
+                values: [
+                  {
+                    field: "name",
+                    old: null,
+                    new: JSON.stringify("Ferry report.md"),
+                    generated: false,
+                  },
+                  { field: "size", old: null, new: "4210", generated: false },
+                ],
+                changedSinceProposed: false,
+              },
+            ],
+            counts: [{ kind: "create", count: 1 }],
+            handIn: {
+              place: { id: "01J0000000000000000000000J", title: "Trips" },
+              sources: [
+                { id: "01J0000000000000000000000K", title: "Ferry times" },
+                { id: "01J0000000000000000000000M", title: "Budget 2027" },
+              ],
+            },
+          }),
           // A file delete proposed through the socket (123.7), as
           // `wire_list` renders it: the revision the proposal recorded and,
           // while the file is still at it, that revision's content; the
@@ -10351,6 +10386,9 @@ const RIVER_OPERATIONS = [
   "files.get",
   "files.put",
   "files.move",
+  "files.versions",
+  "files.compare",
+  "files.restore",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
@@ -10360,6 +10398,8 @@ const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
 const riverFake = riverTransport({
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
+    const versions = versionsCall(operation, input);
+    if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
     if (target?.domain === failingDrive && (run || operation === "graph.search")) {
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
@@ -10399,12 +10439,17 @@ if (riverParam === "inbox") shapeInbox();
 else if (modulesParam) {
   shapeRiver(riverParam === "modules");
   // What the calendar's fixture says was recorded during its Planning.
-  if (riverParam === "modules") growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+  if (riverParam === "modules") {
+    growRiver.folder("mt-talk", "planning-talk", MODULE_IDS.calls);
+    doingsRiver();
+  }
 } else if (riverParam === "topics") {
   // `?profile=2` has the second drive at an older profile, which has no topics.
   const beta = new URLSearchParams(window.location.search).get("profile");
   studyRiver(beta === null ? {} : { beta: Number(beta) });
-} else growSearch();
+} else if (riverParam === "sources") sourceRiver();
+else growSearch();
+if (versionsParam !== null) servePictures();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
@@ -10573,7 +10618,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
   files_readonly_text: (payload) => {
     if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
-    const text = riverLeafText(String(payload.entryId ?? ""));
+    const entryId = String(payload.entryId ?? "");
+    const contentId = payload.contentId == null ? undefined : String(payload.contentId);
+    const text = versionBody(entryId, contentId) ?? riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
@@ -11946,6 +11993,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_readonly_get: ({ entryId }) =>
     isOfRecording(String(entryId)) ? fetchOfRecording(String(entryId)) : null,
   files_readonly_bytes: () => bytesOfRecording(),
+  // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
+  files_drive_of: () =>
+    versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },
   files_set_folder: (payload): null => {
     if (payload.domain === MOCK_OPEN.domain) {
       MOCK_OPEN_FOLDER.folder = String(payload.folder ?? "");

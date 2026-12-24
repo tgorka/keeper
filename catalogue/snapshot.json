@@ -5737,6 +5737,377 @@
     },
     {
       "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "compare"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.compare",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.compare`' input: two versions of one file, each by its revision.",
+        "properties": {
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "The older version's revision.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "to": {
+            "description": "The newer version's revision.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "from",
+          "to"
+        ],
+        "title": "CompareInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "ComparedLine": {
+            "additionalProperties": false,
+            "description": "One line of a comparison, without its end.",
+            "properties": {
+              "change": {
+                "$ref": "#/$defs/LineChange"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "change",
+              "text"
+            ],
+            "type": "object"
+          },
+          "ComparedPart": {
+            "additionalProperties": false,
+            "description": "Lines that changed, with a few before and after them.",
+            "properties": {
+              "from_line": {
+                "description": "Its first line in the older text, from 1.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "lines": {
+                "items": {
+                  "$ref": "#/$defs/ComparedLine"
+                },
+                "type": "array"
+              },
+              "to_line": {
+                "description": "Its first line in the newer text, from 1.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "from_line",
+              "to_line",
+              "lines"
+            ],
+            "type": "object"
+          },
+          "FileVersion": {
+            "additionalProperties": false,
+            "description": "One version of a file.",
+            "properties": {
+              "approved_by": {
+                "description": "Who approved it, where it was proposed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "description": "When, in milliseconds since the Unix epoch.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "by": {
+                "description": "Whose content it is, by the name the domain knows them by.",
+                "type": "string"
+              },
+              "change": {
+                "$ref": "#/$defs/VersionChange"
+              },
+              "content_id": {
+                "description": "What it holds: two versions of one content id hold the same bytes.",
+                "type": "string"
+              },
+              "event_id": {
+                "description": "The event that did.",
+                "type": "string"
+              },
+              "origin": {
+                "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "description": "The file's revision that gave it this content: what a version is named by.",
+                "type": "string"
+              },
+              "size": {
+                "description": "Its size in bytes, where the history says.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "revision",
+              "event_id",
+              "at_ms",
+              "by",
+              "change",
+              "content_id"
+            ],
+            "type": "object"
+          },
+          "LineChange": {
+            "enum": [
+              "same",
+              "added",
+              "removed"
+            ],
+            "type": "string"
+          },
+          "LineEnds": {
+            "description": "How a text ends its lines; `none` has one line and no end.",
+            "enum": [
+              "none",
+              "lf",
+              "crlf",
+              "cr",
+              "mixed"
+            ],
+            "type": "string"
+          },
+          "NotCompared": {
+            "description": "Why two versions are not compared line by line.",
+            "enum": [
+              "not_text",
+              "too_large"
+            ],
+            "type": "string"
+          },
+          "TextComparison": {
+            "additionalProperties": false,
+            "description": "What differs between two texts.",
+            "properties": {
+              "added": {
+                "description": "All that were added, and all that were removed, `cut` or not.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cut": {
+                "description": "`parts` ends early, or a line in it does.",
+                "type": "boolean"
+              },
+              "from_ends": {
+                "$ref": "#/$defs/TextEnds"
+              },
+              "parts": {
+                "items": {
+                  "$ref": "#/$defs/ComparedPart"
+                },
+                "type": "array"
+              },
+              "removed": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "to_ends": {
+                "$ref": "#/$defs/TextEnds"
+              }
+            },
+            "required": [
+              "added",
+              "removed",
+              "parts",
+              "cut",
+              "from_ends",
+              "to_ends"
+            ],
+            "type": "object"
+          },
+          "TextEnds": {
+            "additionalProperties": false,
+            "description": "The line ends of a text, which are no part of the compared lines.",
+            "properties": {
+              "last": {
+                "description": "Whether its last line has an end too.",
+                "type": "boolean"
+              },
+              "lines": {
+                "$ref": "#/$defs/LineEnds"
+              }
+            },
+            "required": [
+              "lines",
+              "last"
+            ],
+            "type": "object"
+          },
+          "VersionChange": {
+            "description": "What gave the file this content.",
+            "enum": [
+              "created",
+              "changed",
+              "reversed",
+              "restored"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.compare`' answer: both versions, and the lines that differ\n(`text`), or why there are none (`not_compared`).",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "from": {
+            "$ref": "#/$defs/FileVersion"
+          },
+          "not_compared": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NotCompared"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "round": true,
+          "round_error": true,
+          "text": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TextComparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "$ref": "#/$defs/FileVersion"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "from",
+          "to"
+        ],
+        "title": "CompareAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "two versions of a file, and for a text the lines that were added and removed",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "files",
@@ -6994,7 +7365,7 @@
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`files.get`'s input: one file, by drive and path or by entry id.",
+        "description": "`files.get`'s input: one file, by drive and path or by entry id, as it is\nor as it was at a `revision`.",
         "properties": {
           "drive": {
             "description": "The drive's name.",
@@ -7019,6 +7390,13 @@
           },
           "path": {
             "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "The file as it was at this revision, one `files.versions` names; the\nfile as it is when absent.",
             "type": [
               "string",
               "null"
@@ -7054,11 +7432,83 @@
               "domain"
             ],
             "type": "object"
+          },
+          "FileVersion": {
+            "additionalProperties": false,
+            "description": "One version of a file.",
+            "properties": {
+              "approved_by": {
+                "description": "Who approved it, where it was proposed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "description": "When, in milliseconds since the Unix epoch.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "by": {
+                "description": "Whose content it is, by the name the domain knows them by.",
+                "type": "string"
+              },
+              "change": {
+                "$ref": "#/$defs/VersionChange"
+              },
+              "content_id": {
+                "description": "What it holds: two versions of one content id hold the same bytes.",
+                "type": "string"
+              },
+              "event_id": {
+                "description": "The event that did.",
+                "type": "string"
+              },
+              "origin": {
+                "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "description": "The file's revision that gave it this content: what a version is named by.",
+                "type": "string"
+              },
+              "size": {
+                "description": "Its size in bytes, where the history says.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "revision",
+              "event_id",
+              "at_ms",
+              "by",
+              "change",
+              "content_id"
+            ],
+            "type": "object"
+          },
+          "VersionChange": {
+            "description": "What gave the file this content.",
+            "enum": [
+              "created",
+              "changed",
+              "reversed",
+              "restored"
+            ],
+            "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`files.get`'s answer: the file is named by the path of the cached\ncopy it wrote (and of `out`), never carried inline.",
+        "description": "`files.get`'s answer: the file is named by the path of the cached\ncopy it wrote (and of `out`), never carried inline. `entry` is the file as\nit is; with an older `revision`, `version` says what `file` holds.",
         "properties": {
           "at": {
             "$ref": "#/$defs/AtAnswer"
@@ -7084,7 +7534,17 @@
             ]
           },
           "round": true,
-          "round_error": true
+          "round_error": true,
+          "version": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FileVersion"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
         },
         "required": [
           "at",
@@ -7103,12 +7563,244 @@
       "scope": {
         "domain": "/target"
       },
-      "summary": "a file into the device's cache, fetched only when not cached; answers the cached file's path, never its bytes",
+      "summary": "a file, as it is or as it was at a revision, into the device's cache, fetched only when not cached; answers the cached file's path, never its bytes",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
       "wire_forbid": [
         "/out"
+      ],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/name"
+        ],
+        "words": [
+          "files",
+          "hand-in"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.hand_in",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.hand_in`' input (D-80): what a program made for the person, as one\nproposal. Approved in keeper, it is a new file in `inbox/review`, tied to\nthe place it is meant for and to what it was made from.",
+        "properties": {
+          "content": {
+            "description": "The file's bytes, base64, at most 768 KiB once decoded.",
+            "type": "string"
+          },
+          "drive": {
+            "description": "The drive's name, where the domain has several and no place says which.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at_ms": {
+            "description": "The proposal's expiry, in milliseconds since the Unix epoch: set by\nkeeper.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The file's name, with its extension. Where the name is taken, a\nnumbered one is proposed, and the answer says which.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where it is meant to go: a link to a folder or another collection of\nthe domain, `keeper://d/<domain>/node/<id>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewers": {
+            "description": "The device's own person, who decides it: set by keeper.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "reviewer"
+          },
+          "sources": {
+            "description": "What it was made from: links to at most eight nodes of the domain.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array",
+            "x-cli-flag": "source"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "name",
+          "content"
+        ],
+        "title": "HandInInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "HandIn": {
+            "additionalProperties": false,
+            "description": "What a hand-in is tied to once its file is there: nodes, by id.",
+            "properties": {
+              "entry_id": {
+                "description": "The entry the file gets.",
+                "type": "string"
+              },
+              "place": {
+                "description": "The collection it is meant for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sources": {
+                "description": "The nodes it was made from.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "entry_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.hand_in`' answer: the proposal, the name and the place on the\ndrive its file gets once it is approved, and whether that name is not\nthe one asked for.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "drive": {
+            "type": "string"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "hand_in": {
+            "$ref": "#/$defs/HandIn",
+            "description": "What is tied to it after the approval, by id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": true,
+          "outcome": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "proposal_digest": true,
+          "proposal_id": true,
+          "proposal_revision": true,
+          "renamed": {
+            "type": "boolean"
+          },
+          "request_id": true,
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome",
+          "request_id",
+          "proposal_id",
+          "proposal_revision",
+          "proposal_digest",
+          "operations",
+          "drive",
+          "path",
+          "name",
+          "renamed",
+          "hand_in"
+        ],
+        "title": "HandInAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "itself",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "hand in a finished result as one proposal: a new file in the inbox's review folder, with the place it is meant for and what it was made from",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [
+        {
+          "fixed": "device_actor",
+          "pointer": "/reviewers"
+        },
+        {
+          "fixed": {
+            "expires_in_ms": 604800000
+          },
+          "pointer": "/expires_at_ms"
+        }
+      ],
+      "wire_forbid": [
+        "/reviewers",
+        "/expires_at_ms"
       ],
       "wire_gate": false,
       "wire_refuse": false
@@ -9245,7 +9937,8 @@
       "summary": "put a file in a drive, from a local file or inline: uploaded, then committed (queued while offline), or proposed",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/files.put.to_proposal.json": "e9cc5557a8fd987b2f42c7f0f22edb61764efd4355223b6854b700163efc919d"
+        "catalogue/vectors/files.put.to_proposal.json": "e9cc5557a8fd987b2f42c7f0f22edb61764efd4355223b6854b700163efc919d",
+        "catalogue/vectors/files.put.wire_gate.json": "2c2f119552910c02b846579e92dfbc242f21f4b4ac935cd4efca3f6b6c1e3576"
       },
       "wire_fix": [],
       "wire_forbid": [
@@ -9256,6 +9949,147 @@
         "/expires_at_ms",
         "/change_set"
       ],
+      "wire_gate": true,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "restore"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.restore",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.restore`' input: the version of one file to put back.",
+        "properties": {
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "over": {
+            "description": "The newest version whoever asks has seen, by its revision: if the file\nhas another by now, nothing is written.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "The version to put back, by its revision.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "revision",
+          "over"
+        ],
+        "title": "RestoreInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.restore`' answer: `restored`, or nothing was written, because the\nfile has another version by now (`changed`), holds that content already\n(`unchanged`), or has changes on this device that were not sent yet\n(`unsent`).",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome"
+        ],
+        "title": "RestoreAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "put a version of a file back as its newest, all others kept; nothing is written when the file has another version than the one named by then",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": false
     },
@@ -9509,6 +10343,244 @@
         "domain": "/target"
       },
       "summary": "one page of the unreviewed agent-, tool- and job-origin events",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "versions"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.versions",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.versions`' input: a page of the versions of one file.",
+        "properties": {
+          "before": {
+            "description": "Only versions older than this one, named by its revision: the `next` of\nthe page before.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum number of versions to return, up to 100.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "VersionsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "FileVersion": {
+            "additionalProperties": false,
+            "description": "One version of a file.",
+            "properties": {
+              "approved_by": {
+                "description": "Who approved it, where it was proposed.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "at_ms": {
+                "description": "When, in milliseconds since the Unix epoch.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "by": {
+                "description": "Whose content it is, by the name the domain knows them by.",
+                "type": "string"
+              },
+              "change": {
+                "$ref": "#/$defs/VersionChange"
+              },
+              "content_id": {
+                "description": "What it holds: two versions of one content id hold the same bytes.",
+                "type": "string"
+              },
+              "event_id": {
+                "description": "The event that did.",
+                "type": "string"
+              },
+              "origin": {
+                "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "description": "The file's revision that gave it this content: what a version is named by.",
+                "type": "string"
+              },
+              "size": {
+                "description": "Its size in bytes, where the history says.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "revision",
+              "event_id",
+              "at_ms",
+              "by",
+              "change",
+              "content_id"
+            ],
+            "type": "object"
+          },
+          "VersionChange": {
+            "description": "What gave the file this content.",
+            "enum": [
+              "created",
+              "changed",
+              "reversed",
+              "restored"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.versions`' answer: the newest first, each a content the file held.\n`next` is what `before` is on the next page; `newest` is the version the\nfile holds now, on every page.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "entry": true,
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "newest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "round": true,
+          "round_error": true,
+          "versions": {
+            "items": {
+              "$ref": "#/$defs/FileVersion"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "at",
+          "flushed",
+          "entry",
+          "versions"
+        ],
+        "title": "VersionsAnswer",
+        "type": "object"
+      },
+      "page": {
+        "cursor": "/before",
+        "limit": "/limit",
+        "next": "/next"
+      },
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one page of a file's versions, the newest first: when, whose, how large and what kind of change",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -11644,6 +12716,9 @@
                   "null"
                 ]
               },
+              "source": {
+                "type": "string"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -12511,6 +13586,9 @@
               },
               {
                 "properties": {
+                  "address": {
+                    "type": "string"
+                  },
                   "kind": {
                     "const": "new"
                   },
@@ -12714,8 +13792,8 @@
       "summary": "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/graph.edit.to_proposal.json": "3f1e632c3fb914f16c4a2ea5f09f25562b1b0f2a34fa7e812b7ac3f458154dce",
-        "catalogue/vectors/graph.edit.wire_gate.json": "f3461bf1640c723188a0f86087f842ca6b3881de53b73f52d63b29f1799a4c08"
+        "catalogue/vectors/graph.edit.to_proposal.json": "fc47eb3e908474a220b3185b6dcbcf67daa059a93434ff3a3bdc9705e0c0d1bf",
+        "catalogue/vectors/graph.edit.wire_gate.json": "fdac74e51224da22c71adbd245a401efe67d654ba0cde0bed404430f083668c0"
       },
       "wire_fix": [],
       "wire_forbid": [],
@@ -13633,6 +14711,9 @@
                   "integer",
                   "null"
                 ]
+              },
+              "source": {
+                "type": "string"
               },
               "tag": {
                 "type": [
@@ -16302,6 +17383,9 @@
                   "null"
                 ]
               },
+              "source": {
+                "type": "string"
+              },
               "tag": {
                 "type": [
                   "string",
@@ -16790,6 +17874,9 @@
                   "integer",
                   "null"
                 ]
+              },
+              "source": {
+                "type": "string"
               },
               "tag": {
                 "type": [
@@ -17498,6 +18585,9 @@
                   "integer",
                   "null"
                 ]
+              },
+              "source": {
+                "type": "string"
               },
               "tag": {
                 "type": [
@@ -23258,6 +24348,9 @@
               "gated": {
                 "description": "A gate made it a proposal under `apply`.",
                 "type": "boolean"
+              },
+              "hand_in": {
+                "description": "What a result handed in is tied to after the approval (D-80), as the\nfiles module said it: the entry its file gets, its place, its sources."
               },
               "made_at_ms": {
                 "description": "When the wire made it, in ms since the epoch.",

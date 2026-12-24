@@ -412,6 +412,9 @@ pub(crate) mod linked {
                 bytes: entry.bytes,
                 gated: entry.gated,
                 module: Some(entry.module),
+                hand_in: entry
+                    .hand_in
+                    .and_then(|hand_in| serde_json::from_value(hand_in).ok()),
             })
             .collect())
     }

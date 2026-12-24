@@ -1835,6 +1835,62 @@
   flex: 1 1 100%;
 }
 
+/* The features that are part of this one: a line each, two abreast where the rock is wide. */
+.place-strip-parts {
+  display: grid;
+  flex: 1 1 100%;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17em), 1fr));
+  gap: 1px 14px;
+  min-width: 0;
+  /* On a low map they give way to the folder's own list, and scroll: two and a half are in sight. */
+  max-height: max(68px, 40cqh - 184px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  font-size: var(--place-small);
+  list-style: none;
+}
+
+.place-strip-part {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  width: 100%;
+  min-width: 0;
+  min-height: 27px;
+  border-radius: 4px;
+  color: var(--journey-ink);
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.place-strip-part-name {
+  flex: none;
+}
+
+.place-strip-part-says {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--face-mist);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-strip-part[data-tone="warn"] :is(.place-stone-act-icon, .place-strip-part-says) {
+  color: var(--place-warn);
+}
+
+.place-strip-part:hover .place-strip-part-name {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.place-strip-part:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 1px;
+}
+
 /* ── Its neighbours on the right bank (story 2) ── */
 .journey-plane .place-link-detail {
   display: flex;

@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "e5b9a55d80e420968f694adf98dfeb3edd1f03cd778a45844e5cb26826c168d2";
+export const CATALOGUE_DIGEST = "c56731bdb25573b962d188438e11f7aabdeabc4491d6d05e2f721af64920aa6c";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -879,6 +879,72 @@ export type CommittedOrProposedAnswer = FilesDeleteCommittedAnswer | FilesDelete
  */
 export type CompanionNoInput = Record<string, never>;
 
+/**
+ * `files.compare`' answer: both versions, and the lines that differ
+ * (`text`), or why there are none (`not_compared`).
+ */
+export type CompareAnswer = {
+  at: AtAnswer;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  from: FileVersion;
+  not_compared?: NotCompared | null;
+  round?: unknown;
+  round_error?: unknown;
+  text?: TextComparison | null;
+  to: FileVersion;
+};
+
+/**
+ * `files.compare`' input: two versions of one file, each by its revision.
+ */
+export type CompareInput = {
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * The older version's revision.
+   */
+  from: string;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  target: FilesDomainTarget;
+  /**
+   * The newer version's revision.
+   */
+  to: string;
+};
+
+/**
+ * One line of a comparison, without its end.
+ */
+export type ComparedLine = {
+  change: LineChange;
+  text: string;
+};
+
+/**
+ * Lines that changed, with a few before and after them.
+ */
+export type ComparedPart = {
+  /**
+   * Its first line in the older text, from 1.
+   */
+  from_line: number;
+  lines: Array<ComparedLine>;
+  /**
+   * Its first line in the newer text, from 1.
+   */
+  to_line: number;
+};
+
 export type ContextCheckAnswer = {
   allowed: boolean;
 };
@@ -1379,6 +1445,46 @@ export type FailureAnswer = {
   sentence?: string | null;
 };
 
+/**
+ * One version of a file.
+ */
+export type FileVersion = {
+  /**
+   * Who approved it, where it was proposed.
+   */
+  approved_by?: string | null;
+  /**
+   * When, in milliseconds since the Unix epoch.
+   */
+  at_ms: number;
+  /**
+   * Whose content it is, by the name the domain knows them by.
+   */
+  by: string;
+  change: VersionChange;
+  /**
+   * What it holds: two versions of one content id hold the same bytes.
+   */
+  content_id: string;
+  /**
+   * The event that did.
+   */
+  event_id: string;
+  /**
+   * Whether that is a person (`human`), an `agent`, a `tool`, an `import` or
+   * a `job`; absent where nobody can tell.
+   */
+  origin?: string | null;
+  /**
+   * The file's revision that gave it this content: what a version is named by.
+   */
+  revision: string;
+  /**
+   * Its size in bytes, where the history says.
+   */
+  size?: number | null;
+};
+
 export type FilesContextCheckInput = {
   content_id: string;
   entry_id: string;
@@ -1687,7 +1793,8 @@ export type FreshnessAnswer = "current" | "offline" | "local";
 
 /**
  * `files.get`'s answer: the file is named by the path of the cached
- * copy it wrote (and of `out`), never carried inline.
+ * copy it wrote (and of `out`), never carried inline. `entry` is the file as
+ * it is; with an older `revision`, `version` says what `file` holds.
  */
 export type GetAnswer = {
   at: AtAnswer;
@@ -1701,10 +1808,12 @@ export type GetAnswer = {
   out?: string | null;
   round?: unknown;
   round_error?: unknown;
+  version?: FileVersion | null;
 };
 
 /**
- * `files.get`'s input: one file, by drive and path or by entry id.
+ * `files.get`'s input: one file, by drive and path or by entry id, as it is
+ * or as it was at a `revision`.
  */
 export type GetInput = {
   /**
@@ -1723,6 +1832,11 @@ export type GetInput = {
    * The drive-relative path.
    */
   path?: string | null;
+  /**
+   * The file as it was at this revision, one `files.versions` names; the
+   * file as it is when absent.
+   */
+  revision?: string | null;
   target: FilesDomainTarget;
 };
 
@@ -2621,6 +2735,7 @@ export type GraphRiverNodeVm = {
   module?: string | null;
   priority: GraphRiverPriority;
   priority_number?: number | null;
+  source?: string;
   tag?: string | null;
   title: string;
 };
@@ -2792,6 +2907,7 @@ export type GraphTargetVm = {
   id: string;
   kind: "existing";
 } | {
+  address?: string;
   kind: "new";
   node_kind: string;
   title: string;
@@ -2885,6 +3001,91 @@ export type GraphWatchOutput = {
   domain: string;
   more: boolean;
   revision: string;
+};
+
+/**
+ * What a hand-in is tied to once its file is there: nodes, by id.
+ */
+export type HandIn = {
+  /**
+   * The entry the file gets.
+   */
+  entry_id: string;
+  /**
+   * The collection it is meant for.
+   */
+  place?: string | null;
+  /**
+   * The nodes it was made from.
+   */
+  sources?: Array<string>;
+};
+
+/**
+ * `files.hand_in`' answer: the proposal, the name and the place on the
+ * drive its file gets once it is approved, and whether that name is not
+ * the one asked for.
+ */
+export type HandInAnswer = {
+  at: AtAnswer;
+  drive: string;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  /**
+   * What is tied to it after the approval, by id.
+   */
+  hand_in: HandIn;
+  name: string;
+  operations: unknown;
+  outcome: string;
+  path: string;
+  proposal_digest: unknown;
+  proposal_id: unknown;
+  proposal_revision: unknown;
+  renamed: boolean;
+  request_id: unknown;
+  round?: unknown;
+  round_error?: unknown;
+};
+
+/**
+ * `files.hand_in`' input (D-80): what a program made for the person, as one
+ * proposal. Approved in keeper, it is a new file in `inbox/review`, tied to
+ * the place it is meant for and to what it was made from.
+ */
+export type HandInInput = {
+  /**
+   * The file's bytes, base64, at most 768 KiB once decoded.
+   */
+  content: string;
+  /**
+   * The drive's name, where the domain has several and no place says which.
+   */
+  drive?: string | null;
+  /**
+   * The proposal's expiry, in milliseconds since the Unix epoch: set by
+   * keeper.
+   */
+  expires_at_ms?: number | null;
+  /**
+   * The file's name, with its extension. Where the name is taken, a
+   * numbered one is proposed, and the answer says which.
+   */
+  name: string;
+  /**
+   * Where it is meant to go: a link to a folder or another collection of
+   * the domain, `keeper://d/<domain>/node/<id>`.
+   */
+  place?: string | null;
+  /**
+   * The device's own person, who decides it: set by keeper.
+   */
+  reviewers?: Array<string>;
+  /**
+   * What it was made from: links to at most eight nodes of the domain.
+   */
+  sources?: Array<string>;
+  target: FilesDomainTarget;
 };
 
 export type HealthState = "serving" | "degraded" | "stopped";
@@ -3126,6 +3327,11 @@ export type LedgerEntry = {
    */
   gated: boolean;
   /**
+   * What a result handed in is tied to after the approval (D-80), as the
+   * files module said it: the entry its file gets, its place, its sources.
+   */
+  hand_in?: unknown;
+  /**
    * When the wire made it, in ms since the epoch.
    */
   made_at_ms: number;
@@ -3150,6 +3356,13 @@ export type LeftDomainAnswer = {
   name: string;
   unsent: number;
 };
+
+export type LineChange = "same" | "added" | "removed";
+
+/**
+ * How a text ends its lines; `none` has one line and no end.
+ */
+export type LineEnds = "none" | "lf" | "crlf" | "cr" | "mixed";
 
 /**
  * `sessions.list`'s answer: the domain's sessions, most recent first.
@@ -3451,6 +3664,11 @@ export type NewInput = {
    */
   title?: string | null;
 };
+
+/**
+ * Why two versions are not compared line by line.
+ */
+export type NotCompared = "not_text" | "too_large";
 
 /**
  * One place a note holds the text.
@@ -4032,6 +4250,49 @@ export type Request = {
   action: "expand";
   budget: number;
   handle: string;
+};
+
+/**
+ * `files.restore`' answer: `restored`, or nothing was written, because the
+ * file has another version by now (`changed`), holds that content already
+ * (`unchanged`), or has changes on this device that were not sent yet
+ * (`unsent`).
+ */
+export type RestoreAnswer = {
+  at: AtAnswer;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  outcome: string;
+  round?: unknown;
+  round_error?: unknown;
+};
+
+/**
+ * `files.restore`' input: the version of one file to put back.
+ */
+export type RestoreInput = {
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * The newest version whoever asks has seen, by its revision: if the file
+   * has another by now, nothing is written.
+   */
+  over: string;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  /**
+   * The version to put back, by its revision.
+   */
+  revision: string;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -4681,6 +4942,35 @@ export type TargetOnly = {
 };
 
 /**
+ * What differs between two texts.
+ */
+export type TextComparison = {
+  /**
+   * All that were added, and all that were removed, `cut` or not.
+   */
+  added: number;
+  /**
+   * `parts` ends early, or a line in it does.
+   */
+  cut: boolean;
+  from_ends: TextEnds;
+  parts: Array<ComparedPart>;
+  removed: number;
+  to_ends: TextEnds;
+};
+
+/**
+ * The line ends of a text, which are no part of the compared lines.
+ */
+export type TextEnds = {
+  /**
+   * Whether its last line has an end too.
+   */
+  last: boolean;
+  lines: LineEnds;
+};
+
+/**
  * `notes.trash`'s answer: the note moved to the vault's own trash, where the
  * view can take it back.
  */
@@ -4762,6 +5052,11 @@ export type VaultsAnswer = {
   vaults: Array<VaultInfo>;
 };
 
+/**
+ * What gave the file this content.
+ */
+export type VersionChange = "created" | "changed" | "reversed" | "restored";
+
 export type VersionVm = {
   build: string;
   /**
@@ -4769,6 +5064,51 @@ export type VersionVm = {
    */
   snapshot_digest: string;
   version: string;
+};
+
+/**
+ * `files.versions`' answer: the newest first, each a content the file held.
+ * `next` is what `before` is on the next page; `newest` is the version the
+ * file holds now, on every page.
+ */
+export type VersionsAnswer = {
+  at: AtAnswer;
+  entry: unknown;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  newest?: string | null;
+  next?: string | null;
+  round?: unknown;
+  round_error?: unknown;
+  versions: Array<FileVersion>;
+};
+
+/**
+ * `files.versions`' input: a page of the versions of one file.
+ */
+export type VersionsInput = {
+  /**
+   * Only versions older than this one, named by its revision: the `next` of
+   * the page before.
+   */
+  before?: string | null;
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * Maximum number of versions to return, up to 100.
+   */
+  limit?: number;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -5221,6 +5561,12 @@ export interface CoreOperations {
     input: AcknowledgeInput;
     output: AcknowledgeAnswer;
   };
+  "files.compare": {
+    kind: "query";
+    effect: "read";
+    input: CompareInput;
+    output: CompareAnswer;
+  };
   "files.context_check": {
     kind: "query";
     effect: "read";
@@ -5268,6 +5614,12 @@ export interface CoreOperations {
     effect: "read";
     input: GetInput;
     output: GetAnswer;
+  };
+  "files.hand_in": {
+    kind: "command";
+    effect: "write";
+    input: HandInInput;
+    output: HandInAnswer;
   };
   "files.history": {
     kind: "query";
@@ -5341,6 +5693,12 @@ export interface CoreOperations {
     input: PutInput;
     output: PutOrProposedAnswer;
   };
+  "files.restore": {
+    kind: "command";
+    effect: "write";
+    input: RestoreInput;
+    output: RestoreAnswer;
+  };
   "files.reverse": {
     kind: "command";
     effect: "decide";
@@ -5352,6 +5710,12 @@ export interface CoreOperations {
     effect: "read";
     input: UnreviewedInput;
     output: EventsAnswer;
+  };
+  "files.versions": {
+    kind: "query";
+    effect: "read";
+    input: VersionsInput;
+    output: VersionsAnswer;
   };
   "files.view_present": {
     kind: "command";

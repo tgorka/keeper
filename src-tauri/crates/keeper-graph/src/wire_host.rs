@@ -9,10 +9,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use keeper_files_api::hand_in::HandIn;
 use keeper_ports::Source;
 use keeper_runtime_api::{
-    DomainRef, Door, EdgeFacts, ErrorCode, Facts, OpError, OpenProposals, ProposalMade, WireHost,
-    WirePolicy,
+    DomainRef, Door, EdgeFacts, ErrorCode, Facts, FileAt, OpError, OpenProposals, ProposalMade,
+    WireHost, WirePolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -184,6 +185,11 @@ impl Facts for ReplicaFacts<'_> {
             to_kind,
         })
     }
+
+    fn waits_in_inbox(&self, file: FileAt<'_>) -> Option<bool> {
+        crate::ui::Graph::new(self.source.replica.as_ref(), &self.source.database)
+            .waits_in_inbox(file)
+    }
 }
 
 struct EmptyFacts;
@@ -225,6 +231,9 @@ pub struct WireProposalRecord {
     /// story 123.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<String>,
+    /// What a result handed in is tied to after the approval (D-80).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_in: Option<HandIn>,
 }
 
 /// Returns the path to the wire proposal ledger (`data_dir/wire/proposals.jsonl`).
@@ -238,16 +247,18 @@ pub fn record_path(data_dir: &Path) -> PathBuf {
 /// Unparsable lines are skipped, and a missing file yields an empty `Vec`.
 #[must_use]
 pub fn read_record(data_dir: &Path) -> Vec<WireProposalRecord> {
-    let Ok(contents) = fs::read_to_string(record_path(data_dir)) else {
-        return Vec::new();
-    };
-    contents
+    record_lines(data_dir)
         .lines()
         .filter_map(|line| serde_json::from_str::<WireProposalRecord>(line).ok())
         .collect()
 }
 
-fn append_record(data_dir: &Path, entry: &WireProposalRecord) -> io::Result<()> {
+/// The record's lines as they stand; none where there is no record.
+pub(crate) fn record_lines(data_dir: &Path) -> String {
+    fs::read_to_string(record_path(data_dir)).unwrap_or_default()
+}
+
+pub(crate) fn append_record(data_dir: &Path, entry: &impl Serialize) -> io::Result<()> {
     let path = record_path(data_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -411,6 +422,11 @@ fn record(
         bytes: made.change_bytes,
         gated: made.gated,
         module: module.map(str::to_owned),
+        // The answer is the module's own word, never the caller's.
+        hand_in: made
+            .answer
+            .get("hand_in")
+            .and_then(|said| serde_json::from_value(said.clone()).ok()),
     };
     append_record(data_dir, &entry)
         .map_err(|err| OpError::new(ErrorCode::Internal, "record", err.to_string()))

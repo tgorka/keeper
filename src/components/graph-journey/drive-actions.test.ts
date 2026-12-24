@@ -376,6 +376,31 @@ describe("drive-actions operations", () => {
     );
   });
 
+  it("gives a web page any title, for no drive has a file of that name", async () => {
+    const edits: unknown[] = [];
+    const source = "https";
+    const client = stubClient((op, input) => {
+      if (op === "graph.view_node") {
+        return makeView({
+          node: makeNode({ source, title: "Tides" }),
+          locator: {
+            kind: "https",
+            locator: "https://example.org/a",
+            entry_id: null,
+            format: null,
+          },
+        });
+      }
+      edits.push((input as { edit: unknown }).edit);
+      return { ok: true, kept: true, sentence: "Saved.", request_id: "r-1", created_node: null };
+    });
+    const page = makeNode({ source, title: "Tides" });
+    const renamed = await renameJourneyNode(client, DOMAIN, page, " Tides: spring/neap ");
+    expect(renamed.title).toBe("Tides: spring/neap");
+    expect(edits).toEqual([{ kind: "set_title", node_id: "n-1", title: "Tides: spring/neap" }]);
+    await expect(renameJourneyNode(client, DOMAIN, page, "  ")).rejects.toThrow("Enter a name.");
+  });
+
   it("leaves the title alone when the file keeps its name", async () => {
     const client = stubClient((op, input) => {
       if (op === "graph.view_node") {

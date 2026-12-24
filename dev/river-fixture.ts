@@ -118,7 +118,7 @@ interface Pending {
   tagsRemove: Set<string>;
 }
 
-/** A topic waiting in this device's queue, by the id it was given. */
+/** A topic or a web page waiting in this device's queue, by the id it was given. */
 interface Made {
   title: string;
   parent: string;
@@ -485,6 +485,28 @@ export function shapeRiver(numbered = true): void {
   sayRiver();
 }
 
+/**
+ * What keeper does, in the drives of {@link shapeRiver} (`?river=modules`; graph-modules E05): of a person's
+ * own drive every module of it, of a team's those a team has, and in the home drive sync alone.
+ */
+export function doingsRiver(): void {
+  const module = (id: string, title: string, parent: string, name: string, priority: number) =>
+    add(id, title, parent, { module: name, priority });
+  const own = { sync: 10, devices: 20, jobs: 40, notifications: 50 };
+  const team = { sync: 10, jobs: 40, notifications: 50 };
+  for (const [prefix, parent, modules] of [
+    ["m", RIVER_IDS.root, own],
+    ["mt", TEAM_IDS.folder, team],
+    ["mh", HOME_IDS.folder, { sync: 10 }],
+  ] as const) {
+    const activity = `${prefix}-activity`;
+    module(activity, "activity", parent, "activity", 70);
+    for (const [name, priority] of Object.entries(modules)) {
+      module(`${prefix}-${name}`, name, activity, name, priority);
+    }
+  }
+}
+
 /** What stones and opened stones say of themselves: a person's texts, a model's, and one of each state. */
 function sayRiver(): void {
   const { say } = growRiver;
@@ -597,7 +619,40 @@ export function studyRiver({ beta = 3 }: { beta?: number } = {}): void {
   file("b-files", "bf-shift", "Shifts", "2026-12-09", { tags: ["work"], extension: "md" });
 }
 
+/** A `$locator` that names something outside keeper, as a person's `add` writes it. */
+export const outsideKeeper = (kind: string, locator: string) => ({
+  $locator: { kind, management: "external", locator, selector: null, version: null, format: null },
+});
+
+/** Of each kind outside keeper an address, and one of a kind that no keeper knows (graph-modules E07). */
+export const OUTSIDE: readonly { id: string; kind: string; title: string; address: string }[] = [
+  { id: "s-page", kind: "https", title: "Tide tables", address: "https://example.org/a?b=c#d" },
+  { id: "s-git", kind: "git", title: "Pier plans", address: "https://git.example/pier/plans.git" },
+  { id: "s-ssh", kind: "ssh_fs", title: "Harbor logs", address: "harbor.example:/srv/logs" },
+  { id: "s-local", kind: "local_fs", title: "Scans", address: "/srv/scans" },
+  { id: "s-s3", kind: "s3", title: "Tide archive", address: "s3://tides/2026/" },
+  { id: "s-sql", kind: "relational", title: "Berths", address: "postgresql://db.example/berths" },
+  { id: "s-pigeon", kind: "carrier_pigeon", title: "Loft", address: "loft/7" },
+];
+export const OUTSIDE_FOLDER = "s-outside";
+
+/** `tgdrive` with a folder `Outside` that holds a node of each kind of {@link OUTSIDE} (`?river=sources`). */
+export function sourceRiver(): void {
+  resetRiverFixture();
+  add(OUTSIDE_FOLDER, "Outside", RIVER_IDS.root, { priority: 1 });
+  for (const { id, kind, title, address } of OUTSIDE) {
+    file(OUTSIDE_FOLDER, id, title, undefined, { properties: outsideKeeper(kind, address) });
+  }
+  file(OUTSIDE_FOLDER, "s-note", "How to read them", "2026-12-20", { extension: "md" });
+}
+
 resetRiverFixture();
+
+/** The kind of `node`'s `$locator`, where it stands for something outside keeper. */
+function sourceOf(node: FixtureNode): string | undefined {
+  const kind = (node.properties.$locator as { kind?: string } | undefined)?.kind;
+  return kind === "internal" ? undefined : kind;
+}
 
 /** `keeper:priority` read in bands (D-54): high ≤ 33, low ≥ 67, absent normal. */
 function band(node: FixtureNode): GraphRiverPriority {
@@ -625,6 +680,7 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     module: node.module ?? null,
     tag: node.topic ?? null,
     date: node.date ?? null,
+    ...(sourceOf(node) === undefined ? {} : { source: sourceOf(node) }),
   };
 }
 
@@ -1071,6 +1127,15 @@ function locatorOf(
           entry_id: null,
         };
   }
+  if (sourceOf(node) !== undefined) {
+    return {
+      kind: stored?.kind ?? null,
+      management: stored?.management ?? null,
+      locator: stored?.locator ?? null,
+      entry_id: null,
+      format: null,
+    };
+  }
   const entry = leafEntryId(node.id);
   return {
     kind: stored?.kind ?? "internal",
@@ -1138,7 +1203,9 @@ function inspectorProperty(
         : "none";
   const kept =
     key === "$locator"
-      ? "Names the file this node stands for."
+      ? (value as { kind?: string }).kind === "internal"
+        ? "Names the file this node stands for."
+        : "Names what this node stands for outside keeper."
       : key === "okf:directory"
         ? "Names the folder this collection stands for."
         : key.startsWith("$")
@@ -1199,7 +1266,9 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     node_revision: `r${revision}`,
     parent: parent === undefined ? null : nodeVm(parent),
     parent_lock:
-      "$locator" in accepted || "okf:directory" in accepted ? "Set by the drive's path." : null,
+      ("$locator" in accepted && sourceOf(node) === undefined) || "okf:directory" in accepted
+        ? "Set by the drive's path."
+        : null,
     tags,
     ...(waiting !== undefined && waiting.tagsRemove.size > 0
       ? { tags_removing: tags.filter((tag) => waiting.tagsRemove.has(tag)) }
@@ -1398,6 +1467,34 @@ function topicsBeside(node: FixtureNode): Map<string, string> {
   ]);
 }
 
+/** Why no node may have `address`: the rules of `source_edits.rs`, as far as these drives need them. */
+function refusedAddress(address: string): string | null {
+  if (/\s/.test(address)) {
+    return "keeper cannot keep this address as it is written. A space, and any sign an address may not have, is written encoded: a space is %20.";
+  }
+  if (!/^https:\/\//i.test(address)) {
+    return "Only a web address that begins with https:// can be added.";
+  }
+  if (/^https:\/\/[^/?#]*@/i.test(address)) {
+    return "This address holds a sign-in before its @. Take it out: whoever has this drive could read it.";
+  }
+  const secret = /[?#&](access_token|token|password|secret)=/i.exec(address)?.[1];
+  return secret === undefined
+    ? null
+    : `This address holds a sign-in in “${secret}”. Take it out: whoever has this drive could read it.`;
+}
+
+/** The node `place` holds that has `address`, one waiting there too. */
+function standingAt(place: FixtureNode, address: string): string | undefined {
+  const named = (properties: Record<string, unknown> | undefined) =>
+    (properties?.$locator as { locator?: string } | undefined)?.locator === address;
+  const waits = [...MADE].find(([, one]) => one.parent === place.id && named(one.extra.properties));
+  return (
+    waits?.[0] ??
+    place.members.find((id) => !GONE.has(id) && named(NODES.get(id)?.properties ?? undefined))
+  );
+}
+
 /**
  * `graph.edit`: from the person's door, kept in this device's queue (`{ok, kept, sentence}`) and
  * shown as pending until {@link acceptRiverEdits}; from a proposing door, `graph.propose`'s answer
@@ -1426,6 +1523,33 @@ export function editNode(
   let change: (waiting: Pending) => void;
   let created: string | null = null;
   switch (edit.kind) {
+    case "connect": {
+      const page = edit.target.kind === "new" ? edit.target : null;
+      const address = page?.address?.trim();
+      if (page === null || address === undefined) {
+        return refused("This fixture does not plan that edit.");
+      }
+      const why = refusedAddress(address);
+      if (why !== null) return refused(why);
+      const stands = standingAt(node, address);
+      if (stands !== undefined) {
+        const sentence = "This address stands here already.";
+        // `graph.propose` answers so too: there is nothing to propose.
+        const answer = { ok: true, kept: false, sentence, created_node: stands };
+        return door === "web" ? answer : { ...answer, request_id: null };
+      }
+      created = `n-made-${requests + 1}`;
+      const made = [
+        created,
+        {
+          title: page.title.trim(),
+          parent: node.id,
+          extra: { collection: false, properties: outsideKeeper("https", address) },
+        },
+      ] as const;
+      change = () => void MADE.set(...made);
+      break;
+    }
     // The rules of `topic_edits.rs`, as far as these drives need them.
     case "add_topic": {
       const above = node.topic;

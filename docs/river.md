@@ -17,9 +17,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
-| Notifications | a stone of its own | how many are new | what needs you or just happened, each leading to its cause |
-| Sync | a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file |
-| Activity | a stone of its own | agents at work, a failed job | agents, jobs, and what this device and keeper use |
+| Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
+| Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what this device keeps of each drive, with whose choice that is |
+| Devices | the drives' module `devices`, else a stone of its own | what the processor does | what this device and keeper use of it, with how old that is; its name |
+| Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
+| Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
 
@@ -58,6 +60,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   its place; the next one waits again. Made on All drives, a drive's top or the inbox itself, it waits without a place. In
   a drive without an `inbox` everything goes where it always went, and a new folder always does. Files up to 2.9 MB are
   added from the map; larger ones in Files.
+- **Add a web page to …** in the menu of a stone keeps an address there under a title you give it; an address pasted on a
+  stone is offered the same way. The page opens in your browser with one press of its arrow. keeper keeps the address as it
+  is and never looks at the page. An address that stands there already is shown instead of a second one. One with a sign-in
+  in it, one that is no `https`, and one that the graph of a drive cannot keep, as with `#/settings` at its end, is refused
+  with the reason. `Undo` above the map takes a new one back; `Delete…` in its menu does later.
+- **What else stands outside keeper**, a repository, a folder of a server, a bucket or a database, shows its address with
+  `Copy` when you open it.
 - **`File` gives an item its place.** One press on the inbox's stone moves its file into the folder it is meant for, the
   same file with its history, and the map follows. `Another place` asks for a folder by its name, as `File` does for an
   item without a place. Where the folder has a file of that name, keeper asks for another one and moves nothing. A filed
@@ -76,6 +85,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   bring back the filter, the row and the place in the list. Pausing, marking seen or changing the light is no step.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
 - **Marking a notice seen** is about you: what caused it stays until it is settled.
+- **On a drive's node stands what is that drive's.** Activity, Sync, Jobs and Notifications say on the stone of some of your
+  drives nothing of another one, and what they do there, they do for those. `All of …` opens the feature's own stone,
+  which has every drive, each row with its mark, and what is about none, as a new keeper. A flag speaks for all of them:
+  it leads to the node when that says the same, else to the stone that has what the flag says.
+- **What could not be read again says so**: how old it is, or that it is not known, and never that there is nothing. Of a
+  drive out of reach, Jobs says when it last heard. Nothing of all this is kept, in no drive and on no server.
+- **What this device uses** is read while you look, for this window alone.
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
 - **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
@@ -100,6 +116,15 @@ about again while it is there; the row goes on saying `On the server`, for the d
 back to the row, in the list as it was. For another player, `Reveal` on the row shows the recording's folder.
 
 A recording can be paused on Linux. On a Mac it cannot be yet.
+
+**A file shows its versions.** `Versions` at the head of an opened file, or in its menu, lists each content the file had, the
+newest first, fifty at a time: when, whose, what kind of change and how large. Moving or renaming a file makes no version.
+Press one to read it, in the viewer the file has and read only; tick two to see which lines were added and removed, and
+whether the line ends changed. Of a picture, a video or a text over 2 MiB, both versions' facts stand side by side.
+`Restore this version` puts an older one back as the newest and keeps all others, so a restore can itself be taken back.
+It is off while the file has unsaved text; in Files that text stays and is shown over the restored file. If the file changed since you opened the list, nothing is restored, and the new
+version stands first. The versions are on the server: without it keeper says so and the file stays open. The Files view and
+a note of a drive show the same list (D-81).
 
 ## For whoever adds a feature to it
 
@@ -127,7 +152,9 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Recordings has all four, the Calendar and the Inbox a view. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
+Recordings has all four, the Calendar, the Inbox, Activity and Jobs a view, and Sync, Devices and Notifications a view and
+settings. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
+publishes, so the two never say different things. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
 in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
 settings is given, and in `opened` what a person opened, which only a fill of `node/open/v1` is given. To add a module:
 
@@ -136,6 +163,11 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
 2. Write its feed as in step 1 above. It is mounted once, for all drives, also while no drive has a node of it; put
    `stonesOf(at, folders)` (`module-nodes.ts`) into the `PlaceVm`'s `folders`, where `folders` are what the feature is found
    by in a drive that is not shaped by modules yet, or `[]`.
+   A feature whose readings are the drives' gives its `PlaceVm` a `within(domains)`: the same, made of what it read of those
+   drives alone (`within.ts`), or `null` where it knows nothing of them. The map asks for it on the stone of their nodes, also
+   when that is every drive on the map: this device may hold one that is not there. Take the others out of what was read, not
+   out of the rows: one row or one count may be of several. A drive the answer lacks is not one with nothing: say that it is
+   not known, and give such a reading its `unknown`.
 3. Bind it in `src/lib/contributions/nodes.tsx`, behind `laterFeed` as in step 3 above; one that is nothing without a node
    says so there (`({ at }) => at.length > 0`), or its place says "Loading" where no drive has it. It goes into no list
    of `feeds.tsx`, and nothing under `src/components/graph-journey/` is edited.
@@ -159,12 +191,36 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
 
 What no fill opens is opened as ever: a folder is walked into, and a file has the viewer it has (`LeafViewer`, or its own window on a
 desktop), also in a folder of a module with such a fill. A node says `keeper:module` only when it is a folder, so a row of the map
-itself never asks for a fill. A story that wants one to, for a web page or another source, decides it in `openViewer` of
-`river-view.tsx`, before a file's window is opened, and sets the same `opened`.
+itself never asks for a module's fill. What stands for something outside keeper is asked about before a file's window is opened, in
+`openViewer` of `river-view.tsx`.
 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### What stands for something outside keeper
+
+A `Resource` whose `$locator` has another kind than `internal` stands for something outside keeper ([D-83](decisions.md)). A
+frame says the kind in the node's `source`. The press reads the address from this device and asks **one list** what opening
+does: `RESOLVERS` in `src/lib/sources/resolvers.ts`, by the kind.
+
+| A resolver answers | What the press does |
+| --- | --- |
+| `browser`, with the address | the person's browser opens it, at once (`open-source.ts`) |
+| `copy` | the address is shown with `Copy`, over the map (`source.open` of `node/open/v1`) or in the Inspector |
+| `viewer` | nothing here: a drive's file has keeper's own viewers |
+
+To add a kind, or to give one more than `Copy`:
+
+1. Give it its one entry in `RESOLVERS`. A resolver decides from the text alone: it asks nobody and connects to nothing.
+   `resolvers.test.ts` fails while a kind of the contract (`KINDS` in `keeper-graph-protocol/src/locator.rs`) has none, and
+   while the fixture (`OUTSIDE` in `dev/river-fixture.ts`, `?river=sources`) has no node of it.
+2. If it is opened in another way than those above, add that to `Opening`. What asks the person first is a part of
+   `source-card.tsx`, which stands in both places and is given its way out by whoever draws it. A webview may open web and
+   mail addresses alone: whatever else leaves through Rust.
+3. If a person may add it, let `web_page` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is.
+
+Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.
 
 ### A module that says what is so now
 
@@ -185,7 +241,11 @@ What a part may say:
 
 - **Only what belongs to the domain and every member of it may read.** An agent on the local socket hears the same as the
   person, and a part is not told who asks. What is for keeper's own window alone, as this device's figures are, is no part: its
-  stone says it.
+  stone says it. Nor are notifications one: which there are is worked out in the window, of what waits for its person among
+  other things, and a member of the drive may not hear that ([D-82](decisions.md)). So on a node of `devices` or
+  `notifications`, `graph.level` answers as for any folder, and `activity` is the sum of sync and jobs.
+- **The same facts as its stone.** Where a stone and a part tell one reading, they count alike: a failure for a day, a job asked
+  for here among those that wait, a drive out of reach by when it was last heard.
 - **No secret and no reference to one, no account, no path outside the drives, nothing of another domain.** Do not pass on
   an error's own text or a sentence somebody else wrote: both may hold any of these.
 - **What is not known is an error with its reason, never a zero.** A time is written out (`utc_minute`), since the text may

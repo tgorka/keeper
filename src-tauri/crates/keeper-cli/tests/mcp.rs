@@ -27,6 +27,7 @@ use tokio::process::Command;
 mod mcp_common;
 use mcp_common::*;
 mod adapter;
+mod handed;
 
 const BINDING_URL: &str = "https://MiXeD.example.test/";
 const PAIRED_URL: &str = "https://mixed.example.test";
@@ -2483,4 +2484,220 @@ async fn context_evidence_binding_loss_prevents_handoff_and_latches() {
         door.close().await;
     }
     listener.stop().await;
+}
+
+// ------------------------------------------------- a result handed in (D-80)
+
+/// `files.hand_in` of `name` through the door, with `more` beside its bytes.
+async fn hand_in(door: &McpDoor, name: &str, more: Value) -> CallToolResult {
+    let mut arguments = json!({"target": {"server": handed::URL, "domain": handed::DOMAIN},
+                               "name": name, "content": "Rm91bmQuCg=="});
+    for (key, value) in more.as_object().unwrap() {
+        arguments[key] = value.clone();
+    }
+    let call = json!({"operation": "files.hand_in", "arguments": arguments});
+    door.call("call_operation", call).await
+}
+
+/// The place and the two sources of a hand-in, as links.
+fn tied_to(keeper: &handed::Keeper) -> Value {
+    let link = |node: &str| keeper_link_api::node_link(handed::DOMAIN, node);
+    let nodes = &keeper.nodes;
+    json!({"place": link(&nodes.place), "sources": [link(&nodes.plan), link(&nodes.log)]})
+}
+
+/// E04-REQ-17, E04-REQ-19: refused, a hand-in leaves no line in the record. Under
+/// `propose` and under `apply` it is one proposal, and the drive and the graph stand
+/// where they stood.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_handed_in_is_one_proposal_and_changes_nothing() {
+    use keeper_runtime_api::WriteMode;
+    let keeper = handed::Keeper::start();
+    let door = McpDoor::start(keeper.state.path(), Mode::Discover).await;
+    let stood = keeper.stands();
+
+    let refused = hand_in(&door, "report.md", tied_to(&keeper)).await;
+    assert!(is_error(&refused));
+    assert_eq!(
+        text(&refused),
+        "REFUSED: this device's wire does not accept changes"
+    );
+    assert_eq!(keeper.record(), "", "nothing is recorded");
+    assert!(keeper.drive.proposals().is_empty());
+
+    for (n, mode) in [(1, WriteMode::Propose), (2, WriteMode::Apply)] {
+        keeper.set_mode(mode);
+        let described = door
+            .call("describe_operation", json!({"operation": "files.hand_in"}))
+            .await;
+        assert_eq!(structured(&described)["write_as"], "proposal", "{mode:?}");
+        let handed = hand_in(&door, "report.md", tied_to(&keeper)).await;
+        assert!(!is_error(&handed), "{mode:?}: {}", text(&handed));
+        // The second finds the name given away by the first, which is still open.
+        let named = if n == 1 { "report.md" } else { "report (2).md" };
+        assert!(
+            text(&handed).contains(&format!("inbox/review/{named}")),
+            "{mode:?}: {}",
+            text(&handed)
+        );
+        assert_eq!(keeper.drive.proposals().len(), n, "{mode:?}");
+        assert_eq!(keeper.record().lines().count(), n, "{mode:?}");
+        assert_eq!(keeper.stands(), stood, "{mode:?}");
+    }
+    // A caller may not say who decides it, nor for how long.
+    let named = hand_in(&door, "report.md", json!({"reviewers": ["mallory"]})).await;
+    assert!(is_error(&named) && text(&named).starts_with("INVALID_ARGUMENT"));
+    door.close().await;
+    keeper.stop().await;
+}
+
+/// E04-REQ-18: a folder of another domain, a node nobody has and what is no link at all
+/// are refused by the same bytes, and nothing is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_link_of_a_hand_in_is_refused_like_an_unknown_one() {
+    let keeper = handed::Keeper::start();
+    keeper.set_mode(keeper_runtime_api::WriteMode::Apply);
+    let door = McpDoor::start(keeper.state.path(), Mode::Discover).await;
+    let mut answers = Vec::new();
+    for link in [
+        keeper_link_api::node_link("quayside", &keeper.nodes.elsewhere),
+        keeper_link_api::node_link(handed::DOMAIN, &node_id(999)),
+        "keeper://nowhere".to_owned(),
+    ] {
+        let refused = hand_in(&door, "report.md", json!({"place": link})).await;
+        assert!(is_error(&refused), "{link}");
+        let mut line: Value = serde_json::from_str(&door.last_call_line()).unwrap();
+        line["id"] = json!(0);
+        answers.push(line.to_string());
+    }
+    assert!(answers[0].contains("NOT_FOUND"), "{}", answers[0]);
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[1], answers[2]);
+    // The node of another domain is none of this one's either.
+    let link = keeper_link_api::node_link(handed::DOMAIN, &keeper.nodes.elsewhere);
+    let refused = hand_in(&door, "report.md", json!({"sources": [link]})).await;
+    assert!(is_error(&refused));
+    assert_eq!(keeper.record(), "");
+    assert!(keeper.drive.proposals().is_empty());
+    door.close().await;
+    keeper.stop().await;
+}
+
+/// The person's decision of the list's entry `at`, as keeper's window sends it: an
+/// approval is noted, then the files module decides (`wire.proposal_decide`).
+async fn decide(keeper: &handed::Keeper, at: usize, approve: bool) {
+    use keeper_graph::wire_list::{
+        decide_input, decide_operation, file_decision_vm, wire_proposals,
+    };
+    let list = wire_proposals(&keeper.host, keeper_runtime::system_now_ms());
+    let entry = &list.entries[at];
+    let input = decide_input(entry, approve).expect("decidable");
+    if approve {
+        let (id, revision) = (&entry.proposal_id, &entry.revision);
+        keeper_graph::hand_in::note_approval(keeper.state.path(), id, revision).unwrap();
+    }
+    let decided = keeper.local.call(decide_operation(entry), input).await;
+    // Settings says so too, of a rejection as of an approval.
+    let shown = file_decision_vm(&decided);
+    assert!(
+        shown.ok && shown.sentence.is_none(),
+        "{decided:?}: {shown:?}"
+    );
+}
+
+/// The story's own way: two results handed in through `keeper-cli mcp`. The list shows
+/// what each file is tied to; one approval puts the file in review with its place and
+/// its two sources, and a rejection leaves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_approval_puts_a_result_in_review_with_its_place_and_sources() {
+    use keeper_graph::wire_list::wire_proposals;
+    let keeper = handed::Keeper::start();
+    keeper.set_mode(keeper_runtime_api::WriteMode::Propose);
+    let door = McpDoor::start(keeper.state.path(), Mode::Discover).await;
+    for name in ["second.md", "report.md"] {
+        let handed = hand_in(&door, name, tied_to(&keeper)).await;
+        assert!(!is_error(&handed), "{}", text(&handed));
+    }
+    let stood = keeper.stands();
+    let list = wire_proposals(&keeper.host, keeper_runtime::system_now_ms());
+    assert_eq!(list.entries.len(), 2);
+    for entry in &list.entries {
+        assert!(entry.approvable, "{entry:?}");
+        let tied = entry.hand_in.as_ref().expect("a hand-in");
+        let titles: Vec<_> = tied
+            .place
+            .iter()
+            .chain(&tied.sources)
+            .map(|name| name.title.as_deref().unwrap())
+            .collect();
+        assert_eq!(titles, ["A", "Plan", "Log"]);
+    }
+
+    // Newest first: the report is approved, the other is not.
+    decide(&keeper, 1, false).await;
+    assert_eq!(keeper.stands(), stood, "a rejection leaves nothing");
+    decide(&keeper, 0, true).await;
+    let sending = tokio::spawn(keeper.sender.clone().run());
+    let leads = ["keeper:target A", "sources Log", "sources Plan"];
+    let started = std::time::Instant::now();
+    while keeper.leads("report.md") != leads {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            keeper.leads("report.md")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sending.abort();
+    let names: Vec<String> = keeper
+        .files_in("review")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["report.md"]);
+    let sent = keeper.stands()["sent"].clone();
+    assert_eq!(sent.as_array().unwrap().len(), 1, "one change: {sent}");
+    door.close().await;
+    keeper.stop().await;
+}
+
+/// E04-REQ-20: under `apply` a program's put over the person's own note in `inbox` is a
+/// proposal and no save, by whichever name; a file elsewhere and a new one in `inbox` are
+/// saved as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_over_a_note_in_the_inbox_is_proposed_under_apply() {
+    use keeper_wire_api::client::Client;
+    let keeper = handed::Keeper::start();
+    keeper.set_mode(keeper_runtime_api::WriteMode::Apply);
+    let client = Client::connect(keeper.state.path(), "test").await.unwrap();
+    let put = |path: &'static str| {
+        let input = json!({"target": {"server": handed::URL, "domain": handed::DOMAIN},
+                           "content": "b3ZlciBpdAo=", "drive": handed::DRIVE, "path": path});
+        let client = &client;
+        async move {
+            client
+                .call("files.put", input, Default::default())
+                .await
+                .unwrap()
+        }
+    };
+    let own = keeper.files_in("new");
+    for (n, path) in ["inbox/new/idea.md", "Inbox/new/IDEA.md"]
+        .into_iter()
+        .enumerate()
+    {
+        let answer = put(path).await;
+        assert_eq!(answer["outcome"], "proposed", "{path}: {answer}");
+        assert_eq!(keeper.files_in("new"), own, "{path}: the note stands");
+        let record = keeper_graph::wire_host::read_record(keeper.state.path());
+        assert_eq!(record.len(), n + 1);
+        assert!(record[n].gated && record[n].hand_in.is_none());
+    }
+    for path in ["A/plan.md", "inbox/new/other.md"] {
+        let answer = put(path).await;
+        assert_eq!(answer["outcome"], "accepted", "{path}: {answer}");
+    }
+    assert_eq!(keeper.files_in("new").len(), 2);
+    drop(client);
+    keeper.stop().await;
 }

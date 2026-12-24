@@ -31,6 +31,16 @@ pub const DEFAULT_UNTRUSTED: [&str; 7] = [
 /// The inbox under its two names, one zone until every drive is reshaped.
 pub const INBOX_ZONES: [&str; 2] = ["00-inbox/**", "inbox/**"];
 
+/// Whether a folder called `name` at a drive's top is its inbox, under either
+/// name and by its fold as the drive compares names.
+#[must_use]
+pub fn is_an_inbox(name: &str) -> bool {
+    let name = crate::names::fold(name);
+    INBOX_ZONES
+        .iter()
+        .any(|zone| zone.strip_suffix("/**") == Some(name.as_str()))
+}
+
 /// The closed set of top-level keys in `_drive.toml`.
 pub const ROOT_KEYS: [&str; 8] = [
     "version",

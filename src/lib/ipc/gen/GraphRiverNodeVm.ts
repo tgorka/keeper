@@ -29,4 +29,9 @@ tag?: string,
 /**
  * Its `okf:extra.date`, as written.
  */
-date: string | null, };
+date: string | null, 
+/**
+ * The kind of its `$locator` when it stands for something outside
+ * keeper (`https`, `git`, …), which opens by that kind (D-83).
+ */
+source?: string, };

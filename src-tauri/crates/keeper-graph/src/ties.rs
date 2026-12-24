@@ -18,14 +18,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 
-use super::entry_edits::{add, Adding};
+use super::entry_edits::{add, Adding, DOCUMENT_RELATIONS};
 use super::{
     connectable, current, editable, find, object, placeholders, quoted, text, Graph, NodeRow,
     Overlay, ReadError, CHUNK, CONTAINS, EXTRA, UNCHANGED,
 };
 use crate::client::{GraphClient, GraphClientError};
 use crate::protocol::change::ChangeOp;
-use crate::protocol::{file_ref, locator};
+use crate::protocol::{file_ref, locator, walk};
 
 /// The relation a tie is.
 pub const LINKS_TO: &str = "okf:links_to";
@@ -525,7 +525,12 @@ pub(crate) trait Now {
     fn edge(&self, id: &str) -> Result<Option<Map<String, Value>>, GraphClientError>;
     /// The node that counts for the entry `id`.
     fn holder(&self, entry: &str) -> Result<Option<String>, GraphClientError>;
+    /// The active relations from the node `id` of the kinds a text gives.
+    fn links(&self, id: &str) -> Result<Vec<Leads>, GraphClientError>;
 }
+
+/// A relation from a node: its id, its kind and the node it leads to.
+type Leads = (String, String, String);
 
 impl Now for GraphClient {
     fn node(&self, id: &str) -> Result<Option<Map<String, Value>>, GraphClientError> {
@@ -537,6 +542,24 @@ impl Now for GraphClient {
     fn holder(&self, entry: &str) -> Result<Option<String>, GraphClientError> {
         let rows = self.resource_of(entry)?;
         Ok(rows.first().and_then(|row| text(row, "node_id")))
+    }
+    fn links(&self, id: &str) -> Result<Vec<Leads>, GraphClientError> {
+        let types = DOCUMENT_RELATIONS.map(str::to_owned);
+        let (node, most) = (walk::Subject::Node(id), *walk::NEIGHBOURS_LIMIT.end());
+        let (mut out, mut after) = (Vec::new(), None::<String>);
+        loop {
+            let page =
+                self.neighbours(node, walk::Direction::Out, &types, after.as_deref(), most)?;
+            out.extend(page.rows.iter().filter_map(|row| {
+                let edge = row.get("edge")?.as_object()?;
+                let to = row.get("node")?.as_object()?;
+                Some((text(edge, "id")?, text(edge, "type")?, text(to, "id")?))
+            }));
+            if page.after.is_none() || page.after == after {
+                return Ok(out);
+            }
+            after = page.after;
+        }
     }
 }
 
@@ -578,6 +601,25 @@ pub(super) fn tied_stands(ops: &[ChangeOp]) -> BTreeSet<String> {
 /// One end of a relation: the node, and its lifecycle revision unless the same
 /// change makes it.
 type End = (String, Option<String>);
+
+/// Whether one of `links` is of the kind `relation`, leads to `to` and says `properties`:
+/// then the text that gave it gave this one too.
+fn has(
+    now: &dyn Now,
+    links: &[Leads],
+    (relation, to): (&str, &str),
+    properties: &Map<String, Value>,
+) -> Result<bool, GraphClientError> {
+    for (id, kind, node) in links {
+        if kind == relation && node == to {
+            let edge = now.edge(id)?;
+            if edge.is_some_and(|edge| object(edge.get("properties")) == *properties) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// What is left to do of `ops`, a change with a tie in it that the server answered
 /// with a conflict, over what it has `now`: nodes and relations that are there
@@ -629,6 +671,8 @@ pub(crate) fn again(
 
     let mut left: Vec<ChangeOp> = Vec::new();
     let mut woken: BTreeSet<String> = BTreeSet::new();
+    // What each node that is there links to.
+    let mut links: BTreeMap<String, Vec<Leads>> = BTreeMap::new();
     let wake =
         |left: &mut Vec<ChangeOp>, woken: &mut BTreeSet<String>, image: &Map<String, Value>| {
             let id = text(image, "id").unwrap_or_default();
@@ -687,6 +731,23 @@ pub(crate) fn again(
                     return Ok(None);
                 };
                 let rule = made_by(op);
+                // The node that is there was made of the same text.
+                if rule.is_none()
+                    && there.contains_key(from_id)
+                    && DOCUMENT_RELATIONS.contains(&edge_type.as_str())
+                {
+                    // Of one that is archived by now nobody says what it links to:
+                    // its person looks at it.
+                    if there.get(from_id).is_some_and(|image| !is_active(image)) {
+                        return Ok(None);
+                    }
+                    if !links.contains_key(&from) {
+                        links.insert(from.clone(), now.links(&from)?);
+                    }
+                    if has(now, &links[&from], (edge_type, &to), properties)? {
+                        continue;
+                    }
+                }
                 // A person said so before the rule did, or took it away.
                 if matches!(rule, Some(Some(_)))
                     && now.edge(&relation_id(&from, &to, None))?.is_some()

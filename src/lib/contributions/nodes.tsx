@@ -15,15 +15,21 @@
  */
 import type { Opened } from "@/components/graph-journey/places/contract";
 import type { SlotFills } from "@/components/layout/slot";
+import { keptPlaces } from "@/lib/places/kept";
 import {
+  ACTIVITY_SIGN,
   CALENDAR_SIGN,
+  DEVICES_SIGN,
   INBOX_SIGN,
+  JOBS_SIGN,
   laterCreate,
   laterFeed,
   laterSettings,
 } from "@/lib/places/later";
 import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
+import { NotificationsPlace } from "@/lib/places/notifications";
 import { RecordingsPlace } from "@/lib/places/recordings";
+import { SyncPlace } from "@/lib/places/sync";
 
 /** Where a fill stands: a view speaks from its stone, and for the flag and the strip with it. */
 export type NodeSpace = "flag" | "strip" | "stone" | "viewer";
@@ -38,11 +44,14 @@ export interface NodeSlotProps {
    * looked for when somebody opens the settings, and only the fill of those is given them.
    */
   settings: readonly SettingsNode[];
-  /** Its node in each drive that has one. Empty: no drive is shaped by modules, or none answered yet. */
+  /**
+   * Its node in each drive that has one. Empty: no drive is shaped by modules, or none answered yet. For a
+   * fill of `node/open/v1` it is the node opened, where the map opened one (`source.open`).
+   */
   at: readonly NodeAt[];
   /**
-   * What a person opened: only a fill of `node/open/v1` is given it, and draws that. It is given no
-   * nodes, for what it opens may have none.
+   * What a person opened: only a fill of `node/open/v1` is given it, and draws that. What a module opens
+   * may have no node.
    */
   opened?: Opened;
 }
@@ -66,6 +75,22 @@ const LateInboxPlace = laterFeed<NodeSlotProps>(
   ({ at }) => at.length > 0,
 );
 
+// What keeper does (graph-modules E05): there also where no drive has a node of it, on its own stone.
+const LateActivityPlace = laterFeed<NodeSlotProps>(ACTIVITY_SIGN, async () => ({
+  default: (await import("@/lib/places/activity")).ActivityPlace,
+}));
+const LateJobsPlace = laterFeed<NodeSlotProps>(JOBS_SIGN, async () => ({
+  default: (await import("@/lib/places/jobs")).JobsPlace,
+}));
+const LateDevicesPlace = laterFeed<NodeSlotProps>(DEVICES_SIGN, async () => ({
+  default: (await import("@/lib/places/devices")).DevicesPlace,
+}));
+
+/** What was seen is kept with the pins: the one feed that writes there. */
+const KeptNotificationsPlace = ({ at }: NodeSlotProps) => (
+  <NotificationsPlace kept={keptPlaces} at={at} />
+);
+
 /** A module's settings, mounted while they are open: said by `giveSettings` (`module-settings.ts`). */
 export const NODE_SETTINGS_SLOT = "node/settings/v1";
 
@@ -78,6 +103,11 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     "recordings.view": RecordingsPlace,
     "calendar.view": LateCalendarPlace,
     "inbox.view": LateInboxPlace,
+    "activity.view": LateActivityPlace,
+    "sync.view": SyncPlace,
+    "devices.view": LateDevicesPlace,
+    "jobs.view": LateJobsPlace,
+    "notifications.view": KeptNotificationsPlace,
   },
   [NODE_CREATE_SLOT]: {
     "recordings.create": laterCreate<NodeSlotProps>(
@@ -89,6 +119,15 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
   [NODE_SETTINGS_SLOT]: {
     "recordings.settings": laterSettings<NodeSlotProps>("recordings", async () => ({
       default: (await import("@/lib/places/recordings-settings")).RecordingsSettings,
+    })),
+    "sync.settings": laterSettings<NodeSlotProps>("sync", async () => ({
+      default: (await import("@/lib/places/sync-settings")).SyncSettings,
+    })),
+    "devices.settings": laterSettings<NodeSlotProps>("devices", async () => ({
+      default: (await import("@/lib/places/devices-settings")).DevicesSettings,
+    })),
+    "notifications.settings": laterSettings<NodeSlotProps>("notifications", async () => ({
+      default: (await import("@/lib/places/notifications-settings")).NotificationsSettings,
     })),
   },
 };

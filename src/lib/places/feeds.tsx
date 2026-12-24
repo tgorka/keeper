@@ -23,20 +23,12 @@ import {
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
-import { keptPlaces } from "./kept";
-import { ACTIVITY_SIGN, COMPANION_SIGN, laterFeed, PEOPLE_SIGN } from "./later";
+import { COMPANION_SIGN, laterFeed, PEOPLE_SIGN } from "./later";
 import { MessagesPlace } from "./messages";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
-import { NotificationsPlace } from "./notifications";
 import { SettingsPlace } from "./settings";
-import { SyncPlace } from "./sync";
 import { WindowsPlace } from "./windows";
-
-/** What was seen is kept with the pins: the one feed that writes there. */
-function KeptNotificationsPlace() {
-  return <NotificationsPlace kept={keptPlaces} />;
-}
 
 /** Whether the companion is on; where the switch could not be read its feed asks on by itself. */
 function useCompanionWanted(): boolean {
@@ -57,9 +49,6 @@ export const LateCompanionPlace = laterFeed(
 const LatePeoplePlace = laterFeed(PEOPLE_SIGN, async () => ({
   default: (await import("./people")).PeoplePlace,
 }));
-const LateActivityPlace = laterFeed(ACTIVITY_SIGN, async () => ({
-  default: (await import("./activity")).ActivityPlace,
-}));
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
@@ -67,9 +56,6 @@ export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["companion", LateCompanionPlace],
   ["people", LatePeoplePlace],
   ["settings", SettingsPlace],
-  ["notifications", KeptNotificationsPlace],
-  ["sync", SyncPlace],
-  ["activity", LateActivityPlace],
   ["windows", WindowsPlace],
 ];
 

@@ -110,6 +110,8 @@ export interface Opened {
   /** What that module knows it by: the map only hands it back. */
   id: string;
   title: string;
+  /** The node opened, where the map opened one: what stands for something outside keeper (D-83). */
+  at?: readonly { server: string; domain: string; node: string }[];
 }
 
 /** Where a row, a link or a tie leads. */
@@ -155,6 +157,8 @@ export interface PlaceReading {
   act?: PlaceAct;
   /** Opens the stone on its fresh rows alone. */
   onlyFresh?: boolean;
+  /** What is so now is not known: `yet` while nobody answered, `now` where nobody can. A sum of it is not quiet. */
+  unknown?: "yet" | "now";
 }
 
 export interface PlaceRow {
@@ -170,6 +174,8 @@ export interface PlaceRow {
   fresh?: boolean;
   /** It belongs to the row above it that is not inset: a file under its drive. */
   inset?: boolean;
+  /** The id of a feature that is part of this one: the strip on its folder has this row too. */
+  part?: string;
   target?: PlaceTarget;
   acts?: PlaceAct[];
 }
@@ -291,7 +297,16 @@ export interface PlaceVm {
   reading: PlaceReading;
   face: PlaceFace;
   ties: PlaceTie[];
+  /**
+   * What it says of some drives alone, by their domains: on the stone of those drives' folders nothing
+   * else stands (graph-modules E05-REQ-07). `null`: it knows nothing of them. Absent: it is not a
+   * drive's to say, or each row says whose it is.
+   */
+  within?(domains: readonly string[]): PlaceSaid | null;
 }
+
+/** What a place says somewhere. */
+export type PlaceSaid = Pick<PlaceVm, "reading" | "face">;
 
 // ── What keeper's shell gives the map ────────────────────────────────────────────────────────
 

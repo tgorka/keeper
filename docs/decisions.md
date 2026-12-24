@@ -3454,6 +3454,7 @@ level 2, is what the viewer always showed.
 
 - **Amended 2026-12-23 by D-78:** what `activity` and `settings` say at each level is made when `graph.level` reads
   them, and no frame says it. Their stones say what is stored on them until their feeds stand there (epic graph-activity).
+  Since D-82 the feed of Activity stands there, under what a person wrote on the node.
 
 ## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
 
@@ -3768,4 +3769,182 @@ with one is no longer refused by keeper itself but by the server, which knows no
 - **Refused:** a list of the programs that are admitted, which would need a release of keeper and of the server for each
   new one; folding the case of a scheme, which would make the text that was checked another than the one
   that is opened; and skipping an entry whose `program_locators` is no `true` or `false`, as one of an unknown `kind` is.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-80 — An agent's result is one proposal, and what it is tied to waits on the device that made it
+
+An agent that finished something would need three writes: the file, its place and what it was made from. The person
+would decide three times, or the last two would be forgotten. graph-modules E04 S5 makes it one operation of the
+files module, `files.hand_in`, and settles what no server table has room for.
+
+- **It is itself the proposal**, so the socket's rule makes it one in every write mode but `refuse`, `apply` included, with the
+  person of the device as its only reviewer and a week to live. The caps on open proposals and their bytes hold, and with
+  them the 768 KiB a file proposed from the socket may have.
+- **It creates and never replaces.** The change is a new file in `inbox/review`, not a put that may turn out to be one over
+  another. A name that lies there, or that another open proposal of the person's will give, gets a number, and the
+  answer says so. Where the name is taken only later, the server refuses the approval.
+- **Place and sources wait in this device's record** (`wire/proposals.jsonl`), by the ids of their nodes, because a file's
+  proposal has no place for them and the contract was not to change for it. Settings shows them, so what the person
+  approves is what is rendered; a hand-in that names something gone since cannot be approved, only rejected.
+- **After the approval the graph part is the person's own edit.** keeper notes the approval before it sends the
+  decision, and what sends the waiting edits ties the file once the drive has it: its node, one `keeper:target`, one
+  `sources` for each. A stop of keeper in between loses nothing, and a second look makes nothing twice. It waits for the
+  link, so that the import, where it was first, is seen and only told what is missing.
+- **It is over when the server has taken it, not when it was sent.** A change that another edit was first with is let go
+  of and planned again: keeper made it, so nobody is asked to make it again. It never joins a waiting edit of the
+  person's, which would be refused with it. What the server refuses for good leaves the file without a place.
+- **Approved elsewhere it has no place**, also when this device sees it later: there the person saw a file and nothing
+  else, and nobody ties what they were not shown. They choose a place when they file it (D-74).
+- **It takes no mark and says nothing of itself.** Its bytes are the proposer's by their event (D-59), so it stays outside
+  content for agents until it is filed. What was archived meanwhile is left out of the tie, and so is the place once the
+  file has left the inbox.
+- **One refusal for every bad link.** Another domain, a node this device does not hold, an archived one and what is no link
+  at all get the same bytes, so a program learns of none of them (INV-1). A place that is there but is no collection is
+  told, since the caller may read it.
+- **Only a program on the socket hands in.** At keeper's own window and at a command line on a state of its own there is no
+  record to keep the rest, so both are refused.
+- **A program's put over a file in `inbox` is proposed under `apply` too** (E04-REQ-20). The gate of `files.put` asks the replica
+  whether the file lies there; one that cannot be looked up counts as one that does. A note its person made offline has
+  no row yet and waits in the put queue, so the put itself looks once more at what it would write over and is refused
+  (`CONFLICT`) rather than saved: asked again, it is a proposal. A new file there, a move and a delete follow the write
+  mode as before. So a program that may apply can still move a note out of `inbox` and put over it there; the mark goes
+  first in every folder (D-64), so no agent takes the result for the person's words.
+- **A rejection in Settings is no refusal.** keeper-hq answers `proposed` to a recorded rejection of a file's proposal, which the
+  list told the person as "keeper-hq refused it".
+- **A link a text gives is not made twice** when a waiting change with a tie is planned again over a node another device
+  made of the same file (D-69). What a person connected by hand in that change stays. Where that node was archived
+  meanwhile nobody says what it links to, so the change is left to its person.
+- **Refused:** a column for the relations in the files contract; tying the file from any device that sees the approval;
+  letting the agent propose the relations as a second proposal; the bytes as plain text beside base64, until an agent
+  shows that it needs them.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S5.
+
+## D-81 — Every file shows its versions, and one is put back by naming it
+
+graph-modules E09 S1: the server keeps every version of a file (116.1), and only a note showed them. Now a file on the
+map, in the Files view and a note of a drive show one list, `src/components/viewers/file-versions.tsx`.
+
+- **A row is a content the file held**, as the contract counts versions (D-76): from the operation that gave it to the one
+  that gave others. A move, a deletion and a change of the mode alone are no row. Rust reads them from `files.history`, which
+  stays as it is. That query answers the oldest first, so the whole history of the file is walked for a page; it is
+  read by an index, a hundred events at a time.
+- **A version is named by the revision that gave it.** Any revision the content stood at leads to it, as a name of 9.3
+  does.
+- **A row says what kind of change it was:** created, changed, a change taken back, or restored. *Restored* is a content the
+  file held before, whoever put it there: the history has no other word for it, and it is true either way. What was
+  proposed is its proposer's, with who approved it.
+- **Three operations beside `files.get`'s `revision`:** `files.versions`, `files.compare` and `files.restore`. The page of a
+  history, whose a change is and which lines differ are Rust's to say, and a program on the wire asks the same.
+- **A restore names the content and sends no byte.** It is the contract's `files.put`, over the revision the file has now,
+  naming a content the server holds. So a video of 2 GB is put back as fast as a line, and the limit of what the map may
+  send is none here. One whose content was removed is refused with `content_absent`.
+- **It never waits in the queue.** Whoever restores looks at the list. Sent an hour later it would come over what they never
+  saw. Without the server there is no restore, and there was no list either.
+- **What it was asked over is part of the question.** The window names the newest version it shows; if the file has another,
+  nothing is written, not even a copy, and the list is read again. A file that was only moved or renamed since is
+  restored where it lies.
+- **Bytes that only this device has go first.** A put that waits, or a file in the drive's folder that is none of its versions,
+  stops a restore. Else the edit would come back a moment later as a conflict copy. Text that was not saved yet turns
+  Restore off on the map; in Files it stays, and is shown over the restored file as what it is.
+- **The copy in the drive's folder follows at once up to 16 MiB,** for what is open there is read again. A larger file comes with
+  the next round, as from any device, and a restore does not wait for it.
+- **A restore takes the mark of a person's own text away** (D-59, D-64). An old version may be anybody's bytes, an upload of
+  that very person among them, and no event says which. So a note in `inbox` that was restored is outside content to agents
+  from then on, and nothing gives the mark back (D-74). An open point for the owner, if it should be softer.
+- **An older version opens in the viewer the file has now**, read only. The readers of this device's cache name it by its
+  content id, and the server is asked for the grant of just that content each time, so the history is not read for every
+  range of a video. Nothing here can say whose content an id is, so without the server an older one is not served, while
+  the file's own goes on. The mark of what is labelled, the phone's budget and a full cache count as for the file.
+- **Lines are compared without their ends**, by the library, the algorithm and the three lines around a change that a note's
+  own history used. How the lines end is said beside them: a file that went from one kind of line end to another would
+  else be changed in every line. At most 2 MiB a text, what the text viewer shows, and 5,000 lines of an answer. Of anything
+  else both versions' facts stand in two columns, and nothing is fetched to say so.
+- **On the map the node hears of it.** After a document was restored, its node takes what the text says of itself, as after a
+  save. Files and Notes leave that to the drive's next import, as their saves do.
+- **The list stands beside the file and never over it.** What it cannot say leaves the file open. It loads with the press,
+  and the map's opening code did not grow.
+- **A node's own window reads versions and restores**, for it may save the same files: `files.restore` is admitted
+  where `files.put` is.
+- **Where the comparison lives:** the story named `keeper-core`, which the files module may not depend on. It is in that
+  module, `keeper-files/src/module/versions.rs`.
+- **Room for what comes:** a name stands beside the time of a row (9.3), `content removed` in place of its second line (9.5).
+- **Not here:** a vault outside the drives keeps the history it had; a file opened in a panel beside a note or a session has no
+  list yet; an old version of a document that keeper draws only from a folder (Word, slides) is told by its facts.
+- **Refused:** `files.reverse` for a restore, which takes back one change and is refused as soon as another followed; a field
+  of `files.put` for it, which every caller of a put would have to know about; a restore that sends the bytes again.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E09 S1.
+
+## D-82 — What keeper does stands on its nodes, and on each only what is that drive's
+
+graph-modules E05 S1: Activity, Sync, Jobs, Notifications and this device are fills of the modules of those names (D-65), and
+stand on a stone of their own where no drive has the node. How it looks: [river.md](river.md).
+
+- **Activity is a sum and reads nothing twice.** Its line of a module is what that module's place publishes, picked by the id.
+  So the two never disagree, and `tokens` and `logs` will have their lines as soon as they have places. The jobs and this
+  device's figures left it for places of their own, `jobs` and `devices`; the ids there were stay, and so do the pins.
+- **Its flag speaks for what needs the person:** a failed job, then a drive's trouble, then the agents at work, then what runs.
+  What is new is left to Notifications, which has it from the same causes.
+- **A place says itself what it has of some drives** (`PlaceVm.within`). The map asks on the stone of their nodes and draws nothing
+  else there, also when that is every drive on the map, since this device may hold one that is not on it. The others are
+  taken out of what was read before anything is worded, since one row may speak of several drives and a count always does. The
+  features do not learn where a person stands, and the map does not learn what a row means.
+- **What is about no drive is on no drive's node**: a new keeper, a recording, a message to send, push that does not
+  work. A feature's own stone, which `All of …` opens, has everything.
+- **A flag leads to the node only when that says what the flag says.** A flag is for all drives. One that says `1 conflict` and
+  led to a node that says `Up to date`, because the drive of the conflict has no such node, would send the person away.
+- **The strip has a line for each part.** A strip leaves a feature's rows to its own stone, and the modules of Activity are what
+  a person came to its node for. On a drive's node a line leads to the module's node there when that says the same, else to the
+  module's own stone, as a flag does. A strip always says its reading too, where that is these drives' own.
+- **Settings:** for Sync what this device keeps of each drive, for Notifications its switches, for Devices the name. The folder,
+  what is pinned, the release and the name are only said here: the first two are chosen in Files, the name in Settings, where Rust
+  says why one is refused, and for the release keeper has no switch anywhere. **Jobs and Activity have no fill of settings:**
+  Jobs has nothing to set and leads to its section, and Activity has what its parts have.
+- **No part of `graph.level` for this device and for notifications** (D-78). The figures are read by the window's shell and are
+  for that window alone. Notices are worked out in the window from the person's own agents, approvals and drafts besides the
+  drive's jobs and files, which other members of the drive must not hear of; what is the drive's in them, jobs and sync say.
+- **An age, or not known, never a zero.** A figure keeps its age in the flag too. With every drive out of reach Jobs says when it
+  last heard, and with some of them `None running in reach`. Keeper leaves a drive whose jobs it did not open out of its
+  answer, so Jobs compares that with the drives it stands on and says `Not known`. Sync says `Not checked`. A reading that is not
+  known says so as data (`PlaceReading.unknown`), so that Activity does not call the sum of it quiet.
+- **Nothing is written.** A test lets every feed read for an hour and holds that no operation that changes something is called.
+  This device is read only while its line or its stone is in sight.
+- **Refused:** a place for each drive, whose pins would have another id for each; filtering the rows on the map, which cannot
+  take a drive out of a sum; readings on the rows of a folder's own list, a second place for the same words.
+- **Known limits.** The Rust part of sync knows nothing of files in two versions, so an agent hears `in step` where the stone says
+  `1 conflict`; that part is `keeper-files`'.
+
+## D-83 — A node stands for a web page, and what opens it is one list by its locator's kind
+
+graph-modules E07 S1: a person puts the address of a web page on a place of the map, and its node opens it. How the next
+kind joins: [river.md](river.md), *What stands for something outside keeper*.
+
+- **keeper points and hands over.** What is behind an address is never fetched, before a press or after it: no title, no
+  icon, no preview. A synced copy is a connection, and another thing.
+- **The node is a `Resource` with a `$locator`** of the kind `https`, managed `external`, without a version. The address is
+  the locator's text and nothing is written into it: no parameter goes, no slash comes. Letters beyond ASCII are encoded
+  before it is asked for, and the dialog shows it so.
+- **It is made by `connect`**, whose new node may have an `address` where a collection comes to hold a `Resource`. A kind of
+  `graph.edit` of its own would have taken its description over the 6,000 bytes an agent is given, and an operation of its
+  own would have said the same thing twice. The edit of a program's address (E07 S5) takes this way too.
+- **One address stands once in a place.** Asked again, the edit makes nothing and answers `ok` with the node that stands
+  there in `created_node`, one that still waits on this device too; so does a proposal of it. The same text is the same
+  address: `/a` and `/a/` are two. Another place may have it as well.
+- **Rust says why an address is refused**: a sign-in in it, before the `@` or in a parameter that is named; no `https`; no
+  site; a sign that has to be written encoded. No sentence repeats the address, for it may hold a secret, and no log does. The
+  grammar is the contract's and is asked as it is. It takes no name after `?` or `#` with a sign in it, encoded or not, so
+  an address like `https://app.example/#/settings` or one with `?filter[]=1` cannot be kept; keeper says so. Only a change
+  of the contract could let them in.
+- **A person places it, and no path does.** So its place may be changed like that of any node no file is behind.
+- **A frame says of what kind outside keeper a node is** (`source` of a river's node), so a press knows the way without
+  asking first, and a file's opens as before. The address itself comes with the press, from this device's own copy.
+- **Opening is one list by the kind** (`src/lib/sources/resolvers.ts`), in which each kind of the contract stands once; a
+  test fails while one is missing. A web page goes to the browser at once, as every web link in keeper; a node of the kind
+  `https` whose text is no web address does not. Any other kind shows its address with `Copy`, in the frame of
+  `node/open/v1` (D-77) or, where nothing stands over the map, in the Inspector.
+- **Only a person opens.** No operation of the catalogue takes an address to open; an agent reads the address of a node as
+  data, as before, and may propose a page like any edit.
+- **What was added is said above the map**, with the one press that takes it back, as for a topic (D-71).
+- **It waits in no inbox.** It has no file and no text of anybody's to read, and it is put on the place it is meant for.
+- **Refused:** reading a page's title when it is added, which would be keeper's first request to an address of somebody's
+  choosing; a link in the page instead of a button, since a browser may look up a host a link names before it is pressed.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

@@ -483,7 +483,10 @@ fn bind(
         activity: vec![sync, jobs.live()],
         settings: keeper_settings::live::parts(&server, sources.clone(), Arc::new(organisation)),
     };
-    let graph = graph.editing(domain_kinds(data_dir)).telling(live);
+    let graph = graph
+        .editing(domain_kinds(data_dir))
+        .tying(data_dir.to_path_buf())
+        .telling(live);
     // Its ties are the graph module's changes (D-69).
     let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources, &graph.facade());
     // Story 123.7: the accounts module reads the view keeper-core keeps under

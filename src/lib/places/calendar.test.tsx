@@ -687,7 +687,9 @@ describe("the calendar on the real map", () => {
     fireEvent.click(within(river()).getByRole("radio", { name: "Month" }));
     await within(river()).findByText("December 2026");
     const changed = new Set(
-      SNAPSHOT.operations.filter(({ effect }) => effect !== "read").map(({ id }) => id),
+      SNAPSHOT.operations.flatMap(({ id, effect }) =>
+        effect === "write" || effect === "decide" ? [id] : [],
+      ),
     );
     expect(transport.calls.filter(({ operation }) => changed.has(operation))).toEqual([]);
   });

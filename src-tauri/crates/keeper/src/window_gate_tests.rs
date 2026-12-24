@@ -235,13 +235,20 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
             }
             Effect::Read => {
                 DETACHED_READ_MODULES.contains(&module)
-                    || ["files.drives", "files.ls"].contains(&spec.id)
+                    || [
+                        "files.compare",
+                        "files.drives",
+                        "files.ls",
+                        "files.versions",
+                    ]
+                    .contains(&spec.id)
             }
             Effect::Write => [
                 "files.delete",
                 "files.mkdir",
                 "files.move",
                 "files.put",
+                "files.restore",
                 "graph.edit",
             ]
             .contains(&spec.id),
