@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "c56731bdb25573b962d188438e11f7aabdeabc4491d6d05e2f721af64920aa6c";
+export const CATALOGUE_DIGEST = "0e0015360ce87eebc990ad1112255728c2ca091729f1934846a0c149c35d1001";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2409,6 +2409,8 @@ export type GraphLocatorVm = {
   kind?: string | null;
   locator?: string | null;
   management?: string | null;
+  needs_sign_in?: boolean;
+  written_by?: GraphWriter;
 };
 
 export type GraphLock = "source" | "derived" | "server" | "none";
@@ -3002,6 +3004,8 @@ export type GraphWatchOutput = {
   more: boolean;
   revision: string;
 };
+
+export type GraphWriter = "agent" | "me" | "person" | "tool";
 
 /**
  * What a hand-in is tied to once its file is there: nodes, by id.

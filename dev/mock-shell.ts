@@ -238,6 +238,7 @@ import {
 import { inboxCall, shapeInbox } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
+import { sourcesFake } from "./sources-fake";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
@@ -10395,6 +10396,11 @@ const lateDrive = new URLSearchParams(window.location.search).get("late");
 const LATE_MS = 30_000;
 const failingDrive = new URLSearchParams(window.location.search).get("fails");
 const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
+/** `?here=none`: no path is on this computer; `?programs=none`: it has no program for any address. */
+const mockSources = sourcesFake({
+  here: () => new URLSearchParams(window.location.search).get("here") !== "none",
+  programs: new URLSearchParams(window.location.search).get("programs") === "none" ? [] : undefined,
+});
 const riverFake = riverTransport({
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
@@ -10597,6 +10603,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
   },
+  // Nothing leaves the browser rig: it says what keeper would have handed on (D-89).
+  source_open: ({ node, agreed }) => mockSources.open({ node: String(node) }, agreed as never),
+  source_ask_again: ({ scheme }) => mockSources.askAgain(String(scheme)),
   // The tab is the window: nothing holds its close, and it closes when a script opened it.
   journey_hold_close: () => null,
   journey_close: () => {

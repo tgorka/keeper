@@ -46,6 +46,24 @@ pub(super) fn outside_kind(envelope: &Value) -> bool {
         .is_some_and(|kind| kind != "internal")
 }
 
+/// The member of a `$locator` that names a sign-in kept elsewhere.
+const SIGN_IN: &str = "credential_ref";
+
+/// Whether what the `$locator` `envelope` names needs a sign-in of its own.
+pub(crate) fn needs_sign_in(envelope: &Value) -> bool {
+    envelope.get(SIGN_IN).is_some_and(|named| !named.is_null())
+}
+
+/// The `$locator` `envelope` as a person is shown it: that a sign-in is named,
+/// and never by what (D-89).
+pub(super) fn shown(envelope: &Value) -> Value {
+    let mut envelope = envelope.clone();
+    if needs_sign_in(&envelope) {
+        envelope[SIGN_IN] = Value::Bool(true);
+    }
+    envelope
+}
+
 /// The `$locator` of the web page at `address`, or why no node may have it.
 pub(super) fn web_page(address: &str) -> Result<Value, String> {
     let address = address.trim();

@@ -18484,6 +18484,12 @@
                   "string",
                   "null"
                 ]
+              },
+              "needs_sign_in": {
+                "type": "boolean"
+              },
+              "written_by": {
+                "$ref": "#/$defs/GraphWriter"
               }
             },
             "type": "object"
@@ -18663,6 +18669,25 @@
               },
               {
                 "const": "structured"
+              }
+            ]
+          },
+          "GraphWriter": {
+            "oneOf": [
+              {
+                "enum": [
+                  "agent"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "me"
+              },
+              {
+                "const": "person"
+              },
+              {
+                "const": "tool"
               }
             ]
           }

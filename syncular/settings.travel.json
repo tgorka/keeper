@@ -289,6 +289,12 @@
       "settable": "any_layer"
     },
     {
+      "class": "never",
+      "family": false,
+      "key": "sources.allowed_schemes",
+      "settable": "never"
+    },
+    {
       "class": "this_device",
       "family": false,
       "key": "sync.git_path",

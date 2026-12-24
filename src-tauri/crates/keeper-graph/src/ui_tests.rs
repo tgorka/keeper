@@ -638,6 +638,14 @@ async fn a_web_page_is_added_once_to_a_place_and_taken_back() {
         (&json!("contains"), &json!(id(4)), &json!(page))
     );
 
+    // Nobody but this person wrote what still waits here (graph-modules 7.2).
+    let asked = json!({"target": target(), "node": page});
+    let waits = d
+        .call("graph.view_node", asked)
+        .await
+        .expect("its inspector");
+    assert_eq!(waits["locator"]["written_by"], "me");
+
     // The same address there again, while the first still waits: that node, and nothing kept.
     let again = edited(&d, &add_page(4, PAGE, "Another title")).await;
     assert_eq!(

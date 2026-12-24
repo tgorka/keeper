@@ -100,6 +100,22 @@ fn echo_revoked(row: &Map<String, Value>, table: &str) -> bool {
     })
 }
 
+/// `domain`'s ledger unit among rows of [`UNITS`].
+fn ledger_of<'r>(domain: &str, rows: &'r [Map<String, Value>]) -> Option<&'r Map<String, Value>> {
+    rows.iter().find(|row| {
+        unit_scopes(row).is_some_and(|scopes| {
+            scopes.len() == 1
+                && scopes.get(HISTORY_VARIABLE).and_then(Value::as_str) == Some(domain)
+        })
+    })
+}
+
+/// Whether `domain`'s history is still on its way to this device, so that some
+/// of its events may not be here yet.
+pub(crate) fn ledger_coming(domain: &str, rows: &[Map<String, Value>]) -> bool {
+    ledger_of(domain, rows).is_some() && checkpoint_of(domain, rows).scope == ScopeState::Pending
+}
+
 /// The checkpoint of rows of [`UNITS`] for `domain`'s ledger unit
 /// (`kg_history` = `domain`): revoked when the unit is revoked or its last
 /// pull revoked any ledger table, pending until it is active and its first
@@ -109,13 +125,7 @@ pub(crate) fn checkpoint_of(domain: &str, rows: &[Map<String, Value>]) -> Checkp
         scope: ScopeState::Pending,
         cursor: None,
     };
-    let ledger = rows.iter().find(|row| {
-        unit_scopes(row).is_some_and(|scopes| {
-            scopes.len() == 1
-                && scopes.get(HISTORY_VARIABLE).and_then(Value::as_str) == Some(domain)
-        })
-    });
-    let Some(row) = ledger else {
+    let Some(row) = ledger_of(domain, rows) else {
         return pending;
     };
     let revoked = row.get("status").and_then(Value::as_str) == Some("revoked")

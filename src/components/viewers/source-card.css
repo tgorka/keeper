@@ -53,3 +53,54 @@
   font-size: 12.5px;
   line-height: 1.45;
 }
+
+.source-card-act[aria-disabled="true"] {
+  cursor: progress;
+}
+
+.source-question {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  padding: 10px 0 0;
+}
+
+.source-question:focus {
+  outline: none;
+}
+
+.source-question-asked {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.source-question-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.source-question-facts dd {
+  margin: 0;
+  font-weight: 500;
+}
+
+.source-question-always {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.source-question-always input {
+  accent-color: currentColor;
+}

@@ -1019,6 +1019,8 @@ import type { SessionTreeVm } from "./gen/SessionTreeVm";
 import type { SettingsPublicationVm } from "./gen/SettingsPublicationVm";
 import type { ShellRegistryVm } from "./gen/ShellRegistryVm";
 import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
+import type { SourceAgreedVm } from "./gen/SourceAgreedVm";
+import type { SourceOpenedVm } from "./gen/SourceOpenedVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
 
 import type { TagVocabularyVm } from "./gen/TagVocabularyVm";
@@ -8324,6 +8326,23 @@ export async function journeyPlacesGet(): Promise<JourneyPlacesVm> {
 /** Apply one change to them and answer what is kept now. Rejects when keeper refuses it. */
 export async function journeyPlacesChange(change: JourneyPlacesChangeVm): Promise<JourneyPlacesVm> {
   return await invoke<JourneyPlacesVm>("journey_places_change", { change });
+}
+
+/**
+ * Go on with opening what a node of the map stands for outside keeper, where that is no web page (D-89):
+ * the question for the person, or what came of it once they `agreed`. Rejects where the node cannot be read
+ * or the system did not do it.
+ */
+export async function sourceOpen(
+  { server, domain, node }: { server: string; domain: string; node: string },
+  agreed: SourceAgreedVm | null,
+): Promise<SourceOpenedVm> {
+  return await invoke<SourceOpenedVm>("source_open", { server, domain, node, agreed });
+}
+
+/** The person is asked about addresses of `scheme` again on this device. */
+export async function sourceAskAgain(scheme: string): Promise<void> {
+  await invoke<void>("source_ask_again", { scheme });
 }
 
 /** What this device and keeper's own processes use now. keeper's app window only. */

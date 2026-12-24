@@ -1,7 +1,8 @@
 /**
  * What stands for something outside keeper and opens nowhere at once (graph-modules E07 S1, D-83): the
- * module `source`'s fill of `node/open/v1`, its address in the frame over the map. A web page never comes
- * here: the press hands it to the browser (`open-source.ts`). A chunk of its own, which comes with the press.
+ * module `source`'s fill of `node/open/v1`, its address in the frame over the map, with what the person is
+ * asked before it leaves (D-89). A web page never comes here: the press hands it to the browser
+ * (`open-source.ts`). A chunk of its own, which comes with the press.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useState } from "react";
@@ -10,8 +11,13 @@ import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { coreClient } from "@/lib/core";
 import type { GraphLocatorVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { sourceAskAgain, sourceOpen } from "@/lib/ipc/client";
+import type { SourcesPort } from "./port";
 
 const logSource = logFailure("sources.open");
+
+/** keeper's Rust, as the card asks it. */
+const SOURCES: SourcesPort = { open: sourceOpen, askAgain: sourceAskAgain };
 
 export function SourceOpen({ at: [node] }: NodeSlotProps) {
   const [locator, setLocator] = useState<GraphLocatorVm | "unread" | null>(null);
@@ -34,13 +40,21 @@ export function SourceOpen({ at: [node] }: NodeSlotProps) {
       here = false;
     };
   }, [node]);
-  if (locator === null) return null;
+  if (locator === null || node === undefined) return null;
   return (
     <div className="p-4">
       {locator === "unread" ? (
         <p role="alert">keeper could not read this address now.</p>
       ) : (
-        <SourceCard kind={locator.kind ?? null} address={locator.locator ?? ""} open={openUrl} />
+        <SourceCard
+          kind={locator.kind ?? null}
+          address={locator.locator ?? ""}
+          needsSignIn={locator.needs_sign_in}
+          open={openUrl}
+          at={node}
+          sources={SOURCES}
+          pressed
+        />
       )}
     </div>
   );

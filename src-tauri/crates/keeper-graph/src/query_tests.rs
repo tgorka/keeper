@@ -1272,7 +1272,7 @@ async fn a_revoked_scope_or_a_cancellation_stops_reads() {
 
 #[test]
 fn checkpoint_rows_decide_the_scope() {
-    use crate::source::checkpoint_of;
+    use crate::source::{checkpoint_of, ledger_coming};
     let unit = |scopes: Value, status: &str, cursor: i64, bootstrapping: bool, echo: Value| {
         json!({
             "scopes": scopes.to_string(),
@@ -1338,6 +1338,11 @@ fn checkpoint_rows_decide_the_scope() {
         checkpoint_of(DB, &with(ledger("active", 5, true))).scope,
         ScopeState::Pending
     );
+    // On its way only where it was asked for and is not all here (story 7.2).
+    assert!(ledger_coming(DB, &with(ledger("active", 5, true))));
+    assert!(ledger_coming(DB, &with(ledger("active", -1, false))));
+    assert!(!ledger_coming(DB, &with(ledger("active", 5, false))));
+    assert!(!ledger_coming(DB, &others));
 }
 
 /// CC-6 (review BLOCKING-1): only an unheard authority read (it left and its
