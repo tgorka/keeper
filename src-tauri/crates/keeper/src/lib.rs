@@ -59,6 +59,7 @@ mod failure_notice;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
+mod window_launch;
 // The `keeper-file://` asset scheme (Story 45.7): it serves files out of a
 // `keeper-files` drive's folder (119.4), on every target.
 mod file_protocol;
@@ -977,6 +978,11 @@ pub fn run_with(mode: Mode) {
             #[cfg(target_os = "linux")]
             desktop_facts::adapt_main_window(app.handle());
 
+            // Start full screen on desktops unless `ui.start_fullscreen` is off
+            // (epic-open-and-read, story 1.3, C1-REQ-08).
+            #[cfg(desktop)]
+            window_launch::apply_start_fullscreen(app.handle());
+
             // Register the OS-global summon/hide hotkey (Story 9.4): the persisted-or-
             // default accelerator, whose press handler toggles the main window on focus
             // and emits `keeper://global-hotkey-activated`. Best-effort — a registration
@@ -1772,6 +1778,14 @@ pub fn run_with(mode: Mode) {
                 ipc::ios_sync_disclosure_shown_set,
                 ipc::first_run_setup_skipped_get,
                 ipc::first_run_setup_skipped_set,
+                window_launch::ui_start_view_get,
+                window_launch::ui_start_view_set,
+                window_launch::ui_start_fullscreen_get,
+                window_launch::ui_start_fullscreen_set,
+                window_launch::ui_open_files_in_window_get,
+                window_launch::ui_open_files_in_window_set,
+                window_launch::window_fullscreen_get,
+                window_launch::window_fullscreen_set,
                 ipc::launch_at_login_get,
                 ipc::launch_at_login_set,
                 ipc::menu_bar_presence_get,

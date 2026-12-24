@@ -74,6 +74,7 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "source_ask_again",
     "connection_origin",
     "connection_keep",
+    "ui_open_files_in_window_get",
     "frontend_error_report",
 ];
 

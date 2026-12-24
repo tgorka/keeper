@@ -3706,6 +3706,49 @@ export async function firstRunSetupSkippedSet(skipped: boolean): Promise<void> {
   await invoke<void>("first_run_setup_skipped_set", { skipped });
 }
 
+/** Which primary view keeper starts on when the person has not moved yet (`ui.start_view`). */
+export type StartView = "journey" | "inbox" | "home" | "agents";
+
+/** Read which primary view keeper starts on (`ui.start_view`, default `"journey"`). */
+export async function uiStartViewGet(): Promise<StartView> {
+  return await invoke<StartView>("ui_start_view_get");
+}
+
+/** Persist which primary view keeper starts on (`ui.start_view`). */
+export async function uiStartViewSet(view: StartView): Promise<void> {
+  await invoke<void>("ui_start_view_set", { view });
+}
+
+/** Read whether keeper starts full screen on desktops (`ui.start_fullscreen`, default `true`). */
+export async function uiStartFullscreenGet(): Promise<boolean> {
+  return await invoke<boolean>("ui_start_fullscreen_get");
+}
+
+/** Persist whether keeper starts full screen on desktops (`ui.start_fullscreen`). */
+export async function uiStartFullscreenSet(enabled: boolean): Promise<void> {
+  await invoke<void>("ui_start_fullscreen_set", { enabled });
+}
+
+/** Read whether opening a file from the map or search defaults to a separate window (`ui.open_files_in_window`, default `false`). */
+export async function uiOpenFilesInWindowGet(): Promise<boolean> {
+  return await invoke<boolean>("ui_open_files_in_window_get");
+}
+
+/** Persist whether opening a file defaults to a separate window (`ui.open_files_in_window`). */
+export async function uiOpenFilesInWindowSet(inWindow: boolean): Promise<void> {
+  await invoke<void>("ui_open_files_in_window_set", { inWindow });
+}
+
+/** Read whether keeper's main window is currently full screen. */
+export async function windowFullscreenGet(): Promise<boolean> {
+  return await invoke<boolean>("window_fullscreen_get");
+}
+
+/** Enter or leave full screen on keeper's main window; resolves with the resulting state. */
+export async function windowFullscreenSet(fullscreen: boolean): Promise<boolean> {
+  return await invoke<boolean>("window_fullscreen_set", { fullscreen });
+}
+
 /**
  * Read whether launch-at-login is enabled (Story 10.3, FR-53, AD-25). The autostart
  * plugin's LaunchAgent state is authoritative; off by default on a fresh install.

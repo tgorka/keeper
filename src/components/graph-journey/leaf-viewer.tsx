@@ -17,6 +17,7 @@
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  AppWindow,
   ArrowLeft,
   Check,
   Copy,
@@ -412,6 +413,16 @@ export interface LeafViewerProps {
    * modal backdrop or "Back to river" footer.
    */
   standalone?: boolean;
+  /**
+   * When true, fills the in-app `FileWorkspace` covering the map (epic-open-and-read, story 1.3)
+   * without a modal backdrop or 52rem dialog cap, while keeping Escape, Close and Back to river.
+   */
+  embedded?: boolean;
+  /**
+   * Optional action to pop this file out into a separate OS window (C1-REQ-12); shown in the
+   * header and viewer context menu when the host supports separate file windows.
+   */
+  onOpenInWindow?(): void;
   /** Optional callback fired whenever the resolved filename changes (updates standalone window title). */
   onResolvedName?(name: string): void;
   /** Optional callback fired after this file is renamed or deleted from inside the viewer. */
@@ -587,6 +598,7 @@ const LEAF_FILES_SHELL: JourneyFilesShell = {
 
 type PendingNav =
   | { kind: "close" }
+  | { kind: "window" }
   | { kind: "reload" }
   | { kind: "jump"; node: GraphRiverNodeVm; depth: number }
   | { kind: "link"; link: string };
@@ -600,6 +612,8 @@ export function LeafViewer({
   onKeeperLink,
   openExternal = openUrl,
   standalone = false,
+  embedded = false,
+  onOpenInWindow,
   onResolvedName,
   onMutated,
 }: LeafViewerProps) {
@@ -622,6 +636,7 @@ export function LeafViewer({
   /** A choice between its two texts was on its way when that was told last. */
   const waited = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const embeddedRef = useRef<HTMLElement>(null);
   const discardBarRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
   const loadGenRef = useRef(0);
@@ -697,8 +712,8 @@ export function LeafViewer({
   }, [client, domain.server, domain.domain, node.id, attempt, nodeId]);
 
   useEffect(() => {
-    if (!standalone) containerRef.current?.focus();
-  }, [standalone]);
+    if (!standalone) (embedded ? embeddedRef.current : containerRef.current)?.focus();
+  }, [standalone, embedded]);
 
   const savable =
     shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
@@ -806,6 +821,8 @@ export function LeafViewer({
       setPendingNav(null);
       if (nav.kind === "close") {
         onClose();
+      } else if (nav.kind === "window") {
+        onOpenInWindow?.();
       } else if (nav.kind === "reload") {
         setAttempt((n) => n + 1);
       } else if (nav.kind === "jump") {
@@ -815,7 +832,7 @@ export function LeafViewer({
         onKeeperLink?.(nav.link);
       }
     },
-    [onClose, onJump, onKeeperLink, standalone],
+    [onClose, onJump, onKeeperLink, onOpenInWindow, standalone],
   );
 
   const guardNav = useCallback(
@@ -951,6 +968,15 @@ export function LeafViewer({
       disabled: !canManageFile,
       onSelect: toggleVersions,
     });
+    if (onOpenInWindow !== undefined) {
+      entries.push({
+        kind: "item",
+        id: "open-window",
+        label: "Open in a window",
+        icon: <AppWindow className="size-3.5" />,
+        onSelect: () => guardNav({ kind: "window" }),
+      });
+    }
     if (parent !== null) {
       entries.push({
         kind: "item",
@@ -1074,6 +1100,17 @@ export function LeafViewer({
             <Trash2 className="size-3.5" aria-hidden />
             Delete
           </button>
+          {onOpenInWindow !== undefined && !standalone && (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              aria-label="Open in a window"
+              onClick={() => guardNav({ kind: "window" })}
+            >
+              <AppWindow className="size-3.5" aria-hidden />
+              Open in window
+            </button>
+          )}
           {standalone ? (
             <button
               type="button"
@@ -1316,6 +1353,22 @@ export function LeafViewer({
         className="journey-viewer journey-viewer-standalone"
         data-testid="journey-viewer"
         data-standalone="true"
+        onKeyDown={onKeyDown}
+        onContextMenu={onViewerContextMenu}
+      >
+        {content}
+      </section>
+    );
+  }
+  if (embedded) {
+    return (
+      <section
+        ref={embeddedRef}
+        aria-label={name}
+        tabIndex={-1}
+        className="journey-viewer journey-viewer-embedded"
+        data-testid="journey-viewer"
+        data-embedded="true"
         onKeyDown={onKeyDown}
         onContextMenu={onViewerContextMenu}
       >

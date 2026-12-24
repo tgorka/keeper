@@ -25,6 +25,7 @@ import { useBridgesShortcut } from "@/hooks/use-bridges-shortcut";
 import { useCheatSheetShortcut } from "@/hooks/use-cheat-sheet-shortcut";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
 import { useEncryptionStatuses } from "@/hooks/use-encryption-statuses";
+import { useFullscreenControl } from "@/hooks/use-fullscreen";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
 import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
@@ -102,6 +103,8 @@ export function AppShell() {
   useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
+  // Keep main-window full-screen state synced and bind F11 / Ctrl+Cmd+F on desktops (C1-REQ-09).
+  useFullscreenControl(!phone);
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
   // Wire ⌘? to toggle the shortcut cheat sheet (Story 9.3).

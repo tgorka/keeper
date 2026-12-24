@@ -5,7 +5,7 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { lazy, type ReactNode, Suspense } from "react";
+import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
@@ -25,10 +25,12 @@ import {
   searchLeftOut,
   sourceAskAgain,
   sourceOpen,
+  uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
 import { publishedPlaces, showPlaces } from "@/lib/places/published";
+import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -140,6 +142,17 @@ const detachedJourneyShell: JourneyShell = {
  * window gate keeps to the app window (JP/AD-3).
  */
 export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
+  useEffect(() => {
+    let live = true;
+    void uiOpenFilesInWindowGet()
+      .then((value) => {
+        if (live) openFilesPrefStore.getState().setOpenInWindow(value);
+      })
+      .catch(logFailure("journey.openFilesPref"));
+    return () => {
+      live = false;
+    };
+  }, []);
   return (
     <>
       <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />
