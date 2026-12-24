@@ -16,8 +16,10 @@ import { logFailure } from "@/lib/failure";
 import { wireSettingsSet } from "@/lib/ipc/client";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import { companionSaid, companionSwitched, useCompanion } from "@/lib/stores/companion";
+import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { CompanionKeep } from "./companion-keep";
+import { CompanionPinned } from "./companion-pinned";
 import {
   COMPANION_CHECK,
   COMPANION_CONNECT,
@@ -46,6 +48,7 @@ export function CompanionSection({ open }: { open: boolean }) {
   const [alert, setAlert] = useState<string | null>(null);
   const turn = useRef(0);
   const on = useCompanion((state) => state.on);
+  const pinned = usePinnedCompanion((state) => state.pinned);
   const title = useRef<HTMLHeadingElement>(null);
   const focus = useHeldFocus(busy, () => title.current);
 
@@ -93,6 +96,7 @@ export function CompanionSection({ open }: { open: boolean }) {
     if (!open) return;
     setAlert(null);
     void read();
+    void hydratePinnedCompanion();
     return () => {
       // An answer after Settings closed is nobody's.
       turn.current += 1;
@@ -214,6 +218,7 @@ export function CompanionSection({ open }: { open: boolean }) {
       {settings !== null && (connected || settings.choices.length > 0) && (
         <CompanionKeep settings={settings} connected={connected} busy={busy} act={act} />
       )}
+      {settings !== null && (connected || pinned !== null) && <CompanionPinned busy={busy} />}
     </section>
   );
 }

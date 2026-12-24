@@ -80,6 +80,23 @@ pub struct HotkeyVm {
     pub conflict: Option<String>,
 }
 
+/// The device's pinned companion conversation (CV/AD-5, story 2.3): either a
+/// thread on this device's companion server (`environment_id: None` or equal to
+/// the local server's environment) or a thread on an environment it links.
+/// The label is the setting's own — never hardcoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PinnedConversationVm {
+    /// The name shown for the pinned conversation (the setting's own).
+    pub label: String,
+    /// The companion conversation (thread) id.
+    pub thread_id: String,
+    /// The companion environment id holding `thread_id`, or `None` for the
+    /// local companion server.
+    pub environment_id: Option<String>,
+}
+
 /// The background-update plan (Epic 11 follow-on): whether keeper installs its
 /// own updates unasked, and the cadence it does that on.
 ///

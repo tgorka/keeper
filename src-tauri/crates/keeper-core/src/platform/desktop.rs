@@ -102,6 +102,24 @@ impl Session {
              would register and never fire.{bind}"
         ))
     }
+
+    /// Wayland refusal for the pinned companion conversation shortcut (story
+    /// 2.3, C2-REQ-07): explains how to bind `keeper keeper://companion/pinned`
+    /// in the compositor instead of registering a dead X11 grab.
+    pub fn pinned_global_shortcut(&self) -> Result<(), String> {
+        if !self.wayland {
+            return Ok(());
+        }
+        let bind = if self.compositor.as_deref() == Some("Hyprland") {
+            " Bind a key to `keeper keeper://companion/pinned` in your Hyprland config instead."
+        } else {
+            " Bind a key to `keeper keeper://companion/pinned` in your compositor config instead."
+        };
+        Err(format!(
+            "Global shortcuts are not available on this Wayland desktop: keeper's shortcut \
+             would register and never fire.{bind}"
+        ))
+    }
 }
 
 /// Whether this executable was installed by Nix: it runs from the read-only
@@ -438,6 +456,14 @@ mod tests {
         assert!(!s.decorations());
         let refusal = s.global_shortcuts().expect_err("no grabs under Wayland");
         assert!(refusal.contains("Hyprland config"), "{refusal}");
+        let pinned = s
+            .pinned_global_shortcut()
+            .expect_err("no pinned grab under Wayland");
+        assert!(
+            pinned.contains("keeper keeper://companion/pinned")
+                && pinned.contains("Hyprland config"),
+            "{pinned}"
+        );
     }
 
     #[test]

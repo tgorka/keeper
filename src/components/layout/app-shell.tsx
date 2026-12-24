@@ -32,6 +32,7 @@ import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
+import { usePinnedCompanionSync } from "@/hooks/use-pinned-companion";
 import { useQuickSwitcher } from "@/hooks/use-quick-switcher";
 import { useQuitting } from "@/hooks/use-quitting";
 import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
@@ -101,6 +102,8 @@ export function AppShell() {
   useHasApprovals();
   // Keep main-window full-screen state synced and bind F11 / Ctrl+Cmd+F on desktops (C1-REQ-09).
   useFullscreenControl(!phone);
+  // Hydrate the device's pinned companion conversation and surface shortcut/deep-link refusals (Story 2.3).
+  usePinnedCompanionSync(!phone);
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
   // Wire ⌘? to toggle the shortcut cheat sheet (Story 9.3).

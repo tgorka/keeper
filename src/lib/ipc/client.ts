@@ -730,6 +730,7 @@ export type { PanelTargetVm } from "./gen/PanelTargetVm";
 // begin by narrowing a type it was handed already narrowed.
 export type { PdfProbeVm } from "./gen/PdfProbeVm";
 export type { PingVm } from "./gen/PingVm";
+export type { PinnedConversationVm } from "./gen/PinnedConversationVm";
 export type { PlatformDisclosureVm } from "./gen/PlatformDisclosureVm";
 export type { PlatformVm } from "./gen/PlatformVm";
 export type { PromoteRowVm } from "./gen/PromoteRowVm";
@@ -985,6 +986,7 @@ import type { OutboxVm } from "./gen/OutboxVm";
 import type { PaletteMode } from "./gen/PaletteMode";
 import type { PaletteResultsVm } from "./gen/PaletteResultsVm";
 import type { PanelIntentVm } from "./gen/PanelIntentVm";
+import type { PinnedConversationVm } from "./gen/PinnedConversationVm";
 import type { ProviderProbeVm } from "./gen/ProviderProbeVm";
 import type { RecordingCaptureSourcesPatchVm } from "./gen/RecordingCaptureSourcesPatchVm";
 import type { RecordingCaptureSourcesVm } from "./gen/RecordingCaptureSourcesVm";
@@ -1194,9 +1196,66 @@ export async function journeyOpenWindow(
  * overlong text, or `UNSUPPORTED` where keeper hosts no companion.
  */
 export async function companionOpen(
-  target: { threadId?: string; prompt?: string } = {},
+  target: { threadId?: string; environmentId?: string; prompt?: string } = {},
 ): Promise<boolean> {
   return await invoke<boolean>("companion_open", target);
+}
+
+/** Read the device's pinned companion conversation (`companion.pinned`, Story 2.3). */
+export async function companionPinnedGet(): Promise<PinnedConversationVm | null> {
+  return await invoke<PinnedConversationVm | null>("companion_pinned_get");
+}
+
+/** Pin a companion conversation by label, thread id, and optional environment id. */
+export async function companionPinnedSet(input: {
+  label: string;
+  threadId: string;
+  environmentId?: string | null;
+}): Promise<PinnedConversationVm> {
+  return await invoke<PinnedConversationVm>("companion_pinned_set", {
+    label: input.label,
+    threadId: input.threadId,
+    environmentId: input.environmentId ?? null,
+  });
+}
+
+/** Pin a companion conversation by pasting a T3 thread link in Settings. */
+export async function companionPinnedLinkSet(input: {
+  link: string;
+  label?: string | null;
+}): Promise<PinnedConversationVm> {
+  return await invoke<PinnedConversationVm>("companion_pinned_link_set", {
+    link: input.link,
+    label: input.label ?? null,
+  });
+}
+
+/** Clear the device's pinned companion conversation. */
+export async function companionPinnedClear(): Promise<void> {
+  await invoke<void>("companion_pinned_clear");
+}
+
+/**
+ * Open the device's pinned companion conversation (Story 2.3), optionally with
+ * `prompt` filled in as a draft and never sent. Rejects with a refusal sentence
+ * when nothing is pinned, the link is not paired, or the other machine is asleep.
+ */
+export async function companionOpenPinned(prompt?: string): Promise<boolean> {
+  return await invoke<boolean>("companion_open_pinned", prompt === undefined ? {} : { prompt });
+}
+
+/** Event emitted when opening the pinned conversation from a shortcut or deep link fails. */
+export const PINNED_OPEN_FAILED_EVENT = "keeper://pinned-open-failed";
+
+/** Subscribe to {@link PINNED_OPEN_FAILED_EVENT}; resolves with an unlisten function. */
+export async function listenPinnedOpenFailed(
+  onFailed: (message: string) => void,
+): Promise<() => void> {
+  return await listen<string>(PINNED_OPEN_FAILED_EVENT, (event) => {
+    if (typeof event.payload === "string" && event.payload.trim() !== "") {
+      onFailed(event.payload);
+    }
+  });
 }
 
 /**
@@ -2492,6 +2551,21 @@ export async function voiceHotkeySet(accelerator: string): Promise<HotkeyVm> {
  */
 export async function voiceHotkeyClear(): Promise<HotkeyVm> {
   return await invoke<HotkeyVm>("voice_hotkey_clear");
+}
+
+/** Read the optional OS-global pinned-conversation hotkey (`hotkey.pinned`, Story 2.3). */
+export async function pinnedHotkeyGet(): Promise<HotkeyVm> {
+  return await invoke<HotkeyVm>("pinned_hotkey_get");
+}
+
+/** Assign the OS-global pinned-conversation hotkey (`hotkey.pinned`, Story 2.3). */
+export async function pinnedHotkeySet(accelerator: string): Promise<HotkeyVm> {
+  return await invoke<HotkeyVm>("pinned_hotkey_set", { accelerator });
+}
+
+/** Clear the OS-global pinned-conversation hotkey back to unset (Story 2.3). */
+export async function pinnedHotkeyClear(): Promise<HotkeyVm> {
+  return await invoke<HotkeyVm>("pinned_hotkey_clear");
 }
 
 /**

@@ -98,6 +98,7 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */
 export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
+  { name: "Pinned conversation", module: /\/src\/lib\/places\/pinned-companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
   { name: "Notifications", module: /\/src\/lib\/places\/notifications\.tsx$/ },

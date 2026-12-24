@@ -64,6 +64,8 @@ pub struct Script {
     /// Each transcript's last page gives the cursor of its second again, for
     /// ever.
     pub transcripts_loop: bool,
+    /// Per-environment errors for `WindowTarget::LinkedThread` (C2-REQ-08).
+    pub linked_errors: BTreeMap<String, CompanionError>,
     /// When set, every call answers this error.
     pub error: Option<CompanionError>,
 }
@@ -87,6 +89,7 @@ impl Default for Script {
             archived: Vec::new(),
             transcripts: BTreeMap::new(),
             transcripts_loop: false,
+            linked_errors: BTreeMap::new(),
             error: None,
         }
     }
@@ -601,13 +604,40 @@ impl CompanionServer for FakeCompanionServer {
         target: WindowTarget,
     ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>> {
         self.answer("window_place", move |script| {
-            let origin = script.facts.clone()?.origin;
+            let facts = script.facts.clone()?;
+            let origin = facts.origin;
             let path = match target {
                 WindowTarget::Home => String::new(),
                 WindowTarget::Thread { id, prompt } => {
                     match prompt.filter(|text| !text.trim().is_empty()) {
                         Some(text) => format!("thread/{id}?prompt={text}"),
                         None => format!("thread/{id}"),
+                    }
+                }
+                WindowTarget::LinkedThread {
+                    environment_id,
+                    id,
+                    prompt,
+                } => {
+                    if environment_id == facts.environment_id {
+                        match prompt.filter(|text| !text.trim().is_empty()) {
+                            Some(text) => format!("thread/{id}?prompt={text}"),
+                            None => format!("thread/{id}"),
+                        }
+                    } else {
+                        if let Some(error) = script.linked_errors.get(&environment_id) {
+                            return Err(error.clone());
+                        }
+                        match prompt.filter(|text| !text.trim().is_empty()) {
+                            Some(text) => format!(
+                                "linked/{}/{environment_id}/{id}?connect=true&prompt={text}",
+                                facts.environment_id
+                            ),
+                            None => format!(
+                                "linked/{}/{environment_id}/{id}?connect=true",
+                                facts.environment_id
+                            ),
+                        }
                     }
                 }
                 WindowTarget::New { prompt, .. } => {

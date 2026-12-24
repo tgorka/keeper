@@ -134,6 +134,7 @@ import type {
   OrgAccountVm,
   PaginationStatusBatch,
   PanelIntentVm,
+  PinnedConversationVm,
   PlatformVm,
   PromoteState,
   ProviderProbeVm,
@@ -10020,6 +10021,96 @@ const WIRE_SERVER = "https://agents.example.org";
 const companion = companionFake(
   new URLSearchParams(window.location.search).get("companion") ?? "off",
 );
+/**
+ * Story 2.3 pinned companion conversation for the mock shell: populated by default
+ * so the sidebar button, map stone, Companion row, Settings › Companion and
+ * Settings › Shortcuts can be inspected immediately (`?pinned=none|linked|unpaired|asleep`).
+ */
+const pinnedParam = new URLSearchParams(window.location.search).get("pinned") ?? "default";
+let mockPinnedConversation: PinnedConversationVm | null =
+  pinnedParam === "none"
+    ? null
+    : pinnedParam === "linked" || pinnedParam === "unpaired" || pinnedParam === "asleep"
+      ? {
+          label: "Harbor guide",
+          threadId: "t-berths",
+          environmentId: "env-peer",
+        }
+      : {
+          label: "Harbor guide",
+          threadId: "t-berths",
+          environmentId: "env-fixture",
+        };
+let mockPinnedHotkey = "";
+
+function parseMockT3ThreadLink(raw: string): { environmentId: string; threadId: string } | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  let segments: string[] = [];
+  if (trimmed.startsWith("/")) {
+    const path = trimmed.split(/[?#]/, 1)[0] ?? "";
+    segments = path.split("/").filter(Boolean);
+  } else {
+    try {
+      const url = new URL(trimmed);
+      if (
+        !["http:", "https:"].includes(url.protocol) &&
+        !/^t3code(?:-[a-z]+)?:$/.test(url.protocol)
+      ) {
+        return null;
+      }
+      if (/^t3code(?:-[a-z]+)?:$/.test(url.protocol) && url.host) {
+        segments.push(url.host);
+      }
+      segments.push(...url.pathname.split("/").filter(Boolean));
+    } catch {
+      return null;
+    }
+  }
+  const reserved = new Set(["new", "pair", "linked", "threads", "api", "guest", "settings"]);
+  if (segments.length === 4 && segments[0] === "linked") {
+    return {
+      environmentId: decodeURIComponent(segments[2]),
+      threadId: decodeURIComponent(segments[3]),
+    };
+  }
+  if (segments.length === 3 && segments[0] === "threads") {
+    return {
+      environmentId: decodeURIComponent(segments[1]),
+      threadId: decodeURIComponent(segments[2]),
+    };
+  }
+  if (segments.length === 2 && !reserved.has(segments[0])) {
+    return {
+      environmentId: decodeURIComponent(segments[0]),
+      threadId: decodeURIComponent(segments[1]),
+    };
+  }
+  return null;
+}
+
+function checkMockLinkedRefusal(environmentId: string | null | undefined) {
+  if (!environmentId || environmentId === "env-fixture") return null;
+  if (pinnedParam === "unpaired") {
+    return {
+      code: "UNAVAILABLE",
+      reason: "link_not_paired",
+      message:
+        "Your local T3 Code has not paired with that linked environment yet; pair it in T3 Code's Settings → Connections and try again.",
+      retryable: false,
+    };
+  }
+  if (pinnedParam === "asleep") {
+    return {
+      code: "UNAVAILABLE",
+      reason: "peer_unreachable",
+      message:
+        "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
+      retryable: true,
+    };
+  }
+  return null;
+}
 const wireSettings: WireSettingsVm = {
   enabled: wireParam !== "off",
   writes: new URLSearchParams(window.location.search).get("writes") ?? "refuse",
@@ -10683,17 +10774,62 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     window.close();
     return null;
   },
-  // CO/AD-4 (story companion E01 S1): the browser rig has no companion window; it says it opened.
+  // CO/AD-4 / Story 2.3: the browser rig has no companion window; it checks linked refusals and says it opened.
   companion_open: (payload) => {
-    if (payload.threadId != null && payload.prompt != null) {
+    const refusal = checkMockLinkedRefusal(
+      typeof payload.environmentId === "string" ? payload.environmentId : null,
+    );
+    if (refusal !== null) return Promise.reject(refusal);
+    console.info("[mock-shell] the companion window opens at", payload);
+    return true;
+  },
+  companion_pinned_get: () => mockPinnedConversation,
+  companion_pinned_set: (payload) => {
+    const label = String(payload.label ?? "").trim() || "Pinned conversation";
+    const threadId = String(payload.threadId ?? "").trim();
+    const environmentId =
+      typeof payload.environmentId === "string" && payload.environmentId.trim() !== ""
+        ? payload.environmentId.trim()
+        : null;
+    mockPinnedConversation = { label, threadId, environmentId };
+    return mockPinnedConversation;
+  },
+  companion_pinned_link_set: (payload) => {
+    const parsed = parseMockT3ThreadLink(String(payload.link ?? ""));
+    if (parsed === null) {
       return Promise.reject({
-        code: "INVALID_ARGUMENT",
-        reason: "threadId",
-        message: "open the companion at a conversation or with a new one's text, not both",
+        code: "internal",
+        message:
+          "That does not look like a T3 thread link. Copy a conversation link from T3 Code (for example http://127.0.0.1:3773/<environment>/<thread> or /linked/<via>/<environment>/<thread>).",
+      });
+    }
+    const label =
+      typeof payload.label === "string" && payload.label.trim() !== ""
+        ? payload.label.trim()
+        : (mockPinnedConversation?.label ?? "Pinned conversation");
+    mockPinnedConversation = { label, ...parsed };
+    return mockPinnedConversation;
+  },
+  companion_pinned_clear: () => {
+    mockPinnedConversation = null;
+    return null;
+  },
+  companion_open_pinned: (payload) => {
+    if (mockPinnedConversation === null) {
+      return Promise.reject({
+        code: "NOT_FOUND",
+        reason: "not_pinned",
+        message:
+          "No conversation is pinned yet. Pin one from a conversation's menu on the map, or paste a T3 thread link in Settings → Companion.",
         retryable: false,
       });
     }
-    console.info("[mock-shell] the companion window opens at", payload);
+    const refusal = checkMockLinkedRefusal(mockPinnedConversation.environmentId);
+    if (refusal !== null) return Promise.reject(refusal);
+    console.info("[mock-shell] opening pinned companion conversation", {
+      ...mockPinnedConversation,
+      prompt: payload.prompt,
+    });
     return true;
   },
   files_readonly_text: (payload) => {
@@ -11113,6 +11249,39 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     active: false,
     conflict: null,
   }),
+  pinned_hotkey_get: (): HotkeyVm => ({
+    accelerator: mockPinnedHotkey,
+    isDefault: mockPinnedHotkey === "",
+    active: !MOCK_LINUX && mockPinnedHotkey !== "",
+    conflict: MOCK_LINUX
+      ? "Global shortcuts are not available on this Wayland desktop: keeper's shortcut would register and never fire. Bind a key to `keeper keeper://companion/pinned` in your Hyprland config instead."
+      : null,
+  }),
+  pinned_hotkey_set: (payload): HotkeyVm | Promise<HotkeyVm> => {
+    if (MOCK_LINUX) {
+      return Promise.reject({
+        code: "unsupported",
+        message:
+          "Global shortcuts are not available on this Wayland desktop: keeper's shortcut would register and never fire. Bind a key to `keeper keeper://companion/pinned` in your Hyprland config instead.",
+      });
+    }
+    mockPinnedHotkey = String(payload.accelerator ?? "");
+    return {
+      accelerator: mockPinnedHotkey,
+      isDefault: false,
+      active: true,
+      conflict: null,
+    };
+  },
+  pinned_hotkey_clear: (): HotkeyVm => {
+    mockPinnedHotkey = "";
+    return {
+      accelerator: "",
+      isDefault: true,
+      active: false,
+      conflict: null,
+    };
+  },
   providers_list: () => MODEL_PROVIDERS,
   provider_models: (payload) => PROVIDER_MODELS[String(payload.providerId ?? "")] ?? [],
   // The probe answers `online`, because a harness that could not reach its own
