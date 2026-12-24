@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Clock, CompanionError, CompanionServer, Cursor, Grant,
-    GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, Transcript, WatchEvent,
-    WindowCode, WindowPlace, WindowSession, WindowTarget,
+    GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, ThreadWatchEvent,
+    Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
 };
 use serde_json::{json, Value};
 
@@ -44,6 +44,7 @@ mod http;
 mod limits;
 mod peer;
 mod socket;
+mod thread_watch;
 #[cfg(unix)]
 mod trust;
 mod watch;
@@ -438,11 +439,11 @@ impl T3Server {
         decode::transcript(&value)
     }
 
-    /// `change` as one command: its id is chosen once and sent again, the
-    /// same, after a lost socket (protocol note §7).
-    async fn organize_once(&self, thread_id: &str, change: Organize) -> Result<(), CompanionError> {
+    /// Dispatch `payload` once over `orchestration.dispatchCommand`, retrying on
+    /// transient connection failures with the exact same `commandId` so T3
+    /// applies the command at most once (protocol note §7, C2-REQ-10).
+    async fn dispatch_once(&self, payload: Value) -> Result<u64, CompanionError> {
         const ATTEMPTS: u32 = 3;
-        let payload = command(thread_id, change, &uuid::Uuid::new_v4().to_string());
         let mut attempt = 1;
         loop {
             match self
@@ -455,9 +456,62 @@ impl T3Server {
                     attempt += 1;
                     tokio::time::sleep(self.inner.timing.backoff_first).await;
                 }
-                answer => return answer.map(drop),
+                Ok(value) => {
+                    return Ok(value
+                        .get("sequence")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default());
+                }
+                Err(error) => return Err(error),
             }
         }
+    }
+
+    /// `change` as one command: its id is chosen once and sent again, the
+    /// same, after a lost socket (protocol note §7).
+    async fn organize_once(&self, thread_id: &str, change: Organize) -> Result<(), CompanionError> {
+        let payload = command(thread_id, change, &uuid::Uuid::new_v4().to_string());
+        self.dispatch_once(payload).await.map(drop)
+    }
+
+    /// Send one user message with a fixed `command_id` and `message_id`
+    /// (protocol note §7, C2-REQ-10).
+    async fn send_once(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<u64, CompanionError> {
+        if !discover::thread_id(thread_id) {
+            return Err(CompanionError::ThreadNotFound);
+        }
+        let payload = json!({
+            "type": "message.dispatch",
+            "commandId": command_id,
+            "threadId": thread_id,
+            "messageId": message_id,
+            "text": text,
+            "attachments": [],
+            "createdBy": "user",
+            "creationSource": "web",
+            "dispatchMode": { "type": "start_immediately" },
+        });
+        self.dispatch_once(payload).await
+    }
+
+    /// Stop an active run on `thread_id` with a fixed `command_id` (protocol
+    /// note §7, C2-REQ-12).
+    async fn stop_once(&self, thread_id: &str, command_id: &str) -> Result<u64, CompanionError> {
+        if !discover::thread_id(thread_id) {
+            return Err(CompanionError::ThreadNotFound);
+        }
+        let payload = json!({
+            "type": "thread.stop",
+            "commandId": command_id,
+            "threadId": thread_id,
+        });
+        self.dispatch_once(payload).await
     }
 
     async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
@@ -570,6 +624,37 @@ impl CompanionServer for T3Server {
     ) -> BoxFuture<'_, Result<(), CompanionError>> {
         let thread_id = thread_id.to_owned();
         Box::pin(async move { self.organize_once(&thread_id, change).await })
+    }
+
+    fn watch_thread(&self, thread_id: &str) -> BoxStream<'static, ThreadWatchEvent> {
+        thread_watch::stream(self.clone(), thread_id.to_owned())
+    }
+
+    fn send_message(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        let command_id = command_id.to_owned();
+        let message_id = message_id.to_owned();
+        let text = text.to_owned();
+        Box::pin(async move {
+            self.send_once(&thread_id, &command_id, &message_id, &text)
+                .await
+        })
+    }
+
+    fn stop_thread(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        let command_id = command_id.to_owned();
+        Box::pin(async move { self.stop_once(&thread_id, &command_id).await })
     }
 
     fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {

@@ -12,6 +12,7 @@ use keeper_ports::companion::{
 };
 use serde_json::{json, Value};
 
+mod chat;
 mod fake;
 mod far_end;
 mod hostile;

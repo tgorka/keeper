@@ -71,6 +71,9 @@ fn input(operation: &str) -> Value {
         "companion.organize" => json!({"threadId": "t1", "change": "pin"}),
         "companion.keep" => json!({"scope": "all", "drive": null, "readersSeen": []}),
         "companion.save" => json!({"threadId": "t1"}),
+        "companion.transcript" => json!({"threadId": "t1"}),
+        "companion.send" => json!({"threadId": "t1", "text": "hello", "commandId": "cmd-1"}),
+        "companion.stop" => json!({"threadId": "t1", "commandId": "cmd-stop-1"}),
         "companion.window_sign_in" => json!({"confirmed": true}),
         _ => json!({}),
     }

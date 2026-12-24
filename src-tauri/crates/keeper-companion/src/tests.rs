@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use keeper_companion_api::{
     CompanionReason, HistoryState, KeepInput, KeepScope, NextInput, OrganizeChange, OrganizeInput,
-    SaveInput, Shelf, ThreadsInput, WindowInput, WindowSignInInput,
+    SaveInput, SendInput, Shelf, StopInput, ThreadsInput, TranscriptInput, WindowInput,
+    WindowSignInInput,
 };
 use keeper_ports::companion::{
     Change, CompanionError, CompanionServer as _, Consent, ConsentScope, DriveFacts, GrantState,
-    History as _, ProjectRecord, Reader, Refusal, ServerFacts, Snapshot, ThreadRecord,
-    WindowSession, Written,
+    History as _, Pending, PendingApproval, ProjectRecord, Reader, Refusal, Role, RunPhase,
+    ServerFacts, Snapshot, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot, ToolCallRecord,
+    ToolCallStatus, WindowSession, Written,
 };
 use keeper_testkit::companion::{
     Command, FakeCompanionServer, RecordedHome, Script, ENVIRONMENT, HOLDS_UNTIL_MS, WINDOW_CODE,
@@ -19,8 +21,8 @@ use keeper_testkit::companion::{
 use crate::bench::{settle, soon, Bench};
 use crate::health::Stopped;
 use crate::{
-    connect, history, index, organize, settings, status, window, Companion, Connection, Fault,
-    Listing, Notice, Notices,
+    connect, history, index, organize, send, settings, status, transcript, window, Companion,
+    Connection, Fault, Listing, Notice, Notices,
 };
 
 /// Every operation other than `status` and `settings`, each answered. A yes
@@ -50,6 +52,20 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
     let save = SaveInput {
         thread_id: "t1".to_owned(),
     };
+    let read_transcript = TranscriptInput {
+        thread_id: "t1".to_owned(),
+        after_sequence: None,
+    };
+    let send_msg = SendInput {
+        thread_id: "t1".to_owned(),
+        text: "hello".to_owned(),
+        command_id: "cmd-1".to_owned(),
+        message_id: None,
+    };
+    let stop_run = StopInput {
+        thread_id: "t1".to_owned(),
+        command_id: Some("cmd-stop-1".to_owned()),
+    };
     let place = WindowInput::default();
     let sign_in = WindowSignInInput { confirmed: true };
     vec![
@@ -66,6 +82,14 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         ("disconnect", connect::disconnect(companion).await.map(drop)),
         ("keep", history::keep(companion, keep).await.map(drop)),
         ("save", history::save(companion, save).await.map(drop)),
+        (
+            "transcript",
+            transcript::transcript(companion, read_transcript)
+                .await
+                .map(drop),
+        ),
+        ("send", send::send(companion, send_msg).await.map(drop)),
+        ("stop", send::stop(companion, stop_run).await.map(drop)),
         ("window", window::window(companion, place).await.map(drop)),
         (
             "window_sign_in",
@@ -1079,4 +1103,219 @@ async fn a_slow_listener_is_told_to_look_again() {
     tokio::pin!(waiting);
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     assert_eq!(notices.moved(), waiting.await);
+}
+
+/// C2-REQ-10, C2-REQ-12: `companion.send` carries one command id (reused on
+/// retry), validates inputs, and `companion.stop` dispatches a stop command.
+#[tokio::test]
+async fn send_and_stop_validate_and_carry_one_command_id() {
+    let bench = Bench::new(Script {
+        threads: vec![ThreadRecord {
+            id: "t1".to_owned(),
+            project_id: "p1".to_owned(),
+            title: "Chat".to_owned(),
+            ..ThreadRecord::default()
+        }],
+        ..Script::connected()
+    });
+
+    for (input, field) in [
+        (
+            SendInput {
+                thread_id: " ".to_owned(),
+                text: "hi".to_owned(),
+                command_id: "cmd-1".to_owned(),
+                message_id: None,
+            },
+            "threadId",
+        ),
+        (
+            SendInput {
+                thread_id: "t1".to_owned(),
+                text: "   ".to_owned(),
+                command_id: "cmd-1".to_owned(),
+                message_id: None,
+            },
+            "text",
+        ),
+        (
+            SendInput {
+                thread_id: "t1".to_owned(),
+                text: "hi".to_owned(),
+                command_id: " ".to_owned(),
+                message_id: None,
+            },
+            "commandId",
+        ),
+        (
+            SendInput {
+                thread_id: "t1".to_owned(),
+                text: "x".repeat(send::SEND_TEXT_MAX + 1),
+                command_id: "cmd-1".to_owned(),
+                message_id: None,
+            },
+            "text",
+        ),
+    ] {
+        match send::send(&bench.companion, input).await {
+            Err(Fault::Invalid { field: at, .. }) => assert_eq!(at, field),
+            other => panic!("expected invalid {field}, got {other:?}"),
+        }
+    }
+
+    let first = send::send(
+        &bench.companion,
+        SendInput {
+            thread_id: "t1".to_owned(),
+            text: "Hello agent".to_owned(),
+            command_id: "cmd-fixed".to_owned(),
+            message_id: Some("msg-fixed".to_owned()),
+        },
+    )
+    .await
+    .expect("sent");
+    assert_eq!(first.command_id, "cmd-fixed");
+    assert_eq!(first.message_id, "msg-fixed");
+
+    // Retrying with the exact same commandId returns the original sequence.
+    let retry = send::send(
+        &bench.companion,
+        SendInput {
+            thread_id: "t1".to_owned(),
+            text: "Hello agent".to_owned(),
+            command_id: "cmd-fixed".to_owned(),
+            message_id: Some("msg-fixed".to_owned()),
+        },
+    )
+    .await
+    .expect("idempotent retry");
+    assert_eq!(retry.sequence, first.sequence);
+
+    let stopped = send::stop(
+        &bench.companion,
+        StopInput {
+            thread_id: "t1".to_owned(),
+            command_id: Some("cmd-stop".to_owned()),
+        },
+    )
+    .await
+    .expect("stopped");
+    assert!(stopped.sequence > first.sequence);
+    assert!(bench.fake.commands().contains(&Command::Stop {
+        thread_id: "t1".to_owned(),
+        command_id: "cmd-stop".to_owned(),
+    }));
+}
+
+/// C2-REQ-11, C2-REQ-12: `companion.transcript` returns a redacted snapshot on
+/// opening, streams live text deltas and pending approvals via long poll, and
+/// stops immediately when the device switch turns off.
+#[tokio::test]
+async fn transcript_streams_redacted_snapshot_and_live_deltas() {
+    let mut script = Script::connected();
+    script.thread_snapshots.insert(
+        "t1".to_owned(),
+        ThreadSnapshot {
+            thread_id: "t1".to_owned(),
+            title: "Plan".to_owned(),
+            sequence: 10,
+            run_id: Some("run-1".to_owned()),
+            run_phase: RunPhase::Running,
+            last_error: None,
+            pending: None,
+            items: vec![
+                ThreadItem::Message {
+                    id: "u1".to_owned(),
+                    role: Role::Person,
+                    text: "Check status".to_owned(),
+                    streaming: false,
+                    at_ms: 100,
+                    inherited: false,
+                    attachments: Vec::new(),
+                },
+                ThreadItem::ToolCall(ToolCallRecord {
+                    id: "tc1".to_owned(),
+                    name: "command_execution".to_owned(),
+                    title: Some("git status".to_owned()),
+                    status: ToolCallStatus::Completed,
+                    at_ms: 101,
+                }),
+            ],
+        },
+    );
+    let bench = Bench::new(script);
+
+    let opening = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t1".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("opening snapshot");
+    assert!(opening.reset);
+    assert_eq!(opening.title, "[Plan]", "redactor ran on title");
+    assert_eq!(opening.sequence, 10);
+    assert_eq!(opening.items.len(), 2);
+
+    // Start a long-poll waiting for deltas past sequence 10.
+    let companion = Arc::clone(&bench.companion);
+    let polling = tokio::spawn(async move {
+        transcript::transcript(
+            &companion,
+            TranscriptInput {
+                thread_id: "t1".to_owned(),
+                after_sequence: Some(10),
+            },
+        )
+        .await
+    });
+    settle().await;
+
+    bench.fake.thread_delta(
+        "t1",
+        ThreadDelta::TextDelta {
+            message_id: "a1".to_owned(),
+            offset: 0,
+            chunk: "Streaming reply".to_owned(),
+            done: false,
+        },
+    );
+    bench.fake.thread_delta(
+        "t1",
+        ThreadDelta::PendingApproval(Some(PendingApproval {
+            request_id: "req-1".to_owned(),
+            kind: Pending::Approval,
+            label: Some("command".to_owned()),
+            prompt: Some("rm -rf /tmp/x".to_owned()),
+            at_ms: 200,
+        })),
+    );
+
+    let next = soon(polling).await.expect("join").expect("incremental");
+    assert!(!next.reset);
+    assert!(next.sequence > 10);
+    assert!(!next.events.is_empty());
+
+    // Turning the switch off cancels any waiting long-poll and drops streams.
+    let companion = Arc::clone(&bench.companion);
+    let after = next.sequence;
+    let waiting_poll = tokio::spawn(async move {
+        transcript::transcript(
+            &companion,
+            TranscriptInput {
+                thread_id: "t1".to_owned(),
+                after_sequence: Some(after),
+            },
+        )
+        .await
+    });
+    settle().await;
+    bench.switch.turn(false);
+    assert_eq!(
+        soon(waiting_poll).await.expect("join"),
+        Err(Fault::Unavailable(CompanionReason::Off))
+    );
+    transcript::stopped(&bench.companion);
 }

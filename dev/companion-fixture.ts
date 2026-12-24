@@ -10,11 +10,19 @@
 import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
+import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
+import type { PendingApprovalVm } from "@/lib/ipc/gen/PendingApprovalVm";
+import type { RunPhaseVm } from "@/lib/ipc/gen/RunPhaseVm";
+import type { SendInput } from "@/lib/ipc/gen/SendInput";
 import type { Shelf } from "@/lib/ipc/gen/Shelf";
+import type { StopInput } from "@/lib/ipc/gen/StopInput";
 import type { ThreadProjectVm } from "@/lib/ipc/gen/ThreadProjectVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import type { TranscriptEventVm } from "@/lib/ipc/gen/TranscriptEventVm";
+import type { TranscriptInput } from "@/lib/ipc/gen/TranscriptInput";
+import type { TranscriptItemVm } from "@/lib/ipc/gen/TranscriptItemVm";
 
 /** `CompanionReason::sentence`, word for word (`keeper-companion-api`). */
 export const COMPANION_SENTENCE: Record<CompanionReason, string> = {
@@ -271,6 +279,303 @@ export function companionFake(scene: string, now = Date.now()) {
   const waiting = new Set<() => void>();
   /** The archive is counted only once it was asked for, as in Rust (`index/shelf.rs`). */
   let archiveRead = false;
+
+  // Per-thread live transcripts for `companion.transcript`, `companion.send`, and `companion.stop`.
+  interface MockThreadStream {
+    title: string;
+    sequence: number;
+    runId: string | null;
+    runPhase: RunPhaseVm;
+    lastError: string | null;
+    pending: PendingApprovalVm | null;
+    items: TranscriptItemVm[];
+    events: TranscriptEventVm[];
+    waiters: Set<() => void>;
+    timers: Set<ReturnType<typeof setTimeout>>;
+    startedStream: boolean;
+  }
+  const appliedCommands = new Map<string, { messageId: string; sequence: number }>();
+  const streams = new Map<string, MockThreadStream>();
+
+  const wakeStream = (stream: MockThreadStream) => {
+    for (const wake of [...stream.waiters]) wake();
+  };
+
+  const pushStreamEvent = (stream: MockThreadStream, delta: TranscriptEventVm["delta"]): number => {
+    stream.sequence += 1;
+    const seq = stream.sequence;
+    stream.events.push({ sequence: seq, delta });
+    if (delta.kind === "text_delta") {
+      const existing = stream.items.find(
+        (item): item is Extract<TranscriptItemVm, { kind: "message" }> =>
+          item.kind === "message" && item.id === delta.messageId,
+      );
+      if (existing) {
+        existing.text += delta.chunk;
+        existing.streaming = !delta.done;
+      } else {
+        stream.items.push({
+          kind: "message",
+          id: delta.messageId,
+          role: "assistant",
+          text: delta.chunk,
+          streaming: !delta.done,
+          atMs: Date.now(),
+          inherited: false,
+          attachments: [],
+        });
+      }
+    } else if (delta.kind === "message_updated") {
+      const existing = stream.items.find(
+        (item): item is Extract<TranscriptItemVm, { kind: "message" }> =>
+          item.kind === "message" && item.id === delta.id,
+      );
+      if (existing) {
+        existing.text = delta.text;
+        existing.streaming = delta.streaming;
+      } else {
+        stream.items.push({
+          kind: "message",
+          id: delta.id,
+          role: delta.role,
+          text: delta.text,
+          streaming: delta.streaming,
+          atMs: delta.atMs,
+          inherited: false,
+          attachments: [],
+        });
+      }
+    } else if (delta.kind === "tool_call_updated") {
+      const idx = stream.items.findIndex(
+        (item) => item.kind === "tool_call" && item.tool.id === delta.tool.id,
+      );
+      if (idx === -1) {
+        stream.items.push({ kind: "tool_call", tool: delta.tool });
+      } else {
+        stream.items[idx] = { kind: "tool_call", tool: delta.tool };
+      }
+    } else if (delta.kind === "run_state") {
+      stream.runId = delta.runId || stream.runId;
+      stream.runPhase = delta.phase;
+      stream.lastError = delta.error;
+    } else if (delta.kind === "pending_approval") {
+      stream.pending = delta.pending;
+    }
+    wakeStream(stream);
+    return seq;
+  };
+
+  const clearStreamTimers = (stream: MockThreadStream) => {
+    for (const timer of stream.timers) clearTimeout(timer);
+    stream.timers.clear();
+  };
+
+  const scheduleReply = (stream: MockThreadStream, chunks: readonly string[], runId: string) => {
+    clearStreamTimers(stream);
+    const messageId = `msg-${runId}`;
+    const toolId = `tool-${runId}`;
+    stream.runId = runId;
+    stream.runPhase = "running";
+    pushStreamEvent(stream, {
+      kind: "run_state",
+      runId,
+      phase: "running",
+      error: null,
+    });
+    pushStreamEvent(stream, {
+      kind: "tool_call_updated",
+      tool: {
+        id: toolId,
+        name: "command_execution",
+        title: "Read 60-sessions/harbor-plan/berths.md",
+        status: "running",
+        atMs: Date.now(),
+      },
+    });
+    let offset = 0;
+    const stepMs = 450;
+    const tTool = setTimeout(() => {
+      stream.timers.delete(tTool);
+      pushStreamEvent(stream, {
+        kind: "tool_call_updated",
+        tool: {
+          id: toolId,
+          name: "command_execution",
+          title: "Read 60-sessions/harbor-plan/berths.md",
+          status: "completed",
+          atMs: Date.now(),
+        },
+      });
+    }, stepMs);
+    stream.timers.add(tTool);
+
+    chunks.forEach((chunk, index) => {
+      const isLast = index === chunks.length - 1;
+      const chunkOffset = offset;
+      offset += chunk.length;
+      const timer = setTimeout(
+        () => {
+          stream.timers.delete(timer);
+          pushStreamEvent(stream, {
+            kind: "text_delta",
+            messageId,
+            offset: chunkOffset,
+            chunk,
+            done: isLast,
+          });
+          if (isLast) {
+            pushStreamEvent(stream, {
+              kind: "run_state",
+              runId,
+              phase: "completed",
+              error: null,
+            });
+          }
+        },
+        stepMs * (index + 2),
+      );
+      stream.timers.add(timer);
+    });
+  };
+
+  const getStream = (threadId: string): MockThreadStream => {
+    const existing = streams.get(threadId);
+    if (existing) return existing;
+    const row = rows.find(({ id }) => id === threadId);
+    if (!row) {
+      throw refused(
+        "NOT_FOUND",
+        "unknown_thread",
+        "The companion server holds no such conversation.",
+      );
+    }
+    const pending: PendingApprovalVm | null =
+      threadId === "t-dates"
+        ? {
+            requestId: "req-dates-1",
+            kind: "approval",
+            label: "command",
+            prompt: "git diff --stat 60-sessions/harbor-plan",
+            atMs: now - 30_000,
+          }
+        : null;
+    const items: TranscriptItemVm[] =
+      threadId === "t-berths"
+        ? [
+            {
+              kind: "message",
+              id: "u-berths-1",
+              role: "user",
+              text: "Review the north pier berth widths and summarize what changed.",
+              streaming: false,
+              atMs: now - 60_000,
+              inherited: false,
+              attachments: [],
+            },
+          ]
+        : threadId === "t-dates"
+          ? [
+              {
+                kind: "message",
+                id: "u-dates-1",
+                role: "user",
+                text: "Shift the spring opening dates by one week.",
+                streaming: false,
+                atMs: now - 120_000,
+                inherited: false,
+                attachments: [],
+              },
+              {
+                kind: "tool_call",
+                tool: {
+                  id: "tc-dates-1",
+                  name: "file_change",
+                  title: "60-sessions/harbor-plan/schedule.md",
+                  status: "completed",
+                  atMs: now - 90_000,
+                },
+              },
+              {
+                kind: "message",
+                id: "a-dates-1",
+                role: "assistant",
+                text: "I updated the draft schedule and want to verify the diff before finishing.",
+                streaming: false,
+                atMs: now - 60_000,
+                inherited: false,
+                attachments: [],
+              },
+            ]
+          : [
+              {
+                kind: "message",
+                id: `u-${threadId}-1`,
+                role: "user",
+                text: `Continue “${row.title}”.`,
+                streaming: false,
+                atMs: now - 60_000,
+                inherited: false,
+                attachments: [],
+              },
+            ];
+    const stream: MockThreadStream = {
+      title: row.title,
+      sequence: 1,
+      runId: row.state === "working" ? `run-${threadId}-1` : null,
+      runPhase:
+        pending !== null
+          ? "waiting"
+          : row.state === "working"
+            ? "running"
+            : row.state === "failed"
+              ? "failed"
+              : "idle",
+      lastError: row.error,
+      pending,
+      items,
+      events: [],
+      waiters: new Set(),
+      timers: new Set(),
+      startedStream: false,
+    };
+    streams.set(threadId, stream);
+    return stream;
+  };
+
+  const transcriptSnapshot = (
+    threadId: string,
+    stream: MockThreadStream,
+  ): CompanionTranscriptVm => ({
+    threadId,
+    title: stream.title,
+    sequence: stream.sequence,
+    runId: stream.runId,
+    runPhase: stream.runPhase,
+    lastError: stream.lastError,
+    pending: stream.pending,
+    reset: true,
+    live: !down,
+    items: stream.items.map((item) => ({ ...item })),
+    events: [],
+  });
+
+  const transcriptDelta = (
+    threadId: string,
+    stream: MockThreadStream,
+    after: number,
+  ): CompanionTranscriptVm => ({
+    threadId,
+    title: stream.title,
+    sequence: stream.sequence,
+    runId: stream.runId,
+    runPhase: stream.runPhase,
+    lastError: stream.lastError,
+    pending: stream.pending,
+    reset: false,
+    live: !down,
+    items: [],
+    events: stream.events.filter((e) => e.sequence > after),
+  });
   // It ran, and stopped a while ago: keeper still has the list.
   const down = scene === "down";
   const stops = reason === "readers_changed" || reason === "zone_not_kept" || reason === "disk";
@@ -434,6 +739,88 @@ export function companionFake(scene: string, now = Date.now()) {
         rows = rows.map((row) => (row.id === input.threadId ? { ...row, saved } : row));
         moved();
         return { saved };
+      }
+      case "companion.transcript": {
+        need();
+        const { threadId, afterSequence } = input as unknown as TranscriptInput;
+        const stream = getStream(threadId);
+        // Kick off a live streaming demo reply the first time `t-berths` is opened.
+        if (threadId === "t-berths" && !stream.startedStream) {
+          stream.startedStream = true;
+          scheduleReply(
+            stream,
+            [
+              "Checking the latest north pier berth layout.\n\n",
+              "1. Berths 1–4 widened to **4.2 m** to clear the ferry fenders.\n",
+              "2. Utility hookups shifted to the east wall.\n\n",
+              "See [berth schedule](https://harbor.example/berths) for the full table.",
+            ],
+            "run-berths-demo",
+          );
+        }
+        if (afterSequence === undefined) {
+          return transcriptSnapshot(threadId, stream);
+        }
+        const immediate = stream.events.filter((e) => e.sequence > afterSequence);
+        if (immediate.length > 0) {
+          return transcriptDelta(threadId, stream, afterSequence);
+        }
+        return new Promise((resolve, reject) => {
+          const wake = () => {
+            clearTimeout(timer);
+            stream.waiters.delete(wake);
+            try {
+              need();
+              resolve(transcriptDelta(threadId, stream, afterSequence));
+            } catch (error: unknown) {
+              reject(error);
+            }
+          };
+          const timer = setTimeout(wake, 20_000);
+          stream.waiters.add(wake);
+        });
+      }
+      case "companion.send": {
+        need();
+        const { threadId, text, commandId, messageId } = input as unknown as SendInput;
+        const stream = getStream(threadId);
+        const existing = appliedCommands.get(commandId);
+        if (existing) {
+          return { commandId, messageId: existing.messageId, sequence: existing.sequence };
+        }
+        const resolvedMessageId = messageId ?? commandId;
+        const seq = pushStreamEvent(stream, {
+          kind: "message_updated",
+          id: resolvedMessageId,
+          role: "user",
+          text,
+          streaming: false,
+          atMs: Date.now(),
+        });
+        appliedCommands.set(commandId, { messageId: resolvedMessageId, sequence: seq });
+        scheduleReply(
+          stream,
+          [
+            `Noted: “${text.slice(0, 80)}”.\n\n`,
+            "Checking the session files and preparing a short reply…\n",
+            "Done — everything looks consistent.",
+          ],
+          `run-${seq}`,
+        );
+        return { commandId, messageId: resolvedMessageId, sequence: seq };
+      }
+      case "companion.stop": {
+        need();
+        const { threadId } = input as unknown as StopInput;
+        const stream = getStream(threadId);
+        clearStreamTimers(stream);
+        const seq = pushStreamEvent(stream, {
+          kind: "run_state",
+          runId: stream.runId ?? "",
+          phase: "interrupted",
+          error: null,
+        });
+        return { sequence: seq };
       }
       default:
         throw refused("NOT_FOUND", "unknown_operation", "no such operation, domain or entity");
