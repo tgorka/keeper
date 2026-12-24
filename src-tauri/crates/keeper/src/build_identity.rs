@@ -63,6 +63,9 @@ pub fn banner() -> String {
 /// the same file.
 fn built_at() -> String {
     let secs: i64 = env!("KEEPER_BUILD_TIME").parse().unwrap_or(0);
+    if secs <= 0 {
+        return "dev".to_owned();
+    }
     chrono::DateTime::from_timestamp(secs, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|| "unknown".to_owned())

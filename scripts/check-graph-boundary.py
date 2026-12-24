@@ -6,6 +6,7 @@ The graph worker `keeper-graph-query` carries exactly the eleven audited allowan
 stay byte-identical to the reviewed 110.1 sources. Core, the graph client, protocol and the
 headless command line `keeper-cli` carry no unsafe.
 """
+from collections import deque
 import hashlib
 import json
 import pathlib
@@ -18,28 +19,101 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'src-tauri/Cargo.toml'
 
-def tree(package, target='all'):
+
+def load_graph(target='all'):
+    """Resolve the workspace dependency graph in one `cargo metadata` call."""
+    cmd = ['cargo', 'metadata', '--manifest-path', str(MANIFEST),
+           '--format-version', '1', '--all-features']
+    if target != 'all':
+        cmd += ['--filter-platform', target]
+    meta = json.loads(subprocess.check_output(cmd, text=True))
+    id_to_pkg = {p['id']: p for p in meta['packages']}
+    member_ids = set(meta['workspace_members'])
+    name_to_id = {p['name']: p['id'] for p in meta['packages'] if p['id'] in member_ids}
+    member_paths = {p['name']: pathlib.Path(p['manifest_path'])
+                    for p in meta['packages'] if p['id'] in member_ids}
+    adj_nb, adj_nbd = {}, {}
+    for node in meta['resolve']['nodes']:
+        nid = node['id']
+        adj_nb[nid] = [d['pkg'] for d in node['deps']
+                       if any(dk.get('kind') in (None, 'build') for dk in d.get('dep_kinds', []))]
+        adj_nbd[nid] = [d['pkg'] for d in node['deps']
+                        if any(dk.get('kind') in (None, 'build', 'dev') for dk in d.get('dep_kinds', []))]
+    return {'id_to_pkg': id_to_pkg, 'name_to_id': name_to_id, 'member_paths': member_paths,
+            'adj_nb': adj_nb, 'adj_nbd': adj_nbd}
+
+
+def reachable_nb(graph, package):
+    start = graph['name_to_id'][package]
+    seen, queue = {start}, deque([start])
+    adj = graph['adj_nb']
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    pkgs = graph['id_to_pkg']
+    return [f"{pkgs[pid]['name']} v{pkgs[pid]['version']}" for pid in seen]
+
+
+def reaches_with_root_dev(graph, member, target_name):
+    """Whether `member` reaches `target_name` via depth-1 normal/build/dev + transitive normal/build."""
+    start = graph['name_to_id'][member]
+    seen, queue = {start}, deque()
+    for nxt in graph['adj_nbd'].get(start, ()):
+        if nxt not in seen:
+            seen.add(nxt)
+            queue.append(nxt)
+    pkgs, adj = graph['id_to_pkg'], graph['adj_nb']
+    while queue:
+        cur = queue.popleft()
+        if pkgs[cur]['name'] == target_name:
+            return True
+        for nxt in adj.get(cur, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    return False
+
+
+GRAPHS = {
+    'all': load_graph('all'),
+    'aarch64-apple-ios': load_graph('aarch64-apple-ios'),
+    'aarch64-linux-android': load_graph('aarch64-linux-android'),
+}
+
+
+def raw_tree(package, target='all'):
     return subprocess.check_output(['cargo', 'tree', '--manifest-path', str(MANIFEST), '-p', package,
                                     '--all-features', '--target', target, '-e', 'normal,build', '--prefix', 'none'], text=True)
+
+
+def reject_tree(package, pattern, target='all'):
+    lines = reachable_nb(GRAPHS[target], package)
+    if any(re.match(pattern + r' v', line) for line in lines):
+        # Confirm via exact per-package `cargo tree` so workspace feature unification never false-positives.
+        reject(raw_tree(package, target), pattern)
+
 
 def reject(text, pattern):
     bad = [line for line in text.splitlines() if re.match(pattern + r' v', line)]
     if bad:
         raise SystemExit('forbidden graph dependency: ' + ', '.join(bad))
 
-reject(tree('keeper-graph-protocol'), r'(keeper-(core|graph|graph-query|cli)|matrix-sdk.*|syncular.*|rusqlite|libsqlite3-sys|tauri.*|reqwest|hyper|tokio|cap|nix|landlock|seccompiler)')
-reject(tree('keeper-graph-query'), r'(keeper-core|keeper-graph|matrix-sdk.*|syncular.*|tauri.*|tokio|rayon.*)')
+reject_tree('keeper-graph-protocol', r'(keeper-(core|graph|graph-query|cli)|matrix-sdk.*|syncular.*|rusqlite|libsqlite3-sys|tauri.*|reqwest|hyper|tokio|cap|nix|landlock|seccompiler)')
+reject_tree('keeper-graph-query', r'(keeper-core|keeper-graph|matrix-sdk.*|syncular.*|tauri.*|tokio|rayon.*)')
 for package in ['keeper-core', 'keeper-graph', 'keeper-cli']:
-    reject(tree(package), r'(keeper-graph-query|graphqlite.*)')
+    reject_tree(package, r'(keeper-graph-query|graphqlite.*)')
 for target in ['aarch64-apple-ios', 'aarch64-linux-android']:
     for package in ['keeper', 'keeper-core', 'keeper-agent', 'keeper-graph', 'keeper-graph-protocol']:
-        reject(tree(package, target), r'(keeper-graph-query|keeper-cli|graphqlite.*|cap|landlock|seccompiler)')
+        reject_tree(package, r'(keeper-graph-query|keeper-cli|graphqlite.*|cap|landlock|seccompiler)', target)
     # The graph client is its own crate: no mobile closure of the shell gains it. This is
     # stricter than invariant 5 (which forbids only `human-reads` outside keeper-cli): a story
     # that later links the graph client into the mobile shell must amend this rule knowingly.
     for package in ['keeper', 'keeper-core', 'keeper-agent']:
-        reject(tree(package, target), r'keeper-graph')
-    reject(tree('keeper-graph-query', target), r'(rusqlite|libsqlite3-sys|cap|nix|rustix|landlock|seccompiler)')
+        reject_tree(package, r'keeper-graph', target)
+    reject_tree('keeper-graph-query', r'(rusqlite|libsqlite3-sys|cap|nix|rustix|landlock|seccompiler)', target)
 
 CRATES = ROOT / 'src-tauri/crates'
 # A person's graph reader (`human-reads`) is compiled only for keeper's own headless command
@@ -113,7 +187,7 @@ def parsed(root_text, member_text):
     return tomllib.loads(root_text), {n: tomllib.loads(t) for n, t in member_text.items()}
 
 
-MEMBER_PATH = members()
+MEMBER_PATH = GRAPHS['all']['member_paths']
 MEMBER_TEXT = {n: p.read_text() for n, p in MEMBER_PATH.items()}
 violations = human_reads_violations(*parsed(ROOT_TEXT, MEMBER_TEXT))
 if violations:
@@ -153,22 +227,37 @@ def resolves_human_reads(member):
     return f'{GRAPH_CLIENT} feature "{HUMAN}"' in run.stdout
 
 
-def resolved_violations(names):
-    return [f'{member} resolves keeper-graph human-reads: {enabled}'
-            for member in sorted(names) if member != GRAPH_CLIENT
-            for enabled in [resolves_human_reads(member)]
-            if enabled != (member == 'keeper-cli')]
+def resolved_violations(names, graph=None, stop_on_first=False):
+    if graph is None:
+        graph = load_graph('all')
+    found = []
+    for member in sorted(names):
+        if member == GRAPH_CLIENT:
+            continue
+        # A member that cannot reach keeper-graph under --all-features across all targets
+        # (depth-1 normal/build/dev + transitive normal/build) can never resolve human-reads.
+        enabled = (resolves_human_reads(member)
+                   if reaches_with_root_dev(graph, member, GRAPH_CLIENT) else False)
+        if enabled != (member == 'keeper-cli'):
+            found.append(f'{member} resolves keeper-graph human-reads: {enabled}')
+            if stop_on_first:
+                return found
+    return found
 
 
-def all_violations():
-    """Both layers over the members cargo enumerates now (used by the on-disk self-tests)."""
+def all_violations(stop_on_first=True):
+    """Both layers over the members cargo enumerates now (used by the on-disk self-tests).
+    When `stop_on_first` is True, stops after layer-1 manifest violations or the first
+    layer-2 violation to keep mutation self-tests fast."""
     path = members()
     text = {n: p.read_text() for n, p in path.items()}
-    return (human_reads_violations(*parsed(MANIFEST.read_text(), text))
-            + resolved_violations(path))
+    manifest_found = human_reads_violations(*parsed(MANIFEST.read_text(), text))
+    if stop_on_first and manifest_found:
+        return manifest_found
+    return manifest_found + resolved_violations(path, stop_on_first=stop_on_first)
 
 
-found = resolved_violations(MEMBER_PATH)
+found = resolved_violations(MEMBER_PATH, graph=GRAPHS['all'])
 if found:
     raise SystemExit('; '.join(found))
 
@@ -439,18 +528,25 @@ def plain_tree(package, *extra):
     return subprocess.check_output(['cargo', 'tree', '--manifest-path', str(MANIFEST), '-p', package,
                                     '-e', 'normal,build', '--prefix', 'none', *extra], text=True)
 
+def reject_plain(package, pattern, target='all', extra=()):
+    """Check `plain_tree` against `pattern`, skipping the subprocess when the `--all-features`
+    superset graph already proves no matching crate is reachable."""
+    lines = reachable_nb(GRAPHS[target], package)
+    if any(re.match(pattern + r' v', line) for line in lines):
+        reject(plain_tree(package, *extra, '--target', target), pattern)
+
+
 # AC7: keeper-hq's tree does not move. The protocol and the default-feature graph client
 # resolve no crate this program adds.
 NEW_CRATES = r'(keeper-runtime|keeper-runtime-api|keeper-app-api|keeper-graph-api)'
-reject(plain_tree('keeper-graph-protocol', '--target', 'all'), NEW_CRATES)
-reject(plain_tree('keeper-graph', '--target', 'all'), NEW_CRATES)
+reject_plain('keeper-graph-protocol', NEW_CRATES)
+reject_plain('keeper-graph', NEW_CRATES)
 # SR-5: the graph module opens no replica of its own.
-reject(plain_tree('keeper-graph', '--features', 'module', '--target', 'all'),
-       r'(keeper-replica|syncular-client)')
+reject_plain('keeper-graph', r'(keeper-replica|syncular-client)', extra=('--features', 'module'))
 # AC9 (F14): the runtime crates the phones compose register nothing by linker magic.
 for target in ['aarch64-apple-ios', 'aarch64-linux-android']:
     for package in ['keeper-runtime-api', 'keeper-app-api', 'keeper-runtime']:
-        reject(plain_tree(package, '--target', target), r'(inventory|linkme)')
+        reject_plain(package, r'(inventory|linkme)', target=target)
 
 # MA-G9, MA-G14: only keeper-runtime mints callers and witnesses. keeper-runtime-api's
 # `runtime` feature is enabled by no other member and by no default, and no first-party
