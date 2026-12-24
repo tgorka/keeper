@@ -1030,21 +1030,19 @@ mod tests {
             Some("http://127.0.0.1:41773"),
             UPDATE,
         );
-        let telemetry = crate::telemetry::Telemetry::open(
-            None,
-            crate::telemetry::PublicConfig::parse(
-                "https://us.i.posthog.com",
-                "phc_synthetic_fixture",
-            ),
-        );
-        telemetry.study_config().expect("synthetic study consent");
-        out.extend(telemetry.egress());
         let account =
             account_fixture(r#""config": { "url": "https://id.acme.dev/git/keeper-config.git" }"#);
         out.extend(org_account_egress(Some(&account), None));
         out.extend(push_egress(Some("https://push.example.org")));
 
-        for kind in ALL_KINDS {
+        // `EgressKind::Telemetry` is produced by `keeper_telemetry::Telemetry::egress`
+        // and verified alongside all other kinds in `keeper-telemetry`'s own test.
+        let core_kinds: Vec<EgressKind> = ALL_KINDS
+            .iter()
+            .copied()
+            .filter(|k| *k != EgressKind::Telemetry)
+            .collect();
+        for kind in &core_kinds {
             assert!(
                 out.iter().any(|e| e.kind == *kind),
                 "no entry of kind {kind:?} was disclosed for the everything-on fleet — \
@@ -1054,7 +1052,7 @@ mod tests {
         }
         assert_eq!(
             out.len(),
-            ALL_KINDS.len(),
+            core_kinds.len(),
             "the everything-on fleet must disclose exactly one entry per kind, so this \
              gate keeps covering every kind rather than one kind several times"
         );

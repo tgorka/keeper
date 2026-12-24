@@ -436,7 +436,7 @@ async fn message(body: String) {
             }
             Ok(keeper_hq_client::push::HqClassified::Drop) => {}
             Err(why) => {
-                tracing::warn!(target: keeper_core::telemetry::SHELL_AGENTS_TARGET, why, "push: the agents item could not be read");
+                tracing::warn!(target: keeper_telemetry::SHELL_AGENTS_TARGET, why, "push: the agents item could not be read");
                 post(up::generic_notification()).await;
             }
         }
@@ -513,7 +513,7 @@ async fn act_on_item(app: &AppHandle, tag: &str, tap: &push::ActionTap) {
         }
         Err(why) => {
             tracing::warn!(
-                target: keeper_core::telemetry::SHELL_AGENTS_TARGET,
+                target: keeper_telemetry::SHELL_AGENTS_TARGET,
                 why,
                 "push: a decision from a notification was not sent"
             );

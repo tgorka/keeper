@@ -1,4 +1,3 @@
-mod android_secret_store;
 mod apple_entitlements;
 mod archive_durability;
 mod archive_ingestion;

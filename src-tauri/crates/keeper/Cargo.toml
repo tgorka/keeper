@@ -25,6 +25,9 @@ url = { workspace = true }
 keeper-paths = { path = "../keeper-paths" }
 keeper-logfile = { path = "../keeper-logfile" }
 keeper-core = { path = "../keeper-core" }
+keeper-document = { path = "../keeper-document" }
+keeper-oidc = { path = "../keeper-oidc" }
+keeper-telemetry = { path = "../keeper-telemetry" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-matrix = { path = "../keeper-matrix" }
 # The domains view model `hq_domains_subscribe` streams (story 114.5).
@@ -148,6 +151,9 @@ tempfile = { workspace = true }
 # The keeper-files readers' tests (119.4) run over a stand-in server and
 # object store with real drive folders on disk.
 keeper-testkit = { path = "../keeper-testkit" }
+# Unit tests for the Android AEAD secret file (`src/secret_file/tests.rs`) run
+# on Linux without linking `chacha20poly1305` into desktop/iOS release builds.
+chacha20poly1305 = { workspace = true }
 
 # The drive tests read the report of each `/proc` walk keeper-files' default
 # open probe made on Linux, to tell a host that cannot answer (AD-125) from a
@@ -184,7 +190,7 @@ tauri-plugin-process = { workspace = true }
 # glue). Desktop-only since Epic 98 (story 98.3): iOS reaches its Keychain
 # through `security-framework`, and on Android keyring would resolve to its
 # MOCK store, which forgets every secret at exit — Android's secrets are
-# `keeper_core::secret_file`'s. `check:android-graph` fails if it comes back.
+# `crate::secret_file`'s. `check:android-graph` fails if it comes back.
 keyring = { workspace = true }
 
 # Linux credential store (`keeper-daemon/src/linux_secrets.rs`, shared with
@@ -374,3 +380,8 @@ block2 = { workspace = true }
 objc2-authentication-services = { workspace = true }
 # The sheet's retention runs on the main dispatch queue (R608-03).
 dispatch2 = { workspace = true }
+
+# Android encrypted secret file (`src/secret_file/`): XChaCha20-Poly1305 AEAD
+# keyed by the Android Keystore plugin.
+[target.'cfg(target_os = "android")'.dependencies]
+chacha20poly1305 = { workspace = true }

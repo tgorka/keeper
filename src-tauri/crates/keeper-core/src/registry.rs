@@ -1980,10 +1980,10 @@ pub fn set_log_upload(data_dir: &Path, enabled: bool) -> Result<(), CoreError> {
 
 /// Diagnostics consent (R462): a person's choice, synced to every device of
 /// the account in `<login>/settings.toml`.
-pub(crate) const TELEMETRY_DIAGNOSTICS_KEY: &str = "telemetry.diagnostics";
+pub const TELEMETRY_DIAGNOSTICS_KEY: &str = "telemetry.diagnostics";
 
 /// Product-analytics consent (R462), synced like diagnostics.
-pub(crate) const TELEMETRY_PRODUCT_ANALYTICS_KEY: &str = "telemetry.product_analytics";
+pub const TELEMETRY_PRODUCT_ANALYTICS_KEY: &str = "telemetry.product_analytics";
 
 /// Read the two account-wide observability consents, `(diagnostics,
 /// product_analytics)`. Fail-closed: absent or anything but `"1"` is off, and
@@ -5516,20 +5516,18 @@ mod tests {
             "notes/search_index.rs", // an index made of a drive's own notes
         ];
         let mut sources = crate::forges::testing::sources();
-        let matrix_src =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper-matrix/src");
-        assert!(matrix_src.is_dir(), "expected {}", matrix_src.display());
-        sources.extend(crate::forges::testing::sources_in(
-            &matrix_src,
+        for sibling in [
             "keeper-matrix",
-        ));
-        let hq_src =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper-hq-client/src");
-        assert!(hq_src.is_dir(), "expected {}", hq_src.display());
-        sources.extend(crate::forges::testing::sources_in(
-            &hq_src,
             "keeper-hq-client",
-        ));
+            "keeper-oidc",
+            "keeper-telemetry",
+            "keeper-document",
+        ] {
+            let dir =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../{sibling}/src"));
+            assert!(dir.is_dir(), "expected {}", dir.display());
+            sources.extend(crate::forges::testing::sources_in(&dir, sibling));
+        }
         let mut writers = 0;
         for (name, code) in sources {
             if !code.contains("Connection::open(") || OTHERS.contains(&&*name) {

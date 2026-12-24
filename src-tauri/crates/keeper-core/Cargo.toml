@@ -30,19 +30,11 @@ keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 keeper-files-api = { path = "../keeper-files-api" }
 # The one reader of an RFC 3339 stamp, which the files crates need too (D-66).
 keeper-paths = { path = "../keeper-paths" }
-# QR-code SVG rendering for setup/pairing links (`org_account::setup_qr`).
-qrcode = { workspace = true }
-# URL parsing for the OIDC callback registry and redirect metadata.
+# URL parsing and percent-decoding (`file_asset`, `bots`, `egress`).
 url = { workspace = true }
-# Percent-decoding URL path segments (`file_asset`, `org_account::oidc`, `bots`).
 percent-encoding = { workspace = true }
-# HTTP client for the Beeper unofficial email-code login flow (Story 2.3, AD-17).
+# HTTP client for model providers, bots, and release checks.
 reqwest = { workspace = true }
-# The organisation account's OIDC client (Epic 82, AD-310). See the workspace
-# manifest for why default features are off; `oauth2-reqwest` runs it on the
-# reqwest above, so no second HTTP or TLS stack enters the tree.
-openidconnect = { workspace = true }
-oauth2-reqwest = { workspace = true }
 # Account registry (keeper.db, WAL) and opaque ULID account ids.
 rusqlite = { workspace = true, features = ["hooks"] }
 # Derived notes chunk identities; already locked transitively (AD-261).
@@ -62,17 +54,6 @@ semver = "1"
 # it drags in neither tauri nor gix, so `check:core-tauri-free` and
 # `check:core-sync-free` stay green.
 globset = { workspace = true }
-# Reading DOCX, PPTX and XLSX (Story 45.8, FR-181, FR-182). Those three formats
-# are a ZIP of XML, so the whole of `document.rs` is these two crates plus a
-# pile of caps. `quick-xml` is already compiled in every keeper build (plist <-
-# tauri-utils); `zip` 9 is this crate's own (see the workspace manifest for why
-# 9 and not the updater's 4). The alternative was ~1.2 MB of JavaScript
-# parsers in the bundle. Neither drags in tauri or gix, so
-# `check:core-tauri-free` and `check:core-sync-free` stay green. See the
-# workspace manifest for the feature choices and the decompression caveat.
-zip = { workspace = true }
-quick-xml = { workspace = true }
-flate2 = { workspace = true }
 # The layer stack's on-disk format (Story 46.6, AD-98/AD-99). Already resolved
 # in Cargo.lock as `keeper-syncd`'s profile-config parser, so this adds no new
 # package to the tree, and it is the same parser the daemon's `[[profile]]`
@@ -92,11 +73,6 @@ toml_edit = { workspace = true }
 # neither tauri nor gix, so `check:core-tauri-free` and `check:core-sync-free`
 # stay green.
 base64 = { workspace = true }
-# The Android secret store (Epic 98, story 98.3 #2, `secret_file`): the format
-# and its AEAD live here so they are tested on Linux with a fake key provider.
-# Already in the lock (matrix-sdk-store-encryption); Apache-2.0 OR MIT; tauri-
-# and gix-free.
-chacha20poly1305 = { workspace = true }
 # Wake-phrase normalisation (Epic 62, Story 62.4, FR-404): NFD decomposition
 # plus combining-mark removal is how `voice::phrase` makes "Hej Kééper" and
 # "hej keeper" the same phrase. Already resolved in Cargo.lock as matrix-sdk's
@@ -119,17 +95,8 @@ keeper-llm = { path = "../keeper-llm" }
 # Cargo.lock for keeper-sync's LFS hashing, so the tree gains no package.
 sha2 = { workspace = true }
 hex = { workspace = true }
-# Secret redaction before an agent's log line is written (Epic 89, S-17), and
-# before a WARN/ERROR message leaves for PostHog (R461, `telemetry::redact`).
+# Secret redaction before an agent's log line is written (Epic 89, S-17).
 regex = { workspace = true }
-# OTLP protobuf wire encoding for the closed consent-gated observability schema.
-# Already resolved via Matrix.
-prost = "0.14"
-# The `Layer` the shell installs to forward WARN/ERROR events to telemetry
-# (R461, `telemetry::LogExport`); the tests read a failed account step's WARN
-# back from a real `fmt` subscriber (Epic 100). Already in the workspace
-# catalog and linked by every host, so no new crate is resolved.
-tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 keeper-accounts-api = { path = "../keeper-accounts-api" }
@@ -139,17 +106,14 @@ image = { workspace = true }
 # The privacy lifecycle tests observe real localhost connection/cancellation;
 # the display-name bound is measured on tokio's paused clock.
 tokio = { workspace = true, features = ["net", "test-util"] }
-# Epic 82's OIDC tests sign ID tokens with an RSA key generated per test run
-# (no private key is checked in). Already in the graph via `openidconnect`.
-rsa = "0.9"
+# Tests read a failed account step's WARN back from a real `fmt` subscriber.
+tracing-subscriber = { workspace = true }
 # The UnifiedPush discovery test's local HTTPS server (98.4 #2): a gateway is
 # https only, so the fixture speaks TLS with a certificate made per run. The
 # TLS stack reqwest already uses; all three are in Cargo.lock (keeper-agent).
 rcgen = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-# `org_account::oidc` tests poll in-flight futures via `futures_util::poll!`.
-futures-util = { workspace = true }
 # The container move's tests (Epic 98) move real directories; already in the
 # graph through keeper-sync.
 tempfile = { workspace = true }

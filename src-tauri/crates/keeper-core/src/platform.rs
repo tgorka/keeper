@@ -58,7 +58,7 @@ pub trait Platform: Send + Sync {
     ///
     /// `callback_scheme` is the redirect URI's scheme (`keeper` by default).
     /// The callback URL — or the person's cancellation — is delivered through
-    /// [`crate::oauth::OAuthFlowRegistry`] by `state`: the shell's completion
+    /// `keeper_oidc::oauth::OAuthFlowRegistry` by `state`: the shell's completion
     /// handler calls `flows.resolve(url)` or `flows.cancel(state)`. A loopback
     /// redirect never comes here; the core serves it itself and calls
     /// [`Platform::open_url`].
@@ -281,7 +281,7 @@ impl SecretCache {
     }
 
     /// Lock helper that recovers a poisoned mutex, mirroring
-    /// [`crate::oauth::OAuthFlowRegistry`]'s: a panic under this lock would only
+    /// `keeper_oidc::oauth::OAuthFlowRegistry`'s: a panic under this lock would only
     /// have left a fully-formed map behind, and failing every later secret read
     /// over it would take login, restore and sync down for nothing.
     fn lock(&self) -> MutexGuard<'_, CacheState> {
