@@ -95,6 +95,11 @@
       "name": "0019_a2ui",
       "sha256": "6646a59484fe3f665e8d24e708d44324c1ca76edf8b5013720814db17c4527c4",
       "schemaVersion": 19
+    },
+    {
+      "name": "0020_rooms_and_live_files",
+      "sha256": "344fd69eff9efddadea3be9f3be221a38597354a4ea4e0e313bd5e746291d890",
+      "schemaVersion": 20
     }
   ],
   "head": {
@@ -1278,6 +1283,78 @@
           {
             "name": "drives",
             "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "files_live",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "domain",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "live_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "drive_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "base_revision",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "base_content_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "crdt",
+            "type": "crdt",
+            "nullable": false,
+            "crdtType": "yjs-doc"
+          },
+          {
+            "name": "opened_by_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "opened_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "checkpoint_at_ms",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "updated_at_ms",
+            "type": "integer",
             "nullable": false
           },
           {
@@ -2900,6 +2977,179 @@
           },
           {
             "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "room_members",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "room_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "actor_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "role",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "added_by_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "added_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "read_until",
+            "type": "integer",
+            "nullable": true
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "room_messages",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "room_id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "page_key",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_kind",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "to_actors",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "reply_to_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "body",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "metadata",
+            "type": "json",
+            "nullable": true
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "author_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "author_client",
+            "type": "string",
+            "nullable": false
+          }
+        ]
+      },
+      {
+        "name": "rooms",
+        "primaryKey": "id",
+        "columns": [
+          {
+            "name": "id",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "title",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "entry_id",
+            "type": "string",
+            "nullable": true
+          },
+          {
+            "name": "invite",
+            "type": "json",
+            "nullable": false
+          },
+          {
+            "name": "archived",
+            "type": "boolean",
+            "nullable": false
+          },
+          {
+            "name": "created_by_actor",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_by_client",
+            "type": "string",
+            "nullable": false
+          },
+          {
+            "name": "created_at_ms",
+            "type": "integer",
+            "nullable": false
+          },
+          {
+            "name": "last_activity_ms",
             "type": "integer",
             "nullable": false
           },

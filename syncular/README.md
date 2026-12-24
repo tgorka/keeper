@@ -18,7 +18,7 @@ keeper ships no server URL).
 | `syncular.ir.json` | the neutral schema IR a native client loads at runtime (generated) |
 | `syncular.generated.ts` | `schema`, a `ServerSchema`, and the row types (generated) |
 | `syncular.queries.ir.json`, `syncular.queries.ts` | the analysed queries and their descriptors, with the relation plans a server registers (generated) |
-| `limits.json` | the bounds both sides read: `attachmentMaxBytes` (26,214,400), the most bytes one attachment's blob may have; `filePartThresholdBytes` (67,108,864), the largest file that goes in one presigned `PUT`; `filePartBytes` (67,108,864), the size of every part but the last, grown to `ceil(size / 10000)` rounded up to a MiB when needed (no file size bound); `graphMaxEvents` (100,000), the longest accepted graph prefix one generation may hold; `graphMaxEntities` (1,000,000), the most graph entities one generation may hold; `graphExportMaxBytes` (1,073,741,824), the most bytes one graph export may have; `settingValueMaxBytes` (16,384), the longest `value` a `settings_values` or `config_values` row holds before it must be a blob (*Settings*); the river journey's bounds (keeper's `keeper-graph-api` reads them for `graph.river` and `graph.find`, RJ/AD-3): `graphRiverMaxStones` (16), the most stones one journey frame draws, `graphRiverMaxRows` (8), the most rows one stone lists, and `graphFindPage` (100), the most hits one `graph.find` page answers; `modelFileMaxBytes` (5,368,709,120), the most bytes one file of a published model set may have, sent in one presigned `PUT` on the admin path (*Model sets*); and the generic job bounds (*Jobs*): `jobRowMaxBytes` (65,536), the most bytes an encoded `jobs.*` command, and so a row it writes, may have; `jobInlineMaxBytes` (16,384), the most canonical bytes of an inline `input` or `result`; `jobNoteMaxBytes` (1,024), the most bytes of a progress note or a failure's sentence; `jobRefsMax` (64), the most references one job's input may name; `jobEffectsMax` (256), the most effects one completion or failure may report; `jobPlanMaxBytes` (1,048,576), the most bytes of a plan blob; `jobOpenMaxPerDomain` (10,000), the most jobs not yet ended one domain may hold; `jobAttemptsMax` (10), the highest `max_attempts`; `jobLeaseMinMs` (10,000) and `jobLeaseMaxMs` (600,000), the shortest and longest lease a claim may ask for; and the A2UI bounds (keeper's `keeper-a2ui-api` reads them as `LIMITS`; E01 story 2 may retune them): `a2uiMaxSurfaces` (16), the most surfaces one device's store holds; `a2uiBatchMaxBytes` (65,536), the most bytes of one batch's JSON (an upsert's or a patch's input); `a2uiBatchMaxMessages` (16), the most messages one batch may carry; `a2uiMaxComponents` (128), the most components one surface's definition may have; `a2uiStringMaxBytes` (8,192), the most bytes of one string in a definition or in state; `a2uiTemplateMaxItems` (500), the most items one `List` template may render; `a2uiStateMaxBytes` (1,048,576), the most bytes of one surface's `/state` as JSON; `a2uiMaxRetainedActions` (100), the most actions one surface's log keeps; `a2uiCompactAfterDeltas` (64), the deltas after which a surface's state is compacted into a new snapshot; `a2uiSurfaceIdleTtlMs` (3,600,000), how long a surface with no upsert, patch, action or dismissal stays before a create may evict it; `a2uiPresentMaxPerMinute` (600), the most `present` calls one device takes in a minute; `a2uiCoalesceWindowMs` (250), the window within which a replica coalesces one surface's deltas before it writes; `a2uiBlobMaxBytes` (4,194,304), the most bytes of one surface's snapshot or delta blob, header included (*A2UI*): a store refuses a larger one before decoding it and never writes one to a replica; `a2uiJsonMaxDepth` (64), the most nested containers (objects and arrays) of one stored definition (its envelope and `components` array included) or one action's `context`, the JSON cells syncular takes at most that deep: a store refuses a deeper one with `a2ui_json_depth` rather than hold what can never sync; hand-written, never generated |
+| `limits.json` | the bounds both sides read: `attachmentMaxBytes` (26,214,400), the most bytes one attachment's blob may have; `filePartThresholdBytes` (67,108,864), the largest file that goes in one presigned `PUT`; `filePartBytes` (67,108,864), the size of every part but the last, grown to `ceil(size / 10000)` rounded up to a MiB when needed (no file size bound); `graphMaxEvents` (100,000), the longest accepted graph prefix one generation may hold; `graphMaxEntities` (1,000,000), the most graph entities one generation may hold; `graphExportMaxBytes` (1,073,741,824), the most bytes one graph export may have; `settingValueMaxBytes` (16,384), the longest `value` a `settings_values` or `config_values` row holds before it must be a blob (*Settings*); the river journey's bounds (keeper's `keeper-graph-api` reads them for `graph.river` and `graph.find`, RJ/AD-3): `graphRiverMaxStones` (16), the most stones one journey frame draws, `graphRiverMaxRows` (8), the most rows one stone lists, and `graphFindPage` (100), the most hits one `graph.find` page answers; `modelFileMaxBytes` (5,368,709,120), the most bytes one file of a published model set may have, sent in one presigned `PUT` on the admin path (*Model sets*); and the generic job bounds (*Jobs*): `jobRowMaxBytes` (65,536), the most bytes an encoded `jobs.*` command, and so a row it writes, may have; `jobInlineMaxBytes` (16,384), the most canonical bytes of an inline `input` or `result`; `jobNoteMaxBytes` (1,024), the most bytes of a progress note or a failure's sentence; `jobRefsMax` (64), the most references one job's input may name; `jobEffectsMax` (256), the most effects one completion or failure may report; `jobPlanMaxBytes` (1,048,576), the most bytes of a plan blob; `jobOpenMaxPerDomain` (10,000), the most jobs not yet ended one domain may hold; `jobAttemptsMax` (10), the highest `max_attempts`; `jobLeaseMinMs` (10,000) and `jobLeaseMaxMs` (600,000), the shortest and longest lease a claim may ask for; and the A2UI bounds (keeper's `keeper-a2ui-api` reads them as `LIMITS`; E01 story 2 may retune them): `a2uiMaxSurfaces` (16), the most surfaces one device's store holds; `a2uiBatchMaxBytes` (65,536), the most bytes of one batch's JSON (an upsert's or a patch's input); `a2uiBatchMaxMessages` (16), the most messages one batch may carry; `a2uiMaxComponents` (128), the most components one surface's definition may have; `a2uiStringMaxBytes` (8,192), the most bytes of one string in a definition or in state; `a2uiTemplateMaxItems` (500), the most items one `List` template may render; `a2uiStateMaxBytes` (1,048,576), the most bytes of one surface's `/state` as JSON; `a2uiMaxRetainedActions` (100), the most actions one surface's log keeps; `a2uiCompactAfterDeltas` (64), the deltas after which a surface's state is compacted into a new snapshot; `a2uiSurfaceIdleTtlMs` (3,600,000), how long a surface with no upsert, patch, action or dismissal stays before a create may evict it; `a2uiPresentMaxPerMinute` (600), the most `present` calls one device takes in a minute; `a2uiCoalesceWindowMs` (250), the window within which a replica coalesces one surface's deltas before it writes; `a2uiBlobMaxBytes` (4,194,304), the most bytes of one surface's snapshot or delta blob, header included (*A2UI*): a store refuses a larger one before decoding it and never writes one to a replica; `a2uiJsonMaxDepth` (64), the most nested containers (objects and arrays) of one stored definition (its envelope and `components` array included) or one action's `context`, the JSON cells syncular takes at most that deep: a store refuses a deeper one with `a2ui_json_depth` rather than hold what can never sync; the rooms bounds (*Rooms*): `roomTitleMaxBytes` (200), the longest `rooms.title` in UTF-8 bytes; `roomMaxMembers` (64), the most current members a room may hold (and the most addressees in `to_actors`); `roomMessageMaxBytes` (65,536), the most UTF-8 bytes of one `room_messages.body`; `roomMetadataMaxBytes` (8,192), the most canonical UTF-8 bytes of `room_messages.metadata`; `roomJsonMaxDepth` (16), the most nested containers in `room_messages.metadata`; `roomUnusedIdsWindow` (16), the unused `<clientId>.<n>` room ids pre-granted per person's device client; and the live-file bounds (*Live files*): `filesLiveMaxBytes` (524,288 — 512 KiB), the most bytes of a file opened live, of an incoming or merged `files_live.crdt` column, and of its materialized UTF-8 text; `filesLiveMaxOpenPerDomain` (64), the most concurrently open `files_live` rows in one domain; `filesLiveCheckpointIntervalMs` (30,000), the periodic checkpoint interval while dirty; `filesLiveIdleTtlMs` (300,000), how long an idle live row stays before the server checkpoints and closes it; and `filesLivePresenceMaxBytes` (8,192), Syncular's per-connection presence cap for live cursors; hand-written, never generated |
 | `a2ui-catalog-v1.json` | the `keeper:a2ui/v1` catalog (A2UI/AD-7): its twelve components and the functions a surface may call, `inputBindings` (the property of each input component that binds the person's value, under `/draft`, never `/state`), the renderer capabilities `@a2ui/web_core` emits for v1.0 and the catalog's self-contained validation schema; generated from keeper's `src/components/a2ui/catalog-api.ts` by `bun run gen:a2ui-catalog`, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, and no `Image`, `Video`, `AudioPlayer`, `openUrl` or other entry outside the allowlist); within v1 it changes only by addition |
 | `a2ui-catalog-graph-v1.json` | the `keeper:graph/v1` catalog (RJ/AD-6): every `keeper:a2ui/v1` component unchanged plus the reference components `NodeRef`, `NodeList` (at most 50 nodes, its schema's `maxItems`) and `PathTrail`, which carry only node links (`keeper://d/<domain>/node/<id>`) and no label, title or action: keeper renders their titles, kinds and paths from its replica; its own `digest` and `digests` history; generated from keeper's `src/components/a2ui/graph-catalog-api.ts` by `bun run gen:a2ui-catalog` beside the v1 file, never edited by hand, and checked by `bun run check:a2ui-catalog` (drift, the allowlist, and no component or function that opens a window, saves or reveals); within v1 it changes only by addition |
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
@@ -43,6 +43,8 @@ keeper ships no server URL).
 | `settings.travel.json` | every settings key's travel class (`every_device`, `this_device`, `never`) and which layer file may set it, generated from the key registry in `keeper-settings-api` (`keys::tests::travel::regenerate`) and pinned by its test |
 | `jobs.vectors.json` | the jobs contract's shared vectors (*Jobs*): envelopes and bound checks accepted or refused with a stable code, and command transitions over a job and its claim, including the attempt cases, a second plan, two fixture kinds and the move of an ended job to its month; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-jobs-api`, keeper-hq's server tests after 122.2's re-pin) |
 | `link.vectors.json` | the `keeper://` grammar's shared vectors (KD/AD-8): links accepted with the target each reads as (`node`, `path`, `view` with its `focus`, or `app_link` naming its family — voice with what keeper-core's `voice_link` reads, pairing, setup, OAuth, and the first segments the shell routes), links refused (`INVALID_ARGUMENT` `invalid_link`), and the builders' outputs (`node_link`, `path_link`, `view_link`); a client-only contract keeper-hq does not read; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-link-api` and the webview's `src/lib/links/keeper-link.ts`) |
+| `rooms.vectors.json` | the rooms contract's shared vectors (*Rooms*, epic-rooms story 6.1, CV/AD-10): `room*` bounds matching `limits.json`, CV/AD-10 client `to_actors` addressing resolution (`addressing[]`), and server commit and `rooms.remove_member` accept/refusal cases covering every `rooms.*` refusal code (`commits[]`); hand-written, never generated, and reproduced by keeper and keeper-hq |
+| `files-live.vectors.json` | the live files contract's shared vectors (*Live files*, epic-rooms story 6.1, CV/AD-12): `filesLive*` bounds matching `limits.json` (512 KiB cap), and accept/refusal cases covering `files.live_open`, CRDT-only sparse edits, role fences (reader, agent, lost role), metadata immutability, `files.live_checkpoint` (including outside-change merge without conflict copy), `files.live_close`, and every `files_live.*` refusal code (`cases[]`); hand-written, never generated, and reproduced by keeper and keeper-hq |
 
 Everything generated comes from `@syncular/typegen` 0.97.0 (Apache-2.0), pinned in keeper's
 `package.json`, with `naming: "preserve"`: every surface uses the SQL column names.
@@ -225,6 +227,20 @@ Schema 19 (`0019_a2ui`, E04 story 1) adds `a2ui_surfaces`, `a2ui_snapshots`, `a2
 serves earlier schemas beside 19 with the four tables omitted, grants `a2ui_owner` (*A2UI*) before
 a schema-19 keeper writes a row, and refuses every write of the four tables until it enforces
 *A2UI*'s checks (keeper-hq's validator, E04 story 2).
+
+### Schema 20 release prerequisite
+
+Schema 20 (`0020_rooms_and_live_files`, epic-rooms story 6.1, CV/AD-10, CV/AD-12, CV/AD-15) adds
+`rooms`, `room_members`, `room_messages` and `files_live` (whose `crdt` column has type `crdt`,
+`crdtType: "yjs-doc"`), four scope variables (`room`, `room_member`, `room_page`, `files_live`),
+four subscription templates (`room`, `roomMemberships`, `roomPage`, `filesLive`) and five queries
+(`memberRooms`, `fileRooms`, `roomMembers`, `roomPage`, `filesLiveRow`); it changes nothing else:
+migrations `0001` through `0019` and their hashes are byte-identical to schema 19. The server
+upgrades first, serves schemas 3 through 19 beside 20 through Syncular's schema window with the
+four new tables omitted from older projections (so clients that do not know schema 20 continue to
+pull and push uninterrupted), registers `@syncular/crdt-yjs` 0.97.0 (Apache-2.0) as the `yjs-doc`
+merger on `crdtMergers` before admitting `files_live`, and refuses every write to the four tables
+until it enforces *Rooms* (story 6.2) and *Live files* (story 6.5).
 
 ### Release prerequisite of the kind `program`
 
@@ -552,6 +568,10 @@ request a single variable alone, so a wildcard would be a public read of every t
 | `jobs_page` | `<domain>/open` or `<domain>/<yyyy-mm>` (*Jobs*) | as the domain's job-read policy grants (membership of the domain) | when the instance serves the domain | `jobs`, `job_claims` (schema 12) |
 | `jobs_nodes` | the domain's name | as `jobs_page` | as `jobs_page` | `job_capabilities` (schema 12) |
 | `a2ui_owner` | an actor id | itself | never (no value) | `a2ui_surfaces`, `a2ui_snapshots`, `a2ui_deltas`, `a2ui_actions` (schema 19) |
+| `room` | a room id (`<clientId>.<n>`) | the rooms the person is currently a member of, plus the next `roomUnusedIdsWindow` (16) unused room ids of each of the person's device clients | the rooms the agent is currently a member of (never unused ids; never tools) | `rooms`, `room_members` (schema 20) |
+| `room_member` | an actor id | itself | itself (never tools) | `room_members` (schema 20) |
+| `room_page` | `<room_id>/<yyyy-mm>` | for each room the person is currently a member of, every UTC month from the room's creation month through the server's current UTC month; plus for each pre-granted unused room id, the server's current and immediately preceding UTC months | for each room the agent is currently a member of, every UTC month from the room's creation month through the server's current UTC month (never tools) | `room_messages` (schema 20) |
+| `files_live` | `<domain>/<entry_id>` (`live_key`) | the `live_key` of every currently open `files_live` row in the domain when the person holds `reader` or above (never `'*'`, never from membership alone) | never (no value; agents and tools never read or write `files_live`) | `files_live` (schema 20) |
 
 A member who is not a reader receives a session's messages and its streamed text, and never its
 reasoning, tool calls (with their arguments and results) or approvals: those live only under
@@ -2980,3 +3000,323 @@ read epoch, profile and input. Conflicting bytes quarantine the key. The server
 assigns producer roles and enforces a 30-second grace period on fallback
 production. No public subscription or schema migration is required. These
 profiles exercise transport and invalidation only.
+
+## Rooms
+
+A room (CV/AD-10, epic-rooms story 6.1) is a multi-person, multi-agent conversation inside one
+domain, stored in Syncular rows (`rooms`, `room_members`, `room_messages`). Rooms never cross
+domains (INV-1): every member, invitee, addressee, replied message and optional `entry_id` belongs
+to the same database. Rooms are **not end-to-end encrypted** (AD-421) — rows are plaintext in the
+domain's database and every UI showing a room states so plainly. Matrix stays for people outside a
+domain and for bridges.
+
+`rooms.vectors.json` pins every bound, addressing resolution case and server refusal code; the
+server implements these checks in story 6.2 and keeper's client in stories 6.3, 6.4 and 6.7.
+
+**Tables** (`migrations/0020_rooms_and_live_files/up.sql`; no SQL foreign keys across tables
+because each table carries its own scope pattern, Syncular §6.11):
+
+- **`rooms`** (scope `room:{room}` on `id`):
+  - `id` — `<clientId>.<n>` (`n` a positive decimal integer `1, 2, …`, no leading zeros), minted
+    offline by a person's device client from its `roomUnusedIdsWindow` (16) pre-granted ids.
+  - `title` — non-empty (trimmed) UTF-8 string, at most `roomTitleMaxBytes` (200) bytes, no ASCII
+    control characters (`\u0000`–`\u001f`, `\u007f`).
+  - `entry_id` — nullable ULID naming a `lifecycle = 'live'`, `kind = 'file'` entry of
+    `files_entries` in this database when the room stands beside a file (C6-REQ-02, C6-REQ-16).
+    Immutable once created. Holds only the entry id, never file bytes or a path; file access is
+    still governed by the files module.
+  - `invite` — JSON array of distinct non-owner actor ids of this database's `actors` directory
+    (people and/or agents, never tools). Total room members (owners plus invited) may not exceed
+    `roomMaxMembers` (64).
+  - `archived` — boolean (`false` at creation). While `true`, no new messages may be posted and no
+    new members may be invited; existing members may still read history and leave, and an owner
+    may remove members or unarchive.
+  - `created_by_actor`, `created_by_client`, `created_at_ms` — creator and UTC ms timestamp
+    (immutable).
+  - `last_activity_ms` — monotonic UTC ms timestamp (`>= created_at_ms`). Set equal to
+    `created_at_ms` (or the opening message's `created_at_ms` in the same commit) on insert;
+    thereafter bumped only by the server's service client when a `room_messages` row lands, so
+    concurrent chatters never contend on `rooms`.
+  - `author_actor`, `author_client` — V1 authorship.
+- **`room_members`** (scopes `room:{room}` on `room_id`, `room_member:{room_member}` on
+  `actor_id`):
+  - `id` — `<room_id>/<actor_id>` (neither id contains `/` or `:`).
+  - `room_id`, `actor_id` — immutable.
+  - `role` — `owner` | `person` | `agent` (immutable on row writes; `owner` and `person` require
+    `actors.kind = 'person'`, `agent` requires `actors.kind = 'agent'`).
+  - `added_by_actor` — owner who added the member (`actor_id` for the room's creator; immutable).
+  - `added_at_ms` — UTC ms (for service-inserted rows, server-stamped strictly greater than any
+    earlier membership of `(room_id, actor_id)` in this room so a stale command cannot hit a
+    re-invited membership; immutable).
+  - `read_until` — nullable integer UTC ms of the newest message this member has read.
+  - `author_actor`, `author_client` — V1 authorship.
+- **`room_messages`** (scope `room_page:{room_page}` on `page_key`):
+  - `id` — ULID minted by the sender.
+  - `room_id` — the room's `id`.
+  - `page_key` — `<room_id>/<yyyy-mm>`, the UTC month of `created_at_ms`, within
+    `[room.created_at_ms month, server current month]` (same windowing rule as *Page keys*).
+  - `author_kind` — `person` | `agent`, checked against `actors.kind` of `author_actor`.
+  - `to_actors` — JSON array of distinct addressed member actor ids (*Addressees* below).
+  - `reply_to_id` — nullable ULID of an existing `room_messages.id` in the same `room_id` (also
+    used by an agent bridge for idempotent once-only replies across retries/restarts, C6-REQ-12).
+  - `body` — non-empty (at least one non-whitespace character) UTF-8 text, at most
+    `roomMessageMaxBytes` (65,536) bytes.
+  - `metadata` — nullable JSON object (e.g. anchored comment quotes or agent thread provenance),
+    at most `roomMetadataMaxBytes` (8,192) canonical UTF-8 bytes and nesting depth at most
+    `roomJsonMaxDepth` (16).
+  - `created_at_ms` — UTC ms.
+  - `author_actor`, `author_client` — V1 authorship.
+
+**Subscriptions and queries.** Clients subscribe `roomMemberships` (`room_member:{actorId}`) to
+discover their rooms, `room` (`room:{roomId}`) for each room's metadata and full member list, and
+`roomPage` (`room_page:{pageKey}`) for active months of messages. `queries/rooms.syql` defines
+`memberRooms(actorId)`, `fileRooms(actorId, entryId)`, `roomMembers(roomId)` and the remote-capable
+`roomPage(pageKey, beforeMs, beforeId, pageSize)` (twin of `sessionPage`, capped at 10,000 rows,
+scoped under `room_page`).
+
+**Who may read, insert, update and delete each row:**
+
+| table | read | insert | update | delete |
+| --- | --- | --- | --- | --- |
+| `rooms` | current members of the room (`room:{roomId}`) | a `person` of this database only (never an agent or tool), with `id = <clientId>.<n>`, `archived = false`, and the creator's own `owner` row in `room_members` in the **same commit**; if `entry_id` is set, the creator must hold `reader` or above in this domain and `entry_id` must name a live `file` entry of this database | an `owner` member may change `title`, `archived`, or add actors to `invite` (never removing a current member via raw update, never changing `entry_id`, `created_by_*`, `created_at_ms` or `last_activity_ms`); the service client updates `last_activity_ms` on new messages and strips removed/departed actors from `invite`; non-owner people and agents never update `rooms` | **refused for everyone** (`rooms.delete_refused`); archive the room instead |
+| `room_members` | current members of the room (`room:{roomId}`) see all members; any actor sees its own rows (`room_member:{actorId}`) | a `person` inserts **only** its own `owner` row (`actor_id = commit.actor`, `role = 'owner'`, `added_by_actor = commit.actor`, `read_until = null`) in the same commit that inserts `rooms`; every other member row (`person` or `agent`) is inserted **only** by the service client in reaction to an owner's `rooms.invite` | the member themself (`actor_id = commit.actor`) may update **only** `read_until` (plus authorship); every other column is immutable; nobody updates another member's row | a non-owner member (`person` or `agent`) may leave by deleting **only** its own row (the server then strips it from `rooms.invite`); an `owner` deleting its own row is refused (`rooms.owner_cannot_leave`); removing another member happens **only** through `rooms.remove_member` |
+| `room_messages` | current members of the room (`room_page:{roomId}/{yyyy-mm}`) | any current member (`owner`, `person`, or `agent`) in the commit's candidate state (including invited actors when created in the same commit as `rooms`), while `rooms.archived = false` | **refused for everyone** (`rooms.message_immutable`) | **refused for everyone** (`rooms.message_immutable`) |
+
+**Inviting, leaving and removing a member.**
+
+- **Invite:** An owner adds one or more distinct non-owner actor ids of this database (`person` or
+  `agent`) to `rooms.invite` (at room creation or via a `rooms` update while unarchived). Because
+  a client holds `room_member:[self]` only, Syncular's scope check prevents any client from writing
+  another actor's `room_members` row directly; the server's reaction materialises each newly
+  invited actor's `room_members` row as the service client with `role` matching `actors.kind` and a
+  strictly monotonic server-stamped `added_at_ms`.
+- **Leave:** A non-owner member deletes its own `room_members` row. The server strips that actor
+  from `rooms.invite` and stops granting `room:{roomId}` and `room_page:{roomId}/*` to that actor
+  immediately.
+- **Remove (`rooms.remove_member`):** Only an owner removes another member (either a `person` or an
+  `agent` — unlike 1:1 sessions, rooms may add and remove any number of agents), through the
+  registered command `POST /<database>/operations` (`kind: "command"`, `operationId:
+  "rooms.remove_member"`), `params: { roomId, actorId, expectedAddedAtMs }`, with `requestId`
+  idempotency identical to *Commands*'s `remove_member`. Inside one transaction, the server verifies
+  that the caller is an `owner` of `roomId`, `actorId` is not the caller, `actorId` is currently a
+  member and not an `owner`, and `added_at_ms === expectedAddedAtMs`; it then removes `actorId`
+  from `rooms.invite` and deletes their `room_members` row in one commit. On the next sync (and
+  over realtime), Syncular revokes the removed member's `room` and `room_page` units and refuses
+  any later push or pull for that room: **a removed member receives nothing new** (C6-REQ-05).
+  Re-inviting them later requires the owner to add them to `rooms.invite` anew, producing a higher
+  `added_at_ms`.
+
+**What an addressee (`to_actors`) may be (CV/AD-10).**
+
+- **Client resolution (shown before sending, pinned in `rooms.vectors.json`'s `addressing[]`):**
+  1. For a `person` sender:
+     - If the person explicitly `@`-mentions one or more other current members of the room,
+       `to_actors` is those distinct mentioned member ids, sorted ascending by UTF-8 bytes.
+     - Else if the message replies to another message (`reply_to_id`) whose author is another
+       current member of the room, `to_actors` is `[replied_author]`.
+     - Else if the speech "to the agent" one-turn switch is active and the room has exactly one
+       agent member, `to_actors` is `[that_agent]` (and the switch resets after the turn).
+     - Else if the room has **exactly one person and exactly one agent**, `to_actors` is
+       `[that_agent]`.
+     - Else `to_actors` is all **other current person members** of the room, sorted ascending
+       (`[]` if the sender is the only person in the room — never silently waking an agent when
+       multiple people or multiple agents are present).
+  2. For an `agent` sender:
+     - If replying to a current `person` member, `[that_person]`; otherwise all current `person`
+       members sorted ascending (`[]` if none). An agent **never** puts an agent in `to_actors`.
+- **Server validation (enforced on every `room_messages` insert):**
+  1. `to_actors` is a JSON array of distinct non-empty strings, length at most `roomMaxMembers`
+     (64); `[]` is valid.
+  2. `author_actor` is never in `to_actors` (`rooms.self_addressed`).
+  3. Every entry is a current member of the room in the commit's candidate state (existing
+     `room_members` rows plus `rooms.invite` entries of a room created in the same commit;
+     `rooms.addressee_not_member` otherwise).
+  4. When `author_kind = 'agent'`, **no** entry may be an agent (`actors.kind = 'agent'` or
+     `room_members.role = 'agent'`; `rooms.agent_cannot_address_agent`).
+  5. **Defense in depth for bridges (C6-REQ-10, C6-REQ-12):** an agent bridge delivers a message to
+     its T3 thread only when `author_kind = 'person'` and its own actor id is in `to_actors`; an
+     agent's message never starts an agent.
+
+**Refusal codes (`rooms.*`, pinned in `rooms.vectors.json`):**
+
+| code | when refused |
+| --- | --- |
+| `rooms.forged_author` | `author_actor`, `author_client`, `created_by_actor`, `created_by_client` or `author_kind` does not match the authenticated commit identity and directory kind |
+| `rooms.invalid_id` | `rooms.id` is not `<clientId>.<n>` (`n >= 1`, no leading zeros) on insert, `room_members.id` ≠ `<room_id>/<actor_id>`, or `room_messages.id` is not a valid ULID |
+| `rooms.agent_cannot_create` | an agent or tool attempts to insert a `rooms` row |
+| `rooms.missing_owner_member` | a commit inserts `rooms` without the creator's `owner` row in `room_members` |
+| `rooms.invalid_title` | `rooms.title` is empty/whitespace-only, exceeds `roomTitleMaxBytes` (200), or holds ASCII control characters |
+| `rooms.invalid_entry` | `rooms.entry_id` is non-null and not a valid ULID of a live `file` entry in this database, or the creator lacks `reader` or above |
+| `rooms.owner_only` | a non-owner attempts to update `rooms` |
+| `rooms.field_immutable` | an update changes an immutable column on `rooms` (`entry_id`, `created_by_*`, `created_at_ms`, `last_activity_ms` by non-service) or `room_members` (anything other than `read_until`) |
+| `rooms.delete_refused` | any client attempts to delete a `rooms` row |
+| `rooms.archived` | a room is inserted with `archived = true`, or a new invite or message targets an archived room |
+| `rooms.invalid_invite` | `rooms.invite` is not an array of distinct non-empty strings, names an owner, or exceeds `roomMaxMembers` (64) |
+| `rooms.unknown_actor` | `rooms.invite` names an id not present as a `person` or `agent` in this database's `actors` directory (INV-1) |
+| `rooms.remove_via_command` | a raw `rooms` update drops a current member from `rooms.invite` instead of calling `rooms.remove_member` |
+| `rooms.member_write_refused` | a non-service client inserts another actor's `room_members` row, inserts its own outside room creation or with a non-`owner` role, or updates/deletes another actor's row |
+| `rooms.owner_cannot_leave` | an `owner` attempts to delete their own `room_members` row |
+| `rooms.remove_member.not_owner` | `rooms.remove_member` caller is not an `owner` of the room |
+| `rooms.remove_member.self` | `rooms.remove_member` targets the caller themself |
+| `rooms.remove_member.owner` | `rooms.remove_member` targets an `owner` of the room |
+| `rooms.remove_member.not_member` | `rooms.remove_member` targets an actor who is not currently a member |
+| `rooms.member_changed` | `rooms.remove_member`'s `expectedAddedAtMs` differs from the member's current `added_at_ms` |
+| `rooms.not_member` | a non-member attempts to insert a `room_messages` row |
+| `rooms.invalid_page_key` | `room_messages.page_key` is not `<room_id>/<yyyy-mm>` matching `created_at_ms`, or falls outside `[room creation month, current server month]` |
+| `rooms.invalid_addressees` | `room_messages.to_actors` is not a JSON array of distinct non-empty strings within `roomMaxMembers` (64) |
+| `rooms.self_addressed` | `room_messages.to_actors` contains `author_actor` |
+| `rooms.addressee_not_member` | `room_messages.to_actors` names an actor who is not a current member of the room |
+| `rooms.agent_cannot_address_agent` | an `agent`'s `room_messages` row names an `agent` in `to_actors` |
+| `rooms.invalid_reply_target` | `room_messages.reply_to_id` is not a valid ULID of a `room_messages` row in the same room |
+| `rooms.message_empty` | `room_messages.body` is empty or whitespace-only |
+| `rooms.message_too_large` | `room_messages.body` exceeds `roomMessageMaxBytes` (65,536) UTF-8 bytes |
+| `rooms.metadata_invalid` | `room_messages.metadata` is not a JSON object or exceeds `roomJsonMaxDepth` (16) |
+| `rooms.metadata_too_large` | `room_messages.metadata` exceeds `roomMetadataMaxBytes` (8,192) canonical UTF-8 bytes |
+| `rooms.message_immutable` | any client attempts to update or delete an existing `room_messages` row |
+
+## Live files
+
+A live file (CV/AD-12, epic-rooms story 6.1) lets several people edit one UTF-8 text file of a
+domain at once in a server-merged Yjs CRDT column (`files_live.crdt`, `crdtType: "yjs-doc"`),
+checkpointing back to the drive through `files.put` with the expected revision. HTML files are
+edited live as source. Both `@syncular/typegen` 0.97.0 and the vendored `syncular-client` 0.97.0
+natively support `crdt` columns, and `@syncular/crdt-yjs` 0.97.0 (Apache-2.0, depending on `yjs`
+MIT) supplies the server's `yjs-doc` merger.
+
+`files-live.vectors.json` pins every bound, lifecycle transition and refusal code; keeper-hq
+implements the server merger and commands in story 6.5 and keeper's collaborative editor in
+story 6.6.
+
+**Table** (`migrations/0020_rooms_and_live_files/up.sql`, scope `files_live:{files_live}` on
+`live_key` = `<domain>/<id>`):
+
+- `id` — the `files_entries.id` ULID (one live row per open file).
+- `domain` — this database's domain name (INV-1).
+- `live_key` — `<domain>/<id>`, the `files_live` scope column.
+- `drive_key` — `<domain>/<drive>` copied from `files_entries.drive_key` (indexed by
+  `files_live_drive_key`).
+- `base_revision` — the `files_entries.revision` decimal string that the live document was seeded
+  from or last checkpointed/merged against.
+- `base_content_id` — the `files_entries.content_id` (`sha256:<64 hex>`) at `base_revision`, used
+  as the common ancestor when merging an outside change.
+- `crdt` — `CRDT NOT NULL` (`crdtType: "yjs-doc"`): server-merged Yjs-v1 update bytes holding the
+  file's text in shared `Y.Text("text")` (UTF-16 offsets).
+- `opened_by_actor`, `opened_at_ms` — the person who opened the live row and when (UTC ms).
+- `checkpoint_at_ms` — nullable UTC ms of the last successful `files.put` checkpoint.
+- `updated_at_ms` — UTC ms updated by the service client on open, checkpoint and outside-change
+  merge.
+- `author_actor`, `author_client` — authorship of the service writes (see sparse-CRDT rule below).
+
+**Scope, subscription and query.** `files_live` has its own scope variable `files_live`
+(`filesLive` subscription `{ files_live: "{liveKey}" }`, query `filesLiveRow(liveKey)` in
+`queries/files-live.syql`). `resolveScopes` grants `files_live` equal to the exact list of
+`live_key` values currently present in `files_live` (bounded by `filesLiveMaxOpenPerDomain` = 64,
+never `'*'`) to any **person** holding `reader`, `editor`, `reviewer` or `owner` in the domain,
+and grants **no value** to agents, tools or non-readers. A device subscribes only the file(s) it
+has open.
+
+**Who may read, insert, update and delete `files_live`:**
+
+| actor / role | read (`filesLive` & `files.live_status`) | insert | update | delete |
+| --- | --- | --- | --- | --- |
+| `person` with `editor`, `reviewer` or `owner` | yes (all open `files_live` rows of the domain) | **only** via `files.live_open` command (raw insert refused `files_live.open_via_command` so two openers never double-seed a Yjs doc) | **CRDT-only sparse push** (`{ id, crdt }`, no `baseVersion`) merged server-side by `yjs-doc`; any non-`crdt` column change is refused `files_live.metadata_immutable` | **only** via `files.live_close` command (raw delete refused `files_live.close_via_command`) |
+| `person` with `reader` | yes (read-only live view and presence) | refused (`files_live.not_editor`) | refused (`files_live.not_editor`) | refused (`files_live.not_editor`) |
+| `person` whose role was downgraded or revoked | loses `files_live` scope on next sync (unit revoked) | refused (`files_live.not_editor`) | refused (`files_live.not_editor` / `sync.forbidden`, C6-REQ-13) | refused (`files_live.not_editor`) |
+| `agent` or `tool` | **never** (`resolveScopes` grants `[]`; commands refused `files_live.agent_refused`) | refused (`files_live.agent_refused`) | refused (`files_live.agent_refused` / `sync.forbidden`) | refused (`files_live.agent_refused`) |
+| service client (inside `files.live_*` / outside-change merge) | yes | yes (`files.live_open`) | yes (`base_revision`, `base_content_id`, `crdt`, `checkpoint_at_ms`, `updated_at_ms`, authorship) | yes (`files.live_close` / idle reaper after final checkpoint) |
+
+*V1 sparse-CRDT note:* `syncular-client`'s `crdt_*` methods (and `@syncular/crdt-yjs` sparse pushes)
+send only `{ id, crdt }` with no `baseVersion`, leaving every other column — including
+`author_actor`, `author_client` and `updated_at_ms` — untouched so concurrent editors never
+conflict on non-CRDT columns. For `files_live`, a client's sparse CRDT update therefore leaves
+`author_actor` and `author_client` equal to `stored` (the service client); the server authenticates
+and authorizes the push from the commit's authenticated `actorId` and `clientId`.
+
+**Lifecycle — how a live row begins, edits, checkpoints and ends:**
+
+All `files.live_*` commands use the KG1/jobs envelope `{ version: 1, request_id: <ULID>,
+context_id: null, payload: {…} }` on `POST /<database>/operations` (`kind: "command"`), with
+`request_id` bound to the SHA-256 digest of canonical `{ version, descriptor, context_id, payload }`
+(`files_live.idempotency_mismatch` on digest reuse mismatch; `files_live.unsupported_version` for
+`version ≠ 1`).
+
+1. **Begin (`files.live_open { entry_id }`):**
+   - Caller must be a `person` holding `editor`, `reviewer` or `owner` (`files_live.agent_refused`
+     / `files_live.not_editor`).
+   - `entry_id` must name a `lifecycle = 'live'`, `kind = 'file'` entry of `files_entries` in this
+     database (`files_live.entry_not_found` / `files_live.not_a_file`) whose bytes are valid UTF-8
+     text (`files_live.not_text`; HTML is admitted and edited as source) and whose size is at most
+     `filesLiveMaxBytes` (524,288 bytes = 512 KiB; `files_live.too_large`).
+   - If a `files_live` row already exists for `entry_id`, the command is **idempotent** and returns
+     the existing row's `{ id, live_key, base_revision, opened_at_ms }` without re-seeding.
+   - Otherwise, checks open live rows in the domain `< filesLiveMaxOpenPerDomain` (64;
+     `files_live.too_many_open`), constructs one `Y.Doc`, inserts the UTF-8 text at index 0 of
+     `Y.Text("text")`, checks the encoded Yjs state is at most `filesLiveMaxBytes`, and inserts the
+     `files_live` row as the service client in one transaction.
+   - Read-only check: `files.live_status` (registered query, `{ version: 1, entry_id }`, granted to
+     any person at `reader` or above, refused to agents) returns `[{ live, live_key, base_revision,
+     updated_at_ms }]` so readers know whether to subscribe `filesLive`.
+2. **Edit, merge and cursors:**
+   - Editors push CRDT-only sparse updates (`{ id, crdt }`, no `baseVersion`). The server merges
+     `stored.crdt` and `incoming.crdt` via `@syncular/crdt-yjs`'s `yjs-doc` merger (malformed Yjs
+     bytes fail `sync.crdt_merge_failed` / `files_live.invalid_crdt`) and enforces
+     `filesLiveMaxBytes` (512 KiB) on the incoming update, the merged `crdt` bytes and the
+     materialized UTF-8 text (`files_live.too_large`).
+   - Ephemeral cursors travel as Syncular presence on `files_live:{live_key}` within
+     `filesLivePresenceMaxBytes` (8,192 bytes per connection): `{ actor_id, client_id,
+     display_name, anchor, head, updated_at_ms }` using UTF-16 code-unit offsets (or `null` when
+     unfocused).
+   - If an editor reconnects after a disconnect and the row was closed while offline, Syncular
+     answers `sync.row_missing` on the sparse push; the client recovers by calling `files.live_open`
+     and applying its local diff onto the reopened document so no letter is lost (C6-REQ-14).
+3. **Checkpoint (`files.live_checkpoint { entry_id }` and periodic auto-checkpoint):**
+   - Triggered by an editor/reviewer/owner (`files.live_checkpoint`), periodically by the server
+     every `filesLiveCheckpointIntervalMs` (30,000 ms) while dirty, and before `files.live_close`.
+   - Materializes `Y.Text("text")` as UTF-8 bytes. If its SHA-256 equals `base_content_id` and
+     `files_entries.revision == base_revision`, the checkpoint is a clean no-op.
+   - Otherwise uploads the materialized bytes to the domain's file object store and commits a
+     `files.put` (`replace` on `entry_id` with `expected_revision = base_revision`), then updates
+     `files_live.base_revision`, `base_content_id`, `checkpoint_at_ms` and `updated_at_ms` while
+     keeping `crdt` intact so in-flight concurrent edits keep merging cleanly.
+   - **Outside-change merge (C6-REQ-15):** If `files_entries.revision` moved from outside (e.g. a
+     connection sync, CLI write or approved proposal), the server **never creates a conflict copy
+     while the file is live**. Instead (both proactively when an outside `files.put` lands on an
+     open entry and on `files.put` revision conflict during checkpoint), it reads the common
+     ancestor bytes at `base_content_id` and the new outside bytes at `files_entries.content_id`
+     (refusing with `files_live.entry_deleted`, `files_live.not_text` or `files_live.too_large` if
+     deleted, non-UTF-8 or past 512 KiB), computes the minimal text diff from ancestor to outside,
+     applies those edits as a Yjs update into `files_live.crdt`, advances `base_revision` and
+     `base_content_id`, verifies both merged `crdt` and text fit within `filesLiveMaxBytes`, and
+     completes `files.put` with the new `expected_revision`.
+4. **End (`files.live_close { entry_id, expected_row_version? }` and idle reaper):**
+   - Called by an editor/reviewer/owner when closing, or by the server's idle reaper after
+     `filesLiveIdleTtlMs` (300,000 ms) with no active presence and no recent edits.
+   - If the `files_live` row is already absent: idempotent success.
+   - If `expected_row_version` is given and differs from the row's current Syncular
+     `server_version`, refuses with `files_live.conflict` so a concurrent edit is not closed over.
+   - Runs a final checkpoint through `files.put` first. If the final checkpoint fails (for instance
+     `files_live.entry_deleted` or `files_live.too_large`), the `files_live` row is **kept** so no
+     live text is lost (INV-3). Only once the checkpoint succeeds (or the row is already clean) does
+     the server delete the `files_live` row as the service client.
+
+**Refusal codes (`files_live.*`, pinned in `files-live.vectors.json`):**
+
+| code | when refused |
+| --- | --- |
+| `files_live.agent_refused` | an agent or tool calls any `files.live_*` command/query or writes `files_live` |
+| `files_live.not_editor` | a person without `editor`, `reviewer` or `owner` role (including `reader` or a lost role) attempts to open, edit, checkpoint or close `files_live` |
+| `files_live.open_via_command` | a non-service client attempts a raw insert of `files_live` |
+| `files_live.close_via_command` | a non-service client attempts a raw delete of `files_live` |
+| `files_live.metadata_immutable` | a non-service client's `files_live` update modifies any column other than `crdt` |
+| `files_live.invalid_crdt` | `crdt` is empty/null or not valid Yjs-v1 update bytes (Syncular's merger reports `sync.crdt_merge_failed` on push) |
+| `files_live.too_large` | initial file bytes, incoming `crdt` update, merged `crdt` bytes or materialized UTF-8 text exceeds `filesLiveMaxBytes` (524,288 bytes = 512 KiB) |
+| `files_live.entry_not_found` | `entry_id` is not a valid ULID of a `lifecycle = 'live'` entry in `files_entries` of this database |
+| `files_live.not_a_file` | `entry_id` names a `dir` entry rather than a `file` |
+| `files_live.not_text` | the file's bytes are not valid UTF-8 text (or an outside change replaced it with non-UTF-8 bytes) |
+| `files_live.too_many_open` | opening a new row would exceed `filesLiveMaxOpenPerDomain` (64) open live files in the domain |
+| `files_live.not_open` | `files.live_checkpoint` names an `entry_id` with no open `files_live` row |
+| `files_live.entry_deleted` | the underlying `files_entries` row is no longer `live` at checkpoint or close (live row is retained, INV-3) |
+| `files_live.conflict` | `files.live_close`'s `expected_row_version` does not match the `files_live` row's current `server_version` |
+| `files_live.invalid_request` | malformed envelope or params on a `files.live_*` command or query |
+| `files_live.unsupported_version` | command or query envelope `version` ≠ 1 |
+| `files_live.idempotency_mismatch` | a `files.live_*` command reuses a `request_id` with a different request digest |

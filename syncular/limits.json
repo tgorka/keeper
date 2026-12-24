@@ -34,5 +34,16 @@
   "a2uiPresentMaxPerMinute": 600,
   "a2uiCoalesceWindowMs": 250,
   "a2uiBlobMaxBytes": 4194304,
-  "a2uiJsonMaxDepth": 64
+  "a2uiJsonMaxDepth": 64,
+  "roomTitleMaxBytes": 200,
+  "roomMaxMembers": 64,
+  "roomMessageMaxBytes": 65536,
+  "roomMetadataMaxBytes": 8192,
+  "roomJsonMaxDepth": 16,
+  "roomUnusedIdsWindow": 16,
+  "filesLiveMaxBytes": 524288,
+  "filesLiveMaxOpenPerDomain": 64,
+  "filesLiveCheckpointIntervalMs": 30000,
+  "filesLiveIdleTtlMs": 300000,
+  "filesLivePresenceMaxBytes": 8192
 }
