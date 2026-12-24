@@ -932,14 +932,14 @@ impl Excludes {
     fn new(set: ExcludeSet) -> Self {
         Self {
             set,
-            device_only: DeviceOnly::of(&DriveRoles::default()),
+            device_only: DeviceOnly::of(&DriveRoles::default(), &[]),
         }
     }
 
-    /// Read the drive's sessions folder from its `roles` again; none, and
-    /// no session has scratch.
-    fn sessions_of(&mut self, roles: &DriveRoles) {
-        self.device_only = DeviceOnly::of(roles);
+    /// What stays on this device read again ([`Files::device_only`]); with no
+    /// sessions folder no session has scratch.
+    fn sessions_of(&mut self, device_only: DeviceOnly) {
+        self.device_only = device_only;
     }
 
     /// [`DeviceOnly::holds`] of `rel` (a folder when `is_dir`).
@@ -968,24 +968,54 @@ impl Excludes {
 ///
 /// The workspace is asked of [`WriteScope::session_workspace_lock`], the
 /// fence keeper's writes and the session tree already read, never a copy of
-/// its layout here.
+/// its layout here. It is asked for the sessions folders the drive had before
+/// as well: what a workspace still holds there is no less a machine's own
+/// because the role is another folder's now (D-100).
 pub(crate) struct DeviceOnly {
-    /// The drive's sessions folder, as a scope that knows nothing else.
-    sessions: WriteScope<'static>,
+    /// The drive's sessions folder and those before it, each as a scope that
+    /// knows nothing else.
+    sessions: Vec<WriteScope<'static>>,
+    /// Their paths.
+    zones: Vec<String>,
 }
 
 impl DeviceOnly {
-    /// Of a drive with `roles`.
-    pub(crate) fn of(roles: &DriveRoles) -> Self {
-        Self {
-            sessions: WriteScope::new("", None).with_sessions(roles.get(SESSIONS)),
-        }
+    /// Of a drive with `roles`, whose sessions folder was each of `before`. A
+    /// drive the person took the role from has no sessions, and no folder of
+    /// before counts.
+    pub(crate) fn of(roles: &DriveRoles, before: &[String]) -> Self {
+        let zones: Vec<String> = match roles.get(SESSIONS) {
+            Some(zone) => std::iter::once(zone.to_owned())
+                .chain(before.iter().cloned())
+                .collect(),
+            None => Vec::new(),
+        };
+        let sessions = zones
+            .iter()
+            .map(|zone| WriteScope::new("", None).with_sessions(Some(zone)))
+            .collect();
+        Self { sessions, zones }
+    }
+
+    /// Whether the folder `rel` may hold what stays on this device, or lie in
+    /// it: only such a one is ever looked through.
+    pub(crate) fn may_be_in(&self, rel: &str) -> bool {
+        let key = fold_path(rel);
+        in_temp(rel, true)
+            || self.zones.iter().any(|zone| {
+                let zone = fold_path(zone);
+                zone.is_empty() || under(&key, &zone) || under(&zone, &key)
+            })
     }
 
     /// Whether `rel` (a folder when `is_dir`) stays on this device: such a
     /// folder itself, or anything below it.
     pub(crate) fn holds(&self, rel: &str, is_dir: bool) -> bool {
-        in_temp(rel, is_dir) || self.sessions.session_workspace_lock(rel, is_dir)
+        in_temp(rel, is_dir)
+            || self
+                .sessions
+                .iter()
+                .any(|scope| scope.session_workspace_lock(rel, is_dir))
     }
 }
 
@@ -1811,7 +1841,7 @@ impl Files {
             let state = wb.state(&row.drive, &folder)?;
             // The sessions folder is read every pass: a role changed since
             // the last one counts from this one.
-            state.excludes.sessions_of(&self.local.roles(&row.drive)?);
+            state.excludes.sessions_of(self.device_only(&row.drive)?);
             let bound = match self.bound_folder(&row.drive, &folder)? {
                 Ok(bound) => bound,
                 Err(why) => {
@@ -2019,143 +2049,166 @@ impl Files {
             }
             // What a walk of this folder would take, read once a delete needs it.
             let mut rules: Option<Rules<'_>> = None;
-            for seen in self.local.seen_in(&row.drive)? {
-                let Some(entry) = self.entry(&seen.entry_id)? else {
-                    continue;
-                };
-                if entry.lifecycle != Lifecycle::Live {
-                    if entry.content_id.as_deref() == Some(seen.content_id.as_str())
-                        && !waiting.replaces.contains_key(&entry.id)
-                    {
-                        if rules.is_none() {
-                            let mut excludes = Excludes::new(
-                                ExcludeSet::new(&[])
-                                    .map_err(|error| FilesError::Storage(error.to_string()))?,
-                            );
-                            excludes.sessions_of(&self.local.roles(&row.drive)?);
-                            match self.live_tree(&row.drive) {
-                                Ok(tree) => {
-                                    rules = Some(Rules {
-                                        excludes,
-                                        tree,
-                                        listings: HashMap::new(),
-                                        listed: 0,
-                                    });
-                                }
-                                Err(FilesError::NotFound(_)) => continue,
-                                Err(error) => return Err(error),
-                            }
-                        }
-                        if let Some(rules) = rules.as_mut() {
-                            if self.take_remote_delete(folder, &generation, &seen, rules)?
-                                == TakeOut::Unknown
-                            {
-                                held.push((seen.drive.clone(), seen.path.clone()));
-                            }
-                            self.tap(&seen.drive, &seen.path);
-                        }
-                    }
-                    continue;
-                }
-                let (drive, path) = match self.path_through(&entry, &mut folders) {
-                    Ok(place) => place,
-                    // Rows that make no path yet: a later round looks again.
-                    Err(FilesError::Row(_)) => continue,
-                    // Where it went is not known. Passed over, the file would
-                    // be taken for a new one where it still lies.
-                    Err(error) => return Err(error),
-                };
-                if drive == seen.drive && path == seen.path {
-                    continue;
-                }
-                if path
-                    .split('/')
-                    .next()
-                    .is_some_and(crate::folder::is_marker_dir)
-                {
-                    continue;
-                }
-                let moved = Seen {
-                    drive,
-                    path,
-                    ..seen.clone()
-                };
-                // Both places come from folders proven bound at the
-                // generations their records are fenced on, never from a
-                // second read of the folder a re-point may have changed, and
-                // both are reached through the handles that proof was read
-                // through, never through a link (H-714-1).
-                let Some(root) = &root else {
-                    continue;
-                };
-                let (dest_folder, dest_root, dest_generation) = if moved.drive == seen.drive {
-                    let Ok(dest_root) = root.try_clone() else {
+            // A file whose place another holds waits until that one has left,
+            // and where they wait for each other, one steps aside.
+            let mut rows = self.local.seen_in(&row.drive)?;
+            while !rows.is_empty() {
+                let mut waiting_here: Vec<(Seen, Seen)> = Vec::new();
+                let mut any = false;
+                for seen in rows {
+                    let Some(entry) = self.entry(&seen.entry_id)? else {
                         continue;
                     };
-                    (folder.to_path_buf(), dest_root, generation.clone())
-                } else {
-                    let Some(dest_folder) = self.local.drive(&moved.drive)?.and_then(|d| d.folder)
+                    if entry.lifecycle != Lifecycle::Live {
+                        if entry.content_id.as_deref() == Some(seen.content_id.as_str())
+                            && !waiting.replaces.contains_key(&entry.id)
+                        {
+                            if rules.is_none() {
+                                let mut excludes = Excludes::new(
+                                    ExcludeSet::new(&[])
+                                        .map_err(|error| FilesError::Storage(error.to_string()))?,
+                                );
+                                excludes.sessions_of(self.device_only(&row.drive)?);
+                                match self.live_tree(&row.drive) {
+                                    Ok(tree) => {
+                                        rules = Some(Rules {
+                                            excludes,
+                                            tree,
+                                            listings: HashMap::new(),
+                                            listed: 0,
+                                        });
+                                    }
+                                    Err(FilesError::NotFound(_)) => continue,
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            if let Some(rules) = rules.as_mut() {
+                                if self.take_remote_delete(folder, &generation, &seen, rules)?
+                                    == TakeOut::Unknown
+                                {
+                                    held.push((seen.drive.clone(), seen.path.clone()));
+                                }
+                                self.tap(&seen.drive, &seen.path);
+                            }
+                        }
+                        continue;
+                    }
+                    let (drive, path) = match self.path_through(&entry, &mut folders) {
+                        Ok(place) => place,
+                        // Rows that make no path yet: a later round looks again.
+                        Err(FilesError::Row(_)) => continue,
+                        // Where it went is not known. Passed over, the file would
+                        // be taken for a new one where it still lies.
+                        Err(error) => return Err(error),
+                    };
+                    if drive == seen.drive && path == seen.path {
+                        continue;
+                    }
+                    if path
+                        .split('/')
+                        .next()
+                        .is_some_and(crate::folder::is_marker_dir)
+                    {
+                        continue;
+                    }
+                    let moved = Seen {
+                        drive,
+                        path,
+                        ..seen.clone()
+                    };
+                    // Both places come from folders proven bound at the
+                    // generations their records are fenced on, never from a
+                    // second read of the folder a re-point may have changed, and
+                    // both are reached through the handles that proof was read
+                    // through, never through a link (H-714-1).
+                    let Some(root) = &root else {
+                        continue;
+                    };
+                    let (dest_folder, dest_root, dest_generation) = if moved.drive == seen.drive {
+                        let Ok(dest_root) = root.try_clone() else {
+                            continue;
+                        };
+                        (folder.to_path_buf(), dest_root, generation.clone())
+                    } else {
+                        let Some(dest_folder) =
+                            self.local.drive(&moved.drive)?.and_then(|d| d.folder)
+                        else {
+                            continue;
+                        };
+                        let Ok(dest) = self.bound_folder(&moved.drive, &dest_folder)? else {
+                            continue;
+                        };
+                        (dest_folder, dest.dir, dest.generation)
+                    };
+                    let Ok(new) = keeper_paths::lexical_join(&dest_folder, &moved.path) else {
+                        continue;
+                    };
+                    let old_names: Vec<&str> = seen.path.split('/').collect();
+                    let new_names: Vec<&str> = moved.path.split('/').collect();
+                    let (Some((old_leaf, old_folders)), Some((new_leaf, new_folders))) =
+                        (old_names.split_last(), new_names.split_last())
                     else {
                         continue;
                     };
-                    let Ok(dest) = self.bound_folder(&moved.drive, &dest_folder)? else {
-                        continue;
+                    let (old_leaf, new_leaf) = (OsStr::new(*old_leaf), OsStr::new(*new_leaf));
+                    let old_dir = root.descend(old_folders.iter().copied(), false).ok();
+                    let at_old = match old_dir.as_ref().map(|dir| dir.file(old_leaf)) {
+                        None => Ok(None),
+                        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(None)
+                        }
+                        Some(found) => found.map(|file| file.map(|(_, sample)| sample)),
                     };
-                    (dest_folder, dest.dir, dest.generation)
-                };
-                let Ok(new) = keeper_paths::lexical_join(&dest_folder, &moved.path) else {
-                    continue;
-                };
-                let old_names: Vec<&str> = seen.path.split('/').collect();
-                let new_names: Vec<&str> = moved.path.split('/').collect();
-                let (Some((old_leaf, old_folders)), Some((new_leaf, new_folders))) =
-                    (old_names.split_last(), new_names.split_last())
-                else {
-                    continue;
-                };
-                let (old_leaf, new_leaf) = (OsStr::new(*old_leaf), OsStr::new(*new_leaf));
-                let old_dir = root.descend(old_folders.iter().copied(), false).ok();
-                let at_old = match old_dir.as_ref().map(|dir| dir.file(old_leaf)) {
-                    None => Ok(None),
-                    Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                    Some(found) => found.map(|file| file.map(|(_, sample)| sample)),
-                };
-                match (at_old, &old_dir) {
-                    (Ok(Some(sample)), Some(old_dir)) if identity_of(&seen, &sample) => {
-                        let new_dir = match dest_root.descend(new_folders.iter().copied(), true) {
-                            Ok(dir) => dir,
-                            Err(error) if crate::folder::through_link(&error) => {
+                    match (at_old, &old_dir) {
+                        (Ok(Some(sample)), Some(old_dir)) if identity_of(&seen, &sample) => {
+                            let new_dir = match dest_root.descend(new_folders.iter().copied(), true)
+                            {
+                                Ok(dir) => dir,
+                                Err(error) if crate::folder::through_link(&error) => {
+                                    tracing::warn!(%error, "files: a moved file did not follow");
+                                    continue;
+                                }
+                                Err(error) => return Err(FilesError::storage("follow", &error)),
+                            };
+                            if new_dir.file(new_leaf).is_ok() {
+                                waiting_here.push((seen, moved));
+                                continue;
+                            }
+                            if let Some(parent) = new.parent() {
+                                self.record_folders(&moved.drive, &entry.parent_id, parent)?;
+                            }
+                            if let Err(error) =
+                                old_dir.rename_if_absent(old_leaf, &new_dir, new_leaf)
+                            {
                                 tracing::warn!(%error, "files: a moved file did not follow");
                                 continue;
                             }
-                            Err(error) => return Err(FilesError::storage("follow", &error)),
-                        };
-                        if new_dir.file(new_leaf).is_ok() {
-                            continue;
-                        }
-                        if let Some(parent) = new.parent() {
-                            self.record_folders(&moved.drive, &entry.parent_id, parent)?;
-                        }
-                        if let Err(error) = old_dir.rename_if_absent(old_leaf, &new_dir, new_leaf) {
-                            tracing::warn!(%error, "files: a moved file did not follow");
-                            continue;
-                        }
-                        self.moved_seen(&moved, &dest_generation)?;
-                        self.tap(&seen.drive, &seen.path);
-                        self.tap(&moved.drive, &moved.path);
-                        prune(root, old_folders);
-                    }
-                    (Ok(None), _) => {
-                        let at_new = dest_root
-                            .descend(new_folders.iter().copied(), false)
-                            .ok()
-                            .and_then(|dir| dir.file(new_leaf).ok().flatten());
-                        if matches!(at_new, Some((_, sample)) if identity_of(&seen, &sample)) {
                             self.moved_seen(&moved, &dest_generation)?;
+                            self.tap(&seen.drive, &seen.path);
+                            self.tap(&moved.drive, &moved.path);
+                            prune(root, old_folders);
+                            any = true;
                         }
+                        (Ok(None), _) => {
+                            let at_new = dest_root
+                                .descend(new_folders.iter().copied(), false)
+                                .ok()
+                                .and_then(|dir| dir.file(new_leaf).ok().flatten());
+                            if matches!(at_new, Some((_, sample)) if identity_of(&seen, &sample)) {
+                                self.moved_seen(&moved, &dest_generation)?;
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                let aside = match &root {
+                    Some(root) if !any => self.step_aside(root, &generation, &mut waiting_here)?,
+                    _ => any,
+                };
+                if !aside {
+                    break;
+                }
+                rows = waiting_here.into_iter().map(|(seen, _)| seen).collect();
             }
             #[cfg(test)]
             if let Some(rules) = &rules {
@@ -2165,6 +2218,47 @@ impl Files {
             }
         }
         Ok(held)
+    }
+
+    /// Of files that `wait`, each with itself at its new place, take one that
+    /// lies where another of them belongs to a name no walk takes beside it, so
+    /// that the other may come; whether there was one. Each is as the drive has
+    /// it, and is followed from there.
+    fn step_aside(
+        &self,
+        root: &DirHandle,
+        generation: &str,
+        wait: &mut [(Seen, Seen)],
+    ) -> Result<bool, FilesError> {
+        let wanted: HashSet<(String, String)> = wait
+            .iter()
+            .map(|(_, to)| (to.drive.clone(), fold_path(&to.path)))
+            .collect();
+        for (seen, _) in wait {
+            let aside = format!(".keeper.{}.tmp", seen.entry_id);
+            if leaf_of(&seen.path) == aside
+                || !wanted.contains(&(seen.drive.clone(), fold_path(&seen.path)))
+            {
+                continue;
+            }
+            let folders = parent_of(&seen.path)
+                .split('/')
+                .filter(|name| !name.is_empty());
+            let Ok(dir) = root.descend(folders, false) else {
+                continue;
+            };
+            let leaf = OsStr::new(leaf_of(&seen.path));
+            if dir
+                .rename_if_absent(leaf, &dir, OsStr::new(&aside))
+                .is_err()
+            {
+                continue;
+            }
+            seen.path = join(parent_of(&seen.path), &aside);
+            self.moved_seen(seen, generation)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Take the file `seen` names out of `folder` (bound at `generation`)
@@ -2181,7 +2275,7 @@ impl Files {
         let mut excludes = Excludes::new(
             ExcludeSet::new(&[]).map_err(|error| FilesError::Storage(error.to_string()))?,
         );
-        excludes.sessions_of(&self.local.roles(&seen.drive)?);
+        excludes.sessions_of(self.device_only(&seen.drive)?);
         let tree = match self.live_tree(&seen.drive) {
             Ok(tree) => tree,
             Err(FilesError::NotFound(_)) => return Ok(TakeOut::Stayed),
@@ -3500,6 +3594,16 @@ impl Files {
             .map(|(i, entry)| (*i, Some(entry.clone())))
             .chain(scan.new_files.iter().map(|i| (*i, None)))
             .collect();
+        // Files this device knows, by where they lie now: another thread may
+        // have moved one here since the walk, or a file waits here for its
+        // place. Such a file is no change of the entry the drive has here, and
+        // no new one.
+        let mut known: HashMap<String, Vec<Seen>> = HashMap::new();
+        if !candidates.is_empty() {
+            for seen in self.local.seen_in(&scan.drive)? {
+                known.entry(fold_path(&seen.path)).or_default().push(seen);
+            }
+        }
         for (index, entry) in candidates {
             let file = &scan.disk.files[index];
             match gate.is_stable(&file.abs, now) {
@@ -3515,6 +3619,15 @@ impl Files {
             let Some(sample) = FileSample::of(&file.abs).ok().flatten() else {
                 continue;
             };
+            let anothers = known.get(&fold_path(&file.rel)).is_some_and(|there| {
+                there.iter().any(|seen| {
+                    entry.as_ref().is_none_or(|entry| entry.id != seen.entry_id)
+                        && identity_of(seen, &sample)
+                })
+            });
+            if anothers {
+                continue;
+            }
             if let Some(entry) = &entry {
                 let Some(content_id) = content_of(&file.abs, &sample) else {
                     scan.report.settling.push(file.rel.clone());

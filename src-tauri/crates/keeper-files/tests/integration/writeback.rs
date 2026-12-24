@@ -4756,7 +4756,8 @@ fn live_paths(world: &World) -> std::collections::BTreeMap<String, Option<String
     let mut paths = std::collections::BTreeMap::new();
     for entry in &entries {
         let (mut names, mut at) = (Vec::new(), live(&entry.id));
-        while let Some(here) = at.filter(|here| here.id != world.root) {
+        while let Some(here) = at.filter(|here| here.parent_id != here.id && here.id != world.root)
+        {
             names.push(here.name.clone());
             at = live(&here.parent_id);
         }
@@ -5035,4 +5036,217 @@ fn roles_and_rules_follow_their_folders() {
         .delete_entry("owner", &world.server.mkdir("owner", &again, "empty"));
     come_round(&dev, &mut wb);
     assert_eq!(dev.files.roles(DRIVE).expect("roles"), kept);
+}
+
+/// `sessions/active/one` with a log, `ops` beside it, and what a session's
+/// workspace holds on this machine alone.
+fn a_session(
+    world: &World,
+) -> (
+    std::collections::HashMap<&'static str, String>,
+    Device,
+    WriteBack,
+) {
+    let mut ids = std::collections::HashMap::new();
+    for path in ["sessions", "sessions/active", "sessions/active/one", "ops"] {
+        let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = ids.get(above).cloned().unwrap_or(world.root.clone());
+        ids.insert(path, world.server.mkdir("owner", &parent, name));
+    }
+    ids.insert(
+        "log",
+        world.file(&ids["sessions/active/one"], "log.md", b"log"),
+    );
+    let dev = device(world);
+    let mut roles = DriveRoles::default();
+    roles.set("sessions", "sessions").expect("role");
+    dev.files.set_roles(DRIVE, &roles).expect("roles");
+    dev.files
+        .pin(&at("sessions"), &mut |_| {})
+        .expect("the session");
+    let mut wb = wb();
+    let _ = settle(&dev, &mut wb);
+    let repo = dev.path("sessions/active/one/workspace/repo");
+    fs::create_dir_all(&repo).expect("workspace");
+    fs::write(repo.join("secret.env"), "secret").expect("scratch");
+    come_round(&dev, &mut wb);
+    (ids, dev, wb)
+}
+
+/// What a session's workspace holds is never sent, wherever its session or the
+/// sessions folder goes: it goes along where it stays a workspace, and stays
+/// behind where it would be a folder like any other.
+#[test]
+fn a_moved_sessions_workspace_is_never_sent() {
+    type Moves = fn(&World, &std::collections::HashMap<&'static str, String>, &Device);
+    let cases: [(&str, Moves, &str); 5] = [
+        (
+            "the sessions folder is called otherwise",
+            |world, ids, _| {
+                world
+                    .server
+                    .move_entry("owner", &ids["sessions"], &ids["ops"], "runs");
+            },
+            "ops/runs/active/one",
+        ),
+        (
+            "a session leaves it",
+            |world, ids, _| {
+                let one = &ids["sessions/active/one"];
+                world.server.move_entry("owner", one, &ids["ops"], "one");
+            },
+            "ops/one",
+        ),
+        (
+            "what is in it goes, and it is deleted",
+            |world, ids, _| {
+                let zone = world.server.mkdir("owner", &ids["ops"], "sessions");
+                let active = &ids["sessions/active"];
+                world.server.move_entry("owner", active, &zone, "active");
+                world.server.delete_entry("owner", &ids["sessions"]);
+            },
+            "ops/sessions/active/one",
+        ),
+        (
+            "it goes into another role's folder",
+            |world, ids, dev| {
+                let mut roles = dev.files.roles(DRIVE).expect("roles");
+                roles.set("notes", "ops").expect("role");
+                dev.files.set_roles(DRIVE, &roles).expect("roles");
+                world
+                    .server
+                    .move_entry("owner", &ids["sessions"], &ids["ops"], "sessions");
+            },
+            "ops/sessions/active/one",
+        ),
+        (
+            "the person names another sessions folder",
+            |_, _, dev| {
+                let mut roles = DriveRoles::default();
+                roles.set("sessions", "ops").expect("role");
+                dev.files.set_roles(DRIVE, &roles).expect("roles");
+            },
+            "sessions/active/one",
+        ),
+    ];
+    for (what, moves, session) in cases {
+        let world = World::new();
+        let (ids, dev, mut wb) = a_session(&world);
+        moves(&world, &ids, &dev);
+        come_round(&dev, &mut wb);
+        come_round(&dev, &mut wb);
+        assert!(world.live_with(&sha(b"secret")).is_empty(), "{what}: sent");
+        assert!(
+            live_paths(&world).contains_key(&format!("{session}/log.md")),
+            "{what}"
+        );
+        assert!(dev.path(session).join("log.md").is_file(), "{what}");
+        let kept = ["sessions/active/one", session]
+            .iter()
+            .any(|at| dev.path(at).join("workspace/repo/secret.env").is_file());
+        assert!(kept, "{what}: the workspace is on this machine");
+    }
+}
+
+/// Two folders that changed places, a file that takes the name of one that
+/// moved on, and two files that changed names: what lies here is what the drive
+/// has, and nothing of it is sent back.
+#[test]
+fn what_changed_places_elsewhere_changes_places_here() {
+    let world = World::new();
+    let server = &world.server;
+    let (a, b) = (
+        server.mkdir("owner", &world.root, "a"),
+        server.mkdir("owner", &world.root, "b"),
+    );
+    let _ = world.file(&a, "index.md", b"index of a");
+    let _ = world.file(&a, "only.md", b"only in a");
+    let _ = world.file(&b, "index.md", b"of b");
+    let one = world.file(&b, "one.md", b"one");
+    let two = world.file(&b, "two.md", b"the second");
+    let dev = device(&world);
+    for zone in ["a", "b"] {
+        dev.files.pin(&at(zone), &mut |_| {}).expect("pin");
+    }
+    let mut wb = wb();
+    let _ = settle(&dev, &mut wb);
+
+    server.move_entry("owner", &a, &world.root, "c");
+    server.move_entry("owner", &b, &world.root, "a");
+    server.move_entry("owner", &a, &world.root, "b");
+    server.move_entry("owner", &one, &b, "three.md");
+    server.move_entry("owner", &two, &b, "one.md");
+    server.move_entry("owner", &one, &b, "two.md");
+    let events = server.events().len();
+    come_round(&dev, &mut wb);
+    assert_eq!(server.events().len(), events, "nothing went up");
+    for (path, text) in [
+        ("a/index.md", "of b"),
+        ("a/one.md", "the second"),
+        ("a/two.md", "one"),
+        ("b/index.md", "index of a"),
+        ("b/only.md", "only in a"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(dev.path(path)).expect(path),
+            text,
+            "{path}"
+        );
+    }
+    let left: Vec<_> = ["a", "b"]
+        .iter()
+        .flat_map(|dir| fs::read_dir(dev.path(dir)).expect("list"))
+        .map(|item| item.expect("item").file_name())
+        .collect();
+    assert_eq!(left.len(), 5, "{left:?}");
+}
+
+/// A rule follows a change of capitals alone, for rules tell them apart; one the
+/// person spelled in other capitals than the folder's keeps what it kept.
+#[test]
+fn a_rule_follows_capitals_and_means_what_it_meant() {
+    let world = World::new();
+    let (ids, dev, mut wb) = two_zones(&world);
+    for zone in ["notes", "media"] {
+        dev.files.unpin(&at(zone)).expect("the rules keep it");
+    }
+    let rules = ["notes/**".to_owned(), "Media/**".to_owned()];
+    dev.files.set_pin_rules(DRIVE, &rules).expect("rules");
+    come_round(&dev, &mut wb);
+    assert_eq!(
+        dev.files.local_store().pin_rules(DRIVE).expect("rules"),
+        rules
+    );
+    let server = &world.server;
+    server.move_entry("owner", &ids["notes"], &world.root, "Notes");
+    dev.knobs.advance(5 * 24 * 60 * 60 * 1000);
+    come_round(&dev, &mut wb);
+    assert_eq!(
+        dev.files.local_store().pin_rules(DRIVE).expect("rules"),
+        ["Notes/**", "Media/**"]
+    );
+    assert!(dev.path("Notes/a.md").is_file());
+
+    // A name a glob would read as a pattern: the role follows, the rule stays,
+    // and the old name chosen again by the person is not taken back.
+    let mut roles = DriveRoles::default();
+    roles.set("notes", "Notes").expect("role");
+    dev.files.set_roles(DRIVE, &roles).expect("roles");
+    come_round(&dev, &mut wb);
+    server.move_entry("owner", &ids["notes"], &world.root, "wiki [2026]");
+    come_round(&dev, &mut wb);
+    let role = |dev: &Device| {
+        let roles = dev.files.roles(DRIVE).expect("roles");
+        roles.get("notes").map(str::to_owned)
+    };
+    assert_eq!(role(&dev).as_deref(), Some("wiki [2026]"));
+    assert_eq!(
+        dev.files.local_store().pin_rules(DRIVE).expect("rules"),
+        ["Notes/**", "Media/**"]
+    );
+    let _ = server.mkdir("owner", &world.root, "Notes");
+    dev.replica.pull();
+    dev.files.set_roles(DRIVE, &roles).expect("the person's");
+    come_round(&dev, &mut wb);
+    assert_eq!(role(&dev).as_deref(), Some("Notes"));
 }

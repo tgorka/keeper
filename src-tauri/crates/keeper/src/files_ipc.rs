@@ -190,7 +190,14 @@ async fn held_moved() -> Result<(), IpcError> {
         })
 }
 
-pub(crate) fn roles_changed(app: &tauri::AppHandle) {
+/// What [`spawn_round_driver`] calls when the held drives are others than
+/// before, a role that followed its folder among them (D-100).
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn held_differ(app: &tauri::AppHandle) {
+    roles_changed(app);
+}
+
+fn roles_changed(app: &tauri::AppHandle) {
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
 }

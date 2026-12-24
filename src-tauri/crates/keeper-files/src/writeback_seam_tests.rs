@@ -2046,3 +2046,42 @@ fn a_release_lets_go_of_nothing_that_was_moved_to_a_pinned_place() {
         );
     }
 }
+
+/// Another thread may follow the drive while a pass is under way. A file it
+/// moves to a path the pass knew as another's is no change of that one, and no
+/// new file (D-100).
+#[test]
+fn a_file_followed_to_a_known_path_under_a_pass_is_still_itself() {
+    for when in [
+        "after the drive was read",
+        "after the walk",
+        "before it sends",
+    ] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let (a, b) = two_files(&world, &dev);
+        world.server.move_entry("owner", &b, &world.root, "old.txt");
+        world.server.move_entry("owner", &a, &world.root, "b.txt");
+        let events = world.server.events().len();
+        let replica = Arc::clone(&dev._replica);
+        let hook = once(move |files: &Files| {
+            replica.pull();
+            files.follow_remote().expect("follow");
+        });
+        match when {
+            "after the drive was read" => dev.files.seam.after_check = Some(hook),
+            "after the walk" => dev.files.seam.after_walk = Some(hook),
+            _ => dev.files.seam.before_send = Some(hook),
+        }
+        for _ in 0..3 {
+            let _ = dev.files.write_back(&mut wb()).expect("pass");
+            dev._replica.pull();
+        }
+        assert_eq!(sent_since(&world, events), Vec::new(), "{when}");
+        for (name, text) in [("b.txt", "alpha"), ("old.txt", "beta")] {
+            let here = fs::read_to_string(folder.path().join(name)).expect(name);
+            assert_eq!(here, text, "{when}: {name}");
+        }
+    }
+}

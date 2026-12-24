@@ -782,7 +782,7 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             files_ipc::spawn_round_driver({
                 let app = app.handle().clone();
-                move || files_ipc::roles_changed(&app)
+                move || files_ipc::held_differ(&app)
             });
             // Write-back: a pinned folder is real files; what a person saves,
             // moves or deletes there reaches the drive (119.2).

@@ -17,13 +17,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 
+use keeper_files_api::roles::{DriveRoles, SESSIONS};
 use keeper_files_api::rows::Lifecycle;
 
-use crate::folder::DirHandle;
+use crate::folder::{DirHandle, ItemKind};
 use crate::local::store::FolderId;
 use crate::tree::Folders;
-use crate::writeback::{fold_path, leaf_of, parent_of, prune, under};
+use crate::writeback::{fold_path, leaf_of, parent_of, prune, under, DeviceOnly};
 use crate::{Files, FilesError};
+
+/// The entry each path this device names a folder by stood for, and where that
+/// entry lay then.
+pub type NamedPlaces = BTreeMap<String, (String, String)>;
 
 /// `rel` as its names.
 fn names(rel: &str) -> Vec<&str> {
@@ -42,7 +47,7 @@ pub(crate) fn carried(rel: &str, from: &str, to: &str) -> String {
 /// The place in the drive the pin rule `rule` begins at, where it names one:
 /// `10-notes` of `10-notes/**`. None for a rule that finds its files by a name
 /// anywhere (`*.md`).
-fn begins_at(rule: &str) -> Option<String> {
+pub(crate) fn begins_at(rule: &str) -> Option<String> {
     let rule = rule.trim();
     if !rule.contains('/') {
         return None;
@@ -74,10 +79,44 @@ struct Here<'a> {
 }
 
 impl Files {
+    /// What stays on this device of `drive`, by its roles now and by the
+    /// sessions folders it had before.
+    pub(crate) fn device_only(&self, drive: &str) -> Result<DeviceOnly, FilesError> {
+        let roles = self.local.roles(drive)?;
+        Ok(DeviceOnly::of(&roles, &self.local.former_zones(drive)?))
+    }
+
+    /// Remember the sessions folder of `before` where `after` names another.
+    pub(crate) fn keep_former_zone(
+        &self,
+        drive: &str,
+        before: &DriveRoles,
+        after: &DriveRoles,
+    ) -> Result<(), FilesError> {
+        match (before.get(SESSIONS), after.get(SESSIONS)) {
+            (Some(zone), Some(now)) if now != zone => self.local.add_former_zone(drive, zone),
+            _ => Ok(()),
+        }
+    }
+
+    /// The person chose `places` just now: each means what is there, and not
+    /// what was there once.
+    pub(crate) fn name_anew(&self, drive: &str, places: Vec<String>) -> Result<(), FilesError> {
+        let mut known = self.local.named_places(drive)?;
+        let before = known.len();
+        for place in &places {
+            known.remove(place);
+        }
+        if known.len() == before {
+            return Ok(());
+        }
+        self.local.set_named_places(drive, &known)
+    }
+
     /// What names a folder of `drive` by its path follows the folder: its
-    /// roles and its pin rules, when the entry that was at that path is live
-    /// at another one of the drive now, whoever moved it. Whether anything
-    /// was written anew.
+    /// roles and its pin rules, when the entry that was there is live and lies
+    /// or is called otherwise in the drive now, whoever moved it. Whether
+    /// anything was written anew.
     ///
     /// A place whose entry is gone, or went to another drive, keeps its name,
     /// and so do roles that could not stand beside each other at the new
@@ -86,7 +125,7 @@ impl Files {
         let roles = self.local.roles(drive)?;
         let rules = self.local.pin_rules(drive)?;
         let known = self.local.named_places(drive)?;
-        let mut held: BTreeMap<String, String> = BTreeMap::new();
+        let mut held: NamedPlaces = BTreeMap::new();
         let mut moved: BTreeMap<String, String> = BTreeMap::new();
         let places = roles
             .0
@@ -95,104 +134,102 @@ impl Files {
             .cloned()
             .chain(rules.iter().filter_map(|rule| begins_at(rule)));
         for place in places {
-            if held.contains_key(&place) || moved.contains_key(&place) {
+            if held.contains_key(&place) {
                 continue;
             }
-            let was = match known.get(&place) {
-                Some(id) => self.entry(id)?.filter(|e| e.lifecycle == Lifecycle::Live),
+            let was = known.get(&place);
+            let entry = match was {
+                Some((id, _)) => self.entry(id)?.filter(|e| e.lifecycle == Lifecycle::Live),
                 None => None,
             };
-            let entry = match was {
-                Some(entry) => entry,
-                // Not known yet, or no more: whatever is there now.
-                None => match self.resolve_path(drive, &place) {
-                    Ok(entry) => entry,
-                    Err(FilesError::NotFound(_) | FilesError::PathRefused(_)) => {
-                        // One that was deleted may come back.
-                        if let Some(id) = known.get(&place) {
-                            held.insert(place, id.clone());
-                        }
-                        continue;
+            if let (Some(entry), Some((id, at))) = (entry, was) {
+                match self.path_of(&entry) {
+                    Ok((there, now)) if there == drive && now != *at => {
+                        moved.insert(place.clone(), now);
                     }
+                    Ok(_) | Err(FilesError::Row(_)) => {}
+                    Err(error) => return Err(error),
+                }
+                held.insert(place, (id.clone(), at.clone()));
+                continue;
+            }
+            // Not known yet, or no more: whatever is there now.
+            match self.resolve_path(drive, &place) {
+                Ok(entry) => match self.path_of(&entry) {
+                    Ok((_, at)) => {
+                        held.insert(place, (entry.id, at));
+                    }
+                    Err(FilesError::Row(_)) => {}
                     Err(error) => return Err(error),
                 },
-            };
-            match self.path_of(&entry) {
-                Ok((at, path)) if at == drive && fold_path(&path) != fold_path(&place) => {
-                    moved.insert(place.clone(), path);
+                Err(FilesError::NotFound(_) | FilesError::PathRefused(_)) => {
+                    // One that was deleted may come back.
+                    if let Some(was) = was {
+                        held.insert(place, was.clone());
+                    }
                 }
-                Ok(_) | Err(FilesError::Row(_)) => {}
                 Err(error) => return Err(error),
             }
-            held.insert(place, entry.id);
         }
-        let changed = !moved.is_empty() && {
-            let mut asked = roles.clone();
-            for folder in asked.0.values_mut() {
-                if let Some(to) = moved.get(folder) {
-                    folder.clone_from(to);
-                }
-            }
-            if asked.check().is_err() {
-                asked.clone_from(&roles);
-            }
-            let written: Vec<String> = rules
-                .iter()
-                .map(|rule| {
-                    begins_at(rule)
-                        .and_then(|from| {
-                            let to = moved.get(&from)?;
-                            let rest = &rule.trim()[from.len()..];
-                            names(to)
-                                .into_iter()
-                                .all(is_plain)
-                                .then(|| format!("{to}{rest}"))
-                        })
-                        .unwrap_or_else(|| rule.clone())
-                })
-                .collect();
-            let differs = asked != roles || written != rules;
-            // What the person chose meanwhile stands, and a later round looks
-            // at that.
-            let done = differs
-                && self
-                    .local
-                    .rename_places(drive, (&roles, &rules), (&asked, &written))?;
-            if done {
-                tracing::info!(
-                    roles = asked != roles,
-                    rules = written != rules,
-                    "files: what this device names by a folder's path followed the folder"
-                );
-            }
-            done
-        };
-        if changed {
-            // Known by the new places from here on; what kept its old name is
-            // asked about again.
-            let kept: Vec<String> = {
-                let roles = self.local.roles(drive)?;
-                let rules = self.local.pin_rules(drive)?;
-                roles
-                    .0
-                    .values()
-                    .cloned()
-                    .chain(rules.iter().filter_map(|rule| begins_at(rule)))
-                    .collect()
-            };
-            for (from, to) in &moved {
-                if let Some(id) = held.get(from).cloned() {
-                    held.insert(to.clone(), id);
-                }
-                if !kept.contains(from) {
-                    held.remove(from);
-                }
+        let mut asked = roles.clone();
+        for folder in asked.0.values_mut() {
+            if let Some(to) = moved.get(folder) {
+                folder.clone_from(to);
             }
         }
-        if held != known {
-            self.local.set_named_places(drive, &held)?;
+        if asked.check().is_err() {
+            asked.clone_from(&roles);
         }
-        Ok(changed)
+        let written: Vec<String> = rules
+            .iter()
+            .map(|rule| {
+                begins_at(rule)
+                    .and_then(|from| {
+                        let to = moved.get(&from)?;
+                        let rest = &rule.trim()[from.len()..];
+                        let plain = names(to).into_iter().all(is_plain);
+                        plain.then(|| format!("{to}{rest}"))
+                    })
+                    .unwrap_or_else(|| rule.clone())
+            })
+            .collect();
+        // A place followed is known by its new name; one that something still
+        // calls by the old, for a rule cannot spell the new, is asked again.
+        let called: Vec<String> = asked
+            .0
+            .values()
+            .cloned()
+            .chain(written.iter().filter_map(|rule| begins_at(rule)))
+            .collect();
+        for (from, to) in &moved {
+            if let Some((id, _)) = held.get(from).cloned() {
+                if called.contains(to) {
+                    held.insert(to.clone(), (id, to.clone()));
+                }
+            }
+            if !called.contains(from) {
+                held.remove(from);
+            }
+        }
+        let differs = asked != roles || written != rules;
+        if !differs && held == known {
+            return Ok(false);
+        }
+        // Before the roles: what stays on this device stays, whatever follows.
+        self.keep_former_zone(drive, &roles, &asked)?;
+        // What the person chose meanwhile stands, and a later round looks at
+        // that.
+        let done = self
+            .local
+            .rename_places(drive, (&roles, &rules), (&asked, &written), &held)?;
+        if done && differs {
+            tracing::info!(
+                roles = asked != roles,
+                rules = written != rules,
+                "files: what this device names by a folder's path followed the folder"
+            );
+        }
+        Ok(done && differs)
     }
 
     /// The folders of `drive` in its folder `root` that lie elsewhere in the
@@ -348,6 +385,9 @@ impl Files {
                 return Ok(false);
             }
         }
+        if self.would_be_sent(disk, from, to)? {
+            return Ok(false);
+        }
         let new = match root.descend(new_above.iter().copied(), true) {
             Ok(new) => new,
             Err(error) => {
@@ -370,6 +410,40 @@ impl Files {
         self.tap(drive, to);
         prune(root, &old_above);
         Ok(true)
+    }
+
+    /// Whether something in the folder at `from` stays on this device there and
+    /// would not at `to`: a session's workspace when the session leaves the
+    /// sessions folder, or what is in `temp`. Then the folder is not taken along
+    /// whole. So it is where that cannot be told.
+    fn would_be_sent(&self, disk: &Here<'_>, from: &str, to: &str) -> Result<bool, FilesError> {
+        let device_only = self.device_only(disk.drive)?;
+        let mut look = vec![from.to_owned()];
+        while let Some(at) = look.pop() {
+            if device_only.holds(&at, true) {
+                if !device_only.holds(&carried(&at, from, to), true) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if !device_only.may_be_in(&at) {
+                continue;
+            }
+            let Ok((items, false)) = disk
+                .root
+                .descend(names(&at), false)
+                .and_then(|dir| dir.items())
+            else {
+                return Ok(true);
+            };
+            for item in items.iter().filter(|item| item.kind == ItemKind::Dir) {
+                // A name that is not text is never sent.
+                if let Some(name) = item.name.to_str() {
+                    look.push(format!("{at}/{name}"));
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the drive has the folder `id` at `place`.

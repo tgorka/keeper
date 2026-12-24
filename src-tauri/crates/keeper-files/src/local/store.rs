@@ -1,11 +1,12 @@
 //! Device-local SQLite store for one `(server, domain)` of `keeper-files`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
+use crate::moved::NamedPlaces;
 use crate::FilesError;
 
 const SCHEMA: &str = "
@@ -782,7 +783,7 @@ impl LocalStore {
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn named_places(&self, drive: &str) -> Result<BTreeMap<String, String>, FilesError> {
+    pub fn named_places(&self, drive: &str) -> Result<NamedPlaces, FilesError> {
         let conn = self.conn();
         let value: Option<String> = conn
             .query_row(
@@ -803,20 +804,65 @@ impl LocalStore {
     /// # Errors
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn set_named_places(
+    pub fn set_named_places(&self, drive: &str, places: &NamedPlaces) -> Result<(), FilesError> {
+        self.write_json(&self.conn(), &self.named_places_key(drive), places)
+    }
+
+    /// The folders that were `drive`'s sessions folder before the one it has,
+    /// the oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure, and for a list that
+    /// does not read: what stays on this device is not to be guessed.
+    pub fn former_zones(&self, drive: &str) -> Result<Vec<String>, FilesError> {
+        let value: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.former_zones_key(drive)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        value.map_or(Ok(Vec::new()), |value| {
+            serde_json::from_str(&value)
+                .map_err(|error| FilesError::Storage(format!("local: {error}")))
+        })
+    }
+
+    /// Add `zone` to [`Self::former_zones`] of `drive`, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn add_former_zone(&self, drive: &str, zone: &str) -> Result<(), FilesError> {
+        let mut zones = self.former_zones(drive)?;
+        if zones.iter().any(|known| known == zone) {
+            return Ok(());
+        }
+        zones.push(zone.to_owned());
+        self.write_json(&self.conn(), &self.former_zones_key(drive), &zones)
+    }
+
+    fn write_json(
         &self,
-        drive: &str,
-        places: &BTreeMap<String, String>,
+        conn: &rusqlite::Connection,
+        key: &str,
+        value: &impl serde::Serialize,
     ) -> Result<(), FilesError> {
-        let value = serde_json::to_string(places)
+        let value = serde_json::to_string(value)
             .map_err(|error| FilesError::Storage(format!("local: {error}")))?;
-        let conn = self.conn();
         conn.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.named_places_key(drive), value],
+            params![key, value],
         )
         .map_err(db_err)?;
         Ok(())
+    }
+
+    fn former_zones_key(&self, drive: &str) -> String {
+        format!("zones:{}:{}:{drive}", self.server, self.domain)
     }
 
     fn named_places_key(&self, drive: &str) -> String {
@@ -1585,8 +1631,9 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Replace `drive`'s roles and pin rules by `after`, together, only while
-    /// they are `before`; whether they were.
+    /// Replace `drive`'s roles and pin rules by `after` and
+    /// [`Self::named_places`] by `named`, together, only while the first two
+    /// are `before`; whether they were.
     ///
     /// # Errors
     ///
@@ -1596,6 +1643,7 @@ impl LocalStore {
         drive: &str,
         before: (&keeper_files_api::roles::DriveRoles, &[String]),
         after: (&keeper_files_api::roles::DriveRoles, &[String]),
+        named: &NamedPlaces,
     ) -> Result<bool, FilesError> {
         let mut conn = self.conn();
         let tx = conn
@@ -1605,8 +1653,13 @@ impl LocalStore {
         {
             return Ok(false);
         }
-        self.write_roles(&tx, drive, after.0)?;
-        self.write_pin_rules(&tx, drive, after.1)?;
+        if after.0 != before.0 {
+            self.write_roles(&tx, drive, after.0)?;
+        }
+        if after.1 != before.1 {
+            self.write_pin_rules(&tx, drive, after.1)?;
+        }
+        self.write_json(&tx, &self.named_places_key(drive), named)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }

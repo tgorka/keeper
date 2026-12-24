@@ -1329,7 +1329,13 @@ impl Files {
         self.guard_left()?;
         PatternSet::named("pin rules", rules)
             .map_err(|error| FilesError::Row(error.to_string()))?;
-        self.local.set_pin_rules(drive, rules)
+        let before = self.local.pin_rules(drive)?;
+        self.local.set_pin_rules(drive, rules)?;
+        let chosen = rules
+            .iter()
+            .filter(|rule| !before.contains(rule))
+            .filter_map(|rule| crate::moved::begins_at(rule));
+        self.name_anew(drive, chosen.collect())
     }
 
     fn fetch_under(
