@@ -459,10 +459,17 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     for (input, ends) in [
         (to(None, None), "/"),
         (to(Some("t1"), None), "/thread/t1"),
+        (to(Some("t1"), Some("")), "/thread/t1"),
+        (to(Some("t1"), Some("  \t ")), "/thread/t1"),
+        (
+            to(Some("t1"), Some("write it")),
+            "/thread/t1?prompt=write it",
+        ),
         // As long as T3's own server takes one, in characters.
         (to(Some(&"é".repeat(512)), None), "é"),
         (to(None, Some("write it")), "/new?prompt=write it"),
-        (to(None, Some("")), "/new?prompt="),
+        (to(None, Some("")), "/"),
+        (to(None, Some("   ")), "/"),
     ] {
         let place = window::window(&bench.companion, input)
             .await
@@ -473,11 +480,15 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     }
     assert!(bench.fake.commands().is_empty());
     for (input, field) in [
-        (to(Some("t1"), Some("x")), "threadId"),
         (to(Some(" "), None), "threadId"),
+        (to(Some(" "), Some("x")), "threadId"),
         (to(Some(&"x".repeat(513)), None), "threadId"),
         (
             to(None, Some(&"x".repeat(window::PROMPT_MAX + 1))),
+            "prompt",
+        ),
+        (
+            to(Some("t1"), Some(&"x".repeat(window::PROMPT_MAX + 1))),
             "prompt",
         ),
     ] {
@@ -553,6 +564,7 @@ async fn settings_shows_what_was_found_chosen_and_who_reads() {
         id: id.to_owned(),
         title: title.to_owned(),
         workspace_root: Some(format!("/somewhere/deep/{id}")),
+        pinned_at_ms: None,
         archived,
     };
     bench.companion.listing(|listing| {
@@ -757,6 +769,7 @@ async fn a_chosen_project_keeps_its_name_while_the_server_is_away() {
         id: id.to_owned(),
         title: title.to_owned(),
         workspace_root: None,
+        pinned_at_ms: None,
         archived: false,
     };
     let bench = Bench::new(Script {
@@ -1021,6 +1034,7 @@ fn the_listing_follows_the_server_and_never_goes_back() {
         id: "p9".to_owned(),
         title: "Only in the archive".to_owned(),
         workspace_root: None,
+        pinned_at_ms: None,
         archived: true,
     }]);
     assert!(listing.project("p9").is_some());

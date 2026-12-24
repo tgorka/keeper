@@ -212,13 +212,9 @@ gstreamer = { workspace = true }
 # The raw `fcntl(F_GETFD)` that proves `KEEPER_SHELL_FD` open before any
 # borrow of it (story E02 S3, `src/shell_fd.rs`'s audited function).
 libc = "0.2"
-# The companion window's page (`src/companion_process/view_linux.rs`): what a
-# navigation came of, a script world of keeper's own and the windows a page
-# opens, none of which `wry` tells. In the tree through Tauri; only the edges
-# are new.
+# `gtk::gio::AppInfo` for opening a source URI in the person's default handler
+# (`src/source_ipc.rs`). In the tree through Tauri; only the edge is new.
 gtk = { version = "0.18", features = ["v3_24"] }
-webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
-javascriptcore-rs = { version = "1.1.2", features = ["v2_28"] }
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and
@@ -237,14 +233,11 @@ javascriptcore-rs = { version = "1.1.2", features = ["v2_28"] }
 # keeper's window adopts the pair end keeperd hands it (story E02 S3,
 # `src/shell_fd.rs`): `fstat`, `getsockname`, `SO_TYPE`, close-on-exec and
 # (Linux) `PR_SET_DUMPABLE`. Already in the tree; only `net` is new here.
-# `stdio`: the companion window's process moves its two ends off its standard
-# streams (`src/companion_process/`).
-rustix = { workspace = true, features = ["net", "stdio"] }
-# The companion window's process (CO/AD-8, story companion E01 S5,
-# `src/companion_process/`): one window and one web view, without Tauri. The
-# versions Tauri already brings; only the edges are new.
-tao = { version = "0.35.3", default-features = false, features = ["rwh_06"] }
-wry = { version = "0.55.1", default-features = false, features = ["os-webview"] }
+rustix = { workspace = true, features = ["net"] }
+# The companion window's host and child process (CO/AD-8): one window and one
+# web view without Tauri, plus keeper's side of its lifecycle, private web data
+# and pairing. Never on a phone (`check:ios-graph`, `check:android-graph`).
+keeper-companion-host = { path = "../keeper-companion-host" }
 # Settings' answers over the shell's pair (`wire.settings`, story E02 S3).
 keeper-daemon-api = { path = "../keeper-daemon-api" }
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
@@ -275,22 +268,10 @@ objc2-foundation = { workspace = true }
 # `NSWorkspace`, for the name of the program that takes an address
 # (`src/source_ipc.rs`).
 objc2-app-kit = { workspace = true }
-# `WKUserScript`, `WKContentWorld`, `WKFrameInfo` and the controller they are
-# given to: the companion window's own script world
-# (`src/companion_process/view_macos.rs`).
-objc2-web-kit = { workspace = true, features = [
-    "WKContentWorld",
-    "WKFrameInfo",
-    "WKUserContentController",
-    "WKUserScript",
-    "WKWebViewConfiguration",
-    "block2",
-] }
+# macOS PDF export (`src/pdf_export.rs`: `WKWebView`, `WKPDFConfiguration`,
+# on the workspace entry).
+objc2-web-kit = { workspace = true }
 block2 = { workspace = true }
-# The companion window's question and its menu bar: the crates Tauri asks and
-# draws with, whose edges alone are new.
-muda = { version = "0.19", default-features = false }
-rfd = { version = "0.16", default-features = false }
 # The macOS voice port (Epic 63, Story 63.4, AD-175): the same two crates the
 # iOS port uses, at the same versions — `SFSpeechRecognizer` (objc2-speech)
 # and `AVAudioEngine`, `AVAudioApplication`, `AVSpeechSynthesizer`

@@ -4252,6 +4252,22 @@
             ],
             "type": "object"
           },
+          "ThreadGroupVm": {
+            "description": "The group a conversation belongs to in the companion.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
           "ThreadNeeds": {
             "description": "What a conversation waiting for the person asks for.",
             "enum": [
@@ -4277,6 +4293,15 @@
                 "description": "What a session's README binds the project by in `t3_projects`:\n`<environment>/<project>`. Compare this, never `id`: another server's home\nmay have a project of the same id.",
                 "type": "string"
               },
+              "pinnedAtMs": {
+                "description": "When the project was pinned in the companion; `null` when not pinned.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               }
@@ -4298,6 +4323,17 @@
                   "null"
                 ]
               },
+              "group": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadGroupVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The group this conversation belongs to in the companion; `null` when\nungrouped."
+              },
               "id": {
                 "type": "string"
               },
@@ -4318,6 +4354,13 @@
                   }
                 ],
                 "description": "What a conversation waiting for the person asks for; `null` otherwise."
+              },
+              "pinOrderKey": {
+                "description": "The companion's own sort key among pinned conversations; `null` when\nunpinned or omitted by the companion.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "pinned": {
                 "type": "boolean"
@@ -4349,6 +4392,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "tags": {
+                "description": "Tags attached to this conversation in the companion.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "title": {
                 "type": "string"
               },
@@ -4368,6 +4418,7 @@
               "project",
               "state",
               "pinned",
+              "tags",
               "updatedAtMs",
               "working",
               "subagents"
@@ -4940,6 +4991,15 @@
                 "description": "What a session's README binds the project by in `t3_projects`:\n`<environment>/<project>`. Compare this, never `id`: another server's home\nmay have a project of the same id.",
                 "type": "string"
               },
+              "pinnedAtMs": {
+                "description": "When the project was pinned in the companion; `null` when not pinned.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               }
@@ -5282,6 +5342,22 @@
             ],
             "type": "object"
           },
+          "ThreadGroupVm": {
+            "description": "The group a conversation belongs to in the companion.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
           "ThreadNeeds": {
             "description": "What a conversation waiting for the person asks for.",
             "enum": [
@@ -5307,6 +5383,15 @@
                 "description": "What a session's README binds the project by in `t3_projects`:\n`<environment>/<project>`. Compare this, never `id`: another server's home\nmay have a project of the same id.",
                 "type": "string"
               },
+              "pinnedAtMs": {
+                "description": "When the project was pinned in the companion; `null` when not pinned.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "title": {
                 "type": "string"
               }
@@ -5328,6 +5413,17 @@
                   "null"
                 ]
               },
+              "group": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ThreadGroupVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The group this conversation belongs to in the companion; `null` when\nungrouped."
+              },
               "id": {
                 "type": "string"
               },
@@ -5348,6 +5444,13 @@
                   }
                 ],
                 "description": "What a conversation waiting for the person asks for; `null` otherwise."
+              },
+              "pinOrderKey": {
+                "description": "The companion's own sort key among pinned conversations; `null` when\nunpinned or omitted by the companion.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "pinned": {
                 "type": "boolean"
@@ -5379,6 +5482,13 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "tags": {
+                "description": "Tags attached to this conversation in the companion.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "title": {
                 "type": "string"
               },
@@ -5398,6 +5508,7 @@
               "project",
               "state",
               "pinned",
+              "tags",
               "updatedAtMs",
               "working",
               "subagents"
@@ -5488,11 +5599,11 @@
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Where the companion window goes: at most one of the two. Neither shows\nthe window as it is, or the server's first page.",
+        "description": "Where the companion window goes: a conversation, a new conversation with\n`prompt` filled in as a draft, or a conversation with `prompt` filled in as\na draft. Neither shows the window as it is, or the server's first page.",
         "properties": {
           "prompt": {
             "default": null,
-            "description": "A new conversation's text, filled in and never sent; empty opens a new\nconversation with none.",
+            "description": "Draft text filled in and never sent; without `threadId`, empty opens a\nnew conversation with no text.",
             "type": [
               "string",
               "null"

@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keeper_companion_api::{
-    CompanionReason, NextInput, OrganizeChange, OrganizeInput, Shelf, ThreadNeeds, ThreadRowVm,
-    ThreadState, ThreadsInput, ThreadsPageVm,
+    CompanionReason, NextInput, OrganizeChange, OrganizeInput, Shelf, ThreadGroupVm, ThreadNeeds,
+    ThreadRowVm, ThreadState, ThreadsInput, ThreadsPageVm,
 };
 use keeper_ports::companion::{
     Change, Clock, CompanionError, Cursor, FinishedRun, GrantState, Organize, Pending,
-    ProjectRecord, Refusal, Snapshot, ThreadRecord, WatchEvent,
+    ProjectRecord, Refusal, Snapshot, ThreadGroup, ThreadRecord, WatchEvent,
 };
 use keeper_testkit::companion::{
     Command, FakeCompanionServer, FakeSwitch, FixedDrives, MemoryHistory, Script, ENVIRONMENT,
@@ -44,6 +44,7 @@ fn project() -> ProjectRecord {
         id: "p1".to_owned(),
         title: "Demo".to_owned(),
         workspace_root: Some("/work/demo".to_owned()),
+        pinned_at_ms: None,
         archived: false,
     }
 }
@@ -172,8 +173,9 @@ fn the_first_state_that_holds_is_shown() {
     }
 }
 
-/// E01-REQ-09: needs you, then pinned, then working, then the rest, each
-/// newest first, then by id; every text passed the redactor.
+/// CO/AD-7 & C2-REQ-04: pinned first (in T3's pinOrderKey order, then
+/// newest first), then needs you, then working, then the rest, each newest
+/// first, then by id; every text passed the redactor.
 #[tokio::test]
 async fn the_active_shelf_is_in_its_order() {
     let rows = vec![
@@ -212,9 +214,9 @@ async fn the_active_shelf_is_in_its_order() {
     assert_eq!(
         ids(&shown),
         [
+            "pinned",
             "needs-new",
             "needs-old",
-            "pinned",
             "working",
             "idle-new",
             "idle-tie-a",
@@ -226,11 +228,14 @@ async fn the_active_shelf_is_in_its_order() {
     assert_eq!((shown.counts.active, shown.counts.settled), (9, 1));
     assert!(shown.live && shown.next_cursor.is_none());
     let first = &shown.rows[0];
-    assert_eq!(first.title, "[title needs-new]");
+    assert_eq!(first.title, "[title pinned]");
     assert_eq!(first.project.title, "[Demo]");
     assert_eq!(first.project.folder.as_deref(), Some("[demo]"));
-    assert_eq!(first.needs, Some(ThreadNeeds::Question));
     assert!(first.pinned && first.error.is_none());
+    let needs_pinned = &shown.rows[1];
+    assert_eq!(needs_pinned.title, "[title needs-new]");
+    assert_eq!(needs_pinned.needs, Some(ThreadNeeds::Question));
+    assert!(needs_pinned.pinned && needs_pinned.error.is_none());
     let failed = shown
         .rows
         .iter()
@@ -240,6 +245,93 @@ async fn the_active_shelf_is_in_its_order() {
     assert_eq!(failed.error.as_deref(), Some("[boom]"));
     assert_eq!(failed.model.as_deref(), Some("[model-x]"));
     assert!(failed.needs.is_none() && failed.saved.is_none());
+    bench.companion.stop(running).await;
+}
+
+/// C2-REQ-03 / C2-REQ-04 / C2-REQ-05: pinned rows lead in T3's `pinOrderKey`
+/// order ahead of keyless pins and unpinned `needs_you` rows, paging across
+/// keyed pins neither skips nor repeats a row, and `group`/`tags`/`pinnedAt`
+/// flow through the redactor.
+#[tokio::test]
+async fn pinned_rows_follow_pin_order_key_and_redact_group_and_tags() {
+    let mut script = Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Alpha".to_owned(),
+            workspace_root: Some("/work/alpha".to_owned()),
+            pinned_at_ms: Some(42),
+            archived: false,
+        }],
+        threads: vec![
+            ThreadRecord {
+                pinned_at_ms: Some(1),
+                pin_order_key: Some("t".to_owned()),
+                group: Some(ThreadGroup {
+                    id: "g1".to_owned(),
+                    name: "Release".to_owned(),
+                }),
+                tags: vec!["urgent".to_owned(), "v1".to_owned()],
+                ..row("pin-second", 900)
+            },
+            ThreadRecord {
+                pinned_at_ms: Some(1),
+                pin_order_key: Some("g.1".to_owned()),
+                ..row("pin-first", 10)
+            },
+            ThreadRecord {
+                pinned_at_ms: Some(1),
+                ..row("pin-keyless-new", 500)
+            },
+            ThreadRecord {
+                pinned_at_ms: Some(1),
+                ..row("pin-keyless-old", 100)
+            },
+            ThreadRecord {
+                pending: Some(Pending::Approval),
+                pin_order_key: Some("a".to_owned()),
+                ..row("unpinned-needs-you", 999)
+            },
+        ],
+        ..Script::connected()
+    };
+    script.threads[4].pinned_at_ms = None;
+    let bench = Bench::new(script);
+    let running = following(&bench).await;
+
+    let first = part(&bench.companion, Shelf::Active, None, 2).await;
+    assert_eq!(ids(&first), ["pin-first", "pin-second"]);
+    assert_eq!(first.rows[0].pin_order_key.as_deref(), Some("g.1"));
+    assert_eq!(first.rows[0].project.pinned_at_ms, Some(42));
+    assert_eq!(
+        first.rows[1].group,
+        Some(ThreadGroupVm {
+            id: "g1".to_owned(),
+            name: "[Release]".to_owned(),
+        })
+    );
+    assert_eq!(first.rows[1].tags, ["[urgent]", "[v1]"]);
+
+    let second = part(
+        &bench.companion,
+        Shelf::Active,
+        first.next_cursor.as_deref(),
+        2,
+    )
+    .await;
+    assert_eq!(ids(&second), ["pin-keyless-new", "pin-keyless-old"]);
+    assert_eq!(second.rows[0].pin_order_key, None);
+
+    let third = part(
+        &bench.companion,
+        Shelf::Active,
+        second.next_cursor.as_deref(),
+        2,
+    )
+    .await;
+    assert_eq!(ids(&third), ["unpinned-needs-you"]);
+    // An unpinned row exposes no pin_order_key even if the wire carried a stale one.
+    assert_eq!(third.rows[0].pin_order_key, None);
+    assert_eq!(third.next_cursor, None);
     bench.companion.stop(running).await;
 }
 
@@ -294,6 +386,7 @@ async fn long_shelves_read_the_server_only_when_asked() {
         id: "p-gone".to_owned(),
         title: "Gone".to_owned(),
         workspace_root: None,
+        pinned_at_ms: None,
         archived: true,
     }];
     let bench = Bench::new(script);
@@ -363,6 +456,11 @@ async fn long_shelves_read_the_server_only_when_asked() {
         (Some("s.900.5.o00"), None, "cursor"),
         (Some("s.1.5."), None, "cursor"),
         (Some("a.1.5.o00"), None, "cursor"),
+        (Some("s.1.+5..o00"), None, "cursor"),
+        (Some("s.900.5..o00"), None, "cursor"),
+        (Some("s.1.5.."), None, "cursor"),
+        (Some("s.1.5.zz.o00"), None, "cursor"),
+        (Some("a.1.5..o00"), None, "cursor"),
         (None, Some(0), "limit"),
         (None, Some(201), "limit"),
     ] {
@@ -674,7 +772,7 @@ async fn a_row_gone_is_archived_or_deleted_as_the_archive_says() {
         .fail_next("archived", CompanionError::Unreachable);
     gone("o1", None).await;
     let before = asked();
-    let after = part(companion, Shelf::Archived, Some("r.0.99.x"), 9).await;
+    let after = part(companion, Shelf::Archived, Some("r.0.99..x"), 9).await;
     assert_eq!((ids(&after), asked()), (vec![], before + 1));
     let notice = tokio::time::timeout(Duration::from_millis(50), heard.next()).await;
     assert!(notice.is_err(), "{notice:?}");

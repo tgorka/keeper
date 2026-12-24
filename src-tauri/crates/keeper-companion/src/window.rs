@@ -24,19 +24,21 @@ fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
             detail: detail.to_owned(),
         })
     };
-    match (input.thread_id, input.prompt) {
-        (Some(_), Some(_)) => invalid(
-            "threadId",
-            "open the companion at a conversation or with a new one's text, not both",
-        ),
-        (Some(id), None) if id.trim().is_empty() || id.chars().count() > THREAD_ID_MAX => {
-            invalid("threadId", "not a conversation's id")
+    if let Some(id) = input.thread_id.as_deref() {
+        if id.trim().is_empty() || id.chars().count() > THREAD_ID_MAX {
+            return invalid("threadId", "not a conversation's id");
         }
-        (Some(id), None) => Ok(WindowTarget::Thread(id)),
-        (None, Some(prompt)) if prompt.len() > PROMPT_MAX => invalid(
-            "prompt",
-            "longer than a new conversation's text may be here",
-        ),
+    }
+    if let Some(prompt) = input.prompt.as_deref() {
+        if prompt.len() > PROMPT_MAX {
+            return invalid("prompt", "longer than a conversation's text may be here");
+        }
+    }
+    match (input.thread_id, input.prompt) {
+        (Some(id), prompt) => Ok(WindowTarget::Thread {
+            id,
+            prompt: prompt.filter(|text| !text.trim().is_empty()),
+        }),
         (None, Some(prompt)) => Ok(WindowTarget::New {
             project_id: None,
             prompt: (!prompt.trim().is_empty()).then_some(prompt),
