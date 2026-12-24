@@ -9,6 +9,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import {
   type JobCommandVm,
   type JobsVm,
@@ -51,6 +52,8 @@ function job(id: string, state: JobVm["state"], over: Partial<JobVm> = {}): JobV
         : null,
     waiting: null,
     cancel: null,
+    note: null,
+    canCancel: false,
     ...over,
   };
 }
@@ -222,6 +225,92 @@ describe("jobsVm", () => {
   it("names a job's kind as a person would", () => {
     expect(jobName("files.extract")).toBe("Reading files");
     expect(jobName("test.annotate")).toBe("Test annotate");
+    expect(jobName("workflow.run")).toBe("Workflow run");
+  });
+
+  it("shows the current step for running and waiting jobs, including unknown kinds (C5-REQ-05)", () => {
+    const vm = vmOf(
+      jobs(
+        job("j1", "claimed", {
+          kind: "workflow.run",
+          note: "Drafting reply",
+          ranOn: { clientId: "n1", name: "runner-a" },
+        }),
+        job("j2", "claimed", {
+          kind: "workflow.run",
+          note: "Waiting for answer",
+          ranOn: null,
+          attempts: 2,
+          maxAttempts: 3,
+        }),
+        job("j3", "queued", {
+          kind: "custom.batch_run",
+          note: "Paused after batch 1",
+          waiting: "waits for a server worker",
+        }),
+        job("j4", "claimed", {
+          kind: "workflow.run",
+          note: "Still running step",
+          cancelRequestedAtMs: NOW - MINUTE,
+          cancel: "Cancel requested: it ends at the attempt's next renewal.",
+        }),
+      ),
+    );
+    expect(vm.face.rows.map(({ id, title, detail }) => [id, title, detail])).toEqual([
+      ["job:j1", "Workflow run", "Drafting reply · on runner-a"],
+      ["job:j2", "Workflow run", "Waiting for answer · attempt 2 of 3"],
+      ["job:j4", "Workflow run", "Cancel requested: it ends at the attempt's next renewal."],
+      ["job:j3", "Custom batch run", "Paused after batch 1 · waits for a server worker"],
+    ]);
+  });
+
+  it("offers Cancel only when Rust says canCancel, and calls jobs.cancel (C5-REQ-05)", async () => {
+    const call = vi.fn<CoreClient["call"]>(async () => ({
+      domain: "alpha",
+      descriptor: "jobs.cancel",
+      request_id: "r1",
+      job_id: "j1",
+      outcome: "accepted",
+      sentence: "Accepted: the job shows here after the next sync.",
+    }));
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+    try {
+      const vm = vmOf(
+        jobs(
+          job("j1", "claimed", { canCancel: true }),
+          job("j2", "claimed", { canCancel: false }),
+          job("j3", "queued", { canCancel: true }),
+          job("j4", "failed", { canCancel: false }),
+        ),
+      );
+      const rowOf = (id: string) => vm.face.rows.find((r) => r.id === id);
+      expect(rowOf("job:j1")?.acts).toMatchObject([
+        { id: "cancel", label: "Cancel", icon: "stop" },
+      ]);
+      expect(rowOf("job:j3")?.acts).toMatchObject([
+        { id: "cancel", label: "Cancel", icon: "stop" },
+      ]);
+      expect(rowOf("job:j2")?.acts).toBeUndefined();
+      expect(rowOf("job:j4")?.acts).toBeUndefined();
+
+      const accepted = await rowOf("job:j1")?.acts?.[0].run();
+      expect(accepted).toBeNull();
+      expect(call).toHaveBeenCalledWith("jobs.cancel", { job_id: "j1" });
+
+      call.mockResolvedValueOnce({
+        domain: "alpha",
+        descriptor: "jobs.cancel",
+        request_id: "r2",
+        job_id: "j3",
+        outcome: "refused",
+        code: "forbidden",
+        sentence: "Only the submitter may cancel this job.",
+      });
+      const refused = await rowOf("job:j3")?.acts?.[0].run();
+      expect(refused).toBe("Only the submitter may cancel this job.");
+    } finally {
+      resetCoreClientForTest();
+    }
   });
 });
 

@@ -867,11 +867,17 @@ async fn jobs(hq: Arc<Hq>, sink: Sink) {
                     tracing::info!(target: "keeper::daemon", domain = %domain.domain(), %error, "jobs: the queue was not sent");
                 }
             }
+            let queues: Vec<_> = jobs.iter().map(Jobs::queue_watch).collect();
             let (vm, errors) = keeper_jobs::list(&jobs, now);
             for (domain, error) in errors {
                 tracing::info!(target: "keeper::daemon", %domain, %error, "jobs: a domain's list is not shown");
             }
-            (vm, replicas)
+            let watches: Vec<_> = replicas
+                .into_iter()
+                .zip(queues)
+                .map(|((changes, baseline), queue)| (changes, baseline, queue))
+                .collect();
+            (vm, watches)
         })
         .await
         else {
@@ -887,8 +893,13 @@ async fn jobs(hq: Arc<Hq>, sink: Sink) {
         let forwards = AbortOnDrop(
             replicas
                 .into_iter()
-                .map(|(changes, baseline)| {
-                    tokio::spawn(keeper_jobs::forward_changes(baseline, changes, tx.clone()))
+                .map(|(changes, baseline, queue)| {
+                    tokio::spawn(keeper_jobs::forward_changes_with_queue(
+                        baseline,
+                        changes,
+                        queue,
+                        tx.clone(),
+                    ))
                 })
                 .collect(),
         );

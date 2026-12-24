@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use keeper_core::vm::IpcError;
 use keeper_hq_client::Hq;
 use keeper_jobs::vm::JobsVm;
-use keeper_jobs::Jobs;
+use keeper_jobs::{Jobs, QueueWatch};
 use keeper_ports::ReplicaState;
 use tauri::ipc::Channel;
 use tokio::sync::watch;
@@ -27,7 +27,9 @@ fn now_ms() -> u64 {
 }
 
 /// Every domain the person holds that has a replica here, opened for its
-/// jobs and subscribed, with that replica's state stream.
+/// jobs and subscribed, with that replica's state and queue streams.
+type JobWatch = (watch::Receiver<ReplicaState>, ReplicaState, QueueWatch);
+
 fn open_all(hq: &Hq) -> Vec<(Jobs, watch::Receiver<ReplicaState>, ReplicaState)> {
     let names: Vec<String> = hq
         .domains()
@@ -54,19 +56,22 @@ fn open_all(hq: &Hq) -> Vec<(Jobs, watch::Receiver<ReplicaState>, ReplicaState)>
 }
 
 /// The view model of every held domain; a command still owed is sent
-/// first. A domain whose list cannot be read is left out and logged.
-fn read(jobs: &[Jobs]) -> JobsVm {
+/// first, then each queue's watch baseline is taken before reading the
+/// list so a concurrent cancel wakes the stream without re-waking on
+/// this flush itself. A domain whose list cannot be read is left out and logged.
+fn read(jobs: &[Jobs]) -> (JobsVm, Vec<QueueWatch>) {
     let now = now_ms();
     for domain in jobs {
         if let Err(error) = domain.flush(now) {
             tracing::info!(domain = %domain.domain(), %error, "jobs: the queue was not sent");
         }
     }
+    let queues = jobs.iter().map(Jobs::queue_watch).collect();
     let (vm, errors) = keeper_jobs::list(jobs, now);
     for (domain, error) in errors {
         tracing::info!(%domain, %error, "jobs: a domain's list is not shown");
     }
-    vm
+    (vm, queues)
 }
 
 /// Aborts every replica forwarder when the stream loop wakes or is aborted on
@@ -110,7 +115,13 @@ pub async fn jobs_subscribe(
                         .into_iter()
                         .map(|(job, changes, baseline)| (job, (changes, baseline)))
                         .unzip();
-                    (read(&jobs), replicas)
+                    let (vm, queues) = read(&jobs);
+                    let watches: Vec<JobWatch> = replicas
+                        .into_iter()
+                        .zip(queues)
+                        .map(|((changes, baseline), queue)| (changes, baseline, queue))
+                        .collect();
+                    (vm, watches)
                 })
                 .await
                 else {
@@ -123,10 +134,10 @@ pub async fn jobs_subscribe(
                 let forwards = AbortOnDrop(
                     replicas
                         .into_iter()
-                        .map(|(changes, baseline)| {
+                        .map(|(changes, baseline, queue)| {
                             let tx = tx.clone();
-                            tauri::async_runtime::spawn(keeper_jobs::forward_changes(
-                                baseline, changes, tx,
+                            tauri::async_runtime::spawn(keeper_jobs::forward_changes_with_queue(
+                                baseline, changes, queue, tx,
                             ))
                         })
                         .collect(),

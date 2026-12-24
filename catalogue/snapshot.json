@@ -21443,6 +21443,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "canCancel": {
+                "description": "Whether this device's person may cancel the job now.",
+                "type": "boolean"
+              },
               "cancel": {
                 "type": [
                   "string",
@@ -21485,6 +21489,13 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "note": {
+                "description": "The worker's current progress step, trimmed; absent when unset or blank.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "ranOn": {
                 "anyOf": [
@@ -21542,7 +21553,8 @@
               "runsOn",
               "submitter",
               "submittedAtMs",
-              "updatedAtMs"
+              "updatedAtMs",
+              "canCancel"
             ],
             "type": "object"
           },
@@ -21831,6 +21843,10 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "canCancel": {
+                "description": "Whether this device's person may cancel the job now.",
+                "type": "boolean"
+              },
               "cancel": {
                 "type": [
                   "string",
@@ -21873,6 +21889,13 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "note": {
+                "description": "The worker's current progress step, trimmed; absent when unset or blank.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "ranOn": {
                 "anyOf": [
@@ -21930,7 +21953,8 @@
               "runsOn",
               "submitter",
               "submittedAtMs",
-              "updatedAtMs"
+              "updatedAtMs",
+              "canCancel"
             ],
             "type": "object"
           },

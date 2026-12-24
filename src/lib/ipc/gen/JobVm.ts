@@ -35,4 +35,12 @@ waiting: string | null,
 /**
  * [`CANCEL_REQUESTED`] while a claimed job's cancel waits for its attempt.
  */
-cancel: string | null, };
+cancel: string | null, 
+/**
+ * The worker's current progress step, trimmed; absent when unset or blank (C5-REQ-05).
+ */
+note: string | null, 
+/**
+ * Whether this device's person may cancel the job now (C5-REQ-05).
+ */
+canCancel: boolean, };

@@ -9812,6 +9812,8 @@ function jobsFixture(): JobsVm {
     failure: null,
     waiting: null,
     cancel: null,
+    note: null,
+    canCancel: false,
   };
   return {
     domains: [
