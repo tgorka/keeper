@@ -792,3 +792,10 @@ change = "vectors"
 reviewer = "graph-modules E07 S1, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "vectors: cases added, none changed. connect's new node gains one optional member, address (the web page a Resource stands for, held by a collection; D-83): it goes to graph.propose as it is, is gated by the place as every connect is, so an unknown one is only proposed, and a locator the caller words itself is refused. The address is kept as text in the node's $locator, by the contract's grammar as it is; neither this nor any other operation opens or fetches one, and a refusal never repeats it. The answer's created_node names the node that stands there where the place has the address already. Proposal and wire_forbid unchanged"
 sha256 = "0410f7f1cebd21e7a7ab6f8b1ff2ad8b55c3b767fcf720a2c30cf85bb2c9f1c0"
+
+[[classified]]
+id = "sessions.usage"
+change = "added"
+reviewer = "graph-modules E05 S4, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "read: the tokens recorded with the agents' answers of the listed domain at /target that this device holds, by agent and model, for today and for 1 to 31 days, with how many recorded none and how many conversations are not wholly here (D-87); summed at each call from that domain's replica alone through keeper_core::hq::usage, of the person's own conversations; no text of a message is answered, no server asked and nothing written; a domain whose conversations are not here answers UNAVAILABLE (not_here), an unlisted one the bytes of an unknown one; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"

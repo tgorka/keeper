@@ -441,6 +441,103 @@ async fn a_live_module_is_read_as_it_is_now_through_keeperd() {
     drop(w.keeperd.stop().await);
 }
 
+/// D-87: an agent on the socket reads the tokens of the person's own domain on their node, in `activity`
+/// and from `sessions.usage`, and hears the same. T3 Code is named while the companion is on (E05-REQ-14).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tokens_are_the_same_by_level_and_by_the_sessions_through_keeperd() {
+    let w = World::new().await;
+    let upsert = |table: &str, row: Value| RowOp::Upsert {
+        table: table.to_owned(),
+        values: row.as_object().expect("a row").clone(),
+        base_version: None,
+    };
+    let module = |id: &str| {
+        let row = json!({
+            "graph": DB, "id": id, "kind": "Collection", "title": id,
+            "description": null, "description_source_id": null,
+            "properties": json!({"keeper:module": id}).to_string(),
+            "lifecycle": "active", "merged_into_id": null, "revision": "1",
+            "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+            "author_actor": "server", "author_client": "server",
+        });
+        upsert("kg_nodes", row)
+    };
+    let now = keeper_core::hq::sessions::now_ms();
+    let used = json!({"model": "opus", "finish": "stop",
+        "usage": {"prompt_tokens": 12_000, "completion_tokens": 3_000}});
+    let talk = json!({"id": "s", "title": "s", "status": "open", "agent_actor": "nixi",
+        "created_by_actor": "ana", "created_by_client": "dev1", "preferred_client": null,
+        "parent_session": null, "invite": "[]", "archived": false, "heard_until": null,
+        "created_at_ms": now, "last_activity_ms": now, "author_actor": "ana",
+        "author_client": "dev1"});
+    let member = json!({"id": "s/ana", "session_id": "s", "actor_id": "ana", "role": "owner",
+        "reads_trace": true, "added_by_actor": "ana", "added_at_ms": now, "read_until": null,
+        "author_actor": "ana", "author_client": "dev1"});
+    let month = keeper_core::hq::sessions::month(now);
+    let answer = json!({"id": "m", "session_id": "s", "page_key": format!("s/{month}"),
+        "turn_id": null, "role": "agent", "body": "Done.", "body_blob": null,
+        "metadata": used.to_string(), "created_at_ms": now, "author_actor": "nixi",
+        "author_client": "nixi.one"});
+    let replica = Arc::clone(&w.hq.sources()[0].replica);
+    let rows = vec![
+        module("activity"),
+        module("tokens"),
+        upsert("sessions", talk),
+        upsert("session_members", member),
+        upsert("messages", answer),
+    ];
+    replica.mutate(rows).expect("the rows");
+    // The person's memberships, as a sync leaves them there.
+    let file = index_of(w.dir.path()).with_extension("sqlite");
+    rusqlite::Connection::open(file)
+        .expect("the replica")
+        .execute(
+            "INSERT OR REPLACE INTO _syncular_units(id, scopes, status, cursor) \
+             VALUES ('member-ana', '{\"member\":\"ana\"}', 'active', NULL)",
+            [],
+        )
+        .expect("the memberships' unit");
+
+    let wire = Client::connect(w.dir.path(), "tokens-test")
+        .await
+        .expect("connects");
+    let ask = async |operation: &str, asked: Value| {
+        let options = CallOptions {
+            door: Some(Door::Mcp),
+            ..CallOptions::default()
+        };
+        let answer = wire.call(operation, asked, options).await;
+        answer.expect("over the wire")
+    };
+    let usage = ask("sessions.usage", json!({"target": target(), "days": 7})).await;
+    assert_eq!(usage["brief"], "15k tokens today", "{usage}");
+    let level = async |node: &str, level: u32| {
+        let asked = json!({"target": target(), "node": node, "level": level});
+        let answer = ask("graph.level", asked).await;
+        answer["text"].as_str().expect("a text").to_owned()
+    };
+    assert!(level("activity", 0)
+        .await
+        .contains("tokens, 15k tokens today;"));
+    let days = usage["days"]["tokens"]["said"].as_str().expect("words");
+    assert_eq!(days, "12k in, 3k out");
+    assert!(level("activity", 1)
+        .await
+        .contains(&format!("{days} in the 7 days")));
+    let whole = level("tokens", 2).await;
+    assert!(
+        whole.contains(&format!("nixi, opus: {days} on ")),
+        "{whole}"
+    );
+    assert!(!whole.contains("T3 Code"), "{whole}");
+    // Switched on, with no companion server in this keeperd to ask.
+    let store = w.keeperd.store();
+    store.set(crate::state::COMPANION_ENABLED, "1").expect("on");
+    let whole = level("tokens", 2).await;
+    assert!(whole.contains("T3 Code's tokens are not read"), "{whole}");
+    drop(w.keeperd.stop().await);
+}
+
 /// E05-REQ-08: a file edited in the folder is found by its new words within
 /// 5 s of its row's coming, and no more by the old ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

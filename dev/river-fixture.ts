@@ -492,7 +492,7 @@ export function shapeRiver(numbered = true): void {
 export function doingsRiver(): void {
   const module = (id: string, title: string, parent: string, name: string, priority: number) =>
     add(id, title, parent, { module: name, priority });
-  const own = { sync: 10, devices: 20, jobs: 40, notifications: 50 };
+  const own = { sync: 10, devices: 20, tokens: 30, jobs: 40, notifications: 50 };
   const team = { sync: 10, jobs: 40, notifications: 50 };
   for (const [prefix, parent, modules] of [
     ["m", RIVER_IDS.root, own],

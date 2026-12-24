@@ -23864,6 +23864,227 @@
     },
     {
       "cli": {
+        "positional": [
+          "/days"
+        ],
+        "words": [
+          "sessions",
+          "usage"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "sessions.usage",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain an operation names (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.usage`' input.",
+        "properties": {
+          "days": {
+            "description": "Today and the days before it, together. A day begins at midnight on\nthis device.",
+            "format": "uint32",
+            "maximum": 31,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "days"
+        ],
+        "title": "UsageInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "UsageSpan": {
+            "additionalProperties": false,
+            "description": "The tokens of some days, and what is not in their sum.",
+            "properties": {
+              "missing": {
+                "description": "Conversations of these days that are not wholly on this device, as an\narchived one: their answers may be missing.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "tokens": {
+                "$ref": "#/$defs/UsageTokens"
+              },
+              "unrecorded": {
+                "description": "Answers that recorded no tokens.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "tokens",
+              "unrecorded",
+              "missing"
+            ],
+            "type": "object"
+          },
+          "UsageSum": {
+            "additionalProperties": false,
+            "description": "What one agent used of one model.",
+            "properties": {
+              "agent": {
+                "description": "The agent's actor id.",
+                "type": "string"
+              },
+              "agent_name": {
+                "description": "The agent's name from the domain's directory.",
+                "type": "string"
+              },
+              "days": {
+                "$ref": "#/$defs/UsageTokens"
+              },
+              "model": {
+                "description": "As the answers name it; absent where they name none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "today": {
+                "$ref": "#/$defs/UsageTokens"
+              }
+            },
+            "required": [
+              "agent",
+              "agent_name",
+              "today",
+              "days"
+            ],
+            "type": "object"
+          },
+          "UsageTokens": {
+            "additionalProperties": false,
+            "description": "Tokens the models were given and wrote.",
+            "properties": {
+              "completion_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "prompt_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "said": {
+                "description": "The two in words: `12.3k in, 4.5k out`. Where nothing is counted it is\n`none`, `not recorded`, or `not known` where something may be missing.",
+                "type": "string"
+              },
+              "total": {
+                "description": "The two as one: `16.8k`, or the same word.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt_tokens",
+              "completion_tokens",
+              "said",
+              "total"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`sessions.usage`' answer: the tokens recorded with the answers of the\ndomain's agents that this device holds. T3 Code's are not among them.",
+        "properties": {
+          "brief": {
+            "description": "Today in a few words: `16.8k tokens today`.",
+            "type": "string"
+          },
+          "connected": {
+            "description": "This device is in step with the server; where it is not, newer answers\nmay be missing.",
+            "type": "boolean"
+          },
+          "date": {
+            "description": "Today on this device (`YYYY-MM-DD`).",
+            "type": "string"
+          },
+          "days": {
+            "$ref": "#/$defs/UsageSpan",
+            "description": "All of the days asked for, today among them."
+          },
+          "from": {
+            "description": "The first of the days asked for.",
+            "type": "string"
+          },
+          "held_from": {
+            "description": "The oldest month (`YYYY-MM`) of the conversations this device follows;\nabsent when it follows none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sums": {
+            "description": "By agent and model, whose sum of the days is the largest first.",
+            "items": {
+              "$ref": "#/$defs/UsageSum"
+            },
+            "type": "array"
+          },
+          "today": {
+            "$ref": "#/$defs/UsageSpan"
+          }
+        },
+        "required": [
+          "date",
+          "from",
+          "brief",
+          "today",
+          "days",
+          "sums",
+          "connected"
+        ],
+        "title": "UsageAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the tokens recorded with the answers of the domain's agents, by agent and model, for today and for 1 to 31 days, from the conversations this device holds, with how many answers recorded none; T3 Code's are not among them",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "window",

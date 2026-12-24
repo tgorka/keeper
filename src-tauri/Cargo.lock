@@ -4550,6 +4550,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "keeper-core",
+ "keeper-graph-api",
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",

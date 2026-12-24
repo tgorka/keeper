@@ -363,7 +363,7 @@ pub const RECORDINGS_OPEN_FILL: &str = "recordings.open";
 
 /// Fill: what runs in the person's drives, and what each module below the node
 /// of `activity` says in one line (D-82); its component id is its own id, as
-/// is that of each of the seven after it.
+/// is that of each of the eight after it.
 pub const ACTIVITY_VIEW_FILL: &str = "activity.view";
 
 /// Fill: how each drive stands with its server, on a node of `sync`.
@@ -377,6 +377,10 @@ pub const DEVICES_VIEW_FILL: &str = "devices.view";
 
 /// Fill: this device's name.
 pub const DEVICES_SETTINGS_FILL: &str = "devices.settings";
+
+/// Fill: the tokens agents' answers recorded, on a node of `tokens` in the
+/// person's own drive (graph-modules E05 S4, D-87).
+pub const TOKENS_VIEW_FILL: &str = "tokens.view";
 
 /// Fill: the jobs that run, wait or failed, on a node of `jobs`. Their section
 /// of Settings is a press away, so they have no settings of their own.
@@ -858,6 +862,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 ACTIVITY_VIEW_FILL,
                 SYNC_VIEW_FILL,
                 DEVICES_VIEW_FILL,
+                TOKENS_VIEW_FILL,
                 JOBS_VIEW_FILL,
                 NOTIFICATIONS_VIEW_FILL,
             ],
@@ -961,6 +966,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: DEVICES_SETTINGS_FILL,
             slot: NODE_SETTINGS_SLOT,
             component: DEVICES_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: TOKENS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: TOKENS_VIEW_FILL,
             condition: Condition::ALWAYS,
         },
         SlotFill {
@@ -1073,8 +1084,8 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
         // the settings of recordings, how one opens, and the address of what is outside keeper; and what keeper
-        // does: five views, three settings.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 17);
+        // does: six views, three settings.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 18);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

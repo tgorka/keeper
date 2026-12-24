@@ -49,6 +49,13 @@ export const DEVICES_SIGN = {
   cloth: "blue",
 } as const satisfies PlaceSign;
 
+export const TOKENS_SIGN = {
+  id: "tokens",
+  title: "Tokens",
+  icon: "agent",
+  cloth: "green",
+} as const satisfies PlaceSign;
+
 export const CALENDAR_SIGN = {
   id: "calendar",
   title: "Calendar",

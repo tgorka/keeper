@@ -102,6 +102,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Activity", module: /\/src\/lib\/places\/activity\.tsx$/ },
   { name: "Jobs", module: /\/src\/lib\/places\/jobs\.tsx$/ },
   { name: "Devices", module: /\/src\/lib\/places\/devices\.tsx$/ },
+  { name: "Tokens", module: /\/src\/lib\/places\/tokens\.tsx$/ },
   { name: "Calendar", module: /\/src\/lib\/places\/calendar\.tsx$/ },
   { name: "Inbox", module: /\/src\/lib\/places\/inbox\.tsx$/ },
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },

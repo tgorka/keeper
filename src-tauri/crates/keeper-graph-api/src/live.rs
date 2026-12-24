@@ -36,6 +36,12 @@ pub struct LiveSaid {
 /// Reads one thing of keeper's. It is asked at every reading of a level, may
 /// wait for a disk, and writes nothing.
 pub trait LiveReads: Send + Sync {
+    /// Whether `domain` has this at all. Where it has not, no level names it: what
+    /// is a person's alone is not there in a drive of several people.
+    fn stands_in(&self, _server: &str, _domain: &str) -> bool {
+        true
+    }
+
     /// What it says of `domain` on `server` now.
     ///
     /// # Errors

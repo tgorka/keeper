@@ -569,6 +569,12 @@ keeper's app serves two more modules on the socket, through one adapter beside a
   domain's own, so what it wrote may quote them: each answer names, in `other_drives`, the drives
   ticked for the session's agent other than the domain's own. What a listed domain gives you is
   its agent conversations as their agents wrote them, not only that domain's data.
+- `sessions.usage` sums the tokens that agents' answers recorded in a listed domain, by agent and model, for
+  today and for `days` (1 to 31, today among them; a day begins at midnight on this device). It reads this device's
+  conversations at each call and stores nothing. Beside the sums it says how many answers recorded none
+  (`unrecorded`), how many conversations of these days are not wholly here (`missing`), the oldest month this
+  device follows (`held_from`) and whether it is in step with the server (`connected`). T3 Code's tokens and prices are not in it (D-87). Until your
+  conversations are on this device it answers `UNAVAILABLE` with `not_here`, never a sum of nothing.
 - `sessions.send` writes a message into a conversation as you, through the same path the Agents
   window uses. It follows `wire.writes`: refused under `refuse`; under `propose` refused with
   `no_proposal_form`, because a chat message is not a proposal Settings decides; sent under
@@ -753,9 +759,9 @@ somebody stored on such a node as its description or overview is not read.
 
 | `level` | `activity` | `settings` |
 |---|---|---|
-| 0 | how sync and jobs stand, in a few words each | what the search leaves out, and how many connections there are |
+| 0 | how sync, tokens and jobs stand, in a few words each | what the search leaves out, and how many connections there are |
 | 1 | a sentence for each | a sentence for each, with whose value it is |
-| 2 | every file that waits to be sent, and every job that failed in the last day, runs or waits; then the notes a person wrote there | every folder and tag that is left out, with its files, and every connection |
+| 2 | every file that waits to be sent, the tokens agents used by agent and model, and every job that failed in the last day, runs or waits; then the notes a person wrote there | every folder and tag that is left out, with its files, and every connection |
 
 - A part that could not be read says `not known here now` and why, never a zero. `unreadable` means
   that none could.
@@ -764,6 +770,9 @@ somebody stored on such a node as its description or overview is not read.
   Not said are: this device's figures, a person's own settings, a connection's account, secret and
   machine, the name of a file the server does not have yet, and a worker's own words about a job
   (`jobs.show` has those).
+- Tokens are said of your own domain alone, with what is not in the sums, and are the same reading as `sessions.usage` for 7
+  days. A domain of several people has no word of them. `keeper-cli serve` follows no conversations, so it says that they are not
+  known there.
 - With the server out of reach, jobs are as they were last heard of, with the time that is known for it.
 - The next page of a long level 2 is a new reading. Ask for enough `chars` to have it whole.
 - `keeper-cli graph level` with a `--state` of its own follows neither sync nor jobs, so `activity` is
