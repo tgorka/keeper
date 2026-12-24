@@ -27,18 +27,22 @@ import {
   type AgentApprovalVm,
   agentApprovalsSubscribe,
   filesSyncOverview,
+  type JobVm,
   jobsSubscribe,
   recordingSessionMeta,
   recordingStatus,
+  type WireProposalVm,
   wireProposalsSubscribe,
 } from "@/lib/ipc/client";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
-import { domainFixture, overviewFixture } from "@/test/drives-sync-fixture";
+import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
-import { NotificationsPlace, SEEN_NOTE } from "./notifications";
+import type { NoticeSignals } from "./notices";
+import { NotificationsPlace, notificationsVm, SEEN_NOTE } from "./notifications";
 import { publishedStore, showPlaces } from "./published";
 import { syncSignal } from "./signals";
 import { SyncPlace } from "./sync";
+import { NOT_READ } from "./sync-state";
 
 const place = () => publishedStore.getState().places.find(({ id }) => id === "notifications");
 const rows = () => place()?.face.rows.map(({ title, fresh }) => [title, fresh]);
@@ -95,6 +99,98 @@ afterEach(() => {
   resetCoreClientForTest();
   vi.useRealTimers();
 });
+
+describe("Notifications on one drive's node (E05-REQ-07)", () => {
+  const conflicts = ["notes/brief.sync-conflict-20261221-101500-mac2.md"];
+  const failed = (id: string) =>
+    ({
+      id,
+      kind: "files.import",
+      state: "failed",
+      endedAtMs: Date.now() - 1_000,
+      updatedAtMs: Date.now() - 1_000,
+      failure: null,
+    }) as JobVm;
+  const domain = (name: string, ...jobs: JobVm[]) => ({
+    domain: name,
+    freshness: "current" as const,
+    asOfMs: Date.now(),
+    jobs,
+    pending: [],
+  });
+  const proposal = (proposalId: string, domain: string) =>
+    ({ proposalId, domain, status: "open", madeAtMs: Date.now() }) as WireProposalVm;
+  const signals = (): NoticeSignals => ({
+    nowMs: Date.now(),
+    agents: { value: [], failed: null },
+    approvals: {
+      value: [{ ...approval("a1", "s1"), database: "alpha" }, approval("b1", "s2")].map((one) =>
+        one.database === "alpha" ? one : { ...one, database: "beta" },
+      ),
+      failed: null,
+    },
+    // One row on the whole stone, which names both.
+    proposals: {
+      value: { entries: [proposal("p1", "alpha"), proposal("p2", "beta")] },
+      failed: null,
+    },
+    drafts: { value: [], failed: null },
+    sync: {
+      ...NOT_READ,
+      vm: overviewFixture(
+        domainFixture("alpha"),
+        domainFixture("beta", { drives: [driveFixture("main", { conflicts })] }),
+      ),
+    },
+    jobs: { value: { domains: [domain("alpha", failed("j1")), domain("beta")] }, failed: null },
+    recordings: [],
+    update: { kind: "available", version: "9.9.9" },
+    failures: [],
+    faults: [{ domain: "beta", key: "features", sentence: "Not a list." }],
+    hidden: [],
+  });
+
+  it("lists what is about that drive, counts it anew, and marks it alone as seen", () => {
+    const see = vi.fn(() => null);
+    const vm = notificationsVm(signals(), {}, see);
+    expect(vm.reading.text).toBe("7 new");
+    expect(vm.face.links.map(({ id, title }) => [id, title])).toEqual([
+      ["sync", "Sync"],
+      ["messages", "Messages"],
+      ["jobs", "Jobs"],
+      ["settings", "Settings"],
+    ]);
+    const alone = vm.within?.(["alpha"]);
+    expect(alone?.reading.text).toBe("3 new");
+    expect(alone?.face.rows.map(({ title }) => title).sort()).toEqual([
+      "1 change waits for you",
+      "An agent asks: ask a1",
+      "Files import failed",
+    ]);
+    expect(JSON.stringify(alone)).not.toMatch(/beta|9\.9\.9/);
+    void alone?.face.acts[0].run();
+    expect([...vi.mocked(see).mock.calls.flat(2)].sort()).toEqual([
+      "approval:a1",
+      "job:j1",
+      "proposal:p1",
+    ]);
+    // Its notices were seen there; those of the other drive are still new.
+    const seen = { "approval:a1": 1, "job:j1": 1, "proposal:p1": 1 };
+    const then = notificationsVm(signals(), seen, see);
+    expect(then.within?.(["alpha"])?.reading.text).toBe("All seen");
+    expect(then.within?.(["beta"])?.reading.text).toBe("4 new");
+  });
+
+  it("does not call a drive's notices seen while they were not read (E05-REQ-06)", () => {
+    const unread = { ...signals(), jobs: { value: null, failed: "Not read." }, proposals: NONE };
+    const alone = notificationsVm({ ...unread, approvals: NONE }, {}, () => null).within?.([
+      "alpha",
+    ]);
+    expect(alone?.reading).toMatchObject({ tone: "warn", text: "Not checked" });
+  });
+});
+
+const NONE = { value: null, failed: null };
 
 describe("NotificationsPlace", () => {
   it("marks one seen, then all, and changes nothing but what is new", async () => {

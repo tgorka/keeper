@@ -35,6 +35,20 @@ export const ACTIVITY_SIGN = {
   cloth: "plum",
 } as const satisfies PlaceSign;
 
+export const JOBS_SIGN = {
+  id: "jobs",
+  title: "Jobs",
+  icon: "job",
+  cloth: "plum",
+} as const satisfies PlaceSign;
+
+export const DEVICES_SIGN = {
+  id: "devices",
+  title: "Devices",
+  icon: "computer",
+  cloth: "blue",
+} as const satisfies PlaceSign;
+
 export const CALENDAR_SIGN = {
   id: "calendar",
   title: "Calendar",
@@ -59,7 +73,7 @@ const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
 /** The place while nobody knows yet what it holds. */
 export const loadingPlace = (sign: PlaceSign): PlaceVm => ({
   ...bare(sign),
-  reading: { tone: "quiet", text: "Loading" },
+  reading: { tone: "quiet", text: "Loading", unknown: "yet" },
 });
 
 const unloadedPlace = (sign: PlaceSign, again: () => null): PlaceVm => ({

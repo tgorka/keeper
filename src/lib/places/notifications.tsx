@@ -1,7 +1,9 @@
 /**
  * Notifications on the river map (epic-journey-places, E06-REQ-16): one list of what needs the
  * person or just happened, each row leading to its cause. Marking one seen is about the person
- * alone: it writes an id on this device and touches nothing else. No approval is given here.
+ * alone: it writes an id on this device and touches nothing else. No approval is given here. It stands
+ * on the drives' nodes of the module `notifications`, on each with what is about that drive alone; what
+ * is about no drive, as a new keeper, is on its own stone (graph-modules E05 S1).
  */
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { useStore } from "zustand";
@@ -13,12 +15,15 @@ import type {
   PlacesPort,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
+import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
 import { failureNoticesStore } from "@/lib/stores/failure-notices";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { useUpdateStore } from "@/lib/stores/update";
 import { leadTo } from "./leads";
+import { type NodeAt, stonesOf } from "./module-nodes";
+import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { isFresh, type Notice, type NoticeSignals, noticesOf } from "./notices";
 import { publishPlace } from "./published";
 import {
@@ -32,6 +37,7 @@ import {
   useSignal,
 } from "./signals";
 import { syncReading } from "./sync-state";
+import { heardIn, jobsIn, settingsIn, syncIn } from "./within";
 
 export const SEEN_NOTE = "Seen is about you. What caused it stays until it is settled.";
 
@@ -80,24 +86,42 @@ function reading(
 
 /** The places that raised what is listed, each a neighbour. */
 function raisedBy(notices: readonly Notice[], signals: NoticeSignals): PlaceLink[] {
+  // `notices.ts` names Activity for a job, whose own place is Jobs.
   const places = {
     sync: { title: "Sync", icon: "sync", detail: syncReading(signals.sync).text },
     messages: { title: "Messages", icon: "mail", detail: null },
-    activity: { title: "Activity", icon: "pulse", detail: null },
+    activity: { id: "jobs", title: "Jobs", icon: "job", detail: null },
     recordings: { title: "Recordings", icon: "mic", detail: null },
     settings: { title: "Settings", icon: "gear", detail: null },
   } as const;
   const from = new Set(notices.map((notice) => notice.from));
   return Object.entries(places)
     .filter(([id]) => from.has(id as keyof typeof places) && !signals.hidden.includes(id))
-    .map(([id, place]) => ({
-      id,
-      verb: "Raised",
-      inward: true,
-      ...place,
-      target: { to: "place", id },
-    }));
+    .map(([from, place]) => {
+      const id = "id" in place ? place.id : from;
+      return { verb: "Raised", inward: true, ...place, id, target: { to: "place", id } };
+    });
 }
+
+/** What is about the drives `domains` alone, before it is made into notices: one may speak of several. */
+const signalsIn = (signals: NoticeSignals, domains: readonly string[]): NoticeSignals => ({
+  ...signals,
+  agents: heardIn(signals.agents, ({ database }) => database, domains),
+  approvals: heardIn(signals.approvals, ({ database }) => database, domains),
+  proposals: {
+    ...signals.proposals,
+    value: signals.proposals.value && {
+      entries: signals.proposals.value.entries.filter(({ domain }) => domains.includes(domain)),
+    },
+  },
+  sync: syncIn(signals.sync, domains),
+  jobs: jobsIn(signals.jobs, domains),
+  faults: signals.faults.filter(({ domain }) => domains.includes(domain)),
+  drafts: { value: [], failed: null },
+  recordings: [],
+  update: { kind: "idle" },
+  failures: [],
+});
 
 /**
  * `seen` is `null` while what was seen is not known; nothing is then said to be new, and nothing
@@ -107,6 +131,7 @@ export function notificationsVm(
   signals: NoticeSignals,
   seen: Seen | null,
   see: (ids: string[]) => ReturnType<PlaceAct["run"]>,
+  { at = [], settings = null }: { at?: readonly NodeAt[]; settings?: SettingsHere | null } = {},
 ): PlaceVm {
   const notices = noticesOf(signals);
   const fresh = seen === null ? [] : notices.filter((notice) => isFresh(notice, seen));
@@ -122,9 +147,9 @@ export function notificationsVm(
     title: "Notifications",
     icon: "bell",
     cloth: "amber",
-    folders: [],
+    folders: stonesOf(at, []),
     reading: reading(notices.length, fresh.length, seen, signals),
-    face: {
+    face: settings?.face ?? {
       acts: [
         {
           id: "see-all",
@@ -133,6 +158,7 @@ export function notificationsVm(
           off,
           run: () => see(fresh.flatMap(({ covers }) => covers)),
         },
+        ...(settings === null ? [] : [settings.act]),
       ],
       rows: notices.map((notice): PlaceRow => {
         const { id, title, detail, icon, tone, atMs, domain, lead, covers } = notice;
@@ -157,12 +183,21 @@ export function notificationsVm(
       note: unread.length === 0 ? SEEN_NOTE : `${SEEN_NOTE} Not checked now: ${unread.join(", ")}.`,
     },
     ties: [],
+    within(domains) {
+      const vm = notificationsVm(signalsIn(signals, domains), seen, see, { at, settings });
+      return { reading: vm.reading, face: settingsIn(vm.face, domains) };
+    },
   };
 }
 
+const NOWHERE: readonly NodeAt[] = [];
 const NO_FAULTS = [] as const;
 
-export function NotificationsPlace({ kept }: { kept: Kept }) {
+export function NotificationsPlace({
+  kept,
+  at = NOWHERE,
+}: { kept: Kept } & Partial<Pick<NodeSlotProps, "at">>) {
+  const settings = useSettingsHere("notifications");
   const agents = useAgentsRead();
   const approvals = useSignal(approvalsSignal);
   const proposals = useSignal(proposalsSignal);
@@ -188,14 +223,16 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
       failures,
       faults,
     };
-    return notificationsVm({ ...signals, hidden, nowMs: Date.now() }, seen, async (notices) => {
+    const see = async (notices: string[]) => {
       try {
         await kept.change({ kind: "see", notices, atMs: Date.now() });
         return null;
       } catch (raw: unknown) {
         return syncErrorMessage(raw, "keeper could not keep that you have seen it.");
       }
-    });
+    };
+    const now = { ...signals, hidden, nowMs: Date.now() };
+    return notificationsVm(now, seen, see, { at, settings });
   }, [
     agents,
     approvals,
@@ -210,6 +247,8 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
     hidden,
     seen,
     kept,
+    at,
+    settings,
   ]);
   useEffect(() => publishPlace("notifications", vm), [vm]);
   useEffect(() => () => publishPlace("notifications", null), []);

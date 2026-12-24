@@ -3454,6 +3454,7 @@ level 2, is what the viewer always showed.
 
 - **Amended 2026-12-23 by D-78:** what `activity` and `settings` say at each level is made when `graph.level` reads
   them, and no frame says it. Their stones say what is stored on them until their feeds stand there (epic graph-activity).
+  Since D-82 the feed of Activity stands there, under what a person wrote on the node.
 
 ## D-73 — What another program recorded is transcribed by itself, on one Mac of the person's
 
@@ -3817,3 +3818,43 @@ files module, `files.hand_in`, and settles what no server table has room for.
   letting the agent propose the relations as a second proposal; the bytes as plain text beside base64, until an agent
   shows that it needs them.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S5.
+
+## D-82 — What keeper does stands on its nodes, and on each only what is that drive's
+
+graph-modules E05 S1: Activity, Sync, Jobs, Notifications and this device are fills of the modules of those names (D-65), and
+stand on a stone of their own where no drive has the node. How it looks: [river.md](river.md).
+
+- **Activity is a sum and reads nothing twice.** Its line of a module is what that module's place publishes, picked by the id.
+  So the two never disagree, and `tokens` and `logs` will have their lines as soon as they have places. The jobs and this
+  device's figures left it for places of their own, `jobs` and `devices`; the ids there were stay, and so do the pins.
+- **Its flag speaks for what needs the person:** a failed job, then a drive's trouble, then the agents at work, then what runs.
+  What is new is left to Notifications, which has it from the same causes.
+- **A place says itself what it has of some drives** (`PlaceVm.within`). The map asks on the stone of their nodes and draws nothing
+  else there, also when that is every drive on the map, since this device may hold one that is not on it. The others are
+  taken out of what was read before anything is worded, since one row may speak of several drives and a count always does. The
+  features do not learn where a person stands, and the map does not learn what a row means.
+- **What is about no drive is on no drive's node**: a new keeper, a recording, a message to send, push that does not
+  work. A feature's own stone, which `All of …` opens, has everything.
+- **A flag leads to the node only when that says what the flag says.** A flag is for all drives. One that says `1 conflict` and
+  led to a node that says `Up to date`, because the drive of the conflict has no such node, would send the person away.
+- **The strip has a line for each part.** A strip leaves a feature's rows to its own stone, and the modules of Activity are what
+  a person came to its node for. On a drive's node a line leads to the module's node there when that says the same, else to the
+  module's own stone, as a flag does. A strip always says its reading too, where that is these drives' own.
+- **Settings:** for Sync what this device keeps of each drive, for Notifications its switches, for Devices the name. The folder,
+  what is pinned, the release and the name are only said here: the first two are chosen in Files, the name in Settings, where Rust
+  says why one is refused, and for the release keeper has no switch anywhere. **Jobs and Activity have no fill of settings:**
+  Jobs has nothing to set and leads to its section, and Activity has what its parts have.
+- **No part of `graph.level` for this device and for notifications** (D-78). The figures are read by the window's shell and are
+  for that window alone. Notices are worked out in the window from the person's own agents, approvals and drafts besides the
+  drive's jobs and files, which other members of the drive must not hear of; what is the drive's in them, jobs and sync say.
+- **An age, or not known, never a zero.** A figure keeps its age in the flag too. With every drive out of reach Jobs says when it
+  last heard, and with some of them `None running in reach`. Keeper leaves a drive whose jobs it did not open out of its
+  answer, so Jobs compares that with the drives it stands on and says `Not known`. Sync says `Not checked`. A reading that is not
+  known says so as data (`PlaceReading.unknown`), so that Activity does not call the sum of it quiet.
+- **Nothing is written.** A test lets every feed read for an hour and holds that no operation that changes something is called.
+  This device is read only while its line or its stone is in sight.
+- **Refused:** a place for each drive, whose pins would have another id for each; filtering the rows on the map, which cannot
+  take a drive out of a sum; readings on the rows of a folder's own list, a second place for the same words.
+- **Known limits.** The Rust part of sync knows nothing of files in two versions, so an agent hears `in step` where the stone says
+  `1 conflict`; that part is `keeper-files`'.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

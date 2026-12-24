@@ -6,7 +6,8 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { CoreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { type Atlas, sameFolder } from "../atlas";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { type Atlas, driveKey, sameFolder } from "../atlas";
 import type { RiverTick } from "../use-river";
 import type { Live, Pin, PlacesChange, PlacesDoc, PlacesPort, PlaceVm } from "./contract";
 import { NO_DOC, PIN_SLOTS } from "./contract";
@@ -37,6 +38,8 @@ export interface PlacesAsk {
   client: Pick<CoreClient, "call">;
   atlas: Atlas | null;
   tick: RiverTick;
+  /** The drives the person took off the map, by `driveKey`. */
+  hidden: readonly string[];
   here: Here;
   /** What the map itself adds to what the features published; `flags` are the ones it has so far. */
   own(
@@ -62,7 +65,9 @@ export interface Places {
   inFolder: PlaceVm | null;
   /**
    * The one stone all of a feature's folders are, when they are one on this map: folders of several
-   * drives that are the same at every step from the root. `null` when they are not, or none is here.
+   * drives that are the same at every step from the root. `null` when they are not, or none is here, and
+   * when that stone says something else than the feature does: what is new may be a drive's that has no
+   * such folder.
    */
   folderOf(place: PlaceVm): Promise<Located | null>;
   change(change: PlacesChange): Promise<string | null>;
@@ -80,6 +85,13 @@ function areOne([first, ...rest]: readonly GraphRiverNodeVm[]): boolean {
   return true;
 }
 
+/** `place` as it stands on a stone of the drives `domains`; `null` where it knows nothing of them. */
+function placeIn(place: PlaceVm, domains: readonly string[]): PlaceVm | null {
+  if (place.within === undefined) return place;
+  const said = place.within(domains);
+  return said && { ...place, ...said };
+}
+
 /** What to say when keeper would not keep a change. */
 function refusal(error: unknown): string {
   const message =
@@ -90,7 +102,7 @@ function refusal(error: unknown): string {
 }
 
 export function usePlaces(ask: PlacesAsk): Places {
-  const { port, client, atlas, tick, here, own, searchReading } = ask;
+  const { port, client, atlas, tick, hidden, here, own, searchReading } = ask;
   const doc = useLive(port?.doc ?? NO_KEPT);
   const feeds = useLive<readonly PlaceVm[]>(port?.feeds ?? NOTHING);
 
@@ -123,15 +135,22 @@ export function usePlaces(ask: PlacesAsk): Places {
     return { byId: flagsWith(own(feeds, kept, first.flags)).byId, flags: first.flags };
   }, [doc, feeds, links, here, own, searchReading]);
 
-  const inFolder = useMemo(
-    () =>
-      here.place !== null || here.search !== null
-        ? null
-        : ([...byId.values()].find((place) =>
-            place.folders.some((link) => here.links.includes(link)),
-          ) ?? null),
-    [byId, here],
-  );
+  const inFolder = useMemo(() => {
+    if (atlas === null || here.place !== null || here.search !== null) return null;
+    const stands = (link: string) => here.links.includes(link);
+    const place = [...byId.values()].find(({ folders }) => folders.some(stands));
+    if (place === undefined) return null;
+    const its = place.folders.filter(stands);
+    const drives = atlas.drives.filter(
+      (drive) =>
+        !hidden.includes(driveKey(drive)) &&
+        its.some((link) => link.startsWith(nodeLink(drive.domain, ""))),
+    );
+    return placeIn(
+      place,
+      drives.map(({ domain }) => domain),
+    );
+  }, [byId, here, atlas, hidden]);
 
   const change = useCallback(
     async (one: PlacesChange) => {
@@ -154,9 +173,16 @@ export function usePlaces(ask: PlacesAsk): Places {
       const paths = found.map(({ hit }) => [...hit.path.slice(1), hit.node]);
       const [first] = paths;
       if (first === undefined || paths.some((path) => path.length !== first.length)) return null;
-      return first.every((_, at) => areOne(paths.map((path) => path[at]))) ? found[0] : null;
+      if (!first.every((_, at) => areOne(paths.map((path) => path[at])))) return null;
+      // A drive that is off the map says nothing there, so what the flag says of it is not there either.
+      const seen = found.filter(({ drive }) => !hidden.includes(driveKey(drive)));
+      const there = placeIn(
+        place,
+        seen.map(({ drive }) => drive.domain),
+      );
+      return there?.reading.text === place.reading.text ? found[0] : null;
     },
-    [links],
+    [links, hidden],
   );
 
   const slotOf = useCallback(

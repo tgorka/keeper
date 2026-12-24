@@ -22,6 +22,8 @@ export const PLACE_ORDER = [
   "settings",
   "notifications",
   "sync",
+  "jobs",
+  "devices",
   "activity",
   "windows",
 ] as const;

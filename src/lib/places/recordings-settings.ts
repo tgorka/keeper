@@ -14,7 +14,6 @@ import type { PlaceSetting } from "@/components/graph-journey/places/contract";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure } from "@/lib/failure";
 import type { RecordingSettingsVm } from "@/lib/ipc/client";
-import { nodeLink } from "@/lib/links/keeper-link";
 import { useAccountStore } from "@/lib/stores/account";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import {
@@ -52,7 +51,7 @@ import {
   transcriptionStore,
 } from "@/lib/stores/transcription";
 import { driveName } from "./drive-name";
-import { giveSettings, type NodeSettings } from "./module-settings";
+import { configuredBy, giveSettings, type NodeSettings } from "./module-settings";
 import { sentence } from "./recordings";
 import { type RecordingsHere, recordingsHere } from "./recordings-here";
 import { ownLayer, settingLayer, unknownLayer } from "./setting-layer";
@@ -212,15 +211,7 @@ export function recordingSettings(state: RecordingSettingsState): NodeSettings {
       ? "A recording is kept in parts, and a new part begins at this length or size. A change counts from the next recording."
       : null,
     settings: rows,
-    links: state.configuredBy.map(({ domain, server, node, title }) => ({
-      id: `settings:${domain}/${node}`,
-      verb: "Configures",
-      inward: true,
-      title,
-      icon: "gear",
-      drive: { domain, server },
-      target: { to: "node", link: nodeLink(domain, node) },
-    })),
+    links: configuredBy(state.configuredBy),
     note: unread.filter(Boolean).join(" ") || null,
   };
 }
