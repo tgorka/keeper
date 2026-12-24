@@ -44,8 +44,12 @@ import {
   useState,
 } from "react";
 import { safeHref } from "@/components/viewers/html-view";
-import type { LiveFileSession, RawLiveJoinAnswer } from "@/components/viewers/live/live-session";
-import type { LiveEditorBridge, LiveFileState } from "@/components/viewers/live/types";
+import type {
+  LiveEditorBridge,
+  LiveFileSession,
+  LiveFileState,
+  RawLiveJoinAnswer,
+} from "@/components/viewers/live/live-file";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
 import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
 import { WithVersions } from "@/components/viewers/with-versions";
@@ -337,7 +341,7 @@ type CommentsPanelComponent =
 let cachedCommentsPanel: CommentsPanelComponent | null = null;
 type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyActionDialog;
 let cachedActionDialog: ActionDialogComponent | null = null;
-type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-bar").LiveStatusBar;
+type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-file").LiveStatusBar;
 let cachedLiveStatusBar: LiveStatusBarComponent | null = null;
 const logLeafFailure = logFailure("journey.leafViewer");
 
@@ -1058,9 +1062,9 @@ export function LeafViewer({
       // Lazy-load the live bar, session & collab chunks ONLY now that the server answered with a
       // live state (live, read_only, too_large, offline, etc.).
       const [sessionMod, collabMod, barMod] = await Promise.all([
-        import("@/components/viewers/live/live-session"),
-        import("@/components/viewers/live/collab-state"),
-        cachedLiveStatusBar === null ? import("@/components/viewers/live/live-bar") : null,
+        import("@/components/viewers/live/live-file"),
+        import("@/components/viewers/live/live-file"),
+        cachedLiveStatusBar === null ? import("@/components/viewers/live/live-file") : null,
       ]);
       if (cancelled) return;
       if (barMod !== null) {
