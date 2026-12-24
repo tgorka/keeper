@@ -67,6 +67,9 @@ pub const DOCUMENT: &str = "document";
 /// What a refusal names when the connection's own name is at fault.
 pub const NAME: &str = "name";
 
+/// The drive a connection's target is in, where a domain has several.
+pub const MAIN_DRIVE: &str = "main";
+
 /// Shapes of a credential beside the settings contract's
 /// ([`crate::credential::PATTERNS`]): those of the providers and of the place
 /// the secrets are kept in. Every pattern reads the same in ECMAScript.
@@ -208,6 +211,25 @@ pub fn key_of(name: &str) -> String {
 #[must_use]
 pub fn name_of(key: &str) -> Option<&str> {
     key.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)
+}
+
+/// The drive of a domain that its connections' targets are in: the only one of
+/// `drives`, which leave out the log's, or [`MAIN_DRIVE`] of several.
+#[must_use]
+pub fn drive_of<'a>(drives: &[&'a str]) -> Option<&'a str> {
+    match drives {
+        [only] => Some(only),
+        several => several.iter().find(|name| **name == MAIN_DRIVE).copied(),
+    }
+}
+
+/// Every shape a credential has, as patterns that read the same in ECMAScript:
+/// a window goes by them before it sends what a person typed.
+pub fn shapes() -> impl Iterator<Item = &'static str> {
+    crate::credential::PATTERNS
+        .iter()
+        .chain(PATTERNS)
+        .map(|&(_, pattern)| pattern)
 }
 
 /// Whether `text` names a connection or a runner: `[a-z][a-z0-9-]{0,31}`.
@@ -559,8 +581,43 @@ fn include(doc: &Table, provider: Provider) -> Result<Vec<String>, Refused> {
         .collect()
 }
 
-fn is_credential(text: &str) -> bool {
+/// Whether something in `text` has the shape of a credential ([`shapes`]).
+#[must_use]
+pub fn is_credential(text: &str) -> bool {
     credential_shaped(text).is_some() || COMPILED.iter().any(|shape| shape.is_match(text))
+}
+
+/// Words in a key's name that say a secret stands under it.
+const SECRET_WORDS: [&str; 5] = ["secret", "token", "password", "credential", "key"];
+
+/// Whether the text of a document, one that was refused too, can be shown as it
+/// stands: nothing in it has the shape of a credential, and what a key calls a
+/// secret is a reference to one. In a text that is no TOML at all such a key
+/// alone is reason enough.
+#[must_use]
+pub fn may_show(text: &str) -> bool {
+    fn plain_secret(table: &Table) -> bool {
+        table.iter().any(|(key, value)| {
+            let named = names_a_secret(key);
+            match value {
+                Value::Table(table) => named || plain_secret(table),
+                Value::String(text) => named && !is_reference(text),
+                _ => named,
+            }
+        })
+    }
+    if is_credential(text) || crate::home::too_deep(text) {
+        return false;
+    }
+    match toml::from_str::<Table>(text) {
+        Ok(table) => !plain_secret(&table),
+        Err(_) => !names_a_secret(text),
+    }
+}
+
+fn names_a_secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SECRET_WORDS.iter().any(|word| key.contains(word))
 }
 
 /// Whether any text in `value` has the shape of a credential.

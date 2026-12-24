@@ -51,6 +51,13 @@ export const DEVICES_SIGN = {
   within: () => null,
 } as const satisfies PlaceSign;
 
+export const TOKENS_SIGN = {
+  id: "tokens",
+  title: "Tokens",
+  icon: "agent",
+  cloth: "green",
+} as const satisfies PlaceSign;
+
 export const CALENDAR_SIGN = {
   id: "calendar",
   title: "Calendar",
@@ -150,7 +157,7 @@ export function laterSettings<P extends object = object>(
 }
 
 /** Code that comes later, and who is told while it is not there; `null` as it goes with the map. */
-function laterCode<P extends object>(
+export function laterCode<P extends object>(
   id: string,
   load: () => Promise<{ default: ComponentType<P> }>,
   say: (now: "loading" | "failed" | null, again: () => null) => void,

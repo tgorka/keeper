@@ -14,6 +14,7 @@ import { ACCOUNT_SECTION_TITLE } from "@/components/settings/account-section";
 import { AGENT_INSTANCES_TITLE } from "@/components/settings/agent-instances-section";
 import { AGENTS_SERVER_TITLE } from "@/components/settings/agents-server-section";
 import { CONFIG_SOURCE_TITLE } from "@/components/settings/config-source-section";
+import { CONNECTIONS_TITLE } from "@/components/settings/connections-section";
 import { DEFAULT_AGENT_TITLE } from "@/components/settings/default-agent-section";
 import { DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
 import { JOBS_TITLE } from "@/components/settings/jobs-section";
@@ -91,7 +92,7 @@ describe("what Settings says", () => {
       "Advanced",
     ]);
     const sync = place.face.rows[4];
-    expect(sync.detail).toBe("Drives, Jobs");
+    expect(sync.detail).toBe("Drives, Connections, Jobs");
     if (sync.target?.to === "elsewhere") sync.target.run();
     expect(does.section).toHaveBeenCalledWith("sync");
     // One section that says no more than its category does is not said twice.
@@ -165,6 +166,7 @@ describe("what Settings says", () => {
       "notes-search": NOTES_SEARCH_SETTINGS_TITLE,
       search: LEFT_OUT_TITLE,
       "model-providers": MODEL_PROVIDERS_SECTION_TITLE,
+      connections: CONNECTIONS_TITLE,
       jobs: JOBS_TITLE,
       storage: ARCHIVE_STORAGE_TITLE,
       "config-sources": CONFIG_SOURCE_TITLE,

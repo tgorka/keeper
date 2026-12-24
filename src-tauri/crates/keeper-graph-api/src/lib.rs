@@ -48,7 +48,7 @@ pub use river_vm::{
     node_link, GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphRiverBankVm,
     GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
     GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
-    GraphStoneViewVm, GraphViewNodeVm, RiverLimits, RIVER_LIMITS,
+    GraphStoneViewVm, GraphViewNodeVm, GraphWriter, RiverLimits, RIVER_LIMITS,
 };
 pub use search_vm::*;
 pub use texts_vm::{

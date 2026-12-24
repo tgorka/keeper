@@ -23,7 +23,7 @@ use keeper_core::hq::approvals::{self, Refusals};
 use keeper_core::hq::sessions::{self, AgentSessionRef};
 use keeper_core::hq::settings::{AgentSettingsChange, AgentSettingsPick};
 use keeper_core::hq::timeline::{self, AgentMessageVm, AgentSessionViewVm, Opened, SessionRow};
-use keeper_core::hq::{drives, members, mention, Hq};
+use keeper_core::hq::{drives, members, mention, usage, Hq};
 use keeper_runtime_api::{
     Bindings, BoxStream, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read,
     Reply, Write,
@@ -34,8 +34,8 @@ use keeper_sessions_api::{
     DriveAnswer, DrivesAnswer, FollowEvent, FollowInput, ListAnswer, ListInput, MemberAnswer,
     MembersAnswer, MentionAnswer, MentionInput, MentionRow, MessageAnswer, NewAnswer, NewInput,
     ReadAnswer, ReadInput, RenameInput, SendAnswer, SendInput, SessionAnswer, SessionInput,
-    SettingsAnswer, SettingsChange, SettingsInput, DEFAULT_PAGE, MAX_PAGE, MAX_SEND_BYTES,
-    MAX_TITLE_CHARS, MODULE,
+    SettingsAnswer, SettingsChange, SettingsInput, UsageAnswer, UsageInput, UsageSpan, UsageSum,
+    UsageTokens, DEFAULT_PAGE, MAX_PAGE, MAX_SEND_BYTES, MAX_TITLE_CHARS, MAX_USAGE_DAYS, MODULE,
 };
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -169,6 +169,44 @@ fn message(vm: &AgentMessageVm) -> MessageAnswer {
         author_name: vm.author_name.clone(),
         at_ms: vm.created_at_ms,
         body: vm.body.clone(),
+    }
+}
+
+/// Why the tokens of a domain are not known yet.
+pub(crate) const NOT_HERE: &str = "the conversations with agents are not on this device yet";
+
+fn used(read: usage::Usage) -> UsageAnswer {
+    let tokens = |of: usage::Tokens, words: usage::Words| UsageTokens {
+        prompt_tokens: of.prompt,
+        completion_tokens: of.completion,
+        said: words.said,
+        total: words.total,
+    };
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let span = |of: &usage::Span| UsageSpan {
+        tokens: tokens(of.tokens, read.words(of)),
+        unrecorded: count(of.unrecorded),
+        missing: count(of.missing),
+    };
+    let sums = read.sums.iter().map(|sum| {
+        let (today, days) = read.words_of_sum(sum);
+        UsageSum {
+            agent: sum.agent.clone(),
+            agent_name: sum.agent_name.clone(),
+            model: sum.model.clone(),
+            today: tokens(sum.today, today),
+            days: tokens(sum.days, days),
+        }
+    });
+    UsageAnswer {
+        brief: read.brief(),
+        today: span(&read.today),
+        days: span(&read.days),
+        sums: sums.collect(),
+        date: read.date,
+        from: read.from,
+        held_from: read.held_from,
+        connected: read.connected,
     }
 }
 
@@ -437,6 +475,23 @@ impl Sessions {
                 })
                 .collect(),
         })
+    }
+
+    /// What the domain's agents used, summed anew at each call from its
+    /// replica alone; `usage` judges what is an answer.
+    fn usage(&self, input: &UsageInput) -> Result<UsageAnswer, OpError> {
+        if !(1..=MAX_USAGE_DAYS).contains(&input.days) {
+            return Err(OpError::invalid_argument(
+                "/days",
+                format!("a sum is of 1 to {MAX_USAGE_DAYS} days"),
+            ));
+        }
+        let source = source_of!(self.hq, self.server, &input.target)?;
+        let read = usage::read(&source, input.days).map_err(|why| match why {
+            usage::Unread::NotHere => unavailable("not_here", NOT_HERE),
+            usage::Unread::Replica(error) => unavailable("replica_unreadable", error),
+        })?;
+        Ok(used(read))
     }
 
     fn mention_preview(&self, input: &MentionInput) -> Result<MentionAnswer, OpError> {
@@ -770,6 +825,7 @@ impl Module for SessionsModule {
             m,
             Sessions::mention_preview,
         );
+        bind_read(bindings, "sessions.usage", m, Sessions::usage);
         bind_write(bindings, "sessions.rename", m, Sessions::rename);
         bind_write(bindings, "sessions.archive", m, Sessions::archive);
         bind_write(bindings, "sessions.settings", m, Sessions::settings);

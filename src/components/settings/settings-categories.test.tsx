@@ -117,7 +117,7 @@ describe("SettingsCategories rail", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Sync & drives" }));
-    expect(visibleSections()).toEqual(["sync", "jobs"]);
+    expect(visibleSections()).toEqual(["sync", "connections", "jobs"]);
     expect(screen.getByRole("button", { name: "Sync & drives" })).toHaveAttribute(
       "aria-current",
       "page",
@@ -149,7 +149,7 @@ describe("SettingsCategories deep links", () => {
   it("lands a named section's category at once, and is read only once", () => {
     settingsUiStore.getState().revealSection("jobs");
     render(<SettingsCategories layout="drill" sections={everySection()} />);
-    expect(visibleSections()).toEqual(["sync", "jobs"]);
+    expect(visibleSections()).toEqual(["sync", "connections", "jobs"]);
     expect(settingsUiStore.getState().reveal).toBeNull();
   });
 

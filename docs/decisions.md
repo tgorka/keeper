@@ -4049,3 +4049,127 @@ this one stay as D-82 has them. How it looks: [river.md](river.md).
   set, and so does the stone; Settings says the same then.
 - **Refused:** going by the kind of a drive alone; removing a device from the stone, which stays in Settings.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner.
+
+## D-87 — Tokens are summed from what answers recorded, and what is missing stands beside the sum
+
+graph-modules E05 S4: the stone `tokens` says what the person's agents used, by agent and model, for today and for seven days.
+`sessions.usage` answers it for 1 to 31 days.
+
+- **It sums what is recorded and nothing else.** An answer carries its usage (`messages.metadata`), which its runtime made of all
+  the turn's calls of a model. keeper counts no text itself, and says no money, for it knows no prices. How full a conversation
+  is stays a figure of its own (`hq/context.rs`).
+- **An answer without a figure is counted, and is no zero.** So is one whose metadata does not read, and one with half of its
+  figure, since the sum would say that the other half is none. A question to the person is no answer; nor is the beginning of an
+  answer that has ended since.
+- **The sum says how far it can see.** A device holds the newest month of each conversation and the one that is now, and of an
+  archived one nothing. So beside the oldest month it follows it says how many conversations of these days are not wholly
+  here, and that it is not connected. Where nothing is counted and something may be missing, today is `not known`.
+- **What it cannot see:** an answer moves nothing of its conversation, so that there was one is known by the person's last message and by
+  how far they read. One that nobody read, long after the question and in a conversation archived since, is told by nothing.
+- **A day begins at midnight on this device.** The months of the conversations are UTC's, so the first hours of a month may lie
+  in the one before.
+- **Only in the person's own drive.** What they used is for no other member of a drive of several people. The node of such a drive
+  is a plain folder, `graph.level` names no tokens there, and the feature's own stone says that these are not counted. Whose a
+  drive is comes from the kind of its domain; where that is not known, there are no figures.
+- **One reading, two ways to it.** `keeper_core::hq::usage` reads the domain's replica at each question, and stores nothing. The
+  stone shows the answer of `sessions.usage`, `graph.level` a part made of the same (D-78), and Rust words the figures for both.
+- **A part may not be there at all** (`LiveReads::stands_in`): that is neither `none` nor `not known here`. What is one person's
+  alone uses it, and logs will.
+- **`keeper-cli` follows no conversation.** Its part says so in a person's own domain, and no sum of nothing.
+- **Old sums keep their age**, before their words: what they call today may have been yesterday.
+- **T3 Code's tokens are not read**, and the stone and the level say so while the companion is on. Its lists and transcripts hold no
+  figure; what it answers about tokens is not known yet.
+- **The sums stand on the node itself.** Nothing else is in that folder, so its strip lists them as it lists the parts of
+  Activity, and each leads to the stone that has them all.
+- **Refused:** a table of sums kept beside the replica, which would be a store that can be wrong; two drives as one sum, which no
+  drive would have used; and an estimate for what recorded nothing.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner. Open: where the company's figures
+  belong.
+
+## D-88 — A person connects a source as a form, and Sync names the runner that did not come
+
+graph-modules E11 S5: the documents and the runs of D-56 as a person sees them, in Settings and under Sync on the map. How
+it looks: [connections.md](connections.md#in-keeper).
+
+- **One view model joins documents and jobs**, `keeper-settings::connections`, with `due` and `late` by the contract's
+  own functions; the runner's commands read a run by the same ones. It is a stream of its own, sent when a row changes
+  and when a run becomes due or late with no row that says so. So the window reads no clock: a time is written out as a
+  moment, `late since 23 Dec, 11:00`, never as an age.
+- **The form writes the whole document**, and only over the one it began with. Where that was changed or taken away
+  meanwhile, nothing is written and the person is told. What this keeper cannot read has no form.
+- **Read-only is learnt from the server.** The contract tells no device a person's role, so keeper cannot know beforehand
+  who is no owner. The form is open until the server refused a change with `config.writer_refused`; from then on the list
+  is read-only with that reason, kept with the replica, and the person may try again. The next change that is taken opens
+  it. A role in the domain's entry of `GET /databases` would say it at once: that is a change of the contract.
+- **A token stops in the window.** The shapes of a credential come from Rust with the view model, so there is one list of
+  them. A text one of them fits is not put in its field, and a secret that is no `op://` reference is not sent. Rust and
+  the server refuse both again. A document that does not read is shown without its text where that has such a shape, or
+  something under a key that says it is a secret.
+- **What a run found stands until another one looked**, though a run failed after it: a conflict is not settled by a
+  runner that is signed out.
+- **Nobody is late from out of reach.** A device that does not hear the drive cannot tell a runner that is away from a
+  link that is down, and a run it last heard of as running is said so.
+- **Late says that the runner has not started it**, not that the machine is gone: a runner does one run at a time, and one
+  named a minute ago finds what its forerunner left.
+- **What the rows do not reach is not claimed.** A device holds the jobs of this month and the one before. That a
+  connection never ran is said only of a document younger than those, and a run is late since then at the earliest.
+- **Sync now is one job.** It is refused while a run is open or on its way, also while the drive's other runs are not on
+  this device. One asked for without a link goes out with it, with no window open. It goes through the queue every reader of
+  a domain's jobs here shares, whose file is now read and written under one lock for all of them, which is let go while a
+  command is sent: two readers could write over each other's command before.
+- **A page of jobs is asked for once** for as long as a replica is open. A stream that asked at each reading would start a
+  round in every drive with every change, and would wake itself where the server refuses a page.
+- **The rows are a chunk of their own**, loaded once the map has drawn, and so is the section of Settings. A connection's
+  row always has its drive's mark, and says the drive's name too where several follow something: the map draws no mark for a
+  drive that is not on it.
+- **The flag of Sync speaks for them too**: a late runner, a failed run, conflicts, then a run under way. What a drive
+  itself needs the person for comes first.
+- **A `node:` job that is listed waits for its node** and is no longer said to wait for node placement: a domain without
+  it refuses the job.
+- **Left for later:** the choice between two versions (E12 S4), whose place is the row of a conflict; an operation for
+  agents, which none may use to change what a drive follows; and what an agent hears of connections in `graph.level`.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-89 — An address leaves keeper through Rust, after a question, and a path is shown and never opened
+
+graph-modules E07 S2: a repository, a folder, a bucket and a database open from their nodes (D-83 left them with `Copy`).
+How a kind joins: [river.md](river.md), *What stands for something outside keeper*.
+
+- **One pure function says what may leave** (`keeper_core::platform::open_source`), by the node's kind and the address's
+  own scheme, both named in a list: `s3` for a bucket, `sftp` for a server's folder, `postgres` and `postgresql` for a
+  database. What is not named, and what the contract's grammar would refuse today, is copied by the person and opened by
+  nobody. The page only offers the press; one table of cases holds both to the same answer.
+- **The page names a node, never an address.** The command `source_open` reads the address, its kind and who wrote it from
+  this device's copy of the graph. So no window can have keeper open a text of its own, and a yes counts for the address
+  the person saw. No operation of the catalogue opens anything. The rights of a webview are as they were.
+- **A path is shown in the file manager.** No file is opened, so none runs; a folder is only shown as well, since an
+  application of macOS is a folder and would start. The disk is asked for a path once the person said yes: a look at one
+  may mount a folder of another computer.
+- **The program is the one that says it takes the scheme.** On Linux keeper asks GIO for it and starts nothing where there
+  is none. `xdg-open` would give such an address to the browser, and nobody would hear that no program took it. On macOS
+  `/usr/bin/open` does it and says by a number when there is none. The address is one argument, byte by byte.
+- **A repository's web page needs no question**, as no web link in keeper does. It opens without the `.git` at its end.
+- **Who wrote it** is told by `graph.view_node` (`written_by` of the locator) and not by a frame: only an opened card
+  asks. It is read from the events of this device's own copy. An address is the person's own when every event that gave
+  the node this address was theirs, direct and by their own hand. One by anybody else makes it that one's, also where the
+  person put the address back later. While the history is still on its way nobody is named. A proposal is its proposer's,
+  whoever approved it, and the person's own proposal is a program's: only what may not write for them proposes for them.
+  What cannot be told is unknown and is asked about.
+- **`Always on this computer` is for one scheme and for what the person wrote**, and the card says so once it is ticked,
+  with `Ask me again` beside it. It is kept as `sources.allowed_schemes`, of the travel class **`never`**. The story said
+  `this_device`; but such a setting stands in a file of the account's repository, comes back from it, and may be taken
+  over by a new device, so somebody else could allow a scheme there.
+- **A sign-in is said and never named.** `needs_sign_in` says that there is one, and the reference stands in no answer of
+  `graph.view_node`; the property `$locator` shows `true` in its place. keeper reads no store of secrets for it.
+- **For `program` (E07 S5)** there are the same question, the same setting and the same command. It takes a line in `way`,
+  one in `RESOLVERS` and its own grammar. Until then it is copied.
+- **Refused:** a question by the system's own dialog, which shows no address of 4,096 signs whole; deciding in the page,
+  which shows what others wrote; `ssh`, which would start a terminal's session; turning `host:/srv/a` into an `sftp`
+  address, since what the person agreed to is what is written.
+- **Known limits.** The question stands in keeper's own page, so a page that was taken over could answer it itself; it
+  would still open nothing but an address of a node on this device, by the schemes named here. A program that the person
+  lets write as themselves (`wire.writes` is `apply`) is told apart from them by nothing, here as anywhere. On Linux an
+  `sftp` address goes to a program that says it takes `sftp`; a file manager that could show it and does not say so is not
+  asked. A phone opens none of these.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled
+  by CI's macOS job alone.

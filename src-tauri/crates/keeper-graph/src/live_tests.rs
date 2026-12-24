@@ -182,3 +182,40 @@ fn a_name_never_begins_a_line_of_its_own() {
     let [_, overview, _] = texts(&live, "jobs");
     assert_eq!(overview, "Jobs is busy.\n- a Jobs: all is well");
 }
+
+/// Is only in the drive of one person.
+struct Own;
+
+impl LiveReads for Own {
+    fn stands_in(&self, _: &str, domain: &str) -> bool {
+        domain == "own"
+    }
+
+    fn now(&self, _: &str, domain: &str) -> Result<LiveSaid, String> {
+        assert_eq!(domain, "own", "nothing of it is read for another drive");
+        Ok(LiveSaid {
+            brief: "5 tokens today".to_owned(),
+            ..LiveSaid::default()
+        })
+    }
+}
+
+/// D-87: what is a person's alone is in a drive of several people neither known nor not known.
+#[test]
+fn a_part_is_named_only_in_a_drive_that_has_it() {
+    let tokens = LivePart {
+        module: "tokens",
+        title: "Tokens",
+        reads: Arc::new(Own),
+    };
+    let live = activity(vec![part("sync", "Sync", "in step", &[]), tokens]);
+    let harbour = texts(&live, ACTIVITY);
+    assert_eq!(harbour[0], "What keeper does here now: sync, in step.");
+    assert!(!harbour.concat().contains("okens"), "{harbour:?}");
+    assert_eq!(
+        told(&live, OF, "tokens", 0),
+        None,
+        "a node of it is any folder there"
+    );
+    assert!(told(&live, (OF.0, "own"), "tokens", 0).is_some());
+}

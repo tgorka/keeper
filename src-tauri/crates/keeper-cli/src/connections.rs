@@ -43,9 +43,9 @@ use keeper_jobs::{Jobs, JobsError, Outcome, SubmitRequest, NODES_VARIABLE, PAGE_
 use keeper_jobs_api::command::{Descriptor, JobInput};
 use keeper_jobs_api::model::{AttemptId, Job, JobClaim, JobState, RunsOn};
 use keeper_ports::{LinkState, ReplicaError, Source, WindowBase};
+use keeper_settings::connections::{runs_of, Run};
 use keeper_settings_api::connections::{
-    self as contract, Document, OpenRun, Refused, Runs, CAPABILITY, FAILURES, JOB_KIND, LEASE_MS,
-    MAX_ATTEMPTS,
+    self as contract, Document, Refused, CAPABILITY, FAILURES, JOB_KIND, LEASE_MS, MAX_ATTEMPTS,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -65,8 +65,6 @@ const FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const SOURCE_AWAY: &str = "connection.sync.source_unavailable";
 /// How long it is let rest after its first attempt; twice that after its second.
 const RETRY_PAUSE_MS: u64 = 5 * 60 * 1_000;
-/// The drive a connection's target is in, where a domain has several.
-const MAIN_DRIVE: &str = "main";
 
 /// `connections`' arguments; those of the domain before or after the verb.
 #[derive(clap::Args)]
@@ -450,75 +448,6 @@ fn read_result(file: &Path) -> Result<Map<String, Value>, Value> {
     Ok(result)
 }
 
-/// One run, from its job.
-struct Run {
-    job: Job,
-    claim: Option<JobClaim>,
-    connection: String,
-    runner: String,
-}
-
-impl Run {
-    fn of(job: Job, claim: Option<JobClaim>) -> Option<Self> {
-        if job.kind != JOB_KIND {
-            return None;
-        }
-        let params = job.input.as_ref()?.get("params")?;
-        let word = |key: &str| Some(params.get(key)?.as_str()?.to_owned());
-        Some(Self {
-            connection: word("connection")?,
-            runner: word("runner")?,
-            job,
-            claim,
-        })
-    }
-
-    /// Whether an attempt may still be at it, by the clock of this machine.
-    /// The server judges by its own.
-    fn is_held(&self, now_ms: u64) -> bool {
-        self.job.state == JobState::Claimed
-            && self
-                .claim
-                .as_ref()
-                .is_some_and(|claim| !keeper_jobs_api::transition::lapsed(claim, now_ms))
-    }
-
-    /// Whether it still counts as `document`'s run: one placed with a machine
-    /// that is no longer the connection's runner is nobody's to take, and is
-    /// waited for only while that machine is at it.
-    fn is_open_for(&self, document: &Document, now_ms: u64) -> bool {
-        !self.job.state.is_terminal() && (self.runner == document.runner || self.is_held(now_ms))
-    }
-}
-
-/// What the runs of the connection `name` come to.
-fn runs_of(runs: &[Run], name: &str, document: &Document, now_ms: u64) -> Runs {
-    let own = || runs.iter().filter(|run| run.connection == name);
-    Runs {
-        last_ended_ms: own().filter_map(|run| run.job.ended_at_ms).max(),
-        open: own()
-            .filter(|run| run.is_open_for(document, now_ms))
-            .map(|run| {
-                if run.is_held(now_ms) {
-                    OpenRun::Running
-                } else {
-                    OpenRun::Waiting {
-                        since_ms: run.job.submitted_at_ms,
-                    }
-                }
-            })
-            // One that is under way speaks for the connection.
-            .max_by_key(|open| (*open == OpenRun::Running, std::cmp::Reverse(since(open)))),
-    }
-}
-
-fn since(open: &OpenRun) -> u64 {
-    match open {
-        OpenRun::Waiting { since_ms } => *since_ms,
-        OpenRun::Running => 0,
-    }
-}
-
 /// The job id of the run after `last` on the document's runner: the same for
 /// everybody who sees the same last run, so one run is started however many ask. Without a last run
 /// it is this document's first one of the month.
@@ -893,10 +822,8 @@ impl Domain {
             .map(|drive| drive.name)
             .filter(|name| name != keeper_files_api::RESERVED_DRIVE)
             .collect();
-        let drive = match drives.as_slice() {
-            [only] => Some(only.clone()),
-            several => several.iter().find(|name| *name == MAIN_DRIVE).cloned(),
-        };
+        let names: Vec<&str> = drives.iter().map(String::as_str).collect();
+        let drive = contract::drive_of(&names).map(str::to_owned);
         if let Some(drive) = &drive {
             files::arrived(&self.source, &files, drive, self.left()).map_err(files_answer)?;
         }

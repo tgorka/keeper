@@ -24,6 +24,7 @@ export const PLACE_ORDER = [
   "sync",
   "jobs",
   "devices",
+  "tokens",
   "activity",
   "windows",
 ] as const;

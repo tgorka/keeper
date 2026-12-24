@@ -8,6 +8,8 @@
 //!   `keeper_core::hq::timeline::view`, never `Hq::session_view`, so it moves
 //!   no read point and writes nothing (CR-1); `sessions.send` writes as the
 //!   person through `Hq::send` (MA/OQ-8).
+//! - [`tokens::part`]: what the agents of the person's own domain used, as
+//!   `graph.level` tells it (D-87), from the reading `sessions.usage` answers.
 //! - [`notes::NotesModule`]: the notes of the vaults the person ticks, over
 //!   the [`notes::NotesVaults`] port the shell implements (AD-56), with the
 //!   one search scan the notes view shares ([`notes::scan`]).
@@ -21,6 +23,7 @@ mod notes_read;
 mod notes_write;
 pub mod sessions;
 mod stream;
+pub mod tokens;
 pub mod vault_fs;
 
 use keeper_runtime_api::{ErrorCode, OpError};

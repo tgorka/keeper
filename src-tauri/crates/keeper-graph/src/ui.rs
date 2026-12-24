@@ -1409,7 +1409,11 @@ fn display(value: &Value) -> (String, GraphValueKind) {
 }
 
 fn property_vm(key: &str, value: &Value, pending: Option<&str>) -> GraphPropertyVm {
-    let (display, value_kind) = display(value);
+    let (display, value_kind) = if key == crate::protocol::locator::MEMBER {
+        display(&source_edits::shown(value))
+    } else {
+        display(value)
+    };
     let kept = if key == crate::protocol::locator::MEMBER && source_edits::outside_kind(value) {
         Some("Names what this node stands for outside keeper.")
     } else {
