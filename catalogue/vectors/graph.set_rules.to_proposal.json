@@ -1,0 +1,113 @@
+{
+  "about": "graph-modules E06 S5 (D-92): committed vectors of keeper-graph-api's rules_to_proposal for graph.set_rules, the rules of a place as the edit graph.propose plans; the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "rules-of-a-place",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002",
+        "rules": "Write in English.\nCite your sources."
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "set_rules",
+          "node_id": "01JF0000000000000000000002",
+          "rules": "Write in English.\nCite your sources.",
+          "before": null
+        }
+      }
+    },
+    {
+      "id": "rules-changed-since-they-were-read",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002",
+        "rules": "Write in English.\nCite your sources.",
+        "before": "Write in Polish."
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "set_rules",
+          "node_id": "01JF0000000000000000000002",
+          "rules": "Write in English.\nCite your sources.",
+          "before": "Write in Polish."
+        }
+      }
+    },
+    {
+      "id": "rules-taken-away",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002",
+        "rules": ""
+      },
+      "expect": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "edit": {
+          "kind": "set_rules",
+          "node_id": "01JF0000000000000000000002",
+          "rules": "",
+          "before": null
+        }
+      }
+    },
+    {
+      "id": "no-rules-refused",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002"
+      },
+      "expect": {
+        "invalid_argument": ""
+      }
+    },
+    {
+      "id": "an-unknown-member-refused",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002",
+        "rules": "Write in English.\nCite your sources.",
+        "title": "Mine"
+      },
+      "expect": {
+        "invalid_argument": ""
+      }
+    },
+    {
+      "id": "no-target-refused",
+      "input": {
+        "node": "01JF0000000000000000000002",
+        "rules": "Write in English.\nCite your sources."
+      },
+      "expect": {
+        "invalid_argument": ""
+      }
+    }
+  ]
+}

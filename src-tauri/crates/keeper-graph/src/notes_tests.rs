@@ -16,14 +16,14 @@ use crate::river_tests::{id, open, target, upsert, Seed, DB, SERVER};
 use crate::ui::entry_edits::tests::{ops, reads, seeded, E, NEW, NEW_MAIL, NOTES, PLAN};
 use crate::ui::UNCHANGED;
 
-struct Drive {
+pub(crate) struct Drive {
     _dir: tempfile::TempDir,
-    replica: Arc<SyncularReplica>,
-    server: Arc<GraphServer>,
-    d: keeper_runtime::LocalDispatcher,
+    pub(crate) replica: Arc<SyncularReplica>,
+    pub(crate) server: Arc<GraphServer>,
+    pub(crate) d: keeper_runtime::LocalDispatcher,
 }
 
-fn drive() -> Drive {
+pub(crate) fn drive() -> Drive {
     let dir = tempdir().expect("dir");
     let replica = open(dir.path());
     seeded(&replica);
@@ -92,7 +92,7 @@ impl Drive {
         found.expect("the note")
     }
 
-    async fn edit(&self, edit: Value) -> GraphEditAnswerVm {
+    pub(crate) async fn edit(&self, edit: Value) -> GraphEditAnswerVm {
         let input = json!({"target": target(), "edit": edit});
         let answer = self.d.call("graph.edit", input).await.expect("an answer");
         serde_json::from_value(answer).expect("an answer's shape")

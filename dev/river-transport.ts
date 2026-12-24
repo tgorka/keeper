@@ -1,7 +1,7 @@
 /**
  * A `CoreTransport` over the river fixture (journey E02 S3): the operations the River view calls —
  * `app.domains`, `graph.river`, `graph.view_node`, `graph.find`, `graph.search`, `graph.cypher`,
- * `graph.vocabulary`, `graph.edit` and the `graph.watch` stream — answered from `dev/river-fixture.ts`, so the journey's tests run the real
+ * `graph.vocabulary`, `graph.edit`, a place's rules and the `graph.watch` stream — answered from `dev/river-fixture.ts`, so the journey's tests run the real
  * `createCoreClient` over it and the browser rig (`dev/mock-shell.ts`) serves the same drive.
  *
  * `door` is the door `graph.edit` arrives through: `local` keeps an edit in this device's queue,
@@ -18,7 +18,9 @@ import {
   type GraphEditInput,
   type GraphFindInput,
   type GraphRiverInput,
+  type GraphRulesInput,
   type GraphSearchInput,
+  type GraphSetRulesInput,
   type ViewNode,
   type Vocabulary,
 } from "@/lib/core/gen/operations";
@@ -35,6 +37,8 @@ import {
   riverEditsWaiting,
   riverFrame,
   riverRevision,
+  rulesOf,
+  setRules,
   viewNode,
 } from "./river-fixture";
 import { type SearchFixture, searchNodes } from "./river-search-fixture";
@@ -124,6 +128,10 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
         return runCypher(input as Cypher);
       case "graph.vocabulary":
         return readVocabulary(input as Vocabulary);
+      case "graph.rules":
+        return rulesOf(input as GraphRulesInput);
+      case "graph.set_rules":
+        return setRules(input as GraphSetRulesInput, door, options.proposal);
       case "graph.edit": {
         const out = editNode(input as GraphEditInput, door, options.proposal);
         if (options.acceptAfterMs !== undefined && riverEditsWaiting()) {

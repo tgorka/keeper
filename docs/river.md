@@ -58,6 +58,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   on the other's, its file stays in its folder, and what the file says of its own tags may still name the old topic. A page
   in several topics leaves the one you choose. The line above the map takes either act back with `Undo`, offline too. Where
   neither can be done, in a drive whose graph has a profile older than version 3 for one, it is off, with the reason.
+- **Rules for agents…** in a stone's menu, and `Rules` in the inspector, hold what you tell every agent that works in that
+  place or below it: one text of at most 8,000 characters, which you write, change or empty. The root has rules too, and
+  they hold everywhere in its drive; a stone of several drives asks whose are meant. Where the folder has an `AGENTS.md`,
+  one press copies its text into the field; the file stays, and nothing is a rule before you press Save. The line above
+  the map takes each of it back with `Undo`. What an agent wants to write there waits for you in Settings as a proposal.
+  Agents get the rules through the [context door](#a-places-rules), of your personal drive alone: in a drive of several
+  people they are kept and shown, and no agent follows them yet.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **What you make waits in the inbox.** In a drive with an `inbox`, a new note and files you add from the map go to
@@ -245,6 +252,33 @@ itself never asks for a module's fill. What stands for something outside keeper 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### A place's rules
+
+The rules of a place ([D-92](decisions.md)) are one `Guidance` node, scoped to it by one `guidance_scope` edge, its text in
+one content. That node is the place's **own** while it is scoped to nothing else. `keeper-graph/src/rules.rs` is the one
+place that knows this. To read them:
+
+| Who reads | How | What it gets |
+| --- | --- | --- |
+| the map, an export, any program | `graph.rules` with the place's node | `written`, the place's own, with its title and all its text; `others`, the titles of further rules that hold there; `file`, the `AGENTS.md` of its folder |
+| Rust beside the graph's rows | `ui::rules::read` over a `Graph` and an `Overlay` | the same |
+| an agent that is to follow them | the context door, `keeper-cli mcp --context` | `rules`, beside the node or the text it asked for |
+
+- `written` is absent where nobody wrote any and where they were taken away: the node is archived then and keeps its text and
+  its edge, so that the same node comes back. An export takes what `written` says and nothing of an archived node.
+- `graph.rules` answers one place and none above it. Whoever wants all that hold somewhere asks for each place on the way up.
+- `graph.set_rules` writes them whole, blank to take them away. Give `before`, what they said when you read them: rules that
+  somebody changed meanwhile are not written over then.
+- What `graph.rules` answers is data, like every answer of the socket. Only the context door hands rules on as instructions,
+  and only those the server sent it as rules.
+
+The door puts those of the root first and those of the nearest place last, by the longest way up, so a place always stands
+after the places it lies in; a rule that holds by two ways is there once. A page lies in the collections that hold it, in the
+folder of its file, and in the topics of its tags; a topic without rules leads on to what it lies in. The text of a rule is what an
+agent follows, its title is only a name. They come beside one node or a text: `context_focus` and the first page of a
+`context_map`, `context_read`, `context_expand` and `context_assemble`. They count to the bound of that answer: a rule that does
+not fit is named by its title without its text, and `context_focus` on its `place` gives all of it.
 
 ### What stands for something outside keeper
 

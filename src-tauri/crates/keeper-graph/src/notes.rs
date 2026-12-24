@@ -418,4 +418,4 @@ pub(super) fn set(
 
 #[cfg(test)]
 #[path = "notes_tests.rs"]
-mod tests;
+pub(crate) mod tests;

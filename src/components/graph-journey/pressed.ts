@@ -61,6 +61,9 @@ export const ACTION_DIALOG = pressedPart("the dialog", () =>
 export const LEAVE_OUT = pressedPart("this dialog", () =>
   import("./leave-out-dialog").then((module) => module.LeaveOutDialog),
 );
+export const RULES_DIALOG = pressedPart("this dialog", () =>
+  import("./rules-dialog").then((module) => module.RulesDialog),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );

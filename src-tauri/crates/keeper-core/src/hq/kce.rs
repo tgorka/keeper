@@ -7,10 +7,12 @@
 //! same lease ([`Snapshot`]).
 
 use anyhow::{ensure, Context as _, Result};
+use keeper_graph_protocol::okf::{MAX_TAG_LEVELS, TAG};
+use keeper_graph_protocol::tag::normalise;
 pub use keeper_kce::e5::{DIM, PROFILE};
 pub use keeper_kce::sync::{Document, Passage};
 use keeper_kce::{e5::Encoder, engine, sync};
-use keeper_ports::{LinkState, ReplicaError, Source};
+use keeper_ports::{LinkState, Replica, ReplicaError, Source};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -30,6 +32,82 @@ pub struct Context {
     source: Box<Bind>,
     model: Arc<Model>,
     proposals: bool,
+    unruled: Unruled,
+}
+
+/// The replica whose server knew no rules when it was last asked for them. It
+/// is asked again once that one connects anew, or another takes its place.
+#[derive(Default)]
+struct Unruled(Mutex<Option<Weak<dyn Replica>>>);
+
+impl Unruled {
+    fn held(&self) -> MutexGuard<'_, Option<Weak<dyn Replica>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether `replica`'s server is asked for rules.
+    fn asks(&self, replica: &Arc<dyn Replica>) -> bool {
+        let held = self.held();
+        held.as_ref()
+            .is_none_or(|of| !of.ptr_eq(&Arc::downgrade(replica)))
+    }
+
+    fn knows_none(&self, replica: &Arc<dyn Replica>) {
+        *self.held() = Some(Arc::downgrade(replica));
+    }
+
+    fn forget(&self) {
+        *self.held() = None;
+    }
+
+    /// The link of the replica that is followed stands so now.
+    fn sees(&self, link: LinkState) {
+        if link != LinkState::Connected {
+            self.forget();
+        }
+    }
+}
+
+/// What the device's own rows of the domain say of its places: they came by the
+/// same link as the snapshot, and only choose among the rules that are in it.
+struct Rows<'a>(&'a Source);
+
+impl Rows<'_> {
+    fn read(&self, sql: &str, param: Value) -> Vec<serde_json::Map<String, Value>> {
+        let params = [json!(self.0.database), param];
+        self.0.replica.query(sql, &params).unwrap_or_default()
+    }
+}
+
+impl engine::Places for Rows<'_> {
+    fn topics(&self) -> HashMap<String, String> {
+        let rows = self.read(
+            "SELECT id, json_extract(properties, ?2) AS tag FROM kg_nodes \
+             WHERE graph = ?1 AND kind = 'Collection' AND lifecycle = 'active' \
+               AND json_type(properties, ?2) = 'text'",
+            json!(format!("$.\"{TAG}\"")),
+        );
+        rows.iter()
+            .filter_map(|row| {
+                let tag = normalise(row.get("tag")?.as_str()?)?;
+                let id = row.get("id")?.as_str()?;
+                (tag.split('/').count() <= MAX_TAG_LEVELS).then(|| (id.to_owned(), tag))
+            })
+            .collect()
+    }
+
+    fn folder(&self, entry: &str) -> Option<String> {
+        const SQL: &str = "WITH RECURSIVE above (id, depth) AS ( \
+               SELECT parent_id, 0 FROM files_entries WHERE domain = ?1 AND id = ?2 \
+               UNION SELECT f.parent_id, a.depth + 1 FROM above a \
+                 JOIN files_entries f ON f.id = a.id AND f.domain = ?1 WHERE a.depth < 64) \
+             SELECT r.node_id AS id FROM above a \
+               JOIN kg_file_refs r ON r.graph = ?1 AND r.entry_id = a.id \
+               JOIN kg_nodes n ON n.graph = ?1 AND n.id = r.node_id AND n.lifecycle = 'active' \
+             ORDER BY a.depth LIMIT 1";
+        let rows = self.read(SQL, json!(entry));
+        Some(rows.first()?.get("id")?.as_str()?.to_owned())
+    }
 }
 
 /// The private installation directory the person named, when it is one.
@@ -489,6 +567,7 @@ impl Context {
             home,
             source: Box::new(source),
             proposals: std::env::var_os("KEEPER_CONTEXT_PROPOSALS").is_some_and(|s| s == "review"),
+            unruled: Unruled::default(),
         });
         tokio::spawn(follow(Arc::downgrade(&context)));
         Some(context)
@@ -535,9 +614,19 @@ impl Context {
         let mut query = |params: Value| -> Result<Value> {
             self.check(binding)?;
             let manifest = params["kind"] == "manifest";
+            let asked_rules = manifest && params["version"] == json!(sync::RULED);
             let response = source.replica.remote_query("context.replica", params);
             let mut rows = response.map_err(|e| {
                 match &e {
+                    // An older server says the same of a version it does not
+                    // know: the next question tells which of the two it is.
+                    ReplicaError::Remote { code, .. }
+                        if asked_rules && code == "operation.forbidden" =>
+                    {
+                        tracing::info!("the server refuses rules of places: going on without");
+                        self.unruled.knows_none(&source.replica);
+                        return anyhow::Error::new(sync::Refused);
+                    }
                     ReplicaError::Remote {
                         code, retryable, ..
                     } => {
@@ -582,7 +671,12 @@ impl Context {
             Ok(Value::Object(row))
         };
         let before = sync::stamp(&binding.root);
-        let refreshed = sync::refresh(&binding.root, &source.client, &mut query);
+        let ruled = self.unruled.asks(&source.replica);
+        let refreshed = sync::refresh(&binding.root, &source.client, ruled, &mut query);
+        // Refused either way it was the device that was meant, not the version.
+        if ruled && refreshed.is_err() {
+            self.unruled.forget();
+        }
         let after = sync::stamp(&binding.root);
         // Without one, some may have been told to wait for it.
         if after != before || after.is_none() {
@@ -607,14 +701,27 @@ async fn follow(context: Weak<Context>) {
         };
         let mut changes = binding.source.replica.watch();
         let before = *changes.borrow_and_update();
-        let ok = tokio::task::spawn_blocking(move || owner.refresh(&binding).is_ok())
-            .await
-            .unwrap_or(false);
+        owner.unruled.sees(before.link);
+        let following = Arc::downgrade(&owner);
+        let sees = |link| {
+            if let Some(owner) = following.upgrade() {
+                owner.unruled.sees(link);
+            }
+        };
+        let mut refresh = tokio::task::spawn_blocking(move || owner.refresh(&binding).is_ok());
+        let ok = loop {
+            tokio::select! {
+                done = &mut refresh => break done.unwrap_or(false),
+                // A link that goes and comes back meanwhile is a new one.
+                Ok(()) = changes.changed() => sees(changes.borrow_and_update().link),
+            }
+        };
         if !ok {
             tracing::warn!("context refresh deferred");
         }
         let wait = if ok { 90 } else { 15 };
         let next = changes.wait_for(|current| {
+            sees(current.link);
             current.rows != before.rows
                 || current.directory != before.directory
                 || current.link != before.link
@@ -668,11 +775,11 @@ impl Session {
         let open = || sync::open(&binding.root, &source.client);
         let db = open()?;
         let generation = identity(&db, &source.database)?;
+        let places = Rows(source);
+        let mut encode = |text: &str| context.model.lend(LONG).context(UNAVAILABLE)?.query(text);
         let answer = self
             .engine
-            .call(&db, name, &input["arguments"], &mut |text| {
-                context.model.lend(LONG).context(UNAVAILABLE)?.query(text)
-            })?;
+            .call_in(&db, &places, name, &input["arguments"], &mut encode)?;
         drop(db);
         context.check(&binding)?;
         ensure!(
@@ -774,6 +881,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use keeper_ports::{Opener as _, ReplicaSpec};
+    use keeper_testkit::scripted::Scripted;
     use keeper_testkit::{blob_id, FakeOpener, FakeReplica};
 
     use super::*;
@@ -822,7 +930,7 @@ mod tests {
                          "node_id": null});
         let expires = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("now") + 60_000;
         let generation = generation.to_string().repeat(64);
-        sync::refresh(root, "ana.1", &mut |request| {
+        sync::refresh(root, "ana.1", false, &mut |request| {
             let mut answer = json!({"version": 2, "profile": PROFILE, "epoch": "1"});
             if request["kind"] == "manifest" {
                 let known = request["known"] == json!(generation);
@@ -929,6 +1037,297 @@ mod tests {
         link.set(LinkState::Connected);
         assert_eq!(text(ask("two")), None, "a refusal ends the lease");
         assert_eq!(snapshot.lease(), Lease::Over);
+    }
+
+    /// A server's word on `context.replica`, for a test to write.
+    type Said = std::result::Result<Vec<serde_json::Map<String, Value>>, ReplicaError>;
+
+    fn refused() -> Said {
+        Err(ReplicaError::Remote {
+            code: "operation.forbidden".to_owned(),
+            message: "forbidden".to_owned(),
+            retryable: false,
+        })
+    }
+
+    /// A context over a real replica whose server is `server`, and what that was
+    /// asked, in order.
+    fn followed(
+        dir: &tempfile::TempDir,
+        server: impl Fn(&Value) -> Said + Send + Sync + 'static,
+    ) -> (Arc<Context>, Source, Arc<Scripted>) {
+        let spec = ReplicaSpec {
+            database: "tgdrive".to_owned(),
+            path: dir.path().join("rows.sqlite"),
+            client_id: Some("ana.1".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        };
+        let rows = keeper_replica::SyncularReplica::open(spec).expect("opens");
+        let scripted = Arc::new(Scripted::linked(Arc::new(rows)));
+        scripted.set_server(move |name, params| {
+            assert_eq!(name, "context.replica");
+            Some(server(params))
+        });
+        let source = Source {
+            database: "tgdrive".to_owned(),
+            replica: Arc::clone(&scripted) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "ana.1".to_owned(),
+        };
+        let lent = source.clone();
+        let context = Arc::new(Context {
+            model: Model::shared(dir.path()),
+            home: dir.path().to_owned(),
+            source: Box::new(move || Some((SERVER.to_owned(), lent.clone()))),
+            proposals: false,
+            unruled: Unruled::default(),
+        });
+        (context, source, scripted)
+    }
+
+    /// The generation of `text` as the contract sends it to `request`.
+    fn answered(request: &Value, generation: char, more: &Value) -> Said {
+        let generation = generation.to_string().repeat(64);
+        let known = request["known"] == json!(generation);
+        let expires = chrono::Utc::now().timestamp_millis() + 60_000;
+        let mut answer = json!({"version": request["version"], "profile": PROFILE, "epoch": "1",
+            "generation": generation, "unchanged": known, "expires_ms": expires,
+            "files": [], "nodes": [], "edges": []});
+        if request["version"] == 3 {
+            answer["rules"] = json!([]);
+        }
+        if let (false, Some(more)) = (known, more.as_object()) {
+            for (key, value) in more {
+                answer[key] = value.clone();
+            }
+        }
+        let Value::Object(row) = answer else {
+            unreachable!()
+        };
+        Ok(vec![row])
+    }
+
+    /// An older server refuses version 3 as it refuses a device. It is asked for
+    /// version 2 then and at every later pull, and for version 3 again once the
+    /// link came back; a device that is refused both keeps nothing.
+    #[test]
+    fn a_server_without_rules_is_asked_for_them_once_a_connect() {
+        let (dir, _source, _link) = installed();
+        let admits = Arc::new(AtomicBool::new(true));
+        let admitted = Arc::clone(&admits);
+        let (context, source, server) = followed(&dir, move |request| {
+            match request["version"] == 2 && admitted.load(Ordering::SeqCst) {
+                true => answered(request, 'a', &json!({})),
+                false => refused(),
+            }
+        });
+        let mut seen = 0;
+        let mut pull = |ok: bool| -> Vec<Value> {
+            let binding = context.bind().expect("bound");
+            assert_eq!(context.refresh(&binding).is_ok(), ok);
+            let calls = server.remote_calls();
+            let asked = calls[seen..].iter();
+            let versions = asked.map(|(_, params)| params["version"].clone()).collect();
+            seen = calls.len();
+            versions
+        };
+        assert_eq!(
+            pull(true),
+            [3, 2, 2],
+            "asked, and then its first manifest twice"
+        );
+        assert_eq!(pull(true), [2]);
+        assert_eq!(pull(true), [2]);
+        for link in [
+            LinkState::Connected,
+            LinkState::Offline,
+            LinkState::Connected,
+        ] {
+            context.unruled.sees(link);
+        }
+        assert_eq!(pull(true), [3, 2]);
+        assert_eq!(pull(true), [2]);
+
+        let at = root(dir.path(), SERVER, &source).expect("a place");
+        assert!(sync::leased(&at, "ana.1").is_some());
+        context.unruled.sees(LinkState::Connecting);
+        admits.store(false, Ordering::SeqCst);
+        assert_eq!(pull(false), [3, 2]);
+        assert_eq!(sync::leased(&at, "ana.1"), None);
+        // It was the device that was refused, so the version is asked for again.
+        admits.store(true, Ordering::SeqCst);
+        assert_eq!(pull(true), [3, 2, 2]);
+    }
+
+    /// The link that goes and comes back is seen by the one who follows it, also
+    /// between two pulls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connect_is_seen_by_the_follower() {
+        let (dir, _source, _link) = installed();
+        let knows = Arc::new(AtomicBool::new(false));
+        let learned = Arc::clone(&knows);
+        let (context, source, server) = followed(&dir, move |request| {
+            match request["version"] == 2 || learned.load(Ordering::SeqCst) {
+                true => answered(request, 'a', &json!({})),
+                false => refused(),
+            }
+        });
+        let follower = tokio::spawn(follow(Arc::downgrade(&context)));
+        let until = |what: &'static str, done: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !done() {
+                assert!(began.elapsed() < Duration::from_secs(20), "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let at = root(dir.path(), SERVER, &source).expect("a place");
+        let version = || {
+            let lease = read_lease(&at).ok()?;
+            lease["version"].as_str().map(str::to_owned)
+        };
+        until("a first pull", &|| version().as_deref() == Some("2"));
+        until("and that it knows none", &|| {
+            !context.unruled.asks(&source.replica)
+        });
+        knows.store(true, Ordering::SeqCst);
+        server.set_link(LinkState::Offline);
+        until("the link went", &|| context.unruled.asks(&source.replica));
+        server.set_link(LinkState::Connected);
+        until("rules after a connect", &|| {
+            version().as_deref() == Some("3")
+        });
+        follower.abort();
+    }
+
+    /// E06-REQ-17, the whole way: a rule the server sent is beside a page two
+    /// places below it, by the topic of its tag, which this device's rows tell;
+    /// a rule of another place is not, and one that is only in those rows is no
+    /// rule to an agent.
+    #[test]
+    fn an_agent_gets_the_rules_of_the_places_above_a_page() {
+        let (dir, _source, _link) = installed();
+        let id = |n: u32| format!("01JF{n:022}");
+        const TEXT: &str = "What the lecture said.";
+        let (root, wiki, study, garden, page, loose) = (id(1), id(2), id(3), id(4), id(5), id(6));
+        let node = |id: &str, kind: &str, title: &str, tags: Value| json!({"id": id, "kind": kind, "title": title, "revision": "1", "tags": tags});
+        let edge = |n: u32, from: &str, to: &str| json!({"id": id(n), "from_id": from, "to_id": to, "type": "contains", "revision": "1"});
+        let rule = |n: u32, text: &str, place: &str| {
+            json!({"id": id(n), "title": format!("Rules {n}"), "text": text, "revision": "1",
+                "places": [place]})
+        };
+        let hex = |id: String| id.trim_start_matches("sha256:").to_owned();
+        let mut vector = [0_u8; DIM * 4];
+        vector[..4].copy_from_slice(&1_f32.to_le_bytes());
+        let pins = [("page", json!(page)), ("loose", Value::Null)].map(|(entry, node)| {
+            json!({"entry_id": entry, "revision": "1", "content_id": blob_id(TEXT.as_bytes()),
+                "node_id": node})
+        });
+        let files: Vec<_> = pins
+            .iter()
+            .map(|pin| {
+                let mut file = pin.clone();
+                file["size"] = json!(TEXT.len());
+                file
+            })
+            .collect();
+        let documents: Vec<_> = pins
+            .iter()
+            .map(|pin| {
+                use base64::Engine as _;
+                let mut file = pin.clone();
+                file["title"] = json!("Lecture");
+                file["text"] = json!(TEXT);
+                file["bindings"] = json!([{
+                    "ordinal": 1, "byte_start": 0, "byte_end": TEXT.len(), "heading": "",
+                    "input_digest": hex(blob_id(format!("Lecture\n\n{TEXT}").as_bytes())),
+                    "vector_digest": hex(blob_id(&vector)),
+                    "vector": base64::engine::general_purpose::STANDARD.encode(vector),
+                }]);
+                file
+            })
+            .collect();
+        let manifest = json!({
+            "files": files,
+            "nodes": [
+                node(&root, "Collection", "Drive", json!([])),
+                node(&wiki, "Collection", "Wiki", json!([])),
+                node(&study, "Collection", "Study", json!([])),
+                node(&garden, "Collection", "Garden", json!([])),
+                node(&page, "Resource", "Lecture", json!(["study/languages"])),
+            ],
+            "edges": [edge(11, &root, &wiki), edge(12, &wiki, &study), edge(13, &wiki, &garden),
+                edge(14, &wiki, &page)],
+            "rules": [rule(21, "Everywhere.", &root), rule(22, "In the garden.", &garden),
+                rule(23, "In the topic.", &study)],
+        });
+        let (context, source, _server) = followed(&dir, move |request| {
+            if request["kind"] == "files" {
+                let answer =
+                    json!({"version": 3, "profile": PROFILE, "epoch": "1", "files": documents});
+                return Ok(vec![answer.as_object().cloned().expect("a row")]);
+            }
+            answered(request, 'a', &manifest)
+        });
+        let upsert = |table: &str, values: Value| keeper_ports::RowOp::Upsert {
+            table: table.to_owned(),
+            values: values.as_object().cloned().expect("a row"),
+            base_version: None,
+        };
+        let row = |id: &str, kind: &str, properties: Value| {
+            upsert(
+                "kg_nodes",
+                json!({"id": id, "graph": "tgdrive", "kind": kind, "title": "T", "description": null,
+                    "description_source_id": null, "properties": properties.to_string(),
+                    "lifecycle": "active", "merged_into_id": null, "revision": "1",
+                    "lifecycle_revision": "1", "created_event_id": "e", "updated_event_id": "e",
+                    "author_actor": "server", "author_client": "server"}),
+            )
+        };
+        let entry = |id: &str, parent: &str, kind: &str| {
+            upsert(
+                "files_entries",
+                json!({"id": id, "domain": "tgdrive", "drive_key": "tgdrive/main",
+                    "parent_id": parent, "name": id, "name_fold": id, "kind": kind,
+                    "content_id": null, "size": 1, "media_type": null, "mtime_ms": 1,
+                    "mode": "normal", "revision": "1", "lifecycle": "live",
+                    "created_event_id": "e", "updated_event_id": "e", "updated_seq": "1",
+                    "author_actor": "ana", "author_client": "ana.1"}),
+            )
+        };
+        let rows = vec![
+            row(&study, "Collection", json!({"keeper:tag": "study"})),
+            row(&garden, "Collection", json!({})),
+            row(&loose, "Guidance", json!({})),
+            entry("top", "top", "dir"),
+            entry("beds", "top", "dir"),
+            entry("new", "beds", "dir"),
+            entry("loose", "new", "file"),
+            upsert(
+                "kg_file_refs",
+                json!({"entry_id": "beds", "graph": "tgdrive", "node_id": garden,
+                    "node_kind": "Collection"}),
+            ),
+        ];
+        source.replica.mutate(rows).expect("the device's rows");
+        context
+            .refresh(&context.bind().expect("bound"))
+            .expect("pulled");
+        let mut session = context.session();
+        let mut ask = |tool: &str, arguments: Value| {
+            let input = json!({"name": tool, "arguments": arguments});
+            let answer = session.call("kce.read", input).expect("an answer");
+            let rules = answer["structuredContent"]["rules"].as_array().cloned();
+            let texts = rules.expect("rules").into_iter();
+            texts.map(|rule| rule["text"].clone()).collect::<Vec<_>>()
+        };
+        let read = ask("context_read", json!({"entry_id": "page"}));
+        assert_eq!(read, ["Everywhere.", "In the topic."]);
+        assert_eq!(ask("context_focus", json!({"root": wiki})), ["Everywhere."]);
+        // One without a node lies in a folder two below the garden's.
+        let read = ask("context_read", json!({"entry_id": "loose"}));
+        assert_eq!(read, ["Everywhere.", "In the garden."]);
     }
 
     /// What was read of a snapshot is asked for again when that one changed or

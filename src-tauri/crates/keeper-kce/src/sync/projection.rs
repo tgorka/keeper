@@ -11,7 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{decimal, digest, state, Meta, Query, INVALID, PROFILE, VERSION};
+use super::{decimal, digest, rules, state, Meta, Query, INVALID, PROFILE, RULED};
 
 const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
 const MAX_BINDINGS: usize = 32_768;
@@ -35,7 +35,7 @@ CREATE INDEX inbound ON edges(to_id);
 CREATE INDEX by_node ON files(node_id);
 ";
 
-fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
     // Deserializer diagnostics can contain the actual document.
     serde_json::from_value(value).map_err(|_| anyhow::anyhow!(INVALID))
 }
@@ -97,7 +97,7 @@ struct Citation {
 
 #[derive(Deserialize)]
 pub(super) struct Manifest {
-    version: u8,
+    pub version: u8,
     pub domain: String,
     pub profile: String,
     pub epoch: String,
@@ -109,13 +109,18 @@ pub(super) struct Manifest {
     edges: Vec<Edge>,
     #[serde(default)]
     memories: Vec<Value>,
+    /// In version 3 alone, and there also when there are none.
+    #[serde(default)]
+    rules: Option<Vec<Value>>,
 }
 
 impl Manifest {
-    pub fn parse(value: Value) -> Result<Self> {
+    /// The answer to a request of `version`.
+    pub fn parse(value: Value, version: u8) -> Result<Self> {
         let doc: Self = decode(value)?;
         ensure!(
-            doc.version == VERSION
+            doc.version == version
+                && doc.rules.is_some() == (version == RULED)
                 && doc.profile == PROFILE
                 && decimal(&doc.epoch)
                 && digest(&doc.generation)
@@ -133,7 +138,8 @@ impl Manifest {
                 doc.files.is_empty()
                     && doc.nodes.is_empty()
                     && doc.edges.is_empty()
-                    && doc.memories.is_empty(),
+                    && doc.memories.is_empty()
+                    && doc.rules.as_ref().is_none_or(Vec::is_empty),
                 INVALID
             );
         }
@@ -219,10 +225,11 @@ pub(super) fn apply(
             count += 1;
         }
         let (batch, rest) = pending.split_at(count);
-        fetch(&tx, &meta.epoch, batch, query)?;
+        fetch(&tx, doc.version, &meta.epoch, batch, query)?;
         pending = rest;
     }
     replace_memories(&tx, doc.memories)?;
+    rules::replace(&tx, doc.rules)?;
     tx.execute(
         "DELETE FROM vectors WHERE vector_digest NOT IN (SELECT vector_digest FROM bindings)",
         [],
@@ -346,13 +353,19 @@ fn changed_entries<'a>(db: &Connection, files: &'a [Entry]) -> Result<Vec<&'a En
         .collect())
 }
 
-fn fetch(db: &Connection, epoch: &str, files: &[&Entry], query: &mut Query<'_>) -> Result<()> {
+fn fetch(
+    db: &Connection,
+    version: u8,
+    epoch: &str,
+    files: &[&Entry],
+    query: &mut Query<'_>,
+) -> Result<()> {
     let ids: Vec<_> = files.iter().map(|f| &f.pin.entry_id).collect();
     let batch: Batch = decode(query(
-        json!({"version":VERSION,"kind":"files","epoch":epoch,"ids":ids}),
+        json!({"version":version,"kind":"files","epoch":epoch,"ids":ids}),
     )?)?;
     ensure!(
-        batch.version == VERSION
+        batch.version == version
             && batch.profile == PROFILE
             && batch.epoch == epoch
             && batch.files.len() == files.len(),

@@ -50,6 +50,7 @@ import {
   Pencil,
   Pin as PinIcon,
   PinOff,
+  ScrollText,
   Search,
   Sparkles,
   Sun,
@@ -179,6 +180,7 @@ import {
   openerOf,
   RELATION_NOTE,
   RIVER_MENU,
+  RULES_DIALOG,
   SEARCH_ANSWER,
   SOURCE_OPENER,
   TOPIC_DIALOG,
@@ -1485,7 +1487,12 @@ export default function RiverView({
         : rows,
     );
   }, []);
-  const dialog = actionDialog?.kind === "leave-out" ? LEAVE_OUT : ACTION_DIALOG;
+  const dialog =
+    actionDialog?.kind === "leave-out"
+      ? LEAVE_OUT
+      : actionDialog?.kind === "rules"
+        ? RULES_DIALOG
+        : ACTION_DIALOG;
   const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
@@ -3344,8 +3351,10 @@ export default function RiverView({
     inspector.current?.retry();
   };
   /** Follow a rename or a delete; whether the map travelled off a stone that is gone. */
-  const settleOutcome = (outcome: JourneyActionOutcome): boolean => {
-    if (outcome.kind === "created" || outcome.kind === "added" || outcome.proposed) return false;
+  const settleOutcome = (
+    outcome: Exclude<JourneyActionOutcome, { kind: "added" | "ruled" }>,
+  ): boolean => {
+    if (outcome.kind === "created" || outcome.proposed) return false;
     if (outcome.kind === "renamed") {
       setSelection((prev) =>
         prev !== null && prev.id === outcome.nodeId && prev.node != null
@@ -3440,7 +3449,7 @@ export default function RiverView({
     return () => window.removeEventListener("paste", hear);
   }, []);
   const change = (
-    kind: "rename" | "delete" | "leave-out",
+    kind: "rename" | "delete" | "leave-out" | "rules",
     node: GraphRiverNodeVm,
     places?: readonly Place[],
   ) => {
@@ -3535,6 +3544,20 @@ export default function RiverView({
     id: "topics",
     load: () => topicsOf(node),
   });
+  /** Opened for `only`, the drive the inspector shows, or for each drive that has the place. */
+  const writeRules = (node: GraphRiverNodeVm, only?: Place) => {
+    const at = atlas === null ? [] : onMap(atlas.rulesOf(node.id));
+    const here = only === undefined ? at : at.filter(({ drive }) => drive === only.drive);
+    change("rules", node, here);
+  };
+  /** What the person tells whoever works in a place, the root too (D-92). */
+  const rulesEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
+    kind: "item",
+    id: "rules",
+    label: "Rules for agents…",
+    icon: <ScrollText className="size-3.5" />,
+    onSelect: () => writeRules(node),
+  });
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
       ? []
@@ -3623,6 +3646,7 @@ export default function RiverView({
       ...pinEntry(atlas?.isRoot(stone.node.id) === true ? null : pinOf(stone.node)),
       { kind: "separator", id: "sep-manage" },
       ...createEntries("", stone.node),
+      rulesEntry(stone.node),
       ...changeEntries("stone", stone.node),
       ...copyEntries(stone.node),
       topicEntry(stone.node),
@@ -3734,7 +3758,7 @@ export default function RiverView({
       },
       ...pinEntry(pinOf(node)),
       { kind: "separator", id: "sep-manage" },
-      ...(isCollection ? createEntries("row-", node) : []),
+      ...(isCollection ? [...createEntries("row-", node), rulesEntry(node)] : []),
       ...changeEntries("row", node),
       ...copyEntries(node),
       laterEntry(node, hit?.path ?? pathOfRow(stoneId)),
@@ -4334,6 +4358,10 @@ export default function RiverView({
                       places: inspectedAt === null ? [] : [inspectedAt],
                     })
                   }
+                  onRules={(node) =>
+                    inspectedAt !== null &&
+                    writeRules({ ...node, id: inspected ?? node.id }, inspectedAt)
+                  }
                   onRenameNode={(node) =>
                     inspectedAt !== null &&
                     change("rename", { ...node, id: inspected ?? node.id }, [inspectedAt])
@@ -4373,6 +4401,11 @@ export default function RiverView({
                 void settleAdded(outcome);
                 return;
               }
+              if (outcome.kind === "ruled") {
+                setRefusal(null);
+                setTopics(outcome.done);
+                return;
+              }
               const left = settleOutcome(outcome);
               if (!left) refresh();
             }}
@@ -4388,7 +4421,7 @@ export default function RiverView({
               node={openLeaf.node}
               path={openLeaf.path}
               onMutated={(outcome) => {
-                if (outcome.kind === "created" || outcome.kind === "added") return;
+                if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
                 const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
                 settleOutcome({ ...outcome, nodeId });
                 refresh();

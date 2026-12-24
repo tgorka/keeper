@@ -18067,6 +18067,177 @@
     {
       "cli": {
         "positional": [
+          "/node"
+        ],
+        "words": [
+          "graph",
+          "rules"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.rules",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.rules`: one place's rules, with this device's own edits of them that\nstill wait.",
+        "properties": {
+          "copy": {
+            "default": false,
+            "description": "Read the text of the `AGENTS.md` in its folder too: nothing is written.",
+            "type": "boolean"
+          },
+          "node": {
+            "description": "The place: a folder, a topic, a module or the drive's root.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "node"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphRuleVm": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "waiting": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "text",
+              "waiting"
+            ],
+            "type": "object"
+          },
+          "GraphRulesFileVm": {
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unread": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entry_id",
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "file": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphRulesFileVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "most": {
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "others": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "written": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphRuleVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "others",
+          "most"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "what a person wrote on one place for whoever works there, and the AGENTS.md of its folder, from this device's replica",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
           "/text"
         ],
         "words": [
@@ -18501,6 +18672,133 @@
       "wire_fix": [],
       "wire_forbid": [],
       "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/node"
+        ],
+        "words": [
+          "graph",
+          "set-rules"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "write",
+      "id": "graph.set_rules",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.set_rules`: the rules of one place, written whole. A person's are\nkept in this device's queue; a program's become a proposal.",
+        "properties": {
+          "before": {
+            "description": "What they said when they were read (`graph.rules`), empty when there\nwere none: refused where they say something else by now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "The place: a folder, a topic, a module or the drive's root.",
+            "type": "string"
+          },
+          "rules": {
+            "description": "All they say, at most 8000 characters. Blank takes them away.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "node",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "properties": {
+          "created_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filed": {},
+          "kept": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sentence": {
+            "type": "string"
+          },
+          "unread": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "kept",
+          "sentence"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": {
+        "via": "graph.propose"
+      },
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "write the rules of one place, whole, or take them away: a person's are kept in this device's queue (offline too), a program's are proposed",
+      "to_proposal": true,
+      "vectors": {
+        "catalogue/vectors/graph.set_rules.to_proposal.json": "f8b4110b9c61f6f72c24b639030993ffc95eae3d0ec31403815ca0cd8fae21d1",
+        "catalogue/vectors/graph.set_rules.wire_gate.json": "3bedb00431a251ec1bb9729d948cca96456238976092ad7c23a25d4b4791261a"
+      },
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": true,
       "wire_refuse": false
     },
     {

@@ -5,8 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use keeper_graph_api::{
-    edit_gate, edit_to_proposal, propose_gate, to_proposal, version_gate, wire_gate, EditVersion,
-    OPERATIONS,
+    edit_gate, edit_to_proposal, propose_gate, rules_gate, rules_to_proposal, to_proposal,
+    version_gate, wire_gate, EditVersion, OPERATIONS,
 };
 use keeper_graph_protocol::tag::normalise;
 use keeper_graph_protocol::{change, proposal, value};
@@ -170,7 +170,7 @@ fn the_propose_schema_accepts_what_the_parser_accepts() {
 /// four decide operations of class decide.
 #[test]
 fn every_operation_is_well_formed() {
-    assert_eq!(OPERATIONS.len(), 35);
+    assert_eq!(OPERATIONS.len(), 37);
     for spec in OPERATIONS {
         assert!(spec.id.starts_with("graph."), "{}", spec.id);
         let input = (spec.input)();
@@ -325,55 +325,97 @@ fn the_journey_operations_are_classed() {
 /// accepted output is `graph.propose`'s input once the dispatcher's fixed
 /// fields are set.
 #[test]
-fn edit_to_proposal_over_its_vectors() {
-    let spec = op("graph.edit");
+fn an_edit_s_to_proposal_over_its_vectors() {
+    type To = fn(&Value) -> Result<Value, keeper_runtime_api::OpError>;
     let propose = validator("graph.propose");
-    let cases = cases(spec.vectors[0]);
-    assert!(cases.len() >= 8);
-    for case in cases {
-        match edit_to_proposal(&case["input"]) {
-            Ok(output) => {
-                assert_eq!(output, case["expect"], "{}", case["id"]);
-                let mut input = output.as_object().cloned().expect("object");
-                input.insert("proposal_id".into(), json!("01JF0000000000000000000099"));
-                input.insert("base_revision".into(), Value::Null);
-                input.insert("reviewers".into(), json!(["ana"]));
-                input.insert("expires_at_ms".into(), json!(1_700_000_000_000_u64));
-                let errors: Vec<String> = propose
-                    .iter_errors(&Value::Object(input))
-                    .map(|e| e.to_string())
-                    .collect();
-                assert!(errors.is_empty(), "{}: {errors:?}", case["id"]);
-            }
-            Err(error) => {
-                assert_eq!(error.code, keeper_runtime_api::ErrorCode::InvalidArgument);
-                assert_eq!(
-                    json!({"invalid_argument": error.reason}),
-                    case["expect"],
-                    "{}",
-                    case["id"]
-                );
+    for (id, to, most) in [
+        ("graph.edit", edit_to_proposal as To, 8),
+        ("graph.set_rules", rules_to_proposal, 6),
+    ] {
+        let spec = op(id);
+        assert_eq!(spec.proposal, ProposalForm::Via("graph.propose"));
+        assert_eq!(spec.to_proposal.map(|f| f as usize), Some(to as usize));
+        let cases = cases(spec.vectors[0]);
+        assert!(cases.len() >= most);
+        for case in cases {
+            match to(&case["input"]) {
+                Ok(output) => {
+                    assert_eq!(output, case["expect"], "{}", case["id"]);
+                    let mut input = output.as_object().cloned().expect("object");
+                    input.insert("proposal_id".into(), json!("01JF0000000000000000000099"));
+                    input.insert("base_revision".into(), Value::Null);
+                    input.insert("reviewers".into(), json!(["ana"]));
+                    input.insert("expires_at_ms".into(), json!(1_700_000_000_000_u64));
+                    let errors: Vec<String> = propose
+                        .iter_errors(&Value::Object(input))
+                        .map(|e| e.to_string())
+                        .collect();
+                    assert!(errors.is_empty(), "{}: {errors:?}", case["id"]);
+                }
+                Err(error) => {
+                    assert_eq!(error.code, keeper_runtime_api::ErrorCode::InvalidArgument);
+                    assert_eq!(
+                        json!({"invalid_argument": error.reason}),
+                        case["expect"],
+                        "{}",
+                        case["id"]
+                    );
+                }
             }
         }
     }
 }
 
 /// E01-REQ-20, CR-4: `edit_gate` over its vectors: wire_gate's parity over
-/// what an edit names, never a refusal.
+/// what an edit names, never a refusal. `rules_gate` over its own: a proposal,
+/// whatever the rules are written on (D-92).
 #[test]
-fn the_edit_gate_over_its_vectors() {
-    let spec = op("graph.edit");
-    let file = spec
-        .vectors
-        .iter()
-        .find(|p| p.ends_with(".wire_gate.json"))
-        .expect("a wire_gate vectors file");
-    let cases = cases(file);
-    assert!(cases.len() >= 20);
-    for case in cases {
-        let answer = edit_gate(&case["input"], &CaseFacts(case["facts"].clone()));
-        assert!(!matches!(answer, Gate::Refuse(_)), "{}", case["id"]);
-        assert_eq!(expected(&answer), case["expect"], "{file} {}", case["id"]);
+fn the_edit_gates_over_their_vectors() {
+    for (id, gate, most) in [
+        (
+            "graph.edit",
+            edit_gate as fn(&Value, &dyn Facts) -> Gate,
+            20,
+        ),
+        ("graph.set_rules", rules_gate, 5),
+    ] {
+        let spec = op(id);
+        assert_eq!(spec.wire_gate.map(|g| g as usize), Some(gate as usize));
+        let file = spec
+            .vectors
+            .iter()
+            .find(|p| p.ends_with(".wire_gate.json"))
+            .expect("a wire_gate vectors file");
+        let cases = cases(file);
+        assert!(cases.len() >= most);
+        for case in cases {
+            let answer = gate(&case["input"], &CaseFacts(case["facts"].clone()));
+            assert!(!matches!(answer, Gate::Refuse(_)), "{}", case["id"]);
+            assert_eq!(expected(&answer), case["expect"], "{file} {}", case["id"]);
+        }
+    }
+}
+
+/// Rules are no edit that `graph.edit` describes, for want of room there, and
+/// yet one that it and `graph.propose` read; the gate is the same by any name.
+#[test]
+fn rules_are_an_edit_with_a_name_of_its_own() {
+    let schema = json!((op("graph.edit").input)()).to_string();
+    assert!(!schema.contains("set_rules"));
+    let edit = json!({"kind": "set_rules", "node_id": "01JF0000000000000000000002", "rules": "x"});
+    let read = keeper_graph_api::GraphEditVm::strict(&edit).expect("an edit");
+    assert!(matches!(
+        read,
+        keeper_graph_api::GraphEditVm::SetRules { .. }
+    ));
+    let facts =
+        CaseFacts(json!({"nodes": {"01JF0000000000000000000002": "Collection"}, "edges": {}}));
+    for gate in [edit_gate as fn(&Value, &dyn Facts) -> Gate, propose_gate] {
+        let answer = gate(&json!({"edit": edit}), &facts);
+        assert_eq!(
+            expected(&answer),
+            json!({"propose_only": "gated_kind:Guidance"})
+        );
     }
 }
 

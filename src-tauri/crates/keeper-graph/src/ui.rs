@@ -59,6 +59,8 @@ pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
 #[path = "notes.rs"]
 pub(crate) mod notes;
+#[path = "rules.rs"]
+pub(crate) mod rules;
 #[path = "source_edits.rs"]
 pub(crate) mod source_edits;
 #[path = "topic_edits.rs"]
@@ -556,7 +558,19 @@ impl<'a> Graph<'a> {
             matches!(self.node(id), Ok(Some(n)) if at_least(&n.lifecycle_revision, revision))
         }) && moves.edges.iter().all(|(id, revision)| {
             matches!(self.edge(id), Ok(Some(e)) if at_least(&e.revision, revision))
+        }) && moves.contents.iter().all(|(id, revision)| {
+            matches!(self.content_revision(id), Ok(Some(at)) if at_least(&at, revision))
         })
+    }
+
+    /// The revision of content `id`.
+    fn content_revision(&self, id: &str) -> Result<Option<String>, ReadError> {
+        let sql = "SELECT revision FROM kg_contents WHERE graph = ?1 AND id = ?2";
+        let rows = self.query(sql, &[json!(self.domain), json!(id)])?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.get("revision"))
+            .and_then(revision_text))
     }
 
     /// The node standing for entry `entry_id`, if any.
@@ -585,6 +599,8 @@ pub struct Moves {
     pub lifecycles: BTreeMap<String, String>,
     /// Each edge it moves or creates, with the revision it leaves.
     pub edges: BTreeMap<String, String>,
+    /// Each content it writes, with the revision it leaves.
+    pub contents: BTreeMap<String, String>,
     /// The nodes whose lifecycle revision it names (an edge's ends).
     pub ends: BTreeSet<String>,
     /// Every node it names.
@@ -599,6 +615,10 @@ impl Moves {
         later.nodes.keys().any(|id| self.nodes.contains_key(id))
             || later.ends.iter().any(|id| self.lifecycles.contains_key(id))
             || later.edges.keys().any(|id| self.edges.contains_key(id))
+            || later
+                .contents
+                .keys()
+                .any(|id| self.contents.contains_key(id))
     }
 }
 
@@ -709,8 +729,21 @@ pub fn moves(
                     moves.named.insert(node_id.clone());
                 }
             },
-            ChangeOp::CreateContent { owner_node_id, .. }
-            | ChangeOp::UpdateContent { owner_node_id, .. } => {
+            ChangeOp::CreateContent {
+                id, owner_node_id, ..
+            } => {
+                moves.contents.insert(id.clone(), "1".to_owned());
+                moves.named.insert(owner_node_id.clone());
+            }
+            ChangeOp::UpdateContent {
+                id,
+                owner_node_id,
+                expected_revision,
+                ..
+            } => {
+                if let Some(after) = plus(expected_revision, 1) {
+                    moves.contents.insert(id.clone(), after);
+                }
                 moves.named.insert(owner_node_id.clone());
             }
             ChangeOp::MergeNodes {
@@ -2742,10 +2775,12 @@ pub fn plan(
             if now.node.pending && !archive {
                 return Err("This node is not on the server yet: wait for it to sync.".to_owned());
             }
+            // One an edit still waiting archives is brought back with that edit.
+            let active = now.node.lifecycle == "active" && !overlay.archiving(node_id);
             if now.node.merged_into.is_some() {
                 return Err("This node was merged into another.".to_owned());
             }
-            if archive != (now.node.lifecycle == "active") {
+            if archive != active {
                 return Err(if archive {
                     "This node is already archived.".to_owned()
                 } else {
@@ -2931,6 +2966,16 @@ pub fn plan(
         }
         GraphEditVm::MoveTopic { node_id, from, to } => {
             topic_edits::move_page(graph, overlay, node_id, from, to)?
+        }
+        GraphEditVm::SetRules {
+            node_id,
+            rules,
+            before,
+        } => {
+            let (made, ops, summary) =
+                rules::set(graph, overlay, node_id, rules, before.as_deref(), mint)?;
+            created_node = made;
+            (ops, summary)
         }
     };
     let made = (created_node, written);
@@ -3515,6 +3560,32 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
                     None => ops.push(op),
                 }
             }
+            // A text written twice is written once, over what the first one had.
+            ChangeOp::UpdateContent {
+                id,
+                owner_node_id,
+                expected_revision,
+                body,
+            } => {
+                let same = ops.iter_mut().find_map(|o| match o {
+                    ChangeOp::CreateContent { id: c, body, .. }
+                    | ChangeOp::UpdateContent { id: c, body, .. }
+                        if *c == id =>
+                    {
+                        Some(body)
+                    }
+                    _ => None,
+                });
+                match same {
+                    Some(was) => *was = body,
+                    None => ops.push(ChangeOp::UpdateContent {
+                        id,
+                        owner_node_id,
+                        expected_revision,
+                        body,
+                    }),
+                }
+            }
             other => ops.push(other),
         }
     }
@@ -3763,6 +3834,10 @@ pub fn describe(graph: &Graph<'_>, change: &Change) -> String {
                 "Remove the tag {}",
                 quoted(change.canonical_tag(i).unwrap_or(tag))
             ),
+            ChangeOp::CreateContent { owner_node_id, .. }
+            | ChangeOp::UpdateContent { owner_node_id, .. } => {
+                format!("Write the text of {}", title(owner_node_id))
+            }
             _ => "Change the graph".to_owned(),
         })
         .filter(|w| !w.is_empty())

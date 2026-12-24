@@ -450,7 +450,7 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 35, "{graph:?}");
+        assert_eq!(graph.len(), 37, "{graph:?}");
         // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
         // with no proposal form and no wire rule of its own.
         let accounts: Vec<&OperationSpec> = catalogue
@@ -625,7 +625,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 72);
+        assert_eq!(ids.len(), 74);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

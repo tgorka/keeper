@@ -1,0 +1,58 @@
+/* A place's rules, in the frame of the map's other dialogs: a text needs more room than a name. */
+.journey-rules-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, 100%);
+  max-height: 100%;
+}
+
+/* In a low window the fields scroll under the heading. */
+.journey-rules-dialog > .journey-action-form {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.journey-rules-text {
+  min-height: 7.5em;
+  max-height: 46dvh;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.journey-rules-text:read-only {
+  color: var(--muted-foreground);
+}
+
+.journey-rules-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0;
+}
+
+.journey-rules-count {
+  flex: none;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.journey-rules-count[data-long] {
+  color: var(--destructive);
+}
+
+.journey-rules-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.journey-rules-file > .journey-action-btn {
+  flex: none;
+}
+
+.journey-rules-file > .journey-action-hint {
+  flex: 1 1 220px;
+}

@@ -1156,7 +1156,7 @@ impl Lender {
             json!({"entry_id": entry, "revision": "1", "content_id": blob_id(text.as_bytes()),
                    "node_id": null})
         };
-        let mut answer = json!({"version": 2, "profile": PROFILE, "epoch": "1"});
+        let mut answer = json!({"version": params["version"], "profile": PROFILE, "epoch": "1"});
         if params["kind"] == "manifest" {
             let generation = hex(blob_id(format!("{texts:?}").as_bytes()));
             let known = params["known"] == json!(generation);
@@ -1165,6 +1165,7 @@ impl Lender {
             answer["expires_ms"] = json!(expires);
             answer["nodes"] = json!([]);
             answer["edges"] = json!([]);
+            answer["rules"] = json!([]);
             let files = texts.iter().filter(|_| !known).map(|(entry, text)| {
                 let mut file = pin(entry, text);
                 file["size"] = json!(text.len());

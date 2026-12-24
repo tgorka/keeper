@@ -522,6 +522,8 @@ The dispatcher enforces these rules on every request arriving over the local soc
 - A change that creates or names a `Guidance` or `Vocabulary` node, a `guidance_scope` edge, or an
   id the replica does not know becomes a proposal even under `apply`. On `keeper-cli serve` it is
   refused.
+- The rules of a place are such a node: `graph.set_rules` is a proposal in every mode that proposes or applies, and Settings
+  shows every word of the text before you decide ([D-92](decisions.md)).
 - So does a `files.put` over a file that lies in a drive's `inbox` (D-80): what waits there may be the
   person's own words. A new file there, and a put anywhere else, follow the write mode. One that would take the place of
   a note still on its way to the drive is refused with `CONFLICT`: asked again a little later, it is a proposal.
@@ -539,6 +541,10 @@ The dispatcher enforces these rules on every request arriving over the local soc
   neither until the person lists it again. The organisation's general domain is in neither.
 - The `keeper_context` tools (`keeper-cli mcp --context`) read the one listed personal domain. A
   listed group's domain changes nothing for them, and they do not read it.
+- One part of what those tools answer is no data: the texts in `rules`, which the domain's own person wrote for the place asked about and
+  for those above it ([river.md](river.md#a-places-rules)). The door says so in its instructions and on each tool that answers
+  them. Nothing else becomes a rule: not a file's text, an `AGENTS.md` included, not a memory, and not what `graph.rules`
+  answers through the other door.
 - `app.home` is a fact of this device, not a domain's: it takes every domain the device holds into account, and its
   answer cannot name one.
 - Each device is capped at 20 open wire-made proposals, 4 MiB of open changes, and 10 writes a
@@ -805,6 +811,24 @@ The walk is fixed: it takes the hits of `graph.search` in order, 20 at most. Two
 while their `index` is alike. `untold` counts the hits whose level 1 was `missing`, `none` or
 `unreadable`: their few bytes told the agent nothing, so a low total with many of them is no gain.
 Keep real questions and records out of this repository.
+
+### The rules of a place, `graph.rules` and `graph.set_rules`
+
+`graph.rules` answers what a person wrote on one place for whoever works there, from this device's rows with its own edits
+that still wait:
+
+```json
+{"operation": "graph.rules",
+ "arguments": {"target": {"server": "https://hq.example", "domain": "harbour"}, "node": "01J…"}}
+```
+
+- `written` is the place's own, `others` the titles of further rules that hold there, `file` the `AGENTS.md` in its folder. With
+  `copy` that file's text is read too, as `graph.level` reads one; nothing is written.
+- `graph.set_rules` takes `rules`, all they are to say, at most 8,000 characters; blank takes them away. `before` is what they
+  said when they were read: where they say something else by now, nothing is written. It is an edit like those of `graph.edit`,
+  whose description has no room left for one more, and a proposal through every door.
+- Through this door the answer is data, as everything else. An agent that is to follow the rules of a place reads them with
+  `keeper-cli mcp --context`.
 
 ### The atlas card
 

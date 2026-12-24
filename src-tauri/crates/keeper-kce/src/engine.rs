@@ -6,6 +6,7 @@ mod evidence;
 mod graph;
 mod memory;
 mod rank;
+mod rules;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,8 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
+
+pub use self::rules::{Places, Snapshot as SnapshotAlone};
 
 const DENIED: &str = "Context unavailable";
 const MAX_WINDOWS: usize = 12;
@@ -133,13 +136,27 @@ impl Engine {
         args: &Value,
         encode: &mut dyn FnMut(&str) -> Result<Vec<f32>>,
     ) -> Result<Value> {
-        self.run(db, name, args, encode)
+        self.call_in(db, &SnapshotAlone, name, args, encode)
+    }
+
+    /// [`Engine::call`] for one who knows more of `places` than the snapshot
+    /// says: which rules stand above a node is asked of them too.
+    pub fn call_in(
+        &mut self,
+        db: &Connection,
+        places: &dyn Places,
+        name: &str,
+        args: &Value,
+        encode: &mut dyn FnMut(&str) -> Result<Vec<f32>>,
+    ) -> Result<Value> {
+        self.run(db, places, name, args, encode)
             .map_err(|_| anyhow::anyhow!(DENIED))
     }
 
     fn run(
         &mut self,
         db: &Connection,
+        places: &dyn Places,
         name: &str,
         args: &Value,
         encode: &mut Encoder<'_>,
@@ -154,7 +171,7 @@ impl Engine {
         let now = Instant::now();
         self.windows.retain(|w| now < w.expires);
         if name == "context_read" {
-            return evidence::read(db, snapshot, args);
+            return evidence::read((db, places), snapshot, args);
         }
 
         let previous = if let Some(handle) = args["handle"].as_str() {
@@ -177,15 +194,16 @@ impl Engine {
         let mut window = previous
             .map(|index| self.windows[index].clone())
             .unwrap_or_else(|| Window::new(now));
+        let at = (db, places);
         let answer = match name {
             "context_map" | "context_query" | "context_focus" => {
-                graph::call(db, snapshot, &mut window, name, args)?
+                graph::call(at, snapshot, &mut window, name, args)?
             }
             "context_expand" | "memory_propose" => {
-                evidence::expand(db, snapshot, &window, name, args)?
+                evidence::expand(at, snapshot, &window, name, args)?
             }
             "context_search" | "context_assemble" => {
-                evidence::discover(db, snapshot, &mut window, name, args, encode)?
+                evidence::discover(at, snapshot, &mut window, name, args, encode)?
             }
             _ => anyhow::bail!(DENIED),
         };
