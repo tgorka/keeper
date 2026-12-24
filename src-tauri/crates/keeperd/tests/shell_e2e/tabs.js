@@ -94,14 +94,6 @@
       readonly: await answer("files_readonly_roots"),
       drives: await core("files.drives", { target }),
     }),
-    sessions: async () => {
-      const roots = await answer("sessions_roots");
-      const lists = [];
-      for (const root of roots.ok ?? []) {
-        lists.push(await answer("sessions_list", { rootId: root.id }));
-      }
-      return { roots, lists };
-    },
     graph: async () => ({
       domains: await answer("graph_domains"),
       status: await core("graph.status", { target }),

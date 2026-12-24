@@ -18,6 +18,7 @@ import { logFailure } from "@/lib/failure";
 import { filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { openCompanionConversations } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -63,6 +64,9 @@ function presentView(id: string | undefined) {
 
 /** Show `target`'s view when the registry presents it; else log, naming nothing of the link. */
 function show(target: LinkTargetVm): boolean {
+  if (target.view === "sessions") {
+    return openCompanionConversations();
+  }
   const view = presentView(target.view);
   if (view === undefined) {
     console.info("keeper: a link opened a view this keeper does not show");

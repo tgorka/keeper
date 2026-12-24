@@ -519,6 +519,7 @@ pub(crate) fn inline_names(held: &HeldDrive, query: &str) -> Result<(Vec<String>
 
 /// A sessions tree or Files pane entry's mark on a `keeper-files` drive
 /// ([`Files::entry_status`]).
+#[cfg(test)]
 pub(crate) fn entry_status(
     files: &Files,
     held: &HeldDrive,

@@ -93,6 +93,7 @@ import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { useRequestedPlace } from "@/lib/places/requested-place";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -2234,6 +2235,7 @@ export default function RiverView({
       walk.standAt(id, onlyFresh, through);
     }
   };
+  useRequestedPlace(places.byId, goPlace, detached);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;

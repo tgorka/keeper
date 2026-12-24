@@ -38,7 +38,6 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       graph: null,
       recording: null,
       recordings: null,
-      sessions: null,
     };
     for (const [view, expected] of Object.entries(routed) as Array<
       [PrimaryView, PhoneSurface | "level-0" | null]
@@ -48,17 +47,8 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
     }
   });
 
-  it("routes Sessions only where a folder on the phone has a sessions zone (98.2)", () => {
-    const phone: CapabilitiesVm = { ...DEFAULT_CAPABILITIES };
-    expect(phoneSurfaceFor("sessions", phone)).toBeNull();
-    expect(phoneRoutesView("sessions", phone)).toBe(false);
-    const withZone: CapabilitiesVm = { ...phone, sessions: true };
-    expect(phoneSurfaceFor("sessions", withZone)).toBe("sessions");
-    expect(phoneRoutesView("sessions", withZone)).toBe(true);
-  });
-
   it("keeps a gated surface absent where its capability is off", () => {
-    expect(phoneSurfaceFor("sessions", DEFAULT_CAPABILITIES)).toBeNull();
+    expect(phoneSurfaceFor("notes", DEFAULT_CAPABILITIES)).toBeNull();
     expect(phoneSurfaceFor("approval", DEFAULT_CAPABILITIES)).toBe("approval");
   });
 
@@ -82,14 +72,7 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
     // is reachable from a row under the capabilities that gate it.
     const allOn = capabilityShapes()[1];
     const rows = sidebarViews(allOn).map((entry) => entry.view);
-    const surfaces: PhoneSurface[] = [
-      "approval",
-      "bridges",
-      "settings",
-      "sync",
-      "files",
-      "sessions",
-    ];
+    const surfaces: PhoneSurface[] = ["approval", "bridges", "settings", "sync", "files"];
     for (const view of surfaces) {
       expect(phoneSurfaceFor(view, allOn), view).toBe(view);
       expect(rows, view).toContain(view);

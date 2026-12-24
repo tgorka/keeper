@@ -422,7 +422,6 @@ const DESKTOP_CAPABILITIES = {
   shareOut: false,
   recording: false,
   notes: false,
-  sessions: false,
   overlayTitleBar: false,
   transcription: false,
 };

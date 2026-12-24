@@ -1345,12 +1345,14 @@ const UI_START_VIEW_KEY: &str = "ui.start_view";
 /// The valid stored spellings for [`UI_START_VIEW_KEY`], matching `keys.rs`.
 const START_VIEW_CHOICES: &[&str] = &["journey", "inbox", "home", "agents"];
 
-/// Read which view keeper starts on (C1-REQ-08). Absent or unrecognised ⇒
-/// `"journey"` (a new install and an existing one without a choice both start
-/// on the river).
+/// Read which view keeper starts on (C1-REQ-08). A legacy `"sessions"` row is
+/// returned verbatim so the launch hook redirects it to the Companion place on
+/// the river (C2-REQ-16); absent or any other unrecognised value ⇒ `"journey"`.
 pub fn get_start_view(data_dir: &Path) -> Result<String, CoreError> {
     match get_setting(data_dir, UI_START_VIEW_KEY)?.as_deref() {
-        Some(value) if START_VIEW_CHOICES.contains(&value) => Ok(value.to_owned()),
+        Some(value) if START_VIEW_CHOICES.contains(&value) || value == "sessions" => {
+            Ok(value.to_owned())
+        }
         _ => Ok("journey".to_owned()),
     }
 }
@@ -1528,38 +1530,6 @@ pub fn set_menu_bar_presence(data_dir: &Path, enabled: bool) -> Result<(), CoreE
         data_dir,
         SYSTEM_MENU_BAR_PRESENCE_KEY,
         if enabled { "1" } else { "0" },
-    )
-}
-
-/// The `settings` key holding the default fold state of a session's spaces
-/// (Story 49.3, FR-276). Stored as `"1"`/`"0"`; absent = unfolded (a space
-/// arrives open unless somebody has said otherwise).
-const SESSIONS_SPACES_FOLDED_KEY: &str = "sessions.spaces_folded";
-
-/// Read the default fold state of a session's spaces (Story 49.3, FR-276).
-/// Absent / anything-but-`"1"` ⇒ `false` (spaces arrive unfolded). Stored in the
-/// `settings` k/v table under `sessions.spaces_folded`.
-///
-/// **The default only** — never a space's own fold. A fold somebody set by hand
-/// is chrome they arranged, and it lives in the frontend's cookie
-/// (`src/lib/stores/session-spaces-fold.ts`): one entry per space per session is
-/// not a preference, and putting it here would grow the settings table without
-/// bound and round-trip a chevron through IPC.
-pub fn get_sessions_spaces_folded(data_dir: &Path) -> Result<bool, CoreError> {
-    Ok(get_setting(data_dir, SESSIONS_SPACES_FOLDED_KEY)?.as_deref() == Some("1"))
-}
-
-/// Write the default fold state of a session's spaces (Story 49.3, FR-276).
-/// Persists `"1"`/`"0"` into the `settings` k/v table under
-/// `sessions.spaces_folded` — the same literal the key is registered with
-/// (`Shape::Flag01` in [`keeper_settings_api::keys`]), because a getter that compares
-/// against text the config layer never writes makes the setting do the opposite
-/// of what a `keeper.toml` said.
-pub fn set_sessions_spaces_folded(data_dir: &Path, folded: bool) -> Result<(), CoreError> {
-    set_setting(
-        data_dir,
-        SESSIONS_SPACES_FOLDED_KEY,
-        if folded { "1" } else { "0" },
     )
 }
 
@@ -7604,6 +7574,10 @@ mod tests {
             assert_eq!(get_start_view(&dir).expect("read back"), view);
         }
         assert!(set_start_view(&dir, "unknown").is_err());
+        assert!(set_start_view(&dir, "sessions").is_err());
+        // Legacy sessions board row is preserved on read so startup redirects to Companion on the river.
+        set_setting(&dir, "ui.start_view", "sessions").expect("seed legacy sessions");
+        assert_eq!(get_start_view(&dir).expect("legacy sessions"), "sessions");
         // Stray row falls back to journey.
         set_setting(&dir, "ui.start_view", "stray").expect("seed stray");
         assert_eq!(get_start_view(&dir).expect("stray fallback"), "journey");
@@ -7643,32 +7617,6 @@ mod tests {
         assert!(!get_open_files_in_window(&dir).expect("read back off"));
         assert_eq!(
             get_setting(&dir, "ui.open_files_in_window").expect("raw off"),
-            Some("0".to_owned())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sessions_spaces_folded_defaults_off_and_round_trips() {
-        let dir = temp_dir();
-        // Absent ⇒ unfolded (a space arrives open unless somebody said otherwise).
-        assert!(!get_sessions_spaces_folded(&dir).expect("read default"));
-        set_sessions_spaces_folded(&dir, true).expect("fold by default");
-        assert!(get_sessions_spaces_folded(&dir).expect("read back folded"));
-        set_sessions_spaces_folded(&dir, false).expect("unfold by default");
-        assert!(!get_sessions_spaces_folded(&dir).expect("read back unfolded"));
-        // The stored text, not just the round trip: the getter compares against
-        // `"1"`, and the key is registered `Shape::Flag01`, so a writer that put
-        // `"true"` here would round-trip through itself and still invert every
-        // `keeper.toml` that sets the key (config/mod.rs:394-399).
-        set_sessions_spaces_folded(&dir, true).expect("fold by default again");
-        assert_eq!(
-            get_setting(&dir, "sessions.spaces_folded").expect("read raw"),
-            Some("1".to_owned())
-        );
-        set_sessions_spaces_folded(&dir, false).expect("unfold by default again");
-        assert_eq!(
-            get_setting(&dir, "sessions.spaces_folded").expect("read raw"),
             Some("0".to_owned())
         );
         let _ = std::fs::remove_dir_all(&dir);

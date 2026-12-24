@@ -1467,7 +1467,6 @@ const ANSWERS: Record<string, unknown> = {
         // Share-out is iOS's alone (`cfg!(target_os = "ios")`).
         shareOut: MOCK_PLATFORM === "phone",
         notes: true,
-        sessions: true,
       } satisfies CapabilitiesVm)
     : ({
         trayIcon: true,
@@ -1484,7 +1483,6 @@ const ANSWERS: Record<string, unknown> = {
         recording: !MOCK_LINUX,
         transcription: !MOCK_LINUX,
         notes: true,
-        sessions: true,
         overlayTitleBar: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
   /**
@@ -10761,7 +10759,6 @@ function mockHome(): HomeVm {
       feature("notes", "Notes"),
       feature("graph", "Graph"),
       feature("river", "River"),
-      feature("sessions", "Sessions"),
       feature("settings", "Settings"),
       feature("admin", "Admin"),
       feature("messages", "Messages"),

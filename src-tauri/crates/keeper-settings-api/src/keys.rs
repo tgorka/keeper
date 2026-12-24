@@ -989,18 +989,6 @@ pub const KEYS: &[KeySpec] = &[
                   ms since the Unix epoch; the daily reconcile runs a day after it.",
         example: "",
     },
-    // ---- sessions --------------------------------------------------------
-    KeySpec {
-        key: "sessions.spaces_folded",
-        family: false,
-        scope: Scope::UserGlobal,
-        travel: TravelClass::EveryDevice,
-        settable: Settable::AnyLayer,
-        shape: Shape::Flag01,
-        default: "0",
-        summary: "Whether a session's spaces arrive folded; a space folded or unfolded by hand keeps that answer.",
-        example: "true",
-    },
     // ---- sources ---------------------------------------------------------
     KeySpec {
         key: "sources.allowed_schemes",

@@ -69,10 +69,27 @@ export interface PrimaryViewState {
   setView: (view: PrimaryView) => void;
 }
 
+let legacySessionsRedirect: (() => void) | null = null;
+
+/** Register the C2-REQ-16 handler that routes a legacy `"sessions"` view to Companion on the river. */
+export function registerLegacySessionsRedirect(handler: () => void): void {
+  legacySessionsRedirect = handler;
+}
+
 /** The vanilla store instance, created once at module load and shared app-wide. */
 export const primaryViewStore = createStore<PrimaryViewState>()((set) => ({
   view: "inbox",
-  setView: (view) => set({ view }),
+  setView: (view) => {
+    if ((view as string) === "sessions") {
+      if (legacySessionsRedirect !== null) {
+        legacySessionsRedirect();
+      } else {
+        set({ view: RIVER_VIEW });
+      }
+      return;
+    }
+    set({ view });
+  },
 }));
 
 /** Subscribe to the active primary view. */

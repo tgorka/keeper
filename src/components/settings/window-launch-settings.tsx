@@ -44,7 +44,7 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
     let live = true;
     void uiStartViewGet()
       .then((value) => {
-        if (live) setStartView(value);
+        if (live) setStartView((value as string) === "sessions" ? "journey" : value);
       })
       .catch((raw: unknown) => {
         logFailure("settings.startViewGet")(raw);
