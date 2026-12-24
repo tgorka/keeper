@@ -17,6 +17,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesSyncOverview: vi.fn(),
   recordingStatus: vi.fn(),
   recordingSessionMeta: vi.fn(),
+  proposedTextFolders: vi.fn(),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
@@ -28,12 +29,21 @@ import {
   agentApprovalsSubscribe,
   filesSyncOverview,
   jobsSubscribe,
+  proposedTextFolders,
   recordingSessionMeta,
   recordingStatus,
   wireProposalsSubscribe,
 } from "@/lib/ipc/client";
+import { platformStore } from "@/lib/stores/platform";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
+import { askedTextsStore } from "@/lib/stores/proposed-texts";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { domainFixture, overviewFixture } from "@/test/drives-sync-fixture";
+import {
+  productFixture,
+  proposedTextsFake,
+  studyFixture,
+} from "../../../dev/proposed-texts-fixture";
 import { docFixture, placesPort } from "../../../dev/river-places-fixture";
 import { NotificationsPlace, SEEN_NOTE } from "./notifications";
 import { publishedStore, showPlaces } from "./published";
@@ -84,6 +94,9 @@ beforeEach(() => {
   vi.mocked(filesSyncOverview)
     .mockReset()
     .mockResolvedValue(overviewFixture(domainFixture("neuradrive")));
+  vi.mocked(proposedTextFolders)
+    .mockReset()
+    .mockResolvedValue({ folders: [], elsewhere: 0, unread: [] });
   vi.mocked(recordingStatus).mockReset().mockResolvedValue(IDLE_RECORDING_STATUS);
   vi.mocked(recordingSessionMeta).mockReset();
   resetDraftedForTest();
@@ -94,6 +107,72 @@ afterEach(() => {
   resetDraftedForTest();
   resetCoreClientForTest();
   vi.useRealTimers();
+});
+
+describe("the texts a model proposed", () => {
+  const { folders } = proposedTextsFake([studyFixture(), productFixture()]).folders();
+  const waiting = (...some: typeof folders) =>
+    vi.mocked(proposedTextFolders).mockResolvedValue({ folders: some, elsewhere: 0, unread: [] });
+  const show = async () => {
+    render(<NotificationsPlace kept={placesPort([], docFixture())} />);
+    await later(0);
+  };
+
+  it("say on their folder's stone how many wait, and lead there", async () => {
+    waiting(folders[0]);
+    await show();
+    const [tie] = place()?.ties ?? [];
+    expect(tie).toMatchObject({ link: folders[0].link, says: "20 texts wait for you" });
+    act(() => tie.run?.());
+    expect(askedTextsStore.getState().folder).toBe("m-study");
+    expect(settingsUiStore.getState().reveal).toMatchObject({
+      section: "local-api",
+      focusId: "proposed-texts-m-study",
+    });
+    settingsUiStore.getState().clearReveal();
+    askedTextsStore.setState({ folder: null });
+  });
+
+  it("say whose they are where several drives have some", async () => {
+    waiting(...folders);
+    await show();
+    expect(place()?.ties.map(({ says }) => says)).toEqual([
+      "20 texts wait for you in tgdrive",
+      "3 texts wait for you in neuradrive",
+    ]);
+  });
+
+  it("are asked for again each minute, though the place is not shown", async () => {
+    showPlaces([]);
+    await show();
+    expect(place()?.ties).toEqual([]);
+    waiting(folders[0]);
+    await later(60_000);
+    expect(proposedTextFolders).toHaveBeenCalledTimes(2);
+    expect(place()?.ties).toHaveLength(1);
+  });
+
+  it("are not asked for on a phone, which has no way to decide them", async () => {
+    const held = platformStore.getState();
+    platformStore.setState({ disclosure: { kind: "ios" } as never });
+    await show();
+    expect(proposedTextFolders).not.toHaveBeenCalled();
+    expect(place()?.face.note).toBe(SEEN_NOTE);
+    platformStore.setState(held);
+  });
+
+  it("that could not be read are named, and a build without them is none", async () => {
+    vi.mocked(proposedTextFolders).mockResolvedValue({
+      folders: [],
+      elsewhere: 0,
+      unread: ["neuradrive"],
+    });
+    await show();
+    expect(place()?.face.note).toContain("Not checked now: proposed texts.");
+    vi.mocked(proposedTextFolders).mockRejectedValue({ code: "unsupported", message: "none" });
+    await later(60_000);
+    expect(place()?.face.note).toBe(SEEN_NOTE);
+  });
 });
 
 describe("NotificationsPlace", () => {

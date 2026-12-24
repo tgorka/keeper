@@ -277,6 +277,8 @@ export interface PlaceTie {
   link: string;
   verb: string;
   inward?: boolean;
+  /** Said on the stone itself while a person stands there, and pressed for `run`. */
+  says?: string;
   /** Go there: what the menu of that stone offers. */
   run?(): void;
 }

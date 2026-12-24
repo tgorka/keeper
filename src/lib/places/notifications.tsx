@@ -11,6 +11,7 @@ import type {
   PlaceReading,
   PlaceRow,
   PlacesPort,
+  PlaceTie,
   PlaceVm,
 } from "@/components/graph-journey/places/contract";
 import { countLabel } from "@/lib/count-label";
@@ -19,7 +20,7 @@ import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { useUpdateStore } from "@/lib/stores/update";
 import { leadTo } from "./leads";
-import { isFresh, type Notice, type NoticeSignals, noticesOf } from "./notices";
+import { isFresh, type Notice, type NoticeSignals, noticesOf, textsWait } from "./notices";
 import { publishPlace } from "./published";
 import {
   approvalsSignal,
@@ -27,6 +28,7 @@ import {
   proposalsSignal,
   recordingsSignal,
   syncSignal,
+  textsSignal,
   useAgentsRead,
   useDraftsRead,
   useSignal,
@@ -41,13 +43,15 @@ export type Kept = Pick<PlacesPort, "doc" | "change">;
 type Seen = Readonly<Record<string, number>>;
 
 /** What could not be read, by name, and whether an answer is still to come. */
-function gaps({ sync, jobs, approvals, proposals, drafts, agents }: NoticeSignals) {
+function gaps({ sync, jobs, approvals, proposals, texts, drafts, agents }: NoticeSignals) {
+  const unheard = texts.failed ?? texts.value?.unread[0] ?? null;
   const sources = [
     { name: "sync", value: sync.vm, failed: sync.failed },
     { name: "jobs", ...jobs },
     { name: "agents", ...agents },
     { name: "agents", ...approvals },
     { name: "proposed changes", ...proposals },
+    { name: "proposed texts", value: texts.value, failed: unheard },
     { name: "drafted messages", ...drafts },
   ];
   const unread = sources.filter(({ failed }) => failed !== null).map(({ name }) => name);
@@ -97,6 +101,22 @@ function raisedBy(notices: readonly Notice[], signals: NoticeSignals): PlaceLink
       ...place,
       target: { to: "place", id },
     }));
+}
+
+/** On the stone of each folder with proposed texts: how many wait, and the way to them. */
+function textTies({ texts }: NoticeSignals): PlaceTie[] {
+  const folders = texts.value?.folders ?? [];
+  // A stone may be of several drives: then each says whose it speaks of.
+  const several = new Set(folders.map(({ domain }) => domain)).size > 1;
+  return folders.map(({ id, link, domain, count }) => {
+    const target = leadTo({ to: "texts", folder: id });
+    return {
+      link,
+      verb: "Tells of",
+      says: several ? `${textsWait(count)} in ${domain}` : textsWait(count),
+      run: target.to === "elsewhere" ? target.run : undefined,
+    };
+  });
 }
 
 /**
@@ -156,7 +176,7 @@ export function notificationsVm(
       links: raisedBy(notices, signals),
       note: unread.length === 0 ? SEEN_NOTE : `${SEEN_NOTE} Not checked now: ${unread.join(", ")}.`,
     },
-    ties: [],
+    ties: textTies(signals),
   };
 }
 
@@ -166,6 +186,7 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
   const agents = useAgentsRead();
   const approvals = useSignal(approvalsSignal);
   const proposals = useSignal(proposalsSignal);
+  const texts = useSignal(textsSignal);
   const drafts = useDraftsRead();
   const sync = useSignal(syncSignal);
   const jobs = useSignal(jobsSignal);
@@ -180,6 +201,7 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
       agents,
       approvals,
       proposals,
+      texts,
       drafts,
       sync,
       jobs,
@@ -200,6 +222,7 @@ export function NotificationsPlace({ kept }: { kept: Kept }) {
     agents,
     approvals,
     proposals,
+    texts,
     drafts,
     sync,
     jobs,

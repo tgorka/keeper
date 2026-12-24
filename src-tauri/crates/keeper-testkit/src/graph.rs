@@ -4,8 +4,10 @@
 //! what a sync would bring — the rows and the receipt — is written there at
 //! once. So a test of a graph edit is refused what a server refuses.
 //!
-//! It answers `graph.apply`, `graph.preview_reversal` and `graph.reverse`.
-//! Content bodies and proposals are left out.
+//! It answers `graph.apply`, `graph.preview_reversal` and `graph.reverse`, and,
+//! for what a test files with [`GraphServer::propose`], `graph.proposals`,
+//! `graph.proposal` and `graph.decide`: a decision ends a proposal, or leaves it
+//! open, as keeper-hq's does. Who may propose what is left out.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,12 +15,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use keeper_graph_protocol::candidate::{self, Effects, Retained, Stamp, State, Verdict};
 use keeper_graph_protocol::change;
 use keeper_graph_protocol::file_ref::Write;
+use keeper_graph_protocol::generated::{is_describe, summary_ref, GENERATOR};
+use keeper_graph_protocol::inbox;
 use keeper_graph_protocol::inverse;
+use keeper_graph_protocol::proposal::{self, Proposal};
 use keeper_graph_protocol::request;
 use keeper_graph_protocol::scope::{client_scope, receipt_id};
 use keeper_graph_protocol::tag::normalise;
 use keeper_graph_protocol::vocabulary::{EntityType, Operation};
-use keeper_graph_protocol::wire::{Event, EventHeader};
+use keeper_graph_protocol::wire::{Event, EventHeader, ProposalRow};
+use keeper_graph_protocol::Refusal;
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
     ReplicaError, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal, WindowBase, WindowState,
@@ -38,6 +44,11 @@ pub struct GraphServer {
     events: Mutex<Vec<Event>>,
     sent: Mutex<Vec<(String, Value)>>,
     minted: AtomicU64,
+    proposals: Mutex<Vec<ProposalRow>>,
+    /// The nodes it takes no approval for.
+    inadmissible: Mutex<Vec<String>>,
+    /// The operations a device read with.
+    queried: Mutex<Vec<String>>,
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,7 +80,82 @@ impl GraphServer {
             events: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             minted: AtomicU64::new(1),
+            proposals: Mutex::new(Vec::new()),
+            inadmissible: Mutex::new(Vec::new()),
+            queried: Mutex::new(Vec::new()),
         })
+    }
+
+    /// File a proposal of `change` for this device's person to review: its id.
+    ///
+    /// # Panics
+    /// The contract takes no such change, or no such proposal.
+    pub fn propose(&self, change: &Value) -> String {
+        let id = self.mint();
+        let parsed = change::parse(change, normalise).expect("a change");
+        let reviewers = vec![self.actor.clone()];
+        let made = Proposal::new(id.clone(), None, parsed, reviewers.clone(), None);
+        let digest = proposal::digest(&self.domain, &made.expect("a proposal")).expect("a digest");
+        let mut proposals = held(&self.proposals);
+        let at = u64::try_from(proposals.len()).unwrap_or(0) + 1;
+        proposals.push(ProposalRow {
+            id: format!("{id}/1"),
+            proposal_id: id.clone(),
+            revision: "1".to_owned(),
+            status: inbox::OPEN.to_owned(),
+            reason: None,
+            digest,
+            change: change.clone(),
+            reviewers,
+            expires_at_ms: None,
+            proposer_actor: "tool-describe".to_owned(),
+            created_at_ms: at,
+            decided_at_ms: None,
+            decided_by: None,
+            decided_event_id: None,
+        });
+        id
+    }
+
+    /// Have `actor` be who proposed `id`.
+    pub fn proposed_by(&self, id: &str, actor: &str) {
+        for row in held(&self.proposals).iter_mut() {
+            if row.proposal_id == id {
+                actor.clone_into(&mut row.proposer_actor);
+            }
+        }
+    }
+
+    /// Refuse every approval that would write node `node`, as keeper-hq does once
+    /// a text may not be made from its source any more.
+    pub fn refuse(&self, node: &str) {
+        held(&self.inadmissible).push(node.to_owned());
+    }
+
+    /// How proposal `id` stands.
+    #[must_use]
+    pub fn status(&self, id: &str) -> Option<String> {
+        let proposals = held(&self.proposals);
+        let row = proposals.iter().find(|row| row.proposal_id == id)?;
+        Some(row.status.clone())
+    }
+
+    /// How often `operation` was read.
+    #[must_use]
+    pub fn queries(&self, operation: &str) -> usize {
+        let queried = held(&self.queried);
+        queried.iter().filter(|id| *id == operation).count()
+    }
+
+    /// Every decision sent, in order: the proposal it names, and what it says.
+    #[must_use]
+    pub fn decisions(&self) -> Vec<(String, String)> {
+        let sent = held(&self.sent);
+        let of = |sent: &Value, key: &str| sent["payload"][key].as_str().map(str::to_owned);
+        let decided = sent.iter().filter(|(id, _)| id == proposal::DECIDE);
+        decided
+            .filter_map(|(_, sent)| Some((of(sent, "proposal_id")?, of(sent, "decision")?)))
+            .collect()
     }
 
     pub fn set_online(&self, online: bool) {
@@ -141,15 +227,31 @@ impl GraphServer {
         self.images("kg_contents", COLUMNS, such, params)
     }
 
-    /// What `effects` leave of the rows, and the receipt.
-    fn write(&self, descriptor: &str, sent: &Value, verdict: Verdict) -> Result<(), ReplicaError> {
-        let (outcome, reason, detail, effects) = match verdict {
+    /// What `verdict` leaves of the rows, and the receipt; the event it made.
+    fn write(
+        &self,
+        descriptor: &str,
+        sent: &Value,
+        verdict: Verdict,
+    ) -> Result<Option<String>, ReplicaError> {
+        let settled = match verdict {
             Verdict::Accepted(effects) => ("accepted", None, effects.detail(), Some(effects)),
             Verdict::Conflict(detail) => ("rejected", Some("conflict".to_owned()), detail, None),
             Verdict::Refused(refusal) => {
                 ("rejected", Some(refusal.code().to_owned()), json!({}), None)
             }
         };
+        self.settle(descriptor, sent, settled)
+    }
+
+    /// Write the receipt of an outcome with its reason, its detail and, of an
+    /// accepted one, what it does.
+    fn settle(
+        &self,
+        descriptor: &str,
+        sent: &Value,
+        (outcome, reason, detail, effects): (&str, Option<String>, Value, Option<Effects>),
+    ) -> Result<Option<String>, ReplicaError> {
         let mut rows = Vec::new();
         let mut event = None;
         if let Some(effects) = effects {
@@ -178,7 +280,119 @@ impl GraphServer {
                 "author_actor": self.actor, "author_client": self.client,
             }),
         ));
-        self.inner.mutate(rows).map(drop)
+        self.inner.mutate(rows)?;
+        Ok(event.map(|(id, _)| id))
+    }
+
+    /// `graph.decide`: the decision ends an open proposal, but one the contract
+    /// admits no text for stays open for its reviewer to refuse.
+    fn decide(&self, sent: &Value) -> Result<(), ReplicaError> {
+        let refused = |code: &str| ("rejected", Some(code.to_owned()), json!({}), None);
+        let mut end: Option<(&str, Option<String>)> = None;
+        let mut row = None;
+        let settled = match proposal::parse_decide(&sent["payload"]) {
+            Err(refusal) => refused(refusal.code()),
+            Ok(asked) => {
+                let proposals = held(&self.proposals);
+                row = proposals
+                    .iter()
+                    .find(|row| {
+                        row.proposal_id == asked.proposal_id
+                            && row.revision == asked.proposal_revision
+                    })
+                    .cloned();
+                drop(proposals);
+                match &row {
+                    None => refused("forbidden"),
+                    Some(row)
+                        if row.status != inbox::OPEN || row.digest != asked.proposal_digest =>
+                    {
+                        refused("proposal_stale")
+                    }
+                    Some(_) if asked.verdict == proposal::Verdict::Reject => {
+                        end = Some(("rejected", None));
+                        ("proposed", None, proposal::decided_detail(&asked), None)
+                    }
+                    Some(row) => match self.judged(&row.change) {
+                        Verdict::Accepted(effects) if self.admits(&effects) => {
+                            ("accepted", None, effects.detail(), Some(effects))
+                        }
+                        Verdict::Accepted(_) => refused(Refusal::InvalidChange.code()),
+                        Verdict::Conflict(_) | Verdict::Refused(_) => {
+                            end = Some(("rejected", Some("proposal_stale".to_owned())));
+                            refused("proposal_stale")
+                        }
+                    },
+                }
+            }
+        };
+        let event = self.settle(proposal::DECIDE, sent, settled)?;
+        if event.is_some() {
+            end = Some(("approved", None));
+        }
+        if let (Some(row), Some((status, reason))) = (row, end) {
+            for one in held(&self.proposals).iter_mut() {
+                if one.id == row.id {
+                    status.clone_into(&mut one.status);
+                    one.reason.clone_from(&reason);
+                    one.decided_event_id.clone_from(&event);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn judged(&self, change: &Value) -> Verdict {
+        match change::parse(change, normalise) {
+            Ok(change) => candidate::apply(self, &change, &self.stamp(), &mut || self.mint()),
+            Err(refusal) => Verdict::Refused(refusal),
+        }
+    }
+
+    fn admits(&self, effects: &Effects) -> bool {
+        let refused = held(&self.inadmissible);
+        !effects.ops.iter().any(|op| refused.contains(&op.entity_id))
+    }
+
+    /// `graph.proposals` and `graph.proposal`, by the contract's own list.
+    fn reviewed(&self, operation: &str, params: &Value) -> Result<Vec<Image>, ReplicaError> {
+        let proposals = held(&self.proposals);
+        if operation == "graph.proposal" {
+            let rows = proposals
+                .iter()
+                .filter(|row| params["proposal_id"] == row.proposal_id.as_str());
+            return Ok(rows.filter_map(as_row).collect());
+        }
+        let revisions: Vec<inbox::Revision> = proposals
+            .iter()
+            .map(|row| inbox::Revision {
+                id: row.id.clone(),
+                graph: self.domain.clone(),
+                proposal_id: row.proposal_id.clone(),
+                revision: row.revision.clone(),
+                status: row.status.clone(),
+                digest: row.digest.clone(),
+                reviewers: row.reviewers.clone(),
+                expires_at_ms: row.expires_at_ms,
+                proposer_actor: row.proposer_actor.clone(),
+                created_at_ms: row.created_at_ms,
+                source_labels: Vec::new(),
+                op_count: row.change["ops"]
+                    .as_array()
+                    .and_then(|ops| u32::try_from(ops.len()).ok())
+                    .unwrap_or(0),
+            })
+            .collect();
+        let caller = inbox::Caller {
+            actor_id: self.actor.clone(),
+            kind: inbox::CallerKind::Person,
+            reads_graph: true,
+            reviewer: true,
+            labels: Vec::new(),
+        };
+        let page = inbox::list(&self.domain, &revisions, &caller, params, 1)
+            .map_err(|refusal| ReplicaError::Client(refusal.code().to_owned()))?;
+        Ok(as_row(&page).into_iter().collect())
     }
 
     fn header(&self, descriptor: &str, effects: &Effects) -> EventHeader {
@@ -201,6 +415,15 @@ impl GraphServer {
     fn accepted(&self, effects: &Effects, event: &str) -> Vec<RowOp> {
         let by = json!({"graph": self.domain, "author_actor": self.actor,
             "author_client": self.client});
+        // The contents a node of this event names as a model's.
+        let marks: Vec<String> = effects
+            .ops
+            .iter()
+            .filter(|op| op.entity_type == EntityType::Node)
+            .filter_map(|op| op.after_value.as_ref()?.as_object())
+            .filter(|node| is_describe(node))
+            .filter_map(|node| Some(summary_ref(node)?.0))
+            .collect();
         let mut rows = Vec::new();
         for op in &effects.ops {
             let table = match op.entity_type {
@@ -232,6 +455,13 @@ impl GraphServer {
                     row.insert(key.to_owned(), text);
                 }
             }
+            if op.entity_type == EntityType::Content {
+                let marked = marks.contains(&op.entity_id) || self.marked(&op.entity_id);
+                row.insert(
+                    "generated_by".to_owned(),
+                    json!(marked.then_some(GENERATOR)),
+                );
+            }
             row.insert("created_event_id".to_owned(), json!(event));
             if op.entity_type != EntityType::NodeTag {
                 row.insert("updated_event_id".to_owned(), json!(event));
@@ -255,6 +485,12 @@ impl GraphServer {
         rows
     }
 
+    /// Whether the content `id` has its mark already: nothing takes it away.
+    fn marked(&self, id: &str) -> bool {
+        let such = "SELECT id FROM kg_contents WHERE id = ?1 AND generated_by IS NOT NULL";
+        !self.rows(such, &[json!(id)]).is_empty()
+    }
+
     fn stamp(&self) -> Stamp<'_> {
         Stamp {
             time_ms: 1,
@@ -270,23 +506,29 @@ impl GraphServer {
     }
 
     fn command(&self, operation: &str, sent: &Value) -> Result<(), ReplicaError> {
-        let refused = |refusal: keeper_graph_protocol::Refusal| Verdict::Refused(refusal);
+        let refused = |refusal: Refusal| Verdict::Refused(refusal);
         let mut mint = || self.mint();
         let verdict = match operation {
-            "graph.apply" => match change::parse(&sent["payload"], normalise) {
-                Ok(change) => candidate::apply(self, &change, &self.stamp(), &mut mint),
-                Err(refusal) => refused(refusal),
-            },
+            proposal::DECIDE => return self.decide(sent),
+            "graph.apply" => self.judged(&sent["payload"]),
             "graph.reverse" => match inverse::parse_reverse(&sent["payload"]) {
                 Ok(asked) => match self.event(&asked.target.event_id) {
                     Some(event) => inverse::reverse(self, &event, &asked, &self.stamp(), &mut mint),
-                    None => refused(keeper_graph_protocol::Refusal::InvalidChange),
+                    None => refused(Refusal::InvalidChange),
                 },
                 Err(refusal) => refused(refusal),
             },
             _ => return Err(unheard(operation)),
         };
-        self.write(operation, sent, verdict)
+        self.write(operation, sent, verdict).map(drop)
+    }
+}
+
+/// `value` as the one row an answer is.
+fn as_row(value: &impl serde::Serialize) -> Option<Image> {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(row)) => Some(row),
+        _ => None,
     }
 }
 
@@ -443,8 +685,14 @@ impl Replica for GraphServer {
         self.inner.mutate_superseding(ops, earlier)
     }
     fn remote_query(&self, operation_id: &str, params: Value) -> Result<Vec<Image>, ReplicaError> {
-        if operation_id != "graph.preview_reversal" {
+        if *held(&self.link) != LinkState::Connected {
             return Err(unheard(operation_id));
+        }
+        held(&self.queried).push(operation_id.to_owned());
+        match operation_id {
+            "graph.preview_reversal" => {}
+            "graph.proposals" | "graph.proposal" => return self.reviewed(operation_id, &params),
+            _ => return Err(unheard(operation_id)),
         }
         let event = params["event_id"].as_str().and_then(|id| self.event(id));
         let event = event.ok_or_else(|| unheard(operation_id))?;

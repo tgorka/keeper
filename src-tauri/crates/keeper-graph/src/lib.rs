@@ -61,6 +61,8 @@ mod live;
 pub mod module;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod projection;
+#[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
+pub mod proposed_texts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod query;
 #[cfg(feature = "module")]

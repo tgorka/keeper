@@ -876,11 +876,14 @@ fn increment_count(counts: &mut Vec<WireKindCountVm>, kind: &str) {
     }
 }
 
-fn compute_digest(domain: &str, row: &ProposalRow) -> Option<String> {
+/// The digest of `row` as this build reads its change.
+pub(crate) fn compute_digest(domain: &str, row: &ProposalRow) -> Option<String> {
     let parsed = change::parse(&row.change, normalise).ok()?;
+    // The digest names the revision, which a proposal counts from its base.
+    let base = row.revision.parse::<u128>().ok()?.checked_sub(1)?;
     let built = proposal::Proposal::new(
         row.proposal_id.clone(),
-        None,
+        (base > 0).then(|| base.to_string()),
         parsed,
         row.reviewers.clone(),
         row.expires_at_ms,

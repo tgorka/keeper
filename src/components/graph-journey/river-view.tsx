@@ -2382,6 +2382,14 @@ export default function RiverView({
     [keptDoc, byId, answers, atlas, focusedId, rowsByLink, selectedRow, onPlace, standing],
   );
 
+  /** What the places say on this very stone, each a way to it (D-85). */
+  const spoken = useMemo(() => {
+    if (onPlace !== null || standing || atlas === null || focusedId === null) return [];
+    const here = linksOf(atlas, focusedId);
+    const ties = [...byId.values()].flatMap(({ ties }) => ties);
+    return ties.filter(({ link, says }) => says !== undefined && here.includes(link));
+  }, [byId, atlas, focusedId, onPlace, standing]);
+
   // ── A relationship, asked about at its name (JP/AD-11) ──
 
   const [related, setRelated] = useState<{ relation: Relation; anchor: HTMLElement } | null>(null);
@@ -3982,6 +3990,21 @@ export default function RiverView({
                   strip={
                     <>
                       {placeHere === null && replaceFlag}
+                      {spoken.length > 0 && (
+                        <div className="place-strip">
+                          {spoken.map(({ link, says, run }) => (
+                            <button
+                              key={link}
+                              type="button"
+                              className="place-stone-act"
+                              onClick={run}
+                            >
+                              <span className="place-stone-act-label">{says}</span>
+                              <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       {feature !== null && places.inFolder !== null && (
                         <feature.PlaceStrip
                           place={places.inFolder}
@@ -3995,7 +4018,9 @@ export default function RiverView({
                   }
                   stripped={
                     placeHere === null &&
-                    ((feature !== null && places.inFolder !== null) || replaceFlag !== false)
+                    ((feature !== null && places.inFolder !== null) ||
+                      spoken.length > 0 ||
+                      replaceFlag !== false)
                   }
                   cameFrom={
                     (placeHere === null && !standing) || walk.backTo === "map" ? null : walk.back

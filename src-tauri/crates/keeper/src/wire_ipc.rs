@@ -522,7 +522,7 @@ pub(crate) mod linked {
     }
 
     /// The core's refusal back as the module's error.
-    fn op_error(error: &CoreError) -> OpError {
+    pub(crate) fn op_error(error: &CoreError) -> OpError {
         let code = match error.code.as_str() {
             "NOT_FOUND" => ErrorCode::NotFound,
             "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,

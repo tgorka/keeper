@@ -11,6 +11,7 @@ import type { FailureNoticeVm } from "@/lib/ipc/gen/FailureNoticeVm";
 import type { FailureOperation } from "@/lib/ipc/gen/FailureOperation";
 import type { HomeFaultVm } from "@/lib/ipc/gen/HomeFaultVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
+import type { ProposedFoldersVm } from "@/lib/ipc/gen/ProposedFoldersVm";
 import type { UpdatePhase } from "@/lib/stores/update";
 import { driveName } from "./drive-name";
 import type { Lead } from "./leads";
@@ -53,6 +54,8 @@ export interface NoticeSignals {
   agents: Heard<readonly AgentSessionRowVm[]>;
   approvals: Heard<AgentApprovalVm[]>;
   proposals: Heard<WireProposalsVm>;
+  /** The folders with texts a model proposed. */
+  texts: Heard<ProposedFoldersVm>;
   /** The messages programs on this computer drafted. */
   drafts: Heard<readonly MessagesDraftVm[]>;
   sync: SyncRead;
@@ -152,6 +155,37 @@ function proposalNotices({ proposals }: NoticeSignals): Notice[] {
       from: null,
     },
   ];
+}
+
+/** How many texts of a folder wait for the person. */
+export const textsWait = (count: number): string =>
+  `${plural(count, "text", "texts")} ${count === 1 ? "waits" : "wait"} for you`;
+
+/** The texts a model proposed: a row for each folder, since those of one are decided together. */
+function textNotices({ texts }: NoticeSignals): Notice[] {
+  const all = (texts.value?.folders ?? []).map(
+    ({ id, title, domain, count, newest, newestAtMs }): Notice => ({
+      id: `texts:${id}`,
+      covers: [`texts:${id}:${newest}`],
+      title: `${textsWait(count)} in ${title}`,
+      detail: "A model wrote what the folder and the things in it are",
+      icon: "file",
+      tone: "warn",
+      atMs: newestAtMs,
+      domain,
+      lead: { to: "texts", folder: id },
+      from: null,
+    }),
+  );
+  return capped(all, (count) => ({
+    id: "texts",
+    title: `Texts wait for you in ${count} more folders`,
+    detail: null,
+    icon: "file",
+    domain: null,
+    lead: { to: "section", section: "local-api" },
+    from: null,
+  }));
 }
 
 /**
@@ -386,6 +420,7 @@ export function noticesOf(signals: NoticeSignals): Notice[] {
   return [
     ...agentNotices(signals),
     ...proposalNotices(signals),
+    ...textNotices(signals),
     ...draftNotices(signals),
     ...syncNotices(signals),
     ...jobNotices(signals),
