@@ -795,6 +795,7 @@ describe("schema 20 contract: rooms and live files (C6-REQ-01..04)", () => {
       expect(v).toBeGreaterThan(0);
     }
     expect(limitsMap.filesLiveMaxBytes).toBe(524288);
+    expect(limitsMap.filesLiveCrdtMaxBytes).toBe(4194304);
 
     // 2. Every declared refusal code is exercised by at least one vector.
     const seenRoomRefusals = new Set<string>();
@@ -1244,8 +1245,8 @@ describe("schema 20 contract: rooms and live files (C6-REQ-01..04)", () => {
             return { outcome: "rejected", code: "files_live.invalid_crdt" };
           }
           if (
-            (act.incoming_crdt_bytes ?? 0) > limitsMap.filesLiveMaxBytes ||
-            (act.merged_crdt_bytes ?? 0) > limitsMap.filesLiveMaxBytes ||
+            (act.incoming_crdt_bytes ?? 0) > limitsMap.filesLiveCrdtMaxBytes ||
+            (act.merged_crdt_bytes ?? 0) > limitsMap.filesLiveCrdtMaxBytes ||
             (act.merged_text_bytes ?? 0) > limitsMap.filesLiveMaxBytes
           ) {
             return { outcome: "rejected", code: "files_live.too_large" };
@@ -1277,7 +1278,7 @@ describe("schema 20 contract: rooms and live files (C6-REQ-01..04)", () => {
           return { outcome: "rejected", code: "files_live.not_text" };
         }
         if (
-          (act.merged_crdt_bytes ?? live.crdt_bytes) > limitsMap.filesLiveMaxBytes ||
+          (act.merged_crdt_bytes ?? live.crdt_bytes) > limitsMap.filesLiveCrdtMaxBytes ||
           (act.merged_text_bytes ?? live.text_bytes) > limitsMap.filesLiveMaxBytes
         ) {
           return { outcome: "rejected", code: "files_live.too_large" };

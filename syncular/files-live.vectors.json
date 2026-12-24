@@ -1,8 +1,9 @@
 {
-  "about": "The live files contract's shared vectors (epic-rooms story 6.1, CV/AD-12, syncular/README.md *Live files*). `limits` mirrors the filesLive* bounds of limits.json (512 KiB = 524,288 bytes). `refusals` lists every stable refusal code; `cases` pins open, sparse CRDT edits, role fences (reader, agent, lost role), 512 KiB bound, metadata immutability, checkpoint, outside-change merge without conflict copy, and close. Domains are called alpha and beta; no private names.",
+  "about": "The live files contract's shared vectors (epic-rooms story 6.1, CV/AD-12, syncular/README.md *Live files*). `limits` mirrors the filesLive* bounds of limits.json (text 512 KiB, its Yjs document 4 MiB). `refusals` lists every stable refusal code; `cases` pins open, sparse CRDT edits, role fences (reader, agent, lost role), both bounds, metadata immutability, checkpoint, outside-change merge without conflict copy, and close. Domains are called alpha and beta; no private names.",
   "contract_version": 1,
   "limits": {
     "filesLiveMaxBytes": 524288,
+    "filesLiveCrdtMaxBytes": 4194304,
     "filesLiveMaxOpenPerDomain": 64,
     "filesLiveCheckpointIntervalMs": 30000,
     "filesLiveIdleTtlMs": 300000,
@@ -126,7 +127,7 @@
       "expect": { "outcome": "accepted" }
     },
     {
-      "name": "editor pushes CRDT-only sparse update within 512 KiB",
+      "name": "editor goes on in a file whose edit history outgrew its text",
       "state": {
         "domain": "alpha",
         "open_count": 1,
@@ -156,9 +157,9 @@
         "entry_id": "01J0000000000000000000F001",
         "changed_columns": ["crdt"],
         "crdt_valid": true,
-        "incoming_crdt_bytes": 524288,
-        "merged_crdt_bytes": 524288,
-        "merged_text_bytes": 500000
+        "incoming_crdt_bytes": 4194304,
+        "merged_crdt_bytes": 4194304,
+        "merged_text_bytes": 524288
       },
       "expect": { "outcome": "accepted" }
     },
@@ -395,7 +396,7 @@
       "expect": { "outcome": "rejected", "code": "files_live.invalid_crdt" }
     },
     {
-      "name": "refuse merged crdt bytes past 512 KiB bound (524288 + 1, C6-REQ-13)",
+      "name": "refuse a merged Yjs document past 4 MiB (4194304 + 1, C6-REQ-13)",
       "state": {
         "domain": "alpha",
         "open_count": 1,
@@ -410,8 +411,29 @@
         "changed_columns": ["crdt"],
         "crdt_valid": true,
         "incoming_crdt_bytes": 1000,
-        "merged_crdt_bytes": 524289,
+        "merged_crdt_bytes": 4194305,
         "merged_text_bytes": 400000
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.too_large" }
+    },
+    {
+      "name": "refuse merged text past 512 KiB (524288 + 1, C6-REQ-13)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 1000,
+        "merged_crdt_bytes": 600000,
+        "merged_text_bytes": 524289
       },
       "expect": { "outcome": "rejected", "code": "files_live.too_large" }
     },

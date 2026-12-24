@@ -72,8 +72,8 @@ CREATE INDEX room_messages_room_id ON room_messages (room_id);
 
 -- One currently open live-edited text file of this database. `id` is the
 -- `files_entries.id` ULID; `live_key` is `<domain>/<id>` (`files_live` scope);
--- `crdt` holds server-merged Yjs-v1 bytes (`yjs-doc`, `Y.Text("text")`) bounded
--- to `filesLiveMaxBytes` (512 KiB).
+-- `crdt` holds server-merged Yjs-v1 bytes (`yjs-doc`, `Y.Text("text")`), at
+-- most `filesLiveCrdtMaxBytes`; its text is at most `filesLiveMaxBytes`.
 CREATE TABLE files_live (
   id TEXT PRIMARY KEY,
   domain TEXT NOT NULL,
