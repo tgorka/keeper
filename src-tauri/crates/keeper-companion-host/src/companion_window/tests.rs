@@ -30,10 +30,12 @@ while read -r line; do
     *LEAVE*) echo '{"is":"external","url":"https://example.com/a"}'
              echo '{"is":"external","url":"file:///etc/passwd"}'
              echo '{"is":"geometry","width":900,"height":700,"place":[1,2],"maximized":false}' ;;
+    *HIDE*) echo '{"is":"geometry","width":920,"height":680,"place":[4,5],"maximized":false}'
+            echo '{"is":"hidden"}' ;;
+    *CROSSED_HIDE*) read -r line
+                    echo '{"is":"hidden"}' ;;
     *SHUT*) echo '{"is":"closed"}'; sleep 1 & exit 0 ;;
     *BUSY*) sleep 1; echo '{"is":"closed"}'; exit 0 ;;
-    *CROSSED*) read -r line; read -r line
-               echo '{"is":"raised"}'; sleep 0.1; echo '{"is":"closed"}'; sleep 1; exit 0 ;;
     *HANGS*) exec sleep 60 ;;
     *'"raise"'*) echo '{"is":"raised"}' ;;
     *'"close"'*) echo '{"is":"closed"}'; exit 0 ;;
@@ -296,11 +298,10 @@ async fn a_window_that_crashed_is_started_only_when_asked_for() {
 
 /// A place asked for while the window ends is not told to a window that goes: it waits
 /// until that one is over and has a window of its own. Whether the window said that it
-/// was closed, was closed and could not say so yet, came forward before it heard of the
-/// close, or crashed.
+/// was closed, was closed and could not say so yet, or crashed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_place_asked_for_as_the_window_ends_is_opened() {
-    for ends in ["SHUT", "BUSY", "CROSSED", "CRASH"] {
+    for ends in ["SHUT", "BUSY", "CRASH"] {
         let shell = Shell::new(STANDS_IN);
         let mut windows = windows();
         windows.waits.close = Duration::from_secs(10);
@@ -318,6 +319,40 @@ async fn a_place_asked_for_as_the_window_ends_is_opened() {
         let places: Vec<_> = anew.expect("told").matches("/thread/t").collect();
         assert_eq!(places.len(), 2, "{ends}: {told}");
     }
+}
+
+/// Closing the window hides it without ending its process; reopening reuses the
+/// warm process at once without a 400 ms wait, even when `hidden` crosses in
+/// flight with `open`, and disconnecting still kills it and wipes its web data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_window_hides_it_and_reopening_reuses_the_warm_process() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = windows();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/HIDE").await, Ok(true));
+    until(|| data::geometry(&shell.data()).is_some()).await;
+    let kept = shell.web_data();
+    std::fs::write(kept.join("cookies"), "signed in").expect("kept");
+
+    let start = Instant::now();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/thread/t1").await, Ok(true));
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "reused warm process without 400 ms wait: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(shell.starts(), 1);
+
+    // An in-flight `hidden` arriving right before `raised` is ignored cleanly.
+    assert_eq!(
+        open(&windows, &shell, ORIGIN, "/CROSSED_HIDE").await,
+        Ok(true)
+    );
+    assert_eq!(open(&windows, &shell, ORIGIN, "/thread/t2").await, Ok(true));
+    assert_eq!(shell.starts(), 1);
+
+    windows.disconnected(&shell).await.expect("gone");
+    assert!(!kept.exists());
+    assert!(shell.note("told").contains(r#"{"do":"close"}"#));
 }
 
 /// It waits no longer than a window may take to end, and one that is not known to be
@@ -456,7 +491,8 @@ async fn each_connection_has_web_data_of_its_own() {
 
     let later = self::windows();
     assert_eq!(open_first(&later, &shell).await, Ok(true));
-    assert!(shell.web_data() != second && !second.exists());
+    assert_ne!(shell.web_data(), second);
+    until(|| !second.exists()).await;
 }
 
 /// A keeper that starts after a disconnect of which nothing could be done on
@@ -499,7 +535,8 @@ async fn a_keeper_started_later_never_meets_old_web_data() {
     mode(0o700);
     assert_eq!(open_first(&later, &shell).await, Ok(true));
     let new = shell.web_data();
-    assert!(new != old && !new.join("cookies").exists() && !old.exists());
+    assert!(new != old && !new.join("cookies").exists());
+    until(|| !old.exists()).await;
 }
 
 /// A line that is broken, or longer than either side writes, ends the

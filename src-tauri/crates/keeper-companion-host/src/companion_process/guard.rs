@@ -46,6 +46,8 @@ pub(crate) fn navigation(to: &Url, origin: &Url) -> Verdict {
 pub(crate) enum Way {
     /// It is there.
     There,
+    /// Move the loaded client there in place.
+    Navigate,
     /// Load it: another document.
     Load,
     /// Load an empty page and then it: the page is that document already, so
@@ -67,8 +69,26 @@ pub(crate) fn way(now: Option<&Url>, to: &Url, broken: bool) -> Way {
             None if !broken => Way::There,
             _ => Way::Anew,
         },
+        Some(now)
+            if !broken
+                && same_origin(now, to)
+                && now.path() != "/pair"
+                && to.path() != "/pair"
+                && to.fragment().is_none() =>
+        {
+            Way::Navigate
+        }
         _ => Way::Load,
     }
+}
+
+/// The script that moves a loaded client in place to `to`'s path and query.
+pub(crate) fn navigate_script(to: &Url) -> Option<String> {
+    let target = &to[url::Position::BeforePath..url::Position::AfterQuery];
+    let encoded = serde_json::to_string(target).ok()?;
+    Some(format!(
+        "(() => {{\n  const to = {encoded};\n  if (location.pathname + location.search !== to) {{\n    history.pushState(null, \"\", to);\n    dispatchEvent(new PopStateEvent(\"popstate\"));\n  }}\n}})();"
+    ))
 }
 
 #[cfg(test)]
@@ -122,27 +142,37 @@ mod tests {
         }
     }
 
-    /// Only a fragment apart is the same document, and a code in one is read
-    /// only by a document that loads.
+    /// Only a fragment apart is the same document, a code in one is read only
+    /// by a document that loads, and a loaded client moves between places on
+    /// its own origin in place.
     #[test]
     fn a_code_always_gets_a_document_that_loads() {
         let at = |path: &str| url(&format!("http://127.0.0.1:3773{path}"));
         for (now, to, broken, way) in [
             (None, "/pair#token=a", false, Way::Load),
+            (None, "/thread/t1", false, Way::Load),
             (Some("/"), "/pair#token=a", false, Way::Load),
+            (Some("/"), "/pair", false, Way::Load),
+            (Some("/pair"), "/thread/t1", false, Way::Load),
             (Some("/pair"), "/pair#token=a", false, Way::Anew),
             (Some("/pair#token=a"), "/pair#token=b", false, Way::Anew),
             (Some("/pair#token=a"), "/pair#token=a", false, Way::Anew),
-            (Some("/thread/t1"), "/thread/t2", false, Way::Load),
+            (Some("/pair"), "/pair", false, Way::There),
+            (Some("/thread/t1"), "/thread/t2", false, Way::Navigate),
+            (Some("/thread/t1"), "/thread/t2", true, Way::Load),
+            (Some("/thread/t1"), "/thread/t2#m", false, Way::Load),
             (Some("/thread/t1"), "/thread/t1", false, Way::There),
             (Some("/thread/t1#m"), "/thread/t1", false, Way::There),
+            (Some("/thread/t1"), "/thread/t1#m", false, Way::Anew),
             (Some("/thread/t1"), "/thread/t1", true, Way::Anew),
-            (Some("/new"), "/new?prompt=a", false, Way::Load),
+            (Some("/new"), "/new?prompt=a", false, Way::Navigate),
+            (Some("/new?prompt=a"), "/new?prompt=b", false, Way::Navigate),
+            (Some("/new?prompt=a"), "/new?prompt=a", false, Way::There),
             (
                 Some("/"),
                 "/linked/env-local/env-remote/t1?connect=true",
                 false,
-                Way::Load,
+                Way::Navigate,
             ),
             (
                 Some("/linked/env-local/env-remote/t1?connect=true"),
@@ -154,14 +184,41 @@ mod tests {
                 Some("/linked/env-local/env-remote/t1?connect=true"),
                 "/linked/env-local/env-remote/t1?connect=true&prompt=hi",
                 false,
-                Way::Load,
+                Way::Navigate,
             ),
         ] {
             assert_eq!(
                 super::way(now.map(at).as_ref(), &at(to), broken),
                 way,
-                "{now:?} {to}"
+                "{now:?} {to} broken={broken}"
             );
         }
+        assert_eq!(
+            super::way(Some(&url("about:blank")), &at("/thread/t1"), false),
+            Way::Load
+        );
+        assert_eq!(
+            super::way(
+                Some(&url("http://127.0.0.1:3774/thread/t1")),
+                &at("/thread/t2"),
+                false,
+            ),
+            Way::Load
+        );
+    }
+
+    /// Client-side navigation JSON-encodes path and query with no raw
+    /// interpolation.
+    #[test]
+    fn client_navigation_encodes_path_and_query_safely() {
+        let plain = url("http://127.0.0.1:3773/env-1/thread-2?prompt=hi+there");
+        let script = navigate_script(&plain).expect("a script");
+        assert!(script.contains(r#"const to = "/env-1/thread-2?prompt=hi+there";"#));
+        assert!(script.contains(r#"history.pushState(null, "", to);"#));
+        assert!(script.contains(r#"dispatchEvent(new PopStateEvent("popstate"));"#));
+
+        let tricky = url("http://127.0.0.1:3773/new?prompt=\";alert(1);//</script>");
+        let script = navigate_script(&tricky).expect("a script");
+        assert!(!script.contains("\";alert(1)"));
     }
 }

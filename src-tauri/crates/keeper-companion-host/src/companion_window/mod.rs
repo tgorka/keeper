@@ -160,20 +160,17 @@ enum Word {
     Nothing,
     /// It came forward.
     Came,
-    /// The person closed it.
+    /// The person closed it; its process stays warm, hidden.
+    Hidden,
+    /// The window ended.
     Closed,
 }
-
-/// How long after it came forward a window may still say that it was closed before:
-/// the system tells it of a close by another way than keeper tells it to come, and on a
-/// busy machine the later of the two may arrive first. No person closes a window so
-/// soon after they saw it come.
-const CROSSES: Duration = Duration::from_millis(400);
 
 /// The companion window: one at most.
 #[derive(Default)]
 pub struct Windows {
     state: tokio::sync::Mutex<State>,
+    sweeping: Arc<tokio::sync::Mutex<()>>,
     waits: Waits,
 }
 
@@ -270,9 +267,14 @@ impl Windows {
             tracing::warn!(%error, "companion: no private web data for the window");
             window_failed()
         })?;
-        // What earlier connections left goes now if it can; it is not used
-        // either way.
-        sweep(host, &data_dir, Some(store)).await;
+        // What earlier connections left goes in the background so it never
+        // holds up starting the window; it is not used either way.
+        let (sweep_host, sweep_dir, sweeping) =
+            (host.clone(), data_dir.clone(), Arc::clone(&self.sweeping));
+        tokio::spawn(async move {
+            let _guard = sweeping.lock().await;
+            sweep(&sweep_host, &sweep_dir, Some(store)).await;
+        });
         let program = host.program().map_err(|error| {
             tracing::warn!(%error, "companion: keeper's own program was not found");
             window_failed()
@@ -333,6 +335,7 @@ impl Windows {
             }
             state.open = None;
         }
+        let _guard = self.sweeping.lock().await;
         if !sweep(host, &data_dir, None).await {
             return Err(data_left());
         }
@@ -353,6 +356,7 @@ impl Windows {
         let Some(data_dir) = host.data_dir().filter(|_| state.open.is_none()) else {
             return;
         };
+        let _guard = self.sweeping.lock().await;
         let at = data_dir.clone();
         match blocking(move || data::current(&at)).await {
             Ok(kept) => {
@@ -404,10 +408,10 @@ async fn blocking<T: Send + 'static>(
 
 impl Open {
     /// Take the window to `place` and bring it forward; `false` when it is
-    /// over or closed, or is before it did that, and when it does not do it
+    /// over or closed, or ends before it did that, and when it does not do it
     /// `within`.
     async fn show(&mut self, place: &Place, within: Duration) -> bool {
-        if *self.word.borrow_and_update() == Word::Closed {
+        if !self.process.runs() || *self.word.borrow_and_update() == Word::Closed {
             return false;
         }
         // Opened as it is, unless it waits to be signed in.
@@ -422,17 +426,25 @@ impl Open {
             return false;
         }
         let mut over = self.process.over();
-        let spoke = tokio::select! {
-            // An error is that it can say nothing more.
-            spoke = self.word.changed() => spoke.is_ok(),
+        let came = async {
+            while self.word.changed().await.is_ok() {
+                match *self.word.borrow_and_update() {
+                    Word::Came => return true,
+                    Word::Closed => return false,
+                    Word::Nothing | Word::Hidden => {}
+                }
+            }
+            false
+        };
+        let shown = tokio::select! {
+            shown = came => shown,
             _ = over.wait_for(|over| *over) => false,
             () = tokio::time::sleep(within) => {
                 tracing::warn!("companion: the window does not come forward");
                 false
             }
         };
-        let closed = self.word.wait_for(|word| *word == Word::Closed);
-        spoke && tokio::time::timeout(CROSSES, closed).await.is_err()
+        shown && !*over.borrow() && *self.word.borrow() != Word::Closed
     }
 }
 
@@ -506,8 +518,12 @@ fn listener() -> (
         FromWindow::Geometry(geometry) => {
             stands_so.send_replace(Some(geometry));
         }
+        FromWindow::Hidden {} => {
+            tracing::debug!("companion: the person hid the window");
+            speaks.send_replace(Word::Hidden);
+        }
         FromWindow::Closed {} => {
-            tracing::debug!("companion: the person closed the window");
+            tracing::debug!("companion: the window closed");
             speaks.send_replace(Word::Closed);
         }
     };

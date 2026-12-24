@@ -82,7 +82,9 @@ pub(crate) enum FromWindow {
     External { url: String },
     /// The window's size and place now.
     Geometry(Geometry),
-    /// The person closed the window; the process ends.
+    /// The person closed the window; it is hidden and stays ready to show again.
+    Hidden {},
+    /// The window was ended; the process ends.
     Closed {},
 }
 
@@ -94,6 +96,7 @@ impl std::fmt::Debug for FromWindow {
             Self::At { .. } => "At",
             Self::External { .. } => "External",
             Self::Geometry(_) => "Geometry",
+            Self::Hidden {} => "Hidden",
             Self::Closed {} => "Closed",
         })
     }
@@ -198,6 +201,7 @@ mod tests {
                 FromWindow::Geometry(geometry),
                 r#"{"is":"geometry","width":1200,"height":800,"place":[3,4],"maximized":false}"#,
             ),
+            (FromWindow::Hidden {}, r#"{"is":"hidden"}"#),
             (FromWindow::Closed {}, r#"{"is":"closed"}"#),
         ] {
             let written = line(&message).expect("written");
