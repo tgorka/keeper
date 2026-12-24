@@ -22,8 +22,9 @@ import {
 } from "@/lib/contributions/nodes";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
+import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
-import { COMPANION_SIGN, laterFeed, PEOPLE_SIGN } from "./later";
+import { COMPANION_SIGN, laterFeed, PEOPLE_SIGN, PINNED_COMPANION_SIGN } from "./later";
 import { MessagesPlace } from "./messages";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
@@ -40,11 +41,25 @@ function useCompanionWanted(): boolean {
   return on ?? asked;
 }
 
+function usePinnedCompanionWanted(): boolean {
+  const pinned = usePinnedCompanion((s) => s.pinned);
+  const hydrated = usePinnedCompanion((s) => s.hydrated);
+  useEffect(() => {
+    if (!hydrated) void hydratePinnedCompanion();
+  }, [hydrated]);
+  return pinned !== null;
+}
+
 /** The code of these comes once the map has drawn. */
 export const LateCompanionPlace = laterFeed(
   COMPANION_SIGN,
   async () => ({ default: (await import("./companion")).CompanionPlace }),
   useCompanionWanted,
+);
+export const LatePinnedCompanionPlace = laterFeed(
+  PINNED_COMPANION_SIGN,
+  async () => ({ default: (await import("./pinned-companion")).PinnedCompanionPlace }),
+  usePinnedCompanionWanted,
 );
 const LatePeoplePlace = laterFeed(PEOPLE_SIGN, async () => ({
   default: (await import("./people")).PeoplePlace,
@@ -54,6 +69,7 @@ const LatePeoplePlace = laterFeed(PEOPLE_SIGN, async () => ({
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["messages", MessagesPlace],
   ["companion", LateCompanionPlace],
+  ["pinned-companion", LatePinnedCompanionPlace],
   ["people", LatePeoplePlace],
   ["settings", SettingsPlace],
   ["windows", WindowsPlace],

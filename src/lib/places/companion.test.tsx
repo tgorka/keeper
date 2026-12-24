@@ -1034,4 +1034,53 @@ describe("the Companion feed", () => {
     unmount();
     expect(place()).toBeUndefined();
   });
+
+  it("offers quick-open pinning on conversation rows and marks the pinned row (Story 2.3)", () => {
+    const pinQuick = vi.fn<() => Promise<string | null>>().mockResolvedValue(null);
+    const unpinQuick = vi.fn<() => Promise<string | null>>().mockResolvedValue(null);
+    const row = companionThread("t-berths", { title: "Draw the berth map again" });
+    const base = {
+      on: true,
+      status: companionStatus(null),
+      active: companionPage([row]),
+      shelf: "active" as const,
+      other: null,
+      archived: null,
+      acting: [],
+      folders: [],
+      sessions: null,
+      messages: null,
+      nowMs: 0,
+      go: {
+        open: vi.fn(),
+        start: vi.fn<() => Promise<string | null>>().mockResolvedValue(null),
+        organize: vi.fn<() => Promise<string | null>>().mockResolvedValue(null),
+        save: vi.fn<() => Promise<string | null>>().mockResolvedValue(null),
+        pinQuick,
+        unpinQuick,
+        file: vi.fn<() => Promise<string | null>>().mockResolvedValue(null),
+        shelf: vi.fn(),
+        more: vi.fn<() => Promise<string | null>>().mockResolvedValue(null),
+        settings: vi.fn<() => null>().mockReturnValue(null),
+      },
+    };
+
+    const unpinnedVm = companionVm({ ...base, pinned: null });
+    const unpinnedRow = unpinnedVm?.face.rows.find((r) => r.id === "thread:t-berths");
+    const pinAct = unpinnedRow?.acts?.find((a) => a.id === "pin-quick");
+    expect(pinAct?.label).toBe("Pin for quick open");
+    void pinAct?.run();
+    expect(pinQuick).toHaveBeenCalledWith(row);
+
+    const pinnedVm = companionVm({
+      ...base,
+      pinned: { label: "Harbor guide", threadId: "t-berths", environmentId: "env-fixture" },
+    });
+    const pinnedRow = pinnedVm?.face.rows.find((r) => r.id === "thread:t-berths");
+    expect(pinnedRow?.detail).toContain("Quick open: Harbor guide");
+    const unpinAct = pinnedRow?.acts?.find((a) => a.id === "unpin-quick");
+    expect(unpinAct?.label).toBe("Remove quick open");
+    void unpinAct?.run();
+    expect(unpinQuick).toHaveBeenCalledOnce();
+  });
 });

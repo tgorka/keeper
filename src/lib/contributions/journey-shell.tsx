@@ -34,6 +34,7 @@ import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
+import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -155,6 +156,7 @@ export const desktopJourneyShell: JourneyShell = {
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
   commands: {
     openCompanion: companionOpen,
+    pinnedCompanion: ensurePinnedCompanion,
     moduleDrives: (module) => {
       const create = createsStore.getState()[module];
       return create?.drives ?? null;
@@ -183,7 +185,7 @@ const detachedJourneyShell: JourneyShell = {
   openLink: undefined,
   pictures: { read: readFile },
   nodeOpen: undefined,
-  commands: { openCompanion: companionOpen },
+  commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
 };
 
 /**

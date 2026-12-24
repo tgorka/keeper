@@ -460,9 +460,43 @@ impl T3Server {
         }
     }
 
+    /// Verify through the local loopback T3 server that `environment_id` is a
+    /// paired link and that its machine answers for `thread_id` (CV/AD-5,
+    /// C2-REQ-08). Never contacts any non-loopback address directly (CO/AD-2).
+    async fn check_linked(
+        &self,
+        environment_id: &str,
+        thread_id: &str,
+    ) -> Result<(), CompanionError> {
+        let mut socket = self.open().await?;
+        let names = socket.call("peerLinks.names", json!({})).await?;
+        let paired = names
+            .get("links")
+            .and_then(Value::as_array)
+            .is_some_and(|links| {
+                links.iter().any(|link| {
+                    link.get("environmentId").and_then(Value::as_str) == Some(environment_id)
+                })
+            });
+        if !paired {
+            return Err(CompanionError::LinkNotPaired);
+        }
+        socket
+            .probe_linked_thread(environment_id, thread_id, self.inner.timing.check)
+            .await
+    }
+
     async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
-        if matches!(&target, WindowTarget::Thread { id, .. } if !discover::thread_id(id)) {
-            return Err(CompanionError::ThreadNotFound);
+        match &target {
+            WindowTarget::Thread { id, .. } if !discover::thread_id(id) => {
+                return Err(CompanionError::ThreadNotFound);
+            }
+            WindowTarget::LinkedThread {
+                environment_id, id, ..
+            } if !discover::plain_id(environment_id) || !discover::thread_id(id) => {
+                return Err(CompanionError::ThreadNotFound);
+            }
+            _ => {}
         }
         let found = self.speaking().await?;
         let origin = found.base.origin();
@@ -474,6 +508,32 @@ impl T3Server {
                     .base
                     .url(&[&found.facts.environment_id, &id], query.as_deref())
                     .to_string()
+            }
+            WindowTarget::LinkedThread {
+                environment_id,
+                id,
+                prompt,
+            } => {
+                if environment_id == found.facts.environment_id {
+                    let query = prompt_query(prompt.as_deref());
+                    found
+                        .base
+                        .url(&[&found.facts.environment_id, &id], query.as_deref())
+                        .to_string()
+                } else {
+                    self.check_linked(&environment_id, &id).await?;
+                    let query = match prompt_query(prompt.as_deref()) {
+                        Some(prompt) => format!("connect=true&{prompt}"),
+                        None => "connect=true".to_owned(),
+                    };
+                    found
+                        .base
+                        .url(
+                            &["linked", &found.facts.environment_id, &environment_id, &id],
+                            Some(&query),
+                        )
+                        .to_string()
+                }
             }
             WindowTarget::New { prompt, .. } => match prompt_query(prompt.as_deref()) {
                 Some(query) => format!("{origin}/new?{query}"),
