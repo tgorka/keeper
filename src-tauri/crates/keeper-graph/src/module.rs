@@ -442,6 +442,7 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.vocabulary", vocabulary);
         bind!(b, f, read, "graph.level", level);
         bind!(b, f, read, "graph.notes", notes);
+        bind!(b, f, read, "graph.rules", rules);
         // `graph.search` and `graph.cypher` read who calls: one place among
         // those that run is the person's.
         let facade = Arc::clone(f);
@@ -462,6 +463,17 @@ impl Module for GraphModule {
             let facade = Arc::clone(&facade);
             let local = context.caller().is_local();
             async move { facade.edit(context.witness(), local, input).await }
+        });
+        // An edit like those, by a name of its own.
+        let facade = Arc::clone(f);
+        b.write("graph.set_rules", move |context, input: api::SetRules| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            let (target, edit) = input.edit();
+            async move {
+                let input = api::Edit { target, edit };
+                facade.edit(context.witness(), local, input).await
+            }
         });
         let facade = Arc::clone(f);
         b.stream("graph.watch", move |context, input| {
@@ -1705,6 +1717,37 @@ impl GraphFacade {
         .await
     }
 
+    /// `graph.rules`: what the rules of one place say, from the domain's replica
+    /// with this device's waiting edits.
+    pub async fn rules(&self, _: &Read, input: api::Rules) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        let (state, server) = (self.inner.config.state.clone(), binding.server.clone());
+        let texts = self.inner.texts.clone();
+        reading(move || {
+            let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+            let overlay = crate::river::overlay(&graph, &source, &state, &server);
+            let read = crate::ui::rules::read(&graph, &overlay, &input.node);
+            let mut rules = read.map_err(|sentence| {
+                if sentence == crate::ui::NO_NODE {
+                    unknown_domain()
+                } else {
+                    OpError::new(ErrorCode::Unavailable, "graph_unavailable", sentence)
+                }
+            })?;
+            if let Some(file) = rules.file.take_if(|_| input.copy) {
+                let text = match &texts {
+                    Some(texts) => {
+                        texts.text(&server, &source.database, &file.entry_id, MOST_WORDS)
+                    }
+                    None => api::EntryText::Unreadable("no files are open here".to_owned()),
+                };
+                rules.file = Some(crate::ui::rules::copied(file, text));
+            }
+            Ok(rules)
+        })
+        .await
+    }
+
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
     /// changes the domain's graph rows, from its replica; a domain not
     /// bound here is the stream's one answer.
@@ -1974,7 +2017,11 @@ impl GraphFacade {
         let planned = match planned {
             Ok(planned) => planned,
             // The graph is right already: nothing to keep, and no refusal.
-            Err(sentence) if sentence == crate::ui::UNCHANGED || stands.is_some() => {
+            Err(sentence)
+                if sentence == crate::ui::UNCHANGED
+                    || sentence == crate::ui::rules::AS_THEY_ARE
+                    || stands.is_some() =>
+            {
                 let answer = EditAnswer {
                     ok: true,
                     sentence,

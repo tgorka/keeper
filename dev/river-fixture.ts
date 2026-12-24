@@ -47,6 +47,9 @@ import type {
   GraphRiverOutput,
   GraphRiverPriority,
   GraphRiverStoneVm,
+  GraphRulesInput,
+  GraphRulesOutput,
+  GraphSetRulesInput,
   GraphStoneMode,
   GraphStoneViewVm,
   GraphValueKind,
@@ -132,6 +135,10 @@ let PENDING = new Map<string, Pending>();
 let MADE = new Map<string, Made>();
 /** The nodes an edit waiting there archives. */
 let GONE = new Set<string>();
+/** The rules somebody wrote, by their place. */
+let RULES = new Map<string, string>();
+/** The `AGENTS.md` that lies in a place's folder, by the place. */
+let AGENTS = new Map<string, string>();
 let revision = 0;
 let requests = 0;
 
@@ -260,6 +267,8 @@ export function resetRiverFixture(): void {
   PENDING = new Map();
   MADE = new Map();
   GONE = new Set();
+  RULES = new Map();
+  AGENTS = new Map();
   revision = 0;
   requests = 0;
 
@@ -1496,6 +1505,93 @@ function standingAt(place: FixtureNode, address: string): string | undefined {
   );
 }
 
+/** `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave. */
+function proposedAs(proposal: RiverProposal, request: string) {
+  const outcomes: Record<RiverProposal, Record<string, unknown>> = {
+    proposed: { outcome: "proposed", detail: {}, code: null },
+    accepted: { outcome: "accepted", detail: {}, code: null },
+    pending_visibility: { outcome: "pending_visibility", commit_seq: 7, code: null },
+    rejected: { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" },
+    conflict: { outcome: "conflict", detail: {}, code: "revision_conflict" },
+    unread: { ok: false, error: "pending", detail: "keeper could not read the server's answer." },
+    unsent: { outcome: "pending", cause: "graph_unavailable", code: null },
+    refused: {
+      outcome: "pending",
+      state: 'TechnicalRefusal { code: "change_limit" }',
+      code: "change_limit",
+    },
+    fenced: { outcome: "pending", cause: "refused", code: null },
+  };
+  return {
+    ok: true,
+    request_id: request,
+    descriptor: "graph.change",
+    outcome: outcomes[proposal],
+    fenced: proposal === "fenced" ? true : null,
+  };
+}
+
+// ── graph.rules, graph.set_rules ─────────────────────────────────────────────────────────────
+
+/** The most characters of a place's rules (`MAX_RULES_CHARS`). */
+export const MOST_RULES = 8000;
+
+/** Lay an `AGENTS.md` that says `text` into the folder of `place`. */
+export const layAgents = (place: string, text: string) => void AGENTS.set(place, text);
+
+/** `graph.rules`: what `node`'s say, and the file whose text may be copied. */
+export function rulesOf({ node, copy }: GraphRulesInput): GraphRulesOutput {
+  const at = NODES.get(node);
+  const [text, file] = [RULES.get(node), AGENTS.get(node)];
+  return {
+    ok: true,
+    others: [],
+    most: MOST_RULES,
+    ...(text === undefined
+      ? {}
+      : { written: { id: `g-${node}`, title: `Rules of ${at?.title}`, text, waiting: false } }),
+    ...(file === undefined
+      ? {}
+      : {
+          file: {
+            entry_id: `e-${node}-agents`,
+            name: "AGENTS.md",
+            ...(copy === true ? { text: file } : {}),
+          },
+        }),
+    ...(at?.collection === true
+      ? {}
+      : { why: "Rules are written on a place: a folder, a topic or a module." }),
+  };
+}
+
+/** `graph.set_rules`, by the rules of `rules.rs`: kept at once, or proposed by a door that proposes. */
+export function setRules(
+  { node, rules, before }: GraphSetRulesInput,
+  door: RiverDoor = "local",
+  proposal: RiverProposal = "proposed",
+): unknown {
+  const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
+  const long = [...rules].length;
+  if (long > MOST_RULES) {
+    return refused(
+      `These rules have ${long} characters, and ${MOST_RULES} is the most a place can have. Nothing was saved.`,
+    );
+  }
+  const stands = RULES.get(node) ?? "";
+  if (before != null && before !== stands) {
+    return refused(
+      "These rules were changed elsewhere since you opened them, so yours are not saved. Copy what you typed, and open the rules again.",
+    );
+  }
+  requests += 1;
+  const request = `req-${requests}`;
+  if (door === "web") return proposedAs(proposal, request);
+  if (rules.trim() === "") RULES.delete(node);
+  else RULES.set(node, rules);
+  return { ok: true, kept: true, request_id: request, sentence: "Saved.", created_node: null };
+}
+
 /**
  * `graph.edit`: from the person's door, kept in this device's queue (`{ok, kept, sentence}`) and
  * shown as pending until {@link acceptRiverEdits}; from a proposing door, `graph.propose`'s answer
@@ -1673,31 +1769,7 @@ export function editNode(
   }
   requests += 1;
   const request = `req-${requests}`;
-  if (door === "web") {
-    // `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave.
-    const outcomes: Record<RiverProposal, Record<string, unknown>> = {
-      proposed: { outcome: "proposed", detail: {}, code: null },
-      accepted: { outcome: "accepted", detail: {}, code: null },
-      pending_visibility: { outcome: "pending_visibility", commit_seq: 7, code: null },
-      rejected: { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" },
-      conflict: { outcome: "conflict", detail: {}, code: "revision_conflict" },
-      unread: { ok: false, error: "pending", detail: "keeper could not read the server's answer." },
-      unsent: { outcome: "pending", cause: "graph_unavailable", code: null },
-      refused: {
-        outcome: "pending",
-        state: 'TechnicalRefusal { code: "change_limit" }',
-        code: "change_limit",
-      },
-      fenced: { outcome: "pending", cause: "refused", code: null },
-    };
-    return {
-      ok: true,
-      request_id: request,
-      descriptor: "graph.change",
-      outcome: outcomes[proposal],
-      fenced: proposal === "fenced" ? true : null,
-    };
-  }
+  if (door === "web") return proposedAs(proposal, request);
   change(pendingOf(node.id));
   return {
     ok: true,

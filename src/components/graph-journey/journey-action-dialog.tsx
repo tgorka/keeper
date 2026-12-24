@@ -34,6 +34,7 @@ import {
 } from "./drive-actions";
 import { DriveMark } from "./drive-marks";
 import type { JourneyFilesShell } from "./shell-port";
+import type { TopicDone } from "./topics";
 
 /**
  * Where an action may be done: the folder something new goes to, or the node renamed or deleted, in
@@ -52,15 +53,18 @@ export type JourneyActionRequest = InDrives &
     | { kind: "add-page"; parentId: string; parentTitle: string; address?: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
     | { kind: "delete"; node: GraphRiverNodeVm }
-    // Another dialog's ({@link LeaveOutDialog}), which stands in this one's place.
+    // Other dialogs' (`LeaveOutDialog`, `RulesDialog`), which stand in this one's place.
     | { kind: "leave-out"; node: GraphRiverNodeVm }
+    | { kind: "rules"; node: GraphRiverNodeVm }
   );
 
 export type JourneyActionOutcome =
   | { kind: "created"; item: CreatedItem }
   | { kind: "added"; page: AddedPage; drive: DomainVm; title: string; parentTitle: string }
   | { kind: "renamed"; nodeId: string; name: string; title: string; proposed?: boolean }
-  | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean };
+  | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean }
+  /** A place's rules were written: the line that says so, with its way back. */
+  | { kind: "ruled"; done: TopicDone };
 
 export interface JourneyActionDialogProps {
   request: JourneyActionRequest | null;
@@ -126,7 +130,7 @@ export function JourneyActionDialog({
   useEffect(() => {
     const again = started.current === request;
     started.current = request;
-    if (request === null || request.kind === "leave-out") return;
+    if (request === null || request.kind === "leave-out" || request.kind === "rules") return;
     if (previousFocusRef.current === null && document.activeElement instanceof HTMLElement) {
       previousFocusRef.current = document.activeElement;
     }
@@ -226,7 +230,7 @@ export function JourneyActionDialog({
     return () => window.removeEventListener("keydown", onWindowKeyDown, true);
   }, [request, restoreFocusAndClose]);
 
-  if (request === null || request.kind === "leave-out") return null;
+  if (request === null || request.kind === "leave-out" || request.kind === "rules") return null;
 
   const heading =
     request.kind === "create-file"

@@ -8,6 +8,8 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod rules;
+
 const CLIENT: &str = "test.00000001";
 const EPOCH: &str = "9007199254740993";
 const TITLE: &str = "Résumé.md";
@@ -96,7 +98,7 @@ fn install(
         json!([{"id":"edge","from_id":"a","to_id":"b","type":"contains","revision":"3"}]);
     first["epoch"] = json!(epoch);
     let mut batches = Vec::new();
-    refresh(root, CLIENT, &mut |request| {
+    refresh(root, CLIENT, false, &mut |request| {
         assert_eq!(request["version"], 2);
         if request["kind"] == "manifest" {
             if !first.is_null() {
@@ -225,7 +227,7 @@ fn a_document_is_read_by_its_bytes_and_a_renewal_is_told() -> Result<()> {
     assert_eq!(leased(path, "another"), None);
     let mut told = Vec::new();
     let mut next = Some(manifest("second", false));
-    let refused = refresh(path, CLIENT, &mut |_| {
+    let refused = refresh(path, CLIENT, false, &mut |_| {
         assert_eq!(leased(path, CLIENT).is_some(), !renewing(path));
         told.push((renewing(path), open(path, CLIENT).is_ok()));
         next.take().ok_or_else(|| anyhow::anyhow!("offline"))
@@ -268,12 +270,12 @@ fn unchanged_and_offline_preserve_only_a_valid_lease() -> Result<()> {
         86_400_000
     );
     let expires = state::now()? + 60_000;
-    refresh(path, CLIENT, &mut |args| {
+    refresh(path, CLIENT, false, &mut |args| {
         assert_eq!(
             args,
             json!({"version":2,"kind":"manifest","known":hash("one")})
         );
-        assert!(refresh(path, CLIENT, &mut |_| panic!("second writer")).is_err());
+        assert!(refresh(path, CLIENT, false, &mut |_| panic!("second writer")).is_err());
         let mut reply = manifest("one", true);
         reply["expires_ms"] = json!(expires);
         Ok(reply)
@@ -284,11 +286,11 @@ fn unchanged_and_offline_preserve_only_a_valid_lease() -> Result<()> {
         serde_json::from_slice::<Value>(&renewed)?["expires"],
         expires
     );
-    assert!(refresh(path, CLIENT, &mut |_| bail!("offline")).is_err());
+    assert!(refresh(path, CLIENT, false, &mut |_| bail!("offline")).is_err());
     assert_eq!(fs::read(lease)?, renewed);
     open(path, CLIENT)?;
     assert!(open(path, "unpaired").is_err());
-    assert!(refresh(path, CLIENT, &mut |_| {
+    assert!(refresh(path, CLIENT, false, &mut |_| {
         deny(path);
         bail!("forbidden")
     })
@@ -343,7 +345,7 @@ fn bootstrap_rebases_changed_manifest_without_refetching_staged_files() -> Resul
         ),
     ]
     .into_iter();
-    refresh(path, CLIENT, &mut |request| {
+    refresh(path, CLIENT, false, &mut |request| {
         assert!(open(path, CLIENT).is_err());
         assert!(!path.join("active.sqlite").exists() && !path.join("lease").exists());
         let (expected, reply) = exchange.next().expect("unexpected query");
@@ -375,7 +377,7 @@ fn old_v2_upgrades_on_change_and_renews_without_dropping_memories() -> Result<()
     let active = path.join("active.sqlite");
     Connection::open(&active)?.execute("DROP TABLE memories", [])?;
     let ino = active.metadata()?.ino();
-    refresh(path, CLIENT, &mut |_| Ok(manifest("legacy", true)))?;
+    refresh(path, CLIENT, false, &mut |_| Ok(manifest("legacy", true)))?;
     assert_eq!(ino, active.metadata()?.ino());
     assert!(memories(&open(path, CLIENT)?).is_err());
 
@@ -383,7 +385,7 @@ fn old_v2_upgrades_on_change_and_renews_without_dropping_memories() -> Result<()
     let mut upgrade = manifest("approved", false);
     upgrade["files"] = json!([pin(&file)]);
     upgrade["memories"] = json!([approved]);
-    refresh(path, CLIENT, &mut |request| {
+    refresh(path, CLIENT, false, &mut |request| {
         assert_eq!(request["kind"], "manifest");
         if request["known"] == hash("legacy") {
             return Ok(upgrade.take());
@@ -395,7 +397,7 @@ fn old_v2_upgrades_on_change_and_renews_without_dropping_memories() -> Result<()
         memories(&open(path, CLIENT)?)?,
         std::slice::from_ref(&approved)
     );
-    refresh(path, CLIENT, &mut |_| {
+    refresh(path, CLIENT, false, &mut |_| {
         let mut renewed = manifest("approved", true);
         renewed["memories"] = json!([]);
         Ok(renewed)
@@ -434,7 +436,7 @@ fn invalid_memories_or_nonexact_citations_block_the_entire_generation() -> Resul
         let mut changed = manifest("invalid", false);
         changed["files"] = json!([pin(&file)]);
         changed["memories"] = json!([bad]);
-        let result = refresh(path, CLIENT, &mut |req| {
+        let result = refresh(path, CLIENT, false, &mut |req| {
             if req["kind"] == "files" {
                 return Ok(json!({"version":2,"profile":PROFILE,"epoch":EPOCH,"files":[file]}));
             }
@@ -471,7 +473,7 @@ fn rejects_duplicate_or_malformed_memory_sets_on_reused_pins() -> Result<()> {
         let mut next = manifest("changed", false);
         next["files"] = json!([pin(&file)]);
         next["memories"] = rows;
-        assert!(refresh(path, CLIENT, &mut |request| {
+        assert!(refresh(path, CLIENT, false, &mut |request| {
             assert_eq!(request["known"], hash("prior"));
             Ok(next.take())
         })
@@ -489,7 +491,7 @@ fn unchanged_manifest_must_not_carry_memories() -> Result<()> {
     install(path, "current", EPOCH, vec![file.clone()])?;
     let mut response = manifest("current", true);
     response["memories"] = json!([memory(&file, 0)]);
-    assert!(refresh(path, CLIENT, &mut |_| Ok(response.take())).is_err());
+    assert!(refresh(path, CLIENT, false, &mut |_| Ok(response.take())).is_err());
     assert!(open(path, CLIENT).is_err());
     Ok(())
 }
@@ -501,7 +503,7 @@ fn rebase_refuses_changed_scope_denial_and_stale_confirmation() -> Result<()> {
         let path = dir.path();
         install(path, "active", EPOCH, vec![document("old", "remove")])?;
         let mut calls = 0;
-        let result = refresh(path, CLIENT, &mut |request| {
+        let result = refresh(path, CLIENT, false, &mut |request| {
             calls += 1;
             assert_eq!(request["kind"], "manifest");
             match calls {
@@ -541,7 +543,7 @@ fn a_long_backfill_retains_verified_pins_until_the_head_settles() -> Result<()> 
     let source = document("first", "verified once");
     let mut changes = 0;
     let mut fetches = 0;
-    refresh(path, CLIENT, &mut |request| {
+    refresh(path, CLIENT, false, &mut |request| {
         assert!(open(path, CLIENT).is_err());
         if request["kind"] == "files" {
             fetches += 1;
@@ -571,7 +573,7 @@ fn continuous_manifest_changes_exhaust_rebases_without_publishing() -> Result<()
     let dir = root()?;
     let path = dir.path();
     let mut calls = 0;
-    let result = refresh(path, CLIENT, &mut |request| {
+    let result = refresh(path, CLIENT, false, &mut |request| {
         assert!(open(path, CLIENT).is_err());
         assert_eq!(request["kind"], "manifest");
         if calls > 0 {
@@ -596,7 +598,7 @@ fn changed_snapshot_fails_closed_on_interrupt_or_recheck_mismatch() -> Result<()
         let dir = root()?;
         let path = dir.path();
         install(path, "one", EPOCH, vec![])?;
-        let result = refresh(path, CLIENT, &mut |request| {
+        let result = refresh(path, CLIENT, false, &mut |request| {
             if request["known"] == hash("one") {
                 return Ok(manifest("two", false));
             }
@@ -768,7 +770,7 @@ fn rejects_corrupt_files_ranges_and_vectors() -> Result<()> {
         if field == "epoch" {
             reply["epoch"] = json!("42");
         }
-        let result = refresh(path, CLIENT, &mut |req| {
+        let result = refresh(path, CLIENT, false, &mut |req| {
             if req["kind"] == "files" {
                 return Ok(reply.take());
             }
@@ -812,7 +814,7 @@ fn invalid_manifest_never_fetches_files_or_renews_access() -> Result<()> {
             }
             _ => unreachable!(),
         }
-        let result = refresh(path, CLIENT, &mut |_| {
+        let result = refresh(path, CLIENT, false, &mut |_| {
             assert!(!doc.is_null(), "accepted {field}");
             Ok(doc.take())
         });

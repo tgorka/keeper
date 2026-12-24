@@ -232,9 +232,11 @@ import { stopped } from "./river-cypher-fixture";
 import {
   doingsRiver,
   growRiver,
+  layAgents,
   MODULE_IDS,
   RIVER_DOMAIN,
   RIVER_DRIVES,
+  RIVER_IDS,
   riverLeafText,
   shapeRiver,
   sourceRiver,
@@ -10388,6 +10390,8 @@ const RIVER_OPERATIONS = [
   "graph.search",
   "graph.cypher",
   "graph.vocabulary",
+  "graph.rules",
+  "graph.set_rules",
   "graph.edit",
   "files.drives",
   "files.ls",
@@ -10443,6 +10447,11 @@ const riverFake = riverTransport({
             ? TOPIC_DRIVES
             : [RIVER_DOMAIN],
 });
+// A folder whose AGENTS.md may be copied into its rules (D-92).
+layAgents(
+  RIVER_IDS.notes,
+  "# How to work here\n\n- Write in English.\n- Cite the note you read.\n",
+);
 if (riverParam === "inbox") shapeInbox();
 else if (modulesParam) {
   shapeRiver(riverParam === "modules");

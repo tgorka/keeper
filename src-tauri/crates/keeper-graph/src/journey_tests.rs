@@ -2044,6 +2044,80 @@ async fn a_gated_edit_over_the_cli_door_is_proposed() {
     assert!(w.pending().await.is_empty(), "nothing queued");
 }
 
+/// E06-REQ-15: a program's rules are a proposal in every door, also where writes
+/// are applied, by either name: new ones, others in their place, and none any
+/// more. What is proposed is the change it plans, whole, and nothing is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn rules_a_program_writes_are_proposed() {
+    const RULED: u32 = 30_100;
+    let w = wire();
+    let mut s = Seed::new();
+    s.node(RULED, "Guidance", "Rules of Notes", json!({}));
+    s.edge("guidance_scope", RULED, NOTES, json!({}));
+    s.ops.push(upsert(
+        "kg_contents",
+        json!({"graph": DB, "id": id(RULED + 1), "owner_node_id": id(RULED), "revision": "4",
+            "body": json!({"inline_text": "Mine."}).to_string(), "generated_by": null,
+            "created_event_id": "e", "updated_event_id": "e",
+            "author_actor": "server", "author_client": "server"}),
+    ));
+    w.replica.mutate(s.ops).expect("a place with rules");
+    let before = w.replica.query("SELECT * FROM kg_contents", &[]);
+    const TEXT: &str = "Cite your sources.";
+    let say = |place: u32, rules: &str| json!({"node": id(place), "rules": rules});
+    let edit = |place: u32, rules: &str| json!({"edit": {"kind": "set_rules", "node_id": id(place), "rules": rules}});
+    let new = ["create_node", "create_content", "create_edge"].as_slice();
+    let cases = [
+        (Door::Cli, "graph.set_rules", say(WORK, TEXT), new),
+        (Door::Mcp, "graph.set_rules", say(WORK, TEXT), new),
+        (Door::Web, "graph.set_rules", say(WORK, TEXT), new),
+        (Door::Cli, "graph.edit", edit(WORK, TEXT), new),
+        (Door::Mcp, "graph.propose", edit(WORK, TEXT), new),
+        (
+            Door::Cli,
+            "graph.set_rules",
+            say(NOTES, TEXT),
+            &["update_content"],
+        ),
+        (
+            Door::Cli,
+            "graph.edit",
+            edit(NOTES, TEXT),
+            &["update_content"],
+        ),
+        (
+            Door::Cli,
+            "graph.set_rules",
+            say(NOTES, ""),
+            &["archive_node"],
+        ),
+    ];
+    for (n, (door, operation, mut input, planned)) in cases.into_iter().enumerate() {
+        input["target"] = target();
+        let answer = w.wire.call(door, &format!("r{n}"), operation, input).await;
+        let answer = answer.unwrap_or_else(|e| panic!("{door:?} {operation}: {e:?}"));
+        assert!(answer.get("descriptor").is_some(), "a proposal: {answer}");
+        let commands = w.recording.commands();
+        assert_eq!(commands.len(), n + 1, "{door:?} {operation}");
+        let (name, sent) = &commands[n];
+        assert_eq!(name, "graph.propose");
+        let ops = ops_in(sent).expect("the change");
+        let names: Vec<_> = ops
+            .iter()
+            .map(|op| op["op"].as_str().expect("op"))
+            .collect();
+        assert_eq!(names, planned);
+        let texts = ops
+            .iter()
+            .filter_map(|op| op["body"]["inline_text"].as_str());
+        assert!(texts.into_iter().all(|text| text == TEXT));
+        assert_eq!(w.host.proposed.lock().expect("lock").len(), n + 1);
+    }
+    assert!(w.pending().await.is_empty(), "nothing queued");
+    let after = w.replica.query("SELECT * FROM kg_contents", &[]);
+    assert_eq!(after.expect("read"), before.expect("read"), "as it was");
+}
+
 /// `graph.propose`'s edit form: a change and an edit together, neither, and
 /// an edit the plan refuses (the drive's path lock).
 #[tokio::test(flavor = "current_thread")]

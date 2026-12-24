@@ -1,0 +1,115 @@
+{
+  "about": "graph-modules E06 S5 (D-92): committed vectors of keeper-graph-api's rules_gate over graph.set_rules: a program's rules are a proposal in every write mode, whatever they are written on; the snapshot carries this file's digest.",
+  "cases": [
+    {
+      "id": "rules-of-a-collection-propose-only",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002",
+        "rules": "Write in English.\nCite your sources."
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "rules-of-an-unknown-node-propose-only",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000009",
+        "rules": "Write in English.\nCite your sources."
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "rules-of-a-guidance-propose-only",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000003",
+        "rules": "Write in English.\nCite your sources."
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "rules-of-a-page-propose-only",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000001",
+        "rules": "Write in English.\nCite your sources."
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    },
+    {
+      "id": "rules-taken-away-propose-only",
+      "input": {
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        },
+        "node": "01JF0000000000000000000002",
+        "rules": ""
+      },
+      "facts": {
+        "nodes": {
+          "01JF0000000000000000000001": "Resource",
+          "01JF0000000000000000000002": "Collection",
+          "01JF0000000000000000000003": "Guidance"
+        },
+        "edges": {}
+      },
+      "expect": {
+        "propose_only": "gated_kind:Guidance"
+      }
+    }
+  ]
+}

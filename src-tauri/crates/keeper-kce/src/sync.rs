@@ -3,6 +3,7 @@
 
 mod document;
 mod projection;
+mod rules;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -16,10 +17,14 @@ use serde_json::{json, Value};
 
 pub use self::document::{document, listing, Document, Passage};
 use self::projection::Manifest;
+pub(crate) use self::rules::{BY_PLACE as RULES_BY_PLACE, TABLE as RULES_TABLE};
 use self::state::Meta;
 pub use self::state::Stamp;
 
-const VERSION: u8 = 2;
+/// The version of the server's answer without rules, which an older server has.
+const PLAIN: u8 = 2;
+/// Version 2 with one member more: the rules a person wrote for a place.
+pub const RULED: u8 = 3;
 const PROFILE: &str = "kce-e5-small-384-v1";
 const INVALID: &str = "Invalid context replica";
 // The first replica transfer can span hundreds of file batches. During a
@@ -62,20 +67,41 @@ pub fn leased(root: &Path, client: &str) -> Option<Duration> {
     state::leased(root, client).ok()
 }
 
-/// The callback accepts raw v2 params and returns a single unwrapped row.
+/// What the callback of [`refresh`] answers when the server refused the
+/// operation itself (`operation.forbidden`). An older server says no more of a
+/// version it does not know than of a device it does not admit.
+#[derive(Debug)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Context replica refused")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The callback accepts raw params and returns a single unwrapped row.
 /// The transport supplies its configured `domain` on every manifest response.
 /// A transport outage before the first manifest leaves a valid lease intact.
 /// Once a change is known, the previous generation must never be served again.
+///
+/// `ruled`: ask for the version that has rules, and go on with the one before it
+/// where the server [`Refused`] that. Only an answer to the second question shows
+/// that the version was meant and not the device: until then a replica without
+/// rules keeps its lease, as in an outage. One with rules came from a server that
+/// knows them, so its lease ends at once.
 pub fn refresh(
     root: &Path,
     client: &str,
+    ruled: bool,
     query: &mut dyn FnMut(Value) -> Result<Value>,
 ) -> Result<()> {
     state::private_root(root)?;
     ensure!(!client.trim().is_empty(), INVALID);
     let _writer = state::writer(root)?;
     state::clean_stage(root)?;
-    let previous = match state::snapshot(root, client) {
+    let mut previous = match state::snapshot(root, client) {
         Ok((_, meta)) => Some(meta),
         Err(_) => {
             state::purge(root)?;
@@ -83,7 +109,18 @@ pub fn refresh(
         }
     };
     let mut pending = state::pending_lease(root)?;
-    let reply = match query(manifest_request(previous.as_ref())) {
+    let mut version = if ruled { RULED } else { PLAIN };
+    let mut reply = query(manifest_request(version, previous.as_ref()));
+    if ruled && reply.as_ref().is_err_and(|error| error.is::<Refused>()) {
+        if previous.as_ref().is_some_and(|held| held.is(RULED)) {
+            state::purge(root)?;
+            previous = None;
+            pending = state::pending_lease(root)?;
+        }
+        version = PLAIN;
+        reply = query(manifest_request(version, previous.as_ref()));
+    }
+    let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
             state::clean_stage(root)?;
@@ -97,7 +134,7 @@ pub fn refresh(
         if changed {
             state::block(root)?;
         }
-        let manifest = Manifest::parse(reply)?;
+        let manifest = Manifest::parse(reply, version)?;
         let (meta, expires) = if changed {
             build_current(root, client, previous.as_ref(), manifest, query)?
         } else {
@@ -124,11 +161,12 @@ fn build_current(
     let reuse = previous.is_some_and(|old| old.same_scope(&meta));
     let mut stage = state::stage(root, reuse)?;
     for attempt in 0..=MAX_REBASES {
+        let version = manifest.version;
         projection::apply(&mut stage, &meta, manifest, !reuse && attempt == 0, query)?;
 
         // A moving head returns the full next manifest. Keep the committed
         // stage private and use its verified pins as the next delta's base.
-        manifest = Manifest::parse(query(manifest_request(Some(&meta)))?)?;
+        manifest = Manifest::parse(query(manifest_request(version, Some(&meta)))?, version)?;
         let next = Meta::new(client, &manifest);
         if manifest.unchanged {
             ensure!(next == meta, INVALID);
@@ -144,9 +182,10 @@ fn build_current(
     bail!("Context replica still changing")
 }
 
-fn manifest_request(known: Option<&Meta>) -> Value {
-    let mut request = json!({"kind":"manifest","version":VERSION});
-    if let Some(meta) = known {
+fn manifest_request(version: u8, known: Option<&Meta>) -> Value {
+    let mut request = json!({"kind":"manifest","version":version});
+    // A generation is known to the version it is of alone.
+    if let Some(meta) = known.filter(|meta| meta.is(version)) {
         request["known"] = json!(meta.generation);
     }
     request

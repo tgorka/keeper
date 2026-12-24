@@ -584,6 +584,21 @@ pub enum GraphEditVm {
         from: String,
         to: String,
     },
+    /// The rules of a place (graph-modules E06 S5, D-92): what the person tells
+    /// whoever works there, whole, as one `Guidance` node scoped to it alone.
+    /// Blank takes them away: the node is archived, and the same edit with its
+    /// text brings it back. `before` is what they said when they were read:
+    /// another text there now is not written over. `graph.set_rules` asks for
+    /// it and describes it; what every caller reads of `graph.edit` has no room
+    /// left for it.
+    #[schemars(skip)]
+    SetRules {
+        node_id: String,
+        rules: String,
+        #[serde(default)]
+        #[ts(optional)]
+        before: Option<String>,
+    },
 }
 
 impl GraphEditVm {

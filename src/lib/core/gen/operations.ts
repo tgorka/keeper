@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "c56731bdb25573b962d188438e11f7aabdeabc4491d6d05e2f721af64920aa6c";
+export const CATALOGUE_DIGEST = "9cce218f75a84fd8fef428321159cd4b5afe3e680a9ab2768bf551e8e30ce950";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2788,6 +2788,45 @@ export type GraphRiverStoneVm = {
   view: GraphStoneViewVm;
 };
 
+export type GraphRuleVm = {
+  id: string;
+  text: string;
+  title: string;
+  waiting: boolean;
+};
+
+export type GraphRulesFileVm = {
+  entry_id: string;
+  name: string;
+  text?: string | null;
+  unread?: string | null;
+};
+
+/**
+ * `graph.rules`: one place's rules, with this device's own edits of them that
+ * still wait.
+ */
+export type GraphRulesInput = {
+  /**
+   * Read the text of the `AGENTS.md` in its folder too: nothing is written.
+   */
+  copy?: boolean;
+  /**
+   * The place: a folder, a topic, a module or the drive's root.
+   */
+  node: string;
+  target: GraphEditTarget;
+};
+
+export type GraphRulesOutput = {
+  file?: GraphRulesFileVm | null;
+  most: number;
+  ok: boolean;
+  others: Array<string>;
+  why?: string | null;
+  written?: GraphRuleVm | null;
+};
+
 export type GraphSearchFileVm = {
   entry: string;
   folder: string;
@@ -2876,6 +2915,27 @@ export type GraphSearchPartVm = {
 export type GraphSearchReason = "name" | "words" | "meaning";
 
 export type GraphSearchState = "ready" | "building" | "absent";
+
+/**
+ * `graph.set_rules`: the rules of one place, written whole. A person's are
+ * kept in this device's queue; a program's become a proposal.
+ */
+export type GraphSetRulesInput = {
+  /**
+   * What they said when they were read (`graph.rules`), empty when there
+   * were none: refused where they say something else by now.
+   */
+  before?: string | null;
+  /**
+   * The place: a folder, a topic, a module or the drive's root.
+   */
+  node: string;
+  /**
+   * All they say, at most 8000 characters. Blank takes them away.
+   */
+  rules: string;
+  target: GraphEditTarget;
+};
 
 export type GraphStatusOutput = {
   checkpoint?: unknown;
@@ -5891,11 +5951,23 @@ export interface CoreOperations {
     input: GraphRiverInput;
     output: GraphRiverOutput;
   };
+  "graph.rules": {
+    kind: "query";
+    effect: "read";
+    input: GraphRulesInput;
+    output: GraphRulesOutput;
+  };
   "graph.search": {
     kind: "query";
     effect: "read";
     input: GraphSearchInput;
     output: GraphSearchOutput;
+  };
+  "graph.set_rules": {
+    kind: "command";
+    effect: "write";
+    input: GraphSetRulesInput;
+    output: GraphEditOutput;
   };
   "graph.status": {
     kind: "query";

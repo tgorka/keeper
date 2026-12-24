@@ -662,6 +662,17 @@ export class Atlas {
   }
 
   /**
+   * Where the rules of `id` are written, one place a drive: at the root the graph's own, which stands
+   * above all of it, also where the stone is the drive's folder.
+   */
+  rulesOf(id: string): Place[] {
+    return this.placesOf(id).map((place) => {
+      const trunk = this.trunks.get(driveKey(place.drive));
+      return trunk?.folder?.id === place.id ? { drive: place.drive, id: trunk.root.id } : place;
+    });
+  }
+
+  /**
    * Drop what was read of `drive`, or of every drive, and which folders are one stone: those are
    * listed again. But at the top what other drives alone share stands, for nobody waits for a slow
    * drive to say it of them ({@link topFor}), and the top is listed first whatever is asked.

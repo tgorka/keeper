@@ -4049,3 +4049,59 @@ this one stay as D-82 has them. How it looks: [river.md](river.md).
   set, and so does the stone; Settings says the same then.
 - **Refused:** going by the kind of a drive alone; removing a device from the stone, which stays in Settings.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner.
+
+## D-92 — A place's rules are a node of the person's own, and the one thing in an answer that is no data
+
+graph-modules E06 S5 (keeper-hq's planning tree): rules in an `AGENTS.md` are data to every reader keeper has. What a person
+writes on a stone is their own instruction, and the context door hands it over as such. How to read them:
+[river.md](river.md#a-places-rules).
+
+- **One place, one node.** The first text makes a `Guidance` node, its content and its one scope edge in one change. Every
+  later one is written on that node. Emptied, it is archived with its text and its edge, so one step brings it back, and rules
+  written after that stand on the same node. Its title is `Rules of <place>`, given once.
+- **What reaches other places is left alone.** A `Guidance` scoped to several places, or a second one on this place, is named
+  beside the field and not changed there. Those of programs were proposals, so they are the person's own words too. Two
+  devices that each wrote the first rules of a place without the server leave two nodes: both hold, one is shown, the
+  other named, and taking one away and bringing it back leaves the other as it is.
+- **Two operations of their own**, `graph.rules` and `graph.set_rules`. What `describe_operation` says of `graph.edit` stood 57
+  bytes below its bound, and one more edit takes about 135. The edit exists there all the same (`set_rules`), so that
+  `graph.propose` plans it; only its description is elsewhere.
+- **A program's are proposed in every mode**, whatever they are written on: the gate asks nothing of the replica first.
+- **8,000 characters, refused above that by Rust with what was typed left in the field.** So are rules that somebody else changed
+  since they were read: the writer says what they said (`before`), as a saved document does. The dialog closes over unsaved
+  text only when it is asked twice, and saving one drive's rules keeps what is typed for another.
+- **A drive has room for 256 rules of 512 KiB**, which is what its server sends; above that nobody would get any. keeper refuses
+  the text that would not fit.
+- **No text becomes a rule by itself.** `AGENTS.md` is offered, read on that press, put behind what was typed, and saved by
+  another press. No file is written.
+- **The root's rules are its graph's root's**, also where the stone stands for the drive's folder, so they reach what lies beside
+  that folder. The `AGENTS.md` offered there is the one at the top of the drive.
+- **The replica's version 3 is version 2 and `rules`** (`contract-rules.md` of the epic). An older server refuses it with the same
+  word as a device it does not admit. So keeper asks for version 2 next, and only a second refusal ends the lease. A replica
+  that had rules came from a server that knows them: refused, it ends at once. Version 3 is asked for again when the link
+  comes back, not at every pull. The files of both versions are the same bytes and are not fetched twice.
+- **A set of rules that is not as agreed blocks the whole replica**, as approved memories do: this is the part that is obeyed.
+- **The root's first, the nearest place's last, each once.** Where two differ the nearer one counts, as with nested `AGENTS.md`
+  files. The longest way up decides, so that a place stands after all it lies in.
+- **A topic holds the pages of its tag** (D-58, D-63), also where it has no rules itself and only leads on to the module it lies
+  in; the folders it lies in are none of its pages, whatever their tags. The replica does not send which tag a topic defines,
+  so the door asks this device's own rows. It asks them for the folder of a file too, since a file may have no node, or one
+  that nothing holds. Both only choose among rules the server sent.
+- **The text of a rule is what is obeyed, its title is a name.** A title is made of the place's, which a program may change and an
+  import may bring, so the door calls it data like all else.
+- **Beside one node or a text, and never cut.** A page of a file gives up to half of its 32 KiB to rules, and a map what is left of
+  its 128 KiB. In a packet the names of the rules have to be there, and an excerpt may give way to them; their texts have the
+  room that is left then, and never cost a source. The nearest place's go in first. What does not fit is named by title and
+  place, and that place's own page has room for it.
+- **A search says none**, for it gives no text. `context_query` and a map without a root say none either.
+- **An empty list means that there are none; no list, that nobody can tell**: an older server, or a file that stands nowhere.
+- **A proposed text of a node is shown whole in Settings**, no longer folded after 512 characters: what is approved there may be a
+  rule.
+- **Known limits.** Rules written without the server and refused later, because another device was first, are gone from the
+  queue like every such edit: keeper says that something else was there first, and not what they said. A server that refuses version 3 for
+  another reason than its age is taken for an older one, and the door goes on without rules.
+- **Not yet:** the rules of a drive of several people reach no agent (the epic's open question), and the stone does not show that
+  it has rules before somebody opens them. A new person's drive gets none.
+- **Refused:** more kinds of rules than text; writing the text back into `AGENTS.md`; a member of its own in `graph.view_node`,
+  where an agent would read rules as data beside a node's properties.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner decided that rules live on the map.

@@ -173,10 +173,14 @@ function QuotedData({ text }: { text: string }) {
   );
 }
 
-function OperationValue({ value }: { value: WireValueVm }) {
+function OperationValue({ kind, value }: { kind: string; value: WireValueVm }) {
   const [expanded, setExpanded] = useState(false);
   const isGeneratedSummary = value.generated && value.field === "description_source";
-  const truncated = !isGeneratedSummary && value.new.length > VALUE_PREVIEW_LIMIT && !expanded;
+  // A text somebody asks to put on a node stands there whole: approved, it may be a rule that agents
+  // follow (D-92).
+  const isText = /^(create|update)_content$/.test(kind) && !value.generated;
+  const foldable = !isGeneratedSummary && !isText;
+  const truncated = foldable && value.new.length > VALUE_PREVIEW_LIMIT && !expanded;
   const shownNew = truncated ? value.new.slice(0, VALUE_PREVIEW_LIMIT) : value.new;
 
   return (
@@ -231,7 +235,7 @@ function OperationItem({ operation }: { operation: WireOperationVm }) {
       {values.length > 0 ? (
         <ul className="space-y-1 pl-3 text-xs">
           {values.map(({ key, item: value }) => (
-            <OperationValue key={key} value={value} />
+            <OperationValue kind={operation.kind} key={key} value={value} />
           ))}
         </ul>
       ) : null}
