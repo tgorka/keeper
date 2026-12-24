@@ -63,6 +63,13 @@ export const JOBS_SIGN = {
   cloth: "plum",
 } as const satisfies PlaceSign;
 
+export const WORKFLOWS_SIGN = {
+  id: "workflows",
+  title: "Workflows",
+  icon: "motion",
+  cloth: "plum",
+} as const satisfies PlaceSign;
+
 export const DEVICES_SIGN = {
   id: "devices",
   title: "Devices",
@@ -114,6 +121,13 @@ export const VERSIONS_SIGN = {
   title: "Old versions",
   icon: "disk",
   cloth: "green",
+} as const satisfies PlaceSign;
+
+export const ROOMS_SIGN = {
+  id: "rooms",
+  title: "Rooms",
+  icon: "mail",
+  cloth: "blue",
 } as const satisfies PlaceSign;
 
 const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({

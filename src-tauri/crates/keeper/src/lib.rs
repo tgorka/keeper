@@ -119,6 +119,8 @@ mod org_models;
 mod providers_ipc;
 #[cfg(desktop)]
 mod quitting;
+// Dictation on Linux: the microphone for as long as a person speaks a draft (story 2.7).
+mod dictation_ipc;
 // Audio recording as the river map asks for it: setup, start, pause, resume.
 mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
@@ -256,6 +258,8 @@ mod core_ipc;
 // D1.3): resolved through `link.resolve` as the person, then only navigated
 // to; on every target, as the deep link is.
 mod link_ipc;
+// `window.show` delivery to keeper's main window (CV/AD-7).
+mod window_show_ipc;
 // The logs of the person's devices, for keeper's app window alone (D-94).
 mod log_ipc;
 // A node of the river map in its own keeper window (journey E02 S4, RJ/AD-8):
@@ -1311,6 +1315,8 @@ pub fn run_with(mode: Mode) {
     let builder = builder.on_window_event(|window, event| {
         // Any window: a file dropped on it is one it may attach (D-53).
         attach_files::heard(window.label(), event);
+        // Any window: dictation ends with it, or when it is closed out of sight.
+        dictation_ipc::window_event(window.label(), event);
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());

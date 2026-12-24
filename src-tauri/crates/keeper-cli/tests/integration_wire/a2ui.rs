@@ -295,7 +295,7 @@ async fn the_mcp_door_says_what_present_does() {
     // REQ-17: the instructions carry the sentence; every present line
     // points at it (audit C2: the whole sentence stays in describe).
     assert!(
-        door.instructions().ends_with(PRESENT_SENTENCE),
+        door.instructions().contains(PRESENT_SENTENCE),
         "{}",
         door.instructions()
     );

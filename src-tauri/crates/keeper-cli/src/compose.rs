@@ -375,6 +375,7 @@ mod tests {
         specs.extend(keeper_companion_api::OPERATIONS);
         specs.extend(keeper_messages_api::OPERATIONS);
         specs.extend(keeper_calendar_api::OPERATIONS);
+        specs.extend(keeper_rooms_api::OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
         let operations: Vec<Value> = specs
             .into_iter()

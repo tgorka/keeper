@@ -81,6 +81,7 @@ import type { EditorView } from "@codemirror/view";
 import { logFailure } from "@/lib/failure";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import type { FormatAction } from "../notes/editor/format-commands";
+import { applyCodeMirrorExternalContent } from "./minimal-change";
 
 /**
  * The largest file this surface will edit, in bytes.
@@ -520,9 +521,7 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
       }
       adopting = true;
       try {
-        editorView.dispatch({
-          changes: { from: 0, to: editorView.state.doc.length, insert: next },
-        });
+        applyCodeMirrorExternalContent(editorView, next);
       } finally {
         adopting = false;
       }

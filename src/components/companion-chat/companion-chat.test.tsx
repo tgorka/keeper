@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
-import { CompanionChat, type CompanionChatHandle, DEFAULT_CHAT_AUDIENCE } from "./companion-chat";
+import { CompanionChat, type CompanionChatHandle, UNKNOWN_CHAT_AUDIENCE } from "./companion-chat";
 import { clearAppliedHandovers, clearChatDraft, clearPendingSend } from "./draft-storage";
 
 // Node 25+ defines a global `localStorage` without `--localstorage-file` that shadows jsdom's.
@@ -133,8 +133,8 @@ describe("CompanionChat (story 2.4)", () => {
 
     render(<CompanionChat threadId="t-chat" />);
 
-    // Audience line stands above the first message (CV/AD-8).
-    expect(screen.getByTestId("companion-chat-audience")).toHaveTextContent(DEFAULT_CHAT_AUDIENCE);
+    // Audience line stands above the first message (CV/AD-8) and never claims privacy while unknown.
+    expect(screen.getByTestId("companion-chat-audience")).toHaveTextContent(UNKNOWN_CHAT_AUDIENCE);
     await waitFor(() => {
       expect(screen.getByText("Summarize the harbor file")).toBeInTheDocument();
     });
@@ -596,5 +596,170 @@ describe("CompanionChat (story 2.4)", () => {
     fireEvent.click(screen.getByTestId("companion-chat-scroll-bottom"));
     expect(timeline.scrollTop).toBe(1200);
     expect(screen.queryByTestId("companion-chat-scroll-bottom")).toBeNull();
+  });
+
+  it("never claims privacy when keeping is unknown, names device + T3 + model provider when not kept, names drive & readers when kept, and updates live (C1-REQ-17)", async () => {
+    const { companionSettingsSaid, resetCompanionForTest } = await import("@/lib/stores/companion");
+    const { companionSettings, companionStatus, companionPage, companionThread } = await import(
+      "../../../dev/companion-fixture"
+    );
+    resetCompanionForTest(true);
+
+    // 1. Unknown when companion.settings fails -> NEVER claims "private".
+    mockCall.mockImplementation((op: string, input: Record<string, unknown>) => {
+      if (op === "companion.transcript" && input.afterSequence === undefined) {
+        return Promise.resolve(
+          snapshotVm({
+            items: [
+              {
+                kind: "message",
+                id: "m-1",
+                role: "assistant",
+                text: "First message",
+                streaming: false,
+                atMs: 100,
+                inherited: false,
+                attachments: [],
+              },
+            ],
+          }),
+        );
+      }
+      if (op === "companion.transcript") return new Promise(() => {});
+      if (op === "companion.settings") {
+        return Promise.reject(new Error("settings unavailable"));
+      }
+      if (op === "companion.threads") {
+        return Promise.resolve(
+          companionPage([companionThread("t-chat", { title: "Harbor plan" })]),
+        );
+      }
+      return Promise.resolve({});
+    });
+
+    const view = render(<CompanionChat threadId="t-chat" />);
+    const audience = screen.getByTestId("companion-chat-audience");
+    await waitFor(() => {
+      expect(audience.textContent?.toLowerCase()).toContain("does not know");
+    });
+    expect(audience.textContent?.toLowerCase()).not.toContain("private");
+
+    // Audience stands above first message, and composer stays below it.
+    const firstMsg = await screen.findByTestId("companion-chat-assistant-message");
+    const composer = screen.getByTestId("companion-chat-input");
+    expect(
+      audience.compareDocumentPosition(firstMsg) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      audience.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // 2. Keeping turned ON (all projects in harbor drive) while chat is open -> updates at once.
+    const keptSettings = companionSettings(companionStatus(null), {
+      choices: [
+        {
+          scope: "all",
+          projectId: null,
+          projectTitle: null,
+          drive: "d-harbor",
+          readersSeen: ["ada", "bo", "scout"],
+          sinceMs: 10,
+          stopped: null,
+        },
+      ],
+    });
+    act(() => {
+      companionSettingsSaid(keptSettings);
+    });
+    await waitFor(() => {
+      expect(audience).toHaveTextContent("Kept in harbor: read by Ada, Bo and Scout (agent).");
+    });
+    expect(
+      audience.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // 3. Keeping turned OFF while chat is open -> updates at once to device + T3 + model provider.
+    const unkeptSettings = companionSettings(companionStatus("no_consent"), { choices: [] });
+    act(() => {
+      companionSettingsSaid(unkeptSettings);
+    });
+    await waitFor(() => {
+      expect(audience.textContent).toMatch(/this device/i);
+      expect(audience.textContent).toMatch(/T3 Code/i);
+      expect(audience.textContent).toMatch(/model provider/i);
+    });
+
+    // 4. Kept in a drive whose readers are unknown (readers: null) -> never claims "private".
+    const unknownReadersSettings = companionSettings(companionStatus(null), {
+      choices: [
+        {
+          scope: "all",
+          projectId: null,
+          projectTitle: null,
+          drive: "d-club",
+          readersSeen: [],
+          sinceMs: 10,
+          stopped: null,
+        },
+      ],
+    });
+    act(() => {
+      companionSettingsSaid(unknownReadersSettings);
+    });
+    await waitFor(() => {
+      expect(audience.textContent?.toLowerCase()).toContain("does not know");
+    });
+    expect(audience.textContent?.toLowerCase()).not.toContain("private");
+
+    view.unmount();
+    resetCompanionForTest(null);
+  });
+
+  it("handles project-scoped keeping choices truthfully and never claims private when project is unknown", async () => {
+    const { companionSettings, companionStatus } = await import("../../../dev/companion-fixture");
+    const { resolveConversationAudience, NOT_KEPT_CHAT_AUDIENCE, UNKNOWN_CHAT_AUDIENCE } =
+      await import("./audience");
+
+    const projectChoiceSettings = companionSettings(companionStatus(null), {
+      choices: [
+        {
+          scope: "project",
+          projectId: "harbor",
+          projectTitle: "Harbor plan",
+          drive: "d-harbor",
+          readersSeen: ["ada", "bo", "scout"],
+          sinceMs: 10,
+          stopped: null,
+        },
+      ],
+    });
+
+    // Matching project -> kept with drive and readers.
+    expect(
+      resolveConversationAudience({ settings: projectChoiceSettings, projectId: "harbor" }),
+    ).toBe("Kept in harbor: read by Ada, Bo and Scout (agent).");
+
+    // Different project (not kept) -> private to device, T3 Code, and model provider.
+    expect(
+      resolveConversationAudience({ settings: projectChoiceSettings, projectId: "ferry" }),
+    ).toBe(NOT_KEPT_CHAT_AUDIENCE);
+
+    // Unknown project while project-scoped choice exists -> unknown, never private.
+    const unknown = resolveConversationAudience({
+      settings: projectChoiceSettings,
+      projectId: null,
+    });
+    expect(unknown).toBe(UNKNOWN_CHAT_AUDIENCE);
+    expect(unknown.toLowerCase()).not.toContain("private");
+
+    // Already saved to a drive even after keeping is turned off -> still names drive & readers.
+    const noChoiceSettings = companionSettings(companionStatus("no_consent"), { choices: [] });
+    expect(
+      resolveConversationAudience({
+        settings: noChoiceSettings,
+        projectId: "harbor",
+        savedLink: "keeper://d/harbor/path/60-sessions/active/harbor-plan/conversations/signs.md",
+      }),
+    ).toBe("Kept in harbor: read by Ada, Bo and Scout (agent).");
   });
 });

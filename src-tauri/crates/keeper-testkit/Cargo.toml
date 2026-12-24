@@ -20,6 +20,8 @@ keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # `jobs`: a domain's jobs server judged by the contract (story 122.4).
 keeper-jobs-api = { path = "../keeper-jobs-api" }
+# `rooms`: a domain's rooms server judged by the contract (story 6.3).
+keeper-rooms-api = { path = "../keeper-rooms-api" }
 serde_json = { workspace = true }
 serde = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }

@@ -308,7 +308,8 @@ mod tests {
     use super::*;
     use crate::vm::{
         ClientVm, DomainJobsVm, FailureVm, JobVm, JobsFreshness, PendingState, PendingVm,
-        ResultRefVm, SubmitterVm,
+        ResultRefVm, SubmitterVm, WorkflowJobLinkVm, WorkflowJobProposalVm, WorkflowJobQuestionVm,
+        WorkflowJobVm,
     };
     use crate::{JobDetail, Outcome};
     use keeper_jobs_api::catalogue::{
@@ -365,6 +366,30 @@ mod tests {
             cancel: full.then(|| "Cancel requested".to_owned()),
             note: full.then(|| "Step 2: checking links".to_owned()),
             can_cancel: !full,
+            workflow: full.then(|| WorkflowJobVm {
+                workflow_name: Some("inbox-triage".to_owned()),
+                version: Some("1".to_owned()),
+                run_id: Some("wf_01".to_owned()),
+                state: Some("waiting".to_owned()),
+                step: Some("Pick folder".to_owned()),
+                url: Some("/linked/t3/remote/wf_01".to_owned()),
+                question: Some(WorkflowJobQuestionVm {
+                    id: "q_01".to_owned(),
+                    prompt: "Move file?".to_owned(),
+                    url: Some("/linked/t3/remote/wf_01?question=q_01".to_owned()),
+                }),
+                summary: Some("Tagged 1 item".to_owned()),
+                links: vec![WorkflowJobLinkVm {
+                    label: "Workflow run".to_owned(),
+                    href: "/linked/t3/remote/wf_01".to_owned(),
+                    kind: Some("run".to_owned()),
+                }],
+                proposals: vec![WorkflowJobProposalVm {
+                    id: "p_01".to_owned(),
+                    kind: "graph".to_owned(),
+                    summary: Some("Tag item".to_owned()),
+                }],
+            }),
         }
     }
 
@@ -397,6 +422,11 @@ mod tests {
                     code: full.then(|| "forbidden".to_owned()),
                     queued_at_ms: 6,
                 }],
+                capabilities: if full {
+                    vec!["workflow".to_owned()]
+                } else {
+                    Vec::new()
+                },
             };
             let value = serde_json::to_value(&vm).expect("json");
             mirrors::<DomainJobsAnswer>(&value);

@@ -163,6 +163,7 @@ pub static MODULES: &[(&str, Hosting)] = &[
     // AD-56: vault IO is the window's; `keeperd` proxies it.
     ("notes", Hosting::Shell),
     ("sessions", Hosting::Daemon),
+    (keeper_rooms_api::MODULE, Hosting::Daemon),
     ("agents", Hosting::Daemon),
     ("hq", Hosting::Daemon),
     ("a2ui", Hosting::Daemon),

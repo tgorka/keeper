@@ -1260,14 +1260,18 @@ async fn the_composition_is_the_bound_list_and_wire() {
             continue;
         }
         if let Some(name) = spec.id.strip_prefix("window.") {
-            assert!(
-                matches!(
-                    spec.effect,
-                    keeper_runtime_api::Effect::Decide | keeper_runtime_api::Effect::Secret
-                ),
-                "{} is the person's",
-                spec.id
-            );
+            if spec.id == keeper_daemon_api::WINDOW_SHOW {
+                assert_eq!(spec.effect, keeper_runtime_api::Effect::Present);
+            } else {
+                assert!(
+                    matches!(
+                        spec.effect,
+                        keeper_runtime_api::Effect::Decide | keeper_runtime_api::Effect::Secret
+                    ),
+                    "{} is the person's",
+                    spec.id
+                );
+            }
             assert!(!name.contains("window") && !name.contains("focus"));
             continue;
         }
@@ -1801,11 +1805,15 @@ async fn the_companion_answers_its_status_alone_through_every_door() {
         .unwrap_err();
     assert_eq!(unknown.code, Code::NotFound);
     for d in [Door::Cli, Door::Mcp, Door::Web] {
-        // C2-REQ-09 / CV/AD-3: send, stop and transcript are NOT_FOUND through every door.
+        // C2-REQ-09 / CV/AD-3 / C5-REQ-11: send, stop, transcript and workflow ops are NOT_FOUND through every door.
         for id in [
             keeper_companion_api::SEND,
             keeper_companion_api::STOP,
             keeper_companion_api::TRANSCRIPT,
+            keeper_companion_api::WORKFLOWS,
+            keeper_companion_api::WORKFLOW_ANSWER,
+            keeper_companion_api::WORKFLOW_CANCEL,
+            keeper_companion_api::WORKFLOW_START,
         ] {
             assert!(
                 keeper_companion_api::OPERATIONS

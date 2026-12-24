@@ -49,6 +49,8 @@
   "keeper-ports": "port",
   "keeper-recorder": "legacy",
   "keeper-replica": "provider",
+  "keeper-rooms": "implementation",
+  "keeper-rooms-api": "contract",
   "keeper-runtime": "runtime",
   "keeper-runtime-api": "contract",
   "keeper-settings-api": "contract",

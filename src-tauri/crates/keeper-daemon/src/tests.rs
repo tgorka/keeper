@@ -83,8 +83,8 @@ pub(crate) mod desktop_tests {
     use crate::{A2uiSlot, Core, HostState, Shell, Start, StateSlot};
 
     /// The list a switch-on composes with an `Hq`, as `app.modules` sorts it:
-    /// one list, the `wire` module included (story E02 S3).
-    pub(crate) const BOUND: [&str; 15] = [
+    /// one list, the `wire` and `window` modules included (E02 S3, CV/AD-7).
+    pub(crate) const BOUND: [&str; 17] = [
         "a2ui",
         "accounts",
         "agents",
@@ -98,7 +98,9 @@ pub(crate) mod desktop_tests {
         "link",
         "messages",
         "notes",
+        "rooms",
         "sessions",
+        "window",
         "wire",
     ];
 
@@ -292,6 +294,7 @@ pub(crate) mod desktop_tests {
                 "files",
                 "link",
                 "messages",
+                "window",
                 "wire"
             ]
         );
@@ -423,7 +426,7 @@ pub(crate) mod desktop_tests {
     }
 
     /// The bound list without an `Hq`, as `app.modules` sorts it.
-    const BOUND_NO_HQ: [&str; 12] = [
+    const BOUND_NO_HQ: [&str; 14] = [
         "a2ui",
         "accounts",
         "app",
@@ -435,6 +438,8 @@ pub(crate) mod desktop_tests {
         "link",
         "messages",
         "notes",
+        "rooms",
+        "window",
         "wire",
     ];
 

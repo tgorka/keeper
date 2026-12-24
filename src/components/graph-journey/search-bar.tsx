@@ -476,9 +476,10 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
 
   const barCommands = useBarCommands({
     text: question.text,
-    cypher,
+    cypher: cypher || question.literal === true,
     unfolded,
     shell: commandShell,
+    getInput: () => field.current,
     onText: (nextText) => {
       search.unfold();
       search.change({ text: nextText });
@@ -746,6 +747,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(function Se
           aria-labelledby={`${tabs}-${question.how}`}
           className="journey-search-sheet"
         >
+          {barCommands.dictation}
           {barCommands.menu}
           <Where
             question={question}

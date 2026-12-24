@@ -219,4 +219,35 @@ describe("opening files inside keeper over the map (C1-REQ-11, C1-REQ-12)", () =
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Open inside keeper" }));
     expect(await screen.findByTestId("file-workspace")).toBeInTheDocument();
   });
+
+  it("makes the map behind the open file inert and hidden from the accessibility tree, keeps scroll and place, and restores focus on close", async () => {
+    const scroller = await openYearStone();
+    scroller.scrollTop = 180;
+    const rows = within(scroller).getAllByRole("link");
+    rows[0].focus();
+    fireEvent.click(rows[0]);
+    expect(document.activeElement).toBe(rows[0]);
+
+    // Open via context menu to verify focus still returns to the row (not the unmounted menu item).
+    fireEvent.contextMenu(rows[0], { clientX: 200, clientY: 200 });
+    const menu = await screen.findByTestId("journey-context-menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /^Open\s*↵$/ }));
+
+    const workspace = await screen.findByTestId("file-workspace");
+    const body = document.querySelector(".journey-body");
+    expect(body?.hasAttribute("inert")).toBe(true);
+    expect(body).toHaveAttribute("aria-hidden", "true");
+    // The map navigation and its stones are out of the accessibility tree while the file stands over it.
+    expect(screen.queryByRole("navigation", { name: /River map/ })).toBeNull();
+
+    // Closing restores inert=false, removes aria-hidden, preserves scroll and place, and returns focus.
+    fireEvent.click(within(workspace).getByRole("button", { name: "Close viewer" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+    expect(body?.hasAttribute("inert")).toBe(false);
+    expect(body).not.toHaveAttribute("aria-hidden");
+    expect(screen.getByRole("navigation", { name: /River map/ })).toBeInTheDocument();
+    expect(scroller.scrollTop).toBe(180);
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
+    await waitFor(() => expect(document.activeElement).toBe(rows[0]));
+  });
 });

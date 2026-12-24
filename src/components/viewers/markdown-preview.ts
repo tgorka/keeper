@@ -78,6 +78,7 @@ import type { NoteWidgetOptions } from "@/components/notes/editor/note-widget";
 import { logFailure } from "@/lib/failure";
 import type { NoteGalleryVm } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
+import { applyCodeMirrorExternalContent } from "./minimal-change";
 
 /**
  * Where an edit goes, for a caller that wants the editable pane (Story 51.5).
@@ -407,7 +408,7 @@ export async function mountMarkdownPreview(
         }
         adopting = true;
         try {
-          mounted.dispatch({ changes: { from: 0, to: mounted.state.doc.length, insert: next } });
+          applyCodeMirrorExternalContent(mounted, next);
           return null;
         } catch (error) {
           // A `StateField` throwing during a dispatch is DW-165's shape arriving

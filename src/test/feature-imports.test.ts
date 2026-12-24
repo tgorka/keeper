@@ -100,8 +100,14 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "a file beside the one list of its versions (D-81): the map, the Files view and a drive's note show the same",
   "viewers/comments/comments-panel":
     "the reusable passage-comments list and draft formatter (CV/AD-9, epic-open-and-read story 1.4/1.5), lazily loaded beside the leaf viewer",
+  "voice/dictation-mic":
+    "the one Linux local dictation button and cursor insertion helper (CV/AD-14, story 2.7), shared by companion chat and the river bar /nixi draft",
   "workspace/file-workspace":
     "the full-frame file workspace with a docked right-hand chat slot (CV/AD-8, epic-open-and-read story 1.3/1.5), hosted over the river map",
+  "workspace/open-file-workspace":
+    "the lazy in-app file workspace host docking a conversation beside the open file (CV/AD-8, story 1.5)",
+  "companion-chat/lazy":
+    "the lazy chunk door for the companion chat view over AG-UI (CV/AD-3, story 2.4/1.5)",
 };
 
 /** One crossing edge: where it is written, and the module it reaches. */
@@ -258,7 +264,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(44);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(47);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

@@ -24,6 +24,7 @@ export const PLACE_ORDER = [
   "notifications",
   "sync",
   "jobs",
+  "workflows",
   "devices",
   "tokens",
   "logs",

@@ -252,6 +252,7 @@ import {
 import { inboxCall, shapeInbox, shapeVariants } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
+import { roomsCall } from "./rooms-fixture";
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -9802,6 +9803,7 @@ function jobsFixture(): JobsVm {
     client: { clientId: "c-mac", name: "hesperia" },
   };
   const worker = { clientId: "c-worker", name: "keeper-hq worker" };
+  const remoteRunner = { clientId: "c-remote", name: "remote-node" };
   const base = {
     kind: "test.annotate",
     attempts: 1,
@@ -9822,7 +9824,75 @@ function jobsFixture(): JobsVm {
         domain: "neuradrive",
         freshness: "current",
         asOfMs: now,
+        capabilities: ["workflow"],
         jobs: [
+          {
+            ...base,
+            id: "01JMOCKWFREMOTE00000000000",
+            kind: "workflow.run",
+            state: "claimed",
+            runsOn: "node:workflow",
+            ranOn: remoteRunner,
+            submittedAtMs: now - 480_000,
+            updatedAtMs: now - 90_000,
+            endedAtMs: null,
+            note: "confirm-archive — Archive 14 stale notes from last quarter?",
+            canCancel: true,
+            workflow: {
+              workflowName: "nightly-sync",
+              version: "2",
+              runId: "wf-remote-42",
+              state: "waiting",
+              step: "confirm-archive",
+              url: "/linked/t3/remote-node/wf-remote-42",
+              question: {
+                id: "q-archive",
+                prompt: "Archive 14 stale notes from last quarter?",
+                url: "/linked/t3/remote-node/wf-remote-42?question=q-archive",
+              },
+              links: [],
+              proposals: [],
+            },
+          },
+          {
+            ...base,
+            id: "01JMOCKWFENDED000000000000",
+            kind: "workflow.run",
+            state: "succeeded",
+            runsOn: "node:workflow",
+            ranOn: remoteRunner,
+            submittedAtMs: now - 5_400_000,
+            updatedAtMs: now - 5_100_000,
+            endedAtMs: now - 5_100_000,
+            result: { blobId: null, bytes: 184 },
+            note: "Sorted 6 items and drafted 1 proposal.",
+            workflow: {
+              workflowName: "triage",
+              version: "1",
+              runId: "wf-remote-ended",
+              state: "succeeded",
+              summary: "Sorted 6 items and drafted 1 proposal.",
+              links: [
+                {
+                  label: "Run in remote T3",
+                  href: "/linked/t3/remote-node/wf-remote-ended",
+                  kind: "run",
+                },
+                {
+                  label: "Triage report",
+                  href: "https://docs.example/reports/triage-12",
+                  kind: "report",
+                },
+              ],
+              proposals: [
+                {
+                  id: "prop-7",
+                  kind: "move",
+                  summary: "Move 3 settled drafts to archive",
+                },
+              ],
+            },
+          },
           {
             ...base,
             id: "01JMOCKQUEUED00000000000000",
@@ -9905,6 +9975,17 @@ function jobsFixture(): JobsVm {
   };
 }
 
+let mockJobsState: JobsVm | null = null;
+const mockJobsWatchers = new Map<string, MockChannel<JobsVm>>();
+function currentMockJobs(): JobsVm {
+  if (mockJobsState === null) mockJobsState = jobsFixture();
+  return mockJobsState;
+}
+function publishMockJobs(next: JobsVm): void {
+  mockJobsState = next;
+  for (const ch of mockJobsWatchers.values()) ch.onmessage?.(next);
+}
+
 const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   hq_status_subscribe: (payload) => {
     const id = `hq-subscription-${hqWatchers.size + 1}`;
@@ -9933,11 +10014,24 @@ const hqHandlers: Record<string, (payload: Record<string, unknown>) => unknown> 
   // Settings › Sync & drives › Jobs (122.4): one domain current with a job in each state the view
   // draws, and one offline with the last state held. A viewing aid: Rust decides every word.
   jobs_subscribe: (payload) => {
+    const id = `jobs-${mockJobsWatchers.size + 1}`;
     const channel = payload.channel as MockChannel<JobsVm>;
-    channel.onmessage?.(jobsFixture());
-    return "jobs";
+    mockJobsWatchers.set(id, channel);
+    channel.onmessage?.(currentMockJobs());
+    return id;
   },
-  jobs_unsubscribe: () => null,
+  jobs_unsubscribe: (payload) => {
+    mockJobsWatchers.delete(String(payload.subscriptionId ?? ""));
+    return null;
+  },
+  jobs_placement: (payload) => {
+    const domain = String(payload.domain ?? payload.database ?? "");
+    return {
+      domain,
+      nodePlacement: domain !== "makidrive",
+      forbidden: false,
+    };
+  },
   hq_server_set: (payload) => {
     const typed = String(payload.url ?? "").trim();
     if (typed === "") return hqPublish({ ...hqNone, waitingHere: 0 });
@@ -10782,6 +10876,58 @@ holdPrivate(
   RIVER_IDS.notes,
   Number(new URLSearchParams(window.location.search).get("private") ?? 0),
 );
+// Story 1.5 test-shell fixture: a long HTML document in Notes so rendered HTML editing,
+// passage comments, and scroll-preserving live refresh can be inspected side by side with chat.
+const MOCK_HTML_NODE_ID = "f-harbor-guide";
+const MOCK_HTML_ENTRY_ID = `e-${MOCK_HTML_NODE_ID}`;
+const MOCK_HTML_INITIAL = [
+  "<!doctype html>",
+  "<html><head><style>",
+  "body { font-family: system-ui, sans-serif; line-height: 1.65; max-width: 68ch; margin: 0 auto; padding: 1.25rem 0; }",
+  "h1 { font-size: 1.6rem; margin: 0 0 0.75rem; }",
+  "h2 { font-size: 1.15rem; margin: 1.75rem 0 0.5rem; }",
+  "p { margin: 0.6rem 0; }",
+  ".callout { border-left: 3px solid #6b8e78; padding: 0.5rem 0.9rem; margin: 1rem 0; }",
+  "</style></head><body>",
+  "<h1>Harbor Maintenance &amp; Berth Guide</h1>",
+  "<p>This working handbook records seasonal maintenance windows, berth clearances, and winter mooring notes for the north pier and inner basin.</p>",
+  ...Array.from({ length: 14 }, (_, i) => {
+    const n = i + 1;
+    return [
+      `<h2>Section ${n}: Berth ${n} inspection &amp; timber schedule</h2>`,
+      `<p>At first light along section ${n}, check the outer bollards, cleat bolts, and tide markers before the morning ferry arrives. Record any frost heave on the stone apron in the daily log.</p>`,
+      `<p class="callout">Note ${n}: Keep the eastern walkway clear of coiled lines during low-water dredging and mark temporary fenders clearly for incoming crews.</p>`,
+    ].join("\n");
+  }),
+  "<h2>Latest agent revision</h2>",
+  '<p id="live-status">Revision 1: All fourteen berths inspected and cleared for winter mooring.</p>',
+  "</body></html>",
+].join("\n");
+const mockLeafTexts = new Map<string, string>([[MOCK_HTML_ENTRY_ID, MOCK_HTML_INITIAL]]);
+let mockOpenLeafEntryId: string = MOCK_HTML_ENTRY_ID;
+let mockOpenLeafChangeCount = 1;
+if (riverParam === null) {
+  growRiver.file(RIVER_IDS.notes, MOCK_HTML_NODE_ID, "Harbor guide", "2026-12-20", {
+    extension: "html",
+    properties: { $locator: { format: "html" } },
+  });
+}
+function changeOpenLeafFile(nextText?: string, entryId = mockOpenLeafEntryId) {
+  mockOpenLeafChangeCount += 1;
+  const current = mockLeafTexts.get(entryId) ?? riverLeafText(entryId) ?? "";
+  const updated =
+    nextText ??
+    (current.includes('id="live-status"')
+      ? current.replace(
+          /<p id="live-status">[\s\S]*?<\/p>/,
+          `<p id="live-status">Revision ${mockOpenLeafChangeCount}: Updated by the agent while open in keeper (scroll and untouched selection stay put).</p>`,
+        )
+      : `${current.trimEnd()}\n\nUpdated by agent (revision ${mockOpenLeafChangeCount}).\n`);
+  mockLeafTexts.set(entryId, updated);
+  const nodeId = entryId.replace(/^e-/, "");
+  riverFake.emit([nodeId]);
+  return { entryId, nodeId, revision: mockOpenLeafChangeCount };
+}
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
@@ -10843,8 +10989,95 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("companion.")) {
       return companionCall(operation, payload.input);
     }
+    if (operation === "jobs.submit") {
+      const inp = (payload.input ?? {}) as {
+        target?: { domain?: string };
+        kind?: string;
+        runs_on?: string;
+        input?: { params?: { workflow?: string; version?: string } };
+      };
+      const domainName = inp.target?.domain ?? "neuradrive";
+      const now = Date.now();
+      const jobId = `01JMOCKSUBMIT${now}`;
+      const wfName = inp.input?.params?.workflow;
+      const wfVer = inp.input?.params?.version;
+      const current = currentMockJobs();
+      publishMockJobs({
+        domains: current.domains.map((d) =>
+          d.domain === domainName
+            ? {
+                ...d,
+                jobs: [
+                  {
+                    id: jobId,
+                    kind: inp.kind ?? "workflow.run",
+                    state: "queued",
+                    attempts: 0,
+                    maxAttempts: 3,
+                    runsOn: inp.runs_on ?? "node:workflow",
+                    ranOn: null,
+                    submitter: {
+                      actorId: "ada",
+                      name: "Ada",
+                      client: { clientId: "c-laptop", name: "laptop" },
+                    },
+                    submittedAtMs: now,
+                    updatedAtMs: now,
+                    endedAtMs: null,
+                    cancelRequestedAtMs: null,
+                    result: null,
+                    failure: null,
+                    waiting: "waits for a node with workflow",
+                    cancel: null,
+                    note: null,
+                    canCancel: true,
+                    ...(wfName
+                      ? {
+                          workflow: {
+                            workflowName: wfName,
+                            ...(wfVer ? { version: wfVer } : {}),
+                            state: "queued",
+                            links: [],
+                            proposals: [],
+                          },
+                        }
+                      : {}),
+                  },
+                  ...d.jobs,
+                ],
+              }
+            : d,
+        ),
+      });
+      return { outcome: "accepted", job_id: jobId, sentence: "Submitted." };
+    }
+    if (operation === "jobs.cancel") {
+      const inp = (payload.input ?? {}) as { job_id?: string };
+      const now = Date.now();
+      const current = currentMockJobs();
+      publishMockJobs({
+        domains: current.domains.map((d) => ({
+          ...d,
+          jobs: d.jobs.map((j) =>
+            j.id === inp.job_id
+              ? {
+                  ...j,
+                  state: j.state === "queued" ? "cancelled" : j.state,
+                  cancelRequestedAtMs: now,
+                  cancel: "Cancel requested: it ends at the attempt's next renewal.",
+                  canCancel: false,
+                }
+              : j,
+          ),
+        })),
+      });
+      return { outcome: "accepted", sentence: "Cancel requested." };
+    }
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
+    }
+    if (operation.startsWith("rooms.")) {
+      return roomsCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
     const tokens = tokensCall(operation, payload.input);
     if (tokens !== undefined) return tokens;
@@ -10871,6 +11104,11 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
           coreWatches.set(coreWatchSeq, () => void riverFake.cancel(riverId));
           return coreWatchSeq;
         });
+    }
+    if (operation === "rooms.follow") {
+      coreWatchSeq += 1;
+      coreWatches.set(coreWatchSeq, () => {});
+      return Promise.resolve(coreWatchSeq);
     }
     if (operation !== "a2ui.state_watch") {
       return Promise.reject(unknownOperation());
@@ -10922,6 +11160,17 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   // KD/AD-8: no OS hands the browser rig a `keeper://` link: the channel is kept by nothing and
   // no target waits for the webview.
   link_listen: () => null,
+  // CV/AD-7: keep the channel so the browser rig or a smoke check can drive `window.show` via
+  // `window.__keeperMockAgentShow(event)`.
+  window_show_listen: (payload) => {
+    const channel = payload.channel as { onmessage?: (event: unknown) => void } | undefined;
+    if (channel !== undefined) {
+      (
+        window as unknown as { __keeperMockAgentShow?: (event: unknown) => void }
+      ).__keeperMockAgentShow = (event: unknown) => channel.onmessage?.(event);
+    }
+    return null;
+  },
   // Journey E02 S4: the browser rig has no second keeper window, so a node's window is a tab of
   // the journey entry at its link, as the extension's would be.
   journey_open_window: (payload) => {
@@ -10959,6 +11208,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     console.info("[mock-shell] the companion window opens at", payload);
     const record = {
       threadId: typeof payload.threadId === "string" ? payload.threadId : undefined,
+      environmentId: typeof payload.environmentId === "string" ? payload.environmentId : undefined,
+      workflowRunId: typeof payload.workflowRunId === "string" ? payload.workflowRunId : undefined,
+      workflowQuestionId:
+        typeof payload.workflowQuestionId === "string" ? payload.workflowQuestionId : undefined,
       prompt,
     };
     const holder = window as Window & { __keeperMockCompanionOpens?: (typeof record)[] };
@@ -10995,6 +11248,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return true;
   },
   companion_pinned_get: () => mockPinnedConversation,
+  // Linux dictation: a second of quiet sound; `companion.transcribe` answers its words.
+  dictation_start: () => 1,
+  dictation_stop: () => new ArrayBuffer(32_000),
+  dictation_cancel: () => null,
   companion_pinned_set: (payload) => {
     const label = String(payload.label ?? "").trim() || "Pinned conversation";
     const threadId = String(payload.threadId ?? "").trim();
@@ -11046,8 +11303,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   files_readonly_text: (payload) => {
     if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
     const entryId = String(payload.entryId ?? "");
+    mockOpenLeafEntryId = entryId;
     const contentId = payload.contentId == null ? undefined : String(payload.contentId);
-    const text = versionBody(entryId, contentId) ?? riverLeafText(entryId);
+    const text =
+      versionBody(entryId, contentId) ?? mockLeafTexts.get(entryId) ?? riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
@@ -12491,8 +12750,21 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       deleteDrive: false,
     };
   },
-  files_readonly_get: ({ entryId }) =>
-    isOfRecording(String(entryId)) ? fetchOfRecording(String(entryId)) : null,
+  files_readonly_get: ({ entryId }) => {
+    const id = String(entryId ?? "");
+    if (isOfRecording(id)) return fetchOfRecording(id);
+    if (id === MOCK_HTML_ENTRY_ID) {
+      mockOpenLeafEntryId = id;
+      const body = mockLeafTexts.get(id) ?? MOCK_HTML_INITIAL;
+      return {
+        name: "harbor-guide.html",
+        media_type: "text/html",
+        size_bytes: new TextEncoder().encode(body).byteLength,
+        fetched: true,
+      };
+    }
+    return null;
+  },
   files_readonly_bytes: () => bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
@@ -13028,5 +13300,10 @@ export function installMockShell(): void {
     );
   };
   (window as unknown as { __keeperMockDrag: typeof drag }).__keeperMockDrag = drag;
+  // Story 1.5 test act: mutates the open file on disk and ticks `graph.watch` so live refresh
+  // and unsaved-edit conflict comparison can be inspected in the browser rig.
+  (
+    window as unknown as { __keeperMockChangeOpenFile: typeof changeOpenLeafFile }
+  ).__keeperMockChangeOpenFile = changeOpenLeafFile;
   document.documentElement.dataset.mockShell = "on";
 }

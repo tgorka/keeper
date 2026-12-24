@@ -61,6 +61,7 @@ const QUESTION: Record<keyof SearchQuestion, (value: unknown) => boolean> = {
   priorities: (value) => Array.isArray(value) && value.every(isPriority),
   tags: isTexts,
   properties: isTexts,
+  literal: (value) => value === undefined || typeof value === "boolean",
 };
 
 function isQuestion(value: unknown): value is SearchQuestion {
