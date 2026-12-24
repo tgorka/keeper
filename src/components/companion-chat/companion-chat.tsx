@@ -42,8 +42,11 @@ import {
 } from "react";
 import { AgentAnswer } from "@/components/agents/agent-answer";
 import { Button } from "@/components/ui/button";
-import { insertDictatedText, type SelectionRange } from "@/components/voice/dictation-insert";
-import { DictationMic } from "@/components/voice/dictation-mic";
+import {
+  DictationMic,
+  insertDictatedText,
+  type SelectionRange,
+} from "@/components/voice/dictation-mic";
 import { coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { companionOpen } from "@/lib/ipc/client";

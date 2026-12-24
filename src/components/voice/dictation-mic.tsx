@@ -35,6 +35,8 @@ import {
   startBrowserDictationCapture,
 } from "./dictation-capture";
 
+export { insertDictatedText, type SelectionRange } from "./dictation-insert";
+
 const LANGUAGE_STORAGE_KEY = "keeper:dictation-language";
 
 export const DICTATION_LANGUAGES = [

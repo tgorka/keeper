@@ -8,6 +8,8 @@
  * unmount, or window close. Never writes audio to disk, storage, or logs.
  */
 
+import { logFailure } from "@/lib/failure";
+
 export const DICTATION_SAMPLE_RATE = 16_000;
 export const DICTATION_MAX_DURATION_SECS = 60;
 export const DICTATION_MAX_PCM16_BYTES = DICTATION_MAX_DURATION_SECS * DICTATION_SAMPLE_RATE * 2;
@@ -215,7 +217,7 @@ export const startBrowserDictationCapture: StartDictationCapture = async (option
     processorNode = null;
     muteNode = null;
     if (ctx && ctx.state !== "closed") {
-      void ctx.close().catch(() => {});
+      void ctx.close().catch(logFailure("voice.dictation.audioContextClose"));
     }
   };
 

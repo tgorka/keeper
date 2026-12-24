@@ -4,8 +4,7 @@
  */
 import { createElement, type KeyboardEvent, type ReactNode } from "react";
 import { nextIndex } from "@/components/slash-menu/slash-menu";
-import { insertDictatedText } from "@/components/voice/dictation-insert";
-import { DictationMic } from "@/components/voice/dictation-mic";
+import { DictationMic, insertDictatedText } from "@/components/voice/dictation-mic";
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
 import type { JourneyCommandsShell } from "../shell-port";
 import { CommandMenu } from "./command-menu";
