@@ -22956,15 +22956,12 @@
                 ]
               },
               "workflow": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Structured workflow metadata when the job is a `workflow.run` or carries a\n`docs/jobs.md` workflow note."
+                "additionalProperties": true,
+                "description": "A workflow run's step, question and result.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -23114,146 +23111,6 @@
               "ok",
               "code",
               "error"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobAnswer": {
-            "additionalProperties": false,
-            "description": "Structured workflow progress, question and result for a `workflow.run` job.",
-            "properties": {
-              "links": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobLinkAnswer"
-                },
-                "type": "array"
-              },
-              "proposals": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobProposalAnswer"
-                },
-                "type": "array"
-              },
-              "question": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobQuestionAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "runId": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "state": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "step": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "version": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "workflowName": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
-          },
-          "WorkflowJobLinkAnswer": {
-            "additionalProperties": false,
-            "description": "A safe link produced in a `workflow.run` job's inline result.",
-            "properties": {
-              "href": {
-                "type": "string"
-              },
-              "kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "label": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "label",
-              "href"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobProposalAnswer": {
-            "additionalProperties": false,
-            "description": "A proposal referenced by a `workflow.run` job's inline result.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "kind"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobQuestionAnswer": {
-            "additionalProperties": false,
-            "description": "A pending question reported in a `workflow.run` job's note.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "prompt": {
-                "type": "string"
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "prompt"
             ],
             "type": "object"
           }
@@ -23507,15 +23364,12 @@
                 ]
               },
               "workflow": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "Structured workflow metadata when the job is a `workflow.run` or carries a\n`docs/jobs.md` workflow note."
+                "additionalProperties": true,
+                "description": "A workflow run's step, question and result.",
+                "type": [
+                  "object",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -23609,146 +23463,6 @@
             "required": [
               "actorId",
               "client"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobAnswer": {
-            "additionalProperties": false,
-            "description": "Structured workflow progress, question and result for a `workflow.run` job.",
-            "properties": {
-              "links": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobLinkAnswer"
-                },
-                "type": "array"
-              },
-              "proposals": {
-                "items": {
-                  "$ref": "#/$defs/WorkflowJobProposalAnswer"
-                },
-                "type": "array"
-              },
-              "question": {
-                "anyOf": [
-                  {
-                    "$ref": "#/$defs/WorkflowJobQuestionAnswer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "runId": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "state": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "step": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "version": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "workflowName": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
-          },
-          "WorkflowJobLinkAnswer": {
-            "additionalProperties": false,
-            "description": "A safe link produced in a `workflow.run` job's inline result.",
-            "properties": {
-              "href": {
-                "type": "string"
-              },
-              "kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "label": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "label",
-              "href"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobProposalAnswer": {
-            "additionalProperties": false,
-            "description": "A proposal referenced by a `workflow.run` job's inline result.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "kind": {
-                "type": "string"
-              },
-              "summary": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "kind"
-            ],
-            "type": "object"
-          },
-          "WorkflowJobQuestionAnswer": {
-            "additionalProperties": false,
-            "description": "A pending question reported in a `workflow.run` job's note.",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "prompt": {
-                "type": "string"
-              },
-              "url": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "prompt"
             ],
             "type": "object"
           }

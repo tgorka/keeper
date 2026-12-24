@@ -43,7 +43,7 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "2a34eb53f67f586f51f4bf297d33e2cac5007524357ed40c3741b07c709974ea";
+export const CATALOGUE_DIGEST = "46d254c6b558dc6290e71a197da15e4cf7a4cc85e538bbad3b240747384fde09";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -3469,10 +3469,9 @@ export type JobAnswer = {
    */
   waiting?: string | null;
   /**
-   * Structured workflow metadata when the job is a `workflow.run` or carries a
-   * `docs/jobs.md` workflow note.
+   * A workflow run's step, question and result.
    */
-  workflow?: WorkflowJobAnswer | null;
+  workflow?: Record<string, unknown> | null;
 };
 
 /**
@@ -6391,49 +6390,6 @@ export type WireSettingsChange = {
   vaults?: Array<string> | null;
   web?: boolean | null;
   writes?: WriteModeName | null;
-};
-
-/**
- * Structured workflow progress, question and result for a `workflow.run` job.
- */
-export type WorkflowJobAnswer = {
-  links?: Array<WorkflowJobLinkAnswer>;
-  proposals?: Array<WorkflowJobProposalAnswer>;
-  question?: WorkflowJobQuestionAnswer | null;
-  runId?: string | null;
-  state?: string | null;
-  step?: string | null;
-  summary?: string | null;
-  url?: string | null;
-  version?: string | null;
-  workflowName?: string | null;
-};
-
-/**
- * A safe link produced in a `workflow.run` job's inline result.
- */
-export type WorkflowJobLinkAnswer = {
-  href: string;
-  kind?: string | null;
-  label: string;
-};
-
-/**
- * A proposal referenced by a `workflow.run` job's inline result.
- */
-export type WorkflowJobProposalAnswer = {
-  id: string;
-  kind: string;
-  summary?: string | null;
-};
-
-/**
- * A pending question reported in a `workflow.run` job's note.
- */
-export type WorkflowJobQuestionAnswer = {
-  id: string;
-  prompt: string;
-  url?: string | null;
 };
 
 /**

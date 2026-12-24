@@ -122,62 +122,6 @@ pub struct FailureAnswer {
     pub sentence: Option<String>,
 }
 
-/// A pending question reported in a `workflow.run` job's note.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkflowJobQuestionAnswer {
-    pub id: String,
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-
-/// A safe link produced in a `workflow.run` job's inline result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkflowJobLinkAnswer {
-    pub label: String,
-    pub href: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-}
-
-/// A proposal referenced by a `workflow.run` job's inline result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkflowJobProposalAnswer {
-    pub id: String,
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-}
-
-/// Structured workflow progress, question and result for a `workflow.run` job.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkflowJobAnswer {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<WorkflowJobQuestionAnswer>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub links: Vec<WorkflowJobLinkAnswer>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub proposals: Vec<WorkflowJobProposalAnswer>,
-}
-
 /// One job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -203,10 +147,10 @@ pub struct JobAnswer {
     pub note: Option<String>,
     /// Whether this device's person may cancel the job now.
     pub can_cancel: bool,
-    /// Structured workflow metadata when the job is a `workflow.run` or carries a
-    /// `docs/jobs.md` workflow note.
+    // As `keeper-jobs`' `WorkflowJobVm` has it; not spelled out, for a description stays short (B3).
+    /// A workflow run's step, question and result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow: Option<WorkflowJobAnswer>,
+    pub workflow: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Where a command written on this device stands.
