@@ -53,6 +53,7 @@ const FIELDS: Record<keyof SearchQuestion, Is> = {
   priorities: isListOf(isOneOf("high", "normal", "low")),
   tags: isListOf(isText),
   properties: isListOf(isText),
+  literal: (value) => value === undefined || typeof value === "boolean",
 };
 
 /** The search `value` is, with nothing in it that is no part of one; `null` when it is none. */

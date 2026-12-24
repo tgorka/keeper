@@ -8,10 +8,12 @@ use std::sync::Arc;
 
 use keeper_companion_api::{
     CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, SendInput, StopInput,
-    ThreadsInput, TranscriptInput, WindowInput, WindowSignInInput, ASK_FIRST, CONNECT, DISCONNECT,
-    KEEP, LINK_NOT_PAIRED, MODULE, NEXT, OPERATIONS, ORGANIZE, PEER_UNREACHABLE, SAVE, SEND,
-    SERVER_REFUSED, SETTINGS, STATUS, STOP, THREADS, TRANSCRIPT, UNKNOWN_THREAD, WINDOW,
-    WINDOW_SIGN_IN,
+    ThreadsInput, TranscribeInput, TranscriptInput, WindowInput, WindowSignInInput,
+    WorkflowAnswerInput, WorkflowCancelInput, WorkflowStartInput, WorkflowsInput, ASK_FIRST,
+    CONNECT, DISCONNECT, KEEP, LINK_NOT_PAIRED, MODULE, NEXT, OPERATIONS, ORGANIZE,
+    PEER_UNREACHABLE, SAVE, SEND, SERVER_REFUSED, SETTINGS, SPEECH_STATUS, STATUS, STOP, THREADS,
+    TRANSCRIBE, TRANSCRIPT, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN, WORKFLOWS, WORKFLOW_ANSWER,
+    WORKFLOW_CANCEL, WORKFLOW_START,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -20,7 +22,8 @@ use keeper_runtime_api::{
 use serde::Serialize;
 
 use crate::{
-    connect, history, index, organize, send, settings, status, transcript, window, Companion, Fault,
+    connect, history, index, organize, send, settings, speech, status, transcript, window,
+    workflows, Companion, Fault,
 };
 
 /// The companion module over the one state its composition root keeps: each
@@ -64,6 +67,17 @@ pub fn op_error(fault: Fault) -> OpError {
             PEER_UNREACHABLE,
             "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
         ),
+        Fault::Speech { kind, sentence } => {
+            let code = match kind {
+                speech::SpeechRefusal::Busy
+                | speech::SpeechRefusal::NoModel
+                | speech::SpeechRefusal::Unavailable => ErrorCode::Unavailable,
+                speech::SpeechRefusal::UnsupportedLanguage
+                | speech::SpeechRefusal::NothingHeard => ErrorCode::Refused,
+                speech::SpeechRefusal::TooLong => ErrorCode::InvalidArgument,
+            };
+            OpError::new(code, kind.as_str(), sentence)
+        }
         Fault::Invalid { field, detail } => OpError::invalid_argument(field, detail),
     }
 }
@@ -157,6 +171,50 @@ impl Module for CompanionModule {
             send::stop(&c, input).await
         });
         bindings.decide(STOP, move |_: CallContext<Decide>, input| stop_run(input));
+
+        let speech_ready = run(&self.companion, |c, _: CompanionNoInput| async move {
+            speech::speech_status(&c).await
+        });
+        bindings.secret(SPEECH_STATUS, move |_: CallContext<Secret>, input| {
+            speech_ready(input)
+        });
+
+        let dictate = run(&self.companion, |c, input: TranscribeInput| async move {
+            speech::transcribe(&c, input).await
+        });
+        bindings.decide(TRANSCRIBE, move |_: CallContext<Decide>, input| {
+            dictate(input)
+        });
+
+        let read_workflows = run(&self.companion, |c, input: WorkflowsInput| async move {
+            workflows::workflows(&c, input).await
+        });
+        bindings.secret(WORKFLOWS, move |_: CallContext<Secret>, input| {
+            read_workflows(input)
+        });
+
+        let answer_wf = run(
+            &self.companion,
+            |c, input: WorkflowAnswerInput| async move { workflows::answer(&c, input).await },
+        );
+        bindings.decide(WORKFLOW_ANSWER, move |_: CallContext<Decide>, input| {
+            answer_wf(input)
+        });
+
+        let cancel_wf = run(
+            &self.companion,
+            |c, input: WorkflowCancelInput| async move { workflows::cancel(&c, input).await },
+        );
+        bindings.decide(WORKFLOW_CANCEL, move |_: CallContext<Decide>, input| {
+            cancel_wf(input)
+        });
+
+        let start_wf = run(&self.companion, |c, input: WorkflowStartInput| async move {
+            workflows::start(&c, input).await
+        });
+        bindings.decide(WORKFLOW_START, move |_: CallContext<Decide>, input| {
+            start_wf(input)
+        });
 
         let shown = run(&self.companion, |c, _: CompanionNoInput| async move {
             settings::settings(&c).await

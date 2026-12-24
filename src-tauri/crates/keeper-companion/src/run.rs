@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::{history, index, lock, transcript, Companion};
+use crate::{history, index, lock, transcript, workflows, Companion};
 
 /// How long a stop waits for the index and history to end by themselves
 /// before it ends them: with the switch off every connection is closed within
@@ -81,6 +81,7 @@ impl Companion {
         index::stopped(self);
         history::stopped(self);
         transcript::stopped(self);
+        workflows::stopped(self);
         *lock(&self.facts) = None;
         *lock(&self.listing) = crate::Listing::default();
         self.health.forget();

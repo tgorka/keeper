@@ -45,6 +45,9 @@ export const NODE_OPENERS: Readonly<Record<string, PressedFill<NodeSlotProps>>> 
   "logs.open": pressedFill<NodeSlotProps>(async () => ({
     default: (await import("@/lib/places/logs-open")).LogsOpen,
   })),
+  "rooms.open": pressedFill<NodeSlotProps>(async () => ({
+    default: (await import("@/lib/places/rooms-open")).RoomsOpen,
+  })),
   "versions.open": pressedFill<NodeSlotProps>(async () => ({
     default: (await import("@/lib/places/old-versions-open")).OldVersionsOpen,
   })),

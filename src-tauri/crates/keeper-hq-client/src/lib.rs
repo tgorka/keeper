@@ -705,6 +705,58 @@ impl Hq {
         })
     }
 
+    /// Read-only check of a domain's node placement switch (`GET /<domain>/jobs/placement`)
+    /// so the Workflows place can tell the person before showing a start form whether node
+    /// placement is off or access is forbidden (story 5.4, C5-REQ-12).
+    pub async fn jobs_placement(&self, database: &str) -> keeper_jobs::vm::JobsPlacementVm {
+        let unknown = || keeper_jobs::vm::JobsPlacementVm {
+            domain: database.to_owned(),
+            node_placement: None,
+            forbidden: false,
+            role: None,
+        };
+        let Some(link) = self.domain_link(database) else {
+            return unknown();
+        };
+        let url = format!("{}/jobs/placement", link.base_url.trim_end_matches('/'));
+        let Ok(client) = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
+            return unknown();
+        };
+        let Ok(response) = client.get(&url).bearer_auth(&link.token).send().await else {
+            return unknown();
+        };
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return keeper_jobs::vm::JobsPlacementVm {
+                domain: database.to_owned(),
+                node_placement: None,
+                forbidden: true,
+                role: None,
+            };
+        }
+        if !response.status().is_success() {
+            return unknown();
+        }
+        let Ok(body) = response.json::<serde_json::Value>().await else {
+            return unknown();
+        };
+        let node_placement = body.get("node").and_then(serde_json::Value::as_bool);
+        let role = body
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .filter(|r| matches!(*r, "reader" | "editor" | "reviewer" | "owner"))
+            .map(str::to_owned);
+        keeper_jobs::vm::JobsPlacementVm {
+            domain: database.to_owned(),
+            node_placement,
+            forbidden: false,
+            role,
+        }
+    }
+
     /// The replica of what is written while no server is paired.
     pub fn local(&self) -> Option<Arc<dyn Replica>> {
         lock(&self.inner).local.clone()

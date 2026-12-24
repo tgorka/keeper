@@ -85,6 +85,15 @@ pub trait Shell: Send + Sync + 'static {
     fn window(&self) -> Option<Arc<dyn Launcher>> {
         None
     }
+    /// Deliver one verified `window.show` event to this process's own window
+    /// (CV/AD-7). A shell with none refuses `window_closed`.
+    fn show_in_window(
+        &self,
+        event: keeper_daemon_api::WindowShowEvent,
+    ) -> BoxFuture<'static, Result<(), keeper_runtime_api::OpError>> {
+        let _ = event;
+        Box::pin(std::future::ready(Err(crate::shell::window_closed())))
+    }
 }
 
 /// Where the embedded core keeps `wire/state.db` once the app holds the
@@ -117,6 +126,7 @@ pub(crate) fn extra_modules(
     state: Option<StateSlot>,
     companion: &CompanionHost,
     messages: &MessagesHost,
+    show: &Arc<crate::window::ShowHost>,
 ) -> (Vec<Arc<dyn Module>>, Wired) {
     let mut extra: Vec<Arc<dyn Module>> = Vec::new();
     extra.extend(a2ui.map(a2ui_module));
@@ -133,6 +143,10 @@ pub(crate) fn extra_modules(
         state.host,
         Arc::clone(&local),
         None,
+    )));
+    extra.push(Arc::new(crate::window::WindowModule::show_only(
+        Arc::clone(&local),
+        Arc::clone(show),
     )));
     (
         extra,
@@ -224,6 +238,7 @@ pub(crate) struct Domains {
     files: keeper_files::module::FilesModule,
     notes: keeper_core_adapter::notes::NotesModule,
     calendar: keeper_calendar::module::CalendarModule,
+    rooms: keeper_rooms::module::RoomsModule,
     hq: Option<(Arc<Hq>, String)>,
 }
 
@@ -260,6 +275,8 @@ impl Domains {
             Arc::new(self.notes),
             // The agenda files of each domain's drive, by day (D-62).
             Arc::new(self.calendar),
+            // Multi-person, multi-agent domain rooms (CV/AD-10, story 6.3).
+            Arc::new(self.rooms),
         ];
         if let Some((hq, server)) = self.hq {
             modules.push(Arc::new(
@@ -409,6 +426,23 @@ fn bind(
         })
         .collect();
     let jobs = keeper_jobs::module::JobsModule::new(jobs);
+    // Story 6.3 (CV/AD-10): the rooms module over the same domains, each
+    // subscribed to this person's room memberships.
+    let rooms_now = i64::try_from(now).unwrap_or(0);
+    let rooms: Vec<keeper_rooms::module::RoomsBinding> = sources
+        .iter()
+        .map(|source| {
+            let rooms = Arc::new(keeper_rooms::Rooms::new(source.clone()));
+            if let Err(error) = rooms.subscribe(rooms_now) {
+                tracing::info!(domain = %rooms.domain(), %error, "wire: a domain's rooms are not subscribed");
+            }
+            keeper_rooms::module::RoomsBinding {
+                server: server.clone(),
+                rooms,
+            }
+        })
+        .collect();
+    let rooms = keeper_rooms::module::RoomsModule::new(rooms);
     // Story 123.7: the files module over the same domains, each opened with
     // its transfer at every call as the Files view opens it.
     let files: Vec<keeper_files::module::FilesBinding> = hq
@@ -538,6 +572,7 @@ fn bind(
         files,
         notes,
         calendar,
+        rooms,
         hq: hq.map(|hq| (hq, server)),
     };
     (info, domains, host)
@@ -669,7 +704,13 @@ impl Core {
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let graph_edits = domains.graph.sender();
-        let (extra, wired) = extra_modules(self.a2ui, self.state, &self.companion, &self.messages);
+        let (extra, wired) = extra_modules(
+            self.a2ui,
+            self.state,
+            &self.companion,
+            &self.messages,
+            &self.show,
+        );
         let (runtime, local) = Runtime::build(info, modules(Some(domains), extra))
             .map_err(|error| error.to_string())?;
         wired(&local);
@@ -716,6 +757,11 @@ impl Core {
         let host: Arc<dyn WireHost> = composed.host;
         self.replace(composed.runtime, composed.local, host);
         self.companion.bound(shell);
+        {
+            let ports = Arc::clone(shell);
+            self.show
+                .set_deliver(Some(Arc::new(move |event| ports.show_in_window(event))));
+        }
         // The graph edits kept on this device go from the live binding, in
         // keeper's window and in keeperd alike; the previous binding's sender
         // ends with it. (A test binds with no async runtime: nothing to send.)
@@ -894,10 +940,16 @@ impl Core {
         quit: watch::Receiver<bool>,
     ) {
         let state = self.state;
+        {
+            let ports = Arc::clone(&shell);
+            self.show
+                .set_deliver(Some(Arc::new(move |event| ports.show_in_window(event))));
+        }
+        let opens = self.show.opens();
         let window = shell
             .window()
             .map(|window| Arc::new(WhileOn { window, state }) as Arc<dyn Launcher>);
-        keeper_wire::follow_switch(
+        keeper_wire::follow_switch_with_opens(
             lock,
             move || switched_on(state),
             move || {
@@ -908,6 +960,7 @@ impl Core {
             },
             window,
             Limits::default(),
+            Some(opens),
             quit,
         )
         .await;

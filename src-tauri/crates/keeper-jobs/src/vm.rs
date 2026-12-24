@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use keeper_jobs_api::model::{Job, JobClaim, JobState, RunsOn};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ts_rs::TS;
 
 use crate::queue::{Entry, EntryState};
@@ -45,6 +46,24 @@ pub enum JobsFreshness {
     Local,
 }
 
+/// Read-only snapshot of a domain's node placement switch (`GET /<domain>/jobs/placement`)
+/// and any access refusal, used to tell a person before showing a workflow start form whether
+/// the domain accepts `node:workflow` submissions (C5-REQ-12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct JobsPlacementVm {
+    pub domain: String,
+    /// `Some(true)` when node placement is on, `Some(false)` when off, `None` when unreachable.
+    pub node_placement: Option<bool>,
+    /// True when the server answered `403 forbidden` to `GET /<domain>/jobs/placement`.
+    pub forbidden: bool,
+    /// The caller's role in this domain if reported by the server (`reader`, `editor`, `reviewer`, `owner`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<String>,
+}
+
 /// Every domain the person holds, with its jobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +86,83 @@ pub struct DomainJobsVm {
     pub jobs: Vec<JobVm>,
     /// Submits and cancels written here whose outcome the list does not show yet.
     pub pending: Vec<PendingVm>,
+    /// Capabilities declared by runners in this domain (`job_capabilities`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub capabilities: Vec<String>,
+}
+
+/// A pending question reported in a `workflow.run` job's note (`docs/jobs.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowJobQuestionVm {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+}
+
+/// A safe link produced in a `workflow.run` job's inline result (`docs/jobs.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowJobLinkVm {
+    pub label: String,
+    pub href: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<String>,
+}
+
+/// A proposal referenced by a `workflow.run` job's inline result (`docs/jobs.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowJobProposalVm {
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+}
+
+/// Structured workflow progress, question and result extracted from a `workflow.run`
+/// job (`keeper-hq/docs/jobs.md`, C5-REQ-10, C5-REQ-11). Every link has been checked
+/// against the safe link prefixes (`/`, `https://`, `http://`, `keeper://`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowJobVm {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub step: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub question: Option<WorkflowJobQuestionVm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<WorkflowJobLinkVm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<WorkflowJobProposalVm>,
 }
 
 /// One job.
@@ -105,9 +201,16 @@ pub struct JobVm {
     /// [`CANCEL_REQUESTED`] while a claimed job's cancel waits for its attempt.
     pub cancel: Option<String>,
     /// The worker's current progress step, trimmed; absent when unset or blank (C5-REQ-05).
+    /// For `workflow.run` notes shaped as `docs/jobs.md`, holds the step (and question) in words,
+    /// never raw JSON.
     pub note: Option<String>,
     /// Whether this device's person may cancel the job now (C5-REQ-05).
     pub can_cancel: bool,
+    /// Structured workflow metadata when the job is a `workflow.run` or carries a
+    /// `docs/jobs.md` workflow note (C5-REQ-10, C5-REQ-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow: Option<WorkflowJobVm>,
 }
 
 /// A client of the domain's directory.
@@ -219,6 +322,292 @@ pub fn waiting(job: &Job) -> Option<String> {
     })
 }
 
+fn has_control_char(text: &str) -> bool {
+    text.chars()
+        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
+}
+
+fn is_token_string(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && !has_control_char(value)
+        && value.len() <= max_bytes
+}
+
+fn is_single_line(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && !has_control_char(value)
+}
+
+/// Safe link prefixes fixed by `keeper-hq/docs/jobs.md`.
+#[must_use]
+pub fn is_safe_link(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && !has_control_char(value)
+        && !value.starts_with("//")
+        && (value.starts_with('/')
+            || value.starts_with("https://")
+            || value.starts_with("http://")
+            || value.starts_with("keeper://"))
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Parsed `docs/jobs.md` workflow note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedWorkflowNote {
+    pub state: String,
+    pub step: String,
+    pub run_id: Option<String>,
+    pub url: Option<String>,
+    pub question: Option<WorkflowJobQuestionVm>,
+}
+
+impl ParsedWorkflowNote {
+    /// Human-readable single-line wording for Jobs and Settings (never raw JSON).
+    #[must_use]
+    pub fn words(&self) -> String {
+        match &self.question {
+            Some(question) => {
+                let prompt = collapse_whitespace(&question.prompt);
+                if prompt.is_empty() || prompt == self.step {
+                    self.step.clone()
+                } else {
+                    format!("{} — {prompt}", self.step)
+                }
+            }
+            None => self.step.clone(),
+        }
+    }
+}
+
+/// Parse a `jobs.note` strictly matching `keeper-hq/docs/jobs.md`'s workflow note shape.
+/// Returns `None` for any plain text note or JSON that does not match the contract.
+#[must_use]
+pub fn parse_workflow_note(raw: &str) -> Option<ParsedWorkflowNote> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let Value::Object(obj) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "state" | "step" | "run_id" | "url" | "question"
+        ) {
+            return None;
+        }
+    }
+    let state = obj.get("state")?.as_str()?;
+    if !matches!(state, "starting" | "running" | "waiting") {
+        return None;
+    }
+    let step = obj.get("step")?.as_str()?;
+    if !is_single_line(step) {
+        return None;
+    }
+    let run_id = match obj.get("run_id") {
+        None => None,
+        Some(Value::String(s)) if is_token_string(s, 128) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let url = match obj.get("url") {
+        None => None,
+        Some(Value::String(s)) if is_safe_link(s) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let question = match obj.get("question") {
+        None => None,
+        Some(_) if state != "waiting" => return None,
+        Some(Value::Object(qobj)) => {
+            for key in qobj.keys() {
+                if !matches!(key.as_str(), "id" | "prompt" | "url") {
+                    return None;
+                }
+            }
+            let id = qobj.get("id")?.as_str()?;
+            if !is_token_string(id, 128) {
+                return None;
+            }
+            let prompt = qobj.get("prompt")?.as_str()?;
+            if prompt.contains('\0') || prompt.trim().is_empty() {
+                return None;
+            }
+            let qurl = match qobj.get("url") {
+                None => None,
+                Some(Value::String(s)) if is_safe_link(s) => Some(s.clone()),
+                Some(_) => return None,
+            };
+            Some(WorkflowJobQuestionVm {
+                id: id.to_owned(),
+                prompt: prompt.trim().to_owned(),
+                url: qurl,
+            })
+        }
+        Some(_) => return None,
+    };
+    Some(ParsedWorkflowNote {
+        state: state.to_owned(),
+        step: step.trim().to_owned(),
+        run_id,
+        url,
+        question,
+    })
+}
+
+fn workflow_vm(job: &Job, parsed_note: Option<&ParsedWorkflowNote>) -> Option<WorkflowJobVm> {
+    let is_workflow_job = job.kind == "workflow.run";
+    if !is_workflow_job && parsed_note.is_none() {
+        return None;
+    }
+    let mut vm = WorkflowJobVm::default();
+
+    if let Some(params) = job
+        .input
+        .as_ref()
+        .and_then(|v| v.get("params"))
+        .and_then(Value::as_object)
+    {
+        if let Some(name) = params
+            .get("workflow")
+            .and_then(Value::as_str)
+            .filter(|s| is_token_string(s, 128))
+        {
+            vm.workflow_name = Some(name.to_owned());
+        }
+        if let Some(version) = params
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|s| is_token_string(s, 64))
+        {
+            vm.version = Some(version.to_owned());
+        }
+    }
+
+    if let Some(note) = parsed_note {
+        vm.state = Some(note.state.clone());
+        vm.step = Some(note.step.clone());
+        vm.run_id = note.run_id.clone();
+        vm.url = note.url.clone();
+        vm.question = note.question.clone();
+    }
+
+    if let Some(result) = job.result.as_ref().and_then(Value::as_object) {
+        if let Some(state) = result
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "completed" | "partial" | "cancelled"))
+        {
+            if job.state.is_terminal() || vm.state.is_none() {
+                vm.state = Some(state.to_owned());
+            }
+        }
+        if vm.workflow_name.is_none() {
+            if let Some(name) = result
+                .get("workflow")
+                .and_then(Value::as_str)
+                .filter(|s| is_token_string(s, 128))
+            {
+                vm.workflow_name = Some(name.to_owned());
+            }
+        }
+        if vm.version.is_none() {
+            if let Some(version) = result
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|s| is_token_string(s, 64))
+            {
+                vm.version = Some(version.to_owned());
+            }
+        }
+        if vm.run_id.is_none() {
+            if let Some(run_id) = result
+                .get("run_id")
+                .and_then(Value::as_str)
+                .filter(|s| is_token_string(s, 128))
+            {
+                vm.run_id = Some(run_id.to_owned());
+            }
+        }
+        if let Some(summary) = result
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.contains('\0') && !s.trim().is_empty())
+        {
+            vm.summary = Some(summary.trim().to_owned());
+        }
+        if let Some(links) = result.get("links").and_then(Value::as_array) {
+            for item in links {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(label) = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_single_line(s))
+                else {
+                    continue;
+                };
+                let Some(href) = obj
+                    .get("href")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_link(s))
+                else {
+                    continue;
+                };
+                let kind = obj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|k| matches!(*k, "run" | "thread" | "node" | "file" | "external"))
+                    .map(str::to_owned);
+                vm.links.push(WorkflowJobLinkVm {
+                    label: label.trim().to_owned(),
+                    href: href.to_owned(),
+                    kind,
+                });
+            }
+        }
+        if let Some(proposals) = result.get("proposals").and_then(Value::as_array) {
+            for item in proposals {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(id) = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_token_string(s, 128))
+                else {
+                    continue;
+                };
+                let Some(kind) = obj
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|k| matches!(*k, "graph" | "file"))
+                else {
+                    continue;
+                };
+                let summary = obj
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.contains('\0') && !s.trim().is_empty())
+                    .map(|s| s.trim().to_owned());
+                vm.proposals.push(WorkflowJobProposalVm {
+                    id: id.to_owned(),
+                    kind: kind.to_owned(),
+                    summary,
+                });
+            }
+        }
+    }
+
+    Some(vm)
+}
+
 /// One job's row as a person reads it.
 #[must_use]
 pub fn job_vm(
@@ -241,12 +630,17 @@ pub fn job_vm(
     };
     let cancel = (job.state == JobState::Claimed && job.cancel_requested_at_ms.is_some())
         .then(|| CANCEL_REQUESTED.to_owned());
-    let note = job
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
+    let parsed_note = job.note.as_deref().and_then(parse_workflow_note);
+    let note = match &parsed_note {
+        Some(parsed) => Some(parsed.words()),
+        None => job
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned),
+    };
+    let workflow = workflow_vm(job, parsed_note.as_ref());
     let can_cancel = !job.state.is_terminal()
         && job.cancel_requested_at_ms.is_none()
         && !cancel_pending
@@ -277,6 +671,7 @@ pub fn job_vm(
         cancel,
         note,
         can_cancel,
+        workflow,
     }
 }
 

@@ -3,23 +3,64 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/ipc/client", () => ({
   linkListen: vi.fn(),
+  windowShowListen: vi.fn(),
 }));
 
-import { linkListen } from "@/lib/ipc/client";
+import { linkListen, windowShowListen } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import {
+  agentShowStore,
+  resetAgentShowForTest,
+  type WindowShowEvent,
+} from "@/lib/links/agent-show";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { useKeeperLink } from "./use-keeper-link";
 
 const mockListen = vi.mocked(linkListen);
+const mockShowListen = vi.mocked(windowShowListen);
 
 describe("useKeeperLink", () => {
   beforeEach(() => {
     mockListen.mockReset();
+    mockShowListen.mockReset();
+    mockShowListen.mockResolvedValue(null);
+    resetAgentShowForTest();
     primaryViewStore.setState({ view: "inbox" });
     openedLinkStore.setState({ latest: null, count: 0, held: null });
     capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+  });
+
+  it("delivers pending and streamed window.show events to agentShowStore", async () => {
+    mockListen.mockResolvedValue(null);
+    let deliverShow: ((event: WindowShowEvent) => void) | undefined;
+    mockShowListen.mockImplementation(async (onShow) => {
+      deliverShow = onShow;
+      return {
+        seq: 1,
+        server: "https://hq.example",
+        domain: "alpha",
+        by: "mcp",
+        bringForward: true,
+        kind: "node",
+        node: "n-1",
+      };
+    });
+    renderHook(() => useKeeperLink());
+    await waitFor(() =>
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 1, node: "n-1" }),
+    );
+    deliverShow?.({
+      seq: 2,
+      server: "https://hq.example",
+      domain: "alpha",
+      by: "cli",
+      bringForward: true,
+      kind: "search",
+      query: "/help",
+    });
+    expect(agentShowStore.getState().active).toMatchObject({ seq: 2, query: "/help" });
   });
 
   it("opens the pending target link_listen answers", async () => {

@@ -1003,6 +1003,35 @@ impl CompanionServer for Real {
     ) -> BoxFuture<'_, Result<u64, CompanionError>> {
         self.fake.stop_thread(thread_id, command_id)
     }
+    fn watch_workflows(&self) -> BoxStream<'static, keeper_ports::companion::WorkflowsWatchEvent> {
+        self.fake.watch_workflows()
+    }
+    fn answer_workflow_question(
+        &self,
+        run_id: &str,
+        name: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        self.fake
+            .answer_workflow_question(run_id, name, choice, reason)
+    }
+    fn cancel_workflow_run(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        self.fake.cancel_workflow_run(run_id, reason)
+    }
+    fn start_workflow(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> BoxFuture<'_, Result<String, CompanionError>> {
+        self.fake
+            .start_workflow(workflow, idempotency_key, input_json)
+    }
     fn window_place(
         &self,
         target: WindowTarget,

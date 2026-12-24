@@ -164,3 +164,16 @@ pub async fn jobs_subscribe(
 pub fn jobs_unsubscribe(subscription_id: String) {
     crate::hq_ipc::end(&subscription_id);
 }
+
+/// Read-only check of a domain's node placement switch (`GET /<domain>/jobs/placement`)
+/// for pre-form workflow submission eligibility (story 5.4, C5-REQ-12).
+#[tauri::command]
+pub async fn jobs_placement(domain: String) -> Result<keeper_jobs::vm::JobsPlacementVm, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return crate::relay::call_as("jobs_placement", serde_json::json!({ "domain": domain }))
+            .await;
+    }
+    let hq: Arc<Hq> = crate::hq_ipc::require()?;
+    Ok(hq.jobs_placement(&domain).await)
+}

@@ -41,6 +41,30 @@ pub(crate) async fn show(app: AppHandle, link: Option<String>) -> Result<(), ()>
     .await
 }
 
+/// Deliver one verified `window.show` event to keeper's `main` window (CV/AD-7):
+/// brings the window forward ONLY when `event.bring_forward` is true AND the
+/// window is not already focused (so we never disturb keyboard focus of
+/// somebody typing in keeper). When `event.bring_forward` is false, delivers
+/// quietly without calling `show_main_window`.
+pub(crate) async fn show_event(
+    app: AppHandle,
+    event: keeper_daemon_api::WindowShowEvent,
+) -> Result<(), ()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(window) = app.get_webview_window("main") else {
+            return Err(());
+        };
+        let bring_forward = event.bring_forward;
+        crate::window_show_ipc::arrive(event);
+        if bring_forward && !window.is_focused().unwrap_or(false) {
+            crate::tray::show_main_window(&app);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err(()))
+}
+
 /// Has `atlas` follow `link` when keeper's grammar reads a resource or a view in
 /// it: one that only navigates (INV-10). A program that reaches the socket may
 /// not talk to keeper, pair it, set it up or end a sign-in through it, so any

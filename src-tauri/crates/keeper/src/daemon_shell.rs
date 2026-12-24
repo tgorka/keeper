@@ -59,6 +59,22 @@ impl keeper_daemon::Shell for ShellPorts {
         let app = crate::module_ports::app()?.clone();
         Some(Arc::new(crate::wire_open::OwnWindow(app)))
     }
+
+    fn show_in_window(
+        &self,
+        event: keeper_daemon_api::WindowShowEvent,
+    ) -> keeper_runtime_api::BoxFuture<'static, Result<(), keeper_runtime_api::OpError>> {
+        let Some(app) = crate::module_ports::app().cloned() else {
+            return Box::pin(std::future::ready(Err(
+                keeper_daemon::shell::window_closed(),
+            )));
+        };
+        Box::pin(async move {
+            crate::wire_open::show_event(app, event)
+                .await
+                .map_err(|()| keeper_daemon::shell::window_closed())
+        })
+    }
 }
 
 /// The shell's ports, as the composition takes them.

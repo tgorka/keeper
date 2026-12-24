@@ -11,6 +11,7 @@ import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
+import type { CompanionWorkflowsVm } from "@/lib/ipc/gen/CompanionWorkflowsVm";
 import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import type { PendingApprovalVm } from "@/lib/ipc/gen/PendingApprovalVm";
 import type { RunPhaseVm } from "@/lib/ipc/gen/RunPhaseVm";
@@ -23,6 +24,12 @@ import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import type { TranscriptEventVm } from "@/lib/ipc/gen/TranscriptEventVm";
 import type { TranscriptInput } from "@/lib/ipc/gen/TranscriptInput";
 import type { TranscriptItemVm } from "@/lib/ipc/gen/TranscriptItemVm";
+import type { WorkflowAnswerInput } from "@/lib/ipc/gen/WorkflowAnswerInput";
+import type { WorkflowCancelInput } from "@/lib/ipc/gen/WorkflowCancelInput";
+import type { WorkflowQuestionVm } from "@/lib/ipc/gen/WorkflowQuestionVm";
+import type { WorkflowRunVm } from "@/lib/ipc/gen/WorkflowRunVm";
+import type { WorkflowStartInput } from "@/lib/ipc/gen/WorkflowStartInput";
+import type { WorkflowSummaryVm } from "@/lib/ipc/gen/WorkflowSummaryVm";
 
 /** `CompanionReason::sentence`, word for word (`keeper-companion-api`). */
 export const COMPANION_SENTENCE: Record<CompanionReason, string> = {
@@ -296,6 +303,140 @@ export function companionFake(scene: string, now = Date.now()) {
   }
   const appliedCommands = new Map<string, { messageId: string; sequence: number }>();
   const streams = new Map<string, MockThreadStream>();
+
+  // Local workflows for story 5.4 (`companion.workflows`, `companion.workflow_*`):
+  // one local run that works, one that asks, and one that ended lately.
+  let wfRevision = 1;
+  const wfWaiters = new Set<() => void>();
+  const appliedAnswers = new Set<string>();
+  const appliedStarts = new Map<string, { runId: string; workflow: string }>();
+  const localWorkflowDefs: WorkflowSummaryVm[] = [
+    {
+      name: "weekly-digest",
+      version: 2,
+      triggers: ["manual"],
+      asks: [{ kind: "approval", label: "Review draft" }],
+    },
+    {
+      name: "release-check",
+      version: 1,
+      triggers: ["manual"],
+      asks: [{ kind: "decision", label: "Confirm sign-off" }],
+    },
+  ];
+  let localWorkflowRuns: WorkflowRunVm[] = [
+    {
+      runId: "wf-local-asking",
+      workflow: "release-check",
+      version: 1,
+      title: "Release check — harbor v2.4",
+      status: "waiting",
+      detail: "Waiting for sign-off before tagging",
+      resultPreview: null,
+      pauses: 1,
+      retired: false,
+      resumesAtMs: null,
+      parentRunId: null,
+      tags: ["release"],
+      doneSteps: 2,
+      failedSteps: 0,
+      currentStep: {
+        name: "Confirm release notes",
+        kind: "ask",
+        status: "waiting",
+        startedAtMs: now - 3 * MINUTE,
+      },
+      startedAtMs: now - 12 * MINUTE,
+      updatedAtMs: now - 3 * MINUTE,
+      endedAtMs: null,
+    },
+    {
+      runId: "wf-local-working",
+      workflow: "weekly-digest",
+      version: 2,
+      title: "Weekly harbor digest",
+      status: "running",
+      detail: "Drafting summary from 14 notes",
+      resultPreview: null,
+      pauses: 0,
+      retired: false,
+      resumesAtMs: null,
+      parentRunId: null,
+      tags: ["digest"],
+      doneSteps: 1,
+      failedSteps: 0,
+      currentStep: {
+        name: "Drafting weekly summary",
+        kind: "agent",
+        status: "running",
+        startedAtMs: now - 2 * MINUTE,
+      },
+      startedAtMs: now - 5 * MINUTE,
+      updatedAtMs: now - MINUTE,
+      endedAtMs: null,
+    },
+    {
+      runId: "wf-local-ended",
+      workflow: "weekly-digest",
+      version: 2,
+      title: "Weekly harbor digest (last week)",
+      status: "completed",
+      detail: null,
+      resultPreview: "Published 3 summaries to Harbor notes.",
+      pauses: 0,
+      retired: false,
+      resumesAtMs: null,
+      parentRunId: null,
+      tags: ["digest"],
+      doneSteps: 4,
+      failedSteps: 0,
+      currentStep: null,
+      startedAtMs: now - 90 * MINUTE,
+      updatedAtMs: now - 82 * MINUTE,
+      endedAtMs: now - 82 * MINUTE,
+    },
+  ];
+  let localWorkflowQuestions: WorkflowQuestionVm[] = [
+    {
+      runId: "wf-local-asking",
+      name: "approve-release",
+      kind: "decision",
+      title: "Publish harbor v2.4 release notes?",
+      choices: [
+        {
+          value: "Approve",
+          description: "Tag and publish the release notes",
+          requireReason: false,
+        },
+        {
+          value: "Revise",
+          description: "Send back for edits",
+          requireReason: true,
+        },
+        { value: "Hold", description: "Pause without publishing", requireReason: false },
+      ],
+      body: "All 4 checks passed and 2 changelog notes were added.",
+      links: [{ label: "Release checklist", url: "https://docs.example/harbor/v2-4" }],
+      askedAtMs: now - 3 * MINUTE,
+      threadId: null,
+      threadEnvironmentId: null,
+    },
+  ];
+  const workflowsSnapshot = (): CompanionWorkflowsVm => ({
+    environmentId: "env-fixture",
+    revision: wfRevision,
+    live: !down,
+    workflows: localWorkflowDefs,
+    runs: localWorkflowRuns,
+    questions: localWorkflowQuestions,
+    definitionProblem: null,
+    unlistedRuns: 0,
+    unlistedQuestions: 0,
+  });
+  const wfMoved = () => {
+    wfRevision += 1;
+    for (const wake of [...wfWaiters]) wake();
+  };
 
   const wakeStream = (stream: MockThreadStream) => {
     for (const wake of [...stream.waiters]) wake();
@@ -805,6 +946,173 @@ export function companionFake(scene: string, now = Date.now()) {
           error: null,
         });
         return { sequence: seq };
+      }
+      case "companion.speech_status": {
+        need();
+        return {
+          ready: true,
+          model: "Whisper Large V3 Turbo",
+          languages: ["en", "pl"],
+          maxDurationSecs: 60,
+          reason: null,
+          sentence: null,
+        };
+      }
+      case "companion.transcribe": {
+        need();
+        const raw = input as { audioPcm16B64?: string; language?: string };
+        if (!raw.audioPcm16B64 || raw.audioPcm16B64.trim().length === 0) {
+          throw refused(
+            "REFUSED",
+            "speech_nothing_heard",
+            "Nothing was heard — speak a bit louder or check your microphone and try again.",
+          );
+        }
+        const text =
+          raw.language === "pl"
+            ? "Sprawdź status budowania i ostatnie zmiany."
+            : "Check the build status and latest changes.";
+        return { text };
+      }
+      case "companion.workflows": {
+        need();
+        const after = input.afterRevision as number | undefined;
+        if (after === undefined || wfRevision !== Number(after)) {
+          return workflowsSnapshot();
+        }
+        return new Promise((resolve, reject) => {
+          const wake = () => {
+            clearTimeout(timer);
+            wfWaiters.delete(wake);
+            try {
+              need();
+              resolve(workflowsSnapshot());
+            } catch (error: unknown) {
+              reject(error);
+            }
+          };
+          const timer = setTimeout(wake, 25_000);
+          wfWaiters.add(wake);
+        });
+      }
+      case "companion.workflow_answer": {
+        need();
+        const {
+          runId,
+          name,
+          choice,
+          reason: why,
+          answerId,
+        } = input as unknown as WorkflowAnswerInput;
+        if (appliedAnswers.has(answerId)) {
+          return { answerId, alreadyAnswered: true };
+        }
+        const q = localWorkflowQuestions.find((cand) => cand.runId === runId && cand.name === name);
+        if (!q) {
+          throw refused("NOT_FOUND", "unknown_question", "This question is no longer open.");
+        }
+        const picked = q.choices.find((c) => c.value === choice);
+        if (picked?.requireReason && (!why || why.trim() === "")) {
+          throw refused("INVALID_ARGUMENT", "reason_required", "This choice requires a reason.");
+        }
+        appliedAnswers.add(answerId);
+        localWorkflowQuestions = localWorkflowQuestions.filter((cand) => cand !== q);
+        localWorkflowRuns = localWorkflowRuns.map((run) =>
+          run.runId === runId
+            ? {
+                ...run,
+                status: choice === "Hold" ? "stopped" : "running",
+                detail: `Answered “${choice}”${why?.trim() ? `: ${why.trim()}` : ""}`,
+                currentStep:
+                  choice === "Hold"
+                    ? null
+                    : {
+                        name: `Continuing after ${choice}`,
+                        kind: "agent",
+                        status: "running",
+                        startedAtMs: Date.now(),
+                      },
+                updatedAtMs: Date.now(),
+                endedAtMs: choice === "Hold" ? Date.now() : null,
+              }
+            : run,
+        );
+        wfMoved();
+        return { answerId, alreadyAnswered: false };
+      }
+      case "companion.workflow_cancel": {
+        need();
+        const { runId } = input as unknown as WorkflowCancelInput;
+        localWorkflowQuestions = localWorkflowQuestions.filter((q) => q.runId !== runId);
+        localWorkflowRuns = localWorkflowRuns.map((run) =>
+          run.runId === runId
+            ? {
+                ...run,
+                status: "cancelled",
+                detail: "Cancelled by you",
+                currentStep: null,
+                updatedAtMs: Date.now(),
+                endedAtMs: Date.now(),
+              }
+            : run,
+        );
+        wfMoved();
+        return { runId };
+      }
+      case "companion.workflow_start": {
+        need();
+        const { workflow, idempotencyKey, inputJson } = input as unknown as WorkflowStartInput;
+        const existing = appliedStarts.get(idempotencyKey);
+        if (existing) return existing;
+        if (new TextEncoder().encode(inputJson).byteLength > 16 * 1024) {
+          throw refused("INVALID_ARGUMENT", "input_too_large", "Input exceeds 16 KiB.");
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(inputJson);
+        } catch {
+          throw refused("INVALID_ARGUMENT", "invalid_json", "Input must be a JSON object.");
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw refused("INVALID_ARGUMENT", "invalid_json", "Input must be a JSON object.");
+        }
+        const def = localWorkflowDefs.find((w) => w.name === workflow);
+        if (!def) {
+          throw refused("NOT_FOUND", "unknown_workflow", `Unknown workflow “${workflow}”.`);
+        }
+        const runId = `wf-local-${Date.now()}`;
+        localWorkflowRuns = [
+          {
+            runId,
+            workflow: def.name,
+            version: def.version,
+            title: `${def.name} (started here)`,
+            status: "running",
+            detail: "Starting",
+            resultPreview: null,
+            pauses: 0,
+            retired: false,
+            resumesAtMs: null,
+            parentRunId: null,
+            tags: [],
+            doneSteps: 0,
+            failedSteps: 0,
+            currentStep: {
+              name: "Starting",
+              kind: "step",
+              status: "running",
+              startedAtMs: Date.now(),
+            },
+            startedAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+            endedAtMs: null,
+          },
+          ...localWorkflowRuns,
+        ];
+        const result = { runId, workflow: def.name };
+        appliedStarts.set(idempotencyKey, result);
+        wfMoved();
+        return result;
       }
       default:
         throw refused("NOT_FOUND", "unknown_operation", "no such operation, domain or entity");

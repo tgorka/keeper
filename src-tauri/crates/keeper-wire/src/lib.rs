@@ -33,7 +33,7 @@ mod switch;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_wire_api::place::{clear_stale, effective_uid, prepare_wire_dir, PlaceError};
@@ -44,9 +44,10 @@ use tokio::task::JoinSet;
 
 pub use dispatch::{with_context, ContextCall, Dispatch, Launcher, Stream};
 pub use keeper_runtime::WireDispatcher;
+pub use opens::WindowOpens;
 pub use switch::{
-    debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on, DEBUG_ON_VAR,
-    SWITCH_POLL,
+    debug_override, follow_switch, follow_switch_daemon, follow_switch_daemon_on,
+    follow_switch_with_opens, DEBUG_ON_VAR, SWITCH_POLL,
 };
 
 /// Every number of the envelope (MA/AD-3 *Limits*, *Streamed answers*,
@@ -202,8 +203,8 @@ pub(crate) struct Shared {
     /// that hosts the core, or nobody (the frame is then an unknown type, as
     /// before it existed).
     pub launcher: Option<Arc<dyn Launcher>>,
-    /// How often that window came forward lately.
-    pub opens: Mutex<opens::Opens>,
+    /// How often that window came forward lately (shared with `window.show`).
+    pub opens: WindowOpens,
     /// Set once the listener drains ([`Server::drain`]).
     pub draining: watch::Sender<bool>,
     pub calls: Arc<Counter>,
@@ -220,7 +221,14 @@ pub(crate) struct Shared {
 impl Shared {
     /// What a listener, or one channel served with no listener
     /// ([`serve_channel`]), shares with its connections.
-    fn new(mode: Mode, launcher: Option<Arc<dyn Launcher>>, limits: Limits, hooks: Hooks) -> Self {
+    fn new(
+        mode: Mode,
+        launcher: Option<Arc<dyn Launcher>>,
+        limits: Limits,
+        hooks: Hooks,
+        opens: Option<WindowOpens>,
+    ) -> Self {
+        let opens = opens.unwrap_or_else(|| WindowOpens::new(limits.clone()));
         Self {
             calls: Arc::new(Counter::new(limits.listener_calls)),
             connections: Arc::new(Counter::new(limits.connections)),
@@ -228,7 +236,7 @@ impl Shared {
             hooks,
             mode: watch::channel(mode).0,
             launcher,
-            opens: Mutex::default(),
+            opens,
             draining: watch::channel(false).0,
             open_streams: AtomicUsize::new(0),
             longest_line_held: AtomicUsize::new(0),
@@ -255,7 +263,13 @@ pub async fn serve_channel<R, W>(
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let mut shared = Shared::new(Mode::Catalogue(dispatch), None, limits, Hooks::default());
+    let mut shared = Shared::new(
+        Mode::Catalogue(dispatch),
+        None,
+        limits,
+        Hooks::default(),
+        None,
+    );
     // The person's own channel: a module's refusal keeps its kind and
     // sentence (`not_held`, `unknown_domain`), as embedded mode shows it.
     shared.person = true;
@@ -348,7 +362,7 @@ impl Server {
         limits: Limits,
         hooks: Hooks,
     ) -> Result<Self, ServeError> {
-        Self::bind(lock, Mode::Catalogue(dispatch), None, limits, hooks)
+        Self::bind(lock, Mode::Catalogue(dispatch), None, limits, hooks, None)
     }
 
     /// `keeperd`'s listener (KD/AD-17): bound whatever the switch says,
@@ -364,8 +378,20 @@ impl Server {
         limits: Limits,
         hooks: Hooks,
     ) -> Result<Self, ServeError> {
+        Self::start_daemon_with_opens(lock, launcher, initial, limits, hooks, None)
+    }
+
+    /// [`Server::start_daemon`] sharing `opens` with `window.show` (CV/AD-7).
+    pub fn start_daemon_with_opens(
+        lock: Arc<DataLock>,
+        launcher: Arc<dyn Launcher>,
+        initial: Option<Arc<dyn Dispatch>>,
+        limits: Limits,
+        hooks: Hooks,
+        opens: Option<WindowOpens>,
+    ) -> Result<Self, ServeError> {
         let mode = initial.map_or(Mode::Launcher, Mode::Catalogue);
-        Self::bind(lock, mode, Some(launcher), limits, hooks)
+        Self::bind(lock, mode, Some(launcher), limits, hooks, opens)
     }
 
     fn bind(
@@ -374,6 +400,7 @@ impl Server {
         launcher: Option<Arc<dyn Launcher>>,
         limits: Limits,
         hooks: Hooks,
+        opens: Option<WindowOpens>,
     ) -> Result<Self, ServeError> {
         let socket = prepare_wire_dir(lock.data_dir()).map_err(ServeError::Place)?;
         clear_stale(&lock, &socket).map_err(ServeError::Place)?;
@@ -387,7 +414,7 @@ impl Server {
             std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
                 .map_err(bind_error)?;
         }
-        let shared = Arc::new(Shared::new(mode, launcher, limits, hooks));
+        let shared = Arc::new(Shared::new(mode, launcher, limits, hooks, opens));
         let (shutdown, watching) = watch::channel(false);
         let accept = tokio::spawn(accept_loop(listener, Arc::clone(&shared), watching));
         tracing::info!(socket = %socket.display(), "keeper's socket is listening");

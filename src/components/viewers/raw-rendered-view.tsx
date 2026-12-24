@@ -62,7 +62,7 @@ import { readFrontmatter } from "@/components/notes/properties-panel";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
-import { withoutTextSubstitution } from "@/lib/text-entry";
+import { NO_TEXT_SUBSTITUTION_ATTRIBUTES, withoutTextSubstitution } from "@/lib/text-entry";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
 import type { PassageSelection } from "@/lib/viewers/comment-types";
 import {
@@ -325,6 +325,146 @@ function Notice({ children }: { children: React.ReactNode }): React.ReactElement
  * edit is spliced — which is also the moment {@link spliceText} verifies that
  * the bytes it is about to replace are still the ones it was built from.
  */
+/** Attributes that `HtmlPane` itself adds on editable text-run spans. */
+const OWN_RUN_ATTRS = new Set(["contenteditable", ...Object.keys(NO_TEXT_SUBSTITUTION_ATTRIBUTES)]);
+
+function sameElementAttributes(a: Element, b: Element): boolean {
+  const mapA = new Map<string, string>();
+  for (const attr of Array.from(a.attributes)) {
+    if (!OWN_RUN_ATTRS.has(attr.name)) mapA.set(attr.name, attr.value);
+  }
+  const mapB = new Map<string, string>();
+  for (const attr of Array.from(b.attributes)) {
+    if (!OWN_RUN_ATTRS.has(attr.name)) mapB.set(attr.name, attr.value);
+  }
+  if (mapA.size !== mapB.size) return false;
+  for (const [k, v] of mapA) {
+    if (mapB.get(k) !== v) return false;
+  }
+  return true;
+}
+
+/** Whether two sanitized HTML subtrees share identical tags, attributes, and structure. */
+function sameHtmlStructure(a: Node, b: Node): boolean {
+  if (a.nodeType !== b.nodeType) return false;
+  if (a.nodeType === Node.TEXT_NODE) {
+    return a.nodeValue === b.nodeValue;
+  }
+  if (a.nodeType !== Node.ELEMENT_NODE) return true;
+  const elA = a as Element;
+  const elB = b as Element;
+  if (elA.tagName !== elB.tagName) return false;
+  if (!sameElementAttributes(elA, elB)) return false;
+  if (elA.hasAttribute(TEXT_RUN_ATTR) && elB.hasAttribute(TEXT_RUN_ATTR)) {
+    return true;
+  }
+  if (elA.childNodes.length !== elB.childNodes.length) return false;
+  for (let i = 0; i < elA.childNodes.length; i += 1) {
+    if (!sameHtmlStructure(elA.childNodes[i], elB.childNodes[i])) return false;
+  }
+  return true;
+}
+
+interface CapturedHtmlSelection {
+  spanText: string;
+  occurrence: number;
+  startOffset: number;
+  endOffset: number;
+}
+
+function getShadowSelection(root: ShadowRoot): Selection | null {
+  const shadowSel = (
+    root as ShadowRoot & { getSelection?: () => Selection | null }
+  ).getSelection?.();
+  if (shadowSel && shadowSel.rangeCount > 0) return shadowSel;
+  const docSel = document.getSelection();
+  if (docSel && docSel.rangeCount > 0) {
+    const range = docSel.getRangeAt(0);
+    if (root.contains(range.startContainer) && root.contains(range.endContainer)) {
+      return docSel;
+    }
+  }
+  return null;
+}
+
+function captureHtmlSelection(root: ShadowRoot): CapturedHtmlSelection | null {
+  const sel = getShadowSelection(root);
+  if (sel === null || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const startEl =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as Element)
+      : range.startContainer.parentElement;
+  const endEl =
+    range.endContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.endContainer as Element)
+      : range.endContainer.parentElement;
+  const startSpan = startEl?.closest<HTMLElement>(`[${TEXT_RUN_ATTR}]`) ?? null;
+  const endSpan = endEl?.closest<HTMLElement>(`[${TEXT_RUN_ATTR}]`) ?? null;
+  if (startSpan === null || startSpan !== endSpan) return null;
+  const spanText = startSpan.textContent ?? "";
+  if (spanText === "") return null;
+  let occurrence = 0;
+  for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
+    if (span === startSpan) break;
+    if ((span.textContent ?? "") === spanText) occurrence += 1;
+  }
+  return {
+    spanText,
+    occurrence,
+    startOffset: range.startOffset,
+    endOffset: range.endOffset,
+  };
+}
+
+function restoreHtmlSelection(root: ShadowRoot, saved: CapturedHtmlSelection | null): void {
+  if (saved === null) return;
+  let seen = 0;
+  let targetSpan: HTMLElement | null = null;
+  for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
+    if ((span.textContent ?? "") !== saved.spanText) continue;
+    if (seen === saved.occurrence) {
+      targetSpan = span;
+      break;
+    }
+    seen += 1;
+  }
+  if (targetSpan === null) return;
+  const textNode = targetSpan.firstChild;
+  if (textNode === null || textNode.nodeType !== Node.TEXT_NODE) return;
+  const len = textNode.nodeValue?.length ?? 0;
+  const start = Math.min(saved.startOffset, len);
+  const end = Math.min(saved.endOffset, len);
+  if (start === end) return;
+  const sel =
+    (root as ShadowRoot & { getSelection?: () => Selection | null }).getSelection?.() ??
+    document.getSelection();
+  if (sel === null) return;
+  try {
+    const range = document.createRange();
+    range.setStart(textNode, start);
+    range.setEnd(textNode, end);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch {
+    // Ignore selection restore failures on detached or non-selectable nodes.
+  }
+}
+
+function markEditableRuns(root: ShadowRoot, isReadOnly: boolean): void {
+  if (isReadOnly) return;
+  for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
+    if ((span.textContent ?? "").trim() === "") {
+      if (span.hasAttribute("contenteditable")) span.removeAttribute("contenteditable");
+      continue;
+    }
+    if (span.getAttribute("contenteditable") !== "plaintext-only") {
+      span.setAttribute("contenteditable", "plaintext-only");
+      withoutTextSubstitution(span);
+    }
+  }
+}
+
 function HtmlPane({
   content,
   loadedFrom,
@@ -353,7 +493,55 @@ function HtmlPane({
   const [aligned, setAligned] = useState(true);
 
   const renderInto = useCallback((root: ShadowRoot, source: string, isReadOnly: boolean): void => {
+    const host = hostRef.current;
+    const prevScrollTop = host?.scrollTop ?? 0;
+    const prevScrollLeft = host?.scrollLeft ?? 0;
     const view = buildHtmlView(source);
+
+    // Try surgical in-place patching when styles and DOM skeleton are unchanged:
+    // untouched spans stay attached so selections and layout never jump or flash (C1-REQ-18).
+    const existingStyles: HTMLStyleElement[] = [];
+    const existingNodes: ChildNode[] = [];
+    for (const child of Array.from(root.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE && (child as Element).tagName === "STYLE") {
+        existingStyles.push(child as HTMLStyleElement);
+      } else {
+        existingNodes.push(child);
+      }
+    }
+    const nextNodes = Array.from(view.node.childNodes);
+    const stylesMatch =
+      existingStyles.length === view.styles.length &&
+      existingStyles.every((el, i) => (el.textContent ?? "") === view.styles[i]);
+    if (
+      stylesMatch &&
+      existingNodes.length > 0 &&
+      existingNodes.length === nextNodes.length &&
+      existingNodes.every((node, i) => sameHtmlStructure(node, nextNodes[i]))
+    ) {
+      const oldRuns = Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`));
+      const newRuns = Array.from(view.node.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`));
+      if (oldRuns.length === newRuns.length) {
+        for (let i = 0; i < oldRuns.length; i += 1) {
+          const nextText = newRuns[i].textContent ?? "";
+          if ((oldRuns[i].textContent ?? "") !== nextText) {
+            oldRuns[i].textContent = nextText;
+          }
+        }
+        markEditableRuns(root, isReadOnly);
+        builtFromRef.current = source;
+        runsRef.current = view.runs;
+        emittedRef.current = [];
+        setAligned(view.aligned);
+        if (host !== null) {
+          host.scrollTop = prevScrollTop;
+          host.scrollLeft = prevScrollLeft;
+        }
+        return;
+      }
+    }
+
+    const savedSelection = captureHtmlSelection(root);
     const sheets = view.styles.map((css) => {
       const element = document.createElement("style");
       // `textContent`, like everything else here. The rules were filtered for
@@ -366,28 +554,11 @@ function HtmlPane({
     runsRef.current = view.runs;
     emittedRef.current = [];
     setAligned(view.aligned);
-    if (isReadOnly) {
-      return;
-    }
-    for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
-      // A run of pure whitespace is a text node between two blocks — the
-      // newline after a `</p>`. It is a real run and keeps its index, because
-      // the mapping is by order, but it is not something a reader can see, and
-      // an invisible edit target is a place to lose a keystroke.
-      if ((span.textContent ?? "").trim() === "") {
-        continue;
-      }
-      // `setAttribute`, not the property: the property setter is not
-      // implemented everywhere (jsdom does nothing with it, silently), and the
-      // attribute is what the engine reads either way.
-      //
-      // `plaintext-only` rather than `true`: a reader retypes words, and a
-      // paste of rich text would be a second way to write markup into a file
-      // whose markup only the Source tab may change. An engine that does not
-      // know the value treats it as `inherit` and the text is simply not
-      // editable — a lost capability, never a wrong edit.
-      span.setAttribute("contenteditable", "plaintext-only");
-      withoutTextSubstitution(span);
+    markEditableRuns(root, isReadOnly);
+    restoreHtmlSelection(root, savedSelection);
+    if (host !== null) {
+      host.scrollTop = prevScrollTop;
+      host.scrollLeft = prevScrollLeft;
     }
   }, []);
 
