@@ -252,6 +252,7 @@ import {
 import { inboxCall, shapeInbox, shapeVariants } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
+import { roomsCall } from "./rooms-fixture";
 import { sourcesFake } from "./sources-fake";
 import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
@@ -10682,6 +10683,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
+    if (operation.startsWith("rooms.")) {
+      return roomsCall(operation, payload.input) ?? Promise.reject(unknownOperation());
+    }
     const tokens = tokensCall(operation, payload.input);
     if (tokens !== undefined) return tokens;
     if (operation.startsWith("messages.")) {
@@ -10707,6 +10711,11 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
           coreWatches.set(coreWatchSeq, () => void riverFake.cancel(riverId));
           return coreWatchSeq;
         });
+    }
+    if (operation === "rooms.follow") {
+      coreWatchSeq += 1;
+      coreWatches.set(coreWatchSeq, () => {});
+      return Promise.resolve(coreWatchSeq);
     }
     if (operation !== "a2ui.state_watch") {
       return Promise.reject(unknownOperation());

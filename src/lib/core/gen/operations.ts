@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "c4ea9416a0a1ef6500649814a14515dd2ad27242e3a787b6bf8270c06aa8085a";
+export const CATALOGUE_DIGEST = "0075eda9e1f433da9efc131c6b0b9def389cd7aff6a9b4912b0a05b98561d7da";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -187,6 +187,11 @@ export type ActionPollOutput = {
   next?: string | null;
   surface_id: string;
 };
+
+/**
+ * Whether a room actor is a person or an agent.
+ */
+export type ActorKind = "person" | "agent";
 
 /**
  * One agent of the domain.
@@ -4737,6 +4742,441 @@ export type RevokeInput = {
 };
 
 /**
+ * An actor (person or agent) from this domain's directory.
+ */
+export type RoomActorVm = {
+  actorId: string;
+  displayName: string;
+  kind: ActorKind;
+};
+
+/**
+ * `rooms.archive` input.
+ */
+export type RoomArchiveInput = {
+  archived: boolean;
+  room_id: string;
+  supersede_commit_id?: string | null;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * Answer for room state-changing commands (`rename`, `archive`, `invite`,
+ * `leave`, `remove_member`, `mark_read`, `set_presence`).
+ */
+export type RoomChangedAnswer = {
+  commitId?: string | null;
+  delivery: RoomDelivery;
+  roomId: string;
+};
+
+/**
+ * `rooms.create` answer.
+ */
+export type RoomCreateAnswer = {
+  commitId: string;
+  delivery: RoomDelivery;
+  messageId?: string | null;
+  roomId: string;
+  toActors: Array<string>;
+};
+
+/**
+ * `rooms.create` input: create a room (works offline with pre-granted ids).
+ */
+export type RoomCreateInput = {
+  entry_id?: string | null;
+  invite?: Array<string>;
+  opening_mentions?: Array<string>;
+  opening_message?: string | null;
+  target: RoomsDomainTarget;
+  title: string;
+};
+
+/**
+ * Delivery state of a room write or message.
+ */
+export type RoomDelivery = "confirmed" | "waiting" | "refused";
+
+/**
+ * Optional link to the file a room is attached to (`rooms.entry_id`).
+ */
+export type RoomFileLinkVm = {
+  entryId: string;
+  /**
+   * `keeper://d/<domain>/path/<drive>/<path>` when resolved in this domain.
+   */
+  link?: string | null;
+  name?: string | null;
+  path?: string | null;
+};
+
+/**
+ * One event emitted by `rooms.follow`.
+ */
+export type RoomFollowEvent = {
+  domain: string;
+  /**
+   * `"changed"` when rows/outbox/presence/link moved; `"removed"` when this
+   * person is no longer a member of the followed `room_id`.
+   */
+  kind: string;
+  linkState: string;
+  outbox: number;
+  presenceRev: number;
+  removed: boolean;
+  roomId?: string | null;
+  rowsRev: number;
+};
+
+/**
+ * `rooms.follow` input: stream live updates for a domain or a single room.
+ */
+export type RoomFollowInput = {
+  room_id?: string | null;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.invite` input.
+ */
+export type RoomInviteInput = {
+  actors: Array<string>;
+  room_id: string;
+  supersede_commit_id?: string | null;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.leave` input.
+ */
+export type RoomLeaveInput = {
+  room_id: string;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.mark_read` input.
+ */
+export type RoomMarkReadInput = {
+  read_until_ms: number;
+  room_id: string;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * A member of a room, or an invited actor whose membership row is pending.
+ */
+export type RoomMemberVm = {
+  actorId: string;
+  addedAtMs: number;
+  addedByActor: string;
+  /**
+   * True when the caller is the room's owner and this member may be removed.
+   */
+  canRemove: boolean;
+  /**
+   * Always from the domain's `actors` directory (never from a message).
+   */
+  displayName: string;
+  /**
+   * True while invited in `rooms.invite` and awaiting server materialization.
+   */
+  joining: boolean;
+  me: boolean;
+  /**
+   * True when this actor currently reports presence in this room.
+   */
+  present: boolean;
+  readUntil?: number | null;
+  role: RoomRole;
+};
+
+/**
+ * One message in a room (confirmed, waiting in outbox, or refused with kept text).
+ */
+export type RoomMessageVm = {
+  authorActor: string;
+  authorKind: ActorKind;
+  /**
+   * Always resolved from the domain's directory, never from message payload.
+   */
+  authorName: string;
+  body: string;
+  commitId?: string | null;
+  createdAtMs: number;
+  delivery: RoomDelivery;
+  id: string;
+  metadata?: unknown;
+  mine: boolean;
+  pageKey: string;
+  refusalCode?: string | null;
+  refusalSentence?: string | null;
+  replyToId?: string | null;
+  roomId: string;
+  toActors: Array<string>;
+  toNames: Array<string>;
+};
+
+/**
+ * `rooms.page` answer: older messages, oldest first, plus cursor for the next page.
+ */
+export type RoomPageAnswer = {
+  hasMore: boolean;
+  messages: Array<RoomMessageVm>;
+  nextBeforeId?: string | null;
+  nextBeforeMs?: number | null;
+  nextPageKey?: string | null;
+  roomId: string;
+};
+
+/**
+ * `rooms.page` input: fetch older messages via the server's `roomPage` query.
+ */
+export type RoomPageInput = {
+  before_id?: string | null;
+  before_ms?: number | null;
+  limit?: number | null;
+  page_key?: string | null;
+  room_id: string;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.set_presence` input.
+ */
+export type RoomPresenceInput = {
+  present: boolean;
+  room_id: string;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.preview_addressees` answer.
+ */
+export type RoomPreviewAddresseesAnswer = {
+  recipients: Array<RoomRecipientVm>;
+  summary: string;
+  toActors: Array<string>;
+};
+
+/**
+ * `rooms.preview_addressees` input: compute CV/AD-10 addressees before sending.
+ */
+export type RoomPreviewAddresseesInput = {
+  mentions?: Array<string>;
+  reply_to_id?: string | null;
+  room_id: string;
+  speech_to_agent?: boolean;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.read` input.
+ */
+export type RoomReadInput = {
+  limit?: number | null;
+  room_id: string;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * An addressee resolved by CV/AD-10, with its directory display name.
+ */
+export type RoomRecipientVm = {
+  actorId: string;
+  displayName: string;
+  kind: ActorKind;
+};
+
+/**
+ * A standing server refusal for a room or message write, keeping the person's text.
+ */
+export type RoomRefusalVm = {
+  code: string;
+  commitId: string;
+  draftText?: string | null;
+  roomId?: string | null;
+  sentence: string;
+  table: string;
+};
+
+/**
+ * `rooms.remove_member` input (owner removes a non-owner person or agent).
+ */
+export type RoomRemoveMemberInput = {
+  actor_id: string;
+  room_id: string;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * `rooms.rename` input.
+ */
+export type RoomRenameInput = {
+  room_id: string;
+  supersede_commit_id?: string | null;
+  target: RoomsDomainTarget;
+  title: string;
+};
+
+/**
+ * A member's role in a room.
+ */
+export type RoomRole = "owner" | "person" | "agent";
+
+/**
+ * `rooms.send` answer.
+ */
+export type RoomSendAnswer = {
+  commitId: string;
+  delivery: RoomDelivery;
+  messageId: string;
+  roomId: string;
+  toActors: Array<string>;
+};
+
+/**
+ * `rooms.send` input: post a message to a room (works offline).
+ */
+export type RoomSendInput = {
+  body: string;
+  mentions?: Array<string>;
+  metadata?: unknown;
+  reply_to_id?: string | null;
+  room_id: string;
+  speech_to_agent?: boolean;
+  /**
+   * Optional refused commit id superseded by this retry.
+   */
+  supersede_commit_id?: string | null;
+  target: RoomsDomainTarget;
+};
+
+/**
+ * Summary row for a room in `rooms.list`.
+ */
+export type RoomSummaryVm = {
+  agentCount: number;
+  archived: boolean;
+  createdAtMs: number;
+  createdByActor: string;
+  domain: string;
+  entryId?: string | null;
+  fileLink?: RoomFileLinkVm | null;
+  id: string;
+  lastActivityMs: number;
+  memberCount: number;
+  myRole: RoomRole;
+  presentCount: number;
+  readUntil?: number | null;
+  refusalSentence?: string | null;
+  title: string;
+  unread: boolean;
+  waiting: boolean;
+};
+
+/**
+ * Full view model for one room (`rooms.read`).
+ */
+export type RoomViewVm = {
+  /**
+   * Notice while agents are silent before story 6.4's bridge runs.
+   */
+  agentSilenceNotice?: string | null;
+  archived: boolean;
+  canLeave: boolean;
+  canManage: boolean;
+  canPost: boolean;
+  createdAtMs: number;
+  createdByActor: string;
+  defaultAddressingSummary: string;
+  defaultRecipients: Array<RoomRecipientVm>;
+  defaultToActors: Array<string>;
+  domain: string;
+  /**
+   * Explicit non-E2EE disclosure shown before writing (C6-REQ-09).
+   */
+  encryptionNotice: string;
+  entryId?: string | null;
+  fileLink?: RoomFileLinkVm | null;
+  hasMore: boolean;
+  id: string;
+  /**
+   * People and agents of this domain not yet in the room (empty unless owner).
+   */
+  inviteable: Array<RoomActorVm>;
+  lastActivityMs: number;
+  members: Array<RoomMemberVm>;
+  /**
+   * Messages oldest first (including waiting and refused local drafts for this room).
+   */
+  messages: Array<RoomMessageVm>;
+  myRole: RoomRole;
+  oldestId?: string | null;
+  oldestMs?: number | null;
+  oldestPageKey?: string | null;
+  pendingRoomWrite: boolean;
+  /**
+   * Whether the replica is connected and room presence reflects live peers.
+   */
+  presenceLive: boolean;
+  /**
+   * Who can read this room, derived from current members.
+   */
+  readersSummary: string;
+  refusals: Array<RoomRefusalVm>;
+  title: string;
+};
+
+/**
+ * `(server, domain)`: the one domain a caller asks about (INV-1).
+ */
+export type RoomsDomainTarget = {
+  /**
+   * The domain's name.
+   */
+  domain: string;
+  /**
+   * The agents server's base URL, as the device was paired with it.
+   */
+  server: string;
+};
+
+/**
+ * `rooms.list` answer.
+ */
+export type RoomsListAnswer = {
+  /**
+   * People and agents of this domain's directory who can be invited to a new room.
+   */
+  actors: Array<RoomActorVm>;
+  domain: string;
+  linkState: string;
+  /**
+   * Standing room creation refusals in this domain.
+   */
+  refusals: Array<RoomRefusalVm>;
+  rooms: Array<RoomSummaryVm>;
+  selfActorId: string;
+};
+
+/**
+ * `rooms.list` input.
+ */
+export type RoomsListInput = {
+  /**
+   * Optional file entry ULID to list only rooms attached to that file.
+   */
+  entry_id?: string | null;
+  /**
+   * Whether to include archived rooms (defaults to `true`).
+   */
+  include_archived?: boolean;
+  target: RoomsDomainTarget;
+};
+
+/**
  * `files.ls`' answer with no drive or entry named: the read-only roots.
  */
 export type RootsAnswer = {
@@ -6678,6 +7118,90 @@ export interface CoreOperations {
     effect: "read";
     input: NothingInput;
     output: VaultsAnswer;
+  };
+  "rooms.archive": {
+    kind: "command";
+    effect: "write";
+    input: RoomArchiveInput;
+    output: RoomChangedAnswer;
+  };
+  "rooms.create": {
+    kind: "command";
+    effect: "write";
+    input: RoomCreateInput;
+    output: RoomCreateAnswer;
+  };
+  "rooms.follow": {
+    kind: "stream";
+    effect: "read";
+    input: RoomFollowInput;
+    output: RoomFollowEvent;
+  };
+  "rooms.invite": {
+    kind: "command";
+    effect: "write";
+    input: RoomInviteInput;
+    output: RoomChangedAnswer;
+  };
+  "rooms.leave": {
+    kind: "command";
+    effect: "write";
+    input: RoomLeaveInput;
+    output: RoomChangedAnswer;
+  };
+  "rooms.list": {
+    kind: "query";
+    effect: "read";
+    input: RoomsListInput;
+    output: RoomsListAnswer;
+  };
+  "rooms.mark_read": {
+    kind: "command";
+    effect: "write";
+    input: RoomMarkReadInput;
+    output: RoomChangedAnswer;
+  };
+  "rooms.page": {
+    kind: "query";
+    effect: "read";
+    input: RoomPageInput;
+    output: RoomPageAnswer;
+  };
+  "rooms.preview_addressees": {
+    kind: "query";
+    effect: "read";
+    input: RoomPreviewAddresseesInput;
+    output: RoomPreviewAddresseesAnswer;
+  };
+  "rooms.read": {
+    kind: "query";
+    effect: "read";
+    input: RoomReadInput;
+    output: RoomViewVm;
+  };
+  "rooms.remove_member": {
+    kind: "command";
+    effect: "write";
+    input: RoomRemoveMemberInput;
+    output: RoomChangedAnswer;
+  };
+  "rooms.rename": {
+    kind: "command";
+    effect: "write";
+    input: RoomRenameInput;
+    output: RoomChangedAnswer;
+  };
+  "rooms.send": {
+    kind: "command";
+    effect: "write";
+    input: RoomSendInput;
+    output: RoomSendAnswer;
+  };
+  "rooms.set_presence": {
+    kind: "command";
+    effect: "write";
+    input: RoomPresenceInput;
+    output: RoomChangedAnswer;
   };
   "sessions.approvals": {
     kind: "query";

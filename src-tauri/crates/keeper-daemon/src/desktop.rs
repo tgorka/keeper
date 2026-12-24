@@ -224,6 +224,7 @@ pub(crate) struct Domains {
     files: keeper_files::module::FilesModule,
     notes: keeper_core_adapter::notes::NotesModule,
     calendar: keeper_calendar::module::CalendarModule,
+    rooms: keeper_rooms::module::RoomsModule,
     hq: Option<(Arc<Hq>, String)>,
 }
 
@@ -260,6 +261,8 @@ impl Domains {
             Arc::new(self.notes),
             // The agenda files of each domain's drive, by day (D-62).
             Arc::new(self.calendar),
+            // Multi-person, multi-agent domain rooms (CV/AD-10, story 6.3).
+            Arc::new(self.rooms),
         ];
         if let Some((hq, server)) = self.hq {
             modules.push(Arc::new(
@@ -409,6 +412,23 @@ fn bind(
         })
         .collect();
     let jobs = keeper_jobs::module::JobsModule::new(jobs);
+    // Story 6.3 (CV/AD-10): the rooms module over the same domains, each
+    // subscribed to this person's room memberships.
+    let rooms_now = i64::try_from(now).unwrap_or(0);
+    let rooms: Vec<keeper_rooms::module::RoomsBinding> = sources
+        .iter()
+        .map(|source| {
+            let rooms = Arc::new(keeper_rooms::Rooms::new(source.clone()));
+            if let Err(error) = rooms.subscribe(rooms_now) {
+                tracing::info!(domain = %rooms.domain(), %error, "wire: a domain's rooms are not subscribed");
+            }
+            keeper_rooms::module::RoomsBinding {
+                server: server.clone(),
+                rooms,
+            }
+        })
+        .collect();
+    let rooms = keeper_rooms::module::RoomsModule::new(rooms);
     // Story 123.7: the files module over the same domains, each opened with
     // its transfer at every call as the Files view opens it.
     let files: Vec<keeper_files::module::FilesBinding> = hq
@@ -538,6 +558,7 @@ fn bind(
         files,
         notes,
         calendar,
+        rooms,
         hq: hq.map(|hq| (hq, server)),
     };
     (info, domains, host)

@@ -4409,6 +4409,7 @@ dependencies = [
  "keeper-notes-api",
  "keeper-ports",
  "keeper-replica",
+ "keeper-rooms-api",
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-search",
@@ -4632,6 +4633,8 @@ dependencies = [
  "keeper-ported",
  "keeper-ports",
  "keeper-replica",
+ "keeper-rooms",
+ "keeper-rooms-api",
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-search",
@@ -5098,6 +5101,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-rooms"
+version = "0.14.4"
+dependencies = [
+ "futures-core",
+ "keeper-link-api",
+ "keeper-ports",
+ "keeper-replica",
+ "keeper-rooms-api",
+ "keeper-runtime",
+ "keeper-runtime-api",
+ "keeper-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeper-rooms-api"
+version = "0.14.4"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+]
+
+[[package]]
 name = "keeper-runtime"
 version = "0.14.4"
 dependencies = [
@@ -5237,6 +5271,7 @@ dependencies = [
  "keeper-graph-protocol",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-rooms-api",
  "keeper-settings-api",
  "rusqlite",
  "serde",

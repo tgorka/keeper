@@ -24120,6 +24120,2560 @@
     },
     {
       "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "archive"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.archive",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.archive` input.",
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "supersede_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "archived"
+        ],
+        "title": "RoomArchiveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "archive or restore a room as its owner",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/title"
+        ],
+        "words": [
+          "rooms",
+          "create"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.create",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.create` input: create a room (works offline with pre-granted ids).",
+        "properties": {
+          "entry_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invite": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "opening_mentions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "opening_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "title"
+        ],
+        "title": "RoomCreateInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.create` answer.",
+        "properties": {
+          "commitId": {
+            "type": "string"
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roomId": {
+            "type": "string"
+          },
+          "toActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roomId",
+          "commitId",
+          "toActors",
+          "delivery"
+        ],
+        "title": "RoomCreateAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "create a room in a domain with a title, optional file entry, invites, and opening message; works offline using pre-granted room ids",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "rooms",
+          "follow"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.follow",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.follow` input: stream live updates for a domain or a single room.",
+        "properties": {
+          "room_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "RoomFollowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "stream",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "One event emitted by `rooms.follow`.",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`\"changed\"` when rows/outbox/presence/link moved; `\"removed\"` when this\nperson is no longer a member of the followed `room_id`.",
+            "type": "string"
+          },
+          "linkState": {
+            "type": "string"
+          },
+          "outbox": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "presenceRev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "roomId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rowsRev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "domain",
+          "removed",
+          "linkState",
+          "outbox",
+          "rowsRev",
+          "presenceRev"
+        ],
+        "title": "RoomFollowEvent",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "follow live room, message, membership, and presence changes for a domain or one room",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "invite"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.invite",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.invite` input.",
+        "properties": {
+          "actors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "supersede_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "actors"
+        ],
+        "title": "RoomInviteInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "invite people or agents of the same domain into a room as its owner",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "leave"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.leave",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.leave` input.",
+        "properties": {
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomLeaveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "leave a room by deleting your own membership row (non-owners only)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "rooms",
+          "list"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.list",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.list` input.",
+        "properties": {
+          "entry_id": {
+            "description": "Optional file entry ULID to list only rooms attached to that file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_archived": {
+            "default": true,
+            "description": "Whether to include archived rooms (defaults to `true`).",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "RoomsListInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomActorVm": {
+            "additionalProperties": false,
+            "description": "An actor (person or agent) from this domain's directory.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "RoomFileLinkVm": {
+            "additionalProperties": false,
+            "description": "Optional link to the file a room is attached to (`rooms.entry_id`).",
+            "properties": {
+              "entryId": {
+                "type": "string"
+              },
+              "link": {
+                "description": "`keeper://d/<domain>/path/<drive>/<path>` when resolved in this domain.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entryId"
+            ],
+            "type": "object"
+          },
+          "RoomRefusalVm": {
+            "additionalProperties": false,
+            "description": "A standing server refusal for a room or message write, keeping the person's text.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": "string"
+              },
+              "draftText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "commitId",
+              "table",
+              "code",
+              "sentence"
+            ],
+            "type": "object"
+          },
+          "RoomRole": {
+            "description": "A member's role in a room.",
+            "enum": [
+              "owner",
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomSummaryVm": {
+            "additionalProperties": false,
+            "description": "Summary row for a room in `rooms.list`.",
+            "properties": {
+              "agentCount": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "archived": {
+                "type": "boolean"
+              },
+              "createdAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "createdByActor": {
+                "type": "string"
+              },
+              "domain": {
+                "type": "string"
+              },
+              "entryId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fileLink": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoomFileLinkVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "lastActivityMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "memberCount": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "myRole": {
+                "$ref": "#/$defs/RoomRole"
+              },
+              "presentCount": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "readUntil": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "refusalSentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "unread": {
+                "type": "boolean"
+              },
+              "waiting": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "domain",
+              "title",
+              "archived",
+              "createdByActor",
+              "createdAtMs",
+              "lastActivityMs",
+              "myRole",
+              "unread",
+              "memberCount",
+              "agentCount",
+              "presentCount",
+              "waiting"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.list` answer.",
+        "properties": {
+          "actors": {
+            "description": "People and agents of this domain's directory who can be invited to a new room.",
+            "items": {
+              "$ref": "#/$defs/RoomActorVm"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "linkState": {
+            "type": "string"
+          },
+          "refusals": {
+            "description": "Standing room creation refusals in this domain.",
+            "items": {
+              "$ref": "#/$defs/RoomRefusalVm"
+            },
+            "type": "array"
+          },
+          "rooms": {
+            "items": {
+              "$ref": "#/$defs/RoomSummaryVm"
+            },
+            "type": "array"
+          },
+          "selfActorId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "selfActorId",
+          "linkState",
+          "rooms",
+          "actors",
+          "refusals"
+        ],
+        "title": "RoomsListAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the rooms this person belongs to in one domain, most recently active first, with directory actors and standing refusals",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "mark-read"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.mark_read",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.mark_read` input.",
+        "properties": {
+          "read_until_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "read_until_ms"
+        ],
+        "title": "RoomMarkReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "update this person's read mark in a room",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "page"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.page",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.page` input: fetch older messages via the server's `roomPage` query.",
+        "properties": {
+          "before_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomPageInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          },
+          "RoomMessageVm": {
+            "additionalProperties": false,
+            "description": "One message in a room (confirmed, waiting in outbox, or refused with kept text).",
+            "properties": {
+              "authorActor": {
+                "type": "string"
+              },
+              "authorKind": {
+                "$ref": "#/$defs/ActorKind"
+              },
+              "authorName": {
+                "description": "Always resolved from the domain's directory, never from message payload.",
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "createdAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "delivery": {
+                "$ref": "#/$defs/RoomDelivery"
+              },
+              "id": {
+                "type": "string"
+              },
+              "metadata": true,
+              "mine": {
+                "type": "boolean"
+              },
+              "pageKey": {
+                "type": "string"
+              },
+              "refusalCode": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "refusalSentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "replyToId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": "string"
+              },
+              "toActors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "toNames": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "roomId",
+              "pageKey",
+              "authorActor",
+              "authorName",
+              "authorKind",
+              "mine",
+              "toActors",
+              "toNames",
+              "body",
+              "createdAtMs",
+              "delivery"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.page` answer: older messages, oldest first, plus cursor for the next page.",
+        "properties": {
+          "hasMore": {
+            "type": "boolean"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/$defs/RoomMessageVm"
+            },
+            "type": "array"
+          },
+          "nextBeforeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nextBeforeMs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nextPageKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "messages",
+          "hasMore"
+        ],
+        "title": "RoomPageAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "older messages of one room fetched through the server's roomPage query, oldest first",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "preview-addressees"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.preview_addressees",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.preview_addressees` input: compute CV/AD-10 addressees before sending.",
+        "properties": {
+          "mentions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_to_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "speech_to_agent": {
+            "default": false,
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomPreviewAddresseesInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomRecipientVm": {
+            "additionalProperties": false,
+            "description": "An addressee resolved by CV/AD-10, with its directory display name.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.preview_addressees` answer.",
+        "properties": {
+          "recipients": {
+            "items": {
+              "$ref": "#/$defs/RoomRecipientVm"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "toActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "toActors",
+          "recipients",
+          "summary"
+        ],
+        "title": "RoomPreviewAddresseesAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "resolve who a room message would address under CV/AD-10 before sending",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "read"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.read",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.read` input.",
+        "properties": {
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomActorVm": {
+            "additionalProperties": false,
+            "description": "An actor (person or agent) from this domain's directory.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          },
+          "RoomFileLinkVm": {
+            "additionalProperties": false,
+            "description": "Optional link to the file a room is attached to (`rooms.entry_id`).",
+            "properties": {
+              "entryId": {
+                "type": "string"
+              },
+              "link": {
+                "description": "`keeper://d/<domain>/path/<drive>/<path>` when resolved in this domain.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entryId"
+            ],
+            "type": "object"
+          },
+          "RoomMemberVm": {
+            "additionalProperties": false,
+            "description": "A member of a room, or an invited actor whose membership row is pending.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "addedAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "addedByActor": {
+                "type": "string"
+              },
+              "canRemove": {
+                "description": "True when the caller is the room's owner and this member may be removed.",
+                "type": "boolean"
+              },
+              "displayName": {
+                "description": "Always from the domain's `actors` directory (never from a message).",
+                "type": "string"
+              },
+              "joining": {
+                "description": "True while invited in `rooms.invite` and awaiting server materialization.",
+                "type": "boolean"
+              },
+              "me": {
+                "type": "boolean"
+              },
+              "present": {
+                "description": "True when this actor currently reports presence in this room.",
+                "type": "boolean"
+              },
+              "readUntil": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "role": {
+                "$ref": "#/$defs/RoomRole"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "role",
+              "addedByActor",
+              "addedAtMs",
+              "me",
+              "joining",
+              "present",
+              "canRemove"
+            ],
+            "type": "object"
+          },
+          "RoomMessageVm": {
+            "additionalProperties": false,
+            "description": "One message in a room (confirmed, waiting in outbox, or refused with kept text).",
+            "properties": {
+              "authorActor": {
+                "type": "string"
+              },
+              "authorKind": {
+                "$ref": "#/$defs/ActorKind"
+              },
+              "authorName": {
+                "description": "Always resolved from the domain's directory, never from message payload.",
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "createdAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "delivery": {
+                "$ref": "#/$defs/RoomDelivery"
+              },
+              "id": {
+                "type": "string"
+              },
+              "metadata": true,
+              "mine": {
+                "type": "boolean"
+              },
+              "pageKey": {
+                "type": "string"
+              },
+              "refusalCode": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "refusalSentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "replyToId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": "string"
+              },
+              "toActors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "toNames": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "roomId",
+              "pageKey",
+              "authorActor",
+              "authorName",
+              "authorKind",
+              "mine",
+              "toActors",
+              "toNames",
+              "body",
+              "createdAtMs",
+              "delivery"
+            ],
+            "type": "object"
+          },
+          "RoomRecipientVm": {
+            "additionalProperties": false,
+            "description": "An addressee resolved by CV/AD-10, with its directory display name.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "RoomRefusalVm": {
+            "additionalProperties": false,
+            "description": "A standing server refusal for a room or message write, keeping the person's text.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": "string"
+              },
+              "draftText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "commitId",
+              "table",
+              "code",
+              "sentence"
+            ],
+            "type": "object"
+          },
+          "RoomRole": {
+            "description": "A member's role in a room.",
+            "enum": [
+              "owner",
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Full view model for one room (`rooms.read`).",
+        "properties": {
+          "agentSilenceNotice": {
+            "description": "Notice while agents are silent before story 6.4's bridge runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "canLeave": {
+            "type": "boolean"
+          },
+          "canManage": {
+            "type": "boolean"
+          },
+          "canPost": {
+            "type": "boolean"
+          },
+          "createdAtMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "createdByActor": {
+            "type": "string"
+          },
+          "defaultAddressingSummary": {
+            "type": "string"
+          },
+          "defaultRecipients": {
+            "items": {
+              "$ref": "#/$defs/RoomRecipientVm"
+            },
+            "type": "array"
+          },
+          "defaultToActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "encryptionNotice": {
+            "description": "Explicit non-E2EE disclosure shown before writing (C6-REQ-09).",
+            "type": "string"
+          },
+          "entryId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fileLink": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RoomFileLinkVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "inviteable": {
+            "description": "People and agents of this domain not yet in the room (empty unless owner).",
+            "items": {
+              "$ref": "#/$defs/RoomActorVm"
+            },
+            "type": "array"
+          },
+          "lastActivityMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/$defs/RoomMemberVm"
+            },
+            "type": "array"
+          },
+          "messages": {
+            "description": "Messages oldest first (including waiting and refused local drafts for this room).",
+            "items": {
+              "$ref": "#/$defs/RoomMessageVm"
+            },
+            "type": "array"
+          },
+          "myRole": {
+            "$ref": "#/$defs/RoomRole"
+          },
+          "oldestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oldestMs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "oldestPageKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pendingRoomWrite": {
+            "type": "boolean"
+          },
+          "presenceLive": {
+            "description": "Whether the replica is connected and room presence reflects live peers.",
+            "type": "boolean"
+          },
+          "readersSummary": {
+            "description": "Who can read this room, derived from current members.",
+            "type": "string"
+          },
+          "refusals": {
+            "items": {
+              "$ref": "#/$defs/RoomRefusalVm"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "domain",
+          "title",
+          "archived",
+          "createdByActor",
+          "createdAtMs",
+          "lastActivityMs",
+          "myRole",
+          "canManage",
+          "canLeave",
+          "canPost",
+          "members",
+          "inviteable",
+          "presenceLive",
+          "messages",
+          "defaultToActors",
+          "defaultRecipients",
+          "defaultAddressingSummary",
+          "hasMore",
+          "pendingRoomWrite",
+          "refusals",
+          "encryptionNotice",
+          "readersSummary"
+        ],
+        "title": "RoomViewVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one room in a domain: title, file link, members and presence, live messages, waiting/refused writes, CV/AD-10 default addressees, and plaintext notice",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id",
+          "/actor_id"
+        ],
+        "words": [
+          "rooms",
+          "remove-member"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.remove_member",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.remove_member` input (owner removes a non-owner person or agent).",
+        "properties": {
+          "actor_id": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "actor_id"
+        ],
+        "title": "RoomRemoveMemberInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "remove a non-owner person or agent from a room as its owner through rooms.remove_member",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id",
+          "/title"
+        ],
+        "words": [
+          "rooms",
+          "rename"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.rename",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.rename` input.",
+        "properties": {
+          "room_id": {
+            "type": "string"
+          },
+          "supersede_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "title"
+        ],
+        "title": "RoomRenameInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "rename a room as its owner",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id",
+          "/body"
+        ],
+        "words": [
+          "rooms",
+          "send"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.send",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.send` input: post a message to a room (works offline).",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "mentions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "metadata": true,
+          "reply_to_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "speech_to_agent": {
+            "default": false,
+            "type": "boolean"
+          },
+          "supersede_commit_id": {
+            "description": "Optional refused commit id superseded by this retry.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "body"
+        ],
+        "title": "RoomSendInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.send` answer.",
+        "properties": {
+          "commitId": {
+            "type": "string"
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "messageId": {
+            "type": "string"
+          },
+          "roomId": {
+            "type": "string"
+          },
+          "toActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roomId",
+          "messageId",
+          "commitId",
+          "toActors",
+          "delivery"
+        ],
+        "title": "RoomSendAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "send a message to a room as the person with CV/AD-10 addressees; works offline",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "set-presence"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.set_presence",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.set_presence` input.",
+        "properties": {
+          "present": {
+            "type": "boolean"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "present"
+        ],
+        "title": "RoomPresenceInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "publish or clear this device's live presence in a room",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "sessions",

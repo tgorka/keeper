@@ -116,6 +116,13 @@ export const VERSIONS_SIGN = {
   cloth: "green",
 } as const satisfies PlaceSign;
 
+export const ROOMS_SIGN = {
+  id: "rooms",
+  title: "Rooms",
+  icon: "mail",
+  cloth: "blue",
+} as const satisfies PlaceSign;
+
 const bare = (sign: PlaceSign): Omit<PlaceVm, "reading"> => ({
   ...sign,
   folders: [],

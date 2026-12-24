@@ -24,7 +24,7 @@ import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
-import { COMPANION_SIGN, laterFeed, PEOPLE_SIGN, PINNED_COMPANION_SIGN } from "./later";
+import { COMPANION_SIGN, laterFeed, PEOPLE_SIGN, PINNED_COMPANION_SIGN, ROOMS_SIGN } from "./later";
 import { MessagesPlace } from "./messages";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
@@ -64,10 +64,14 @@ export const LatePinnedCompanionPlace = laterFeed(
 const LatePeoplePlace = laterFeed(PEOPLE_SIGN, async () => ({
   default: (await import("./people")).PeoplePlace,
 }));
+const LateRoomsPlace = laterFeed(ROOMS_SIGN, async () => ({
+  default: (await import("./rooms")).RoomsPlace,
+}));
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
   ["messages", MessagesPlace],
+  ["rooms", LateRoomsPlace],
   ["companion", LateCompanionPlace],
   ["pinned-companion", LatePinnedCompanionPlace],
   ["people", LatePeoplePlace],
