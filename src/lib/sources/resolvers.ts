@@ -30,6 +30,7 @@ export const RESOLVERS: Readonly<Record<string, Resolver>> = {
       : COPY,
   git: copied,
   local_fs: copied,
+  program: copied,
   relational: copied,
   s3: copied,
   ssh_fs: copied,

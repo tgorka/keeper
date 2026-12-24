@@ -632,6 +632,7 @@ export const OUTSIDE: readonly { id: string; kind: string; title: string; addres
   { id: "s-local", kind: "local_fs", title: "Scans", address: "/srv/scans" },
   { id: "s-s3", kind: "s3", title: "Tide archive", address: "s3://tides/2026/" },
   { id: "s-sql", kind: "relational", title: "Berths", address: "postgresql://db.example/berths" },
+  { id: "s-program", kind: "program", title: "Tide notes", address: "obsidian://open?vault=tides" },
   { id: "s-pigeon", kind: "carrier_pigeon", title: "Loft", address: "loft/7" },
 ];
 export const OUTSIDE_FOLDER = "s-outside";

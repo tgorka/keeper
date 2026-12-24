@@ -16,7 +16,18 @@ function contractKinds(): string[] {
   const rust = readFileSync(join(process.cwd(), LOCATOR_RS), "utf8");
   const list = /pub const KINDS: \[&str; \d+\] = \[([^\]]+)\]/.exec(rust)?.[1];
   if (list === undefined) throw new Error(`${LOCATOR_RS} has no KINDS to read`);
-  return [...list.matchAll(/"([^"]+)"/g)].map(([, kind]) => kind);
+  // A kind stands in the list as its word, or as the constant that holds it.
+  const kinds = list.split(",").map((one) => one.trim());
+  return kinds
+    .filter((one) => one !== "")
+    .map((one) => {
+      const word = one.startsWith('"')
+        ? one.slice(1, -1)
+        : new RegExp(`pub const ${one}: &str = "([^"]+)";`).exec(rust)?.[1];
+      if (word === undefined)
+        throw new Error(`${LOCATOR_RS}: KINDS names ${one}, which has no word`);
+      return word;
+    });
 }
 
 const COPY = { how: "copy" };
@@ -60,7 +71,7 @@ describe("what opening does", () => {
 
   it("opens a drive's file in keeper, and copies what nothing here opens (E07-REQ-06)", () => {
     expect(openingOf("internal", "files:tgdrive/e")).toEqual({ how: "viewer" });
-    for (const kind of ["git", "s3", "relational", "ssh_fs", "local_fs"]) {
+    for (const kind of ["git", "s3", "relational", "ssh_fs", "local_fs", "program"]) {
       expect(openingOf(kind, "https://example.org"), kind).toEqual(COPY);
     }
     for (const kind of ["carrier_pigeon", "constructor", "__proto__", "", null, undefined]) {
