@@ -75,6 +75,7 @@ pub mod mirror;
 /// The module of keeper's runtime (story 123.7), behind the `module` feature.
 #[cfg(feature = "module")]
 pub mod module;
+mod moved;
 pub mod old_versions;
 pub mod organise;
 mod outside;
