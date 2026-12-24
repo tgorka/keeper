@@ -24,8 +24,8 @@ use crate::okf::{admits_source_kind, SOURCE_KIND};
 use crate::value::{typed_ref, RefType};
 use crate::vocabulary::{EntityType, Operation};
 use crate::walk::{Generated as WalkGenerated, GeneratedField};
-use crate::worker::EventFrame;
-use crate::Refusal;
+use crate::worker::{is_hex_digest, EventFrame};
+use crate::{sha256_hex, Refusal};
 
 pub use crate::file_ref::SUMMARY;
 
@@ -139,7 +139,7 @@ impl Marks {
 
 /// `okf:model`, the model id a generated text was written by.
 pub const MODEL_NAME: &str = "okf:model";
-/// `okf:source_content_id`, `{entry_id, revision}` of the document read.
+/// `okf:source_content_id`, what a generated text was made from ([`MadeFrom`]).
 pub const SOURCE_NAME: &str = "okf:source_content_id";
 /// A content's `generated_by` member (schema 18).
 pub const GENERATED_BY: &str = "generated_by";
@@ -153,6 +153,25 @@ pub struct SourceDoc {
     pub revision: String,
 }
 
+/// The folder a generated text was written for, from what its members say. A
+/// folder's own entry does not move when its members do, so it names no
+/// revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceFolder {
+    pub entry_id: String,
+    /// [`members_digest`] of the folder when the text was made.
+    pub members: String,
+}
+
+/// `okf:source_content_id`: one of its two shapes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MadeFrom {
+    Document(SourceDoc),
+    Folder(SourceFolder),
+}
+
 /// What a reader tells of one node's texts by the contract's one rule
 /// (*How a reader tells*). Every surface that shows a node asks
 /// [`read_node`]; none decides for itself.
@@ -162,14 +181,14 @@ pub struct Reading {
     /// The generated texts, strictly ascending (`description`, `summary`,
     /// `title`); empty when none is.
     pub fields: Vec<GeneratedField>,
-    /// `Some(true)` when the document's revision is known and is not the
-    /// one `okf:source_content_id` records; `None` when the document's
-    /// revision is not known here or the node records no source.
+    /// `Some(true)` when what the texts were made from is known now and is
+    /// not what `okf:source_content_id` records; `None` when it is not known
+    /// here or the node records no source of either shape.
     pub stale: Option<bool>,
     /// `okf:model` while any text is generated.
     pub model: Option<String>,
     /// `okf:source_content_id` while any text is generated.
-    pub source: Option<SourceDoc>,
+    pub source: Option<MadeFrom>,
     /// The content the node's summary reference names (owned by the node,
     /// under `okf:generator` [`GENERATOR`]), generated or not.
     pub summary_id: Option<String>,
@@ -214,14 +233,54 @@ pub fn revision_text(value: &Value) -> Option<String> {
     }
 }
 
-/// `okf:source_content_id` of the node image, when well formed.
+/// `okf:source_content_id` of the node image, when it has one of the two
+/// shapes: a `revision` or `members`, never neither or both.
+#[must_use]
+pub fn made_from(node: &Map<String, Value>) -> Option<MadeFrom> {
+    let value = properties(node)?.get(SOURCE_NAME)?.as_object()?;
+    let entry_id = value.get("entry_id")?.as_str()?.to_owned();
+    match (value.get("revision"), value.get("members")) {
+        (Some(revision), None) => Some(MadeFrom::Document(SourceDoc {
+            entry_id,
+            revision: revision_text(revision)?,
+        })),
+        (None, Some(members)) => Some(MadeFrom::Folder(SourceFolder {
+            entry_id,
+            members: members.as_str().filter(|m| is_hex_digest(m))?.to_owned(),
+        })),
+        _ => None,
+    }
+}
+
+/// The document the node image's texts were made from, when it was one.
 #[must_use]
 pub fn source_doc(node: &Map<String, Value>) -> Option<SourceDoc> {
-    let value = properties(node)?.get(SOURCE_NAME)?.as_object()?;
-    Some(SourceDoc {
-        entry_id: value.get("entry_id")?.as_str()?.to_owned(),
-        revision: revision_text(value.get("revision")?)?,
-    })
+    match made_from(node)? {
+        MadeFrom::Document(doc) => Some(doc),
+        MadeFrom::Folder(_) => None,
+    }
+}
+
+/// Whether the node image's texts were made from its members, so that
+/// [`read_node`] needs their digest.
+#[must_use]
+pub fn is_from_members(node: &Map<String, Value>) -> bool {
+    matches!(made_from(node), Some(MadeFrom::Folder(_)))
+}
+
+/// What a folder's members say, as `okf:source_content_id` records it: the
+/// SHA-256, in hex, of one line `<node id> <SHA-256 of its description in
+/// hex>\n` for each described member, by node id. `described` gives the id and
+/// the description of each active node an active `contains` edge of the folder
+/// leads to, once, in any order; one without a description is left out.
+#[must_use]
+pub fn members_digest<'a>(described: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut lines: Vec<String> = described
+        .into_iter()
+        .map(|(id, text)| format!("{id} {}\n", sha256_hex(text.as_bytes())))
+        .collect();
+    lines.sort_unstable();
+    sha256_hex(lines.concat().as_bytes())
 }
 
 /// The one rule of *How a reader tells*, over a node image.
@@ -229,13 +288,16 @@ pub fn source_doc(node: &Map<String, Value>) -> Option<SourceDoc> {
 /// - `summary`: the image of the content the node's `okf:summary` names
 ///   (looked up by the caller from [`summary_ref`]), or `None` when it is
 ///   not at hand; it counts only when its `owner_node_id` is the node.
-/// - `document_revision`: the current revision of the entry
+/// - `document_revision`: the current revision of the document
 ///   `okf:source_content_id` names, or `None` when not known here.
+/// - `members`: [`members_digest`] of the folder now, for a node
+///   [`is_from_members`], or `None` when not every member is known here.
 #[must_use]
 pub fn read_node(
     node: &Map<String, Value>,
     summary: Option<&Map<String, Value>>,
     document_revision: Option<&str>,
+    members: Option<&str>,
 ) -> Reading {
     let describe = is_describe(node);
     let node_id = node.get("id").and_then(Value::as_str);
@@ -272,10 +334,11 @@ pub fn read_node(
             ..Reading::default()
         };
     }
-    let source = source_doc(node);
-    let stale = match (&source, document_revision) {
-        (Some(source), Some(now)) => Some(source.revision != now),
-        _ => None,
+    let source = made_from(node);
+    let stale = match &source {
+        Some(MadeFrom::Document(doc)) => document_revision.map(|now| doc.revision != now),
+        Some(MadeFrom::Folder(folder)) => members.map(|now| folder.members != now),
+        None => None,
     };
     Reading {
         fields,

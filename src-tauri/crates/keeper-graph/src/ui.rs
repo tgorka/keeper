@@ -371,15 +371,21 @@ impl<'a> Graph<'a> {
     /// are here (a unit revoked since leaves none: the replica purges them).
     #[must_use]
     pub fn ready(&self) -> bool {
-        self.replica
-            .granted("kg_nodes", GRAPH_VARIABLE)
-            .is_ok_and(|granted| granted.iter().any(|d| d == self.domain))
+        self.whole()
             || self
                 .query(
                     "SELECT 1 AS one FROM kg_nodes WHERE graph = ?1 LIMIT 1",
                     &[json!(self.domain)],
                 )
                 .is_ok_and(|rows| !rows.is_empty())
+    }
+
+    /// Whether every graph row of the domain is here: its unit was granted and
+    /// its first pull is over. Some rows can be here before that.
+    pub(crate) fn whole(&self) -> bool {
+        self.replica
+            .granted("kg_nodes", GRAPH_VARIABLE)
+            .is_ok_and(|granted| granted.iter().any(|d| d == self.domain))
     }
 
     const NODE_COLUMNS: &'static str = "id, kind, title, description, description_source_id, \
@@ -1531,7 +1537,7 @@ pub(crate) fn node_vm(
     let Some(node) = find(graph, overlay, id)? else {
         return Ok(None);
     };
-    let reading = read_node(&node.image(), None, None);
+    let reading = read_node(&node.image(), None, None, None);
     let open = overlay.open_ops();
 
     // Properties: the accepted ones, with what waiting edits set or remove.

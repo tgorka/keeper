@@ -2402,9 +2402,63 @@ fn moved() -> Value {
     )
 }
 
+/// The most members of a folder one query of the projection answers.
+#[cfg(feature = "human-reads")]
+const MEMBERS: usize = crate::protocol::profile::MAX_ROWS;
+
+/// What the members of the folder `node` say now, from the projection at
+/// `graph_seq`, and that read's completeness. `None` when they cannot all be
+/// known: the folder is not active, they are more than one answer holds, or the
+/// query passed another of its limits.
+#[cfg(feature = "human-reads")]
+async fn projected_members(
+    reader: &HumanReader,
+    node: &Map<String, Value>,
+    graph_seq: u64,
+    freshness: Freshness,
+    cancel: &Cancellation,
+) -> Result<(Option<String>, Completeness), Value> {
+    // The projection's relations hold active nodes alone.
+    if node.get("lifecycle").and_then(Value::as_str) != Some("active") {
+        return Ok((None, Completeness::Current));
+    }
+    let source = format!(
+        "MATCH (f)-[:contains]->(m) WHERE f.id = $folder AND m.description IS NOT NULL \
+         RETURN m.id AS id, m.description AS description LIMIT {MEMBERS}"
+    );
+    let folder = json!({"folder": node.get("id")}).to_string();
+    let found = match reader
+        .query(&source, folder.as_bytes(), freshness, cancel)
+        .await
+    {
+        Ok(found) => found,
+        Err(QueryError::Limit) => return Ok((None, Completeness::Current)),
+        Err(error) => return Err(query_error(&error)),
+    };
+    if found.graph_seq != graph_seq {
+        return Err(moved());
+    }
+    if found.rows.len() >= MEMBERS {
+        return Ok((None, found.completeness));
+    }
+    let text = |row: &Map<String, Value>, key: &str| {
+        let value = row.get(key).and_then(Value::as_str);
+        value.unwrap_or_default().to_owned()
+    };
+    let said: std::collections::BTreeMap<String, String> = found
+        .rows
+        .iter()
+        .map(|row| (text(row, "id"), text(row, "description")))
+        .collect();
+    let said = said.iter().map(|(id, text)| (id.as_str(), text.as_str()));
+    let digest = crate::protocol::generated::members_digest(said);
+    Ok((Some(digest), found.completeness))
+}
+
 /// The one rule over `node`, a node image the projection answered at
 /// `graph_seq`, and the completeness of its inputs' reads ([`inspected`]):
-/// the document's current revision first, from `lookup`, then the summary
+/// the document's current revision first, from `lookup`, or what a folder's
+/// members say ([`projected_members`]), then the summary
 /// content from the same projection at the same position (for a node with
 /// a document and no summary, the node again), the composition's last
 /// delivery gate.
@@ -2417,11 +2471,20 @@ async fn projection_reading(
     lookup: DocumentLookup,
     cancel: &Cancellation,
 ) -> Result<(crate::marks::Reading, Completeness), Value> {
-    use crate::protocol::generated::{is_describe, read_node, source_doc, summary_ref};
+    use crate::protocol::generated::{
+        is_describe, is_from_members, read_node, source_doc, summary_ref,
+    };
     if !is_describe(node) {
-        return Ok((read_node(node, None, None), Completeness::Current));
+        return Ok((read_node(node, None, None, None), Completeness::Current));
     }
     let mut completeness = Completeness::Current;
+    let members = if is_from_members(node) {
+        let (members, part) = projected_members(reader, node, graph_seq, freshness, cancel).await?;
+        completeness = part;
+        members
+    } else {
+        None
+    };
     let doc = source_doc(node);
     let document = match &doc {
         None => Ok(None),
@@ -2472,7 +2535,12 @@ async fn projection_reading(
         }
     }
     Ok((
-        read_node(node, summary.as_ref(), document.as_deref()),
+        read_node(
+            node,
+            summary.as_ref(),
+            document.as_deref(),
+            members.as_deref(),
+        ),
         completeness,
     ))
 }
@@ -2655,7 +2723,7 @@ fn content_mark(content: &Map<String, Value>, owner: Option<&Map<String, Value>>
         (Some(node), Some(id)) => crate::marks::names_content(node, id),
         _ => false,
     };
-    let reading = owner.map(|node| read_node(node, Some(content), None));
+    let reading = owner.map(|node| read_node(node, Some(content), None, None));
     let summary = reading
         .as_ref()
         .is_some_and(|reading| reading.has(GeneratedField::Summary));
@@ -4149,6 +4217,140 @@ pub(crate) mod tests {
             .await
             .expect_err("unreached");
         assert_eq!(unreached.code, ErrorCode::Unavailable);
+    }
+
+    const MEMBER_A: &str = "01JM0000000000000000000071";
+    const MEMBER_B: &str = "01JM0000000000000000000072";
+
+    /// [`described`] as a folder, from what its members said (`members`).
+    fn described_folder(members: &str) -> Value {
+        let mut folder = described();
+        folder["kind"] = json!("Collection");
+        folder["properties"]["okf:source_content_id"] =
+            json!({"entry_id": ENTRY, "members": members});
+        folder
+    }
+
+    /// A row of the walk for `member`, which says `description`.
+    fn walked_member(edge: u32, member: &str, description: Option<&str>) -> Value {
+        json!({"edge": {"id": format!("01JM00000000000000000001{edge:02}"), "type": "contains",
+                        "direction": "out", "order_key": null},
+               "node": {"id": member, "kind": "Concept", "title": "Member",
+                        "description": description, "cut": false, "tags": [], "more": false,
+                        "okf:importance": null, "okf:type": null},
+               "repeat": false})
+    }
+
+    /// `graph.inspect` of `folder` through the typed reads, on a server whose
+    /// walk answers `pages` in turn and whose nodes beside it are `nodes`.
+    async fn inspect_folder(folder: Value, pages: Vec<Vec<Value>>, nodes: Vec<Value>) -> Reply {
+        use crate::protocol::walk::NEIGHBOURS;
+        use crate::protocol::wire::{GET_CONTENT, GET_NODE};
+        inspect_node(scripted(Box::new(
+            move |descriptor, params| match descriptor {
+                GET_NODE if params["id"] == json!(NODE) => Some(json!([folder.clone()])),
+                GET_NODE => Some(
+                    nodes
+                        .iter()
+                        .filter(|node| node["id"] == params["id"])
+                        .cloned()
+                        .collect(),
+                ),
+                GET_CONTENT => Some(json!([summary("1")])),
+                NEIGHBOURS => {
+                    assert_eq!(params["node"], json!(NODE));
+                    assert_eq!(params["direction"], json!("out"));
+                    assert_eq!(params["types"], json!(["contains"]));
+                    let at = params["after"]
+                        .as_str()
+                        .map_or(0, |after| after.parse::<usize>().expect("the cursor given"));
+                    let rows = pages.get(at)?;
+                    let next = (at + 1 < pages.len()).then(|| (at + 1).to_string());
+                    Some(json!([{"rows": rows, "after": next, "no_root": false}]))
+                }
+                other => panic!("{other} is not asked for a folder"),
+            },
+        )))
+        .await
+    }
+
+    /// D-84 over the typed reads: a folder's text is held against what its
+    /// members say on the server now, over every page of them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_reads_a_folder_by_what_its_members_say_on_the_server() {
+        use crate::protocol::generated::members_digest;
+        let a = || walked_member(1, MEMBER_A, Some("Plans."));
+        let b = |says| walked_member(2, MEMBER_B, says);
+        let then = members_digest([(MEMBER_B, "Notes."), (MEMBER_A, "Plans.")]);
+        let folder = || described_folder(&then);
+        for (pages, stale) in [
+            (vec![vec![a(), b(Some("Notes."))]], json!(false)),
+            (vec![vec![a()], vec![b(Some("Notes."))]], json!(false)),
+            (vec![vec![a()], vec![b(Some("More notes."))]], json!(true)),
+            (vec![vec![a(), b(None)]], json!(true)),
+            (vec![vec![]], json!(true)),
+            // More of them than one reading asks for.
+            (vec![vec![a()]; 6], Value::Null),
+        ] {
+            let answer = inspect_folder(folder(), pages.clone(), vec![])
+                .await
+                .expect("folder");
+            assert_eq!(answer["generated"]["stale"], stale, "{pages:?}");
+            assert_eq!(
+                answer["generated"]["source"],
+                json!({"entry_id": ENTRY, "members": then})
+            );
+        }
+        // An archived folder is walked by nobody: that is no folder without members.
+        let mut archived = described_folder(&members_digest([]));
+        archived["lifecycle"] = json!("archived");
+        let answer = inspect_folder(archived, vec![vec![]], vec![]).await;
+        assert_eq!(answer.expect("folder")["generated"]["stale"], Value::Null);
+        // Nor is one that was archived between its own read and the walk.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let gone = scripted(Box::new(move |descriptor, _| match descriptor {
+            crate::protocol::wire::GET_NODE => {
+                let first = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let folder = first.then(|| described_folder(&members_digest([])));
+                Some(folder.into_iter().collect())
+            }
+            crate::protocol::wire::GET_CONTENT => Some(json!([summary("1")])),
+            _ => Some(json!([{"rows": [], "after": null, "no_root": false}])),
+        }));
+        let answer = inspect_node(gone).await.expect("folder");
+        assert_eq!(answer["generated"]["stale"], Value::Null, "{answer}");
+        // A server not reached for them refuses the read, never guesses.
+        let unreached = inspect_folder(folder(), vec![], vec![])
+            .await
+            .expect_err("unreached");
+        assert_eq!(unreached.code, ErrorCode::Unavailable);
+    }
+
+    /// A row of the walk shows at most 512 bytes of a description, and no
+    /// words at all of what lies in the inbox: the first is read whole from its
+    /// node, and with the second nothing is known.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inspect_never_takes_a_cut_or_withheld_description_for_the_whole() {
+        use crate::protocol::generated::members_digest;
+        let long = "ż".repeat(300);
+        let folder = || described_folder(&members_digest([(MEMBER_A, long.as_str())]));
+        let mut cut = walked_member(1, MEMBER_A, Some(&"ż".repeat(256)));
+        cut["node"]["cut"] = json!(true);
+        let mut whole = node(MEMBER_A, "active");
+        whole["description"] = json!(long);
+        let answer = inspect_folder(folder(), vec![vec![cut.clone()]], vec![whole])
+            .await
+            .expect("folder");
+        assert_eq!(answer["generated"]["stale"], json!(false), "{answer}");
+        let mut silent = walked_member(2, MEMBER_B, None);
+        silent["node"]["title"] = json!("outside content");
+        let gone = vec![vec![cut]];
+        for pages in [gone, vec![vec![silent]]] {
+            let answer = inspect_folder(folder(), pages, vec![])
+                .await
+                .expect("folder");
+            assert_eq!(answer["generated"]["stale"], Value::Null, "{answer}");
+        }
     }
 
     /// Review R1 on the typed path: a document read the server refuses

@@ -43,6 +43,8 @@ pub mod admission;
 pub mod cypher;
 #[cfg(feature = "module")]
 pub mod find;
+#[cfg(feature = "module")]
+mod folder;
 #[cfg(all(
     test,
     feature = "module",

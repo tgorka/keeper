@@ -3767,3 +3767,40 @@ with one is no longer refused by keeper itself but by the server, which knows no
   new one; folding the case of a scheme, which would make the text that was checked another than the one
   that is opened; and skipping an entry whose `program_locators` is no `true` or `false`, as one of an unknown `kind` is.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-84 — A folder's text is held against what its members say
+
+graph-modules E02 S11: `okf.describe` writes a folder's sentence from its members (story 2.2 of keeper-hq), and a
+folder's own entry does not move when they do. So its `okf:source_content_id` is `{entry_id, members}` and names no
+revision: `members` is a digest of the members' descriptions (`syncular/README.md`, *What it was made from*). keeper
+makes the same digest now and says stale or current by it. An older source with a `revision` reads as before.
+
+- **One rule, and each reader brings the digest** (`generated::read_node`, `members_digest`). The map, `graph.level` and
+  the inspector take it from this device's rows, `graph.inspect` from the projection at the position of the node it
+  read, or from the server's walk where no worker is admitted.
+- **Not known is an answer of its own.** It is given for a source with neither shape or with both, and wherever not every
+  member is at hand:
+
+  | reader | not known when |
+  | --- | --- |
+  | this device's rows | the graph's first pull is not over, or a member's node is not here |
+  | the projection | the folder is archived, or the query passes a limit: 1,000 described members, its size or its time |
+  | the server's walk | the folder is archived, has more than 1,000 members, or has one whose words the walk withholds |
+
+  A walk cuts a description at 512 bytes, so a cut one is read whole from its node, for 32 members at most. The pages of
+  a folder with more than 200 members are not of one moment: one that is put in another order meanwhile can be missed,
+  and the text reads as stale until it is read again.
+- **The server reads a source with both shapes by its `revision`** (`sourceDoc`, story 2.2 of keeper-hq), against this rule.
+  Nothing writes such a source. `sources[]` of the vectors shows the difference; the server still has to follow.
+- **An open map follows it.** `graph.watch` names a folder when its digest changes, though no row of the folder did, and
+  when the first pull is over. A member's new title is no tick of its folder.
+- **A folder without an overview owns an empty one.** A description is marked by its summary's content alone, so the
+  server writes that content with no text. keeper shows no overview then, as it did for a blank one before.
+- **A walk's row cannot say "not known"**: its `stale` is `true` or `false`, and `false` stands for both. The row is
+  strict, and an older keeper would refuse a third value with the whole page. The contract now says so.
+- **The profile stands as it was.** The meaning of `okf:source_content_id` in `okf-profile.json` still speaks of a document
+  alone: it is part of the definitions a domain's graph holds and their digest is pinned, so a word there would be
+  a new version of the profile.
+- **Refused:** a revision of the folder that counts its members' changes, which would be a write for every sentence; asking
+  the server for the digest, which the map cannot do offline; and calling a text current when a member is missing.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
