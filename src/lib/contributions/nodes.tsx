@@ -25,6 +25,7 @@ import {
   laterCreate,
   laterFeed,
   laterSettings,
+  TOKENS_SIGN,
 } from "@/lib/places/later";
 import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
 import { NotificationsPlace } from "@/lib/places/notifications";
@@ -85,6 +86,9 @@ const LateJobsPlace = laterFeed<NodeSlotProps>(JOBS_SIGN, async () => ({
 const LateDevicesPlace = laterFeed<NodeSlotProps>(DEVICES_SIGN, async () => ({
   default: (await import("@/lib/places/devices")).DevicesPlace,
 }));
+const LateTokensPlace = laterFeed<NodeSlotProps>(TOKENS_SIGN, async () => ({
+  default: (await import("@/lib/places/tokens")).TokensPlace,
+}));
 
 /** What was seen is kept with the pins: the one feed that writes there. */
 const KeptNotificationsPlace = ({ at }: NodeSlotProps) => (
@@ -106,6 +110,7 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     "activity.view": LateActivityPlace,
     "sync.view": SyncPlace,
     "devices.view": LateDevicesPlace,
+    "tokens.view": LateTokensPlace,
     "jobs.view": LateJobsPlace,
     "notifications.view": KeptNotificationsPlace,
   },

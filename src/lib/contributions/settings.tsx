@@ -17,7 +17,7 @@
  * `src/test/contribution-bindings.test.ts` fails on a section the registry
  * names that this table does not bind, and on a binding no section names.
  */
-import { type ReactNode, useEffect } from "react";
+import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import { AlwaysAllowedSection } from "@/components/agents/always-allowed-section";
 import { CompanionSection } from "@/components/companion/companion-section";
 import { CaptureSettingsSection } from "@/components/notes/capture-settings";
@@ -65,6 +65,17 @@ import {
   STORE_POSTURE_NOTE,
   VOICE_NOTE,
 } from "@/lib/settings-device-notes";
+
+/** Code of its own: the form is long, and few open it. */
+const ConnectionsSection = lazy(() =>
+  import("@/components/settings/connections-section").then(
+    (module) => ({ default: module.ConnectionsSection }),
+    (raw: unknown) => {
+      logFailure("settings.connections.load")(raw);
+      return { default: () => <p className="text-sm">The connections could not be loaded.</p> };
+    },
+  ),
+);
 
 /** What every section of one Settings body shares. */
 export interface SettingsScope {
@@ -142,6 +153,14 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
     staysHere: [ENDPOINT_KEY_NOTE],
   },
   sync: { render: ({ open }) => <SyncSection open={open} /> },
+  // What a drive follows outside keeper (D-88).
+  connections: {
+    render: ({ open }) => (
+      <Suspense fallback={null}>
+        <ConnectionsSection open={open} />
+      </Suspense>
+    ),
+  },
   jobs: { render: ({ open }) => <JobsSection open={open} /> },
   recording: {
     render: ({ open }) => <RecordingSection open={open} />,

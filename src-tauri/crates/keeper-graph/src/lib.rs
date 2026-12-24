@@ -101,6 +101,8 @@ pub mod watch;
 pub mod wire_host;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
 pub mod wire_list;
+#[cfg(feature = "module")]
+mod writer;
 
 /// Whether this target runs graph queries at all (Linux and macOS
 /// desktops). Elsewhere a query is unsupported.

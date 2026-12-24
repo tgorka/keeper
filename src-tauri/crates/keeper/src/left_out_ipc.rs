@@ -70,9 +70,10 @@ pub(crate) async fn rules(domain: String) -> Option<NoteRules> {
     rules.await.ok()?
 }
 
-/// Daemon mode: keeperd's answer.
+/// Daemon mode: keeperd's answer to a call that is in no catalogue; the
+/// connections' are asked the same way.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod pair {
+pub(crate) mod pair {
     use keeper_core::vm::IpcError;
     use serde_json::{json, Value};
 
@@ -81,7 +82,7 @@ mod pair {
     use crate::hq_ipc::Relayed;
     use crate::relay;
 
-    pub(super) async fn ask<T>(command: &str, args: Value) -> Result<Relayed<T>, IpcError> {
+    pub(crate) async fn ask<T>(command: &str, args: Value) -> Result<Relayed<T>, IpcError> {
         match person_call("window.call", json!({"command": command, "args": args})).await {
             Ok(answer) => relay::called(answer)?
                 .map(Relayed::Pair)

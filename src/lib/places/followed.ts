@@ -1,0 +1,43 @@
+/**
+ * What the drives follow outside keeper, for the Sync stone (D-88): said by `sync-connections.ts`, whose
+ * code comes once the map has drawn, and put under the drives by `sync.tsx`. This much is in the map's
+ * own chunk.
+ */
+import { createStore } from "zustand/vanilla";
+import type { PlaceReading, PlaceRow } from "@/components/graph-journey/places/contract";
+import { laterCode } from "./later";
+
+/** What the connections of some drives add to the stone. */
+export interface Followed {
+  rows: PlaceRow[];
+  /** What one of them has to say on the flag; `null` when each only waits for its next run. */
+  reading: PlaceReading | null;
+  note: string | null;
+}
+
+/** By the drives it is asked of; `null`: of all. */
+export type FollowedOf = (domains: readonly string[] | null) => Followed;
+
+export const followedStore = createStore<{ of: FollowedOf | null }>(() => ({ of: null }));
+
+export const giveFollowed = (of: FollowedOf | null): void => followedStore.setState({ of });
+
+const NOT_LOADED: FollowedOf = () => ({
+  rows: [],
+  reading: null,
+  note: "What the drives follow outside keeper could not be loaded.",
+});
+
+/** Renders nothing: it says what the drives follow for as long as it is mounted. */
+export const LateConnections = laterCode(
+  "sync.connections",
+  async () => ({ default: (await import("./sync-connections")).SyncConnections }),
+  (now) => giveFollowed(now === "failed" ? NOT_LOADED : null),
+);
+
+/** The flag says what needs a person first, wherever it comes from, then what runs. */
+export const readingWith = (drives: PlaceReading, followed: Followed | null): PlaceReading => {
+  const theirs = followed?.reading ?? null;
+  if (theirs === null || drives.tone === "warn") return drives;
+  return theirs.tone === "warn" || drives.tone === "quiet" ? theirs : drives;
+};

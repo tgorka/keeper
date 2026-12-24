@@ -1973,6 +1973,190 @@ async fn a_node_says_what_kind_of_thing_outside_keeper_it_stands_for() {
     assert!(vm.parent_lock.is_some());
 }
 
+/// Who wrote an address outside keeper (graph-modules 7.2, D-89): the person
+/// only where every event that gave the node this address was theirs, by their
+/// own hand; else whoever else gave it, before or after; and nobody where the
+/// history does not say. Nothing is said of a drive's own file.
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_says_who_wrote_the_address_it_stands_for() {
+    use keeper_graph_api::GraphWriter::{Agent, Me, Person, Tool};
+
+    let direct = json!({"basis": "direct"});
+    let proposed = |by: &str| json!({"basis": "proposal", "proposer_actor": by});
+    let held = |address: &str, kind: &str| {
+        json!({"$locator": {"kind": kind, "management": "external", "locator": address,
+            "selector": null, "version": null, "format": null}})
+    };
+    let tides = "s3://tides/2026/";
+    let old = "s3://tides/2025/";
+    let me = |after| ("ana", "human", direct.clone(), after);
+    // Each event as its actor, its origin, its basis and the address after it.
+    let cases = [
+        ("mine", vec![me(tides)], Some(Me)),
+        (
+            "another's",
+            vec![("them", "human", direct.clone(), tides)],
+            Some(Person),
+        ),
+        (
+            "an agent's",
+            vec![("robin", "agent", json!({"basis": "grant"}), tides)],
+            Some(Agent),
+        ),
+        (
+            "a tool's, whose event says agent",
+            vec![("crane", "agent", json!({"basis": "grant"}), tides)],
+            Some(Tool),
+        ),
+        (
+            "an agent's, approved by me",
+            vec![("ana", "human", proposed("robin"), tides)],
+            Some(Agent),
+        ),
+        (
+            "a program's of mine, approved by me",
+            vec![("ana", "human", proposed("ana"), tides)],
+            Some(Tool),
+        ),
+        (
+            "an agent's, put back by me",
+            vec![
+                ("robin", "agent", json!({"basis": "grant"}), tides),
+                me(old),
+                me(tides),
+            ],
+            Some(Agent),
+        ),
+        (
+            "mine, put back by an agent",
+            vec![
+                me(tides),
+                me(old),
+                ("robin", "agent", json!({"basis": "grant"}), tides),
+            ],
+            Some(Agent),
+        ),
+        (
+            "mine, over an agent's other address",
+            vec![
+                ("robin", "agent", json!({"basis": "grant"}), old),
+                me(tides),
+            ],
+            Some(Me),
+        ),
+        ("no event of it here", vec![], None),
+        (
+            "mine, and one whose event is not here yet",
+            vec![me(tides), me(old), ("", "", Value::Null, tides)],
+            None,
+        ),
+        (
+            "an event that does not say on what basis",
+            vec![("ana", "human", Value::Null, tides)],
+            None,
+        ),
+        (
+            "a proposal of somebody the directory does not know",
+            vec![("ana", "human", proposed("gone"), tides)],
+            None,
+        ),
+    ];
+    let w = world_with(|s| {
+        for (actor, kind) in [
+            ("ana", "person"),
+            ("them", "person"),
+            ("robin", "agent"),
+            ("crane", "tool"),
+        ] {
+            s.ops.push(upsert(
+                "actors",
+                json!({"id": actor, "kind": kind, "display_name": actor, "family": null,
+                    "dir": DB, "created_at_ms": 1, "author_actor": "server",
+                    "author_client": "server"}),
+            ));
+        }
+        for (at, (title, events, _)) in cases.iter().enumerate() {
+            let node = 730 + u32::try_from(at).expect("few");
+            s.member(TRAVEL, node, "Resource", title, held(tides, "s3"), None);
+            let mut before = Value::Null;
+            for (nth, (actor, origin, basis, address)) in events.iter().enumerate() {
+                let event = node * 100 + u32::try_from(nth).expect("few");
+                let after = json!({"id": id(node), "properties": held(address, "s3")});
+                if !actor.is_empty() {
+                    s.ops.push(upsert(
+                        "kg_events",
+                        // Ten comes after nine, though not as a text.
+                        json!({"id": id(event), "graph": DB, "graph_seq": (event + 9).to_string(),
+                            "descriptor": "graph.apply", "request_id": id(event),
+                            "request_digest": "d", "actor_id": actor, "client_id": "c",
+                            "origin_class": origin, "origin_actor": null, "origin_chain": null,
+                            "context_id": null,
+                            "approval_basis": (!basis.is_null()).then(|| basis.to_string()),
+                            "reverses_event_id": null, "event_time_ms": null, "recorded_at_ms": 1,
+                            "op_count": 1, "delta_digest": "d", "author_actor": "server",
+                            "author_client": "server"}),
+                    ));
+                }
+                s.ops.push(upsert(
+                    "kg_event_ops",
+                    json!({"id": format!("{}/0", id(event)), "graph": DB, "event_id": id(event),
+                        "ordinal": 0, "entity_type": "node", "entity_id": id(node),
+                        "operation": if nth == 0 { "create" } else { "update" },
+                        "before_revision": null, "after_revision": "1",
+                        "before_value": (!before.is_null()).then(|| before.to_string()),
+                        "after_value": after.to_string(), "author_actor": "server",
+                        "author_client": "server"}),
+                ));
+                before = after;
+            }
+        }
+        let file = held("files:tgdrive/01JF0000000000000000005000", "internal");
+        s.member(TRAVEL, 760, "Resource", "Harbor note", file, None);
+    });
+    let read = async |n: u32| -> GraphViewNodeVm {
+        serde_json::from_value(w.view(&id(n)).await.expect("a node")).expect("shape")
+    };
+    for (at, (title, _, by)) in cases.iter().enumerate() {
+        let vm = read(730 + u32::try_from(at).expect("few")).await;
+        assert_eq!(vm.locator.expect("a locator").written_by, *by, "{title}");
+    }
+    let file = w.view(&id(760)).await.expect("a node");
+    assert_eq!(file["locator"].get("written_by"), None);
+}
+
+/// A source with a sign-in of its own says so, and what that is kept under is
+/// in no part of the answer (graph-modules 7.2, E07-REQ-12).
+#[tokio::test(flavor = "current_thread")]
+async fn a_node_says_that_its_source_needs_a_sign_in_and_never_which() {
+    let w = world_with(|s| {
+        for (n, credential) in [(770, Some("harbor-bucket-key")), (771, None)] {
+            let mut named = json!({"kind": "s3", "management": "external",
+                "locator": "s3://tides/2026/", "selector": null, "version": null, "format": null});
+            if let Some(credential) = credential {
+                named["credential_ref"] = json!(credential);
+            }
+            let title = format!("Tides {n}");
+            s.member(
+                TRAVEL,
+                n,
+                "Resource",
+                &title,
+                json!({"$locator": named}),
+                None,
+            );
+        }
+    });
+    let told = w.view(&id(770)).await.expect("a node");
+    assert_eq!(told["locator"]["needs_sign_in"], true);
+    assert!(!told.to_string().contains("harbor-bucket-key"), "{told}");
+    let property = &told["properties"][0];
+    assert_eq!(property["key"], "$locator");
+    assert_eq!(property["value"]["credential_ref"], true);
+    let plain = w.view(&id(771)).await.expect("a node");
+    assert_eq!(plain["locator"].get("needs_sign_in"), None);
+    assert_eq!(plain["properties"][0]["value"].get("credential_ref"), None);
+}
+
 /// LOW 6, LOW 7: an archived or merged node is never a focus, a selected
 /// row or a bank member, and is counted nowhere; its inspector edits
 /// nothing; another domain's rows never appear.

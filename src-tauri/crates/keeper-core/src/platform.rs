@@ -13,6 +13,7 @@
 //! that sits in front of the real one.
 
 pub mod desktop;
+pub mod open_source;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

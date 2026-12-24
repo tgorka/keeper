@@ -320,6 +320,30 @@ impl World {
         }
     }
 
+    /// The person's memberships in `database`, and every page of a
+    /// conversation the `Hq` follows there, as a server round leaves them.
+    pub async fn conversations_pulled(&self, database: &str, sessions: &[&str]) {
+        let source = self.source(database);
+        let member = Unit::of("member", ANA);
+        source.replica.subscribe(member).expect("the memberships");
+        let pages = keeper_ports::WindowBase::along("page");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let followed = |id: &&str| {
+            let units = source.replica.window_state(&pages).expect("window").units;
+            units.iter().any(|page| page.starts_with(&format!("{id}/")))
+        };
+        while !sessions.iter().all(followed) {
+            assert!(tokio::time::Instant::now() < deadline, "not followed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let server = ServerUrl::parse(SERVER).expect("url").expect("some");
+        let path = keeper_core::hq::databases::replica(self.dir.path(), &server, database, ANA);
+        let set =
+            "UPDATE _syncular_units SET status = 'active', cursor = 0, bootstrap_state = NULL";
+        let file = rusqlite::Connection::open(path).expect("db");
+        file.execute(set, []).expect("pulled");
+    }
+
     /// Session `session`'s window in `database`, subscribed and complete,
     /// as a server round leaves it: its rows (`session_settings` among them)
     /// read as arrived. Offline fixture only, as keeper-core's settings tests

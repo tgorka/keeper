@@ -1001,6 +1001,20 @@ pub const KEYS: &[KeySpec] = &[
         summary: "Whether a session's spaces arrive folded; a space folded or unfolded by hand keeps that answer.",
         example: "true",
     },
+    // ---- sources ---------------------------------------------------------
+    KeySpec {
+        key: "sources.allowed_schemes",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "which addresses keeper hands to a program without asking is allowed on this device, by you, one kind of address at a time; no file can allow one",
+        ),
+        shape: Shape::Json,
+        default: "[]",
+        summary: "The schemes of the addresses you wrote yourself that keeper hands on from the map without asking, as `[\"s3\"]`; `file` is a path shown in the file manager. An address somebody else, an agent or a program wrote is asked about every time. Empty: keeper always asks.",
+        example: "",
+    },
     // ---- sync ------------------------------------------------------------
     KeySpec {
         key: "sync.git_path",
@@ -1792,6 +1806,32 @@ mod tests {
         }
         assert_eq!(spec("a2ui.sync_target").expect("key").shape, Shape::Json);
         assert_eq!(spec("a2ui.sync_actions").expect("key").default, "0");
+    }
+
+    /// graph-modules E07 S2 (INV-1): what may leave keeper without a question is
+    /// allowed on this device alone. No file may set it, and the contract gives
+    /// it to no other device: a list of `this_device` would be in the account's
+    /// repository, and a new device could take it over.
+    #[test]
+    fn what_may_leave_without_a_question_stays_on_this_device() {
+        let key = "sources.allowed_schemes";
+        let spec = spec(key).expect(key);
+        assert_eq!(spec.default, "[]", "a second device begins with none");
+        assert!(layer_may_set(key, true).is_err());
+        assert!(layer_may_set(key, false).is_err());
+        let contract = crate::travel::Travel::contract();
+        let entry = contract.entry(key).expect("in the contract");
+        assert_eq!(entry.class, TravelClass::Never);
+        assert_eq!(entry.settable, crate::travel::Settable::Never);
+        // The agents server keeps no record of it, for this device or for all.
+        use crate::record::{classify, Device};
+        for device in [Device::Person, Device::Device("other".to_owned())] {
+            for kept in [key.to_owned(), format!("pin.{key}")] {
+                assert!(classify(&contract, &device, &kept).is_err(), "{kept}");
+            }
+        }
+        let refused = classify(&contract, &Device::Person, key);
+        assert_eq!(refused, Err(crate::refusal::Refusal::NeverLeaves));
     }
 
     #[test]

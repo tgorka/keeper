@@ -1,7 +1,8 @@
 //! The sessions module's catalogue (story 123.8; DR-14): three reads and the
 //! one write, `sessions.send` (MA/OQ-8); then socket rung B: more reads of
 //! the Agents window and the writes the owner ruled (rename, archive,
-//! settings, new), and the `agents` and `hq` modules' catalogues. The
+//! settings, new), and the `agents` and `hq` modules' catalogues; and what the
+//! agents' answers used, `sessions.usage` (D-87). The
 //! handlers are keeper-core adapter's, over the `Hq` the app holds.
 
 use keeper_runtime_api::{
@@ -14,7 +15,7 @@ use crate::{
     DrivesAnswer, FollowEvent, FollowInput, GrantsAnswer, ListAnswer, ListInput, MembersAnswer,
     MentionAnswer, MentionInput, NewAnswer, NewInput, ReadAnswer, ReadInput, RenameInput,
     RevokeAnswer, RevokeInput, SendAnswer, SendInput, SessionInput, SettingsAnswer, SettingsInput,
-    StatusAnswer,
+    StatusAnswer, UsageAnswer, UsageInput,
 };
 
 fn schema<T: schemars::JsonSchema>() -> Schema {
@@ -282,6 +283,18 @@ pub static OPERATIONS: &[OperationSpec] = &[
         CliHint {
             words: &["sessions", "new"],
             positional: &["/agent", "/body"],
+        },
+    ),
+    domain_op(
+        "sessions.usage",
+        (Kind::Query, Effect::Read),
+        "the tokens recorded with the answers of the domain's agents, by agent and model, for today \
+         and for 1 to 31 days, from the conversations this device holds, with how many answers \
+         recorded none; T3 Code's are not among them",
+        (schema::<UsageInput>, schema::<UsageAnswer>),
+        CliHint {
+            words: &["sessions", "usage"],
+            positional: &["/days"],
         },
     ),
 ];

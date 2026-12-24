@@ -128,6 +128,8 @@ pub enum SettingsSectionId {
     ModelProviders,
     /// Sync settings section.
     Sync,
+    /// What each drive follows outside keeper (D-88).
+    Connections,
     /// Jobs settings section.
     Jobs,
     /// Recording settings section.
@@ -150,7 +152,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Account,
         Self::DeviceName,
         Self::Encryption,
@@ -171,6 +173,7 @@ impl SettingsSectionId {
         Self::Search,
         Self::ModelProviders,
         Self::Sync,
+        Self::Connections,
         Self::Jobs,
         Self::Recording,
         Self::Transcription,
@@ -206,6 +209,7 @@ impl SettingsSectionId {
             Self::Search => "search",
             Self::ModelProviders => "model-providers",
             Self::Sync => "sync",
+            Self::Connections => "connections",
             Self::Jobs => "jobs",
             Self::Recording => "recording",
             Self::Transcription => "transcription",
@@ -363,7 +367,7 @@ pub const RECORDINGS_OPEN_FILL: &str = "recordings.open";
 
 /// Fill: what runs in the person's drives, and what each module below the node
 /// of `activity` says in one line (D-82); its component id is its own id, as
-/// is that of each of the seven after it.
+/// is that of each of the eight after it.
 pub const ACTIVITY_VIEW_FILL: &str = "activity.view";
 
 /// Fill: how each drive stands with its server, on a node of `sync`.
@@ -377,6 +381,10 @@ pub const DEVICES_VIEW_FILL: &str = "devices.view";
 
 /// Fill: this device's name.
 pub const DEVICES_SETTINGS_FILL: &str = "devices.settings";
+
+/// Fill: the tokens agents' answers recorded, on a node of `tokens` in the
+/// person's own drive (graph-modules E05 S4, D-87).
+pub const TOKENS_VIEW_FILL: &str = "tokens.view";
 
 /// Fill: the jobs that run, wait or failed, on a node of `jobs`. Their section
 /// of Settings is a press away, so they have no settings of their own.
@@ -609,7 +617,11 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         SettingsCategoryDecl {
             id: SettingsCategoryId::Sync.id(),
             title: "Sync & drives",
-            sections: &[SettingsSectionId::Sync.id(), SettingsSectionId::Jobs.id()],
+            sections: &[
+                SettingsSectionId::Sync.id(),
+                SettingsSectionId::Connections.id(),
+                SettingsSectionId::Jobs.id(),
+            ],
         },
         SettingsCategoryDecl {
             id: SettingsCategoryId::Recording.id(),
@@ -766,6 +778,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
+            id: SettingsSectionId::Connections.id(),
+            category: SettingsCategoryId::Sync.id(),
+            component: SettingsSectionId::Connections.id(),
+            condition: Condition::ALWAYS,
+        },
+        SettingsSectionContribution {
             id: SettingsSectionId::Jobs.id(),
             category: SettingsCategoryId::Sync.id(),
             component: SettingsSectionId::Jobs.id(),
@@ -858,6 +876,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 ACTIVITY_VIEW_FILL,
                 SYNC_VIEW_FILL,
                 DEVICES_VIEW_FILL,
+                TOKENS_VIEW_FILL,
                 JOBS_VIEW_FILL,
                 NOTIFICATIONS_VIEW_FILL,
             ],
@@ -964,6 +983,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
         SlotFill {
+            id: TOKENS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: TOKENS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
             id: JOBS_VIEW_FILL,
             slot: NODE_VIEW_SLOT,
             component: JOBS_VIEW_FILL,
@@ -1065,16 +1090,16 @@ mod tests {
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 29);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
+        assert_eq!(SettingsSectionId::ALL.len(), 30);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 30);
         assert_eq!(PanelKind::ALL.len(), 3);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
         // the settings of recordings, how one opens, and the address of what is outside keeper; and what keeper
-        // does: five views, three settings.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 17);
+        // does: six views, three settings.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 18);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

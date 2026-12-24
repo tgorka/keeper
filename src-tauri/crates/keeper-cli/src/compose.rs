@@ -7,10 +7,11 @@
 use std::sync::Arc;
 
 use keeper_accounts::module::{AccountsConfig, AccountsModule};
+use keeper_accounts_api::DomainKind;
 use keeper_app_api::DomainVm;
 use keeper_files::module::{FilesBinding, FilesModule};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
-use keeper_graph_api::live::Live;
+use keeper_graph_api::live::{Live, LivePart, LiveReads, LiveSaid};
 use keeper_graph_api::SearchIndex;
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_ports::Source;
@@ -37,6 +38,20 @@ struct Followed {
     organisation: Option<Source>,
 }
 
+/// The tokens of the person's own domain (D-87), by the view kept under this state:
+/// this binary follows no conversation, so it knows none of them, and says so.
+struct Tokens(std::path::PathBuf);
+
+impl LiveReads for Tokens {
+    fn stands_in(&self, server: &str, domain: &str) -> bool {
+        crate::home::kind_of(&self.0, server, domain) == Some(DomainKind::Personal)
+    }
+
+    fn now(&self, _: &str, _: &str) -> Result<LiveSaid, String> {
+        Err("this program does not follow the conversations with agents".to_owned())
+    }
+}
+
 /// The modules this binary lists, in order. The accounts module reads the
 /// view kept under the graph's state for `server`; the jobs and files
 /// modules act on the domains `jobs` and `files` opened (story 123.7);
@@ -59,8 +74,13 @@ fn modules(
     beside.extend(followed.organisation);
     let organisation = crate::home::organisation(&config.state, server, beside);
     let jobs = JobsModule::new(jobs);
+    let tokens = LivePart {
+        module: "tokens",
+        title: "Tokens",
+        reads: Arc::new(Tokens(config.state.clone())),
+    };
     let live = Live {
-        activity: vec![keeper_files::live::part(followed.sync), jobs.live()],
+        activity: vec![keeper_files::live::part(followed.sync), tokens, jobs.live()],
         settings: parts(server.unwrap_or_default(), sources, organisation),
     };
     let accounts = AccountsConfig {
@@ -326,6 +346,26 @@ mod tests {
         let mut text = serde_json::to_string_pretty(&document).expect("json");
         text.push('\n');
         text
+    }
+
+    /// D-87, INV-1: of tokens this binary knows nothing, and it says so of the
+    /// person's own domain alone.
+    #[test]
+    fn tokens_are_not_known_here_and_named_in_no_group_s_domain() {
+        use crate::home::tests::{keep, URL};
+        let state = tempfile::tempdir().expect("a state");
+        let kinds = [
+            ("alpha", "Alpha", DomainKind::Personal),
+            ("beta", "Beta", DomainKind::Group),
+            ("home", "Home", DomainKind::General),
+        ];
+        let tokens = Tokens(state.path().to_path_buf());
+        let own = || ["alpha", "beta", "home", "gone"].map(|domain| tokens.stands_in(URL, domain));
+        assert_eq!(own(), [false; 4], "no list was kept yet");
+        keep(state.path(), &kinds);
+        assert_eq!(own(), [true, false, false, false]);
+        let said = tokens.now(URL, "alpha").expect_err("not known");
+        assert!(said.contains("does not follow the conversations"), "{said}");
     }
 
     /// Each composition root builds its real list under its targets' cfgs

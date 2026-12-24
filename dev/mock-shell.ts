@@ -191,6 +191,7 @@ import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
 import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
+import { connectionsMockHandlers } from "./connections-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import { leftOutMockHandlers } from "./left-out-fixture";
@@ -245,6 +246,8 @@ import {
 import { inboxCall, shapeInbox } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
+import { sourcesFake } from "./sources-fake";
+import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
@@ -10403,6 +10406,11 @@ const lateDrive = new URLSearchParams(window.location.search).get("late");
 const LATE_MS = 30_000;
 const failingDrive = new URLSearchParams(window.location.search).get("fails");
 const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
+/** `?here=none`: no path is on this computer; `?programs=none`: it has no program for any address. */
+const mockSources = sourcesFake({
+  here: () => new URLSearchParams(window.location.search).get("here") !== "none",
+  programs: new URLSearchParams(window.location.search).get("programs") === "none" ? [] : undefined,
+});
 const riverFake = riverTransport({
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
@@ -10522,6 +10530,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
+    const tokens = tokensCall(operation, payload.input);
+    if (tokens !== undefined) return tokens;
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
@@ -10605,6 +10615,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     mockWindowOpened(link, String(payload.title ?? ""), payload.mode === "file");
     return "opened";
   },
+  // Nothing leaves the browser rig: it says what keeper would have handed on (D-89).
+  source_open: ({ node, agreed }) => mockSources.open({ node: String(node) }, agreed as never),
+  source_ask_again: ({ scheme }) => mockSources.askAgain(String(scheme)),
   // The tab is the window: nothing holds its close, and it closes when a script opened it.
   journey_hold_close: () => null,
   journey_close: () => {
@@ -10756,6 +10769,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...placesMockHandlers(),
   ...leftOutMockHandlers,
   ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
+  ...connectionsMockHandlers,
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,

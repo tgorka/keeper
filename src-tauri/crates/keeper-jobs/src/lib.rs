@@ -35,8 +35,8 @@ pub mod vm;
 pub mod worker;
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
 use keeper_accounts_api::discovery::Discovery;
 use keeper_jobs_api::command::{check, Descriptor, JobInput};
@@ -176,18 +176,43 @@ pub struct JobDetail {
 pub struct Jobs {
     source: Source,
     queue: Queue,
-    /// Serializes this handle's reads and writes of the queue's file.
-    lock: Mutex<()>,
+    locks: Arc<Locks>,
+}
+
+/// The locks of one queue, whichever handles of this process have it open
+/// ([`locks_of`]).
+#[derive(Default)]
+struct Locks {
+    /// Held around each read and write of the file, never while something is sent.
+    file: Mutex<()>,
+    /// Held while the queue is sent, so that no command goes out twice at a time.
+    sending: Mutex<()>,
+}
+
+/// The locks of the queue in `file`: several handles have a domain open at a
+/// time, and one must not write its copy of the file over a command another has
+/// just put there.
+fn locks_of(file: &Path) -> Arc<Locks> {
+    static LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Weak<Locks>>>> = LazyLock::new(Mutex::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = locks.get(file).and_then(Weak::upgrade) {
+        return held;
+    }
+    locks.retain(|_, held| held.strong_count() > 0);
+    let held = Arc::default();
+    locks.insert(file.to_owned(), Arc::downgrade(&held));
+    held
 }
 
 impl Jobs {
     /// The jobs of `source`'s domain; the queue lives in `state_dir`.
     #[must_use]
     pub fn new(source: Source, state_dir: &Path) -> Self {
+        let file = state_dir.join(QUEUE_FILE);
         Self {
             source,
-            queue: Queue::new(state_dir.join(QUEUE_FILE)),
-            lock: Mutex::new(()),
+            locks: locks_of(&file),
+            queue: Queue::new(file),
         }
     }
 
@@ -221,10 +246,17 @@ impl Jobs {
         self.queue.load()
     }
 
+    fn file_locked(&self) -> MutexGuard<'_, ()> {
+        self.locks
+            .file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The domain's jobs and the commands this device still owes it, from
     /// the replica and the queue; never from the network.
     pub fn view(&self, now_ms: u64) -> Result<DomainJobsVm, JobsError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _file = self.file_locked();
         let mut kept = self.kept()?;
         let freshness = self.freshness();
         if freshness == JobsFreshness::Current
@@ -396,7 +428,7 @@ impl Jobs {
             queued_at_ms: now_ms,
             settled_at_ms: None,
         };
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _file = self.file_locked();
         let mut kept = self.kept()?;
         kept.commands.push(entry.clone());
         self.queue.save(&kept)?;
@@ -406,10 +438,16 @@ impl Jobs {
     /// Flush the queue and answer what became of `entry`.
     fn send_one(&self, entry: &Entry, now_ms: u64) -> Result<Sent, JobsError> {
         let sent = self.flush(now_ms)?;
-        Ok(sent
+        let mine = sent
             .into_iter()
-            .find(|sent| sent.request_id == entry.request_id)
-            .unwrap_or_else(|| Sent::of(entry)))
+            .find(|sent| sent.request_id == entry.request_id);
+        if let Some(mine) = mine {
+            return Ok(mine);
+        }
+        // Another handle sent it meanwhile, or it waits behind one unheard.
+        let kept = self.kept()?.commands;
+        let held = kept.iter().find(|held| held.request_id == entry.request_id);
+        Ok(Sent::of(held.unwrap_or(entry)))
     }
 
     /// Send every command still owed, oldest first, each under its own
@@ -417,38 +455,36 @@ impl Jobs {
     /// commands the list no longer needs. Stops at the first the server did
     /// not hear: the rest wait with it. What became of each one sent.
     pub fn flush(&self, now_ms: u64) -> Result<Vec<Sent>, JobsError> {
-        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut kept = self.kept()?;
-        let (jobs, _) = self.rows()?;
-        let before = kept.commands.len();
-        kept.commands.retain(|entry| match entry.state {
-            EntryState::Queued | EntryState::Sent => true,
-            EntryState::Accepted => !entry.reflected_by(jobs.get(&entry.job_id)),
-            EntryState::Refused => entry
-                .settled_at_ms
-                .is_none_or(|at| now_ms.saturating_sub(at) < SETTLED_KEPT_MS),
-        });
-        if kept.commands.len() != before {
-            self.queue.save(&kept)?;
-        }
-        let mut out = Vec::new();
-        for at in 0..kept.commands.len() {
-            if !kept.commands[at].is_pending() {
-                continue;
+        let _sending = self
+            .locks
+            .sending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let owed: Vec<Entry> = {
+            let _file = self.file_locked();
+            let mut kept = self.kept()?;
+            let (jobs, _) = self.rows()?;
+            let before = kept.commands.len();
+            kept.commands.retain(|entry| match entry.state {
+                EntryState::Queued | EntryState::Sent => true,
+                EntryState::Accepted => !entry.reflected_by(jobs.get(&entry.job_id)),
+                EntryState::Refused => entry
+                    .settled_at_ms
+                    .is_none_or(|at| now_ms.saturating_sub(at) < SETTLED_KEPT_MS),
+            });
+            if kept.commands.len() != before {
+                self.queue.save(&kept)?;
             }
-            let (descriptor, request_id, params) = {
-                let entry = &kept.commands[at];
-                (
-                    entry.descriptor,
-                    entry.request_id.clone(),
-                    entry.params.clone(),
-                )
-            };
-            let answer =
-                self.source
-                    .replica
-                    .remote_command(descriptor.as_str(), &request_id, params);
-            let entry = &mut kept.commands[at];
+            kept.commands.retain(Entry::is_pending);
+            kept.commands
+        };
+        let mut out = Vec::new();
+        for mut entry in owed {
+            let answer = self.source.replica.remote_command(
+                entry.descriptor.as_str(),
+                &entry.request_id,
+                entry.params.clone(),
+            );
             let stop = match answer {
                 Ok(_) => {
                     entry.state = EntryState::Accepted;
@@ -478,8 +514,17 @@ impl Jobs {
                 }
                 Err(ReplicaError::Client(_)) => true,
             };
-            out.push(Sent::of(entry));
-            self.queue.save(&kept)?;
+            out.push(Sent::of(&entry));
+            {
+                // The file as it is now: another handle may have added to it.
+                let _file = self.file_locked();
+                let mut kept = self.kept()?;
+                let mut held = kept.commands.iter_mut();
+                if let Some(held) = held.find(|held| held.request_id == entry.request_id) {
+                    *held = entry;
+                    self.queue.save(&kept)?;
+                }
+            }
             if stop {
                 break;
             }
@@ -491,6 +536,11 @@ impl Jobs {
     /// replica holds them: a row that names another domain, or does not
     /// read as the contract's, is not this domain's job and is dropped.
     fn rows(&self) -> Result<DomainRows, JobsError> {
+        self.rows_of(None)
+    }
+
+    /// [`Jobs::rows`] of the jobs of `kind` alone.
+    fn rows_of(&self, kind: Option<&str>) -> Result<DomainRows, JobsError> {
         let domain = self.domain();
         let ours = |row_domain: &str, page_key: &str| {
             row_domain == domain
@@ -501,9 +551,17 @@ impl Jobs {
                 })
         };
         let mut jobs = BTreeMap::new();
-        for row in self.source.replica.query("SELECT * FROM jobs", &[])? {
+        let found = match kind {
+            None => self.source.replica.query("SELECT * FROM jobs", &[])?,
+            Some(kind) => {
+                let sql = "SELECT * FROM jobs WHERE kind = ?1";
+                self.source.replica.query(sql, &[json!(kind)])?
+            }
+        };
+        for row in found {
             if let Some(job) = read::<Job>(row, &JOB_COLUMNS, &JOB_JSON) {
-                if ours(&job.domain, &job.page_key) {
+                let wanted = kind.is_none_or(|kind| kind == job.kind);
+                if wanted && ours(&job.domain, &job.page_key) {
                     jobs.insert(job.id.clone(), job);
                 }
             }

@@ -7,6 +7,7 @@
 import type { ComponentType } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { SourcesPort } from "@/lib/sources/port";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
@@ -65,6 +66,11 @@ export interface JourneyShell {
    * the web, where a tab of the browser is opened.
    */
   openAddress?(address: string): Promise<unknown>;
+  /**
+   * keeper's own way out for what stands outside keeper and is no web page (D-89): the person is asked
+   * first. Absent on the web, where the address is only shown.
+   */
+  sources?: SourcesPort;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**

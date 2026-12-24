@@ -46,6 +46,7 @@ import type {
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
 import { type OpenAddress, openInTab } from "@/lib/sources/open-source";
+import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
@@ -308,12 +309,12 @@ function SummaryHighlight({
   model,
   shown,
   onOpenLink,
-  openAddress,
+  source,
 }: {
   model: GraphViewNodeOutput;
   shown: Draft;
   onOpenLink(link: GraphRiverLinkVm): void;
-  openAddress: OpenAddress;
+  source: ReactNode;
 }) {
   const others = otherProperties(model);
   const listed = others.find((p) => p.key === "okf:listed" && p.display.trim() !== "");
@@ -423,13 +424,7 @@ function SummaryHighlight({
     return (
       <div className="journey-water-detail">
         <span className="journey-water-label">Source</span>
-        {isOutside(model) ? (
-          <SourceCard
-            kind={model.locator.kind ?? null}
-            address={model.locator.locator}
-            open={openAddress}
-          />
-        ) : (
+        {source ?? (
           <p className="journey-water-source-line">
             <Lock className="size-3.5" aria-hidden />
             <span>{model.locator.locator}</span>
@@ -473,6 +468,8 @@ export interface WaterInspectorProps {
   onOpenLink(link: GraphRiverLinkVm): void;
   /** keeper's own way to the person's browser; without one, a tab of the browser it stands in. */
   openAddress?: OpenAddress;
+  /** keeper's own way out for what is no web page (D-89). */
+  sources?: SourcesPort;
   onNewFile?(node: GraphRiverNodeVm): void;
   onNewFolder?(node: GraphRiverNodeVm): void;
   onRenameNode?(node: GraphRiverNodeVm, currentName: string): void;
@@ -482,7 +479,7 @@ export interface WaterInspectorProps {
 
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
-  const openAddress = props.openAddress ?? openInTab;
+  const { drive, openAddress = openInTab, sources } = props;
   const inspector = useInspector(props.drive, props.node, props.tick);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
@@ -526,6 +523,22 @@ export function WaterInspector(props: WaterInspectorProps) {
 
   const isExpanded = expanded || inspector.editing;
   const locator = model === null ? undefined : propertyOf(model, LOCATOR_KEY);
+  /** The address of what stands outside keeper, and what can be done with it. */
+  const source =
+    model === null ||
+    model.locator?.locator == null ||
+    !isOutside(model) ||
+    drive === null ? null : (
+      <SourceCard
+        key={`${model.node.id} ${model.locator.kind} ${model.locator.locator}`}
+        kind={model.locator.kind ?? null}
+        address={model.locator.locator}
+        needsSignIn={model.locator.needs_sign_in}
+        open={openAddress}
+        at={{ server: drive.server, domain: drive.domain, node: model.node.id }}
+        sources={sources}
+      />
+    );
   const syncing = Object.keys(inspector.saved).length > 0 || anyPending(model);
   const integrity = model === null ? undefined : propertyOf(model, INTEGRITY_KEY);
   const isUntrusted = integrity?.display.toLowerCase().includes("untrusted") ?? false;
@@ -868,7 +881,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                     model={model}
                     shown={shown}
                     onOpenLink={props.onOpenLink}
-                    openAddress={openAddress}
+                    source={source}
                   />
                 </div>
               </div>
@@ -1007,15 +1020,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                     <h4>Source</h4>
                     <LockMark reason={locator?.reason ?? "Names the file this node stands for."} />
                   </div>
-                  {isOutside(model) ? (
-                    <SourceCard
-                      kind={model.locator.kind ?? null}
-                      address={model.locator.locator}
-                      open={openAddress}
-                    />
-                  ) : (
-                    <p className="journey-water-source-path">{model.locator.locator}</p>
-                  )}
+                  {source ?? <p className="journey-water-source-path">{model.locator.locator}</p>}
                 </section>
               )}
 

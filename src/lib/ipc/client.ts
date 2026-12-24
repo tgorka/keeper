@@ -19,6 +19,9 @@ import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
 import type { Collide } from "./gen/Collide";
+import type { ConnectionChange } from "./gen/ConnectionChange";
+import type { ConnectionRefusedVm } from "./gen/ConnectionRefusedVm";
+import type { ConnectionsVm } from "./gen/ConnectionsVm";
 import type { CoreDescriptionVm } from "./gen/CoreDescriptionVm";
 import type { CoreFrame } from "./gen/CoreFrame";
 import type { CorrectionResultVm } from "./gen/CorrectionResultVm";
@@ -1023,6 +1026,8 @@ import type { SessionTreeVm } from "./gen/SessionTreeVm";
 import type { SettingsPublicationVm } from "./gen/SettingsPublicationVm";
 import type { ShellRegistryVm } from "./gen/ShellRegistryVm";
 import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
+import type { SourceAgreedVm } from "./gen/SourceAgreedVm";
+import type { SourceOpenedVm } from "./gen/SourceOpenedVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
 
 import type { TagVocabularyVm } from "./gen/TagVocabularyVm";
@@ -8394,6 +8399,23 @@ export async function journeyPlacesChange(change: JourneyPlacesChangeVm): Promis
   return await invoke<JourneyPlacesVm>("journey_places_change", { change });
 }
 
+/**
+ * Go on with opening what a node of the map stands for outside keeper, where that is no web page (D-89):
+ * the question for the person, or what came of it once they `agreed`. Rejects where the node cannot be read
+ * or the system did not do it.
+ */
+export async function sourceOpen(
+  { server, domain, node }: { server: string; domain: string; node: string },
+  agreed: SourceAgreedVm | null,
+): Promise<SourceOpenedVm> {
+  return await invoke<SourceOpenedVm>("source_open", { server, domain, node, agreed });
+}
+
+/** The person is asked about addresses of `scheme` again on this device. */
+export async function sourceAskAgain(scheme: string): Promise<void> {
+  await invoke<void>("source_ask_again", { scheme });
+}
+
 /** What this device and keeper's own processes use now. keeper's app window only. */
 export async function deviceFacts(): Promise<DeviceFactsVm> {
   return await invoke<DeviceFactsVm>("device_facts");
@@ -8658,6 +8680,37 @@ export async function searchLeaveOut(
   node: string | null,
 ): Promise<SearchLeftOutVm | null> {
   return await invoke<SearchLeftOutVm | null>("search_leave_out", { domain, change, node });
+}
+
+/**
+ * Stream what each drive of this device follows outside keeper, and how its runs go (D-88): at once,
+ * then whenever a row or the clock changes it. Resolves with the id for {@link connectionsUnsubscribe}.
+ */
+export async function connectionsSubscribe(
+  onConnections: (connections: ConnectionsVm) => void,
+): Promise<string> {
+  return await subscribeWithStringId<ConnectionsVm>("connections_subscribe", onConnections);
+}
+
+/** End a {@link connectionsSubscribe} stream. */
+export async function connectionsUnsubscribe(subscriptionId: string): Promise<void> {
+  await invoke<void>("connections_unsubscribe", { subscriptionId });
+}
+
+/**
+ * The person's change of what `domain` follows: why it was not made; `null` where it was, or waits
+ * for the link. It deletes no file.
+ */
+export async function connectionChange(
+  domain: string,
+  change: ConnectionChange,
+): Promise<ConnectionRefusedVm | null> {
+  return await invoke<ConnectionRefusedVm | null>("connection_change", { domain, change });
+}
+
+/** Ask for a run of a connection now: why there is none; `null` once it is asked for. */
+export async function connectionSyncNow(domain: string, name: string): Promise<string | null> {
+  return await invoke<string | null>("connection_sync_now", { domain, name });
 }
 
 /**

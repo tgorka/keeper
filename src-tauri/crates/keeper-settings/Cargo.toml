@@ -23,6 +23,9 @@ keeper-app-api = { path = "../keeper-app-api", optional = true }
 # What the settings say at the graph's levels (`live`, D-78): the port alone.
 keeper-graph-api = { path = "../keeper-graph-api", optional = true }
 keeper-settings-api = { path = "../keeper-settings-api" }
+# A connection's runs are jobs, and its folder a drive's (`connections`): their rows.
+keeper-jobs-api = { path = "../keeper-jobs-api" }
+keeper-files-api = { path = "../keeper-files-api" }
 keeper-ports = { path = "../keeper-ports" }
 keeper-paths = { path = "../keeper-paths" }
 serde = { workspace = true }

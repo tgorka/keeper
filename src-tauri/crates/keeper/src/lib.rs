@@ -246,6 +246,8 @@ mod wire;
 // (E02). The desktop only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
+// What a drive follows outside keeper, and its runs (D-88): every target.
+mod connections_ipc;
 // The webview's door to the Core API (KD/AD-2, E01 S2): `core_call`,
 // `core_watch`, `core_cancel` and `core_describe` over the live runtime's
 // local dispatcher, on every target.
@@ -273,6 +275,7 @@ mod messages_window;
 mod people_ipc;
 mod rooms_ipc;
 mod session_links_ipc;
+mod source_ipc;
 // D-53: who reads a drive, and the person's yes to write a room or a person there.
 mod drive_readers_ipc;
 mod threads_ipc;
@@ -1338,6 +1341,10 @@ pub fn run_with(mode: Mode) {
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
                 journey_places::journey_places_watch,
+                // What a node stands for outside keeper (D-89): every target,
+                // and a phone hands nothing over.
+                source_ipc::source_open,
+                source_ipc::source_ask_again,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an
@@ -1365,6 +1372,11 @@ pub fn run_with(mode: Mode) {
                 // What a drive leaves out of the search (D-60), seen and changed.
                 left_out_ipc::search_left_out,
                 left_out_ipc::search_leave_out,
+                // What a drive follows outside keeper, and its runs (D-88).
+                connections_ipc::connections_subscribe,
+                connections_ipc::connections_unsubscribe,
+                connections_ipc::connection_change,
+                connections_ipc::connection_sync_now,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,

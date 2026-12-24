@@ -479,8 +479,15 @@ fn bind(
         let hq = organisation.as_ref();
         hq.map_or(Ok(None), |hq| hq.organisation_beside(domain))
     };
+    // The tokens of the person's own domain, with no word of T3 Code's while the
+    // companion is off (D-87).
+    let tokens = hq.as_ref().map(|hq| {
+        let t3_is_on = move || crate::companion::companion_on(slot);
+        keeper_core_adapter::tokens::part(Arc::clone(hq), server.clone(), t3_is_on)
+    });
+    let activity = [Some(sync), tokens, Some(jobs.live())];
     let live = keeper_graph_api::live::Live {
-        activity: vec![sync, jobs.live()],
+        activity: activity.into_iter().flatten().collect(),
         settings: keeper_settings::live::parts(&server, sources.clone(), Arc::new(organisation)),
     };
     let graph = graph

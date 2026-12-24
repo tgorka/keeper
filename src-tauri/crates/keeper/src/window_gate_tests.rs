@@ -178,6 +178,19 @@ fn a_journey_window_has_the_flags_and_not_the_device() {
     }
 }
 
+/// What a node names outside keeper is opened from the windows that draw the map,
+/// and from no other (D-89).
+#[test]
+fn only_the_windows_of_the_map_open_what_is_outside_keeper() {
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
+    for name in ["source_open", "source_ask_again"] {
+        assert!(admits("main", name) && admits(&journey, name), "{name}");
+        for label in ["messages", "quick-capture", "voice", "print-a1", "nobody"] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+}
+
 /// The gate is the handler: `lib.rs` wraps the one registration with it.
 #[test]
 fn the_one_registration_passes_the_gate() {

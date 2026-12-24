@@ -49,7 +49,7 @@ use keeper_graph_api::{
     GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphPropertyVm, GraphRiverBankVm,
     GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
     GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
-    GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, River, RIVER_LIMITS,
+    GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, GraphWriter, River, RIVER_LIMITS,
 };
 use keeper_ports::server::ServerUrl;
 use keeper_ports::Source;
@@ -66,6 +66,7 @@ use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
 use crate::queue::{Binding, GraphQueue};
 use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
+use crate::writer;
 
 /// The relation a document's link is (`okf-profile.json`).
 pub const LINKS_TO: &str = "okf:links_to";
@@ -1782,6 +1783,8 @@ fn locator_vm(envelope: &Value) -> GraphLocatorVm {
         management: field("management"),
         format: field("format"),
         locator,
+        written_by: None,
+        needs_sign_in: ui::source_edits::needs_sign_in(envelope),
     }
 }
 
@@ -1838,11 +1841,20 @@ pub fn view_node(
     } else {
         None
     };
-    let locator = value_of(locator::MEMBER).map(locator_vm);
+    let mut locator = value_of(locator::MEMBER).map(locator_vm);
     let outside = locator
         .as_ref()
         .and_then(|named| named.kind.clone())
         .filter(|kind| kind != "internal");
+    if let Some(named) = locator.as_mut().filter(|_| outside.is_some()) {
+        let address = named.locator.as_deref().unwrap_or_default();
+        // A node only a waiting edit makes has no events yet: that edit is this
+        // person's own.
+        named.written_by = match node.revision {
+            Some(_) => writer::wrote(&graph, source, &node.id, address),
+            None => Some(GraphWriter::Me),
+        };
+    }
     let parent = reader
         .holders(std::slice::from_ref(&node.id))?
         .remove(&node.id)

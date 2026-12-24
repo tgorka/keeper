@@ -265,7 +265,7 @@ fn a_job_no_claimant_can_take_says_what_it_waits_for() {
     raw.runs_on = RunsOn::Node("local-model".to_owned());
     assert_eq!(
         vm::waiting(&raw),
-        Some("waits for a node with local-model; node placement is off".to_owned())
+        Some("waits for a node with local-model".to_owned())
     );
 
     raw.state = JobState::Claimed;

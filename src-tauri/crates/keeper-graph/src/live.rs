@@ -50,12 +50,16 @@ pub(crate) fn told(
         _ => {
             let mut parts = live.activity.iter().chain(&live.settings);
             let part = parts.find(|part| part.module == module)?;
+            if !part.reads.stands_in(server, domain) {
+                return None;
+            }
             return Some(part.reads.now(server, domain).map(|said| one(&said, level)));
         }
     };
     let said: Vec<Part> = whole
         .parts
         .iter()
+        .filter(|part| part.reads.stands_in(server, domain))
         .map(|part| (part.title, part.reads.now(server, domain)))
         .collect();
     Some(all(&whole, &said, level))

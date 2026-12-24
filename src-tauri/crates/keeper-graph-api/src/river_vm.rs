@@ -349,6 +349,20 @@ pub struct GraphInspectorPropertyVm {
     pub pending: Option<String>,
 }
 
+/// Who gave a node the address it has, by the graph's own history (D-89).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphWriter {
+    /// The person this device is of, by their own hand.
+    Me,
+    /// Another person.
+    Person,
+    Agent,
+    /// A program: a tool of the domain, or one whose proposal was approved.
+    Tool,
+}
+
 /// What a node stands for, as its `$locator` names it: a drive's file, or
 /// something outside keeper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -361,6 +375,17 @@ pub struct GraphLocatorVm {
     /// The entry it names, for a drive's file.
     pub entry_id: Option<String>,
     pub format: Option<String>,
+    /// Who wrote the address of something outside keeper; absent when that is
+    /// not known here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphWriter")]
+    #[ts(optional)]
+    pub written_by: Option<GraphWriter>,
+    /// The source needs a sign-in of its own. What that sign-in is kept under
+    /// is told nowhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub needs_sign_in: bool,
 }
 
 /// One link ending on the inspected node.
