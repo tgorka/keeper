@@ -1,5 +1,5 @@
 // Every tab's first reads (epic-daemon-pure-client S5): the commands the
-// Notes, capture, Files, Sessions, Graph/River, Agents, Jobs and Settings
+// Notes, capture, Files, Graph/River, Agents, Jobs and Settings
 // surfaces issue when they open, through the same IPC the page uses. Each tab
 // is said as `tab=<name> sha=<digest> json=<excerpt>`, so the test compares
 // embedded mode with daemon mode on the same data directory. With `E2E.pair`
