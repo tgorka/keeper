@@ -12,7 +12,7 @@ import { useCypherHelp, useSearch } from "@/components/graph-journey/use-search"
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import { platformStore } from "@/lib/stores/platform";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
-import * as captureMod from "./dictation-capture";
+import { provideDictationCapture } from "./dictation-sound";
 
 // Node 25+ defines a global `localStorage` without `--localstorage-file` that shadows jsdom's.
 const jsdomWindow = (globalThis as { jsdom?: { window: Window } }).jsdom?.window;
@@ -150,13 +150,17 @@ describe("Linux dictation surfaces (story 2.7, C2-REQ-20)", () => {
           resolveTranscribe = resolve;
         });
       }
+      // Who reads the conversation: not what this test is about, and not known here.
+      if (op === "companion.settings" || op === "companion.threads") {
+        return Promise.reject(new Error("not here"));
+      }
       throw new Error(`unexpected op ${op}`);
     });
 
-    vi.spyOn(captureMod, "startDictationCapture").mockResolvedValue({
+    provideDictationCapture(async () => ({
       stop: vi.fn(async () => pcm),
       cancel: vi.fn(),
-    });
+    }));
 
     render(<CompanionChat threadId="t-dictate" />);
     const input = (await screen.findByTestId("companion-chat-input")) as HTMLTextAreaElement;
@@ -216,10 +220,10 @@ describe("Linux dictation surfaces (story 2.7, C2-REQ-20)", () => {
       }
       throw new Error(`unexpected op ${op}`);
     });
-    vi.spyOn(captureMod, "startDictationCapture").mockResolvedValue({
+    provideDictationCapture(async () => ({
       stop: vi.fn(async () => pcm),
       cancel: vi.fn(),
-    });
+    }));
 
     const { unmount } = render(<RiverBarHarness openCompanion={openCompanion} />);
     const input = screen.getByRole("searchbox") as HTMLInputElement;
