@@ -39,7 +39,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="keeper-one-listener-test-") as temporary:
         tree = Path(temporary)
         wire_lib = tree / "src-tauri/crates/keeper-wire/src/lib.rs"
-        loopback = tree / "src-tauri/crates/keeper-core/src/org_account/loopback.rs"
+        loopback = tree / "src-tauri/crates/keeper-oidc/src/loopback.rs"
         other_src = tree / "src-tauri/crates/keeper-other/src/lib.rs"
         other_tests = tree / "src-tauri/crates/keeper-other/src/tests/helper.rs"
 

@@ -119,10 +119,6 @@ mod org_models;
 mod providers_ipc;
 #[cfg(desktop)]
 mod quitting;
-mod recorder;
-// Audio on Linux: the microphone and the computer's sound through GStreamer.
-#[cfg(target_os = "linux")]
-mod recorder_linux;
 // Audio recording as the river map asks for it: setup, start, pause, resume.
 mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
@@ -163,11 +159,12 @@ mod tray;
 // only places the speech frameworks are reached, and the only voice code that
 // is target-specific. Every other target answers `unsupported` through
 // `voice_ipc`'s absent port, so the command list stays identical.
-// Android (Epic 98, story 98.3, AD-414): what `MainActivity` reports about the
-// device before the app starts, and the Keystore plugin behind the secret
-// file. Android-only; the format is `keeper_core::secret_file`'s.
+// Android secret store: compiled on Android and under `cfg(test)` so its
+// format and AEAD tests run on Linux without linking into desktop/iOS builds.
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod secret_file;
 // Push on the iPhone (Epic 98, story 98.1, AD-412): the APNs token, the
 // pusher, the notification delegate's actions and taps. iOS-only; every
 // decision is `keeper_core::agents::push`.
@@ -1323,7 +1320,7 @@ pub fn run_with(mode: Mode) {
                 WindowEvent::Destroyed => {
                     window_launch::clear_unsaved_files();
                     let _ = window
-                        .state::<std::sync::Arc<keeper_core::telemetry::Telemetry>>()
+                        .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                         .study_stop();
                 }
                 WindowEvent::CloseRequested { api, .. } => {
@@ -1397,7 +1394,7 @@ pub fn run_with(mode: Mode) {
         }
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
             let _ = window
-                .state::<std::sync::Arc<keeper_core::telemetry::Telemetry>>()
+                .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                 .study_stop();
         }
     });

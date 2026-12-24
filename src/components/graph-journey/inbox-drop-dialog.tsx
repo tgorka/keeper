@@ -24,7 +24,8 @@ import {
   type InboxDestination,
   resolveInboxDestination,
 } from "./inbox-drop-actions";
-import type { JourneyFilesShell } from "./shell-port";
+import { InboxDropGoogle } from "./inbox-drop-google";
+import type { JourneyConnectionsShell, JourneyFilesShell } from "./shell-port";
 import type { InboxDropPlace, InboxDropRequest } from "./use-inbox-drop";
 
 export { buildDropRequest, hitDropTarget } from "./inbox-drop-resolve";
@@ -33,6 +34,7 @@ export interface InboxDropDialogProps {
   request: InboxDropRequest;
   client: CoreClient;
   filesShell?: JourneyFilesShell;
+  connectionsShell?: JourneyConnectionsShell;
   onClose(): void;
   onDone(): void;
 }
@@ -56,6 +58,7 @@ export function InboxDropDialog({
   request,
   client,
   filesShell,
+  connectionsShell,
   onClose,
   onDone,
 }: InboxDropDialogProps) {
@@ -257,8 +260,7 @@ export function InboxDropDialog({
     }
   }, [chosen, multipleDrives, request.kind, startForPlace]);
 
-  const submitAddress = async (event: FormEvent) => {
-    event.preventDefault();
+  const keepAsLink = useCallback(async () => {
     if (busy || chosen === undefined) return;
     const classified = classifyAddress(address);
     if (classified === null) {
@@ -290,7 +292,18 @@ export function InboxDropDialog({
     } finally {
       if (aliveRef.current) setBusy(false);
     }
+  }, [address, busy, chosen, client, onClose, onDone, pageTitle]);
+
+  const submitAddress = async (event: FormEvent) => {
+    event.preventDefault();
+    await keepAsLink();
   };
+
+  const classifiedAddress = state.phase === "address" ? classifyAddress(address) : null;
+  const googleAddress =
+    classifiedAddress?.kind === "google" && connectionsShell !== undefined
+      ? classifiedAddress
+      : null;
 
   const heading =
     request.targetTitle !== null
@@ -334,7 +347,23 @@ export function InboxDropDialog({
           </button>
         </header>
 
-        {state.phase === "address" ? (
+        {googleAddress !== null && connectionsShell !== undefined ? (
+          <InboxDropGoogle
+            address={address}
+            google={googleAddress.google}
+            places={request.places}
+            pickedIndex={pickedIndex}
+            onPickDrive={setPickedIndex}
+            targetTitle={request.targetTitle}
+            connectionsShell={connectionsShell}
+            busy={busy}
+            onBusyChange={setBusy}
+            onAddressChange={setAddress}
+            onKeepLink={keepAsLink}
+            onClose={onClose}
+            onDone={onDone}
+          />
+        ) : state.phase === "address" ? (
           <form onSubmit={(e) => void submitAddress(e)} className="journey-action-form">
             {multipleDrives && (
               <fieldset className="journey-action-drives" disabled={busy}>

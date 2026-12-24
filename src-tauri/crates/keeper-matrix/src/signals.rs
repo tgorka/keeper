@@ -322,6 +322,20 @@ mod tests {
         collect_rs(&matrix_src, &mut sources);
         collect_rs(&core_src, &mut sources);
         collect_rs(&ipc_src, &mut sources);
+        for sibling in [
+            "keeper-oidc",
+            "keeper-telemetry",
+            "keeper-document",
+            "keeper-recorder",
+        ] {
+            let dir = manifest.join(format!("../{sibling}/src"));
+            assert!(
+                dir.is_dir(),
+                "expected sibling {sibling} src dir at {}",
+                dir.display()
+            );
+            collect_rs(&dir, &mut sources);
+        }
         let hq_arrivals = manifest.join("../keeper-hq-client/src/arrivals.rs");
         assert!(
             hq_arrivals.is_file(),

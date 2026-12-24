@@ -136,13 +136,25 @@ export interface ActButtonProps {
   /** The id of what it acts on, when several of its name stand on the stone. */
   of?: string;
   className?: string;
+  /** When `act.target` is set, navigate through the map instead of calling `act.run()`. */
+  onTarget?: (target: PlaceTarget) => void;
+  /** Called right before navigating via `act.target`, so Back returns to the row. */
+  onBeforeTarget?: () => void;
 }
 
 /**
  * An act that cannot be pressed keeps its place in the tab order (`aria-disabled`), so its reason
  * is heard where it is met; pressing it says the reason on the stone.
  */
-export function ActButton({ act, id, acts, of, className }: ActButtonProps) {
+export function ActButton({
+  act,
+  id,
+  acts,
+  of,
+  className,
+  onTarget,
+  onBeforeTarget,
+}: ActButtonProps) {
   const reason = useId();
   const running = acts.running.has(id);
   const off = act.off || null;
@@ -158,6 +170,11 @@ export function ActButton({ act, id, acts, of, className }: ActButtonProps) {
         title={off ?? act.label}
         onClick={(event) => {
           event.stopPropagation();
+          if (off === null && act.target !== undefined && onTarget !== undefined) {
+            onBeforeTarget?.();
+            onTarget(act.target);
+            return;
+          }
           acts.press(id, act);
         }}
         onDoubleClick={(event) => event.stopPropagation()}
@@ -512,6 +529,8 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
                 acts={acts}
                 of={name}
                 className={act.icon && "place-stone-act-iconed"}
+                onTarget={onTarget}
+                onBeforeTarget={select}
               />
             ))}
           </span>

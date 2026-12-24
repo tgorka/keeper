@@ -30,7 +30,16 @@ mod coverage {
     use std::path::{Path, PathBuf};
 
     /// The crates whose `src/` may touch the `settings` table.
-    const SCANNED_CRATES: &[&str] = &["keeper-core", "keeper-hq-client", "keeper-matrix", "keeper"];
+    const SCANNED_CRATES: &[&str] = &[
+        "keeper-core",
+        "keeper-hq-client",
+        "keeper-matrix",
+        "keeper-oidc",
+        "keeper-telemetry",
+        "keeper-document",
+        "keeper-recorder",
+        "keeper",
+    ];
 
     /// The places a key is not knowable from the source, each with its reason.
     ///
@@ -113,13 +122,17 @@ mod coverage {
             .to_path_buf()
     }
 
-    /// Every `.rs` file under a directory, recursively.
+    /// Every production `.rs` file under a directory, recursively, skipping
+    /// out-of-line `tests/` subdirectories (e.g. `keeper/src/ipc/tests/`).
     fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
         let entries = std::fs::read_dir(dir)
             .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()));
         for entry in entries {
             let path = entry.expect("a readable directory entry").path();
             if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == "tests") {
+                    continue;
+                }
                 rust_files(&path, into);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 into.push(path);

@@ -39,8 +39,9 @@ use crate::sessions::now_ms;
 use crate::vm::{HqEnrolmentVm, HqSignInState, HqSignInVm};
 use crate::{keychain_key, known_host, lock, renamed, route_sentence, Hq, HqError, Inner, Pairing};
 use keeper_core::org_account::descriptor::AccountDescriptor;
-use keeper_core::org_account::{oidc, session, AccountError};
+use keeper_core::org_account::{session, AccountError};
 use keeper_core::platform::Platform;
+use keeper_oidc::oidc;
 use keeper_ports::server::ServerUrl;
 
 /// The server's attestation window unless it says otherwise (Q109-03 a).

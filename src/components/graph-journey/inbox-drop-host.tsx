@@ -6,14 +6,16 @@
 import { useEffect } from "react";
 import type { CoreClient } from "@/lib/core";
 import { InboxDropDialog } from "./inbox-drop-dialog";
+import type { JourneyConnectionsShell } from "./shell-port";
 import { type UseInboxDropArgs, useInboxDrop } from "./use-inbox-drop";
 
 export interface InboxDropHostProps extends UseInboxDropArgs {
   client: CoreClient;
+  connectionsShell?: JourneyConnectionsShell;
   onDone(): void;
 }
 
-export function InboxDropHost({ client, onDone, ...args }: InboxDropHostProps) {
+export function InboxDropHost({ client, connectionsShell, onDone, ...args }: InboxDropHostProps) {
   const drop = useInboxDrop(args);
   const { viewRef } = args;
 
@@ -44,6 +46,7 @@ export function InboxDropHost({ client, onDone, ...args }: InboxDropHostProps) {
       request={drop.request}
       client={client}
       filesShell={args.filesShell}
+      connectionsShell={connectionsShell}
       onClose={drop.clear}
       onDone={onDone}
     />

@@ -17,7 +17,8 @@
 > - **The companion's history writer** (`conversations/` below) and **rooms/people links**
 >   (`session_links_ipc.rs`, `src/lib/people/sessions.ts`).
 > - **Promotion** (`keeper-agent::promote`, `promote_ipc.rs`, and `src/components/sessions/promote-panel.tsx`,
->   kept because promotion had no other UI door when the board retired).
+>   opened lazily from a session folder's node or from a saved conversation's node inside one via
+>   **Promote…** since story 2.6).
 > - **Finishing unfinished journaled plans** on startup (`sessions_root.rs` → `resume_all`).
 > - **keeper-hq's agent conversations** (`keeper-sessions-api`, `sessions.*`, the **Agents** view)
 >   are a separate subsystem and are unaffected.
