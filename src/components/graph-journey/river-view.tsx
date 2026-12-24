@@ -92,7 +92,6 @@ import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
-import { oneAddress } from "@/lib/sources/program";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
@@ -116,6 +115,7 @@ import {
 } from "./context-menu";
 import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext, DriveMark } from "./drive-marks";
+import { LaterInboxDrop } from "./inbox-drop-later";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
   aboveBar,
@@ -3432,26 +3432,6 @@ export default function RiverView({
     });
   };
 
-  // One address pasted on a stone is offered to it.
-  const onPaste = useRef<(event: ClipboardEvent) => void>(() => {});
-  onPaste.current = (event) => {
-    const { target } = event;
-    if (frame === null || current === null || standing || placeHere !== null) return;
-    if (modalOpen || isTyping(target) || !(target instanceof Element)) return;
-    if (target !== document.body && viewRef.current?.contains(target) !== true) return;
-    if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
-    const address = oneAddress(event.clipboardData?.getData("text/plain") ?? "");
-    if (address === null) return;
-    event.preventDefault();
-    const on = target.closest<HTMLElement>("[data-stone]")?.dataset.stone;
-    const stone = frame.stones.find(({ node }) => node.id === on) ?? current;
-    createIn("add-page", stone.node, address);
-  };
-  useEffect(() => {
-    const hear = (event: ClipboardEvent) => onPaste.current(event);
-    window.addEventListener("paste", hear);
-    return () => window.removeEventListener("paste", hear);
-  }, []);
   const change = (
     kind: "rename" | "delete" | "leave-out" | "rules" | "export",
     node: GraphRiverNodeVm,
@@ -4435,6 +4415,23 @@ export default function RiverView({
             }}
           />
         )}
+        <LaterInboxDrop
+          viewRef={viewRef}
+          client={client}
+          atlas={atlas}
+          hiddenDrives={shown.hidden}
+          stones={frame?.stones ?? []}
+          current={current}
+          standing={standing}
+          placeHere={placeHere}
+          inFolder={places.inFolder}
+          inboxPlace={places.byId.get("inbox")}
+          modalOpen={modalOpen}
+          filesShell={shell?.files}
+          onRefuse={(sentence) => setRefusal(sentence)}
+          onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
+          onDone={refresh}
+        />
         {opened !== null && NodeOpen !== null && (
           <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
         )}
