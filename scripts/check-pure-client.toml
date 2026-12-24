@@ -388,6 +388,7 @@ S4 = [
 ]
 
 [stays]
+"files_ipc::held_differ" = "Embedded mode alone: what `spawn_round_driver` calls, which answers before it takes it in daemon mode (keeperd names the held drives there, `keeperds::on_change`)."
 "hq_ipc::end" = "Ends one of the window's own subscriptions; with no Hq here `HQ.get()` is `None` and the relayed stream is ended by `relay`."
 "hq_ipc::reconcile" = "Follows `agents.server_url` on the window's Hq, which daemon mode never builds (`None`: returns); keeperd follows the setting itself (`shell_mode::mirror_server_url`)."
 "notes_vault::extension" = "Pure: a file name's extension, no vault state."
