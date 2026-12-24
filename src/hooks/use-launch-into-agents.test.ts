@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import type { AgentDefaultSessionVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
@@ -67,6 +68,25 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
     act(() => shellRegistryStore.getState().applyRegistry(full));
     await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
     expect(launchAgent).not.toHaveBeenCalled();
+  });
+
+  it("still opens the river when what it waits on changes meanwhile", async () => {
+    let answer: (view: StartView) => void = () => {};
+    startViewGet.mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          answer = done;
+        }),
+    );
+    renderHook(() => useLaunchIntoAgents());
+    act(() => defaultAgentStore.setState({ navRestore: "restored" }));
+    await act(async () => answer("journey"));
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+  });
+
+  it("opens the river under StrictMode, which runs each effect twice", async () => {
+    renderHook(() => useLaunchIntoAgents(), { wrapper: StrictMode });
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
   });
 
   it("yields when the person moves before journey joins the shell registry", async () => {

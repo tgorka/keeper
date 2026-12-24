@@ -3497,6 +3497,8 @@ function mockChatCommandPreview(
  * therefore always boots in.
  */
 let firstRunSetupSkipped = false;
+/** How keeper starts, as the person set it; the browser's own full screen is left alone. */
+const startUp = { view: "journey", fullscreen: true, filesInWindow: false, shownFullscreen: true };
 
 /** Session ids removed in this page's life: the Recordings pane stops listing them. */
 const removedRecordings = new Set<string>();
@@ -11137,6 +11139,27 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // read answers it. Persistence across launches is the Rust `settings` table's
   // job and cannot be looked at here.
   first_run_setup_skipped_get: () => firstRunSetupSkipped,
+  // The start and the file windows (`window_launch.rs`): the defaults of a new install.
+  ui_start_view_get: () => startUp.view,
+  ui_start_view_set: (args) => {
+    startUp.view = String(args.view);
+    return null;
+  },
+  ui_start_fullscreen_get: () => startUp.fullscreen,
+  ui_start_fullscreen_set: (args) => {
+    startUp.fullscreen = args.enabled === true;
+    return null;
+  },
+  ui_open_files_in_window_get: () => startUp.filesInWindow,
+  ui_open_files_in_window_set: (args) => {
+    startUp.filesInWindow = args.inWindow === true;
+    return null;
+  },
+  window_fullscreen_get: () => startUp.shownFullscreen,
+  window_fullscreen_set: (args) => {
+    startUp.shownFullscreen = args.fullscreen === true;
+    return startUp.shownFullscreen;
+  },
   first_run_setup_skipped_set: (payload) => {
     firstRunSetupSkipped = payload.skipped === true;
     return null;

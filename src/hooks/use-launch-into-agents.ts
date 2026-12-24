@@ -64,12 +64,15 @@ export function useLaunchIntoAgents(): void {
     if (moved.current || (phone && navRestore === "restored")) return;
 
     let cancelled = false;
+    // Whether the start is over: the view was opened, or there is nothing left to open.
+    let over = false;
     let offRegistry: (() => void) | null = null;
 
     const applyView = (view: StartView) => {
       if (cancelled || moved.current) return;
       if (view === "journey") {
         // River launch is desktop-only (C1-REQ-08).
+        over = true;
         if (phone || hiddenViews().includes(RIVER_VIEW)) return;
         const landOnRiver = () => {
           if (cancelled || moved.current || hiddenViews().includes(RIVER_VIEW)) return true;
@@ -80,9 +83,11 @@ export function useLaunchIntoAgents(): void {
           applying.current = false;
           return true;
         };
-        if (!landOnRiver()) {
+        over = landOnRiver();
+        if (!over) {
           offRegistry = shellRegistryStore.subscribe(() => {
             if (landOnRiver()) {
+              over = true;
               offRegistry?.();
               offRegistry = null;
             }
@@ -91,6 +96,7 @@ export function useLaunchIntoAgents(): void {
         return;
       }
 
+      over = true;
       if (view === "agents") {
         // Explicit `ui.start_view = "agents"` opens the default agent session.
         void agentSessionDefault()
@@ -145,6 +151,8 @@ export function useLaunchIntoAgents(): void {
     return () => {
       cancelled = true;
       offRegistry?.();
+      // What it waits on changed before anything was opened: the next run asks again.
+      if (!over) asked.current = false;
     };
   }, [ready, phone, navRestore]);
 }
