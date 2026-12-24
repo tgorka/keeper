@@ -10,16 +10,32 @@
 //! all (a graph-only state subscribes no file unit): the content
 //! `okf:summary` names through the same typed reads (`graph.get_content`),
 //! and the document `okf:source_content_id` names through the server's files
-//! read rule (`files.resolve`, [`GraphClient::document`]). A document the
-//! person may not see leaves the staleness unknown.
+//! read rule (`files.resolve`, [`GraphClient::document`]), or what the members
+//! of a folder say through the walking read (`graph.neighbours`,
+//! [`members_now`]). A document the person may not see, or a member whose
+//! words are not all told, leaves the staleness unknown.
+
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
 use crate::client::{GraphClient, GraphClientError};
-use crate::protocol::generated::{is_describe, source_doc, summary_ref};
+use crate::protocol::generated::{
+    is_describe, is_from_members, members_digest, source_doc, summary_ref,
+};
 pub use crate::protocol::generated::{
     is_note, names_content, read_node, revision_text, Reading, SourceDoc,
 };
+use crate::protocol::walk::{self, WalkNode};
+
+/// The most pages of a folder's members one reading asks for.
+const MEMBER_PAGES: usize = 5;
+/// The most members one reading asks for by themselves, since the walk cut
+/// their descriptions.
+const CUT_MEMBERS: usize = 32;
+/// The title a walk row has in the place of words it withholds (contract,
+/// *What is withheld*).
+const WITHHELD: &str = "outside content";
 
 /// An entry of this domain as the server's files read rule shows it to
 /// this person (`files.resolve`, `status: "resolved"`).
@@ -69,14 +85,85 @@ pub fn node_reading(
 ) -> Result<Reading, GraphClientError> {
     // Nothing of a node no describe wrote is generated: no read to make.
     if !is_describe(node) {
-        return Ok(read_node(node, None, None));
+        return Ok(read_node(node, None, None, None));
     }
     let summary = match summary_ref(node) {
         Some((id, _)) => client.get_content(&id, true)?,
         None => None,
     };
     let document = document_revision(client, node)?;
-    Ok(read_node(node, summary.as_ref(), document.as_deref()))
+    let members = members_now(client, node)?;
+    Ok(read_node(
+        node,
+        summary.as_ref(),
+        document.as_deref(),
+        members.as_deref(),
+    ))
+}
+
+/// What the members of the folder `node` say now ([`members_digest`]), as the
+/// server's walk tells it; `None` when the node's text was not made from
+/// members, and when not all of them can be known: the folder is not active,
+/// has more members than are asked for, or has one whose words are withheld.
+pub fn members_now(
+    client: &GraphClient,
+    node: &Map<String, Value>,
+) -> Result<Option<String>, GraphClientError> {
+    let of = |key: &str| node.get(key).and_then(Value::as_str);
+    // The walk answers nothing for a folder that is not active, as for an empty one.
+    let (true, Some(id), Some("active")) = (is_from_members(node), of("id"), of("lifecycle"))
+    else {
+        return Ok(None);
+    };
+    let (folder, contains) = (walk::Subject::Node(id), ["contains".to_owned()]);
+    let most = *walk::NEIGHBOURS_LIMIT.end();
+    let mut said: BTreeMap<String, String> = BTreeMap::new();
+    let (mut after, mut cut, mut empty) = (None, 0, true);
+    for _ in 0..MEMBER_PAGES {
+        let out = walk::Direction::Out;
+        let page = client.neighbours(folder, out, &contains, after.as_deref(), most)?;
+        empty &= page.rows.is_empty();
+        for row in &page.rows {
+            let member = walk::parse_row(row)
+                .map_err(GraphClientError::Unreadable)?
+                .node;
+            if withheld(&member) {
+                return Ok(None);
+            }
+            let description = if member.cut {
+                cut += 1;
+                if cut > CUT_MEMBERS {
+                    return Ok(None);
+                }
+                let Some(whole) = client.get_node(&member.id, false)? else {
+                    return Ok(None);
+                };
+                let text = whole.image.get("description").and_then(Value::as_str);
+                text.map(str::to_owned)
+            } else {
+                member.description
+            };
+            if let Some(description) = description {
+                said.insert(member.id, description);
+            }
+        }
+        after = page.after;
+        if after.is_none() {
+            // Archived since it was read, it would look like one without members.
+            if empty && client.get_node(id, false)?.is_none() {
+                return Ok(None);
+            }
+            let said = said.iter().map(|(id, text)| (id.as_str(), text.as_str()));
+            return Ok(Some(members_digest(said)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the walk told no words of `member`, so that it may have a
+/// description all the same.
+fn withheld(member: &WalkNode) -> bool {
+    member.description.is_none() && member.title.as_deref() == Some(WITHHELD)
 }
 
 /// The current revision of the document `node`'s `okf:source_content_id`

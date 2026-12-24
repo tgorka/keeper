@@ -15,7 +15,9 @@
 //! at most [`MAX_CHANGED`], `more` past that. A commit touching no graph row
 //! changes no fingerprint and emits nothing, but for one: a new revision of the
 //! file a generated text was made from names that text's node, which is out of
-//! date from then on (D-72). Decision (journey story 1.2):
+//! date from then on (D-72). A folder described from its members is named in
+//! the same way when what they say changes, or becomes known because the
+//! graph's first pull is over (D-84). Decision (journey story 1.2):
 //! fingerprints, not the graph's event rows, since a device may prune
 //! `kg_events`.
 //!
@@ -40,7 +42,9 @@ use keeper_runtime_api::{BoxStream, ErrorCode, OpError, Reply};
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
+use crate::folder;
 use crate::protocol::generated::{revision_text, SOURCE_NAME};
+use crate::ui::Graph;
 
 /// The most node ids one tick names.
 pub const MAX_CHANGED: usize = 1000;
@@ -115,6 +119,11 @@ fn read_rows(source: &Source, sql: &str) -> Result<Vec<Map<String, Value>>, Stri
     }
 }
 
+/// Whether every graph row of `source`'s domain is on this device.
+fn whole(source: &Source) -> bool {
+    Graph::new(source.replica.as_ref(), &source.database).whole()
+}
+
 /// The domain's graph signature, and how many graph rows it holds.
 pub(crate) fn signature(source: &Source) -> Result<(String, u64), String> {
     let mut out = String::new();
@@ -130,6 +139,8 @@ pub(crate) fn signature(source: &Source) -> Result<(String, u64), String> {
     if let Some(row) = read_rows(source, &made_from(&columns))?.first() {
         out.push_str(&Value::Object(row.clone()).to_string());
     }
+    // The last rows of a first pull may be of no table counted here.
+    out.push_str(if whole(source) { "|whole" } else { "|partial" });
     Ok((out, rows))
 }
 
@@ -207,6 +218,15 @@ pub(crate) fn fingerprints(source: &Source) -> Result<Prints, String> {
         let node = field(&row, "id");
         let print = (field(&row, "revision"), vec![node.clone()]);
         prints.insert(("files_entries", node), print);
+    }
+    let folders = read_rows(source, &folder::described())?;
+    let folders: Vec<String> = folders.iter().map(|row| field(row, "id")).collect();
+    let members = read_rows(source, &folder::members(&folder::described()))?;
+    let known = whole(source);
+    for (id, digest) in folder::digests(&folders, &members) {
+        // Without them all a reader says that it does not know.
+        let digest = digest.filter(|_| known).unwrap_or_default();
+        prints.insert(("members", id.clone()), (digest, vec![id]));
     }
     Ok(prints)
 }

@@ -11,16 +11,17 @@ use keeper_graph_api::{
     EntryText, EntryTexts, GraphLevelState, GraphLevelVm, GraphNodeTextVm, GraphRiverFrameVm,
     GraphViewNodeVm,
 };
-use keeper_ports::{Replica, RowOp, Source};
+use keeper_ports::{LinkState, Replica, RowOp, Source};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::LocalDispatcher;
 use keeper_runtime_api::{ErrorCode, OpError};
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
+use crate::journey_tests::Recording;
 use crate::module::{DomainBinding, GraphConfig, GraphModule};
 use crate::protocol::file_ref;
-use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME, SUMMARY};
+use crate::protocol::generated::{members_digest, GENERATOR, GENERATOR_NAME, SOURCE_NAME, SUMMARY};
 use crate::protocol::okf::SOURCE_KIND;
 use crate::river_tests::{edge, id, open, target, unknown, upsert, DB, SERVER};
 
@@ -350,7 +351,7 @@ fn world() -> World {
 }
 
 fn dispatcher(
-    replica: &Arc<SyncularReplica>,
+    replica: &Arc<impl Replica + 'static>,
     texts: Option<Arc<dyn EntryTexts>>,
     live: Option<Live>,
 ) -> LocalDispatcher {
@@ -878,6 +879,279 @@ async fn an_archived_nodes_description_keeps_its_mark() {
     assert_eq!(viewed.lifecycle, "archived");
     let says = ("The pier.", Some(false), true, false);
     assert_eq!(told(&viewed.sentence), Some(says));
+}
+
+// ── A folder told by what its members say (D-84) ──────────────────────────
+
+const ROPE: u32 = 60;
+const SAIL: u32 = 61;
+
+/// `row` with `value` in `column`.
+fn with(mut row: RowOp, column: &str, value: Value) -> RowOp {
+    if let RowOp::Upsert { values, .. } = &mut row {
+        values.insert(column.to_owned(), value);
+    }
+    row
+}
+
+/// [`world`] on a device that has pulled the whole graph.
+fn whole_world() -> World {
+    let mut w = world();
+    let mut replica = Recording::new(Arc::clone(&w.replica), LinkState::Connected);
+    replica.graphs = vec![DB.to_owned()];
+    let texts = Arc::clone(&w.shelf) as Arc<dyn EntryTexts>;
+    w.d = dispatcher(&Arc::new(replica), Some(texts), None);
+    w
+}
+
+/// What `members` say, as a describe records it.
+fn said_by(members: &[(u32, &str)]) -> String {
+    let ids: Vec<(String, &str)> = members.iter().map(|(n, text)| (id(*n), *text)).collect();
+    members_digest(ids.iter().map(|(id, text)| (id.as_str(), *text)))
+}
+
+/// Folder [`DEEP`] as a describe leaves it: a sentence made from `source`, and
+/// no overview, so that its summary's text is empty.
+fn told_by(source: Value) -> Vec<RowOp> {
+    let mut props = summed(DEEP, directory(&folder(DEEP)), Some(("", "")));
+    props[SOURCE_NAME] = source;
+    vec![
+        node(DB, DEEP, "Collection", Some("What drives a boat."), props),
+        content(DB, summary(DEEP), DEEP, "", Some(GENERATOR)),
+    ]
+}
+
+/// Member `n`, saying `about`, at `revision`.
+fn member(n: u32, about: Option<&str>, revision: &str) -> RowOp {
+    let row = node(DB, n, "Resource", about, json!({}));
+    with(row, "revision", json!(revision))
+}
+
+/// [`DEEP`] holding [`ROPE`] and [`SAIL`], described from the two.
+fn rigged() -> Vec<RowOp> {
+    let members = said_by(&[(SAIL, "Cloth."), (ROPE, "Line.")]);
+    let mut rows = told_by(json!({"entry_id": folder(DEEP), "members": members}));
+    rows.extend([
+        member(ROPE, Some("Line."), "1"),
+        member(SAIL, Some("Cloth."), "1"),
+        edge(300_000, "contains", DEEP, ROPE, json!({})),
+        edge(300_001, "contains", DEEP, SAIL, json!({})),
+    ]);
+    rows
+}
+
+/// The story's own line: a folder described from two members reads as current,
+/// and as stale once one member's sentence changes, at every place a person or
+/// an agent reads it.
+#[tokio::test]
+async fn a_folder_described_from_its_members_is_current_until_one_says_something_else() {
+    let w = whole_world();
+    w.replica.mutate(rigged()).expect("described");
+    let what = "What drives a boat.";
+    let as_it_was = member(SAIL, Some("Cloth."), "3");
+    let steps = [
+        (
+            vec![member(ROPE, Some("Line."), "1")],
+            State::Current,
+            Some(false),
+        ),
+        (
+            vec![member(SAIL, Some("Cloth and wind."), "2")],
+            State::Stale,
+            Some(true),
+        ),
+        (vec![as_it_was.clone()], State::Current, Some(false)),
+        // One without a sentence says nothing, whether it had one or not.
+        (vec![member(SAIL, None, "4")], State::Stale, Some(true)),
+        (
+            vec![
+                as_it_was.clone(),
+                member(62, None, "1"),
+                edge(300_002, "contains", DEEP, 62, json!({})),
+            ],
+            State::Current,
+            Some(false),
+        ),
+        // A member that leaves takes its words along.
+        (
+            vec![with(as_it_was.clone(), "lifecycle", json!("archived"))],
+            State::Stale,
+            Some(true),
+        ),
+        (vec![as_it_was], State::Current, Some(false)),
+        (
+            vec![with(
+                edge(300_001, "contains", DEEP, SAIL, json!({})),
+                "lifecycle",
+                json!("archived"),
+            )],
+            State::Stale,
+            Some(true),
+        ),
+    ];
+    for (n, (rows, state, stale)) in steps.into_iter().enumerate() {
+        w.replica.mutate(rows).expect("written");
+        let level = w.at(DEEP, 0).await;
+        assert_eq!(shown(&level), (state, Some(what), true), "step {n}");
+        let above = w.at(BOATS, 0).await;
+        let deep = above.members.iter().find(|m| m.id == id(DEEP));
+        assert_eq!(deep.expect("a member").state, state, "step {n}");
+        let [sentence, overview] = w.stone(DEEP, DEEP).await;
+        let says = (what, stale, true, false);
+        assert_eq!(told(&sentence), Some(says), "step {n}");
+        // The empty text of a node without an overview is none.
+        assert_eq!(overview, None, "step {n}");
+        assert_eq!(w.at(DEEP, 1).await.state, State::Members, "step {n}");
+        assert_eq!(told(&w.viewed(DEEP).await.sentence), Some(says), "step {n}");
+    }
+}
+
+/// What the members say is not at hand while the graph is still on its way, or
+/// a member's node is not here: the text is then neither current nor stale.
+#[tokio::test]
+async fn a_folder_whose_members_are_not_all_here_is_not_known() {
+    let what = "What drives a boat.";
+    let not_known = (State::Unchecked, Some(what), true);
+    // The rows are here, and nothing says that they are all.
+    let w = world();
+    w.replica.mutate(rigged()).expect("described");
+    assert_eq!(shown(&w.at(DEEP, 0).await), not_known);
+    let [sentence, _] = w.stone(DEEP, DEEP).await;
+    assert_eq!(told(&sentence), Some((what, None, true, false)));
+
+    let w = whole_world();
+    w.replica.mutate(rigged()).expect("described");
+    let away = edge(300_002, "contains", DEEP, 63, json!({}));
+    w.replica.mutate(vec![away]).expect("an edge alone");
+    assert_eq!(shown(&w.at(DEEP, 0).await), not_known);
+}
+
+/// A source with a `revision` reads as before in a folder too, and one with
+/// neither shape or both is not known, whatever the members say.
+#[tokio::test]
+async fn a_folders_source_of_another_shape_is_read_by_that_shape() {
+    let w = whole_world();
+    w.replica.mutate(rigged()).expect("described");
+    let entry = folder(DEEP);
+    let members = said_by(&[(SAIL, "Cloth."), (ROPE, "Line.")]);
+    for (source, state) in [
+        (json!({"entry_id": entry, "revision": "3"}), State::Current),
+        (json!({"entry_id": entry, "revision": "2"}), State::Stale),
+        (json!({"entry_id": entry}), State::Unchecked),
+        (
+            json!({"entry_id": entry, "revision": "3", "members": members}),
+            State::Unchecked,
+        ),
+        (
+            json!({"entry_id": entry, "members": "ab"}),
+            State::Unchecked,
+        ),
+    ] {
+        w.replica.mutate(told_by(source.clone())).expect("written");
+        assert_eq!(w.at(DEEP, 0).await.state, state, "{source}");
+    }
+}
+
+/// The contract's own digests, read from this device's rows.
+#[tokio::test]
+async fn the_contracts_member_digests_hold_over_a_replica() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../syncular/okf-profile.vectors.json"
+    ))
+    .expect("vector JSON");
+    let w = whole_world();
+    for (n, vector) in (0..).zip(vectors["memberDigests"].as_array().expect("digests")) {
+        let why = vector["why"].as_str().expect("why");
+        // The vectors use the same ids: what one brought is let go by the next.
+        let held = w
+            .replica
+            .query(
+                "SELECT * FROM kg_edges WHERE from_id = ?1",
+                &[json!(id(DEEP))],
+            )
+            .expect("edges");
+        let mut rows: Vec<RowOp> = held
+            .into_iter()
+            .map(|row| {
+                with(
+                    upsert("kg_edges", Value::Object(row)),
+                    "lifecycle",
+                    json!("archived"),
+                )
+            })
+            .collect();
+        for (m, member) in (0..).zip(vector["members"].as_array().expect("members")) {
+            let row = node(DB, 0, "Resource", member["description"].as_str(), json!({}));
+            let row = with(row, "id", member["id"].clone());
+            rows.push(with(row, "lifecycle", member["lifecycle"].clone()));
+            let held = edge(310_000 + 10 * n + m, "contains", DEEP, 0, json!({}));
+            let held = with(held, "to_id", member["id"].clone());
+            rows.push(with(held, "lifecycle", member["edge"].clone()));
+        }
+        let source = json!({"entry_id": folder(DEEP), "members": vector["digest"]});
+        rows.extend(told_by(source));
+        w.replica.mutate(rows).expect("written");
+        assert_eq!(w.at(DEEP, 0).await.state, State::Current, "{why}");
+    }
+}
+
+/// An open map reads a folder again when what its members say changes, though
+/// nothing of the folder's own did; and not for a member's new title.
+#[tokio::test]
+async fn a_members_new_sentence_is_a_tick_of_its_folder() {
+    let w = whole_world();
+    w.replica.mutate(rigged()).expect("described");
+    let mut stream = w.d.watch("graph.watch", json!({"target": target()}));
+    let mut changed = async |row: RowOp| {
+        w.replica.mutate(vec![row]).expect("written");
+        let tick = std::future::poll_fn(|cx| futures_core::Stream::poll_next(stream.as_mut(), cx));
+        let tick = tokio::time::timeout(std::time::Duration::from_secs(20), tick).await;
+        tick.expect("in time").expect("a tick").expect("ok")["changed"].clone()
+    };
+    let titled = with(member(SAIL, Some("Cloth."), "2"), "title", json!("Sails"));
+    assert_eq!(changed(titled).await, json!([id(SAIL)]));
+    let says = member(SAIL, Some("Cloth and wind."), "3");
+    assert_eq!(changed(says).await, json!([id(DEEP), id(SAIL)]));
+    let gone = with(
+        member(SAIL, Some("Cloth and wind."), "4"),
+        "lifecycle",
+        json!("archived"),
+    );
+    assert_eq!(changed(gone).await, json!([id(DEEP), id(SAIL)]));
+}
+
+/// The end of the graph's first pull may bring no row the watch counts: it
+/// names the folders all the same, whose texts were not known until then.
+#[test]
+fn the_end_of_the_first_pull_is_a_tick_of_the_described_folders() {
+    let dir = tempdir().expect("dir");
+    let replica = open(dir.path());
+    replica.mutate(harbour()).expect("seeded");
+    replica.mutate(rigged()).expect("described");
+    let source = |graphs: Vec<String>| {
+        let mut replica = Recording::new(Arc::clone(&replica), LinkState::Connected);
+        replica.graphs = graphs;
+        Source {
+            database: DB.to_owned(),
+            replica: Arc::new(replica),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        }
+    };
+    let (part, whole) = (source(Vec::new()), source(vec![DB.to_owned()]));
+    let signature = |source| crate::watch::signature(source).expect("signature").0;
+    assert_ne!(signature(&part), signature(&whole));
+    let (was, now) = (
+        crate::watch::fingerprints(&part).expect("prints"),
+        crate::watch::fingerprints(&whole).expect("prints"),
+    );
+    let moved: Vec<&String> = now
+        .iter()
+        .filter(|(key, print)| was.get(*key) != Some(*print))
+        .flat_map(|(_, print)| &print.1)
+        .collect();
+    assert_eq!(moved, [&id(DEEP)]);
+    assert_eq!(was.len(), now.len());
 }
 
 /// A text goes out of date by a commit of its file alone, which touches no

@@ -43,6 +43,8 @@ pub mod admission;
 pub mod cypher;
 #[cfg(feature = "module")]
 pub mod find;
+#[cfg(feature = "module")]
+mod folder;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
 pub mod hand_in;
 #[cfg(all(

@@ -2589,6 +2589,330 @@
       "refusal": "invalid_change"
     }
   ],
+  "memberDigests": [
+    {
+      "why": "a folder without members",
+      "members": [],
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "why": "one member",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        }
+      ],
+      "digest": "6ffb8afd9ff49a17a7db33fb721a57fa94c3e00a23872e7585aee950b0b749e4"
+    },
+    {
+      "why": "several members, given in another order than by id",
+      "members": [
+        {
+          "id": "01JN0000000000000000000003",
+          "description": "What it costs.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "Notes of two meetings.",
+          "lifecycle": "active",
+          "edge": "active"
+        }
+      ],
+      "digest": "7dcaf7f89335fa0622f6c472c445ec367f45f76b500ee0ba7f3dd473347ac1ad"
+    },
+    {
+      "why": "a member without a description has no line",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": null,
+          "lifecycle": "active",
+          "edge": "active"
+        }
+      ],
+      "digest": "6ffb8afd9ff49a17a7db33fb721a57fa94c3e00a23872e7585aee950b0b749e4"
+    },
+    {
+      "why": "a member with an empty description has one",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "",
+          "lifecycle": "active",
+          "edge": "active"
+        }
+      ],
+      "digest": "e9a91143f625b5b6c9e8a2735d6beac6006257de4c787b12f7410aa64f3bf6b3"
+    },
+    {
+      "why": "an archived member has no line",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "Notes of two meetings.",
+          "lifecycle": "archived",
+          "edge": "active"
+        }
+      ],
+      "digest": "6ffb8afd9ff49a17a7db33fb721a57fa94c3e00a23872e7585aee950b0b749e4"
+    },
+    {
+      "why": "a member of an archived contains edge has no line",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "Notes of two meetings.",
+          "lifecycle": "active",
+          "edge": "archived"
+        }
+      ],
+      "digest": "6ffb8afd9ff49a17a7db33fb721a57fa94c3e00a23872e7585aee950b0b749e4"
+    },
+    {
+      "why": "a member two active contains edges lead to has one line",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "The plan.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "Notes of two meetings.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "Notes of two meetings.",
+          "lifecycle": "active",
+          "edge": "active"
+        }
+      ],
+      "digest": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+    },
+    {
+      "why": "letters outside ASCII and a line break, by their UTF-8 bytes",
+      "members": [
+        {
+          "id": "01JN0000000000000000000001",
+          "description": "Zażółć gęślą jaźń 𝄞.\nTwo lines.",
+          "lifecycle": "active",
+          "edge": "active"
+        },
+        {
+          "id": "01JN0000000000000000000002",
+          "description": "港の地図",
+          "lifecycle": "active",
+          "edge": "active"
+        }
+      ],
+      "digest": "63826b480319600f43e558160a23817231edcc17bd094b761666130ba58eacfe"
+    }
+  ],
+  "sources": [
+    {
+      "why": "a document at the revision recorded",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "revision": "4"
+      },
+      "now": {
+        "revision": "4",
+        "members": null
+      },
+      "stale": false
+    },
+    {
+      "why": "a document that moved on",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "revision": "4"
+      },
+      "now": {
+        "revision": "5",
+        "members": null
+      },
+      "stale": true
+    },
+    {
+      "why": "a document's revision as a number",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "revision": 4
+      },
+      "now": {
+        "revision": "4",
+        "members": null
+      },
+      "stale": false
+    },
+    {
+      "why": "a document whose revision is not known here",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "revision": "4"
+      },
+      "now": {
+        "revision": null,
+        "members": null
+      },
+      "stale": null
+    },
+    {
+      "why": "a document, whatever the members say",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "revision": "4"
+      },
+      "now": {
+        "revision": "4",
+        "members": "9218e14216268fe60dc1064a9a2f4d655d2a86b51cbde18cc02c749572ef4b48"
+      },
+      "stale": false
+    },
+    {
+      "why": "a folder whose members say what they said",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "now": {
+        "revision": null,
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": false
+    },
+    {
+      "why": "a folder whose members say something else",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "now": {
+        "revision": null,
+        "members": "9218e14216268fe60dc1064a9a2f4d655d2a86b51cbde18cc02c749572ef4b48"
+      },
+      "stale": true
+    },
+    {
+      "why": "a folder whose members are not all known here",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "now": {
+        "revision": null,
+        "members": null
+      },
+      "stale": null
+    },
+    {
+      "why": "a folder, whatever its own entry's revision",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "now": {
+        "revision": "9",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": false
+    },
+    {
+      "why": "neither a revision nor members",
+      "source": {
+        "entry_id": "01JE0000000000000000000001"
+      },
+      "now": {
+        "revision": "4",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": null
+    },
+    {
+      "why": "both a revision and members",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "revision": "4",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "now": {
+        "revision": "5",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": null
+    },
+    {
+      "why": "members in capital letters",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "members": "E95E867050D731C5BAB792B81F0706A27701FECF69B8A59EAD92D25A3A3C2E37"
+      },
+      "now": {
+        "revision": null,
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": null
+    },
+    {
+      "why": "members that are no digest",
+      "source": {
+        "entry_id": "01JE0000000000000000000001",
+        "members": "ab"
+      },
+      "now": {
+        "revision": null,
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": null
+    },
+    {
+      "why": "no source at all",
+      "source": null,
+      "now": {
+        "revision": "4",
+        "members": "e95e867050d731c5bab792b81f0706a27701fecf69b8a59ead92d25a3a3c2e37"
+      },
+      "stale": null
+    }
+  ],
   "marks": {
     "about": "Who may set `keeper:written` (D-59): a node's image before a change (null when it creates the node) and after it, by its name in `nodes`, and who sends it, by their name in `senders`: `origin_class`, `basis` and `actor_id` as the event records them, the domain's kind and its own person. Without a `refusal` the mark does not stand in the change's way.",
     "senders": {

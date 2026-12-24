@@ -196,7 +196,7 @@ fn title_generated(row: &Map<String, Value>) -> bool {
         }
     }
     image.insert("properties".to_owned(), properties);
-    read_node(&image, None, None).has(GeneratedField::Title)
+    read_node(&image, None, None, None).has(GeneratedField::Title)
 }
 
 #[cfg(test)]
