@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   wireSettingsSet: vi.fn(),
+  companionPinnedGet: vi.fn(async () => null),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
@@ -17,6 +18,7 @@ import { wireSettingsSet } from "@/lib/ipc/client";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
 import { homeStore } from "@/lib/stores/hidden-views";
+import { resetPinnedCompanionForTest } from "@/lib/stores/pinned-companion";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 import {
@@ -69,12 +71,14 @@ beforeEach(() => {
   refuse = {};
   changed = {};
   resetCompanionForTest();
+  resetPinnedCompanionForTest(null, true);
   homeStore.getState().applyHome(homeVm());
 });
 afterEach(() => {
   cleanup();
   resetCoreClientForTest();
   resetCompanionForTest();
+  resetPinnedCompanionForTest(null, false);
 });
 
 describe("how the companion stands", () => {

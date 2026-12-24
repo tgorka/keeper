@@ -118,6 +118,16 @@ vi.mock("@/lib/ipc/client", () => ({
   menuBarPresenceSet: vi.fn(() => Promise.resolve()),
   uiStartViewGet: vi.fn(() => Promise.resolve("journey")),
   uiStartViewSet: vi.fn(() => Promise.resolve()),
+  companionPinnedGet: vi.fn(() => Promise.resolve(null)),
+  pinnedHotkeyGet: vi.fn(() =>
+    Promise.resolve({ accelerator: "", isDefault: true, active: false, conflict: null }),
+  ),
+  pinnedHotkeySet: vi.fn((accelerator: string) =>
+    Promise.resolve({ accelerator, isDefault: false, active: true, conflict: null }),
+  ),
+  pinnedHotkeyClear: vi.fn(() =>
+    Promise.resolve({ accelerator: "", isDefault: true, active: false, conflict: null }),
+  ),
   uiStartFullscreenGet: vi.fn(() => Promise.resolve(true)),
   uiStartFullscreenSet: vi.fn(() => Promise.resolve()),
   uiOpenFilesInWindowGet: vi.fn(() => Promise.resolve(false)),
@@ -923,8 +933,10 @@ describe("SettingsDialog", () => {
     showCategory("Shortcuts");
 
     // Unset by default: the row renders with "Not set" and a disabled Clear.
-    expect(await screen.findByText("Start / stop recording")).toBeInTheDocument();
-    expect(await screen.findByText("Not set")).toBeInTheDocument();
+    const recordingLabel = await screen.findByText("Start / stop recording");
+    expect(recordingLabel).toBeInTheDocument();
+    const recordingRow = recordingLabel.parentElement as HTMLElement;
+    expect(await within(recordingRow).findByText("Not set")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Clear recording shortcut" })).toBeDisabled();
 
     // Capture ⌃⌥R and assign it via recordingHotkeySet.
@@ -960,7 +972,8 @@ describe("SettingsDialog", () => {
     await waitFor(() => {
       expect(mockRecordingHotkeyClear).toHaveBeenCalledTimes(1);
     });
-    expect(await screen.findByText("Not set")).toBeInTheDocument();
+    const recordingRow = screen.getByText("Start / stop recording").parentElement as HTMLElement;
+    expect(await within(recordingRow).findByText("Not set")).toBeInTheDocument();
   });
 
   it("surfaces the cross-summon conflict warning on the recording row", async () => {
@@ -1025,6 +1038,45 @@ describe("SettingsDialog", () => {
     render(<SettingsDialog open onOpenChange={() => {}} />);
 
     expect(await screen.findByText(VOICE_SHORTCUT_LABEL)).toBeInTheDocument();
+  });
+
+  it("renders the pinned conversation shortcut row with the setting's own label and assigns/clears a chord (Story 2.3)", async () => {
+    mockPosture.mockResolvedValue(false);
+    const { companionPinnedGet, pinnedHotkeySet, pinnedHotkeyClear } = await import(
+      "@/lib/ipc/client"
+    );
+    const { resetPinnedCompanionForTest } = await import("@/lib/stores/pinned-companion");
+    resetPinnedCompanionForTest(null, false);
+    vi.mocked(companionPinnedGet).mockResolvedValueOnce({
+      label: "Harbor guide",
+      threadId: "t-berths",
+      environmentId: null,
+    });
+    render(<SettingsDialog open onOpenChange={() => {}} />);
+    showCategory("Shortcuts");
+
+    expect(await screen.findByText("Open Harbor guide")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: "Clear pinned conversation shortcut" }),
+    ).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Change pinned conversation shortcut" }));
+    const capture = await screen.findByRole("button", {
+      name: "Press a shortcut for Open Harbor guide (Esc to cancel)",
+    });
+    fireEvent.keyDown(capture, { code: "KeyP", key: "p", ctrlKey: true, altKey: true });
+
+    await waitFor(() => {
+      expect(pinnedHotkeySet).toHaveBeenCalledWith("Control+Alt+P");
+    });
+    expect(await screen.findByText("⌃⌥P")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Clear pinned conversation shortcut" }),
+    ).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear pinned conversation shortcut" }));
+    await waitFor(() => expect(pinnedHotkeyClear).toHaveBeenCalledTimes(1));
+    resetPinnedCompanionForTest(null, false);
   });
 
   // ── Capability gating (Story 13.7) ─────────────────────────────────────────

@@ -75,15 +75,17 @@ export function executeCommand(
     }
     actions.runSeq.current += 1;
     const seq = actions.runSeq.current;
-    void openNixi(draft, actions.shell.openCompanion).then((refusal) => {
-      if (seq !== actions.runSeq.current) return;
-      if (refusal === null) {
-        actions.setFeedback(null);
-        actions.onDone();
-      } else {
-        actions.setFeedback(refusal);
-      }
-    });
+    void openNixi(draft, actions.shell.openCompanion, actions.shell.pinnedCompanion).then(
+      (refusal) => {
+        if (seq !== actions.runSeq.current) return;
+        if (refusal === null) {
+          actions.setFeedback(null);
+          actions.onDone();
+        } else {
+          actions.setFeedback(refusal);
+        }
+      },
+    );
     return;
   }
   if (command.argument === "drive") {

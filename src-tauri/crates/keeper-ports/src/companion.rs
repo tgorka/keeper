@@ -61,6 +61,12 @@ pub enum CompanionError {
     /// No such conversation.
     #[error("no such conversation")]
     ThreadNotFound,
+    /// The local companion server has not paired with the linked environment.
+    #[error("the local companion server has not paired with that linked environment")]
+    LinkNotPaired,
+    /// The linked environment's machine did not answer (asleep or offline).
+    #[error("the linked environment's machine did not answer")]
+    PeerUnreachable,
     /// The server refused a command (an archived thread settled, a running
     /// one archived), or keeper refused what it answered: one sentence.
     #[error("{0}")]
@@ -402,6 +408,15 @@ pub enum WindowTarget {
     /// One conversation, optionally with `prompt` filled in as a draft and
     /// never sent.
     Thread { id: String, prompt: Option<String> },
+    /// One conversation on an environment linked from this device's companion
+    /// server (CV/AD-5), opened on the same loopback origin at
+    /// `/linked/<via>/<environment>/<thread>?connect=true`, optionally with
+    /// `prompt` filled in as a draft and never sent.
+    LinkedThread {
+        environment_id: String,
+        id: String,
+        prompt: Option<String>,
+    },
     /// The server's own new-conversation page, with `prompt` filled in and
     /// never sent; without text, opens a page the server accepts for a new
     /// conversation.
