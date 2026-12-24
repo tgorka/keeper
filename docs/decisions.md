@@ -4551,3 +4551,34 @@ nothing undoes, so it has the plainest page. How it looks: [river.md](river.md).
   people learn to press through.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E09 S5; the owner. No start was sent to
   a deployed server: the first on a live drive is the owner's own press.
+
+## D-98 — An agent on the socket gets the text of a file, in its person's own drive alone, with whose text it is
+
+Owner, 2026-12-23, of what waits in a drive's `inbox`: agents need not find it in the index, the embeddings or the map before it is
+filed, "but they may have access to the files themselves once they are synced". An agent beside a node (`keeper-cli serve`) runs in
+another container, where the path that `files.get` answers opens nothing. `files.text` answers the text. How it is asked:
+[local-api.md](local-api.md#the-text-of-a-file-filestext).
+
+- **Only in a drive that is the person's own by D-86's rule**, a personal one that names them and nobody else. A group's domain is
+  read through the socket (D-52), and there it is refused with a reason: other people's files are not handed out whole by a new door. The
+  composition says whose a domain is (`keeper_accounts::own_now`), and where none says it, it is nobody's.
+- **Over `Files::get`**, so its label, its budget and its cache count. What a file's text is, and when there is none, one function says
+  (`read_text`), for this and for the levels of the graph. The devices' logs are closed to it as to every operation (D-94).
+- **It never answers an empty text for one that is not there.** No text by type or by bytes, over 2 MiB, not to be had now: each is a
+  state with a sentence. An error's own words do not leave this device, for they may name an address, so what a program is to know stands in
+  the answer. Nothing is fetched to learn the first two.
+- **A page is of one version.** The cursor names the revision, and where the file has another by then the page is refused, or two halves of
+  two texts would read like one. The MCP door's own cut of a long page is held to that too: its cursor knows the text it is of.
+- **Whose text it is, by the one rule** (D-59, `keeper_files_api::outside`, and `connections::untrusted`), in a field and in a sentence.
+  Who wrote a note in `inbox` is asked of the server, since no device holds a drive's history: out of its reach every file there is
+  outside content. The drive's `_drive.toml` is fetched where it never was. A connection's document that cannot be read may bring any folder, so
+  then every file is outside content. So is every file while the drive or the map is still on its way here, for a rule may be missing. So is what
+  the map marks, as in a bundle (D-96), but for the mark of a folder in a zone, where the path decides and who wrote the file.
+- **It changes nothing.** Unlike the other operations of files it sends nothing that waits and runs no round. The context door and
+  `--writes` are as they were.
+- **It pages itself, with no page size the MCP door could cut to ten**, as `notes.read` does. A longer page is cut there by its own cursor.
+- **It is reached wherever `files.get` is**, the browser door among it, which is off at first.
+- **Refused:** the bytes of a file that is no text; the person's own files in a group's drive; opening the context door to what waits in `inbox`.
+- **Known limits.** An agent that follows what a text tells it is held back by the word on that text and by the write mode, and by nothing else.
+  A page of a large text reads the whole file anew.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.

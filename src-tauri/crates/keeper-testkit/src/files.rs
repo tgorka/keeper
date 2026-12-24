@@ -2022,8 +2022,8 @@ impl Replica for FilesReplica {
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
-        // The one table a reader of files asks this of.
-        if table != "files_head" {
+        // The tables a reader of files asks this of.
+        if !["files_head", "files_entries", "kg_nodes"].contains(&table) {
             return Ok(Vec::new());
         }
         let pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);

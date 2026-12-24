@@ -236,7 +236,8 @@ pub fn compare(files: &Files, input: &CompareInput) -> Result<Value, OpError> {
     Ok(answer)
 }
 
-fn text_of(bytes: Vec<u8>) -> Option<String> {
+/// `bytes` as a text; `None` where they are none.
+pub(super) fn text_of(bytes: Vec<u8>) -> Option<String> {
     if bytes.contains(&0) {
         return None;
     }
