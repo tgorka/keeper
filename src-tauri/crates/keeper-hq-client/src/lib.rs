@@ -870,12 +870,13 @@ impl Hq {
         retire(retired).await;
     }
 
-    /// After [`Self::shutdown`], for a process about to end: wait until what
-    /// was sent is kept. An enrolment on its way may have rotated this
-    /// device's credential at the server, and a refresh of the account's
-    /// session has spent its token; lost, neither can be asked for again. The
-    /// caller bounds it.
+    /// For a process about to end: sign in no more, open nothing more, and
+    /// wait until what was sent is kept. An enrolment on its way may have
+    /// rotated this device's credential at the server, and a refresh of the
+    /// account's session has spent its token; lost, neither can be asked for
+    /// again. The caller bounds it.
     pub async fn settle(&self) {
+        lock(&self.inner).stopped = true;
         drop(self.sending.write().await);
         keeper_core::org_account::session::settle().await;
     }

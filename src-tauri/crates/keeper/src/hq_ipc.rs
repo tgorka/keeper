@@ -390,6 +390,34 @@ pub fn account_changed() {
     reconcile();
 }
 
+/// How long keeper's end waits for what it has sent ([`settle_for_quit`]).
+const SETTLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// keeper ends: what it has sent to sign the person or this device in is
+/// answered and kept first, bounded, and nothing more is sent (D-102). A lost
+/// answer costs a sign-in, or this device its place at the agents server.
+pub fn settle_for_quit() {
+    use keeper_core::org_account::session;
+
+    let settled = async {
+        if in_daemon_mode() {
+            // The device's sign-in is keeperd's, which waits for its own.
+            tokio::time::timeout(SETTLE_WITHIN, session::settle()).await
+        } else {
+            tokio::time::timeout(SETTLE_WITHIN, async {
+                match service() {
+                    Some(hq) => hq.settle().await,
+                    None => session::settle().await,
+                }
+            })
+            .await
+        }
+    };
+    if tauri::async_runtime::block_on(settled).is_err() {
+        tracing::warn!("what keeper sent to sign in was not answered within the quit's bound; the person may have to sign in again");
+    }
+}
+
 /// The agents servers a request may still reach, for the egress list.
 pub fn contacting() -> Vec<String> {
     HQ.get().map(|hq| hq.contacting()).unwrap_or_default()

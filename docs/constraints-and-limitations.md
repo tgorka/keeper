@@ -717,8 +717,9 @@ no framework outside its pinned allowlist, each entry naming its crate):
   deletes it (`keeper-oidc`'s refresh, sign-in and sign-out) holds both locks through
   `keeper_core::org_account::session::hold`, and only that hold writes or deletes the item
   (`Held::store`, `Held::delete`). A refresh runs on a task that outlives whoever asked for the token
-  (`session::UnderWay`, which a quit and keeperd's stop wait for). Code that reads the item in the
-  window goes through `DesktopPlatform`, which holds no copy of it in daemon mode.
+  (`session::UnderWay`; the app's last event and keeperd's stop wait for it, `session::settle`). Code
+  that reads the item in the window goes through `DesktopPlatform`, which in daemon mode holds no copy
+  of it and moves none between the Linux stores (`linux_secrets::get_in_place`).
 - Owed in daemon mode, each a later rung (D-5): the `keeper-hq-file://` and `keeper-hq-blob://`
   byte protocols (they answer `503`); account moves (`account_move.rs`); drive-backed notes vaults
   and the Notes Assistant's note-to-drive focus (`agent_note_drive`, `agent_session_for_note` and

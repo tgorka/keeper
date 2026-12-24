@@ -1491,25 +1491,13 @@ pub fn run_with(mode: Mode) {
                 )
                 .await
             };
-            // A refresh of the account's sign-in that was sent is stored first:
-            // its token is spent, here and for keeper's background service
-            // (D-102).
-            let settled = async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    keeper_core::org_account::session::settle(),
-                )
-                .await
-            };
-            let (shutdown, settled) =
-                tauri::async_runtime::block_on(async { tokio::join!(shutdown, settled) });
-            if shutdown.is_err() {
+            if tauri::async_runtime::block_on(shutdown).is_err() {
                 tracing::warn!("shutdown_all exceeded the quit bound; exiting anyway");
             }
-            if settled.is_err() {
-                tracing::warn!("a refresh of the account's sign-in exceeded the quit bound; the person may have to sign in again");
-            }
         }
+        // The last of every end: after the exit above, and by itself for a
+        // Mac's own Quit (⌘Q, the menu, the dock), which asks for no exit.
+        tauri::RunEvent::Exit => hq_ipc::settle_for_quit(),
         // macOS dock-icon click while the window is hidden re-shows + focuses it.
         // Following a notification click (which activates the app), this is the
         // coarse click-through seam (Story 10.4, Option B): summon+focus, then emit a

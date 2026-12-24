@@ -341,6 +341,11 @@ pub(crate) enum Outcome {
     /// keyring that is locked. Tried again as one that failed, and no reason
     /// to ask the person for a code.
     Unanswered(String),
+    /// A new device was asked for, and what became of it is not known here:
+    /// its answer never came, or could not be kept. Shown as one nobody
+    /// answered, and tried again at the next reconcile alone, for the server
+    /// may have issued one each time.
+    Unsure(String),
 }
 
 /// Say in the log how an attempt ended that got no answer about this device:
@@ -356,6 +361,9 @@ fn say_ended(outcome: &Outcome) {
         ),
         Outcome::Failed(why) | Outcome::Unanswered(why) => {
             tracing::info!(%why, "this device could not sign in to its agents server now; trying again later");
+        }
+        Outcome::Unsure(why) => {
+            tracing::info!(%why, "this device asked its agents server to sign it in and does not know the answer; asking again when the account or a setting changes");
         }
         Outcome::Refused(_) => {}
     }
@@ -426,10 +434,6 @@ enum Ask {
 enum Attempted {
     /// An outcome to remember for this account.
     Done(Outcome),
-    /// A new device was asked for, and what became of it is not known here:
-    /// its answer never came, or could not be kept. Not repeated by itself,
-    /// for the server may have issued one each time.
-    Unsure(String),
     /// A credential was kept (the restart that follows reads it).
     Kept,
     /// The account moved on before anything was sent: nothing to remember,
@@ -521,7 +525,10 @@ impl Hq {
                          this a new device for a name."
                     ),
                 ),
-                (None, Some(Outcome::Failed(why) | Outcome::Unanswered(why))) => vm(
+                (
+                    None,
+                    Some(Outcome::Failed(why) | Outcome::Unanswered(why) | Outcome::Unsure(why)),
+                ) => vm(
                     HqSignInState::Refused,
                     format!(
                         "{why} {host} still knows this device by its old name; keeper tries again."
@@ -578,7 +585,9 @@ impl Hq {
             Some(Outcome::Refused(sentence)) | Some(Outcome::Failed(sentence)) => {
                 vm(HqSignInState::Refused, sentence.clone())
             }
-            Some(Outcome::Unanswered(sentence)) => vm(HqSignInState::Enrolling, sentence.clone()),
+            Some(Outcome::Unanswered(sentence) | Outcome::Unsure(sentence)) => {
+                vm(HqSignInState::Enrolling, sentence.clone())
+            }
         }
     }
 
@@ -638,6 +647,11 @@ impl Hq {
             Some(Outcome::NotOffered | Outcome::SignedOut | Outcome::Refused(_))
         );
         if settled && inner.sign_in.tried.as_ref() == Some(&account) {
+            drop(inner);
+            // What the attempt just cancelled showed goes.
+            if cancelled {
+                self.publish();
+            }
             return;
         }
         // This is the attempt that waited, or comes before it; another
@@ -660,6 +674,9 @@ impl Hq {
             let attempted = hq
                 .sign_in_attempt(generation, &server, pairing, ask, &started, &mine)
                 .await;
+            // Somebody else may have signed in while its request was on the
+            // way: nothing was begun for them then.
+            let moved = hq.sign_in.account() != started;
             let mut inner = lock(&hq.inner);
             let current = inner.generation == generation
                 && inner
@@ -674,23 +691,20 @@ impl Hq {
             }
             inner.sign_in.running = None;
             let again = match attempted {
-                Attempted::Unsure(why) => {
-                    let outcome = Outcome::Failed(why);
-                    say_ended(&outcome);
-                    inner.sign_in.superseded = 0;
-                    inner.sign_in.outcome = Some(outcome);
-                    inner.sign_in.tried = Some(started);
-                    false
-                }
                 Attempted::Done(outcome) => {
                     say_ended(&outcome);
-                    if matches!(outcome, Outcome::Failed(_) | Outcome::Unanswered(_)) {
-                        hq.retry_sign_in(&mut inner);
+                    let again = moved && inner.sign_in.superseded + 1 < SUPERSEDED_LIMIT;
+                    if again {
+                        inner.sign_in.superseded += 1;
+                    } else {
+                        inner.sign_in.superseded = 0;
+                        if matches!(outcome, Outcome::Failed(_) | Outcome::Unanswered(_)) {
+                            hq.retry_sign_in(&mut inner);
+                        }
                     }
-                    inner.sign_in.superseded = 0;
                     inner.sign_in.outcome = Some(outcome);
                     inner.sign_in.tried = Some(started);
-                    false
+                    again
                 }
                 Attempted::Kept => {
                     inner.sign_in.superseded = 0;
@@ -897,7 +911,7 @@ impl Hq {
             Err(error) => {
                 let why = route_sentence(server, &error);
                 return match ask {
-                    Ask::New => Attempted::Unsure(why),
+                    Ask::New => Attempted::Done(Outcome::Unsure(why)),
                     // Asked again it is the same device, or one the server
                     // says it no longer knows.
                     Ask::Adopt => Attempted::Done(Outcome::Unanswered(why)),
@@ -928,7 +942,7 @@ impl Hq {
             Err(error) => {
                 tracing::warn!(%error, "the agents server's credential could not be kept");
                 match ask {
-                    Ask::New => Attempted::Unsure(error.to_string()),
+                    Ask::New => Attempted::Done(Outcome::Unsure(error.to_string())),
                     Ask::Adopt => Attempted::Done(Outcome::Failed(error.to_string())),
                 }
             }

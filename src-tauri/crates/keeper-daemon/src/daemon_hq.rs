@@ -260,10 +260,6 @@ impl Descriptor {
     }
 }
 
-/// How long a stop waits for what the `Hq` sent to be answered and kept
-/// ([`Hq::settle`]), within the stop's own bound for it.
-const SETTLE_WITHIN: Duration = Duration::from_secs(8);
-
 /// What the credential check found ([`preflight`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preflight {
@@ -589,8 +585,8 @@ impl DaemonHq {
     /// Stop the `Hq`: the credential check and its retries end at once, a
     /// start in progress finishes and no start runs after this, the start's
     /// task is ended, and every replica the `Hq` opened is closed before
-    /// this returns (INV-1, security review finding 1). Last, what was sent to
-    /// sign this device in is answered and kept ([`SETTLE_WITHIN`]).
+    /// this returns (INV-1, security review finding 1). [`Self::settle`] comes
+    /// after.
     pub async fn shutdown(&self) {
         self.stopping.send_replace(true);
         *self.gate.lock().await = true;
@@ -604,12 +600,12 @@ impl DaemonHq {
             let _ = task.await;
         }
         self.hq.shutdown().await;
-        if tokio::time::timeout(SETTLE_WITHIN, self.hq.settle())
-            .await
-            .is_err()
-        {
-            tracing::warn!(target: "keeper::daemon", "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
-        }
+    }
+
+    /// Wait until what was sent to sign this device in is answered and kept
+    /// ([`Hq::settle`]); the caller bounds it.
+    pub async fn settle(&self) {
+        self.hq.settle().await;
     }
 }
 

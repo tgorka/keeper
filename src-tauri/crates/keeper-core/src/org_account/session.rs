@@ -11,11 +11,13 @@
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::descriptor::{AccountDescriptor, ForgeOauth, GitScheme, RepoAuthConfig};
 use super::AccountError;
@@ -356,39 +358,75 @@ const HOLD_POLL: Duration = Duration::from_millis(50);
 /// question, or is stuck.
 const HOLD_AT_MOST: Duration = Duration::from_secs(6 * 60);
 
+/// The waits before a renewed session is stored again ([`Held::keep`]).
+const KEEP_AGAIN: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(800),
+    Duration::from_secs(2),
+];
+
 /// Whether keeper may run as two processes here: its window, and its
 /// background service. Elsewhere no file is locked: iOS ends an app that it
 /// suspends while a file in its shared container is.
 const BESIDE: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
-/// How many refreshes, sign-ins and sign-outs this process has under way.
-static UNDER_WAY: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+/// What a process has under way with the account's items: how many
+/// refreshes, sign-ins and sign-outs, and whether it is about to end.
+struct Work {
+    count: watch::Sender<usize>,
+    ending: AtomicBool,
+}
 
-/// One of them, until it drops.
-pub struct UnderWay(());
+/// This process's.
+static WORK: LazyLock<Work> = LazyLock::new(Work::new);
+
+impl Work {
+    fn new() -> Self {
+        Self {
+            count: watch::Sender::new(0),
+            ending: AtomicBool::new(false),
+        }
+    }
+
+    fn begin(&'static self) -> UnderWay {
+        self.count.send_modify(|count| *count += 1);
+        UnderWay(self)
+    }
+
+    async fn settle(&self) {
+        // First, so whoever is not counted yet finds it.
+        self.ending.store(true, Ordering::SeqCst);
+        let mut count = self.count.subscribe();
+        let _ = count.wait_for(|count| *count == 0).await;
+    }
+}
+
+/// One refresh, sign-in or sign-out, until it drops.
+pub struct UnderWay(&'static Work);
 
 impl UnderWay {
     /// Count one from here on: before the task that does it runs, so a
     /// process that ends in between waits for it ([`settle`]).
     #[must_use = "it is under way only while this lives"]
     pub fn begin() -> Self {
-        UNDER_WAY.send_modify(|count| *count += 1);
-        Self(())
+        WORK.begin()
     }
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
-        UNDER_WAY.send_modify(|count| *count = count.saturating_sub(1));
+        self.0
+            .count
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
-/// Wait until this process refreshes nothing any more. For one about to end:
-/// a refresh the provider answered and nobody stored has spent the person's
-/// sign-in, for every keeper on this computer. The caller bounds it.
+/// For a process about to end: begin no refresh any more ([`Held::alone`]),
+/// and wait until those under way are stored. One the provider answered and
+/// nobody stored has spent the person's sign-in, for every keeper on this
+/// computer. The caller bounds the wait.
 pub async fn settle() {
-    let mut under_way = UNDER_WAY.subscribe();
-    let _ = under_way.wait_for(|count| *count == 0).await;
+    WORK.settle().await;
 }
 
 /// One keychain item, held: nobody else refreshes, replaces or deletes it
@@ -416,9 +454,16 @@ enum Beside {
 
 impl Held {
     /// This hold, for spending a refresh token: refused while the other
-    /// keeper may still be spending the same one. A sign-in and a sign-out go
-    /// on without it, for they replace what is stored whatever it is.
+    /// keeper may still be spending the same one, and once this process is
+    /// about to end ([`settle`]) and might not store what it gets for it. A
+    /// sign-in and a sign-out go on, for they replace what is stored whatever
+    /// it is.
     pub fn alone(self) -> Result<Self, AccountError> {
+        if self._under_way.0.ending.load(Ordering::SeqCst) {
+            return Err(AccountError::Unreachable(
+                "keeper is closing; it renews your sign-in when it next runs.".to_owned(),
+            ));
+        }
         match self.beside {
             Beside::Taken => Err(AccountError::Unreachable(
                 "Another keeper on this computer is still renewing your sign-in. Try again later."
@@ -439,6 +484,26 @@ impl Held {
         platform
             .keychain_set(&self.key, &raw)
             .map_err(keychain_error)
+    }
+
+    /// [`Self::store`] for what a provider has just given for a token it
+    /// retired: there is no other copy, so a keychain that refuses it is asked
+    /// again for a few seconds.
+    pub async fn keep<T: Serialize + Sync>(
+        &self,
+        platform: &dyn Platform,
+        item: &T,
+    ) -> Result<(), AccountError> {
+        for wait in KEEP_AGAIN {
+            match self.store(platform, item) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(%error, "account: a renewed sign-in could not be stored; trying again");
+                }
+            }
+            tokio::time::sleep(wait).await;
+        }
+        self.store(platform, item)
     }
 
     /// Delete the item. Without the forge's the next interactive sign-in
@@ -640,38 +705,101 @@ mod tests {
         assert!(matches!(ours, Beside::Locked(_)), "let go, it is taken");
     }
 
-    /// Whoever could not get the lock spends no refresh token; a sign-in and
-    /// a sign-out go on.
-    #[tokio::test]
-    async fn a_refresh_is_refused_while_the_other_keeper_has_the_session() {
-        let held = |beside| async {
-            Held {
-                key: "account/refused/session".to_owned(),
-                beside,
-                _here: lock_here("account/refused/session").lock_owned().await,
-                _under_way: UnderWay::begin(),
-            }
-        };
-        assert!(matches!(
-            held(Beside::Taken).await.alone(),
-            Err(AccountError::Unreachable(_))
-        ));
-        assert!(held(Beside::Unlocked).await.alone().is_ok());
+    fn held(work: &'static Work, here: tokio::sync::OwnedMutexGuard<()>, beside: Beside) -> Held {
+        Held {
+            key: "account/refused/session".to_owned(),
+            beside,
+            _here: here,
+            _under_way: work.begin(),
+        }
     }
 
-    /// A process about to end waits for the refresh it has under way, and for
-    /// nothing once there is none.
+    /// Whoever could not get the lock spends no refresh token, nor does a
+    /// process that is about to end; it waits for the one under way.
     #[tokio::test]
-    async fn a_process_that_ends_waits_for_its_refresh() {
-        let one = UnderWay::begin();
-        let settled = tokio::spawn(settle());
+    async fn a_refresh_needs_both_locks_and_a_process_that_goes_on() {
+        let work: &'static Work = Box::leak(Box::new(Work::new()));
+        let here = || lock_here("account/refused/session").lock_owned();
+        assert!(matches!(
+            held(work, here().await, Beside::Taken).alone(),
+            Err(AccountError::Unreachable(_))
+        ));
+        let one = held(work, here().await, Beside::Unlocked)
+            .alone()
+            .expect("alone");
+
+        let settled = tokio::spawn(work.settle());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!settled.is_finished());
+        assert!(!settled.is_finished(), "one is under way");
         drop(one);
         tokio::time::timeout(Duration::from_secs(5), settled)
             .await
             .expect("at once")
             .expect("settled");
+        assert!(matches!(
+            held(work, here().await, Beside::Unlocked).alone(),
+            Err(AccountError::Unreachable(_))
+        ));
+    }
+
+    /// A keychain that refuses a renewed session at first gets it all the
+    /// same.
+    #[tokio::test]
+    async fn a_renewed_session_is_stored_when_the_keychain_answers_again() {
+        /// Refuses its first two writes.
+        struct Balking(crate::forges::testing::FakePlatform, Mutex<u8>);
+        impl Platform for Balking {
+            fn data_dir(&self) -> Result<PathBuf, crate::error::CoreError> {
+                self.0.data_dir()
+            }
+            fn keychain_set(&self, key: &str, value: &str) -> Result<(), crate::error::CoreError> {
+                let mut writes = self.1.lock().expect("writes");
+                *writes += 1;
+                if *writes < 3 {
+                    return Err(crate::error::CoreError::Internal("not now".to_owned()));
+                }
+                self.0.keychain_set(key, value)
+            }
+            fn keychain_get(&self, key: &str) -> Result<Option<String>, crate::error::CoreError> {
+                self.0.keychain_get(key)
+            }
+            fn keychain_delete(&self, key: &str) -> Result<(), crate::error::CoreError> {
+                self.0.keychain_delete(key)
+            }
+            fn open_url(&self, _: &str) -> Result<(), crate::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &crate::vm::NotifyTarget,
+            ) -> Result<(), crate::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(&self, _: &str) -> Result<PathBuf, crate::error::CoreError> {
+                Err(crate::error::CoreError::Unsupported("none".to_owned()))
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), crate::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), crate::error::CoreError> {
+                Ok(())
+            }
+        }
+        let p = Balking(
+            crate::forges::testing::FakePlatform::default(),
+            Mutex::default(),
+        );
+        hold(&p, "account/acme/session")
+            .await
+            .keep(&p, &"renewed")
+            .await
+            .expect("stored");
+        assert_eq!(
+            p.keychain_get("account/acme/session").expect("read"),
+            Some("\"renewed\"".to_owned())
+        );
     }
 
     /// An item of another setup is deleted, but never under the hands of

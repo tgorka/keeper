@@ -1130,7 +1130,7 @@ async fn sign_in_within(
             let forge = hold(platform, &forge_key(&d.id)).await;
             forge.delete(platform)?;
         }
-        held.store(platform, &session)?;
+        held.keep(platform, &session).await?;
     }
     tracing::info!(account = %d.id, "account signed in");
     Ok(session.identity())
@@ -1263,7 +1263,8 @@ async fn forge_connect_within(
     };
     hold(platform, &forge_key(&d.id))
         .await
-        .store(platform, &stored)
+        .keep(platform, &stored)
+        .await
 }
 
 /// What every authorization of one forge connection shares.
@@ -1554,7 +1555,7 @@ async fn access_token_or_minted(
         })?;
     if let Some(rotated) = tokens.refresh_token() {
         session.refresh_token = Some(rotated.secret().clone());
-        held.store(platform, &session)?;
+        held.keep(platform, &session).await?;
     }
 
     if let Some(id_token) = tokens.id_token() {
@@ -1572,7 +1573,7 @@ async fn access_token_or_minted(
     }
     session.access_token = tokens.access_token().secret().clone();
     session.access_expires_ms = expiry_ms(tokens.expires_in());
-    held.store(platform, &session)?;
+    held.keep(platform, &session).await?;
     // Stored first, so a restore sees the roles the provider now reports.
     session.check_roles(d)?;
     Ok(session.access_token)
@@ -1751,7 +1752,7 @@ async fn forge_token_with(
     if let Some(rotated) = tokens.refresh_token() {
         stored.refresh_token = Some(rotated.secret().clone());
     }
-    held.store(platform, &stored)?;
+    held.keep(platform, &stored).await?;
     Ok(stored.access_token)
 }
 
@@ -3451,6 +3452,55 @@ mod tests {
         a.expect("first");
         b.expect("second");
         assert_eq!(fake.refreshes(), 3, "each caller gets its own refresh");
+    }
+
+    /// Another keeper on this computer has the session's lock and does not
+    /// let go: after the longest wait no refresh token is sent, for a session
+    /// and for a forge.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(start_paused = true)]
+    async fn no_refresh_token_is_sent_without_the_other_keepers_lock() {
+        let fake = start_fake(Behaviour::default());
+        let p = FakePlatform::new(&fake, Browser::Honest);
+        let d = forge_account(&fake, "beside");
+        seed_expired_session(&p, &d);
+        let RepoAuthConfig::Oauth(forge) = &d.config.auth else {
+            panic!("a forge");
+        };
+        let stored = StoredForge {
+            binding: Binding::forge(&d, forge),
+            access_token: "forge-1".to_owned(),
+            refresh_token: Some("forge-refresh-1".to_owned()),
+            expires_ms: Some(1),
+            login: "ana".to_owned(),
+            device_app: None,
+        };
+        session::try_hold(&p, &forge_key("beside"))
+            .expect("nobody's now")
+            .store(&p, &stored)
+            .expect("seed");
+        let theirs: Vec<_> = ["session.lock", "forge.lock"]
+            .iter()
+            .map(|name| {
+                let dir = p.data_dir().expect("dir").join("account");
+                std::fs::create_dir_all(&dir).expect("dir");
+                let file = std::fs::File::create(dir.join(name)).expect("file");
+                file.lock().expect("lock");
+                file
+            })
+            .collect();
+        for refused in [
+            access_token(&p, &http(), &d).await,
+            minted_access_token(&p, &http(), &d).await,
+            forge_token(&p, &http(), &d).await,
+        ] {
+            assert!(
+                matches!(refused, Err(AccountError::Unreachable(_))),
+                "{refused:?}"
+            );
+        }
+        assert!(fake.token_requests().is_empty(), "nothing was spent");
+        drop(theirs);
     }
 
     #[tokio::test]

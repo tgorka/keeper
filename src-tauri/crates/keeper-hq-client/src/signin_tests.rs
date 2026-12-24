@@ -44,6 +44,8 @@ struct FakeSignIn {
     dropped: Arc<AtomicBool>,
     /// The secret store does not answer (a locked keyring).
     locked: AtomicBool,
+    /// No account is set up any more (*Forget this account*).
+    gone: AtomicBool,
 }
 
 impl FakeSignIn {
@@ -61,6 +63,7 @@ impl FakeSignIn {
             hold: Mutex::new(None),
             dropped: Arc::new(AtomicBool::new(false)),
             locked: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         })
     }
 
@@ -112,7 +115,9 @@ impl Drop for DropGuard {
 impl SignIn for FakeSignIn {
     fn account(&self) -> AccountState {
         let now = lock(&self.now).clone();
-        if self.locked.load(Ordering::SeqCst) {
+        if self.gone.load(Ordering::SeqCst) {
+            AccountState::NoAccount
+        } else if self.locked.load(Ordering::SeqCst) {
             AccountState::Unread(snapshot(&now))
         } else if now.signed_in {
             AccountState::SignedIn(snapshot(&now))
@@ -963,7 +968,15 @@ async fn a_new_device_that_got_no_answer_is_not_asked_for_again_by_itself() {
     let hq = world.hq();
     hq.start().await.expect("starts");
     hq.set_server(&world.fake.base).await.expect("sets");
-    status_until(&hq, "unsure", |s| s.sign_in.state == HqSignInState::Refused).await;
+    // Nobody refused it, so nobody is asked for a code.
+    let unsure = |s: &HqStatusVm| {
+        s.sign_in.state == HqSignInState::Enrolling
+            && s.sign_in
+                .sentence
+                .as_deref()
+                .is_some_and(|sentence| !sentence.starts_with("Signing this device in"))
+    };
+    status_until(&hq, "unsure", unsure).await;
     let hour = Duration::from_secs(3600);
     pass(&hq, hour, hour).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -971,6 +984,54 @@ async fn a_new_device_that_got_no_answer_is_not_asked_for_again_by_itself() {
     // The person, or a setting, asks.
     hq.reconcile().await.expect("reconciles");
     status_until(&hq, "enrolled", enrolled).await;
+}
+
+/// The person signs in and changes their mind while the server is slow: what
+/// was shown of the attempt goes with it, signed out or with no account.
+#[tokio::test]
+async fn a_cancelled_attempt_leaves_nothing_on_screen() {
+    let world = World::new(false);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    let state = |state| move |s: &HqStatusVm| s.sign_in.state == state;
+    status_until(&hq, "signed out", state(HqSignInState::SignedOut)).await;
+    for gone in [false, true] {
+        let release = world.hold("before", "/auth/config");
+        world.sign_in.set(|account| account.signed_in = true);
+        hq.reconcile().await.expect("reconciles");
+        status_until(&hq, "signing in", state(HqSignInState::Enrolling)).await;
+        world.sign_in.set(|account| account.signed_in = false);
+        world.sign_in.gone.store(gone, Ordering::SeqCst);
+        hq.reconcile().await.expect("reconciles");
+        let left = if gone {
+            HqSignInState::Unavailable
+        } else {
+            HqSignInState::SignedOut
+        };
+        status_until(&hq, "it went", state(left)).await;
+        drop(release);
+    }
+    assert!(world.asked("/devices/enroll").is_empty());
+}
+
+/// Somebody else signs in while the first one's enrolment is on its way: when
+/// that one is refused, the new one is tried, with nobody asking again.
+#[tokio::test]
+async fn who_signed_in_meanwhile_is_tried_when_the_first_is_refused() {
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    lock(&world.state).enroll_refusals = vec![refusal(403, "hq.adopt.other_person")];
+    let release = world.hold("before", "/devices/enroll");
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    world.until_asked("/devices/enroll", 1).await;
+    world.sign_in.set(|account| account.sign_in = 2);
+    hq.reconcile().await.expect("reconciles");
+    drop(release);
+    let status = status_until(&hq, "the second", enrolled).await;
+    assert_eq!(status.device.expect("device").client_id, "ana.1");
+    assert_eq!(world.asked("/devices/enroll").len(), 2);
 }
 
 /// Nobody was signed in when the renewal came due: it waits, and somebody

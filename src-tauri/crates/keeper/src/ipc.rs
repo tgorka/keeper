@@ -557,6 +557,11 @@ mod os_secrets {
         }
     }
 
+    /// [`get`]: there is one store here, and a read writes nothing.
+    pub fn get_in_place(key: &str) -> Result<Option<String>, String> {
+        get(key)
+    }
+
     pub fn set(key: &str, value: &str) -> Result<(), String> {
         entry(key)?
             .set_password(value)
@@ -603,6 +608,14 @@ mod os_secrets {
         match test_store() {
             Some(store) => store.get(key).map_err(|error| error.to_string()),
             None => linux_secrets::get(key),
+        }
+    }
+
+    /// [`get`], moving nothing between the two stores.
+    pub fn get_in_place(key: &str) -> Result<Option<String>, String> {
+        match test_store() {
+            Some(store) => store.get(key).map_err(|error| error.to_string()),
+            None => linux_secrets::get_in_place(key),
         }
     }
 
@@ -812,11 +825,11 @@ impl Platform for DesktopPlatform {
     ///
     /// The account's session in daemon mode is the exception ([`held_here`]).
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-        let read = || os_secrets::get(key).map_err(|e| PlatformError::Keychain(e).into());
+        let worded = |error| PlatformError::Keychain(error).into();
         if held_here(key, crate::hq_ipc::in_daemon_mode()) {
-            KEYCHAIN_CACHE.read_through(key, read)
+            KEYCHAIN_CACHE.read_through(key, || os_secrets::get(key).map_err(worded))
         } else {
-            read()
+            os_secrets::get_in_place(key).map_err(worded)
         }
     }
 
@@ -15535,6 +15548,33 @@ mod tests {
             .data_dir()
             .expect("data_dir should resolve on the test host");
         assert!(dir.ends_with("dev.tgorka.keeper"));
+    }
+
+    /// The same through the platform itself, over the debug build's file of
+    /// secrets (nextest runs each test in a process of its own): what the
+    /// service stored is what the window's next read answers.
+    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn the_window_reads_the_session_the_service_has_just_stored() {
+        if !cfg!(target_os = "linux") {
+            // Elsewhere the window has no such store.
+            return;
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("secrets.json");
+        let stored = |session: &str| {
+            let secrets = serde_json::json!({"account/acme/session": session, "other": session});
+            std::fs::write(&file, secrets.to_string()).expect("write");
+        };
+        stored("first");
+        std::env::set_var(keeper_daemon::secrets::TEST_SECRETS_VAR, &file);
+        crate::shell_mode::act_as_shell_for_test();
+        let read = |key: &str| DesktopPlatform.keychain_get(key).expect("read");
+        assert_eq!(read("account/acme/session").as_deref(), Some("first"));
+        assert_eq!(read("other").as_deref(), Some("first"));
+        stored("second");
+        assert_eq!(read("account/acme/session").as_deref(), Some("second"));
+        assert_eq!(read("other").as_deref(), Some("first"), "held, as ever");
     }
 
     /// D-102: beside keeper's background service, which refreshes the
