@@ -26,6 +26,7 @@ import {
   FolderOpen,
   History,
   Loader2,
+  MessageSquarePlus,
   Pencil,
   RefreshCw,
   Save,
@@ -51,6 +52,7 @@ import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
+  companionOpen,
   connectionKeep,
   type EditedFile,
   filesDelete,
@@ -64,6 +66,11 @@ import {
 } from "@/lib/ipc/client";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
+import type {
+  PassageComment,
+  PassageSelection,
+  PutCommentsInChat,
+} from "@/lib/viewers/comment-types";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
@@ -80,11 +87,7 @@ import {
 } from "./context-menu";
 import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
 import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
-import {
-  JourneyActionDialog,
-  type JourneyActionOutcome,
-  type JourneyActionRequest,
-} from "./journey-action-dialog";
+import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
@@ -324,6 +327,11 @@ function sentenceOf(error: unknown): string {
 }
 
 let cachedPdfCanvasViewer: PdfCanvasViewerComponent | null = null;
+type CommentsPanelComponent =
+  typeof import("@/components/viewers/comments/comments-panel").CommentsPanel;
+let cachedCommentsPanel: CommentsPanelComponent | null = null;
+type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyActionDialog;
+let cachedActionDialog: ActionDialogComponent | null = null;
 const logLeafFailure = logFailure("journey.leafViewer");
 
 async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
@@ -466,6 +474,16 @@ export interface LeafViewerProps {
   onResolvedName?(name: string): void;
   /** Optional callback fired after this file is renamed or deleted from inside the viewer. */
   onMutated?(outcome: JourneyActionOutcome): void;
+  /**
+   * Optional thread id passed to `companion_open { threadId, prompt }` when putting passage
+   * comments into the chat (story 1.4, CV/AD-9).
+   */
+  commentThreadId?: string;
+  /**
+   * Optional handler that receives the finished comments draft (at most 8,000 characters) instead
+   * of opening the companion window (story 1.5 feeds the docked chat composer here).
+   */
+  onPutCommentsInChat?: PutCommentsInChat;
 }
 
 /** What a link the file holds does when clicked: the webview itself never navigates. */
@@ -557,6 +575,7 @@ function Body({
   onChange,
   onSave,
   onRetry,
+  onPassageSelect,
 }: {
   shown: Shown;
   title: string;
@@ -564,6 +583,7 @@ function Body({
   onChange(next: string): void;
   onSave(next: string): Promise<void>;
   onRetry(): void;
+  onPassageSelect(selection: PassageSelection | null): void;
 }) {
   switch (shown.kind) {
     case "loading":
@@ -614,6 +634,7 @@ function Body({
             onSave={savable ? onSave : undefined}
             preview={{ vaultId: null }}
             editor={TextEditorSurface}
+            onPassageSelect={onPassageSelect}
           />
         </div>
       );
@@ -655,6 +676,8 @@ export function LeafViewer({
   onOpenInWindow,
   onResolvedName,
   onMutated,
+  commentThreadId,
+  onPutCommentsInChat,
 }: LeafViewerProps) {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
@@ -672,6 +695,16 @@ export function LeafViewer({
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
+  const [passageSelection, setPassageSelection] = useState<PassageSelection | null>(null);
+  const [comments, setComments] = useState<readonly PassageComment[]>([]);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentComposing, setCommentComposing] = useState(false);
+  const [CommentsPanelView, setCommentsPanelView] = useState<CommentsPanelComponent | null>(
+    () => cachedCommentsPanel,
+  );
+  const [ActionDialogView, setActionDialogView] = useState<ActionDialogComponent | null>(
+    () => cachedActionDialog,
+  );
   /** A choice between its two texts was on its way when that was told last. */
   const waited = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -707,10 +740,41 @@ export function LeafViewer({
     setDisplayNameOverride(null);
     setVersionsOpen(false);
     setBothOpen(false);
+    setPassageSelection(null);
+    setComments([]);
+    setCommentsOpen(false);
+    setCommentComposing(false);
     waited.current = false;
     openedRef.current = null;
     restoredOverRef.current = null;
   }, [node.id]);
+
+  // Load the comments UI chunk only on first use (leaf-viewer chunk budget).
+  useEffect(() => {
+    if (!commentsOpen || cachedCommentsPanel !== null) return;
+    let live = true;
+    import("@/components/viewers/comments/comments-panel").then((mod) => {
+      cachedCommentsPanel = mod.CommentsPanel;
+      if (live) setCommentsPanelView(() => mod.CommentsPanel);
+    }, logLeafFailure);
+    return () => {
+      live = false;
+    };
+  }, [commentsOpen]);
+
+  // Load the rename/delete/variant action dialog only when first opened (keeps leaf-viewer &
+  // standalone-file-window well under the 30 KB chunk budget).
+  useEffect(() => {
+    if (actionDialog === null || cachedActionDialog !== null) return;
+    let live = true;
+    import("./journey-action-dialog").then((mod) => {
+      cachedActionDialog = mod.JourneyActionDialog;
+      if (live) setActionDialogView(() => mod.JourneyActionDialog);
+    }, logLeafFailure);
+    return () => {
+      live = false;
+    };
+  }, [actionDialog]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on scalar identity + `attempt` so parent re-renders never wipe an active draft.
   useEffect(() => {
@@ -732,6 +796,9 @@ export function LeafViewer({
         restoredOverRef.current = null;
         if (next.kind === "text") {
           openedEntryRef.current = next.entryId;
+          const keptComments = leafDraftsStore.getState().getComments(domain.domain, next.entryId);
+          setComments(keptComments);
+          if (keptComments.length > 0) setCommentsOpen(true);
           const kept = standalone
             ? null
             : leafDraftsStore.getState().getDraft(domain.domain, next.entryId);
@@ -760,6 +827,10 @@ export function LeafViewer({
           }
         } else {
           openedEntryRef.current = "entryId" in next ? next.entryId : null;
+          setComments([]);
+          setCommentsOpen(false);
+          setCommentComposing(false);
+          setPassageSelection(null);
           baseTextRef.current = "";
           overChangedRef.current = false;
           draftRef.current = "";
@@ -860,6 +931,9 @@ export function LeafViewer({
         if (res.recreated && res.entryId !== shown.entryId) {
           if (res.nodeId) recreatedRef.current = { of: nodeRef.current.id, id: res.nodeId };
           leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+          leafDraftsStore
+            .getState()
+            .moveComments(domain.domain, shown.entryId, res.entryId, nodeId());
           openedEntryRef.current = res.entryId;
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }
@@ -957,8 +1031,52 @@ export function LeafViewer({
     }
   };
 
+  const updateComments = useCallback(
+    (updater: (prev: readonly PassageComment[]) => readonly PassageComment[]) => {
+      setComments((prev) => {
+        const next = updater(prev);
+        if (openedEntryRef.current !== null) {
+          leafDraftsStore.getState().setComments({
+            domain: domain.domain,
+            entryId: openedEntryRef.current,
+            nodeId: nodeId(),
+            items: next,
+          });
+        }
+        return next;
+      });
+    },
+    [domain.domain, nodeId],
+  );
+
+  const putCommentsInChat = useCallback<PutCommentsInChat>(
+    async (draftText) => {
+      if (onPutCommentsInChat !== undefined) return await onPutCommentsInChat(draftText);
+      return await companionOpen(
+        commentThreadId !== undefined
+          ? { threadId: commentThreadId, prompt: draftText }
+          : { prompt: draftText },
+      );
+    },
+    [onPutCommentsInChat, commentThreadId],
+  );
+
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
+    if (
+      shown.kind === "text" &&
+      event.altKey &&
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      event.key.toLowerCase() === "c"
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      setCommentsOpen(true);
+      setCommentComposing(true);
+      return;
+    }
     if (
       savable &&
       (event.ctrlKey || event.metaKey) &&
@@ -982,6 +1100,13 @@ export function LeafViewer({
       event.preventDefault();
       event.stopPropagation();
       setBothOpen(false);
+      return;
+    }
+    if (commentsOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      setCommentComposing(false);
+      setCommentsOpen(false);
       return;
     }
     if (standalone) return;
@@ -1049,6 +1174,20 @@ export function LeafViewer({
         shortcut: "Ctrl S",
         disabled: !canSave || saving,
         onSelect: () => void save(draft),
+      });
+    }
+    if (shown.kind === "text") {
+      entries.push({
+        kind: "item",
+        id: "comment-selection",
+        label: "Comment on selection",
+        icon: <MessageSquarePlus className="size-3.5" />,
+        shortcut: "Alt Shift C",
+        disabled: passageSelection === null,
+        onSelect: () => {
+          setCommentsOpen(true);
+          setCommentComposing(true);
+        },
       });
     }
     entries.push({
@@ -1168,6 +1307,33 @@ export function LeafViewer({
               )}
               {saving ? "Saving…" : "Save"}
             </button>
+          )}
+          {shown.kind === "text" && (
+            <>
+              <button
+                type="button"
+                className="journey-viewer-button"
+                aria-label="Comment on selection"
+                aria-keyshortcuts="Alt+Shift+C"
+                disabled={passageSelection === null}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setCommentsOpen(true);
+                  setCommentComposing(true);
+                }}
+              >
+                <MessageSquarePlus className="size-3.5" aria-hidden />
+                Comment
+              </button>
+              <button
+                type="button"
+                className="journey-viewer-button"
+                aria-expanded={commentsOpen}
+                onClick={() => setCommentsOpen((open) => !open)}
+              >
+                Comments{comments.length > 0 ? ` (${comments.length})` : ""}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -1376,36 +1542,59 @@ export function LeafViewer({
               : null
           }
         >
-          <div className="journey-viewer-body" data-testid="journey-viewer-body">
-            <Body
-              shown={shown}
-              title={name}
-              draft={draft}
-              onChange={(next) => {
-                draftRef.current = next;
-                setDraft(next);
-                setSaveMessage(null);
-                setSaveError(overChangedRef.current ? CHANGED_MEANWHILE : null);
-                if (!standalone && shown.kind === "text") {
-                  if (next !== savedText) {
-                    leafDraftsStore.getState().setDraft({
-                      domain: domain.domain,
-                      entryId: shown.entryId,
-                      nodeId: nodeId(),
-                      name: nameRef.current,
-                      draft: next,
-                      baseText: baseTextRef.current,
-                    });
-                  } else if (!overChangedRef.current) {
-                    leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+          <div className="journey-viewer-split">
+            <div className="journey-viewer-body" data-testid="journey-viewer-body">
+              <Body
+                shown={shown}
+                title={name}
+                draft={draft}
+                onChange={(next) => {
+                  draftRef.current = next;
+                  setDraft(next);
+                  setSaveMessage(null);
+                  setSaveError(overChangedRef.current ? CHANGED_MEANWHILE : null);
+                  if (!standalone && shown.kind === "text") {
+                    if (next !== savedText) {
+                      leafDraftsStore.getState().setDraft({
+                        domain: domain.domain,
+                        entryId: shown.entryId,
+                        nodeId: nodeId(),
+                        name: nameRef.current,
+                        draft: next,
+                        baseText: baseTextRef.current,
+                      });
+                    } else if (!overChangedRef.current) {
+                      leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+                    }
                   }
+                }}
+                onSave={async (next) => {
+                  await save(next);
+                }}
+                onRetry={() => setAttempt((n) => n + 1)}
+                onPassageSelect={setPassageSelection}
+              />
+            </div>
+            {commentsOpen && shown.kind === "text" && CommentsPanelView !== null && (
+              <CommentsPanelView
+                fileLink={node.link}
+                fileName={name}
+                selection={passageSelection}
+                composing={commentComposing}
+                onComposingChange={setCommentComposing}
+                comments={comments}
+                onAddComment={(item) => updateComments((prev) => [...prev, item])}
+                onRemoveComment={(id) =>
+                  updateComments((prev) => prev.filter((item) => item.id !== id))
                 }
-              }}
-              onSave={async (next) => {
-                await save(next);
-              }}
-              onRetry={() => setAttempt((n) => n + 1)}
-            />
+                onClearComments={() => updateComments(() => [])}
+                onPutInChat={putCommentsInChat}
+                onClose={() => {
+                  setCommentComposing(false);
+                  setCommentsOpen(false);
+                }}
+              />
+            )}
           </div>
         </WithVersions>
       </div>
@@ -1422,51 +1611,54 @@ export function LeafViewer({
         </footer>
       )}
       <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
-      <JourneyActionDialog
-        request={actionDialog}
-        client={client}
-        domain={domain}
-        // The organise commands are the app window's alone (`window_gate.rs`).
-        filesShell={standalone ? undefined : LEAF_FILES_SHELL}
-        onClose={() => setActionDialog(null)}
-        onComplete={(outcome) => {
-          onMutated?.(outcome);
-          if (outcome.kind === "renamed") {
-            const prevExt = extensionOf(name);
-            const nextExt = extensionOf(outcome.name);
-            if (!outcome.proposed) {
-              setDisplayNameOverride(outcome.name);
-              if (!standalone && openedEntryRef.current !== null) {
-                leafDraftsStore
-                  .getState()
-                  .renameDraft(domain.domain, openedEntryRef.current, outcome.name);
-                leafDraftsStore.getState().renameOpenLeaf(domain.domain, nodeId(), outcome.name);
+      {actionDialog !== null && ActionDialogView !== null && (
+        <ActionDialogView
+          request={actionDialog}
+          client={client}
+          domain={domain}
+          // The organise commands are the app window's alone (`window_gate.rs`).
+          filesShell={standalone ? undefined : LEAF_FILES_SHELL}
+          onClose={() => setActionDialog(null)}
+          onComplete={(outcome) => {
+            onMutated?.(outcome);
+            if (outcome.kind === "renamed") {
+              const prevExt = extensionOf(name);
+              const nextExt = extensionOf(outcome.name);
+              if (!outcome.proposed) {
+                setDisplayNameOverride(outcome.name);
+                if (!standalone && openedEntryRef.current !== null) {
+                  leafDraftsStore
+                    .getState()
+                    .renameDraft(domain.domain, openedEntryRef.current, outcome.name);
+                  leafDraftsStore.getState().renameOpenLeaf(domain.domain, nodeId(), outcome.name);
+                }
+                setSaveMessage(`Renamed to “${outcome.name}”.`);
+                if (prevExt !== nextExt && !dirty) {
+                  setAttempt((n) => n + 1);
+                }
+              } else {
+                setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
               }
-              setSaveMessage(`Renamed to “${outcome.name}”.`);
-              if (prevExt !== nextExt && !dirty) {
-                setAttempt((n) => n + 1);
+            } else if (outcome.kind === "created") {
+              // Why it is on the drive and no variant, the dialog says itself.
+              const { name: made, notice } = outcome.item;
+              if (notice === undefined) setSaveMessage(`Made the variant “${made}”.`);
+            } else if (outcome.kind === "deleted") {
+              if (outcome.proposed) {
+                setSaveMessage("Delete saved as a proposal awaiting review.");
+              } else {
+                if (!standalone && openedEntryRef.current !== null) {
+                  leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
+                  leafDraftsStore.getState().clearComments(domain.domain, openedEntryRef.current);
+                  leafDraftsStore.getState().setOpenLeaf(null);
+                }
+                dirtyRef.current = false;
+                onClose();
               }
-            } else {
-              setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
             }
-          } else if (outcome.kind === "created") {
-            // Why it is on the drive and no variant, the dialog says itself.
-            const { name: made, notice } = outcome.item;
-            if (notice === undefined) setSaveMessage(`Made the variant “${made}”.`);
-          } else if (outcome.kind === "deleted") {
-            if (outcome.proposed) {
-              setSaveMessage("Delete saved as a proposal awaiting review.");
-            } else {
-              if (!standalone && openedEntryRef.current !== null) {
-                leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
-                leafDraftsStore.getState().setOpenLeaf(null);
-              }
-              dirtyRef.current = false;
-              onClose();
-            }
-          }
-        }}
-      />
+          }}
+        />
+      )}
     </>
   );
 
