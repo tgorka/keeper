@@ -11004,6 +11004,10 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return true;
   },
   companion_pinned_get: () => mockPinnedConversation,
+  // Linux dictation: a second of quiet sound; `companion.transcribe` answers its words.
+  dictation_start: () => 1,
+  dictation_stop: () => new ArrayBuffer(32_000),
+  dictation_cancel: () => null,
   companion_pinned_set: (payload) => {
     const label = String(payload.label ?? "").trim() || "Pinned conversation";
     const threadId = String(payload.threadId ?? "").trim();

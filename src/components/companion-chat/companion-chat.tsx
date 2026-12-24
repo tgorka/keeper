@@ -42,6 +42,11 @@ import {
 } from "react";
 import { AgentAnswer } from "@/components/agents/agent-answer";
 import { Button } from "@/components/ui/button";
+import {
+  DictationMic,
+  insertDictatedText,
+  type SelectionRange,
+} from "@/components/voice/dictation-mic";
 import { coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { companionOpen } from "@/lib/ipc/client";
@@ -332,6 +337,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
     const pendingSendRef = useRef<PendingSend | null>(readPendingSend(threadId));
     const listRef = useRef<HTMLDivElement | null>(null);
     const inputRef = useRef<HTMLTextAreaElement | null>(null);
+    const selectionRef = useRef<SelectionRange | null>(null);
     const atBottomRef = useRef<boolean>(true);
 
     const setDraftSynced = useCallback((next: string) => {
@@ -516,6 +522,38 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
         if (sendError !== null) setSendError(null);
       },
       [sendError, setDraftSynced, threadId],
+    );
+
+    const recordSelection = useCallback(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      selectionRef.current = {
+        start: el.selectionStart ?? el.value.length,
+        end: el.selectionEnd ?? el.value.length,
+      };
+    }, []);
+
+    const handleDictated = useCallback(
+      (text: string) => {
+        const el = inputRef.current;
+        const activeSelection =
+          el && document.activeElement === el
+            ? {
+                start: el.selectionStart ?? el.value.length,
+                end: el.selectionEnd ?? el.value.length,
+              }
+            : selectionRef.current;
+        const { value, cursor } = insertDictatedText(draftRef.current, text, activeSelection);
+        handleDraftChange(value);
+        selectionRef.current = { start: cursor, end: cursor };
+        requestAnimationFrame(() => {
+          const target = inputRef.current;
+          if (!target) return;
+          target.focus();
+          target.setSelectionRange(cursor, cursor);
+        });
+      },
+      [handleDraftChange],
     );
 
     const dispatchSend = useCallback(async () => {
@@ -767,7 +805,16 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
               aria-label="Message"
               data-testid="companion-chat-input"
               value={draft}
-              onChange={(event) => handleDraftChange(event.target.value)}
+              onChange={(event) => {
+                selectionRef.current = {
+                  start: event.target.selectionStart ?? event.target.value.length,
+                  end: event.target.selectionEnd ?? event.target.value.length,
+                };
+                handleDraftChange(event.target.value);
+              }}
+              onSelect={recordSelection}
+              onKeyUp={recordSelection}
+              onClick={recordSelection}
               onKeyDown={handleKeyDown}
               placeholder="Write a message…"
               rows={2}
@@ -805,6 +852,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
               </Button>
             </div>
           </div>
+          <DictationMic onDictated={handleDictated} disabled={sending} />
         </footer>
       </section>
     );

@@ -34,6 +34,7 @@ keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 # and the exchange of two names in one step.
 futures-util = { workspace = true }
 keeper-paths = { path = "../keeper-paths" }
+base64 = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 chrono = { workspace = true }

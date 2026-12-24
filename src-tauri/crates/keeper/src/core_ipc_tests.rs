@@ -983,6 +983,8 @@ mod daemon_mode {
             ("companion.transcript", true),
             ("companion.send", true),
             ("companion.stop", true),
+            ("companion.speech_status", true),
+            ("companion.transcribe", true),
             ("companion.connect", false),
             ("companion.disconnect", false),
             ("companion.keep", false),
@@ -1026,6 +1028,8 @@ mod daemon_mode {
         assert_eq!(effect_of("companion.transcript"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.send"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.stop"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.speech_status"), Some(Effect::Secret));
+        assert_eq!(effect_of("companion.transcribe"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.window"), Some(Effect::Secret));
         // keeper's window refuses `companion.window` at `person_call`,
         // before it travels.

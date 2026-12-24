@@ -42,6 +42,7 @@ pub mod run;
 pub mod saved;
 pub mod send;
 pub mod settings;
+pub mod speech;
 pub mod status;
 pub mod transcript;
 pub mod window;
@@ -82,6 +83,11 @@ pub enum Fault {
     LinkNotPaired,
     /// The linked environment's machine did not answer (asleep or offline; `UNAVAILABLE`).
     PeerUnreachable,
+    /// Local speech dictation failed or was refused (CV/AD-14, C2-REQ-21).
+    Speech {
+        kind: speech::SpeechRefusal,
+        sentence: String,
+    },
     /// An input the operation cannot take (`INVALID_ARGUMENT`): the field
     /// and what is wrong with it.
     Invalid { field: &'static str, detail: String },
@@ -99,6 +105,7 @@ impl Fault {
             Self::UnknownThread => keeper_companion_api::UNKNOWN_THREAD,
             Self::LinkNotPaired => keeper_companion_api::LINK_NOT_PAIRED,
             Self::PeerUnreachable => keeper_companion_api::PEER_UNREACHABLE,
+            Self::Speech { kind, .. } => kind.as_str(),
             Self::Invalid { field, .. } => field,
         }
     }

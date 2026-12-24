@@ -31,8 +31,9 @@ use std::time::Duration;
 
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Clock, CompanionError, CompanionServer, Cursor, Grant,
-    GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, ThreadWatchEvent,
-    Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
+    GrantState, Organize, Page, Refusal, Secrets, ServerFacts, Snapshot, SpeechFault,
+    SpeechRequest, SpeechStatus, ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace,
+    WindowSession, WindowTarget,
 };
 use serde_json::{json, Value};
 
@@ -44,6 +45,7 @@ mod http;
 mod limits;
 mod peer;
 mod socket;
+mod speech;
 mod thread_watch;
 #[cfg(unix)]
 mod trust;
@@ -136,6 +138,9 @@ pub(crate) struct Timing {
     /// One HTTP read with the credential, one call on a socket, and a
     /// subscription's catching up, each whole.
     pub request: Duration,
+    /// One local speech transcription request (CPU models on a slow laptop
+    /// can take longer than an ordinary metadata read).
+    pub transcribe: Duration,
     /// One run of T3's command line.
     pub cli: Duration,
     /// A socket's opening, whole: the TCP connect, the check of who took
@@ -166,6 +171,7 @@ impl Default for Timing {
             probe: Duration::from_secs(3),
             check: Duration::from_secs(10),
             request: Duration::from_secs(30),
+            transcribe: Duration::from_secs(120),
             cli: Duration::from_secs(8),
             connect: Duration::from_secs(5),
             tick: Duration::from_millis(200),
@@ -745,6 +751,17 @@ impl CompanionServer for T3Server {
 
     fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
         Box::pin(self.window_end())
+    }
+
+    fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
+        Box::pin(self.local_speech_status())
+    }
+
+    fn transcribe_local(
+        &self,
+        request: SpeechRequest,
+    ) -> BoxFuture<'_, Result<String, SpeechFault>> {
+        Box::pin(self.local_transcribe(request))
     }
 }
 

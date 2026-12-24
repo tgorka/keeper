@@ -61,6 +61,11 @@ pub const TRANSCRIPT: &str = "companion.transcript";
 pub const SEND: &str = "companion.send";
 /// Stop the active run of one conversation.
 pub const STOP: &str = "companion.stop";
+/// Whether T3's local speech transcriber on this device is ready (CV/AD-14).
+pub const SPEECH_STATUS: &str = "companion.speech_status";
+/// Transcribe 16 kHz mono PCM16 audio through T3's local transcriber on this
+/// device alone, returning draft text (CV/AD-14, C2-REQ-19..C2-REQ-21).
+pub const TRANSCRIBE: &str = "companion.transcribe";
 /// What Settings shows: what was found, the projects known, what the person
 /// chose to keep, and the drives with their readers.
 pub const SETTINGS: &str = "companion.settings";
@@ -72,9 +77,18 @@ pub const WINDOW: &str = "companion.window";
 pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
-/// name (CO/AD-4, CV/AD-3): every other `companion.*` is refused to it.
+/// name (CO/AD-4, CV/AD-3, CV/AD-14): every other `companion.*` is refused to it.
 pub const DETACHED_ATLAS: &[&str] = &[
-    STATUS, THREADS, NEXT, ORGANIZE, SAVE, TRANSCRIPT, SEND, STOP,
+    STATUS,
+    THREADS,
+    NEXT,
+    ORGANIZE,
+    SAVE,
+    TRANSCRIPT,
+    SEND,
+    STOP,
+    SPEECH_STATUS,
+    TRANSCRIBE,
 ];
 
 /// The operations no webview may dispatch, keeper's main window included:
@@ -95,6 +109,28 @@ pub const LINK_NOT_PAIRED: &str = "link_not_paired";
 /// The reason when a linked environment's machine did not answer (asleep or
 /// offline; CV/AD-5, C2-REQ-08).
 pub const PEER_UNREACHABLE: &str = "peer_unreachable";
+/// The reason when T3's local transcriber is busy (C2-REQ-21).
+pub const SPEECH_BUSY: &str = "speech_busy";
+/// The reason when no local speech model is installed in T3 yet (C2-REQ-21).
+pub const SPEECH_NO_MODEL: &str = "speech_no_model";
+/// The reason when T3's active local model does not support the chosen language (C2-REQ-21).
+pub const SPEECH_UNSUPPORTED_LANGUAGE: &str = "speech_unsupported_language";
+/// The reason when T3 cannot run local dictation on this device (CV/AD-14).
+pub const SPEECH_UNAVAILABLE: &str = "speech_unavailable";
+/// The reason when a dictation recording contained no speech (CV/AD-14).
+pub const SPEECH_NOTHING_HEARD: &str = "speech_nothing_heard";
+/// The reason when a dictation recording exceeds keeper's duration/size bound.
+pub const SPEECH_TOO_LONG: &str = "speech_too_long";
+
+/// Sample rate (Hz) of 16-bit mono PCM audio sent to `companion.transcribe`.
+pub const SPEECH_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Maximum duration (seconds) of a single dictation recording.
+pub const SPEECH_MAX_DURATION_SECS: u32 = 60;
+/// Maximum raw PCM16 byte length (`60 s * 16,000 Hz * 2 bytes`).
+pub const SPEECH_MAX_PCM16_BYTES: usize =
+    (SPEECH_MAX_DURATION_SECS as usize) * (SPEECH_SAMPLE_RATE_HZ as usize) * 2;
+/// Maximum base64-encoded string length for [`SPEECH_MAX_PCM16_BYTES`].
+pub const SPEECH_MAX_B64_BYTES: usize = SPEECH_MAX_PCM16_BYTES.div_ceil(3) * 4;
 
 /// The person's device switch (CO/AD-2): no file and no home document sets
 /// it, and while it is off keeper reads nothing of the companion's.
@@ -567,6 +603,60 @@ pub struct StopInput {
 pub struct StoppedVm {
     #[ts(type = "number")]
     pub sequence: u64,
+}
+
+/// `companion.speech_status`'s answer (CV/AD-14): whether T3 on this device
+/// can run local dictation right now, its active model, supported languages,
+/// and any refusal sentence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionSpeechStatusVm {
+    pub ready: bool,
+    pub model: Option<String>,
+    pub languages: Vec<String>,
+    pub max_duration_secs: u32,
+    pub reason: Option<String>,
+    pub sentence: Option<String>,
+}
+
+/// `companion.transcribe`'s input (CV/AD-14, C2-REQ-19..C2-REQ-21): bounded
+/// 16 kHz mono signed 16-bit little-endian PCM audio (base64) and an optional
+/// language tag (`"pl"`, `"en"`, `"auto"`). Audio bytes never print in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TranscribeInput {
+    pub audio_pcm16_b64: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub language: Option<String>,
+}
+
+impl std::fmt::Debug for TranscribeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscribeInput")
+            .field("audio_b64_len", &self.audio_pcm16_b64.len())
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+/// `companion.transcribe`'s answer (CV/AD-14, C2-REQ-20): the draft text from
+/// T3's local transcriber. Transcribed text never prints in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TranscriptTextVm {
+    pub text: String,
+}
+
+impl std::fmt::Debug for TranscriptTextVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptTextVm")
+            .field("text_len", &self.text.len())
+            .finish()
+    }
 }
 
 /// `companion.transcript`'s input (CV/AD-3, CV/AD-4, C2-REQ-09).
@@ -1050,6 +1140,26 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<StopInput>,
         schema::<StoppedVm>,
         &["companion", "stop"],
+    ),
+    op(
+        SPEECH_STATUS,
+        Kind::Query,
+        Effect::Secret,
+        "whether the companion server's local speech transcriber on this device is ready, for \
+         keeper's own windows alone",
+        schema::<CompanionNoInput>,
+        schema::<CompanionSpeechStatusVm>,
+        &["companion", "speech-status"],
+    ),
+    op(
+        TRANSCRIBE,
+        Kind::Command,
+        Effect::Decide,
+        "transcribe bounded local dictation audio through the companion server's local route \
+         alone, for keeper's own windows alone",
+        schema::<TranscribeInput>,
+        schema::<TranscriptTextVm>,
+        &["companion", "transcribe"],
     ),
     op(
         SETTINGS,

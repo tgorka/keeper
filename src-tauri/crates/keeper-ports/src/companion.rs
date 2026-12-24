@@ -596,6 +596,71 @@ pub enum WindowSession {
     Expired,
 }
 
+/// Local speech transcriber status on this device's companion server
+/// (`GET /api/voice/status`, CV/AD-14).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpeechStatus {
+    /// Whether the server supports local transcription on this device.
+    pub supported: bool,
+    /// Why local transcription is unsupported, when `supported` is `false`.
+    pub unsupported_reason: Option<String>,
+    /// Local transcriber state as reported by the server (`"missing-model"`,
+    /// `"ready"`, `"transcribing"`).
+    pub state: Option<String>,
+    /// Human-readable active local model name, if any.
+    pub model: Option<String>,
+    /// Active local model identifier, if any.
+    pub model_id: Option<String>,
+    /// Languages supported by the active local model, if reported.
+    pub languages: Option<Vec<String>>,
+    /// Whether the active local model supports automatic language detection.
+    pub supports_language_detection: Option<bool>,
+}
+
+/// One local transcription request: 16 kHz mono signed 16-bit little-endian
+/// PCM bytes plus an optional language hint (`"pl"`, `"en"`, `"auto"`, etc.).
+///
+/// Audio bytes are never printed by [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SpeechRequest {
+    pub pcm16: Vec<u8>,
+    pub language: Option<String>,
+}
+
+impl std::fmt::Debug for SpeechRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpeechRequest")
+            .field("pcm16_bytes", &self.pcm16.len())
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+/// Why a local speech call failed or was refused by this device's companion
+/// server (CV/AD-14, C2-REQ-19..C2-REQ-21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechFault {
+    /// Underlying companion server fault (not running, not connected, revoked,
+    /// not yours, protocol, unreachable, etc.).
+    Companion(CompanionError),
+    /// The local transcriber is busy (`speech_busy`).
+    Busy,
+    /// No local speech model is installed yet (`missing-model` or
+    /// `invalid_command` on `/api/voice/transcribe`).
+    MissingModel,
+    /// Local speech is not supported on this device (`speech_unavailable` or
+    /// `supported: false`).
+    Unsupported(Option<String>),
+    /// The server rejected the audio payload (`invalid_audio`).
+    InvalidAudio,
+}
+
+impl From<CompanionError> for SpeechFault {
+    fn from(error: CompanionError) -> Self {
+        Self::Companion(error)
+    }
+}
+
 /// The person's own companion server on this device (CO/AD-1): found, never
 /// started; reached over loopback only.
 ///
@@ -675,6 +740,20 @@ pub trait CompanionServer: Send + Sync {
     /// End the window's session on the server and forget it here, as
     /// [`CompanionServer::revoke`] does keeper's.
     fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Local speech transcriber status on this device's companion server
+    /// (`GET /api/voice/status`, CV/AD-14). Never calls any cloud route.
+    fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
+        Box::pin(async { Err(SpeechFault::Unsupported(None)) })
+    }
+    /// Transcribe 16 kHz mono PCM16 audio through the local transcriber on this
+    /// device's companion server (`POST /api/voice/transcribe`, CV/AD-14).
+    /// Never calls any cloud route or non-loopback address.
+    fn transcribe_local(
+        &self,
+        _request: SpeechRequest,
+    ) -> BoxFuture<'_, Result<String, SpeechFault>> {
+        Box::pin(async { Err(SpeechFault::Unsupported(None)) })
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +816,18 @@ mod tests {
             assert!(!printed.contains("SENTINEL"), "{printed}");
             assert!(printed.contains("127.0.0.1:1"), "{printed}");
         }
+    }
+
+    /// Audio bytes never print in `SpeechRequest`'s `Debug`.
+    #[test]
+    fn speech_request_debug_omits_audio_bytes() {
+        let req = SpeechRequest {
+            pcm16: b"SENTINEL-AUDIO-BYTES".to_vec(),
+            language: Some("pl".to_owned()),
+        };
+        let printed = format!("{req:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+        assert!(printed.contains("pcm16_bytes: 20"), "{printed}");
     }
 
     /// Only what the person alone can mend ends a watch.

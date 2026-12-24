@@ -22,6 +22,8 @@ fn every_operation_has_its_effect() {
         (TRANSCRIPT, Effect::Secret),
         (SEND, Effect::Decide),
         (STOP, Effect::Decide),
+        (SPEECH_STATUS, Effect::Secret),
+        (TRANSCRIBE, Effect::Decide),
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
@@ -52,7 +54,18 @@ fn every_operation_has_its_effect() {
 fn the_atlas_list_is_the_five_marked_operations() {
     assert_eq!(
         DETACHED_ATLAS,
-        &[STATUS, THREADS, NEXT, ORGANIZE, SAVE, TRANSCRIPT, SEND, STOP]
+        &[
+            STATUS,
+            THREADS,
+            NEXT,
+            ORGANIZE,
+            SAVE,
+            TRANSCRIPT,
+            SEND,
+            STOP,
+            SPEECH_STATUS,
+            TRANSCRIBE,
+        ]
     );
     for id in [WINDOW, WINDOW_SIGN_IN, SETTINGS, CONNECT, DISCONNECT, KEEP] {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
@@ -173,4 +186,21 @@ fn a_windows_answers_print_nothing() {
         "{send_printed}"
     );
     assert!(send_printed.contains("cmd-1"), "{send_printed}");
+    let transcribe = TranscribeInput {
+        audio_pcm16_b64: "SENTINEL-AUDIO-B64".to_owned(),
+        language: Some("pl".to_owned()),
+    };
+    let transcribe_printed = format!("{transcribe:?}");
+    assert!(
+        !transcribe_printed.contains("SENTINEL-AUDIO-B64"),
+        "{transcribe_printed}"
+    );
+    let transcript = TranscriptTextVm {
+        text: "SENTINEL-DICTATED-TEXT".to_owned(),
+    };
+    let transcript_printed = format!("{transcript:?}");
+    assert!(
+        !transcript_printed.contains("SENTINEL-DICTATED-TEXT"),
+        "{transcript_printed}"
+    );
 }

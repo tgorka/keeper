@@ -74,6 +74,8 @@ fn input(operation: &str) -> Value {
         "companion.transcript" => json!({"threadId": "t1"}),
         "companion.send" => json!({"threadId": "t1", "text": "hello", "commandId": "cmd-1"}),
         "companion.stop" => json!({"threadId": "t1", "commandId": "cmd-stop-1"}),
+        "companion.speech_status" => json!({}),
+        "companion.transcribe" => json!({"audioPcm16B64": "AAAA"}),
         "companion.window_sign_in" => json!({"confirmed": true}),
         _ => json!({}),
     }

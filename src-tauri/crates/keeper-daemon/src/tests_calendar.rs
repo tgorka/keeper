@@ -49,6 +49,19 @@ fn event(id: &str, status: &str) -> Value {
 struct Window {
     hq: Arc<Hq>,
     linked: bool,
+    /// What opens files here in the background (the search index) holds this open; a test
+    /// that says the drive was left shuts it first, for opening takes that mark away.
+    door: Arc<std::sync::RwLock<bool>>,
+}
+
+impl Window {
+    fn through<T>(&self, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let shut = self.door.read().expect("the door");
+        if *shut {
+            return Err("shut".to_owned());
+        }
+        open()
+    }
 }
 
 impl Shell for Window {
@@ -59,13 +72,13 @@ impl Shell for Window {
         if !self.linked {
             return Err("not linked".to_owned());
         }
-        crate::ports::open_files(hq, domain)
+        self.through(|| crate::ports::open_files(hq, domain))
     }
     fn open_files_here(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
-        crate::ports::open_files_here(hq, domain)
+        self.through(|| crate::ports::open_files_here(hq, domain))
     }
     fn open_files_to_fetch(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
-        crate::ports::open_files_with(hq, domain, true, false)
+        self.through(|| crate::ports::open_files_with(hq, domain, true, false))
     }
     fn vaults(&self) -> Arc<dyn keeper_core_adapter::notes::NotesVaults> {
         crate::ports::DaemonPorts::new(None, crate::shell::ShellLink::new()).vaults()
@@ -78,6 +91,7 @@ struct World {
     server: StandIn,
     hq: Arc<Hq>,
     opener: Arc<Linked>,
+    door: Arc<std::sync::RwLock<bool>>,
 }
 
 /// The unit `scopes` as one the server gave once.
@@ -151,6 +165,7 @@ impl World {
             server,
             hq,
             opener,
+            door: Arc::default(),
         }
     }
 
@@ -163,6 +178,7 @@ impl World {
         let shell: Arc<dyn Shell> = Arc::new(Window {
             hq: Arc::clone(&self.hq),
             linked,
+            door: Arc::clone(&self.door),
         });
         assert!(core
             .bind_if_changed(self.dir.path(), &shell)
@@ -353,10 +369,21 @@ async fn a_domain_that_was_left_is_not_opened_to_look() {
     let (server, state) = w.hq.files_state(DB).expect("a place");
     let layout = keeper_files::Layout::under(&state);
     let left = || keeper_files::local::has_left(&layout, &server, DB);
+    // Whoever is opening it in the background is through, and nobody opens it after.
+    *w.door.write().expect("the door") = true;
     keeper_files::local::fence_left(&layout, &server, DB).expect("left");
     assert!(left());
     let refused = unlinked.local().call("calendar.days", w.asking(DB)).await;
     assert_eq!(refused.expect_err("it was left").reason, "not_open");
+    // The calendar's own way, through a door that is open: it does not take it.
+    let mut held = w.hq.sources().into_iter();
+    let source = held.find(|one| one.database == DB).expect("held");
+    let calendar = Window {
+        hq: Arc::clone(&w.hq),
+        linked: false,
+        door: Arc::default(),
+    };
+    assert!(crate::calendar::files_of(&calendar, &w.hq, &source).is_err());
     assert!(left());
 }
 

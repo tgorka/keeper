@@ -123,6 +123,10 @@ mod recorder;
 // Audio on Linux: the microphone and the computer's sound through GStreamer.
 #[cfg(target_os = "linux")]
 mod recorder_linux;
+// Dictation on Linux: the microphone for as long as a person speaks a draft (story 2.7).
+mod dictation_ipc;
+#[cfg(target_os = "linux")]
+mod dictation_linux;
 // Audio recording as the river map asks for it: setup, start, pause, resume.
 mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
@@ -1315,6 +1319,8 @@ pub fn run_with(mode: Mode) {
     let builder = builder.on_window_event(|window, event| {
         // Any window: a file dropped on it is one it may attach (D-53).
         attach_files::heard(window.label(), event);
+        // Any window: dictation ends with it, or when it is closed out of sight.
+        dictation_ipc::window_event(window.label(), event);
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
