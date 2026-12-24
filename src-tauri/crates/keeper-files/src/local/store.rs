@@ -784,7 +784,14 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn named_places(&self, drive: &str) -> Result<NamedPlaces, FilesError> {
-        let conn = self.conn();
+        self.read_named_places(&self.conn(), drive)
+    }
+
+    fn read_named_places(
+        &self,
+        conn: &rusqlite::Connection,
+        drive: &str,
+    ) -> Result<NamedPlaces, FilesError> {
         let value: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -799,15 +806,6 @@ impl LocalStore {
             .unwrap_or_default())
     }
 
-    /// Replace [`Self::named_places`] of `drive`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FilesError::Storage`] on SQLite failure.
-    pub fn set_named_places(&self, drive: &str, places: &NamedPlaces) -> Result<(), FilesError> {
-        self.write_json(&self.conn(), &self.named_places_key(drive), places)
-    }
-
     /// The folders that were `drive`'s sessions folder before the one it has,
     /// the oldest first.
     ///
@@ -816,19 +814,41 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite failure, and for a list that
     /// does not read: what stays on this device is not to be guessed.
     pub fn former_zones(&self, drive: &str) -> Result<Vec<String>, FilesError> {
+        self.read_list(&self.former_zones_key(drive))
+    }
+
+    fn read_list(&self, key: &str) -> Result<Vec<String>, FilesError> {
         let value: Option<String> = self
             .conn()
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![self.former_zones_key(drive)],
-                |r| r.get(0),
-            )
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(db_err)?;
         value.map_or(Ok(Vec::new()), |value| {
             serde_json::from_str(&value)
                 .map_err(|error| FilesError::Storage(format!("local: {error}")))
         })
+    }
+
+    /// The entries of `drive` whose files were stepping aside for others when
+    /// keeper last wrote it down; none once each is recorded where it lies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure, and for a list that
+    /// does not read.
+    pub fn asides(&self, drive: &str) -> Result<Vec<String>, FilesError> {
+        self.read_list(&self.asides_key(drive))
+    }
+
+    /// Replace [`Self::asides`] of `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_asides(&self, drive: &str, entries: &[String]) -> Result<(), FilesError> {
+        self.write_json(&self.conn(), &self.asides_key(drive), &entries)
     }
 
     /// Add `zone` to [`Self::former_zones`] of `drive`, once.
@@ -859,6 +879,10 @@ impl LocalStore {
         )
         .map_err(db_err)?;
         Ok(())
+    }
+
+    fn asides_key(&self, drive: &str) -> String {
+        format!("asides:{}:{}:{drive}", self.server, self.domain)
     }
 
     fn former_zones_key(&self, drive: &str) -> String {
@@ -1538,6 +1562,63 @@ impl LocalStore {
         let tx = conn.transaction().map_err(db_err)?;
         self.write_pin_rules(&tx, drive, rules)?;
         tx.commit().map_err(db_err)
+    }
+
+    /// [`Self::set_pin_rules`], and the entry each of `chosen` stood for
+    /// forgotten ([`Self::named_places`]), together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_pin_rules_anew(
+        &self,
+        drive: &str,
+        rules: &[String],
+        chosen: &[String],
+    ) -> Result<(), FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        self.write_pin_rules(&tx, drive, rules)?;
+        self.forget_named(&tx, drive, chosen)?;
+        tx.commit().map_err(db_err)
+    }
+
+    /// [`Self::set_roles`], and the entry each of `chosen` stood for forgotten
+    /// ([`Self::named_places`]), together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_roles_anew(
+        &self,
+        drive: &str,
+        roles: &keeper_files_api::roles::DriveRoles,
+        chosen: &[String],
+    ) -> Result<(), FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        self.write_roles(&tx, drive, roles)?;
+        self.forget_named(&tx, drive, chosen)?;
+        tx.commit().map_err(db_err)
+    }
+
+    fn forget_named(
+        &self,
+        conn: &rusqlite::Connection,
+        drive: &str,
+        places: &[String],
+    ) -> Result<(), FilesError> {
+        let mut named = self.read_named_places(conn, drive)?;
+        let before = named.len();
+        named.retain(|place, _| !places.contains(place));
+        if named.len() == before {
+            return Ok(());
+        }
+        self.write_json(conn, &self.named_places_key(drive), &named)
     }
 
     fn write_pin_rules(

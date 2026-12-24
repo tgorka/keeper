@@ -4625,12 +4625,14 @@ old name left the disk at once.
 - **What stays on this device stays on it.** A session's workspace goes along where it is a workspace at the new place too. Where it would be a folder
   like any other, for its session left the sessions folder or that folder's role could not follow, the folder is not renamed whole and
   the workspace stays behind. A sessions folder of before is remembered (`former_zones`), and what a workspace still holds there is not sent
-  either. A drive the person took the role from has no sessions, as before.
+  either, while the drive has a sessions folder. So a folder that was named by mistake keeps what lies in it as `active/<name>/workspace` on the device.
 - **From the top down, each in its turn.** A folder that goes into one still on its way, or that takes a name another is about to leave, waits.
   What cannot be renamed whole, for its new name is taken here or the volume has no identities, is followed file by file; a file waits for its place
-  too, and of files that wait for each other one steps aside.
-- **A file followed is no change.** One known by its identity to be another entry's is not sent for the entry the drive has at that path, nor as
-  a new one. Before, a file that followed under a pass on its way could be sent as the other's new content.
+  too, and of files that wait for each other in a ring one steps aside. Which ones do is written down first, so a cut in that moment is mended by
+  the next start, and an edit made in it goes with the file.
+- **What a pass sends is what it walked.** Another thread may follow the drive while a pass is on its way. A file that is not the one the walk found, whose
+  entry lies elsewhere by now, or that is known by its identity to be another entry's of the drive is not sent; the next pass looks again. Before, such a
+  file could be sent as the other's new content.
 - **A drive's roles and its pin rules are of folders and not of names.** A round remembers which entry each of them stood for, and where it lay
   (`named_places`), and writes the new path when the entry lies or is called otherwise, whoever did it. It is asked before the pins are fetched and before
   anything is let go of.
@@ -4639,7 +4641,7 @@ old name left the disk at once.
   is there now, and not the one that was there once.
 - **Who reads a drive by its roles looks again**: the window does when the held drives differ, with the background service and without.
 - **Known limits.** One that gets this version after the folders were moved has nothing remembered: its roles are set by hand. Of two folders that
-  changed places, and of one whose new name is taken here, what is not on the drive stays behind. A crash between a folder's renaming and its record
-  heals unless the folder is moved once more before the next start. The device's own settings file names the new roles from its next save on.
+  changed places, and of one whose new name is taken here, what is not on the drive stays behind, and an edit not sent yet stays with the name. A crash
+  between a folder's renaming and its record heals unless the folder is moved once more before the next start. The device's own settings file names the new roles from its next save on.
 - **Refused:** moving a role's own path by matching names; leaving out of the drive an empty folder that only looks like an old one.
 - **Status / owner:** decided and built 2026-12-24, asked for by the graph-modules initiative; the owner.

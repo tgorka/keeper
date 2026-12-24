@@ -18,6 +18,7 @@ use keeper_ports::{Replica, StoreSlot};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_testkit::files::{FilesReplica, FilesServer};
 use keeper_testkit::store::StandIn;
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 use crate::local::Probes;
@@ -2084,4 +2085,274 @@ fn a_file_followed_to_a_known_path_under_a_pass_is_still_itself() {
             assert_eq!(here, text, "{when}: {name}");
         }
     }
+}
+
+/// `a.txt` (alpha) and `b.txt` (beta) that changed names elsewhere, not heard
+/// of here yet.
+fn names_changed(world: &World, dev: &Device) -> (String, String) {
+    let (a, b) = two_files(world, dev);
+    dev.files
+        .set_pin_rules(DRIVE, &["*".to_owned()])
+        .expect("rules");
+    rounds(dev, 2);
+    let server = &world.server;
+    server.move_entry("owner", &a, &world.root, "t.txt");
+    server.move_entry("owner", &b, &world.root, "a.txt");
+    server.move_entry("owner", &a, &world.root, "b.txt");
+    (a, b)
+}
+
+fn rounds(dev: &Device, times: usize) {
+    let mut wb = wb();
+    for _ in 0..times {
+        dev._replica.pull();
+        let _ = dev.files.on_round().expect("round");
+        let _ = dev.files.write_back(&mut wb).expect("pass");
+    }
+    dev._replica.pull();
+}
+
+/// The files of a folder with their texts, keeper's own folder left out.
+fn texts(folder: &Path) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        for item in fs::read_dir(&dir).expect("list") {
+            let path = item.expect("item").path();
+            let rel = path.strip_prefix(folder).expect("below");
+            if rel.starts_with(keeper_folder::volume::MARKER_DIR) {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let text = fs::read_to_string(&path).expect("text");
+                found.push((rel.to_str().expect("name").to_owned(), text));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn named(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    let file = |(name, text): &(&str, &str)| ((*name).to_owned(), (*text).to_owned());
+    files.iter().map(file).collect()
+}
+
+fn holds(world: &World, id: &str, text: &str) -> bool {
+    let content = format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())));
+    world.server.entry(id).expect("entry").content_id == Some(content)
+}
+
+/// An edit made just before a file steps aside for another, or while it is
+/// aside, is an edit of that file: it is found at the file's new place and sent.
+#[test]
+fn an_edit_in_the_moment_a_file_steps_aside_is_kept() {
+    for when in ["in place", "by a rename", "through an open file"] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let (a, b) = names_changed(&world, &dev);
+        let top = folder.path().to_path_buf();
+        // Whichever of the two steps aside, it is the one under `a.txt` or not:
+        // the text goes with the file that lay there.
+        match when {
+            "in place" => {
+                dev.files.seam.before_aside = Some(once(move |_| {
+                    fs::write(top.join("a.txt"), "alpha, edited").expect("edit");
+                }));
+            }
+            "by a rename" => {
+                dev.files.seam.before_aside = Some(once(move |_| {
+                    save_by_rename(&top.join("a.txt"), b"alpha, edited");
+                }));
+            }
+            _ => {
+                let open = fs::OpenOptions::new().append(true).open(top.join("a.txt"));
+                let open = std::sync::Mutex::new(open.expect("open"));
+                dev.files.seam.after_aside = Some(once(move |_| {
+                    use std::io::Write as _;
+                    let mut open = open.lock().expect("one writer");
+                    open.write_all(b", edited").expect("edit");
+                }));
+            }
+        }
+        rounds(&dev, 4);
+        let expected = named(&[("a.txt", "beta"), ("b.txt", "alpha, edited")]);
+        assert_eq!(texts(folder.path()), expected, "{when}");
+        assert!(holds(&world, &a, "alpha, edited"), "{when}");
+        assert!(holds(&world, &b, "beta"), "{when}");
+    }
+}
+
+/// Cut off after a file stepped aside and before that was recorded: it is found
+/// and goes on, back to its old name too when the move was taken back.
+#[test]
+fn a_file_cut_off_while_it_stepped_aside_is_found() {
+    for back in [false, true] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let (a, b) = names_changed(&world, &dev);
+        dev._replica.pull();
+        dev.files.seam.after_aside = Some(once(|_| panic!("cut off")));
+        let follow = std::panic::AssertUnwindSafe(|| dev.files.follow_remote());
+        assert!(std::panic::catch_unwind(follow).is_err());
+        dev.files.seam.after_aside = None;
+        assert!(!folder.path().join("a.txt").exists() || !folder.path().join("b.txt").exists());
+        if back {
+            let server = &world.server;
+            server.move_entry("owner", &a, &world.root, "t.txt");
+            server.move_entry("owner", &b, &world.root, "b.txt");
+            server.move_entry("owner", &a, &world.root, "a.txt");
+        }
+        let events = world.server.events().len();
+        rounds(&dev, 4);
+        let expected = match back {
+            true => named(&[("a.txt", "alpha"), ("b.txt", "beta")]),
+            false => named(&[("a.txt", "beta"), ("b.txt", "alpha")]),
+        };
+        assert_eq!(texts(folder.path()), expected, "taken back: {back}");
+        assert_eq!(sent_since(&world, events), Vec::new());
+    }
+}
+
+/// Nothing steps aside where it cannot go on: a file whose place the person
+/// took for another of theirs waits under the name it has.
+#[test]
+fn a_file_waits_under_its_name_for_a_place_the_person_took() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let (a, b) = two_files(&world, &dev);
+    rounds(&dev, 1);
+    fs::create_dir(folder.path().join("c.txt")).expect("a folder of theirs");
+    fs::write(folder.path().join("c.txt/mine.md"), "mine").expect("mine");
+    world.server.move_entry("owner", &b, &world.root, "c.txt");
+    world.server.move_entry("owner", &a, &world.root, "b.txt");
+    rounds(&dev, 4);
+    let here = texts(folder.path());
+    for text in ["alpha", "beta", "mine"] {
+        assert!(
+            here.iter()
+                .any(|(name, held)| held == text && !name.contains(".keeper.")),
+            "{text}: {here:?}"
+        );
+    }
+    assert!(holds(&world, &a, "alpha") && holds(&world, &b, "beta"));
+}
+
+/// Two files with edits not sent yet, one of which takes the other's path under
+/// a pass on its way: each edit is sent as its own file's, and what the person
+/// deletes then is no other file.
+#[test]
+fn an_edit_is_never_sent_as_another_files() {
+    for when in [
+        "after the drive was read",
+        "after the walk",
+        "before it sends",
+    ] {
+        for deletes in [false, true] {
+            let world = World::new();
+            let folder = TempDir::new().expect("folder");
+            let mut dev = device(&world, folder.path());
+            let mut folders = Vec::new();
+            let mut files = Vec::new();
+            for (name, text) in [("a", "A"), ("b", "B")] {
+                let dir = world.server.mkdir("owner", &world.root, name);
+                let cid = world.store.seed(text.as_bytes());
+                files.push(world.server.create_file("owner", &dir, "x.md", &cid, 1));
+                folders.push(dir);
+            }
+            dev._replica.pull();
+            dev.files
+                .set_pin_rules(DRIVE, &["*".to_owned()])
+                .expect("rules");
+            rounds(&dev, 3);
+            fs::write(folder.path().join("a/x.md"), "A, edited").expect("edit");
+            fs::write(folder.path().join("b/x.md"), "B, edited here").expect("edit");
+            let server = &world.server;
+            server.move_entry("owner", &folders[0], &world.root, "c");
+            server.move_entry("owner", &folders[1], &world.root, "a");
+            let replica = Arc::clone(&dev._replica);
+            let hook = once(move |files: &Files| {
+                replica.pull();
+                let _ = files.on_round().expect("round");
+            });
+            match when {
+                "after the drive was read" => dev.files.seam.after_check = Some(hook),
+                "after the walk" => dev.files.seam.after_walk = Some(hook),
+                _ => dev.files.seam.before_send = Some(hook),
+            }
+            let _ = dev.files.write_back(&mut wb()).expect("pass");
+            assert!(!holds(&world, &files[0], "B, edited here"), "{when}");
+            assert!(!holds(&world, &files[1], "A, edited"), "{when}");
+            if deletes {
+                fs::remove_file(folder.path().join("c/x.md")).expect("the person deletes it");
+            }
+            rounds(&dev, 5);
+            assert!(world.live(&files[1]), "{when}, deletes: {deletes}");
+            assert!(
+                holds(&world, &files[1], "B, edited here"),
+                "{when}, deletes: {deletes}"
+            );
+            if !deletes {
+                assert!(holds(&world, &files[0], "A, edited"), "{when}");
+            }
+        }
+    }
+}
+
+/// A file is held back for another entry only while that is one of the drive's:
+/// what the drive has no more, or never had, is sent or gives way as before.
+#[test]
+fn a_file_of_an_entry_that_is_gone_is_not_held_back() {
+    // Deleted elsewhere after a change this device never had, and a new file
+    // made under its name.
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let (a, _) = two_files(&world, &dev);
+    dev.files
+        .set_pin_rules(DRIVE, &["*".to_owned()])
+        .expect("rules");
+    rounds(&dev, 2);
+    replace_on_server(&world, &a, b"alpha two");
+    world.server.delete_entry("owner", &a);
+    let _ = world.file("a.txt", b"new one");
+    rounds(&dev, 5);
+    let here = texts(folder.path());
+    assert!(
+        here.contains(&("a.txt".to_owned(), "new one".to_owned())),
+        "{here:?}"
+    );
+
+    // A record of an entry the drive does not know, as after the server was set
+    // back to a day before the file came.
+    let mine = folder.path().join("mine.txt");
+    fs::write(&mine, "the only copy").expect("mine");
+    let sample = keeper_folder::stability::FileSample::of(&mine);
+    let sample = sample.expect("look").expect("a file");
+    let local = &dev.files.local;
+    let generation = local.folder_generation(DRIVE).expect("read");
+    let generation = generation.expect("bound");
+    let known = local.seen_in(DRIVE).expect("records").remove(0);
+    let mut row = local.row(&known.entry_id).expect("read").expect("ledger");
+    row.entry_id = ulid::Ulid::new().to_string();
+    assert!(local.upsert_in(&row, &generation).expect("ledger"));
+    let seen = crate::local::store::Seen {
+        entry_id: row.entry_id,
+        path: "mine.txt".to_owned(),
+        size: sample.size,
+        mtime_ns: sample.mtime_ns,
+        inode: sample.inode,
+        ..known
+    };
+    assert!(local.set_seen(&seen, &generation).expect("record"));
+    rounds(&dev, 3);
+    let content = format!("sha256:{}", hex::encode(Sha256::digest(b"the only copy")));
+    let sent = world.server.entries();
+    let is_it = |entry: &keeper_files_api::rows::Entry| entry.content_id.as_ref() == Some(&content);
+    assert!(sent.iter().any(is_it), "sent as the new file it is");
 }

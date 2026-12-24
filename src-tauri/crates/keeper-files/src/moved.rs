@@ -86,31 +86,20 @@ impl Files {
         Ok(DeviceOnly::of(&roles, &self.local.former_zones(drive)?))
     }
 
-    /// Remember the sessions folder of `before` where `after` names another.
+    /// Remember the sessions folder of `before` where `after` names another, or
+    /// none: the next one to be named has it behind it all the same.
     pub(crate) fn keep_former_zone(
         &self,
         drive: &str,
         before: &DriveRoles,
         after: &DriveRoles,
     ) -> Result<(), FilesError> {
-        match (before.get(SESSIONS), after.get(SESSIONS)) {
-            (Some(zone), Some(now)) if now != zone => self.local.add_former_zone(drive, zone),
+        match before.get(SESSIONS) {
+            Some(zone) if after.get(SESSIONS) != Some(zone) => {
+                self.local.add_former_zone(drive, zone)
+            }
             _ => Ok(()),
         }
-    }
-
-    /// The person chose `places` just now: each means what is there, and not
-    /// what was there once.
-    pub(crate) fn name_anew(&self, drive: &str, places: Vec<String>) -> Result<(), FilesError> {
-        let mut known = self.local.named_places(drive)?;
-        let before = known.len();
-        for place in &places {
-            known.remove(place);
-        }
-        if known.len() == before {
-            return Ok(());
-        }
-        self.local.set_named_places(drive, &known)
     }
 
     /// What names a folder of `drive` by its path follows the folder: its
@@ -380,7 +369,7 @@ impl Files {
             let key = fold_path(above);
             if here
                 .iter()
-                .any(|(other, at)| fold_path(at) == key && !self.lies_at(other, above))
+                .any(|(other, at)| fold_path(at) == key && !self.lies_at(drive, other, above))
             {
                 return Ok(false);
             }
@@ -446,13 +435,22 @@ impl Files {
         Ok(false)
     }
 
-    /// Whether the drive has the folder `id` at `place`.
-    fn lies_at(&self, id: &str, place: &str) -> bool {
+    /// Whether `drive` has the entry `id` at `place`.
+    pub(crate) fn lies_at(&self, drive: &str, id: &str, place: &str) -> bool {
         self.entry(id)
             .ok()
             .flatten()
             .and_then(|entry| self.path_of(&entry).ok())
-            .is_some_and(|(_, path)| fold_path(&path) == fold_path(place))
+            .is_some_and(|(at, path)| at == drive && fold_path(&path) == fold_path(place))
+    }
+
+    /// Whether the entry `id` is one of a drive now. One that cannot be read is
+    /// taken for one.
+    pub(crate) fn is_live(&self, id: &str) -> bool {
+        match self.entry(id) {
+            Ok(entry) => entry.is_some_and(|entry| entry.lifecycle == Lifecycle::Live),
+            Err(_) => true,
+        }
     }
 }
 

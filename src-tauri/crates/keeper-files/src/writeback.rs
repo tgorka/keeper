@@ -482,6 +482,17 @@ fn rebase(rel: &str, from: &str, to: &str) -> String {
     format!("{to}{}", rel.get(from.len()..).unwrap_or_default())
 }
 
+/// The folders above `rel`, from the top.
+fn folders_of(rel: &str) -> impl Iterator<Item = &str> {
+    parent_of(rel).split('/').filter(|name| !name.is_empty())
+}
+
+/// The name a file of `entry` has while it lets another come to its place: one
+/// of keeper's own, which no walk takes and no fetch gives.
+fn aside_name(entry: &str) -> String {
+    format!(".keeper.{entry}.tmp")
+}
+
 pub(crate) fn identity_of(seen: &Seen, sample: &FileSample) -> bool {
     seen.size == sample.size && seen.mtime_ns == sample.mtime_ns && seen.inode == sample.inode
 }
@@ -1381,6 +1392,10 @@ pub(crate) struct Seam {
     pub(crate) after_walk: Option<Hook>,
     /// Runs after the scans, before the first batch is sent.
     pub(crate) before_send: Option<Hook>,
+    /// Runs before a file steps aside for another, and after it did, before
+    /// that is recorded (D-100).
+    pub(crate) before_aside: Option<Hook>,
+    pub(crate) after_aside: Option<Hook>,
     /// Runs after a fetch read its folder's binding, before it writes.
     pub(crate) fetch_bound: Option<Hook>,
     /// Runs after a conflict's file was read and found unchanged, before
@@ -2045,6 +2060,7 @@ impl Files {
             let mut folders = Folders::default();
             // A folder first, with all that is in it; then what moved by itself.
             if let Some(root) = &root {
+                self.find_asides(root, &row.drive, &generation)?;
                 self.follow_folders(&row.drive, folder, &generation, root, &mut folders)?;
             }
             // What a walk of this folder would take, read once a delete needs it.
@@ -2152,6 +2168,7 @@ impl Files {
                     };
                     let (old_leaf, new_leaf) = (OsStr::new(*old_leaf), OsStr::new(*new_leaf));
                     let old_dir = root.descend(old_folders.iter().copied(), false).ok();
+                    let is_aside = old_leaf == OsStr::new(&aside_name(&seen.entry_id));
                     let at_old = match old_dir.as_ref().map(|dir| dir.file(old_leaf)) {
                         None => Ok(None),
                         Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -2160,7 +2177,12 @@ impl Files {
                         Some(found) => found.map(|file| file.map(|(_, sample)| sample)),
                     };
                     match (at_old, &old_dir) {
-                        (Ok(Some(sample)), Some(old_dir)) if identity_of(&seen, &sample) => {
+                        // One that stepped aside goes on whatever became of it
+                        // since: a change made in that moment is of this entry,
+                        // and is found at its place.
+                        (Ok(Some(sample)), Some(old_dir))
+                            if is_aside || identity_of(&seen, &sample) =>
+                        {
                             let new_dir = match dest_root.descend(new_folders.iter().copied(), true)
                             {
                                 Ok(dir) => dir,
@@ -2194,7 +2216,8 @@ impl Files {
                                 .descend(new_folders.iter().copied(), false)
                                 .ok()
                                 .and_then(|dir| dir.file(new_leaf).ok().flatten());
-                            if matches!(at_new, Some((_, sample)) if identity_of(&seen, &sample)) {
+                            if matches!(at_new, Some((_, sample)) if is_aside || identity_of(&seen, &sample))
+                            {
                                 self.moved_seen(&moved, &dest_generation)?;
                             }
                         }
@@ -2220,31 +2243,57 @@ impl Files {
         Ok(held)
     }
 
-    /// Of files that `wait`, each with itself at its new place, take one that
-    /// lies where another of them belongs to a name no walk takes beside it, so
-    /// that the other may come; whether there was one. Each is as the drive has
-    /// it, and is followed from there.
+    /// Of files that `wait`, each with itself at its new place, let those that
+    /// wait for each other in a ring come on: one of each ring steps aside, to
+    /// a name beside it that no walk takes ([`aside_name`]). Whether there was a
+    /// ring. One that waits for anything else stays where it is.
     fn step_aside(
         &self,
         root: &DirHandle,
         generation: &str,
         wait: &mut [(Seen, Seen)],
     ) -> Result<bool, FilesError> {
-        let wanted: HashSet<(String, String)> = wait
+        let place = |file: &Seen| (file.drive.clone(), fold_path(&file.path));
+        let lying: HashMap<(String, String), usize> = wait
             .iter()
-            .map(|(_, to)| (to.drive.clone(), fold_path(&to.path)))
+            .enumerate()
+            .map(|(index, (seen, _))| (place(seen), index))
             .collect();
-        for (seen, _) in wait {
-            let aside = format!(".keeper.{}.tmp", seen.entry_id);
-            if leaf_of(&seen.path) == aside
-                || !wanted.contains(&(seen.drive.clone(), fold_path(&seen.path)))
-            {
-                continue;
+        let next: Vec<Option<usize>> = wait
+            .iter()
+            .map(|(_, to)| lying.get(&place(to)).copied())
+            .collect();
+        // The turn each file was first come to in.
+        let mut turn: Vec<Option<usize>> = vec![None; wait.len()];
+        let mut ring: Vec<usize> = Vec::new();
+        for start in 0..wait.len() {
+            let mut at = Some(start);
+            while let Some(index) = at.filter(|index| turn[*index].is_none()) {
+                turn[index] = Some(start);
+                at = next[index];
             }
-            let folders = parent_of(&seen.path)
-                .split('/')
-                .filter(|name| !name.is_empty());
-            let Ok(dir) = root.descend(folders, false) else {
+            // Come round to one of this very turn: a ring.
+            ring.extend(at.filter(|index| turn[*index] == Some(start)));
+        }
+        let Some(drive) = ring.first().map(|index| wait[*index].0.drive.clone()) else {
+            return Ok(false);
+        };
+        // Told first, so that one cut off before it is recorded is found
+        // ([`Self::find_asides`]).
+        let ids: Vec<String> = ring
+            .iter()
+            .map(|index| wait[*index].0.entry_id.clone())
+            .collect();
+        self.local.set_asides(&drive, &ids)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.before_aside {
+            hook(self);
+        }
+        let mut stepped = false;
+        for index in ring {
+            let seen = &mut wait[index].0;
+            let aside = aside_name(&seen.entry_id);
+            let Ok(dir) = root.descend(folders_of(&seen.path), false) else {
                 continue;
             };
             let leaf = OsStr::new(leaf_of(&seen.path));
@@ -2254,11 +2303,45 @@ impl Files {
             {
                 continue;
             }
+            #[cfg(test)]
+            if let Some(hook) = &self.seam.after_aside {
+                hook(self);
+            }
             seen.path = join(parent_of(&seen.path), &aside);
             self.moved_seen(seen, generation)?;
-            return Ok(true);
+            stepped = true;
         }
-        Ok(false)
+        self.local.set_asides(&drive, &[])?;
+        Ok(stepped)
+    }
+
+    /// The files of `drive` that stepped aside when keeper was cut off are
+    /// recorded where they lie, so that each is followed from there.
+    fn find_asides(
+        &self,
+        root: &DirHandle,
+        drive: &str,
+        generation: &str,
+    ) -> Result<(), FilesError> {
+        let asides = self.local.asides(drive)?;
+        if asides.is_empty() {
+            return Ok(());
+        }
+        for id in &asides {
+            let Some(mut seen) = self.local.seen(id)?.filter(|seen| seen.drive == drive) else {
+                continue;
+            };
+            let aside = aside_name(id);
+            let lies_there = root
+                .descend(folders_of(&seen.path), false)
+                .and_then(|dir| dir.file(OsStr::new(&aside)))
+                .is_ok_and(|file| file.is_some());
+            if lies_there && leaf_of(&seen.path) != aside {
+                seen.path = join(parent_of(&seen.path), &aside);
+                self.moved_seen(&seen, generation)?;
+            }
+        }
+        self.local.set_asides(drive, &[])
     }
 
     /// Take the file `seen` names out of `folder` (bound at `generation`)
@@ -3619,13 +3702,21 @@ impl Files {
             let Some(sample) = FileSample::of(&file.abs).ok().flatten() else {
                 continue;
             };
+            // What the walk found is judged, and as what it was judged: with
+            // another file there by now, or another entry, the next pass looks.
+            let moved_on = match &entry {
+                Some(entry) => !self.lies_at(&scan.drive, &entry.id, &file.rel),
+                None => false,
+            };
             let anothers = known.get(&fold_path(&file.rel)).is_some_and(|there| {
                 there.iter().any(|seen| {
                     entry.as_ref().is_none_or(|entry| entry.id != seen.entry_id)
                         && identity_of(seen, &sample)
+                        && self.is_live(&seen.entry_id)
                 })
             });
-            if anothers {
+            if sample != file.sample || moved_on || anothers {
+                scan.report.settling.push(file.rel.clone());
                 continue;
             }
             if let Some(entry) = &entry {

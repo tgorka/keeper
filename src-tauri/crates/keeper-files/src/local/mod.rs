@@ -1330,12 +1330,13 @@ impl Files {
         PatternSet::named("pin rules", rules)
             .map_err(|error| FilesError::Row(error.to_string()))?;
         let before = self.local.pin_rules(drive)?;
-        self.local.set_pin_rules(drive, rules)?;
-        let chosen = rules
+        // As with a role named anew (`Files::set_roles`).
+        let chosen: Vec<String> = rules
             .iter()
             .filter(|rule| !before.contains(rule))
-            .filter_map(|rule| crate::moved::begins_at(rule));
-        self.name_anew(drive, chosen.collect())
+            .filter_map(|rule| crate::moved::begins_at(rule))
+            .collect();
+        self.local.set_pin_rules_anew(drive, rules, &chosen)
     }
 
     fn fetch_under(

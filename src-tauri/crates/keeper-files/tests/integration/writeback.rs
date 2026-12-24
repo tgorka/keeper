@@ -5079,7 +5079,7 @@ fn a_session(
 #[test]
 fn a_moved_sessions_workspace_is_never_sent() {
     type Moves = fn(&World, &std::collections::HashMap<&'static str, String>, &Device);
-    let cases: [(&str, Moves, &str); 5] = [
+    let cases: [(&str, Moves, &str); 6] = [
         (
             "the sessions folder is called otherwise",
             |world, ids, _| {
@@ -5122,6 +5122,17 @@ fn a_moved_sessions_workspace_is_never_sent() {
         (
             "the person names another sessions folder",
             |_, _, dev| {
+                let mut roles = DriveRoles::default();
+                roles.set("sessions", "ops").expect("role");
+                dev.files.set_roles(DRIVE, &roles).expect("roles");
+            },
+            "sessions/active/one",
+        ),
+        (
+            "the person takes the role away and names another",
+            |_, _, dev| {
+                let none = DriveRoles::default();
+                dev.files.set_roles(DRIVE, &none).expect("no roles");
                 let mut roles = DriveRoles::default();
                 roles.set("sessions", "ops").expect("role");
                 dev.files.set_roles(DRIVE, &roles).expect("roles");
