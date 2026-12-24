@@ -1,0 +1,12 @@
+mod android_secret_store;
+mod apple_entitlements;
+mod archive_durability;
+mod archive_ingestion;
+mod archive_search;
+mod archive_search_perf;
+mod archive_survives_sign_out;
+mod cold_start_perf;
+mod companion_switch;
+mod crash_safety;
+mod keeper_db_upgrade;
+mod platform_disclosure_mirrors_docs;

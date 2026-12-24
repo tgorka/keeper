@@ -51,7 +51,7 @@ export const FIXTURES: Readonly<Record<string, Fixture>> = {
     ],
     why: "the redactor's own tests: a truncated OPENSSH and RSA header and a fake Matrix token",
   },
-  "src-tauri/crates/keeper-core/tests/android_secret_store.rs": {
+  "src-tauri/crates/keeper-core/tests/integration_core/android_secret_store.rs": {
     lines: ["9e629ca4a85f18a79ae46e1394cc856bf84440ec2c6990de5c25244e28da48bf"],
     why: "a fake Matrix token the Android secret store round-trips",
   },

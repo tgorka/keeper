@@ -6,6 +6,7 @@
 //! (plain `cargo test` runs one file's tests as threads of one process) can
 //! leave them disabled for this one.
 
+#[path = "integration/present_common/mod.rs"]
 mod present_common;
 
 use std::sync::{Arc, Mutex};
