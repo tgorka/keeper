@@ -2684,6 +2684,7 @@ export default function RiverView({
       id,
       title: node.title,
       open,
+      sources: shell?.sources,
       gone,
     });
     if (gone()) return;
@@ -4249,6 +4250,7 @@ export default function RiverView({
                   }}
                   onOpenLink={openLink}
                   openAddress={shell?.openAddress}
+                  sources={shell?.sources}
                   onNewFile={(node) =>
                     setActionDialog({
                       kind: "create-file",

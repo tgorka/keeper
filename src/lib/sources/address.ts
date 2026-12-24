@@ -44,6 +44,7 @@ function asciiHost(host: string): string {
 
 /** Why handing `address` on failed, for the log: what refuses an address repeats it, and a log keeps none. */
 export const withoutAddress = (raw: unknown, address: string): Error => {
-  const why = raw instanceof Error ? raw.message : String(raw);
+  const { message } = (raw ?? {}) as { message?: unknown };
+  const why = typeof message === "string" ? message : String(raw);
   return new Error(address === "" ? why : why.split(address).join("<address>"));
 };

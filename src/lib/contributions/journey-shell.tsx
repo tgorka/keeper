@@ -23,6 +23,8 @@ import {
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
+  sourceAskAgain,
+  sourceOpen,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
@@ -103,6 +105,7 @@ export const desktopJourneyShell: JourneyShell = {
   pictures: { read: readFile, list: filesOfTopFolder },
   openLink: openKeeperLink,
   openAddress: openUrl,
+  sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),

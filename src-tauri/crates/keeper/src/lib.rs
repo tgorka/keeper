@@ -273,6 +273,7 @@ mod messages_window;
 mod people_ipc;
 mod rooms_ipc;
 mod session_links_ipc;
+mod source_ipc;
 // D-53: who reads a drive, and the person's yes to write a room or a person there.
 mod drive_readers_ipc;
 mod threads_ipc;
@@ -1338,6 +1339,10 @@ pub fn run_with(mode: Mode) {
                 journey_places::journey_places_get,
                 journey_places::journey_places_change,
                 journey_places::journey_places_watch,
+                // What a node stands for outside keeper (D-89): every target,
+                // and a phone hands nothing over.
+                source_ipc::source_open,
+                source_ipc::source_ask_again,
                 // Registered on every platform, unlike the rest of the sync
                 // surface: the report is what tells a desktop user their `git`
                 // is unusable, and a phone gets `unsupported` rather than an

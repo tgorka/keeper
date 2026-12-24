@@ -4049,3 +4049,47 @@ this one stay as D-82 has them. How it looks: [river.md](river.md).
   set, and so does the stone; Settings says the same then.
 - **Refused:** going by the kind of a drive alone; removing a device from the stone, which stays in Settings.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner.
+
+## D-89 — An address leaves keeper through Rust, after a question, and a path is shown and never opened
+
+graph-modules E07 S2: a repository, a folder, a bucket and a database open from their nodes (D-83 left them with `Copy`).
+How a kind joins: [river.md](river.md), *What stands for something outside keeper*.
+
+- **One pure function says what may leave** (`keeper_core::platform::open_source`), by the node's kind and the address's
+  own scheme, both named in a list: `s3` for a bucket, `sftp` for a server's folder, `postgres` and `postgresql` for a
+  database. What is not named, and what the contract's grammar would refuse today, is copied by the person and opened by
+  nobody. The page only offers the press; one table of cases holds both to the same answer.
+- **The page names a node, never an address.** The command `source_open` reads the address, its kind and who wrote it from
+  this device's copy of the graph. So no window can have keeper open a text of its own, and a yes counts for the address
+  the person saw. No operation of the catalogue opens anything. The rights of a webview are as they were.
+- **A path is shown in the file manager.** No file is opened, so none runs; a folder is only shown as well, since an
+  application of macOS is a folder and would start. The disk is asked for a path once the person said yes: a look at one
+  may mount a folder of another computer.
+- **The program is the one that says it takes the scheme.** On Linux keeper asks GIO for it and starts nothing where there
+  is none. `xdg-open` would give such an address to the browser, and nobody would hear that no program took it. On macOS
+  `/usr/bin/open` does it and says by a number when there is none. The address is one argument, byte by byte.
+- **A repository's web page needs no question**, as no web link in keeper does. It opens without the `.git` at its end.
+- **Who wrote it** is told by `graph.view_node` (`written_by` of the locator) and not by a frame: only an opened card
+  asks. It is read from the events of this device's own copy. An address is the person's own when every event that gave
+  the node this address was theirs, direct and by their own hand. One by anybody else makes it that one's, also where the
+  person put the address back later. While the history is still on its way nobody is named. A proposal is its proposer's,
+  whoever approved it, and the person's own proposal is a program's: only what may not write for them proposes for them.
+  What cannot be told is unknown and is asked about.
+- **`Always on this computer` is for one scheme and for what the person wrote**, and the card says so once it is ticked,
+  with `Ask me again` beside it. It is kept as `sources.allowed_schemes`, of the travel class **`never`**. The story said
+  `this_device`; but such a setting stands in a file of the account's repository, comes back from it, and may be taken
+  over by a new device, so somebody else could allow a scheme there.
+- **A sign-in is said and never named.** `needs_sign_in` says that there is one, and the reference stands in no answer of
+  `graph.view_node`; the property `$locator` shows `true` in its place. keeper reads no store of secrets for it.
+- **For `program` (E07 S5)** there are the same question, the same setting and the same command. It takes a line in `way`,
+  one in `RESOLVERS` and its own grammar. Until then it is copied.
+- **Refused:** a question by the system's own dialog, which shows no address of 4,096 signs whole; deciding in the page,
+  which shows what others wrote; `ssh`, which would start a terminal's session; turning `host:/srv/a` into an `sftp`
+  address, since what the person agreed to is what is written.
+- **Known limits.** The question stands in keeper's own page, so a page that was taken over could answer it itself; it
+  would still open nothing but an address of a node on this device, by the schemes named here. A program that the person
+  lets write as themselves (`wire.writes` is `apply`) is told apart from them by nothing, here as anywhere. On Linux an
+  `sftp` address goes to a program that says it takes `sftp`; a file manager that could show it and does not say so is not
+  asked. A phone opens none of these.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled
+  by CI's macOS job alone.

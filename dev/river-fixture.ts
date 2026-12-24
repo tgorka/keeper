@@ -51,6 +51,7 @@ import type {
   GraphStoneViewVm,
   GraphValueKind,
   GraphViewNodeOutput,
+  GraphWriter,
   ViewNode,
 } from "@/lib/core/gen/operations";
 
@@ -624,15 +625,45 @@ export const outsideKeeper = (kind: string, locator: string) => ({
   $locator: { kind, management: "external", locator, selector: null, version: null, format: null },
 });
 
+/** What the fixture has outside keeper. */
+export interface OutsideNode {
+  id: string;
+  kind: string;
+  title: string;
+  address: string;
+  /** Who wrote the address; the person themselves where nothing is said. */
+  by?: GraphWriter;
+  /** The source wants a sign-in of its own. */
+  signIn?: true;
+}
+
 /** Of each kind outside keeper an address, and one of a kind that no keeper knows (graph-modules E07). */
-export const OUTSIDE: readonly { id: string; kind: string; title: string; address: string }[] = [
+export const OUTSIDE: readonly OutsideNode[] = [
   { id: "s-page", kind: "https", title: "Tide tables", address: "https://example.org/a?b=c#d" },
   { id: "s-git", kind: "git", title: "Pier plans", address: "https://git.example/pier/plans.git" },
-  { id: "s-ssh", kind: "ssh_fs", title: "Harbor logs", address: "harbor.example:/srv/logs" },
+  {
+    id: "s-ssh",
+    kind: "ssh_fs",
+    title: "Harbor logs",
+    address: "sftp://harbor.example/srv/logs",
+    by: "person",
+  },
   { id: "s-local", kind: "local_fs", title: "Scans", address: "/srv/scans" },
-  { id: "s-s3", kind: "s3", title: "Tide archive", address: "s3://tides/2026/" },
-  { id: "s-sql", kind: "relational", title: "Berths", address: "postgresql://db.example/berths" },
-  { id: "s-program", kind: "program", title: "Tide notes", address: "obsidian://open?vault=tides" },
+  {
+    id: "s-s3",
+    kind: "s3",
+    title: "Tide archive",
+    address: "s3://tides/2026/",
+    signIn: true,
+  },
+  {
+    id: "s-sql",
+    kind: "relational",
+    title: "Berths",
+    address: "postgresql://db.example/berths",
+    by: "agent",
+  },
+  { id: "s-app", kind: "program", title: "Pilot's notes", address: "obsidian://open?vault=pilot" },
   { id: "s-pigeon", kind: "carrier_pigeon", title: "Loft", address: "loft/7" },
 ];
 export const OUTSIDE_FOLDER = "s-outside";
@@ -641,8 +672,11 @@ export const OUTSIDE_FOLDER = "s-outside";
 export function sourceRiver(): void {
   resetRiverFixture();
   add(OUTSIDE_FOLDER, "Outside", RIVER_IDS.root, { priority: 1 });
-  for (const { id, kind, title, address } of OUTSIDE) {
-    file(OUTSIDE_FOLDER, id, title, undefined, { properties: outsideKeeper(kind, address) });
+  for (const { id, kind, title, address, signIn } of OUTSIDE) {
+    const { $locator } = outsideKeeper(kind, address);
+    // As Rust shows it: that there is a sign-in, and never which.
+    const named = signIn === undefined ? $locator : { ...$locator, credential_ref: true };
+    file(OUTSIDE_FOLDER, id, title, undefined, { properties: { $locator: named } });
   }
   file(OUTSIDE_FOLDER, "s-note", "How to read them", "2026-12-20", { extension: "md" });
 }
@@ -1135,6 +1169,8 @@ function locatorOf(
       locator: stored?.locator ?? null,
       entry_id: null,
       format: null,
+      written_by: OUTSIDE.find(({ id }) => id === node.id)?.by ?? "me",
+      ...(stored?.credential_ref === undefined ? {} : { needs_sign_in: true }),
     };
   }
   const entry = leafEntryId(node.id);

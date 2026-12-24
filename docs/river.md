@@ -69,8 +69,14 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   is and never looks at the page. An address that stands there already is shown instead of a second one. One with a sign-in
   in it, one that is no `https`, and one that the graph of a drive cannot keep, as with `#/settings` at its end, is refused
   with the reason. `Undo` above the map takes a new one back; `Delete…` in its menu does later.
-- **What else stands outside keeper**, a repository, a folder of a server, a bucket or a database, shows its address with
-  `Copy` when you open it.
+- **What else stands outside keeper** opens from its node too. A repository with an `https` address opens its page in your
+  browser. A path of this computer is shown in your file manager; keeper never opens the file itself, and says so when the
+  path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address goes to the program your computer has for it, and
+  keeper says when it has none. Before any but a web page keeper asks, with the whole address, its scheme and who wrote it.
+  `Always on this computer` ends the question for that scheme on this device, for addresses you wrote yourself; one that
+  somebody else, an agent or a program wrote is asked about every time. `Ask me again` brings the question back: it stands
+  under the address right after you ticked `Always`, and later when you open one from the Inspector. Any other address has
+  `Copy`, as all of them do. A source with a sign-in of its own says so: keeper has none for it.
 - **`File` gives an item its place.** One press on the inbox's stone moves its file into the folder it is meant for, the
   same file with its history, and the map follows. `Another place` asks for a folder by its name, as `File` does for an
   item without a place. Where the folder has a file of that name, keeper asks for another one and moves nothing. A filed
@@ -213,6 +219,8 @@ does: `RESOLVERS` in `src/lib/sources/resolvers.ts`, by the kind.
 | A resolver answers | What the press does |
 | --- | --- |
 | `browser`, with the address | the person's browser opens it, at once (`open-source.ts`) |
+| `folder` | Rust shows the path in the file manager, once the person agreed ([D-89](decisions.md)) |
+| `program` | Rust hands the address to the program this computer has for its scheme, once the person agreed |
 | `copy` | the address is shown with `Copy`, over the map (`source.open` of `node/open/v1`) or in the Inspector |
 | `viewer` | nothing here: a drive's file has keeper's own viewers |
 
@@ -221,9 +229,11 @@ To add a kind, or to give one more than `Copy`:
 1. Give it its one entry in `RESOLVERS`. A resolver decides from the text alone: it asks nobody and connects to nothing.
    `resolvers.test.ts` fails while a kind of the contract (`KINDS` in `keeper-graph-protocol/src/locator.rs`) has none, and
    while the fixture (`OUTSIDE` in `dev/river-fixture.ts`, `?river=sources`) has no node of it.
-2. If it is opened in another way than those above, add that to `Opening`. What asks the person first is a part of
-   `source-card.tsx`, which stands in both places and is given its way out by whoever draws it. A webview may open web and
-   mail addresses alone: whatever else leaves through Rust.
+2. A webview may open web and mail addresses alone: whatever else leaves through Rust. Give the kind its line in `way` of
+   `keeper-core/src/platform/open_source.rs`, by its own schemes, and its cases in `open-source-vectors.json` beside it,
+   which holds that and the resolver to one answer. The question (`source-question.tsx`), who wrote the address, `Always on
+   this computer` and the command `source_open` are the same for every kind. The page gives that command a node and never an
+   address.
 3. If a person may add it, let `web_page` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is.
 
 Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.

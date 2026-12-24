@@ -1,7 +1,7 @@
 /**
- * Web pages and other things outside keeper on the map (graph-modules E07 S1, D-83), over the real River,
+ * Web pages and other things outside keeper on the map (graph-modules E07, D-83, D-89), over the real River,
  * keeper's own way to open them and `sourceRiver` (`dev/river-fixture.ts`): added to a place, pasted on a
- * stone, opened by a press, and never connected to before that.
+ * stone, opened by a press, asked about where they are no web page, and never connected to before that.
  */
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -13,6 +13,7 @@ import { enter, rig, river, settle, shellWith } from "@/test/river-map-rig";
 import { OUTSIDE, RIVER_DOMAIN, sourceRiver } from "../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import type { RiverTransportOptions } from "../../../dev/river-transport";
+import { sourcesFake } from "../../../dev/sources-fake";
 import RiverView from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
@@ -43,8 +44,20 @@ const PAGE = OUTSIDE[0];
 const keeperShell = (): JourneyShell => ({
   ...shellWith(placesPort(placesFixture(0), docFixture(0))),
   openAddress: desktopJourneyShell.openAddress,
+  sources: desktopJourneyShell.sources,
   nodeOpen: desktopJourneyShell.nodeOpen,
 });
+/** keeper's Rust behind the shell's commands, over the fixture's nodes. */
+function rust() {
+  const sources = sourcesFake();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    const { node, agreed, scheme } = args as Record<string, never>;
+    if (command === "source_open") return sources.open({ node }, agreed);
+    if (command === "source_ask_again") return sources.askAgain(scheme);
+    return null;
+  });
+  return sources;
+}
 
 /** The map in the folder that holds one node of each kind. */
 async function outside(shell: JourneyShell | undefined = keeperShell(), more = {}) {
@@ -162,6 +175,63 @@ describe("a node that stands for something outside keeper", () => {
     expect(openUrl).not.toHaveBeenCalled();
     fireEvent.click(it.getByRole("button", { name: "Back to river" }));
     await waitFor(() => expect(row("Loft")).toHaveFocus());
+  });
+
+  it("asks over the map before an address leaves, and names the node to keeper and not the address (E07-REQ-11)", async () => {
+    const sources = rust();
+    await outside();
+    press("Berths");
+    const it = await dialog();
+    expect(await it.findByRole("group")).toHaveTextContent("Written byAn agent");
+    expect(it.getByText("postgresql://db.example/berths")).toBeInTheDocument();
+    const { server, domain } = RIVER_DOMAIN;
+    for (const [command, args] of vi.mocked(invoke).mock.calls) {
+      expect([command, args]).toEqual([
+        "source_open",
+        { server, domain, node: "s-sql", agreed: null },
+      ]);
+    }
+    // Its Escape is the question's, and the next one the frame's.
+    fireEvent.keyDown(it.getByRole("group"), { key: "Escape" });
+    expect(it.queryByRole("group")).toBeNull();
+    expect(it.getByRole("button", { name: "Open" })).toHaveFocus();
+    expect(sources.handed).toEqual([]);
+    fireEvent.click(it.getByRole("button", { name: "Open" }));
+    fireEvent.click(await it.findByRole("button", { name: "Open it" }));
+    await waitFor(() => expect(sources.handed).toEqual(["postgresql://db.example/berths"]));
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("opens what the person always allows with the press alone, and nothing stands over the map", async () => {
+    const sources = rust();
+    sources.allowed.add("file");
+    await outside();
+    press("Scans");
+    await waitFor(() => expect(sources.handed).toEqual(["/srv/scans"]));
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(sources.handed).toHaveLength(1);
+  });
+
+  it("opens a repository's page in the browser at once (E07-REQ-07)", async () => {
+    await outside();
+    press("Pier plans");
+    await waitFor(() =>
+      expect(openUrl).toHaveBeenCalledExactlyOnceWith("https://git.example/pier/plans"),
+    );
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("asks in the Inspector where nothing stands over the map, as in a node's own window", async () => {
+    const sources = rust();
+    await outside({ ...keeperShell(), nodeOpen: undefined });
+    press("Harbor logs");
+    await waitFor(() => expect(inspector()).toHaveTextContent("sftp://harbor.example/srv/logs"));
+    const it = within(inspector() as HTMLElement);
+    fireEvent.click(it.getByRole("button", { name: "Open" }));
+    expect(await it.findByRole("group")).toHaveTextContent("Written bySomebody else");
+    fireEvent.click(it.getByRole("button", { name: "Open it" }));
+    await waitFor(() => expect(sources.handed).toEqual(["sftp://harbor.example/srv/logs"]));
   });
 
   it("opens in a tab of the browser on keeper's web page, and shows any other address in the Inspector", async () => {
