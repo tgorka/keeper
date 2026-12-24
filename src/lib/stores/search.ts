@@ -32,13 +32,12 @@ export type SearchScope = "global" | "chat";
  * `"chat"` scope always means `"messages"`: an in-chat search is a search of
  * that chat.
  */
-export type SearchSource = "messages" | "notes" | "sessions";
+export type SearchSource = "messages" | "notes";
 
-/** The three sources, in the order the switcher shows them, each with the view it searches. */
+/** The sources, in the order the switcher shows them, each with the view it searches. */
 const SEARCH_SOURCES: readonly { source: SearchSource; label: string; view: PrimaryView }[] = [
   { source: "messages", label: "Messages", view: "inbox" },
   { source: "notes", label: "Notes", view: "notes" },
-  { source: "sessions", label: "Sessions", view: "sessions" },
 ];
 
 /** The sources whose view this device's home does not hide. */

@@ -198,7 +198,6 @@ describe("useShellLayout on an Android tablet", () => {
   const ANDROID: typeof DEFAULT_CAPABILITIES = {
     ...DEFAULT_CAPABILITIES,
     notes: true,
-    sessions: true,
   };
   const facts = (tablet: boolean) => ({ urlForm: "localhost" as const, tablet, disclosure: null });
 

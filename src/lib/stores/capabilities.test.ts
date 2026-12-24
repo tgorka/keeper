@@ -18,7 +18,6 @@ const desktopCapabilities: CapabilitiesVm = {
   shareOut: false,
   recording: true,
   notes: true,
-  sessions: true,
   overlayTitleBar: true,
   transcription: true,
 };
@@ -43,7 +42,6 @@ describe("capabilitiesStore", () => {
       shareOut: false,
       recording: false,
       notes: false,
-      sessions: false,
       overlayTitleBar: false,
       transcription: false,
     });
@@ -91,7 +89,6 @@ describe("isReducedCapabilityPlatform", () => {
     // must NOT flip the verdict; the cases below own them.
     const neutral: Partial<Record<keyof CapabilitiesVm, true>> = {
       notes: true,
-      sessions: true,
       shareOut: true,
     };
     const flags = (Object.keys(DEFAULT_CAPABILITIES) as Array<keyof CapabilitiesVm>).filter(
@@ -109,18 +106,6 @@ describe("isReducedCapabilityPlatform", () => {
     // bar, updater, sidecar, reveal — not by whether a folder can sync; the
     // first phone that could sync must not read as a desktop.
     capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
-    expect(isReducedCapabilityPlatform(capabilitiesStore.getState())).toBe(true);
-  });
-
-  it("a phone with a sessions zone (`sessions` true) IS still reduced", () => {
-    // 98.2 (AD-413): the board is on the phone when a folder there has a
-    // sessions zone. Folded in as tier-telling, the first phone with a zone
-    // would read as a desktop and drop to the desktop frame.
-    capabilitiesStore.getState().applySnapshot({
-      ...DEFAULT_CAPABILITIES,
-      notes: true,
-      sessions: true,
-    });
     expect(isReducedCapabilityPlatform(capabilitiesStore.getState())).toBe(true);
   });
 

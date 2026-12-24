@@ -11,7 +11,6 @@ import {
   Archive,
   Cable,
   Film,
-  FlaskConical,
   FolderSync,
   FolderTree,
   Hexagon,
@@ -62,7 +61,6 @@ export const ICONS: Readonly<Record<string, LucideIcon>> = {
   // The graph module's River view (journey E02): the drive walked as a river.
   // lucide's `waves` is an alias of this one; the map holds icons by their own name.
   "waves-horizontal": WavesHorizontal,
-  "flask-conical": FlaskConical,
   settings: Settings,
 };
 

@@ -1,13 +1,36 @@
 # Sessions
 
-keeper's board over LLM work sessions. One folder per session, inside a folder keeper
-already synchronises — the `60-sessions/` zone layout the drives themselves define.
+> **The sessions board UI retired in story 2.5 (CV/AD-2).**
+>
+> T3 Code's conversations on the river's **Companion** place are now keeper's conversation view.
+> The folder board (`sessions` primary view, phone board pane, Settings › Sessions and
+> `sessions.spaces_folded`, `⌘7` / `⌘⌥L` board verbs, command-palette entries, and the board's
+> `sessions_*` IPC commands) is gone. Old links (`keeper://view/sessions`), `⌘7`, a legacy
+> `ui.start_view = "sessions"`, or a restored navigation naming `"sessions"` lead to the Companion
+> place on the river.
+>
+> **What stays untouched:**
+> - **Every folder and file on disk** (`60-sessions/`). Removing the board deletes, moves, or
+>   rewrites no file of a person (INV-3).
+> - **The `sessions` drive role and the `workspace/` write fence** (`keeper-paths` and
+>   `keeper-files` write-back).
+> - **The companion's history writer** (`conversations/` below) and **rooms/people links**
+>   (`session_links_ipc.rs`, `src/lib/people/sessions.ts`).
+> - **Promotion** (`keeper-agent::promote`, `promote_ipc.rs`, and `src/components/sessions/promote-panel.tsx`,
+>   kept because promotion had no other UI door when the board retired).
+> - **Finishing unfinished journaled plans** on startup (`sessions_root.rs` → `resume_all`).
+> - **keeper-hq's agent conversations** (`keeper-sessions-api`, `sessions.*`, the **Agents** view)
+>   are a separate subsystem and are unaffected.
+
+One folder per session, inside a drive keeper already synchronises — the `60-sessions/` zone
+layout the drives themselves define.
 
 This is the operator document: what is on disk, what keeper reads and writes, what it will
-never touch, and what to do when something is wrong. The design reasoning lives in
-`_bmad-output/planning-artifacts/` (PRD phase 7, `ARCHITECTURE-SESSIONS-PHASE7.md` for the
-first contract and `ARCHITECTURE-SESSIONS-FLAT.md` for the flat one, `EXPERIENCE-SESSIONS.md`);
-the requirement numbers below point there.
+never touch, and what to do when something is wrong. The sections below describing board-only
+verbs, spaces, and templates document the on-disk layout they produced; the board UI itself is
+retired. The design reasoning lives in `_bmad-output/planning-artifacts/` (PRD phase 7,
+`ARCHITECTURE-SESSIONS-PHASE7.md` for the first contract and `ARCHITECTURE-SESSIONS-FLAT.md` for
+the flat one, `EXPERIENCE-SESSIONS.md`); the requirement numbers below point there.
 
 ## The one idea
 
@@ -986,17 +1009,9 @@ fault sentence stays, and so do **New note**, edit and delete, so a space you ha
 still a space you can write into, and a count over no rows is how a folded space reads as
 folded rather than empty.
 
-**What an untouched space does is a setting.** Settings → Sessions → *Start spaces folded*,
-off unless you turn it on. It is the **fallback**: it decides the spaces you have never
-folded or unfolded yourself *and* whose own file says nothing about it. The ones you have
-touched keep your answer and the ones that carry `keeper.folded` keep theirs, so turning it
-on does not shut the three you just opened. The key is `sessions.spaces_folded`, user-global
-like most of them, so a
-`[settings]` table in `~/.keeper/keeper.toml` — or in the main sync folder's — can set it
-like any other user-global key, and a file that sets it keeps winning: the switch shows as
-file-controlled instead of quietly losing to the next toggle. The section is not there
-until some folder is flagged as a sessions zone, because before that there are no spaces
-to arrange.
+**What an untouched space did (`sessions.spaces_folded`, retired in story 2.5).** The board's
+Settings › Sessions section and `sessions.spaces_folded` setting retired with the board. Space
+files on disk (`60-sessions/_spaces/*.md`) remain untouched.
 
 **A space that says how it opens.** Two optional keys in a space's own file settle it,
 and they win over the setting because a space is a definition on disk and how it opens is

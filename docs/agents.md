@@ -115,8 +115,8 @@ What the drives hold stays as it was, and no agent writes it any more:
 - An agent's old home in a drive (`80-agents/<id>/`: `SOUL.md`, `USER.md`, `MEMORY.md`, the
   journal and proposals) was not imported (DW-E108-4). Nothing reads it.
 - A session an agent worked in keeps its `agent.toml` and `log/` in the drive's sessions zone.
-  The sessions board still draws its agent's key on the card (DW-E108-3), and *Promote* still
-  reads its log (`src-tauri/crates/keeper-agent/src/promote.rs:30-33`; `docs/sessions.md`).
+  The sessions board retired in story 2.5 (CV/AD-2), and *Promote* still reads its log
+  (`src-tauri/crates/keeper-agent/src/promote.rs:30-33`; `docs/sessions.md`).
 - A folder file's `agents` key is still read, so a folder file that names it is not refused, and
   is otherwise ignored (DW-E108-2).
 

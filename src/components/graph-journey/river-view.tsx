@@ -93,6 +93,7 @@ import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { useRequestedPlace } from "@/lib/places/requested-place";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -1621,6 +1622,11 @@ export default function RiverView({
   const onRevealed = useCallback(() => setReveal(null), []);
   const [revealFound, setRevealFound] = useState<string | null>(null);
   const onRevealedFound = useCallback(() => setRevealFound(null), []);
+  // Whoever opens the bar has gone on: an answer whose table comes only now does not call them back.
+  const barOpen = search.unfolded;
+  useEffect(() => {
+    if (barOpen && revealFound !== null) setRevealFound(null);
+  }, [barOpen, revealFound]);
   const [refusal, setRefusal] = useState<string | null>(null);
   /** Where the current stone's lists were scrolled to: longer than it stands in the river. */
   const tops = useRef<KeptTops>(NO_TOPS);
@@ -2234,6 +2240,7 @@ export default function RiverView({
       walk.standAt(id, onlyFresh, through);
     }
   };
+  useRequestedPlace(places.byId, goPlace, detached);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -2493,7 +2500,11 @@ export default function RiverView({
   useEffect(() => {
     setRelated(null);
     placeRow.current = null;
-    // Which flag gives its place was asked of the stone they were on.
+  }, [focusedId, onPlace, standing]);
+  // Which flag gives its place was asked of the stone they were on. It goes with that stone, before
+  // the next one can be pressed: later it would take the answer to a quick press on the new one.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river, another question.
+  useLayoutEffect(() => {
     cancelPinning();
   }, [focusedId, onPlace, standing]);
 
@@ -4243,7 +4254,7 @@ export default function RiverView({
                   onLeaveFound={() => searchRef.current?.focus()}
                   reveal={reveal}
                   onRevealed={onRevealed}
-                  revealFound={revealFound}
+                  revealFound={barOpen ? null : revealFound}
                   onRevealedFound={onRevealedFound}
                   selectedRow={selectedRow}
                   flags={places.flags}

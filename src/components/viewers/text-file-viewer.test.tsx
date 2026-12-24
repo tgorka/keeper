@@ -29,7 +29,6 @@ import type {
   NoteFolderVm,
   NoteRefVm,
   NoteRowVm,
-  PanelTargetVm,
   SettingsPublicationVm,
   TextFileVm,
 } from "@/lib/ipc/client";
@@ -42,8 +41,6 @@ const notesTree = vi.fn<(vaultId: string, relDir: string) => Promise<NoteFolderV
 const notesResolveLink = vi.fn<(vaultId: string, target: string) => Promise<NoteRefVm | null>>();
 const notesVaultSetActive = vi.fn<(vaultId: string) => Promise<void>>();
 const syncReadFrontmatter = vi.fn<(profileId: string, subpath: string) => Promise<string>>();
-const sessionsFileRename =
-  vi.fn<(profileId: string, subpath: string, expected: string, block: string) => Promise<string>>();
 
 const settingsPublication =
   vi.fn<(file: EditedFile, text: string) => Promise<SettingsPublicationVm | null>>();
@@ -79,8 +76,6 @@ vi.mock("@/lib/ipc/client", () => ({
   // what that answer was.
   syncReadFrontmatter: (profileId: string, subpath: string) =>
     syncReadFrontmatter(profileId, subpath),
-  sessionsFileRename: (profileId: string, subpath: string, expected: string, block: string) =>
-    sessionsFileRename(profileId, subpath, expected, block),
   syncWriteFrontmatter: vi.fn(async () => ""),
   notesSave: vi.fn(),
   recordingNoteTargets: vi.fn(async () => null),
@@ -307,7 +302,6 @@ beforeEach(() => {
   // No frontmatter, which is what the panel's own suite calls an unblocked file
   // and what every fixture here was before Story 52.2 made this controllable.
   syncReadFrontmatter.mockResolvedValue("");
-  sessionsFileRename.mockReset();
   resetNotesVaultsStoreForTest();
   resetPanelsStoreForTest();
   primaryViewStore.getState().setView("files");
@@ -1326,239 +1320,16 @@ describe("a session log opens in three modes (Story 51.5)", () => {
  * its own suite; reproducing it here would need the strip mounted around a
  * viewer this suite deliberately renders on its own (`openThroughTheRegistry`).
  */
-describe("a rename in the properties panel takes the open pane with it (Story 52.2)", () => {
-  // The form is on screen by default again (Story 54.2), so nothing here has to
-  // arrange it OPEN: a rename is committed from a field INSIDE the form, and the
-  // reader has that field without pressing anything. This block used to hydrate
-  // `{ properties: false }` — the fold arranged open, because Story 53.3 had
-  // defaulted it closed — which is a state no fresh install was ever in.
-  //
-  // The store AND the jar, exactly as the 52.3 block below: `resetFileFrameFoldForTest`
-  // clears the module preference and re-arms the hydrate, and the hydrate then
-  // reads `document.cookie`. Resetting only the store leaves the default OPEN as
-  // a fact about what no earlier test in this file happens to have persisted,
-  // and a fold written anywhere before line 1313 would take the rename field off
-  // the screen and fail every test here for a reason none of them is about.
-  beforeEach(() => {
-    resetFileFrameFoldForTest();
-    // biome-ignore lint/suspicious/noDocumentCookie: arranging the fold this block depends on
-    document.cookie = `${FILE_FRAME_FOLD_COOKIE}=; path=/; max-age=0`;
-  });
-
-  /** A block with a title, which is the field a rename is committed from. */
-  const TITLED = "---\ntitle: untitled\n---\n";
-
-  /**
-   * What Rust answers the rename with — and the point of the fixture: a
-   * different DIRECTORY, and a filename that is not the title that was typed.
-   * No string surgery on this side could compose it from `SESSION_README` plus
-   * "Kick Off", so a panel target holding it can only have got it from the
-   * command's return value, which is the whole of what AD-65 asks this half to
-   * prove.
-   */
-  const MOVED = "60-sessions/archive/2026-02/kick-off-notes.md";
-
-  /** Commit the title row, which is a blur — the panel's own suite's gesture. */
-  async function retitle(next: string): Promise<void> {
-    const field = await screen.findByRole("textbox", { name: "title" });
-    fireEvent.change(field, { target: { value: next } });
-    fireEvent.blur(field);
-  }
-
-  it("re-points the active panel at the subpath the rename answered with", async () => {
-    syncReadText.mockResolvedValue(vm({ text: "# Session\n\nalpha\n" }));
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(MOVED);
-    // The pane the reader is already in, showing the file about to be renamed —
-    // without it there is no active panel to follow anything.
-    panelsStore
-      .getState()
-      .setActiveTarget({ kind: "file", profileId: "profile-1", relativePath: SESSION_README });
-    openThroughTheRegistry(target({ name: "README.md", relativePath: SESSION_README }));
-    await settle();
-
-    await retitle("Kick Off");
-
-    await waitFor(() => {
-      const { panels, activeId } = panelsStore.getState();
-      const active = panels.find((panel) => panel.id === activeId);
-      expect(active?.target).toEqual({
-        kind: "file",
-        profileId: "profile-1",
-        relativePath: MOVED,
-      });
-    });
-  });
-
-  it("moves the pane it was in rather than opening a second one", async () => {
-    syncReadText.mockResolvedValue(vm({ text: "# Session\n\nalpha\n" }));
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(MOVED);
-    panelsStore
-      .getState()
-      .setActiveTarget({ kind: "file", profileId: "profile-1", relativePath: SESSION_README });
-    const before = panelsStore.getState().panels.length;
-    openThroughTheRegistry(target({ name: "README.md", relativePath: SESSION_README }));
-    await settle();
-
-    await retitle("Kick Off");
-
-    await waitFor(() =>
-      expect(panelsStore.getState().panels.map((panel) => panel.target)).toContainEqual({
-        kind: "file",
-        profileId: "profile-1",
-        relativePath: MOVED,
-      }),
-    );
-    // Following a file is a retarget, not an open: a second panel would leave the
-    // emptied address on screen beside the file, which is the banner this story
-    // exists to remove.
-    expect(panelsStore.getState().panels).toHaveLength(before);
-    expect(panelsStore.getState().panels.map((panel) => panel.target)).not.toContainEqual({
-      kind: "file",
-      profileId: "profile-1",
-      relativePath: SESSION_README,
-    });
-  });
-
-  /** Somewhere else in the same profile, for the pane that must not move. */
-  const OTHER: PanelTargetVm = {
-    kind: "file",
-    profileId: "profile-1",
-    relativePath: `${SESSION_DIR}/notes.md`,
-  };
-
-  /** The README as a panel target — what the pane showing this file holds. */
-  const README: PanelTargetVm = {
-    kind: "file",
-    profileId: "profile-1",
-    relativePath: SESSION_README,
-  };
-
-  /**
-   * The sequence the owner will actually perform, and the one that made the
-   * first cut of this feature a worse defect than the banner it removed.
-   *
-   * The title field commits on BLUR and a pane takes focus on `onMouseDown`
-   * (`panel-strip.tsx`), so "type the new title, then click into the other pane"
-   * runs the focus change FIRST and the commit second. Re-pointing "the active
-   * panel" then moves the pane the reader has just clicked into — destroying what
-   * it was showing — and leaves the pane they renamed from on the emptied
-   * address, still rendering "is no longer in tgdrive". The rename is held open
-   * across the focus change here rather than assumed to be, because that is what
-   * the real round trip does.
-   */
-  it("moves the pane holding the file, not the one that took focus while the title was committing", async () => {
-    syncReadText.mockResolvedValue(vm({ text: "# Session\n\nalpha\n" }));
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    let answer: (subpath: string) => void = () => {};
-    sessionsFileRename.mockReturnValue(
-      new Promise<string>((resolve) => {
-        answer = resolve;
-      }),
-    );
-    // Two panes: the left one on another file, the right one on the README the
-    // reader is renaming from.
-    panelsStore.getState().setActiveTarget(OTHER);
-    panelsStore.getState().openPanel(README);
-    const [left, right] = panelsStore.getState().panels;
-    if (left === undefined || right === undefined) {
-      throw new Error("expected two panels");
-    }
-    openThroughTheRegistry(target({ name: "README.md", relativePath: SESSION_README }));
-    await settle();
-
-    await retitle("Kick Off");
-    // The click into the other pane, which is what a blur means when it is a
-    // click and not a Tab.
-    await act(async () => {
-      panelsStore.getState().focusPanel(left.id);
-    });
-    await act(async () => {
-      answer(MOVED);
-    });
-
-    await waitFor(() =>
-      expect(panelsStore.getState().panels.map((panel) => panel.target)).toEqual([
-        OTHER,
-        { kind: "file", profileId: "profile-1", relativePath: MOVED },
-      ]),
-    );
-    // And the pane the reader clicked into keeps focus as well as its document: a
-    // rename is not a navigation.
-    expect(panelsStore.getState().activeId).toBe(left.id);
-  });
-
-  /**
-   * The same file in two panes — the shape a panel strip exists for, and the one
-   * where "move the active panel" leaves a dead path behind with no second click
-   * involved at all. The pane that did not follow persists that path to the
-   * panels cookie, so the banner comes back after a restart too.
-   */
-  it("moves every pane holding the file, not only the focused one", async () => {
-    syncReadText.mockResolvedValue(vm({ text: "# Session\n\nalpha\n" }));
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(MOVED);
-    panelsStore.getState().setActiveTarget(README);
-    panelsStore.getState().openPanel(OTHER);
-    panelsStore.getState().setActiveTarget(README);
-    expect(panelsStore.getState().panels.map((panel) => panel.target)).toEqual([README, README]);
-    openThroughTheRegistry(target({ name: "README.md", relativePath: SESSION_README }));
-    await settle();
-
-    await retitle("Kick Off");
-
-    const moved = { kind: "file", profileId: "profile-1", relativePath: MOVED };
-    await waitFor(() =>
-      expect(panelsStore.getState().panels.map((panel) => panel.target)).toEqual([moved, moved]),
-    );
-  });
-
-  /**
-   * The re-point is not a PREVIEW, and this is the gesture that proves it costs
-   * something to pretend otherwise.
-   *
-   * `setActiveTarget` records {@link Panel.replaced} so the second click of a
-   * double click can put back what the first displaced. Used for a rename it
-   * records `was:` the path the rename just emptied — and `openPanel`'s restore
-   * branch is live, so double-clicking the renamed file in the tree puts that dead
-   * path back and opens the file beside it. The reader gets the banner they were
-   * just spared, plus a second panel.
-   */
-  it("leaves no preview memory of the emptied path for a later double click to restore", async () => {
-    syncReadText.mockResolvedValue(vm({ text: "# Session\n\nalpha\n" }));
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(MOVED);
-    // Pinned, not previewed: this pane really holds the README.
-    panelsStore.getState().openPanel(README);
-    openThroughTheRegistry(target({ name: "README.md", relativePath: SESSION_README }));
-    await settle();
-
-    await retitle("Kick Off");
-    const moved: PanelTargetVm = { kind: "file", profileId: "profile-1", relativePath: MOVED };
-    await waitFor(() =>
-      expect(panelsStore.getState().panels.map((panel) => panel.target)).toEqual([moved]),
-    );
-
-    // The double click, on the renamed row.
-    panelsStore.getState().openPanel(moved);
-
-    expect(panelsStore.getState().panels.map((panel) => panel.target)).toEqual([moved]);
-  });
-
-  it("offers no properties panel for a file in no profile, so no rename can strand it", async () => {
-    syncReadFrontmatter.mockResolvedValue(TITLED);
+describe("properties panel availability for a file with no profile", () => {
+  it("offers no properties panel for a file in no profile", async () => {
+    syncReadFrontmatter.mockResolvedValue("---\ntitle: untitled\n---\n");
     openThroughTheRegistry(
       target({ name: "loose.md", relativePath: "archive/loose.md", profileId: null }),
     );
     await settle();
 
-    // The spec's one Block-if: with no profile there is no address to re-point,
-    // and this surface answers it by having no rename to offer at all — not by
-    // offering one whose success would re-read a path that had moved.
     expect(screen.queryByRole("region", { name: PROPERTIES_LABEL })).toBeNull();
     expect(syncReadFrontmatter).not.toHaveBeenCalled();
-    expect(sessionsFileRename).not.toHaveBeenCalled();
   });
 });
 

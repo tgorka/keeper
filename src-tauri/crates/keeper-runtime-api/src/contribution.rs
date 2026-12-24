@@ -33,14 +33,13 @@ pub enum CapabilityFlag {
     ShareOut,
     Recording,
     Notes,
-    Sessions,
     OverlayTitleBar,
     Transcription,
 }
 
 impl CapabilityFlag {
     /// Every flag, in `CapabilitiesVm`'s field order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::TrayIcon,
         Self::GlobalHotkey,
         Self::LaunchAtLogin,
@@ -51,7 +50,6 @@ impl CapabilityFlag {
         Self::ShareOut,
         Self::Recording,
         Self::Notes,
-        Self::Sessions,
         Self::OverlayTitleBar,
         Self::Transcription,
     ];

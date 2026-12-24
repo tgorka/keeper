@@ -214,8 +214,27 @@ export function laterCode<P extends object>(
   say: (now: "loading" | "failed" | null, again: () => null) => void,
   useWanted: (given: P) => boolean = () => true,
 ): ComponentType<P> {
-  // A feed that came once is there at once when the map is opened again.
+  // A feed that came once is there at once when the map is opened again; a load
+  // already in flight is shared rather than started twice concurrently.
   let held: ComponentType<P> | null = null;
+  let pending: Promise<ComponentType<P>> | null = null;
+  const once = (): Promise<ComponentType<P>> => {
+    if (held !== null) return Promise.resolve(held);
+    if (pending === null) {
+      pending = load().then(
+        (module) => {
+          held = module.default;
+          pending = null;
+          return held;
+        },
+        (raw: unknown) => {
+          pending = null;
+          throw raw;
+        },
+      );
+    }
+    return pending;
+  };
   return function LaterFeed(props: P) {
     const drawn = useStore(drawnStore, (s) => s.drawn);
     const wanted = useWanted(props);
@@ -238,10 +257,9 @@ export function laterCode<P extends object>(
       let here = true;
       // After the frame the map is in: its first drawing waits for none of this.
       const timer = setTimeout(() => {
-        load().then(
-          (module) => {
-            held = module.default;
-            if (here) setFeed(() => module.default);
+        once().then(
+          (loaded) => {
+            if (here) setFeed(() => loaded);
           },
           (raw: unknown) => {
             logFailure(`places.${id}.load`)(raw);

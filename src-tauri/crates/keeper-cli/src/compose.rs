@@ -866,11 +866,11 @@ mod tests {
             committed == generated,
             "catalogue/shell-registry.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
         );
-        // The app's fourteen views and the graph module's River view
+        // The app's thirteen views and the graph module's River view
         // (E02-REQ-48), placed after Graph by the app's `view_order`; the
         // one panel kind no `app` declaration holds is `a2ui`'s.
         let registry = runtime.shell_registry();
-        assert_eq!(registry.views.len(), 15);
+        assert_eq!(registry.views.len(), 14);
         let ids: Vec<&str> = registry.views.iter().map(|view| view.id.as_str()).collect();
         let graph_at = ids.iter().position(|id| *id == "graph").expect("Graph");
         assert_eq!(ids.get(graph_at + 1), Some(&"journey"));

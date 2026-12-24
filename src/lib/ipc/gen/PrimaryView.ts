@@ -3,4 +3,4 @@
 /**
  * A primary view of the app module; the frontend's `PrimaryView` union is generated from it.
  */
-export type PrimaryView = "home" | "inbox" | "archive" | "agents" | "approval" | "bridges" | "recording" | "recordings" | "sync" | "files" | "notes" | "graph" | "sessions" | "settings";
+export type PrimaryView = "home" | "inbox" | "archive" | "agents" | "approval" | "bridges" | "recording" | "recordings" | "sync" | "files" | "notes" | "graph" | "settings";
