@@ -5,11 +5,16 @@
 //! commands (`ui.start_view`, `ui.start_fullscreen`, `ui.open_files_in_window`)
 //! out of `lib.rs` and `ipc.rs`.
 
+use std::sync::Mutex;
+
 use keeper_core::platform::Platform as _;
 use keeper_core::vm::IpcError;
 use tauri::State;
 
 use crate::ipc::{to_ipc_error, AppState};
+
+/// Names of in-app files with unsaved edits in the main window (INV-3).
+static UNSAVED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Apply `ui.start_fullscreen` (default on) to the desktop main window at
 /// startup (C1-REQ-08). A read failure defaults to full screen; a compositor
@@ -129,4 +134,66 @@ pub fn window_fullscreen_set(app: tauri::AppHandle, fullscreen: bool) -> Result<
 pub fn window_fullscreen_set(fullscreen: bool) -> Result<bool, IpcError> {
     let _ = fullscreen;
     Ok(false)
+}
+
+/// Record the names of in-app files that currently hold unsaved edits so quitting
+/// asks before discarding them (epic-open-and-read, story 1.3; INV-3).
+#[tauri::command]
+pub fn window_unsaved_files_set(names: Vec<String>) -> Result<(), IpcError> {
+    let mut guard = UNSAVED_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = names;
+    Ok(())
+}
+
+/// Forget tracked unsaved file names once the main window is destroyed.
+#[cfg(desktop)]
+pub(crate) fn clear_unsaved_files() {
+    let mut guard = UNSAVED_FILES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
+}
+
+/// Confirmation message shown before quitting when a recording is live and/or
+/// in-app file drafts have unsaved changes; `None` when quitting may proceed
+/// without asking.
+#[cfg(desktop)]
+pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<String> {
+    let unsaved = {
+        let guard = UNSAVED_FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        format_unsaved_quit(&guard)
+    };
+    match (recording_live, unsaved) {
+        (true, Some(files)) => Some(format!(
+            "Recording in progress — quit will stop and finalize the current segment. {files}"
+        )),
+        (true, None) => Some(
+            "Recording in progress — quit will stop and finalize the current segment".to_owned(),
+        ),
+        (false, Some(files)) => Some(files),
+        (false, None) => None,
+    }
+}
+
+#[cfg(desktop)]
+fn format_unsaved_quit(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!(
+            "You have unsaved changes in “{one}”. Quit without saving?"
+        )),
+        many => {
+            let preview: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
+            let suffix = if many.len() > 3 { ", …" } else { "" };
+            Some(format!(
+                "You have unsaved changes in {} files ({}{suffix}). Quit without saving?",
+                many.len(),
+                preview.join(", ")
+            ))
+        }
+    }
 }

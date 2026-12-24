@@ -1786,6 +1786,7 @@ pub fn run_with(mode: Mode) {
                 window_launch::ui_open_files_in_window_set,
                 window_launch::window_fullscreen_get,
                 window_launch::window_fullscreen_set,
+                window_launch::window_unsaved_files_set,
                 ipc::launch_at_login_get,
                 ipc::launch_at_login_set,
                 ipc::menu_bar_presence_get,
@@ -2077,6 +2078,7 @@ pub fn run_with(mode: Mode) {
         if window.label() == "main" {
             match event {
                 WindowEvent::Destroyed => {
+                    window_launch::clear_unsaved_files();
                     let _ = window
                         .state::<std::sync::Arc<keeper_core::telemetry::Telemetry>>()
                         .study_stop();
@@ -2192,39 +2194,41 @@ pub fn run_with(mode: Mode) {
             }
             let state = app_handle.state::<ipc::AppState>();
             #[cfg(desktop)]
-            if ipc::recording_snapshot(&state).state.is_live() {
-                if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
-                    api.prevent_exit();
-                    if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
-                        // A confirm sheet is already up — never stack a second.
+            {
+                let recording_live = ipc::recording_snapshot(&state).state.is_live();
+                if let Some(message) = window_launch::quit_confirm_message(recording_live) {
+                    if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
+                        api.prevent_exit();
+                        if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
+                            // A confirm sheet is already up — never stack a second.
+                            return;
+                        }
+                        // The confirm attaches to the main window as a sheet — raise
+                        // the window first so a quit from the tray (window hidden)
+                        // shows a visible dialog, never an invisible stuck quit.
+                        tray::show_main_window(app_handle);
+                        let handle = app_handle.clone();
+                        app_handle
+                            .dialog()
+                            .message(message)
+                            .title("Quit keeper?")
+                            .buttons(MessageDialogButtons::OkCancel)
+                            .show(move |confirmed| {
+                                QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
+                                if confirmed {
+                                    QUIT_CONFIRMED.store(true, Ordering::Relaxed);
+                                    handle.exit(0);
+                                }
+                            });
                         return;
                     }
-                    // The confirm attaches to the main window as a sheet — raise
-                    // the window first so a quit from the tray (window hidden)
-                    // shows a visible dialog, never an invisible stuck quit.
-                    tray::show_main_window(app_handle);
-                    let handle = app_handle.clone();
-                    app_handle
-                        .dialog()
-                        .message(
-                            "Recording in progress — quit will stop and finalize \
-                                 the current segment",
-                        )
-                        .title("Quit keeper?")
-                        .buttons(MessageDialogButtons::OkCancel)
-                        .show(move |confirmed| {
-                            QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
-                            if confirmed {
-                                QUIT_CONFIRMED.store(true, Ordering::Relaxed);
-                                handle.exit(0);
-                            }
-                        });
-                    return;
+                    if recording_live {
+                        // Confirmed quit: graceful stop → await finalize under the
+                        // kill-timeout → abort the driver (sidecar force-killed via
+                        // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
+                        ipc::finalize_recording_for_quit(&state);
+                    }
                 }
-                // Confirmed quit: graceful stop → await finalize under the
-                // kill-timeout → abort the driver (sidecar force-killed via
-                // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
-                ipc::finalize_recording_for_quit(&state);
             }
             // The A2UI surfaces' rows still inside a coalescing window reach
             // the sync target's replica outbox, bounded; its run loop stops

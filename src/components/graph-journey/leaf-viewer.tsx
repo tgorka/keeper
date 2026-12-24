@@ -62,6 +62,7 @@ import {
   journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import { readsBody } from "@/lib/viewers/from-cache";
@@ -104,6 +105,9 @@ export const CHOOSE_AFTER_SAVE = "Save your changes first, or reload the file to
 /** A version came back while the person went on writing: their text stays, and is not saved. */
 export const RESTORED_UNDER_EDIT =
   "An older version was restored while you were writing. Here is your text, not the file's: save it to make it the newest version, or reload the file.";
+/** Over unsaved text that came back to a file someone else changed meanwhile (INV-3). */
+export const CHANGED_MEANWHILE =
+  "This file changed while you were away. Here is your unsaved text, not the file's: save again to replace the file, or reload to see the newer version.";
 
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
@@ -641,6 +645,11 @@ export function LeafViewer({
   const savingRef = useRef(false);
   const loadGenRef = useRef(0);
   const dirtyRef = useRef(false);
+  const draftRef = useRef("");
+  const baseTextRef = useRef("");
+  const overChangedRef = useRef(false);
+  const openedEntryRef = useRef<string | null>(null);
+  const nameRef = useRef(node.title);
   const nodeRef = useRef(node);
   nodeRef.current = node;
   /** The node a file recreated by a save stands for now, in place of `node`. */
@@ -687,8 +696,27 @@ export function LeafViewer({
         const before = restoredOverRef.current;
         restoredOverRef.current = null;
         if (next.kind === "text") {
-          setDraft(next.text);
-          setSavedText(next.text);
+          openedEntryRef.current = next.entryId;
+          const kept = standalone
+            ? null
+            : leafDraftsStore.getState().getDraft(domain.domain, next.entryId);
+          if (kept !== null && kept.draft !== next.text) {
+            baseTextRef.current = kept.baseText;
+            overChangedRef.current = kept.baseText !== next.text;
+            draftRef.current = kept.draft;
+            setDraft(kept.draft);
+            setSavedText(next.text);
+            if (overChangedRef.current) setSaveError(CHANGED_MEANWHILE);
+          } else {
+            if (kept !== null) {
+              leafDraftsStore.getState().clearDraft(domain.domain, next.entryId);
+            }
+            baseTextRef.current = next.text;
+            overChangedRef.current = false;
+            draftRef.current = next.text;
+            setDraft(next.text);
+            setSavedText(next.text);
+          }
           if (before !== null) {
             const at = { server: domain.server, domain: domain.domain };
             describeAnew(client, at, { nodeId: nodeId(), before }, next.text).then((notice) => {
@@ -696,6 +724,10 @@ export function LeafViewer({
             }, logLeafFailure);
           }
         } else {
+          openedEntryRef.current = "entryId" in next ? next.entryId : null;
+          baseTextRef.current = "";
+          overChangedRef.current = false;
+          draftRef.current = "";
           setDraft("");
           setSavedText("");
         }
@@ -765,6 +797,7 @@ export function LeafViewer({
       ? shown.file.name
       : node.title;
   const name = displayNameOverride ?? baseName;
+  nameRef.current = name;
 
   useEffect(() => {
     onResolvedName?.(name);
@@ -773,6 +806,11 @@ export function LeafViewer({
   const save = useCallback(
     async (nextText: string): Promise<boolean> => {
       if (shown.kind !== "text" || !savable || savingRef.current) return false;
+      if (overChangedRef.current) {
+        overChangedRef.current = false;
+        setSaveError(CHANGED_MEANWHILE);
+        return false;
+      }
       const gen = loadGenRef.current;
       savingRef.current = true;
       setSaving(true);
@@ -786,6 +824,8 @@ export function LeafViewer({
         if (loadGenRef.current !== gen) return false;
         if (res.recreated && res.entryId !== shown.entryId) {
           if (res.nodeId) recreatedRef.current = { of: nodeRef.current.id, id: res.nodeId };
+          leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+          openedEntryRef.current = res.entryId;
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }
         if (res.conflictCopy) {
@@ -795,7 +835,23 @@ export function LeafViewer({
         }
         setSaves((n) => n + 1);
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
+        baseTextRef.current = nextText;
+        overChangedRef.current = false;
         setSavedText(nextText);
+        if (!standalone) {
+          if (draftRef.current === nextText) {
+            leafDraftsStore.getState().clearDraft(domain.domain, res.entryId);
+          } else {
+            leafDraftsStore.getState().setDraft({
+              domain: domain.domain,
+              entryId: res.entryId,
+              nodeId: nodeId(),
+              name: nameRef.current,
+              draft: draftRef.current,
+              baseText: nextText,
+            });
+          }
+        }
         setSaveMessage(res.sentence);
         if (res.notice !== undefined) setSaveError(res.notice);
         // The one place here a document is published: the person's Save wrote the file. A
@@ -812,11 +868,19 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved, nodeId],
+    [client, domain, shown, savable, savedText, edited, saved, nodeId, standalone],
   );
 
   const runNav = useCallback(
     (nav: PendingNav) => {
+      if (
+        !standalone &&
+        openedEntryRef.current !== null &&
+        (dirtyRef.current || nav.kind === "reload")
+      ) {
+        leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
+      }
+      overChangedRef.current = false;
       dirtyRef.current = false;
       setPendingNav(null);
       if (nav.kind === "close") {
@@ -832,7 +896,7 @@ export function LeafViewer({
         onKeeperLink?.(nav.link);
       }
     },
-    [onClose, onJump, onKeeperLink, onOpenInWindow, standalone],
+    [domain.domain, onClose, onJump, onKeeperLink, onOpenInWindow, standalone],
   );
 
   const guardNav = useCallback(
@@ -1283,9 +1347,24 @@ export function LeafViewer({
               title={name}
               draft={draft}
               onChange={(next) => {
+                draftRef.current = next;
                 setDraft(next);
                 setSaveMessage(null);
-                setSaveError(null);
+                setSaveError(overChangedRef.current ? CHANGED_MEANWHILE : null);
+                if (!standalone && shown.kind === "text") {
+                  if (next !== savedText) {
+                    leafDraftsStore.getState().setDraft({
+                      domain: domain.domain,
+                      entryId: shown.entryId,
+                      nodeId: nodeId(),
+                      name: nameRef.current,
+                      draft: next,
+                      baseText: baseTextRef.current,
+                    });
+                  } else if (!overChangedRef.current) {
+                    leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+                  }
+                }
               }}
               onSave={async (next) => {
                 await save(next);
@@ -1322,6 +1401,12 @@ export function LeafViewer({
             const nextExt = extensionOf(outcome.name);
             if (!outcome.proposed) {
               setDisplayNameOverride(outcome.name);
+              if (!standalone && openedEntryRef.current !== null) {
+                leafDraftsStore
+                  .getState()
+                  .renameDraft(domain.domain, openedEntryRef.current, outcome.name);
+                leafDraftsStore.getState().renameOpenLeaf(domain.domain, nodeId(), outcome.name);
+              }
               setSaveMessage(`Renamed to “${outcome.name}”.`);
               if (prevExt !== nextExt && !dirty) {
                 setAttempt((n) => n + 1);
@@ -1337,6 +1422,10 @@ export function LeafViewer({
             if (outcome.proposed) {
               setSaveMessage("Delete saved as a proposal awaiting review.");
             } else {
+              if (!standalone && openedEntryRef.current !== null) {
+                leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
+                leafDraftsStore.getState().setOpenLeaf(null);
+              }
               dirtyRef.current = false;
               onClose();
             }

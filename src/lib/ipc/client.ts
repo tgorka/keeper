@@ -3749,6 +3749,11 @@ export async function windowFullscreenSet(fullscreen: boolean): Promise<boolean>
   return await invoke<boolean>("window_fullscreen_set", { fullscreen });
 }
 
+/** Report open/kept unsaved file names so quitting keeper asks before discarding them (INV-3). */
+export async function windowUnsavedFilesSet(names: string[]): Promise<void> {
+  await invoke<void>("window_unsaved_files_set", { names });
+}
+
 /**
  * Read whether launch-at-login is enabled (Story 10.3, FR-53, AD-25). The autostart
  * plugin's LaunchAgent state is authoritative; off by default on a fresh install.

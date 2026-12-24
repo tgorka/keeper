@@ -94,6 +94,7 @@ import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { oneAddress } from "@/lib/sources/program";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -1473,7 +1474,11 @@ export default function RiverView({
     place: Place;
     path: readonly GraphRiverNodeVm[];
     returnTo: HTMLElement | null;
-  } | null>(null);
+  } | null>(() => {
+    if (detached) return null;
+    const restored = leafDraftsStore.getState().restorableOpenLeaf();
+    return restored === null ? null : { ...restored, returnTo: null };
+  });
   /** What its module opens itself (D-77), from a row of a feature's stone. */
   const [opened, setOpened] = useState<Opened | null>(null);
   const opener = useMemo(() => openerOf(shell, opened), [shell, opened]);
@@ -2758,7 +2763,9 @@ export default function RiverView({
           ? pathTo(frame, holder)
           : frame.path;
     const returnTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setOpenLeaf({ node: { ...node, id: place.id }, place, path: resolvedPath, returnTo });
+    const opened = { node: { ...node, id: place.id }, place, path: resolvedPath };
+    if (!detached) leafDraftsStore.getState().setOpenLeaf(opened);
+    setOpenLeaf({ ...opened, returnTo });
   };
 
   /**
@@ -4504,6 +4511,7 @@ export default function RiverView({
                     ? () => {
                         const target = openLeaf.node;
                         const returnTo = openLeaf.returnTo;
+                        if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
                         setOpenLeaf(null);
                         void openFileWindow(target, shell.openWindow);
                         if (returnTo !== null) {
@@ -4520,12 +4528,14 @@ export default function RiverView({
                 }}
                 onClose={() => {
                   const target = openLeaf.returnTo;
+                  if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
                   setOpenLeaf(null);
                   if (target !== null) {
                     requestAnimationFrame(() => target.focus());
                   }
                 }}
                 onJump={(node, targetDepth) => {
+                  if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
                   setOpenLeaf(null);
                   walk.leave();
                   walk.toMap(node.id);
@@ -4533,6 +4543,7 @@ export default function RiverView({
                   river.travel(node.id, targetDepth);
                 }}
                 onKeeperLink={(link) => {
+                  if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
                   setOpenLeaf(null);
                   void coreClient()
                     .call("link.resolve", { link })
