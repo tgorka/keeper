@@ -129,11 +129,17 @@ export type LanguageId =
   | "java"
   | "c"
   | "cpp"
+  | "csharp"
   | "ruby"
   | "php"
   | "lua"
   | "swift"
-  | "kotlin";
+  | "kotlin"
+  | "diff"
+  | "perl"
+  | "powershell"
+  | "haskell"
+  | "dockerfile";
 
 /**
  * The name of the glyph a surface draws for a row (Story 45.5 maps it to a

@@ -68,7 +68,7 @@ import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
-import { extensionOf, resolveViewer } from "@/lib/viewers/registry";
+import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
 import { Breadcrumb } from "./breadcrumb";
@@ -121,6 +121,13 @@ const FORMAT_EXTENSIONS: Record<string, string> = {
   "text/html": "html",
   pdf: "pdf",
   "application/pdf": "pdf",
+  docx: "docx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  pptx: "pptx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  xlsx: "xlsx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "image/svg+xml": "svg",
   toml: "toml",
   "application/toml": "toml",
   json: "json",
@@ -166,12 +173,45 @@ const FORMAT_EXTENSIONS: Record<string, string> = {
   "audio/x-m4a": "m4a",
 };
 
+/** Whether `name`'s own extension already maps to `known` under {@link FORMAT_EXTENSIONS}. */
+function hasKnownExtension(name: string, known: string): boolean {
+  const own = extensionOf(name);
+  if (own === null) return false;
+  return own === known || FORMAT_EXTENSIONS[own] === known;
+}
+
 /**
- * The file name the registry resolves a row on. The locator's format (or Rust entry media_type /
- * real filename) decides first (`markdown` → `.md`, `html` → `.html`, `pdf` → `.pdf`, `image/png`
- * → `.png`, …): it is the drive's word for what the bytes are, where a title is only a person's
- * name for them. Without a known format, the entry's real filename or title's own extension, else
- * `.txt`.
+ * The file name the viewer resolves on: derived ONLY from the file's own name (`meta.name`), the
+ * locator's format, and the media type — NEVER from the node's title (C1-REQ-07).
+ *
+ * When the drive supplies an explicit format or media type that disagrees with the filename's
+ * extension (e.g. `format: "markdown"` over `evil.html`), the drive's format still wins (security
+ * review L8).
+ */
+export function leafViewerName(
+  format: string | null | undefined,
+  meta?: Pick<ReadOnlyGetVm, "name" | "media_type"> | null,
+): string {
+  const knownFromFormat = FORMAT_EXTENSIONS[(format ?? "").trim().toLowerCase()];
+  const knownFromMime = FORMAT_EXTENSIONS[(meta?.media_type ?? "").trim().toLowerCase()];
+  const known = knownFromFormat ?? knownFromMime;
+  const ownName = meta?.name !== undefined ? meta.name.trim() : "";
+  if (ownName !== "") {
+    if (known !== undefined && !hasKnownExtension(ownName, known)) {
+      return `${ownName}.${known}`;
+    }
+    return ownName;
+  }
+  if (known !== undefined) {
+    return `file.${known}`;
+  }
+  return "";
+}
+
+/**
+ * The display file name for a leaf viewer header. Prefers the entry's real filename (`meta.name`)
+ * when available; falls back to `title` (suffixed with the known format extension when present)
+ * only when the backend supplied no filename metadata.
  */
 export function leafFileName(
   title: string,
@@ -181,18 +221,17 @@ export function leafFileName(
   const knownFromFormat = FORMAT_EXTENSIONS[(format ?? "").trim().toLowerCase()];
   const knownFromMime = FORMAT_EXTENSIONS[(meta?.media_type ?? "").trim().toLowerCase()];
   const known = knownFromFormat ?? knownFromMime;
-  const preferredBase =
-    meta?.name !== undefined && meta.name.trim() !== "" ? meta.name.trim() : title;
-  const own = extensionOf(title);
-  const metaOwn = extensionOf(preferredBase);
-  if (known !== undefined) {
-    if (own === known) return title;
-    if (metaOwn === known) return preferredBase;
-    return `${title}.${known}`;
+  const ownName = meta?.name !== undefined ? meta.name.trim() : "";
+  if (ownName !== "") {
+    if (known !== undefined && !hasKnownExtension(ownName, known)) {
+      return `${ownName}.${known}`;
+    }
+    return ownName;
   }
-  if (own !== null) return title;
-  if (metaOwn !== null) return preferredBase;
-  return `${title}.txt`;
+  if (known !== undefined) {
+    return hasKnownExtension(title, known) ? title : `${title}.${known}`;
+  }
+  return title;
 }
 
 /** Format a byte size compactly for display in the viewer header. */
@@ -313,50 +352,45 @@ async function read(
   if (entryId === null || entryId === "") return { kind: "no-file" };
 
   const locatorFormat = answer.locator?.format ?? null;
-  const preliminaryName = leafFileName(node.title, locatorFormat);
-  const preliminaryKind = leafViewerKind(preliminaryName, locatorFormat);
-  const preliminaryFile = leafViewerFile(domain.domain, entryId, preliminaryName, preliminaryKind);
-  const preliminaryEntry = resolveViewer(preliminaryFile);
-
-  // When the node title already carries an explicit extension keeper does not render (e.g. `.zip`,
-  // `.docx`) and no renderable locator format overrides it, skip bringing bytes to this device.
-  const hasExplicitExtension = extensionOf(node.title) !== null;
-  if (!readsBody(preliminaryEntry) && (hasExplicitExtension || locatorFormat !== null)) {
-    return preliminaryEntry.viewer === "unknown"
-      ? {
-          kind: "asset",
-          entryId,
-          file: preliminaryFile,
-          entry: preliminaryEntry,
-          Component: (await import("@/lib/viewers")).viewerComponentFor(preliminaryFile).Component,
-        }
-      : {
-          kind: "refused",
-          entryId,
-          file: preliminaryFile,
-          entry: preliminaryEntry,
-          sentence: NOT_HERE_SENTENCE,
-        };
+  // When the drive's locator format itself names a format keeper cannot draw from cache (e.g.
+  // `docx`, `pptx`, `xlsx`), skip bringing bytes to this device. Never decide from `node.title`:
+  // a title like `Release 0.14.2` is not a file extension (C1-REQ-07).
+  if (locatorFormat !== null) {
+    const preliminaryViewerName = leafViewerName(locatorFormat);
+    const preliminaryKind = leafViewerKind(preliminaryViewerName, locatorFormat);
+    const preliminaryEntry = resolveViewer({
+      name: preliminaryViewerName,
+      kind: preliminaryKind,
+    });
+    if (!readsBody(preliminaryEntry)) {
+      const preliminaryName = leafFileName(node.title, locatorFormat);
+      const preliminaryFile = leafViewerFile(
+        domain.domain,
+        entryId,
+        preliminaryName,
+        preliminaryKind,
+      );
+      return {
+        kind: "refused",
+        entryId,
+        file: preliminaryFile,
+        entry: preliminaryEntry,
+        sentence: NOT_HERE_SENTENCE,
+      };
+    }
   }
 
   onPhase("downloading");
   const meta = await filesReadonlyGet(domain.domain, entryId);
+  const viewerName = leafViewerName(locatorFormat, meta);
   const name = leafFileName(node.title, locatorFormat, meta);
-  const kind = leafViewerKind(name, locatorFormat, meta?.media_type);
+  const kind = leafViewerKind(viewerName, locatorFormat, meta?.media_type);
   const sizeLabel = formatBytes(meta?.size_bytes);
   const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel);
-  const entry = resolveViewer(file);
+  const entry = resolveViewer({ name: viewerName, kind });
 
   if (!readsBody(entry)) {
-    return entry.viewer === "unknown"
-      ? {
-          kind: "asset",
-          entryId,
-          file,
-          entry,
-          Component: (await import("@/lib/viewers")).viewerComponentFor(file).Component,
-        }
-      : { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
+    return { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
   }
 
   if (entry.viewer === "document" && entry.format === "pdf") {
@@ -374,20 +408,21 @@ async function read(
       }
       // If binary IPC is unavailable (e.g., stubbed unit test) or PDF exceeds cap, fall back.
     }
-    const { viewerComponentFor } = await import("@/lib/viewers");
-    const resolved = viewerComponentFor(file);
-    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
+    const { resolveViewerComponent } = await import("@/lib/viewers");
+    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
   }
 
-  if (entry.viewer !== "text") {
-    const { viewerComponentFor } = await import("@/lib/viewers");
-    const resolved = viewerComponentFor(file);
-    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
+  if (entry.viewer !== "text" && entry.viewer !== "unknown") {
+    const { resolveViewerComponent } = await import("@/lib/viewers");
+    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
   }
 
   try {
     const { text } = await filesReadonlyText(domain.domain, entryId);
-    return { kind: "text", entryId, openedId: entryId, file, entry, text };
+    // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
+    // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
+    const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
+    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
