@@ -283,6 +283,12 @@
       "settable": "never"
     },
     {
+      "class": "every_device",
+      "family": false,
+      "key": "sessions.spaces_folded",
+      "settable": "any_layer"
+    },
+    {
       "class": "never",
       "family": false,
       "key": "sources.allowed_schemes",
