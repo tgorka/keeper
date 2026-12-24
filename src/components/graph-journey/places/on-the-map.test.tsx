@@ -510,6 +510,26 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     expect(document.querySelectorAll('[data-edge^="tie:"]')).toHaveLength(0);
   });
 
+  it("says on the stone itself what a place tells of it, and leads there (D-85)", async () => {
+    rig();
+    const run = vi.fn();
+    const says = "20 texts wait for you";
+    const places = placesFixture(0).map((place) =>
+      place.id === "notifications"
+        ? { ...place, ties: [{ link: NOTES, verb: "Tells of", says, run }] }
+        : place,
+    );
+    // No flag of the place has to stand: the stone says it by itself.
+    await opened({ places, doc: NO_PINS });
+    expect(within(river()).queryByRole("button", { name: says })).toBeNull();
+    await enter("Notes");
+    fireEvent.click(within(river()).getByRole("button", { name: says }));
+    expect(run).toHaveBeenCalledOnce();
+    fireEvent.click(back());
+    await screen.findByRole("list", { name: "All drives entries" });
+    expect(within(river()).queryByRole("button", { name: says })).toBeNull();
+  });
+
   it("goes to the window that shows a stone or a row, from its menu (E06-REQ-19)", async () => {
     rig();
     const run = vi.fn();

@@ -35,6 +35,10 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   few lines under its name; the arrow at their end shows all of it, of each drive the stone is in. A file shows itself in
   the viewer. A small spark before a text says that a model wrote it, and `Out of date` that what it was made from has
   changed since; point at the spark for more. What nobody described says nothing.
+- **What a model wants to say of a folder waits for you.** The folder's stone says `20 texts wait for you`, and Notifications
+  has a row for it. Both lead to Settings › Local socket, where every text of the folder and of what is in it stands
+  beside the words it would replace. One press approves those that are ticked, another refuses them; what cannot be
+  approved any more stays open with the reason, and each approved one can be undone by itself until keeper's window closes.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
   stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
@@ -267,7 +271,7 @@ The map draws it: flag, stone, strip on its folder, neighbours with named edges.
 | Which folder does it live in, if any? | `folders`: its flag leads there, and it says and does the same above the list |
 | What is true now, in three words? | `reading`; `warn` only when the person has to do something |
 | What may be done from the flag? | `reading.act`: safe and undoable. Whatever asks a question belongs on the stone |
-| What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned" |
+| What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned". A tie with `says` is said on that stone too, as a way to it |
 | What does it say when it could not be read? | that, in words: never zero, never "up to date" |
 
 Rules the tests hold: `src/lib/places` imports only types from the map (keeper's first chunk holds no module of it); a

@@ -35,6 +35,7 @@ import { LeftOutSection } from "@/components/settings/left-out-section";
 import { LocalApiSection } from "@/components/settings/local-api-section";
 import { ModelProvidersSection } from "@/components/settings/model-providers-section";
 import { OldAgentRoomsSection } from "@/components/settings/old-agent-rooms-section";
+import { ProposedTextsLater } from "@/components/settings/proposed-texts-later";
 import type { SettingsSectionSlot } from "@/components/settings/settings-categories";
 import {
   BackgroundSection,
@@ -110,8 +111,16 @@ export const SETTINGS_SECTIONS: Readonly<Record<string, SettingsSectionBinding>>
   "default-agent": { render: ({ open }) => <DefaultAgentSection open={open} /> },
   "agents-server": { render: ({ open }) => <AgentsServerSection open={open} /> },
   // The local socket (123.4, UX-DR-E123-1): desktop-only; renders itself away
-  // where the wire commands answer `unsupported`.
-  "local-api": { render: ({ open }) => <LocalApiSection open={open} /> },
+  // where the wire commands answer `unsupported`. Proposals are decided there, so
+  // the texts a model proposed for the folders stand before it (D-85).
+  "local-api": {
+    render: ({ open }) => (
+      <>
+        <ProposedTextsLater open={open} />
+        <LocalApiSection open={open} />
+      </>
+    ),
+  },
   // The person's own coding-agent server on this device (companion E01 S6): a desktop's, and gone
   // where keeper hosts no companion.
   companion: { render: ({ open }) => <CompanionSection open={open} /> },

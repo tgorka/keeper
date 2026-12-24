@@ -220,6 +220,7 @@ import {
   REMOVED_DEVICES,
   talkOnDisk,
 } from "./mock-places";
+import { proposedTextsMockHandlers } from "./proposed-texts-fixture";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import {
   bytesOfRecording,
@@ -10754,6 +10755,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...graphMockHandlers(),
   ...placesMockHandlers(),
   ...leftOutMockHandlers,
+  ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,

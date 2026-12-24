@@ -35,6 +35,7 @@ use keeper_files::sync_view::{self, LinkFacts, SyncLink};
 use keeper_files::{Files, Target};
 use keeper_files_api::local::{ReleaseMode, Trigger};
 use keeper_files_api::roles::{DeviceUse, DriveRoles};
+use keeper_graph::proposed_texts::ProposedTexts;
 use keeper_graph::wire_host::{GraphWireHost, HeldDomain, WireProposalRecord};
 use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::{ErrorCode, OpError};
@@ -98,6 +99,8 @@ pub const COMMANDS: &[&str] = &[
     "device_renamed",
     "device_directory",
     "proposal_statuses",
+    "proposed_text_folders",
+    "proposed_texts",
     "files_roles",
     "files_set_roles",
     "files_set_folder",
@@ -358,6 +361,11 @@ args!(Renamed {
 });
 args!(Proposals {
     records: Vec<WireProposalRecord>
+});
+args!(TextsOf {
+    server: String,
+    domain: String,
+    folder: String
 });
 args!(Domain { domain: String });
 args!(Drive {
@@ -895,8 +903,36 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
             })
             .await
         }
+        "proposed_text_folders" => {
+            read_args::<NoArgs>(args)?;
+            proposed_texts(host, |texts, wire| Ok(texts.folders(wire))).await
+        }
+        "proposed_texts" => {
+            let TextsOf {
+                server,
+                domain,
+                folder,
+            } = read_args(args)?;
+            let of = keeper_runtime_api::DomainRef::new(&server, &domain);
+            proposed_texts(host, move |texts, wire| texts.texts(wire, &of, &folder)).await
+        }
         _ => return files(host, command, args).await,
     })
+}
+
+/// What a model's proposed texts are read for (D-85), over keeperd's replicas.
+/// Deciding them is no call of this table: the window sends each decision itself.
+async fn proposed_texts<T: Serialize + Send + 'static>(
+    host: &Arc<WindowHost>,
+    read: impl FnOnce(&ProposedTexts, &GraphWireHost) -> Result<T, String> + Send + 'static,
+) -> Answer {
+    let store = Arc::clone(&host.store);
+    let data_dir = host.data_dir.clone();
+    blocking_with(host, move |hq| {
+        let wire = graph_host(&hq, &store, &data_dir);
+        read(ProposedTexts::shared(), &wire).map_err(|why| refusal("texts", why, true))
+    })
+    .await
 }
 
 /// The files family (`files_ipc`, `files_sync_ipc`, `files_readonly_ipc`,

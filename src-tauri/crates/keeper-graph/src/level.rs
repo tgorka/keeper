@@ -379,6 +379,23 @@ pub(crate) fn on_stones(
     })
 }
 
+/// Whether the texts proposed below the collection `id` are decided with its
+/// own: it is an OKF directory, or a module, for what lies in one directly.
+/// A deeper folder's belong to the directory above it.
+pub(crate) fn gathers(reader: &Reader<'_>, id: &str) -> Result<bool, ReadError> {
+    let levels = Levels {
+        reader: Reader {
+            graph: reader.graph,
+            domain: reader.domain,
+        },
+        server: "",
+        texts: None,
+        live: None,
+    };
+    let node = Row::from_iter([("id".to_owned(), json!(id))]);
+    Ok(levels.place(&node)? != Place::Folder)
+}
+
 struct Levels<'a> {
     reader: Reader<'a>,
     server: &'a str,

@@ -326,6 +326,9 @@ mod relay;
 // macOS and Linux.
 #[cfg(desktop)]
 mod wire_ipc;
+// The texts a model proposed, decided by folder in the same section (D-85).
+#[cfg(desktop)]
+mod texts_ipc;
 // The Graph view and node panels: on every desktop, `unsupported` off macOS.
 #[cfg(desktop)]
 mod graph_ipc;
@@ -1977,6 +1980,11 @@ pub fn run_with(mode: Mode) {
         wire_ipc::wire_proposals_subscribe,
         wire_ipc::wire_proposals_unsubscribe,
         wire_ipc::wire_proposal_decide,
+        texts_ipc::proposed_text_folders,
+        texts_ipc::proposed_texts,
+        texts_ipc::proposed_texts_decide,
+        texts_ipc::proposed_text_fate,
+        texts_ipc::proposed_text_undo,
         // Settings › Background service (E03 S1): desktop only, so there
         // is no twin; `unsupported` off Linux.
         daemon_service::daemon_service_get,

@@ -551,6 +551,17 @@ async fn the_drives_are_driven_with_no_window_and_proposals_read_over_the_pair()
         .await
         .expect("the statuses");
     assert!(listed.is_object(), "{listed}");
+    // The texts a model proposed are read there too, and decided nowhere there.
+    let folders = call(&channel, "proposed_text_folders", json!({}))
+        .await
+        .expect("the folders");
+    assert_eq!(folders["folders"], json!([]), "{folders}");
+    let of = json!({"server": server, "domain": "elsewhere", "folder": "01JF"});
+    let refused = call(&channel, "proposed_texts", of).await;
+    assert!(refused.is_err(), "a drive keeperd does not hold");
+    assert!(!crate::window::calls::COMMANDS
+        .iter()
+        .any(|command| command.contains("texts_decide") || command.contains("text_undo")));
     drop(channel);
     drop(headless.stop().await);
 }

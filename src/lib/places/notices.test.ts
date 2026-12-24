@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AgentApprovalVm, AgentSessionRowVm, JobVm, WireProposalVm } from "@/lib/ipc/client";
+import type { ProposedFolderVm } from "@/lib/ipc/gen/ProposedFolderVm";
 import {
   domainFixture,
   driveFixture,
@@ -18,6 +19,7 @@ const NOTHING: NoticeSignals = {
   agents: { value: [], failed: null },
   approvals: { value: [], failed: null },
   proposals: { value: { entries: [] }, failed: null },
+  texts: { value: { folders: [], elsewhere: 0, unread: [] }, failed: null },
   drafts: { value: [], failed: null },
   sync: { ...NOT_READ, vm: overviewFixture(domainFixture("neuradrive")) },
   jobs: { value: { domains: [] }, failed: null },
@@ -127,6 +129,46 @@ describe("what each cause says, and where it leads", () => {
     expect(of({ drafts, hidden: ["approval"] })).toEqual([]);
   });
 
+  it("says of each folder how many texts wait, and leads to them", () => {
+    const folder = (id: string, over: Partial<ProposedFolderVm> = {}): ProposedFolderVm => ({
+      server: "https://hq.example",
+      domain: "neuradrive",
+      id,
+      link: `keeper://d/neuradrive/node/${id}`,
+      title: id,
+      count: 20,
+      newest: "job-9",
+      newestAtMs: NOW - HOUR,
+      ...over,
+    });
+    const texts = (...folders: ProposedFolderVm[]): NoticeSignals["texts"] => ({
+      value: { folders, elsewhere: 0, unread: [] },
+      failed: null,
+    });
+    const [notice, other] = of({ texts: texts(folder("study"), folder("logs", { count: 1 })) });
+    expect(notice).toMatchObject({
+      title: "20 texts wait for you in study",
+      tone: "warn",
+      domain: "neuradrive",
+      lead: { to: "texts", folder: "study" },
+    });
+    expect(other.title).toBe("1 text waits for you in logs");
+    // Seen until a newer one is proposed there.
+    const seen = { [notice.covers[0]]: NOW };
+    expect(isFresh(notice, seen)).toBe(false);
+    // Deciding some of a run brings nothing new; another run does.
+    expect(isFresh(of({ texts: texts(folder("study", { count: 2 })) })[0], seen)).toBe(false);
+    const again = folder("study", { newest: "job-10" });
+    expect(isFresh(of({ texts: texts(again) })[0], seen)).toBe(true);
+    // Many folders are few rows.
+    const many = ["a", "b", "c", "d", "e", "f"].map((id) => folder(id));
+    const all = of({ texts: texts(...many) });
+    expect(all).toHaveLength(5);
+    expect(all[4]).toMatchObject({
+      title: "Texts wait for you in 2 more folders",
+      lead: { to: "section", section: "local-api" },
+    });
+  });
   it("proposals wait together, where they are decided; a decided one does not", () => {
     const entries = [proposal("p1"), proposal("p2"), proposal("p3", { status: "approved" })];
     const [notice] = of({ proposals: { value: { entries }, failed: null } });

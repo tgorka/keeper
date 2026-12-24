@@ -3986,6 +3986,45 @@ makes the same digest now and says stale or current by it. An older source with 
   the server for the digest, which the map cannot do offline; and calling a text current when a member is missing.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
 
+## D-85 — One press decides every text proposed for a folder, and each is an event of its own
+
+graph-modules E02 S3: `okf.describe` files a proposal for each file and folder, so a reviewer would press once for every
+one. The owner decided on 2026-12-23 that one act covers everything proposed in one OKF directory (AD-5).
+
+- **What belongs together** is what lies in one OKF directory, a folder directly below a module, however deep. What lies
+  in a module itself is read under the module. `graph.level` says what a directory is, and nothing here says it again.
+- **Only what a reviewer reads is taken along.** A proposal counts as one of these when it writes the title, the sentence
+  and the overview of one node, the names of a generated text, and nothing else, and when its words would keep their
+  mark as a model's. Whatever does more, or puts words where nobody sees them here, is a proposal of another kind, and
+  so is what the person or a program of theirs proposed. One that would write over another content than the overview
+  that stands there, which may be a person's note, is shown and never approved.
+- **Every word stands on the page before the press**, none folded away: whose it is, the new words beside those they
+  replace, whether a person wrote those, and that a text comes from a conversation. A press sends the digest of what was
+  read; another text in its place is not decided.
+- **A press is one `graph.decide` for each text**, so each has an event of its own and is undone by itself. They go from the
+  bottom up, because a folder's text records its members' sentences. With a member left open or refused the folder's text
+  still lands and is out of date at once; that is said before the press.
+- **Approving stays a person's, in keeper's own window.** The press is a command of the window (`texts_ipc`), and undoing one is
+  too. The catalogue has no operation for a folder, `keeperd` only reads the texts for its window, and an agent's door
+  offers what it did.
+- **What cannot land any more is not sent.** The server ends a proposal when an approval finds its node changed, so keeper
+  looks at its own rows first, and such a text stays open with the reason. One the server refuses, because the contract
+  admits no text from that source now, stays open too. What changes between the reading and the press the server still
+  ends, and keeper says so. Once the server is out of reach nothing more is sent. What became of a decision that had no
+  answer is asked for as soon as the list can be read again, so what landed can be undone.
+- **Refusing is one act as well**, and takes what cannot land. It has no way back: a refused text is not proposed again until
+  what it was made from changes, and that stands beside the button.
+- **`Undo` is offered until keeper's window closes**, as for a filing (D-74). Later it is `keeper-cli graph reverse`.
+- **It stands where proposals are decided today**, Settings › Local socket, whether the socket is on or not, since these
+  come from the server. Notifications has a row for each folder, and the folder's stone says how many wait. Both only lead there.
+- **A tie of a place may speak** (`PlaceTie.says`): then the stone it is about says it, though the place has no flag.
+- **How many wait is the server's to say**, asked once a minute while a map is open. A revision never changes, so each is read
+  once and kept in memory. What the map of this device does not have is counted, and a drive that was not read is named.
+- **Refused:** one command that decides many, which would be one event for all or a change of the contract; an approval from
+  the map, where nothing is approved (D-49); and leaving a folder's text out by itself when a member stays open.
+- **Not on a phone**, which has no such section. No limit is set on how many texts one press decides.
+- **Status / owner:** the owner decided that one act covers a directory; built 2026-12-23 for the graph-modules initiative.
+
 ## D-86 — The Devices stone lists the person's devices, on their own drive alone
 
 graph-modules E05 S2: the stone of the module `devices` lists every device of the person's, as Settings does. The figures of

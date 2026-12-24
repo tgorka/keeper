@@ -72,6 +72,8 @@ import type { NotificationPermission } from "./gen/NotificationPermission";
 import type { NotifyTarget } from "./gen/NotifyTarget";
 import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
 import type { PersonVm } from "./gen/PersonVm";
+import type { ProposedFoldersVm } from "./gen/ProposedFoldersVm";
+import type { ProposedTextsVm } from "./gen/ProposedTextsVm";
 import type { PushGatewayVm } from "./gen/PushGatewayVm";
 import type { PushOpenVm } from "./gen/PushOpenVm";
 import type { ReadOnlyGetVm } from "./gen/ReadOnlyGetVm";
@@ -90,7 +92,9 @@ import type { TelemetryConsentVm } from "./gen/TelemetryConsentVm";
 import type { TelemetryEventReq } from "./gen/TelemetryEventReq";
 import type { TelemetryRemoteConfigVm } from "./gen/TelemetryRemoteConfigVm";
 import type { TelemetryStatusVm } from "./gen/TelemetryStatusVm";
+import type { TextDecidedVm } from "./gen/TextDecidedVm";
 import type { TextFileVm } from "./gen/TextFileVm";
+import type { TextPickVm } from "./gen/TextPickVm";
 import type { TrackOrigin } from "./gen/TrackOrigin";
 import type { TranscriptionLanguage } from "./gen/TranscriptionLanguage";
 import type { TranscriptionProgressVm } from "./gen/TranscriptionProgressVm";
@@ -4794,6 +4798,70 @@ export async function wireProposalDecide(
   decision: "approve" | "reject",
 ): Promise<WireDecisionVm> {
   return await invoke<WireDecisionVm>("wire_proposal_decide", { proposalId, revision, decision });
+}
+
+/**
+ * Every folder of the drives on this device that has texts a model proposed waiting for the person,
+ * with how many (D-85). What a page of the web or a phone has none of answers `unsupported`.
+ */
+export async function proposedTextFolders(): Promise<ProposedFoldersVm> {
+  return await invoke<ProposedFoldersVm>("proposed_text_folders");
+}
+
+/** One folder as the texts that wait there are decided: by its drive and its node. */
+export interface ProposedAt {
+  server: string;
+  domain: string;
+  /** Its node's id. */
+  folder: string;
+}
+
+/** Every open text of one folder, whole, beside the words it replaces, in the order they land. */
+export async function proposedTexts({
+  server,
+  domain,
+  folder,
+}: ProposedAt): Promise<ProposedTextsVm> {
+  return await invoke<ProposedTextsVm>("proposed_texts", { server, domain, folder });
+}
+
+/**
+ * Approve or refuse the texts `picks` names of one folder with one press, each as it was read: a text
+ * another one stands for now is not decided. `onDecided` hears what became of each as it is known, and
+ * the promise resolves with all of them; it rejects, with nothing sent, when the folder cannot be read.
+ */
+export async function proposedTextsDecide(
+  { server, domain, folder }: ProposedAt,
+  picks: TextPickVm[],
+  approve: boolean,
+  onDecided: (one: TextDecidedVm) => void,
+): Promise<TextDecidedVm[]> {
+  const heard = new Channel<TextDecidedVm>();
+  heard.onmessage = onDecided;
+  const args = { server, domain, folder, picks, approve, heard };
+  return await invoke<TextDecidedVm[]>("proposed_texts_decide", args);
+}
+
+/**
+ * What became of a text whose decision had no answer, or that was decided elsewhere; `null` while
+ * that is not known, or it still waits.
+ */
+export async function proposedTextFate(
+  { server, domain }: Pick<ProposedAt, "server" | "domain">,
+  { proposalId, revision }: Pick<TextPickVm, "proposalId" | "revision">,
+): Promise<TextDecidedVm | null> {
+  const args = { server, domain, proposalId, revision };
+  return await invoke<TextDecidedVm | null>("proposed_text_fate", args);
+}
+
+/** Take one approved text back, by the event it landed with. */
+export async function proposedTextUndo(
+  { server, domain }: Pick<ProposedAt, "server" | "domain">,
+  proposalId: string,
+  eventId: string,
+): Promise<TextDecidedVm> {
+  const args = { server, domain, proposalId, eventId };
+  return await invoke<TextDecidedVm>("proposed_text_undo", args);
 }
 
 /**
