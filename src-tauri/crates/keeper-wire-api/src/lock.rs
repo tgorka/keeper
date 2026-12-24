@@ -111,9 +111,9 @@ fn write_holder(file: &File, holder: &str) -> io::Result<()> {
 /// The holder line of a lock someone else holds: its first complete line
 /// (ended by `\n`). A holder may be writing it at that moment
 /// ([`write_holder`]), and a read racing a write can see the line cut short
-/// at the old length, so an incomplete line is read again, a few times,
-/// before what is there is taken as it is. Read only to choose a sentence;
-/// a read failure leaves it empty.
+/// at the old length, or half new and half old, so a line is taken once two
+/// reads agree on it, and after a few tries what is there is taken as it is.
+/// Read only to choose a sentence; a read failure leaves it empty.
 fn read_holder(file: &File) -> String {
     use std::os::unix::fs::FileExt as _;
     const TRIES: usize = 64;
@@ -124,10 +124,12 @@ fn read_holder(file: &File) -> String {
             return String::new();
         };
         let text = String::from_utf8_lossy(&buffer[..read]);
-        if let Some((line, _)) = text.split_once('\n') {
-            return line.trim().to_owned();
+        let complete = text.split_once('\n');
+        let line = complete.map_or(&*text, |(line, _)| line).trim();
+        if complete.is_some() && line == last {
+            return last;
         }
-        last = text.trim().to_owned();
+        line.clone_into(&mut last);
         std::thread::yield_now();
     }
     last
