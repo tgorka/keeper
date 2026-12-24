@@ -2,8 +2,8 @@
  * Linux local dictation control (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21).
  *
  * Shown ONLY on Linux (`platformStore.desktop?.chord === "linux"`), where
- * keeper has no built-in OS speech recogniser: audio is captured in memory,
- * encoded to 16 kHz mono PCM16, and sent strictly through `companion.transcribe`
+ * keeper has no built-in OS speech recogniser: keeper hears the microphone natively,
+ * in memory, as 16 kHz mono PCM16, and sends it strictly through `companion.transcribe`
  * (which calls only this device's loopback T3 Code `/api/voice/transcribe`
  * route, never a cloud route). On macOS, iOS and Android this renders `null`
  * so keeper's own voice stack stays untouched.
@@ -26,13 +26,12 @@ import { usePlatformStore } from "@/lib/stores/platform";
 import { cn } from "@/lib/utils";
 import {
   bytesToBase64,
-  DICTATION_MAX_PCM16_BYTES,
+  DICTATION_LIMIT_SENTENCE,
   DICTATION_NOTHING_HEARD_SENTENCE,
-  DICTATION_TOO_LONG_SENTENCE,
   type DictationCaptureSession,
-  mapMicrophoneError,
+  microphoneSentence,
   type StartDictationCapture,
-  startBrowserDictationCapture,
+  startDictationCapture,
 } from "./dictation-capture";
 
 export { insertDictatedText, type SelectionRange } from "./dictation-insert";
@@ -103,7 +102,7 @@ export function DictationMic({
   language: controlledLanguage,
   disabled = false,
   compact = false,
-  capture = startBrowserDictationCapture,
+  capture = startDictationCapture,
   className,
 }: DictationMicProps) {
   const isLinux = usePlatformStore((s) => s.desktop?.chord === "linux");
@@ -115,6 +114,7 @@ export function DictationMic({
   const phaseRef = useRef<DictationPhase>("idle");
   const sessionRef = useRef<DictationCaptureSession | null>(null);
   const runIdRef = useRef(0);
+  const stopRef = useRef<(atLimit?: boolean) => Promise<void>>(async () => {});
   const onDictatedRef = useRef(onDictated);
   onDictatedRef.current = onDictated;
 
@@ -174,13 +174,8 @@ export function DictationMic({
             setElapsedSecs(secs);
           }
         },
-        onTooLong: () => {
-          if (runIdRef.current !== runId) return;
-          runIdRef.current += 1;
-          sessionRef.current = null;
-          setElapsedSecs(0);
-          setPhaseSynced("idle");
-          setError(DICTATION_TOO_LONG_SENTENCE);
+        onLimit: () => {
+          if (runIdRef.current === runId) void stopRef.current(true);
         },
       });
       if (runIdRef.current !== runId) {
@@ -194,70 +189,69 @@ export function DictationMic({
       sessionRef.current = null;
       setElapsedSecs(0);
       setPhaseSynced("idle");
-      setError(mapMicrophoneError(rawError).message);
+      setError(microphoneSentence(rawError));
     }
   }, [capture, disabled, setPhaseSynced]);
 
-  const handleStop = useCallback(async () => {
-    if (phaseRef.current !== "recording") return;
-    const runId = runIdRef.current;
-    const session = sessionRef.current;
-    sessionRef.current = null;
-    if (session === null) {
-      setPhaseSynced("idle");
-      return;
-    }
+  const handleStop = useCallback(
+    async (atLimit = false) => {
+      if (phaseRef.current !== "recording") return;
+      const runId = runIdRef.current;
+      const session = sessionRef.current;
+      sessionRef.current = null;
+      if (session === null) {
+        setPhaseSynced("idle");
+        return;
+      }
 
-    setPhaseSynced("transcribing");
-    let pcm16: Uint8Array;
-    try {
-      // `stop()` releases the microphone immediately before any network call.
-      pcm16 = await session.stop();
-    } catch (rawError: unknown) {
+      setPhaseSynced("transcribing");
+      let pcm16: Uint8Array;
+      try {
+        // `stop()` releases the microphone immediately before any network call.
+        pcm16 = await session.stop();
+      } catch (rawError: unknown) {
+        if (runIdRef.current !== runId) return;
+        setElapsedSecs(0);
+        setPhaseSynced("idle");
+        setError(microphoneSentence(rawError));
+        return;
+      }
+
       if (runIdRef.current !== runId) return;
-      setElapsedSecs(0);
-      setPhaseSynced("idle");
-      setError(mapMicrophoneError(rawError).message);
-      return;
-    }
 
-    if (runIdRef.current !== runId) return;
-
-    if (pcm16.byteLength === 0) {
-      setElapsedSecs(0);
-      setPhaseSynced("idle");
-      setError(DICTATION_NOTHING_HEARD_SENTENCE);
-      return;
-    }
-    if (pcm16.byteLength > DICTATION_MAX_PCM16_BYTES) {
-      setElapsedSecs(0);
-      setPhaseSynced("idle");
-      setError(DICTATION_TOO_LONG_SENTENCE);
-      return;
-    }
-
-    try {
-      const language = activeLanguage.trim();
-      const result = await coreClient().call("companion.transcribe", {
-        audioPcm16B64: bytesToBase64(pcm16),
-        ...(language.length > 0 && language !== "auto" ? { language } : {}),
-      });
-      if (runIdRef.current !== runId) return;
-      const text = result.text.trim();
-      setElapsedSecs(0);
-      setPhaseSynced("idle");
-      if (text.length === 0) {
+      if (pcm16.byteLength === 0) {
+        setElapsedSecs(0);
+        setPhaseSynced("idle");
         setError(DICTATION_NOTHING_HEARD_SENTENCE);
         return;
       }
-      onDictatedRef.current(text);
-    } catch (rawError: unknown) {
-      if (runIdRef.current !== runId) return;
-      setElapsedSecs(0);
-      setPhaseSynced("idle");
-      setError(transcriptionErrorMessage(rawError));
-    }
-  }, [activeLanguage, setPhaseSynced]);
+
+      try {
+        const language = activeLanguage.trim();
+        const result = await coreClient().call("companion.transcribe", {
+          audioPcm16B64: bytesToBase64(pcm16),
+          ...(language.length > 0 && language !== "auto" ? { language } : {}),
+        });
+        if (runIdRef.current !== runId) return;
+        const text = result.text.trim();
+        setElapsedSecs(0);
+        setPhaseSynced("idle");
+        if (text.length === 0) {
+          setError(DICTATION_NOTHING_HEARD_SENTENCE);
+          return;
+        }
+        onDictatedRef.current(text);
+        if (atLimit) setError(DICTATION_LIMIT_SENTENCE);
+      } catch (rawError: unknown) {
+        if (runIdRef.current !== runId) return;
+        setElapsedSecs(0);
+        setPhaseSynced("idle");
+        setError(transcriptionErrorMessage(rawError));
+      }
+    },
+    [activeLanguage, setPhaseSynced],
+  );
+  stopRef.current = handleStop;
 
   if (!isLinux) {
     return null;

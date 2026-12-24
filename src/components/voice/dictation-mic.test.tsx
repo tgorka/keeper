@@ -2,14 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { platformStore } from "@/lib/stores/platform";
 import {
-  DICTATION_MAX_PCM16_BYTES,
+  DICTATION_LIMIT_SENTENCE,
   DICTATION_NOTHING_HEARD_SENTENCE,
-  DICTATION_TOO_LONG_SENTENCE,
   type DictationCaptureOptions,
   type DictationCaptureSession,
-  encodePcm16Le,
-  MIC_DENIED_SENTENCE,
-  MIC_NOT_FOUND_SENTENCE,
+  MIC_UNAVAILABLE_SENTENCE,
 } from "./dictation-capture";
 import { DictationMic } from "./dictation-mic";
 
@@ -70,11 +67,9 @@ function setDesktop(chord: "linux" | "apple" | null) {
 }
 
 function generatedTonePcm16(samples = 320): Uint8Array {
-  const floats = new Float32Array(samples);
-  for (let i = 0; i < samples; i += 1) {
-    floats[i] = Math.sin((i / 16_000) * 440 * Math.PI * 2) * 0.4;
-  }
-  return encodePcm16Le(floats);
+  const tone = new Int16Array(samples);
+  for (let i = 0; i < samples; i += 1) tone[i] = Math.sin(i * 0.17) * 13_000;
+  return new Uint8Array(tone.buffer);
 }
 
 describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
@@ -185,7 +180,7 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
     fireEvent.click(screen.getByTestId("dictation-mic"));
     expect(capture).toHaveBeenCalledTimes(1);
 
-    // Cancel while `getUserMedia` is still pending -> late session is immediately cancelled.
+    // Cancel while the microphone is still opening -> late session is immediately cancelled.
     fireEvent.click(await screen.findByTestId("dictation-cancel"));
     await act(async () => {
       resolveStart({
@@ -260,46 +255,26 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
     expect(cancelB).toHaveBeenCalledTimes(1);
   });
 
-  it("shows clear sentences for mic denied, no mic, too long, nothing heard, busy, no model, Polish on English-only, and T3 disconnected", async () => {
-    // 1. Permission denied
-    const denied = new Error("denied");
-    denied.name = "NotAllowedError";
+  it("shows clear sentences for no mic, a mic that fails, nothing heard, busy, no model, Polish on English-only, and T3 disconnected", async () => {
+    // 1. What keeper says of the microphone, in its own words
+    const none = {
+      code: "internal",
+      message: "No microphone was found on this device — connect one and try again.",
+      retriable: true,
+    };
     const { rerender } = render(
-      <DictationMic onDictated={vi.fn()} capture={vi.fn().mockRejectedValue(denied)} />,
+      <DictationMic onDictated={vi.fn()} capture={vi.fn().mockRejectedValue(none)} />,
     );
     fireEvent.click(screen.getByTestId("dictation-mic"));
-    expect(await screen.findByTestId("dictation-error")).toHaveTextContent(MIC_DENIED_SENTENCE);
+    expect(await screen.findByTestId("dictation-error")).toHaveTextContent(none.message);
 
-    // 2. No microphone
-    const missing = new Error("none");
-    missing.name = "NotFoundError";
-    rerender(<DictationMic onDictated={vi.fn()} capture={vi.fn().mockRejectedValue(missing)} />);
-    fireEvent.click(screen.getByTestId("dictation-mic"));
-    expect(await screen.findByTestId("dictation-error")).toHaveTextContent(MIC_NOT_FOUND_SENTENCE);
-
-    // 3. Too long (auto-stopped by capture callback)
-    let opts: DictationCaptureOptions | undefined;
+    // 2. Anything else
     rerender(
-      <DictationMic
-        onDictated={vi.fn()}
-        capture={vi.fn(async (o) => {
-          opts = o;
-          return {
-            stop: vi.fn(async () => new Uint8Array(DICTATION_MAX_PCM16_BYTES + 2)),
-            cancel: vi.fn(),
-          };
-        })}
-      />,
+      <DictationMic onDictated={vi.fn()} capture={vi.fn().mockRejectedValue(new Error("odd"))} />,
     );
     fireEvent.click(screen.getByTestId("dictation-mic"));
-    await waitFor(() => {
-      expect(screen.getByTestId("dictation-status")).toHaveAttribute("data-state", "recording");
-    });
-    act(() => {
-      opts?.onTooLong?.();
-    });
-    expect(await screen.findByTestId("dictation-error")).toHaveTextContent(
-      DICTATION_TOO_LONG_SENTENCE,
+    await waitFor(() =>
+      expect(screen.getByTestId("dictation-error")).toHaveTextContent(MIC_UNAVAILABLE_SENTENCE),
     );
 
     // 4. Nothing heard (0-byte capture)
@@ -359,5 +334,27 @@ describe("DictationMic (story 2.7, CV/AD-14, C2-REQ-19..C2-REQ-21)", () => {
       fireEvent.click(screen.getByTestId("dictation-mic"));
       expect(await screen.findByTestId("dictation-error")).toHaveTextContent(message);
     }
+  });
+
+  it("keeps what was said when the minute is over", async () => {
+    mockCall.mockResolvedValue({ text: "a whole minute" });
+    let opts: DictationCaptureOptions | undefined;
+    const onDictated = vi.fn();
+    render(
+      <DictationMic
+        onDictated={onDictated}
+        capture={vi.fn(async (o) => {
+          opts = o;
+          return { stop: vi.fn(async () => generatedTonePcm16()), cancel: vi.fn() };
+        })}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("dictation-mic"));
+    await waitFor(() => {
+      expect(screen.getByTestId("dictation-status")).toHaveAttribute("data-state", "recording");
+    });
+    await act(async () => opts?.onLimit?.());
+    expect(onDictated).toHaveBeenCalledExactlyOnceWith("a whole minute");
+    expect(screen.getByTestId("dictation-error")).toHaveTextContent(DICTATION_LIMIT_SENTENCE);
   });
 });

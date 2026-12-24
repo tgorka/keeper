@@ -68,7 +68,7 @@ function setDesktop(chord: "linux" | "apple") {
 }
 
 function samplePcm(): Uint8Array {
-  return captureMod.encodePcm16Le(new Float32Array(320).fill(0.25));
+  return new Uint8Array(640).fill(16);
 }
 
 function emptyTranscript(): CompanionTranscriptVm {
@@ -153,7 +153,7 @@ describe("Linux dictation surfaces (story 2.7, C2-REQ-20)", () => {
       throw new Error(`unexpected op ${op}`);
     });
 
-    vi.spyOn(captureMod, "startBrowserDictationCapture").mockResolvedValue({
+    vi.spyOn(captureMod, "startDictationCapture").mockResolvedValue({
       stop: vi.fn(async () => pcm),
       cancel: vi.fn(),
     });
@@ -216,7 +216,7 @@ describe("Linux dictation surfaces (story 2.7, C2-REQ-20)", () => {
       }
       throw new Error(`unexpected op ${op}`);
     });
-    vi.spyOn(captureMod, "startBrowserDictationCapture").mockResolvedValue({
+    vi.spyOn(captureMod, "startDictationCapture").mockResolvedValue({
       stop: vi.fn(async () => pcm),
       cancel: vi.fn(),
     });

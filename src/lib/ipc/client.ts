@@ -1244,6 +1244,21 @@ export async function companionOpenPinned(prompt?: string): Promise<boolean> {
   return await invoke<boolean>("companion_open_pinned", prompt === undefined ? {} : { prompt });
 }
 
+/** Open the microphone for a dictation (story 2.7, Linux); settles with its id once sound comes. */
+export async function dictationStart(): Promise<number> {
+  return await invoke<number>("dictation_start");
+}
+
+/** Let the microphone of dictation `id` go and get its sound: 16 kHz mono 16-bit PCM. */
+export async function dictationStop(id: number): Promise<ArrayBuffer> {
+  return await invoke<ArrayBuffer>("dictation_stop", { id });
+}
+
+/** Let the microphone of dictation `id` go and forget its sound. */
+export async function dictationCancel(id: number): Promise<void> {
+  await invoke("dictation_cancel", { id });
+}
+
 /** Event emitted when opening the pinned conversation from a shortcut or deep link fails. */
 export const PINNED_OPEN_FAILED_EVENT = "keeper://pinned-open-failed";
 
