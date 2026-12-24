@@ -51,7 +51,7 @@ use url::Url;
 use super::descriptor::{AccountDescriptor, Endpoints, ForgeOauth, RepoAuthConfig};
 use super::loopback::{self, Listener};
 use super::session::{
-    self, forge_key, load_bound_forge, load_bound_session, load_forge, load_session, refresh_lock,
+    self, forge_key, hold, load_bound_forge, load_bound_session, load_forge, load_session,
     session_key, store_forge, store_session, Binding, DeviceApp, Identity, StoredForge,
     StoredSession,
 };
@@ -1111,16 +1111,14 @@ async fn sign_in_within(
         sign_in: Some(ulid::Ulid::new().to_string()),
     };
     {
-        let lock = refresh_lock(&session_key(&d.id));
-        let _held = lock.lock().await;
+        let _held = hold(platform, &session_key(&d.id)).await;
         // The forge token belongs to whoever signed in before. Another person
         // (or an item nobody can vouch for) must connect the forge anew, or
         // their directory is fetched and published with someone else's token.
         let previous = load_session(platform, &d.id).ok().flatten();
         let same_person = previous.is_some_and(|p| p.iss == session.iss && p.sub == session.sub);
         if !same_person {
-            let forge_lock = refresh_lock(&forge_key(&d.id));
-            let _forge_held = forge_lock.lock().await;
+            let _forge_held = hold(platform, &forge_key(&d.id)).await;
             session::forget_forge(platform, &d.id)?;
         }
         store_session(platform, &d.id, &session)?;
@@ -1255,8 +1253,7 @@ async fn forge_connect_within(
         login,
         device_app,
     };
-    let lock = refresh_lock(&forge_key(&d.id));
-    let _held = lock.lock().await;
+    let _held = hold(platform, &forge_key(&d.id)).await;
     store_forge(platform, &d.id, &stored)
 }
 
@@ -1479,12 +1476,13 @@ async fn forge_user_login(
 /// A valid access token for the account, refreshed 60 s before it expires.
 ///
 /// Single-flight per account: concurrent callers wait on one refresh and all
-/// receive its token. A rotated refresh token is written to the keychain the
-/// moment the provider returns it — before the refreshed ID token is checked —
-/// because the provider has already retired the old one. A session issued
-/// under another sign-in setup is deleted ([`session::identity`]'s rule), and
-/// the descriptor's `required_role` is checked against the stored roles on
-/// every call and re-derived from every refreshed ID token.
+/// receive its token, whichever keeper process they are in ([`hold`]). A
+/// rotated refresh token is written to the keychain the moment the provider
+/// returns it — before the refreshed ID token is checked — because the
+/// provider has already retired the old one. A session issued under another
+/// sign-in setup is deleted ([`session::identity`]'s rule), and the
+/// descriptor's `required_role` is checked against the stored roles on every
+/// call and re-derived from every refreshed ID token.
 pub async fn access_token(
     platform: &dyn Platform,
     http: &reqwest::Client,
@@ -1522,8 +1520,7 @@ async fn access_token_or_minted(
             }
         }
     }
-    let lock = refresh_lock(&session_key(&d.id));
-    let _held = lock.lock().await;
+    let _held = hold(platform, &session_key(&d.id)).await;
     // Re-read under the lock: the caller before us may have just refreshed.
     let mut session = load_bound_session(platform, d)?.ok_or_else(needs_sign_in)?;
     session.check_roles(d)?;
@@ -1700,8 +1697,7 @@ async fn forge_token_with(
             }
         }
     }
-    let lock = refresh_lock(&forge_key(&d.id));
-    let _held = lock.lock().await;
+    let _held = hold(platform, &forge_key(&d.id)).await;
     let mut stored = load_bound_forge(platform, d)?.ok_or_else(reconnect)?;
     if !force && still_fresh(stored.expires_ms) {
         return Ok(stored.access_token);
@@ -1796,9 +1792,10 @@ async fn revoke(http: &reqwest::Client, provider: &Provider, refresh: &str) {
 #[derive(Clone, PartialEq, Eq)]
 pub struct EndSession {
     pub url: String,
-    /// The scheme of `post_logout_redirect_uri`, for the auth session.
+    /// The scheme the auth session is opened under. Nothing comes back on it:
+    /// the provider ends on its own page ([`end_session_request`]).
     pub callback_scheme: String,
-    /// The `state` the provider must return on the post-logout redirect.
+    /// What names this page to the shell, which waits for its closing under it.
     pub state: String,
 }
 
@@ -1823,10 +1820,8 @@ pub async fn sign_out(
     http: &reqwest::Client,
     d: &AccountDescriptor,
 ) -> Result<Option<EndSession>, AccountError> {
-    let session_lock = refresh_lock(&session_key(&d.id));
-    let forge_lock = refresh_lock(&forge_key(&d.id));
-    let _session_held = session_lock.lock().await;
-    let _forge_held = forge_lock.lock().await;
+    let _session_held = hold(platform, &session_key(&d.id)).await;
+    let _forge_held = hold(platform, &forge_key(&d.id)).await;
 
     // An unreadable or foreign item must not stop the deletes below.
     let stored = load_session(platform, &d.id)
@@ -1852,7 +1847,7 @@ pub async fn sign_out(
                     if let Some(refresh) = &stored.refresh_token {
                         revoke(http, &provider, refresh).await;
                     }
-                    end_session = end_session_request(&provider, d, stored);
+                    end_session = end_session_request(&provider, stored);
                 }
                 Err(error) => tracing::warn!(account = %d.id, %error, "sign-out could not reach the provider"),
             }
@@ -1888,32 +1883,23 @@ async fn best_effort<T>(work: impl Future<Output = T>) -> Option<T> {
     }
 }
 
-/// `keeper://oauth/<id>/signed-out`: where the provider sends the auth session
-/// back once it has ended its own session (checklist G20).
-fn post_logout_redirect(d: &AccountDescriptor) -> String {
-    format!("keeper://oauth/{}/signed-out", d.id)
-}
-
-fn end_session_request(
-    provider: &Provider,
-    d: &AccountDescriptor,
-    stored: &StoredSession,
-) -> Option<EndSession> {
+/// The page that ends the person's session at the provider. It is asked for no
+/// address to send them back to: `post_logout_redirect_uri` is optional
+/// (OpenID Connect RP-Initiated Logout 1.0 §2), a provider refuses the whole
+/// request over one that is not registered for keeper, and nothing tells
+/// keeper whether it is. Without it the provider ends on its own page.
+fn end_session_request(provider: &Provider, stored: &StoredSession) -> Option<EndSession> {
     let url = provider.oidc.as_ref()?.end_session_url.clone()?;
-    let redirect = post_logout_redirect(d);
-    let redirect_url = openidconnect::PostLogoutRedirectUrl::new(redirect.clone()).ok()?;
-    let callback_scheme = Url::parse(&redirect).ok()?.scheme().to_owned();
     let state = CsrfToken::new_random();
     let mut request = LogoutRequest::from(url)
         .set_client_id(provider.client_id.clone())
-        .set_post_logout_redirect_uri(redirect_url)
         .set_state(state.clone());
     if let Ok(hint) = stored.id_token.parse::<CoreIdToken>() {
         request = request.set_id_token_hint(&hint);
     }
     Some(EndSession {
         url: request.http_get_url().to_string(),
-        callback_scheme,
+        callback_scheme: "keeper".to_owned(),
         state: state.secret().clone(),
     })
 }
@@ -3597,9 +3583,9 @@ mod tests {
         assert_eq!(url.path(), "/logout");
         assert_eq!(one(&url, "client_id"), CLIENT_ID);
         assert!(!one(&url, "id_token_hint").is_empty());
-        assert_eq!(
-            one(&url, "post_logout_redirect_uri"),
-            "keeper://oauth/bye/signed-out"
+        assert!(
+            query(&url, "post_logout_redirect_uri").is_empty(),
+            "a provider refuses the page over an address it was not told of"
         );
         assert!(logout.state.len() >= 16);
         assert_eq!(one(&url, "state"), logout.state);

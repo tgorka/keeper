@@ -12,7 +12,8 @@
 //! writers (`Hq::set_server`, `Hq::set_view_prefs`, …) each write
 //! `keeper.db`, which `keeperd` never does. Pairing a code is not here
 //! (D-4): its record is keeper-core's private keychain item, and its writer
-//! writes `keeper.db`.
+//! writes `keeper.db`. `hq_account_changed` is no command of the window's: it
+//! says that the person signed in or out there (D-102).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,7 @@ pub const COMMANDS: &[&str] = &[
     "hq_pair_offer_dismiss",
     "hq_device_revoke",
     "hq_enrolments",
+    "hq_account_changed",
     "agent_view_prefs_set",
     "agent_session_tool_set",
     "agent_session_drive_set",
@@ -582,6 +584,19 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
                     .await
                     .map_err(|error| hq_refusal(&error))
                     .and_then(output),
+                Err(error) => Err(error),
+            }
+        }
+        // The person signed in or out in the window, or set up another
+        // account: what the embedded app's `hq_ipc::reconcile` does (D-102).
+        "hq_account_changed" => {
+            read_args::<NoArgs>(args)?;
+            match host.hq() {
+                Ok(hq) => hq
+                    .reconcile()
+                    .await
+                    .map(|()| Value::Null)
+                    .map_err(|error| hq_refusal(&error)),
                 Err(error) => Err(error),
             }
         }

@@ -743,8 +743,20 @@ pub fn set_badge_app_handle(handle: tauri::AppHandle) {
 /// writes and deletes invalidating. `ShellSyncPlatform`'s `secret_*` methods
 /// delegate to these three, so the folder-sync engine's credential reads are
 /// covered by this same instance and must NOT gain a second one.
+///
+/// One answer is never held: [`held_here`].
 #[cfg(desktop)]
 static KEYCHAIN_CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
+
+/// Whether the answer for `key` may be held for the life of this process: not
+/// the account's session while keeper's background service runs beside the
+/// window (`beside`). The service refreshes it too (D-102), and each refresh
+/// spends the refresh token a held answer still names; sent once more, it ends
+/// the person's sign-in.
+#[cfg(desktop)]
+fn held_here(key: &str, beside: bool) -> bool {
+    !(beside && keeper_core::org_account::session::is_item(key))
+}
 
 /// The opener plugin's `error` as the kind of failure it is — never its
 /// words: the `open` crate's error quotes the command it ran, page included,
@@ -797,10 +809,15 @@ impl Platform for DesktopPlatform {
     /// read** until the item's ACL trusts this exact binary. That is why a machine
     /// syncing continuously kept being asked all session long: the folder-sync
     /// credential was read again on every push and every fetch.
+    ///
+    /// The account's session in daemon mode is the exception ([`held_here`]).
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-        KEYCHAIN_CACHE.read_through(key, || {
-            os_secrets::get(key).map_err(|e| PlatformError::Keychain(e).into())
-        })
+        let read = || os_secrets::get(key).map_err(|e| PlatformError::Keychain(e).into());
+        if held_here(key, crate::hq_ipc::in_daemon_mode()) {
+            KEYCHAIN_CACHE.read_through(key, read)
+        } else {
+            read()
+        }
     }
 
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
@@ -15518,6 +15535,18 @@ mod tests {
             .data_dir()
             .expect("data_dir should resolve on the test host");
         assert!(dir.ends_with("dev.tgorka.keeper"));
+    }
+
+    /// D-102: beside keeper's background service, which refreshes the
+    /// account's session too, the window never answers it from memory;
+    /// alone, and for every other secret, the OS is asked once.
+    #[cfg(desktop)]
+    #[test]
+    fn the_accounts_session_is_not_held_beside_the_service() {
+        assert!(!held_here("account/acme/session", true));
+        assert!(!held_here("account/acme/forge", true));
+        assert!(held_here("account/acme/session", false));
+        assert!(held_here("session/01H", true));
     }
 
     #[test]

@@ -531,4 +531,6 @@ mod tests_search;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_search_fetch;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_signin;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_window;

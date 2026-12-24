@@ -188,11 +188,12 @@ pub fn exclude_from_backup_best_effort(platform: &dyn Platform, path: &Path) {
 /// A `None` is remembered like a value: an optional secret — a sync profile on
 /// a public remote has no credential — re-queried on every call is the same
 /// defect one layer down, a syscall per call instead of a dialog per call. The
-/// cost is that an item added by **another** process (Keychain Access, a second
-/// keeper, `keeper-syncd`) stays invisible until relaunch. That is the right
-/// trade: every writer inside this process goes through the same seam and so
-/// through [`SecretCache::invalidate`], which means the only loser is a case
-/// nobody has.
+/// cost is that an item written by **another** process (Keychain Access, a
+/// second keeper) stays invisible until relaunch. That is the right trade for
+/// every item only this process writes: its writers go through the same seam
+/// and so through [`SecretCache::invalidate`]. An item another keeper process
+/// writes too — the account's session, while keeper's background service runs —
+/// must not be held here at all; the seam in front reads it past the cache.
 ///
 /// # Invalidation is not optional
 ///

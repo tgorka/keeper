@@ -415,6 +415,10 @@ pub struct Hq {
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
     changes: watch::Sender<u64>,
+    /// Ticks when the account may have changed under a credential that a
+    /// sign-in gave: an attestation that waits for somebody to sign in looks
+    /// again ([`Hq::reconcile`]).
+    account_moved: watch::Sender<u64>,
     /// The sessions open on screen, and their pages.
     views: Mutex<HashMap<sessions::AgentSessionRef, timeline::Opened>>,
     /// The units each replica's windows were last set to.
@@ -564,6 +568,7 @@ impl Hq {
             contacts: Arc::default(),
             status,
             changes,
+            account_moved: watch::channel(0).0,
             live: watch::channel(0).0,
             views: Mutex::default(),
             windows: Mutex::default(),

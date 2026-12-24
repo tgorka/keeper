@@ -371,6 +371,25 @@ pub fn reconcile() {
     });
 }
 
+/// The person signed in to the account here, or out, or set up another one:
+/// whoever holds the agents server considers this device's sign-in now — this
+/// process's own service ([`reconcile`]), or in daemon mode keeperd's, which
+/// signs the device in from the same session and hears of it no other way
+/// (D-102). The window says so at its attach too, for a word that was lost.
+pub fn account_changed() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if in_daemon_mode() {
+        tauri::async_runtime::spawn(async {
+            let told = crate::relay::call("hq_account_changed", serde_json::json!({})).await;
+            if let Err(error) = told {
+                tracing::warn!(message = %error.message, "keeper's background service was not told that the account changed");
+            }
+        });
+        return;
+    }
+    reconcile();
+}
+
 /// The agents servers a request may still reach, for the egress list.
 pub fn contacting() -> Vec<String> {
     HQ.get().map(|hq| hq.contacting()).unwrap_or_default()
@@ -2049,6 +2068,52 @@ mod tests {
             assert_eq!(refused.code, IpcErrorCode::Unsupported);
             assert!(!refused.retriable);
         }
+    }
+
+    /// D-102: in daemon mode the window tells keeperd that the account
+    /// changed, and keeperd's agents server looks at the account at once.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn keeperd_hears_of_an_account_changed_in_the_window() {
+        use keeper_daemon::test_support::{holding_tgdrive_signed_in, keeperd_over, Discovers};
+        use keeper_hq_client::signin::{AccountSignIn, AccountState, SignIn, TokenAnswer};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Nobody's account, counting how often it was looked at.
+        #[derive(Default)]
+        struct Looked(AtomicUsize);
+        impl SignIn for Looked {
+            fn account(&self) -> AccountState {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                AccountState::NoAccount
+            }
+            fn fresh_token<'a>(&'a self, _: &'a AccountSignIn) -> TokenAnswer<'a> {
+                Box::pin(async { Err(keeper_hq_client::signin::TokenError::Changed) })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+        let looked = Arc::new(Looked::default());
+        let hq = holding_tgdrive_signed_in(
+            dir.path(),
+            |_| {},
+            Discovers::open(),
+            Arc::new(SyncularOpener),
+            Arc::clone(&looked) as Arc<dyn SignIn>,
+        )
+        .await;
+        let headless = keeperd_over(dir.path(), hq, &[]).await;
+        crate::files_drives::daemon_tests::attach(&headless).await;
+        let before = looked.0.load(Ordering::SeqCst);
+        account_changed();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while looked.0.load(Ordering::SeqCst) == before {
+            assert!(std::time::Instant::now() < deadline, "keeperd was not told");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(headless.stop().await);
     }
 
     /// Story E05 S2: what the webview reads is the same JSON whether this

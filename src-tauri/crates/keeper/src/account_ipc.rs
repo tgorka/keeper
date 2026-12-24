@@ -40,7 +40,7 @@ use keeper_core::config::{self as layers, AccountLayerSource};
 use keeper_core::device_name::{self, DeviceNameSource, DeviceNameVm};
 use keeper_core::error::CoreError;
 use keeper_core::forges::{self, ForgeSource};
-use keeper_core::oauth::{OAuthCallback, OAuthFlowRegistry};
+use keeper_core::oauth::OAuthFlowRegistry;
 use keeper_core::org_account::attempt::{Attempts, Run};
 use keeper_core::org_account::descriptor::{self, AccountDescriptor, SetupInput};
 use keeper_core::org_account::device_state::{self, DeviceStateFile, MatrixState, RestorePending};
@@ -188,14 +188,8 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(Runtime::default);
 /// The account's HTTP client: discovery, token, UserInfo, the descriptor
 /// fetch and the config repository's push. It follows no redirects — a
 /// descriptor or token endpoint that redirects is refused, not followed.
-static HTTP: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| format!("could not build the account's HTTP client: {error}"))
-});
+static HTTP: LazyLock<Result<reqwest::Client, String>> =
+    LazyLock::new(keeper_core::org_account::http_client);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -278,16 +272,14 @@ pub fn provider_has_credential(platform: &dyn Platform, provider_id: &str) -> bo
 // Where things live
 // ---------------------------------------------------------------------------
 
-/// `~/.keeper/account.toml` on a desktop with `HOME` (the directory a person
-/// already edits by hand), else `<data dir>/account.toml` — always on iOS.
+/// The descriptor's file ([`descriptor::path_in`]); a phone has no home.
 fn descriptor_path(data_dir: &Path) -> PathBuf {
-    #[cfg(desktop)]
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".keeper")
-            .join(descriptor::FILE_NAME);
-    }
-    data_dir.join(descriptor::FILE_NAME)
+    let home = if cfg!(desktop) {
+        std::env::var_os("HOME").map(PathBuf::from)
+    } else {
+        None
+    };
+    descriptor::path_in(home.as_deref(), data_dir)
 }
 
 /// The account's own directory in the data dir; the clone is `repo` inside.
@@ -1897,7 +1889,7 @@ async fn sign_in_and_sync(platform: Arc<dyn Platform>, flows: Arc<OAuthFlowRegis
     drop(gate);
     // Signed in now, the agents server may take this device by its sign-in
     // (109.6) — whether or not the settings sync went through.
-    crate::hq_ipc::reconcile();
+    crate::hq_ipc::account_changed();
     resync_if_dirty();
     current_vm()
 }
@@ -1933,10 +1925,10 @@ pub fn is_setup_link(url: &url::Url) -> bool {
 }
 
 /// Whether a deep link answers an organisation-account sign-in
-/// (`keeper://oauth/<id>/…`, the descriptor's redirects and the sign-out
-/// return) rather than a Matrix sign-in (`dev.tgorka.keeper:/oauth/callback`,
-/// or the older `keeper://oauth/callback`). The two wait in separate
-/// registries, so neither's cancel can end the other's.
+/// (`keeper://oauth/<id>/…`, the descriptor's redirects) rather than a Matrix
+/// sign-in (`dev.tgorka.keeper:/oauth/callback`, or the older
+/// `keeper://oauth/callback`). The two wait in separate registries, so
+/// neither's cancel can end the other's.
 pub fn is_account_callback(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "keeper" && url.host_str() == Some("oauth") && url.path() != "/callback"
@@ -2017,6 +2009,7 @@ pub async fn account_state(state: State<'_, AppState>) -> Result<AccountVm, IpcE
             load_local(state.platform.as_ref(), &mut inner)
         };
         if changed {
+            crate::hq_ipc::account_changed();
             let vm = current_vm();
             publish(&vm);
             return Ok(vm);
@@ -2552,10 +2545,8 @@ pub fn account_share() -> Result<AccountShareVm, IpcError> {
 
 /// Show the provider's end-session page in the auth session the sign-in
 /// used (`start_web_auth`: the sheet on Apple platforms, never a URL in an
-/// opener's argv there). Its return, `keeper://oauth/<id>/signed-out` with
-/// the request's `state`, is awaited under that state so it is consumed
-/// rather than left unmatched; a return carrying any other state resolves
-/// nothing.
+/// opener's argv there). It ends on the provider's own page and sends nothing
+/// back; what is awaited, under the request's `state`, is the sheet closing.
 fn present_end_session(
     platform: &dyn Platform,
     flows: Arc<OAuthFlowRegistry>,
@@ -2568,12 +2559,9 @@ fn present_end_session(
         return;
     }
     tauri::async_runtime::spawn(async move {
-        let outcome = tokio::time::timeout(Duration::from_secs(300), returned).await;
+        let _ = tokio::time::timeout(Duration::from_secs(300), returned).await;
         flows.remove(&end.state);
-        tracing::debug!(
-            returned = matches!(outcome, Ok(Ok(OAuthCallback::Redirect(_)))),
-            "account: the provider's sign-out page closed"
-        );
+        tracing::debug!("account: the provider's sign-out page closed");
     });
 }
 
@@ -2615,6 +2603,7 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
         inner.problem = None;
         inner.phase = AccountPhase::Idle;
     });
+    crate::hq_ipc::account_changed();
     match end_session {
         Ok(Some(end)) => present_end_session(
             state.platform.as_ref(),
@@ -2659,6 +2648,7 @@ pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, Ipc
     layers::install_account_layers(None);
     layers::set_account_faults(Vec::new());
     let vm = update(|inner| *inner = Inner::default());
+    crate::hq_ipc::account_changed();
     // No turn models without an account (D-36): the loaded ones go now, and
     // a load still under way is dropped instead of published.
     crate::voice_turn_models::unload();
@@ -2934,7 +2924,6 @@ mod tests {
         for account in [
             "keeper://oauth/acme/callback?code=c&state=s",
             "keeper://oauth/acme/forge/callback?code=c&state=s",
-            "keeper://oauth/acme/signed-out?state=s",
             "keeper://oauth/callback/callback?state=s",
         ] {
             assert!(is_account_callback(account), "{account}");

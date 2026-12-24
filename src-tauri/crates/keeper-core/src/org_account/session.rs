@@ -1,7 +1,7 @@
 //! The stored account session: its keychain shape, the identity read back from
-//! it without the network, the single-flight lock `access_token()` refreshes
-//! under, and the neutral git credential the shell hands to `keeper-sync`
-//! (AD-310, AD-312).
+//! it without the network, the lock every refresh, sign-in and sign-out holds
+//! ([`hold`]: one writer at a time, in this process and beside it), and the
+//! neutral git credential the shell hands to `keeper-sync` (AD-310, AD-312).
 //!
 //! Tokens live in exactly two keychain items per account —
 //! `account/<id>/session` and `account/<id>/forge` — and nowhere else: not on
@@ -9,7 +9,10 @@
 //! `Debug` implementation.
 
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -144,12 +147,23 @@ pub(crate) struct DeviceApp {
     pub name: String,
 }
 
+/// What every keychain item of an account begins with.
+const ITEMS: &str = "account/";
+
+/// Whether `key` names an account's keychain item ([`session_key`],
+/// [`forge_key`]). keeper's window and its background service both write
+/// these, so a copy one of them remembers may be spent: whoever runs beside
+/// another keeper reads them from the store every time (D-102).
+pub fn is_item(key: &str) -> bool {
+    key.starts_with(ITEMS)
+}
+
 pub(crate) fn session_key(account_id: &str) -> String {
-    format!("account/{account_id}/session")
+    format!("{ITEMS}{account_id}/session")
 }
 
 pub(crate) fn forge_key(account_id: &str) -> String {
-    format!("account/{account_id}/forge")
+    format!("{ITEMS}{account_id}/forge")
 }
 
 fn keychain_error(error: crate::error::CoreError) -> AccountError {
@@ -353,18 +367,111 @@ pub fn git_credential(d: &AccountDescriptor, token: &str) -> GitAuth {
     }
 }
 
-/// The per-keychain-item refresh lock.
+/// How often a keeper waiting for the other one's lock asks again.
+const HOLD_POLL: Duration = Duration::from_millis(50);
+
+/// How long it waits at most. A refresh is a handful of requests of a minute
+/// each at the longest, so a lock held longer belongs to nobody who is still
+/// refreshing.
+const HOLD_AT_MOST: Duration = Duration::from_secs(6 * 60);
+
+/// One keychain item, held: nobody else refreshes, replaces or deletes it
+/// until this drops, in this process or in another keeper beside it.
+pub(crate) struct Held {
+    // Dropped in this order: the other process may go on before the next
+    // caller here does, never the other way round.
+    _beside: Option<File>,
+    _here: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// Hold `item_key` for a refresh, a sign-in's store or a sign-out.
 ///
 /// Refresh tokens rotate on every provider keeper targets, and a rotated
 /// token replayed is a dead grant (authentik logs it as suspicious). Two
 /// concurrent refreshes of one item would therefore sign the person out, so
-/// every refresh of one item runs under this lock and re-reads the keychain
-/// once it holds it — the second caller finds the first caller's token.
-pub(crate) fn refresh_lock(item_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// every refresh of one item runs under this and re-reads the keychain once
+/// it holds it: the second caller finds the first caller's token.
+///
+/// Two locks, for keeper is two processes while it runs as a background
+/// service, and both have the one session (D-102): first this process's own,
+/// then a lock of the operating system's on a file of the data directory
+/// ([`lock_path`]), which ends with the process that has it, however that
+/// ends. Waiting for it can be given up at any time and takes nothing.
+///
+/// Where a file cannot be locked — a phone, where keeper is one process, or
+/// a file system without locks — this process's own lock is what there is.
+pub(crate) async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
+    let here = lock_here(item_key).lock_owned().await;
+    let beside = match platform.data_dir() {
+        Ok(data_dir) => lock_beside(&lock_path(&data_dir, item_key), HOLD_AT_MOST).await,
+        Err(_) => None,
+    };
+    Held {
+        _beside: beside,
+        _here: here,
+    }
+}
+
+fn lock_here(item_key: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Default::default);
     let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(locks.entry(item_key.to_owned()).or_default())
+}
+
+/// `<data dir>/account/session.lock`, and `forge.lock` beside it: empty
+/// files, never deleted, for a lock on a deleted file holds nobody back. No
+/// account's own directory there has a dot in its name.
+fn lock_path(data_dir: &Path, item_key: &str) -> PathBuf {
+    let leg = item_key.rsplit('/').next().unwrap_or(item_key);
+    data_dir.join("account").join(format!("{leg}.lock"))
+}
+
+/// The operating system's lock on `path`, waited for up to `at_most`; `None`
+/// where there is none to be had, which is said unless this system has none.
+async fn lock_beside(path: &Path, at_most: Duration) -> Option<File> {
+    let unlocked = |error: std::io::Error| {
+        if error.kind() != std::io::ErrorKind::Unsupported {
+            tracing::warn!(%error, "account: the session's lock could not be taken; only this process is kept apart");
+        }
+    };
+    let opened = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| {
+            File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+        });
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) => {
+            unlocked(error);
+            return None;
+        }
+    };
+    let since = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(TryLockError::WouldBlock) if since.elapsed() < at_most => {
+                tokio::time::sleep(HOLD_POLL).await;
+            }
+            Err(TryLockError::WouldBlock) => {
+                tracing::warn!(
+                    waited_s = at_most.as_secs(),
+                    "account: another keeper still holds the session's lock; going on without it"
+                );
+                return None;
+            }
+            Err(TryLockError::Error(error)) => {
+                unlocked(error);
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +541,58 @@ mod tests {
             name: "keeper (hesperia, 2026-10-18)".to_owned(),
         });
         assert_eq!(mine.client_id(forge), "device-7");
+    }
+
+    /// Another process's hold, as the operating system sees one: the same
+    /// file, opened and locked apart from this process's own lock.
+    #[tokio::test]
+    async fn a_hold_waits_for_another_keeper_and_ends_with_its_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = lock_path(dir.path(), "account/acme/session");
+        assert_eq!(path, dir.path().join("account/session.lock"));
+        let theirs = lock_beside(&path, HOLD_AT_MOST).await.expect("free");
+
+        let short = Duration::from_millis(120);
+        let since = Instant::now();
+        assert!(
+            lock_beside(&path, short).await.is_none(),
+            "held: waited for, and given up at the bound"
+        );
+        assert!(since.elapsed() >= short);
+        // The forge's item is another lock: a sign-out holds both.
+        let forge = lock_path(dir.path(), "account/acme/forge");
+        assert!(lock_beside(&forge, short).await.is_some());
+
+        let waiting = {
+            let path = path.clone();
+            tokio::spawn(async move { lock_beside(&path, HOLD_AT_MOST).await.is_some() })
+        };
+        tokio::time::sleep(short).await;
+        assert!(!waiting.is_finished(), "still held");
+        drop(theirs);
+        assert!(waiting.await.expect("waited"), "let go, it is taken");
+    }
+
+    /// A data directory that takes no lock file signs nobody out: this
+    /// process's own lock is what there is.
+    #[tokio::test]
+    async fn a_place_that_cannot_be_locked_still_answers() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("account"), "a file").expect("in the way");
+        let path = lock_path(dir.path(), "account/acme/session");
+        assert!(lock_beside(&path, HOLD_AT_MOST).await.is_none());
+    }
+
+    #[test]
+    fn an_accounts_items_are_told_from_other_secrets() {
+        assert!(is_item(&session_key("acme")) && is_item(&forge_key("acme")));
+        for other in [
+            "agents-server/https://a.example",
+            "session/01H",
+            "forge/x/y/session",
+        ] {
+            assert!(!is_item(other), "{other}");
+        }
     }
 
     #[test]

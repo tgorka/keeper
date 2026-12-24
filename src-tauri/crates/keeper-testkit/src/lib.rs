@@ -588,6 +588,70 @@ pub fn blob_server_answering(refused: Vec<(String, u16, String)>) -> (u16, Seen)
     (port, seen)
 }
 
+/// One request [`serve`] was sent.
+pub struct Asked {
+    /// The server's own address, `http://127.0.0.1:<port>`.
+    pub base: String,
+    pub path: String,
+    /// The bearer token, empty without one.
+    pub bearer: String,
+    pub body: String,
+}
+
+/// Serve what `answer` says — a status and a JSON body — on a loopback port
+/// until the test's process ends, each connection on a thread of its own, so
+/// a slow answer holds up no other: the server's address.
+pub fn serve(answer: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let (address, answer) = (base.clone(), Arc::new(answer));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (base, answer) = (address.clone(), Arc::clone(&answer));
+            std::thread::spawn(move || {
+                let Some(asked) = asked(base, &mut stream) else {
+                    return;
+                };
+                let (status, body) = answer(&asked);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    base
+}
+
+fn asked(base: String, stream: &mut std::net::TcpStream) -> Option<Asked> {
+    let (mut bytes, mut chunk) = (Vec::new(), [0u8; 4096]);
+    loop {
+        let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+        bytes.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&bytes);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let header = |name: &str| {
+            head.lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(found, _)| found.eq_ignore_ascii_case(name))
+                .map_or("", |(_, value)| value.trim())
+        };
+        if body.len() < header("content-length").parse().unwrap_or(0) {
+            continue;
+        }
+        return Some(Asked {
+            base,
+            path: head.split(' ').nth(1)?.to_owned(),
+            bearer: header("authorization").replace("Bearer ", ""),
+            body: body.to_owned(),
+        });
+    }
+}
+
 /// How many `PUT`s of `blob` the server answered with `status`.
 pub fn puts(seen: &Seen, blob: &str, status: u16) -> usize {
     seen.lock()
