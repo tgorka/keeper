@@ -404,6 +404,19 @@ async fn run(
         }
         None => None,
     };
+    if matches!(verb.id.as_str(), "graph.proposals" | "graph.proposal") {
+        if let Some(binding) = bindings.first() {
+            if let Ok(source) = binding.source.as_ref() {
+                let domain = keeper_runtime_api::DomainRef::new(&binding.server, &binding.database);
+                let held = keeper_graph::wire_host::HeldDomain {
+                    domain: domain.clone(),
+                    source: source.clone(),
+                };
+                crate::reach::follow_directory(&[held], &[domain], crate::reach::DIRECTORY_WAIT)
+                    .await;
+            }
+        }
+    }
     let dispatcher = match crate::compose::build_searching(
         config,
         local.url.as_deref(),

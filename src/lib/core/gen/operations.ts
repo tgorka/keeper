@@ -43,7 +43,7 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "7d5d7b3835b4bb021bfbbdba6b32683959a829379c6c80c225884a4b9260dab3";
+export const CATALOGUE_DIGEST = "aa3c8544f9340e6eb710d2b49dfbfc704943b373f761127068ad153df50a9487";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -3644,6 +3644,266 @@ export type ListAnswer = {
 export type ListingAnswer = DomainJobsAnswer | UnreadAnswer;
 
 /**
+ * `files.live_checkpoint` answer.
+ */
+export type LiveCheckpointAnswer = {
+  base_revision: string;
+  checkpointed: boolean;
+  dirty: boolean;
+  doc_version: number;
+  last_applied_edit_id: number;
+  merged_outside: boolean;
+  message?: string | null;
+  no_eligible_writer: boolean;
+  text: string;
+};
+
+/**
+ * `files.live_checkpoint` input: flush edits and save to the drive via server `files.put`.
+ */
+export type LiveCheckpointInput = {
+  entry_id: string;
+  target: FilesDomainTarget;
+};
+
+/**
+ * `files.live_edit` answer.
+ */
+export type LiveEditAnswer = {
+  accepted: boolean;
+  can_redo: boolean;
+  can_undo: boolean;
+  dirty: boolean;
+  doc_version: number;
+  flushed: boolean;
+  last_applied_edit_id: number;
+  message?: string | null;
+  outbox_pending: number;
+  refused_code?: string | null;
+  /**
+   * Present when rebased onto a newer version, refused, or `files_live.resync`; omitted on
+   * the clean fast path (`base_version == prev_doc_version`) to avoid copying large text.
+   */
+  text?: string | null;
+};
+
+/**
+ * `files.live_edit` input: apply UTF-16 splices to an open live session.
+ */
+export type LiveEditInput = {
+  /**
+   * The core `doc_version` that `splices`' UTF-16 offsets refer to. When older than the
+   * core's current `doc_version`, the core rebases `splices` from that version's snapshot
+   * via `compute_three_way_splices`; if evicted, it refuses with `files_live.resync` and
+   * returns its authoritative `(doc_version, text)`.
+   */
+  base_version?: number | null;
+  /**
+   * Monotonic per-session client edit identifier echoed in `LiveEditAnswer`,
+   * `LiveUndoAnswer`, `LiveCheckpointAnswer`, and `LiveFollowEvent` so out-of-order stream
+   * and RPC delivery never duplicates or drops an in-flight edit.
+   */
+  client_edit_id?: number;
+  entry_id: string;
+  /**
+   * When true (blur, close, save), push coalesced edits immediately without waiting for the
+   * 250 ms coalesce window.
+   */
+  flush?: boolean;
+  splices: Array<LiveTextSplice>;
+  target: FilesDomainTarget;
+};
+
+/**
+ * One event emitted by `files.live_follow`.
+ */
+export type LiveFollowEvent = {
+  base_revision: string;
+  can_redo: boolean;
+  can_undo: boolean;
+  dirty: boolean;
+  doc_version: number;
+  entry_id: string;
+  /**
+   * `"sync"` (text/peers/status update), `"closed"` (live session ended), or `"role_lost"`.
+   */
+  kind: string;
+  last_applied_edit_id: number;
+  link_state: string;
+  message?: string | null;
+  no_eligible_writer: boolean;
+  outbox_pending: number;
+  peers: Array<LivePeerVm>;
+  refused_code?: string | null;
+  role: LiveRole;
+  /**
+   * Present when the live document's materialized text changed from remote/outside merges.
+   */
+  text?: string | null;
+};
+
+/**
+ * `files.live_follow` input: subscribe to live text, cursor, and status events for one file.
+ */
+export type LiveFollowInput = {
+  entry_id: string;
+  target: FilesDomainTarget;
+};
+
+/**
+ * `files.live_join` answer.
+ */
+export type LiveJoinAnswer = {
+  base_revision?: string | null;
+  can_redo: boolean;
+  can_undo: boolean;
+  dirty: boolean;
+  doc_version: number;
+  link_state: string;
+  live_key?: string | null;
+  message?: string | null;
+  no_eligible_writer: boolean;
+  peers: Array<LivePeerVm>;
+  role: LiveRole;
+  status: LiveJoinStatus;
+  text?: string | null;
+};
+
+/**
+ * `files.live_join` input: open or join live editing for one drive file.
+ */
+export type LiveJoinInput = {
+  entry_id: string;
+  target: FilesDomainTarget;
+  /**
+   * Optional unsaved local draft to merge into the live doc without loss.
+   */
+  unsaved?: LiveUnsavedDraft | null;
+};
+
+/**
+ * Outcome of attempting to join or open a file for live collaborative editing.
+ */
+export type LiveJoinStatus = "live" | "read_only" | "too_large" | "unsupported" | "offline" | "not_text" | "too_many_open" | "unavailable";
+
+/**
+ * `files.live_leave` answer: preserves all uncheckpointed text for ordinary editing.
+ */
+export type LiveLeaveAnswer = {
+  closed: boolean;
+  dirty: boolean;
+  message?: string | null;
+  saved_text: string;
+  text: string;
+};
+
+/**
+ * `files.live_leave` input: leave live mode and hand text back to ordinary editing.
+ */
+export type LiveLeaveInput = {
+  /**
+   * When true and no other peers are present, attempt a final server `files.live_close`.
+   */
+  close_if_alone?: boolean;
+  entry_id: string;
+  target: FilesDomainTarget;
+};
+
+/**
+ * Another person currently present in a live file (resolved from the domain's directory).
+ */
+export type LivePeerVm = {
+  actor_id: string;
+  /**
+   * Selection anchor in UTF-16 code units, or `null` when unfocused.
+   */
+  anchor?: number | null;
+  client_id: string;
+  display_name: string;
+  /**
+   * Selection head (caret) in UTF-16 code units, or `null` when unfocused.
+   */
+  head?: number | null;
+  updated_at_ms: number;
+};
+
+/**
+ * `files.live_presence` answer.
+ */
+export type LivePresenceAnswer = {
+  published: boolean;
+};
+
+/**
+ * `files.live_presence` input: publish or clear this person's cursor/selection.
+ */
+export type LivePresenceInput = {
+  anchor?: number | null;
+  entry_id: string;
+  head?: number | null;
+  target: FilesDomainTarget;
+};
+
+/**
+ * Caller's live-file role in this domain.
+ */
+export type LiveRole = "editor" | "reader" | "none";
+
+/**
+ * A single UTF-16 code-unit splice into `Y.Text("text")`.
+ */
+export type LiveTextSplice = {
+  /**
+   * Start offset in UTF-16 code units.
+   */
+  from: number;
+  /**
+   * Replacement UTF-8 text (empty string for pure deletion).
+   */
+  insert: string;
+  /**
+   * End offset in UTF-16 code units (`>= from`).
+   */
+  to: number;
+};
+
+/**
+ * `files.live_undo` / `files.live_redo` answer.
+ */
+export type LiveUndoAnswer = {
+  can_redo: boolean;
+  can_undo: boolean;
+  changed: boolean;
+  dirty: boolean;
+  doc_version: number;
+  last_applied_edit_id: number;
+  message?: string | null;
+  text: string;
+};
+
+/**
+ * `files.live_undo` / `files.live_redo` input.
+ */
+export type LiveUndoInput = {
+  entry_id: string;
+  target: FilesDomainTarget;
+};
+
+/**
+ * Unsaved local text carried across the ordinary -> live hand-over (C6-REQ-14/15).
+ */
+export type LiveUnsavedDraft = {
+  /**
+   * The disk text the person's draft started from.
+   */
+  base_text: string;
+  /**
+   * The person's current unsaved text.
+   */
+  draft_text: string;
+};
+
+/**
  * One member of a session, as its People sheet lists it.
  */
 export type MemberAnswer = {
@@ -6794,6 +7054,54 @@ export interface CoreOperations {
     effect: "read";
     input: FilesHistoryInput;
     output: EventsAnswer;
+  };
+  "files.live_checkpoint": {
+    kind: "command";
+    effect: "decide";
+    input: LiveCheckpointInput;
+    output: LiveCheckpointAnswer;
+  };
+  "files.live_edit": {
+    kind: "command";
+    effect: "decide";
+    input: LiveEditInput;
+    output: LiveEditAnswer;
+  };
+  "files.live_follow": {
+    kind: "stream";
+    effect: "read";
+    input: LiveFollowInput;
+    output: LiveFollowEvent;
+  };
+  "files.live_join": {
+    kind: "command";
+    effect: "decide";
+    input: LiveJoinInput;
+    output: LiveJoinAnswer;
+  };
+  "files.live_leave": {
+    kind: "command";
+    effect: "decide";
+    input: LiveLeaveInput;
+    output: LiveLeaveAnswer;
+  };
+  "files.live_presence": {
+    kind: "command";
+    effect: "decide";
+    input: LivePresenceInput;
+    output: LivePresenceAnswer;
+  };
+  "files.live_redo": {
+    kind: "command";
+    effect: "decide";
+    input: LiveUndoInput;
+    output: LiveUndoAnswer;
+  };
+  "files.live_undo": {
+    kind: "command";
+    effect: "decide";
+    input: LiveUndoInput;
+    output: LiveUndoAnswer;
   };
   "files.ls": {
     kind: "query";

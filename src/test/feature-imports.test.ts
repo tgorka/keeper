@@ -86,6 +86,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/version-body": "one version of a file, whole and read only, in the viewer the file has",
   "viewers/html-view":
     "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
+  "viewers/live/live-file":
+    "the one lazy door to a text file several people edit at once (CV/AD-12, story 6.6)",
   "viewers/markdown-preview": "the one Markdown renderer",
   "viewers/raw-rendered-view":
     "a file's raw and rendered views over bytes its host read: the river's leaf viewer shows a read-only root's text in it, read-only",
@@ -108,6 +110,10 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the lazy in-app file workspace host docking a conversation beside the open file (CV/AD-8, story 1.5)",
   "companion-chat/lazy":
     "the lazy chunk door for the companion chat view over AG-UI (CV/AD-3, story 2.4/1.5)",
+  "rooms/room-view":
+    "the dockable domain room view (CV/AD-10, stories 6.3 & 6.7), docked beside open files in FileRoomsAside",
+  "rooms/create-room-form":
+    "the domain room creation form (CV/AD-10, stories 6.3 & 6.7), reused when starting a room beside an open file",
 };
 
 /** One crossing edge: where it is written, and the module it reaches. */
@@ -264,7 +270,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(47);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(50);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

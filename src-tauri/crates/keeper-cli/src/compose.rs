@@ -628,6 +628,24 @@ mod tests {
                     &["/reviewers", "/expires_at_ms"]
                 ),
                 ("files.history", Effect::Read, ProposalForm::None, none),
+                (
+                    "files.live_checkpoint",
+                    Effect::Decide,
+                    ProposalForm::None,
+                    none
+                ),
+                ("files.live_edit", Effect::Decide, ProposalForm::None, none),
+                ("files.live_follow", Effect::Read, ProposalForm::None, none),
+                ("files.live_join", Effect::Decide, ProposalForm::None, none),
+                ("files.live_leave", Effect::Decide, ProposalForm::None, none),
+                (
+                    "files.live_presence",
+                    Effect::Decide,
+                    ProposalForm::None,
+                    none
+                ),
+                ("files.live_redo", Effect::Decide, ProposalForm::None, none),
+                ("files.live_undo", Effect::Decide, ProposalForm::None, none),
                 ("files.ls", Effect::Read, ProposalForm::None, none),
                 (
                     "files.memory_inspect",
@@ -692,7 +710,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 78);
+        assert_eq!(ids.len(), 86);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -722,6 +740,13 @@ mod tests {
             [
                 "files.acknowledge",
                 "files.decide",
+                "files.live_checkpoint",
+                "files.live_edit",
+                "files.live_join",
+                "files.live_leave",
+                "files.live_presence",
+                "files.live_redo",
+                "files.live_undo",
                 "files.memory_review",
                 "files.reverse",
                 "files.start_removal",

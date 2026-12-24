@@ -31,6 +31,7 @@ import type { EditorView } from "@codemirror/view";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
 import { FormatToolbar } from "@/components/notes/format-toolbar";
+import type { LiveEditorBridge } from "./live/types";
 import { isOversizeForEditing, mountTextEditor, type TextEditorMount } from "./text-editor-host";
 import type { FileOrigin } from "./use-text-file";
 
@@ -94,6 +95,8 @@ export interface TextEditorSurfaceProps {
   writingTools?: boolean;
   /** Optional selection listener for passage comments (story 1.4). */
   onSelection?: (view: EditorView) => void;
+  /** Optional live collaborative editing bridge (story 6.6). */
+  live?: LiveEditorBridge | null;
 }
 
 /**
@@ -120,6 +123,7 @@ export function TextEditorSurface({
   loadedFrom,
   writingTools = false,
   onSelection,
+  live = null,
 }: TextEditorSurfaceProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<TextEditorMount | null>(null);
@@ -138,11 +142,12 @@ export function TextEditorSurface({
   // Held in a ref rather than closed over at construction because the editor
   // outlives every render: a handler captured in the boot effect would report
   // edits to the first render's parent forever.
-  const latest = useRef({ content, onChange, onSave, onSelection, readOnly: false });
+  const latest = useRef({ content, onChange, onSave, onSelection, readOnly: false, live });
 
   const oversize = isOversizeForEditing(content);
   const locked = readOnly || oversize;
-  latest.current = { content, onChange, onSave, onSelection, readOnly: locked };
+  latest.current = { content, onChange, onSave, onSelection, readOnly: locked, live };
+  const liveActive = live !== null;
 
   // One value feeds both the extensions and the toolbar, so the control and the
   // commands behind it cannot come to disagree. `locked` is in it because a
@@ -207,6 +212,7 @@ export function TextEditorSurface({
         onSelection: (view) => {
           latest.current.onSelection?.(view);
         },
+        live: liveActive ? () => latest.current.live : undefined,
       });
       if (disposed) {
         mount.destroy();
@@ -216,6 +222,9 @@ export function TextEditorSurface({
       // The prop may have moved while the editor chunk was in flight.
       mount.setContent(latest.current.content);
       mount.setReadOnly(latest.current.readOnly);
+      if (latest.current.live !== null) {
+        mount.setLivePeers?.(latest.current.live.peers);
+      }
       // Beside the assignment and never apart from it: this is the render the
       // toolbar is allowed to appear on, and the whole point is that it is the
       // one where a press has somewhere to go.
@@ -231,7 +240,7 @@ export function TextEditorSurface({
       // host for the whole of the next async mount.
       setMounted(false);
     };
-  }, [language, tools, loadedFrom?.profileOrVaultId, loadedFrom?.relativePath]);
+  }, [language, tools, liveActive, loadedFrom?.profileOrVaultId, loadedFrom?.relativePath]);
 
   useEffect(() => {
     mountRef.current?.setContent(content);
@@ -240,6 +249,12 @@ export function TextEditorSurface({
   useEffect(() => {
     mountRef.current?.setReadOnly(locked);
   }, [locked]);
+
+  useEffect(() => {
+    if (live !== null) {
+      mountRef.current?.setLivePeers?.(live.peers);
+    }
+  }, [live]);
 
   const label = [fileName, path, vault].filter((part) => part !== undefined && part !== null);
 

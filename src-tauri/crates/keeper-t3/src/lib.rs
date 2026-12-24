@@ -44,6 +44,7 @@ mod discover;
 mod http;
 mod limits;
 mod peer;
+pub mod rooms;
 mod socket;
 mod speech;
 mod thread_watch;

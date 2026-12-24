@@ -95,9 +95,42 @@ export function clearSentFromDraft(current: string, sentRaw: string, sentTrimmed
   return current;
 }
 
+/**
+ * Append a handed-over draft (e.g. passage comments, story 6.7) below any
+ * existing unsent text in a room's composer. Deduplicated per `(roomKey, handoverId)`
+ * so the same hand-over is never placed twice, and NEVER auto-sent.
+ */
+const appliedRoomHandovers = new Map<string, Set<string>>();
+
+export function placeHandoverInRoomDraft(
+  roomKey: string,
+  currentDraft: string,
+  handoverText: string,
+  handoverId?: string,
+): { nextDraft: string; placed: boolean } {
+  const incoming = handoverText.trim();
+  if (incoming === "") return { nextDraft: currentDraft, placed: false };
+  if (handoverId) {
+    let seen = appliedRoomHandovers.get(roomKey);
+    if (!seen) {
+      seen = new Set<string>();
+      appliedRoomHandovers.set(roomKey, seen);
+    }
+    if (seen.has(handoverId)) {
+      return { nextDraft: currentDraft, placed: true };
+    }
+    seen.add(handoverId);
+  }
+  const existing = currentDraft.trimEnd();
+  const nextDraft = existing === "" ? incoming : `${existing}\n\n${incoming}`;
+  writeRoomDraft(roomKey, nextDraft);
+  return { nextDraft, placed: true };
+}
+
 /** Test-only helper to reset both memory fallback and localStorage room drafts. */
 export function clearAllRoomDraftsForTest(): void {
   memoryFallback.clear();
+  appliedRoomHandovers.clear();
   try {
     const candidate = typeof window !== "undefined" ? window.localStorage : undefined;
     if (candidate && typeof candidate.removeItem === "function") {

@@ -53,6 +53,10 @@ keeper-link-api = { path = "../keeper-link-api", optional = true }
 base64 = { workspace = true, optional = true }
 # Which lines differ between two versions of a text (graph-modules E09).
 similar = { workspace = true, optional = true }
+# Live collaborative text files (CV/AD-12, story 6.6): Yjs-v1 CRDT + per-client undo.
+yrs = { workspace = true }
+# Streaming `files.live_follow` updates (story 6.6).
+futures-core = { workspace = true, optional = true }
 
 [features]
 # The files module of keeper's runtime: the `files.*` operations bound to the
@@ -66,6 +70,7 @@ module = [
     "dep:similar",
     "dep:keeper-graph-api",
     "dep:keeper-link-api",
+    "dep:futures-core",
 ]
 
 # Write-back (119.2): a drive folder is checked and walked through one open
@@ -79,5 +84,7 @@ keeper-testkit = { path = "../keeper-testkit" }
 keeper-replica = { path = "../keeper-replica" }
 # Who may start a removal is asked through the real dispatcher.
 keeper-runtime = { path = "../keeper-runtime" }
+syncular-ssp2 = "0.97.0"
+tungstenite = "0.30"
 tempfile = { workspace = true }
 toml = { workspace = true }

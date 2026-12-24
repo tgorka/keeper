@@ -2,6 +2,8 @@ mod budget;
 mod facts;
 mod files;
 mod keep;
+#[cfg(feature = "module")]
+mod live_editor;
 mod local_release;
 mod local_state;
 mod log;

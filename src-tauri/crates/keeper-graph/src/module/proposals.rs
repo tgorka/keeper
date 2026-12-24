@@ -158,9 +158,24 @@ impl GraphFacade {
             Err(error) => return reply(error),
         };
         let id = input.proposal_id;
+        let lookup = source.clone();
         reply(
             blocking(&source, &lifecycle, move |client, _| {
-                proposal_answer(&client, &id)
+                let mut answer = proposal_answer(&client, &id);
+                if let Some(revisions) = answer.get("revisions").and_then(Value::as_array) {
+                    let actors = proposer_names(
+                        &lookup,
+                        revisions
+                            .iter()
+                            .filter_map(|r| r.get("proposer_actor").and_then(Value::as_str)),
+                    );
+                    if !actors.is_empty() {
+                        if let Some(obj) = answer.as_object_mut() {
+                            obj.insert("actors".to_owned(), Value::Object(actors));
+                        }
+                    }
+                }
+                answer
             })
             .await,
         )
@@ -175,10 +190,23 @@ impl GraphFacade {
         };
         let after = input.after;
         let limit = input.limit;
+        let lookup = source.clone();
         reply(
             blocking(&source, &lifecycle, move |client, _| {
                 match client.proposals(after.as_deref(), limit) {
-                    Ok(page) => json!({"ok": true, "page": page}),
+                    Ok(page) => {
+                        let actors = proposer_names(
+                            &lookup,
+                            page.proposals.iter().map(|p| p.proposer_actor.as_str()),
+                        );
+                        let mut body = json!({"ok": true, "page": page});
+                        if !actors.is_empty() {
+                            if let Some(obj) = body.as_object_mut() {
+                                obj.insert("actors".to_owned(), Value::Object(actors));
+                            }
+                        }
+                        body
+                    }
                     Err(GraphClientError::Refused(r)) => fail(r.code(), "params"),
                     Err(e) => fail("refused", &e.to_string()),
                 }
@@ -341,5 +369,81 @@ pub(super) fn proposal_answer(client: &GraphClient, id: &str) -> Value {
             json!({"ok": true, "revisions": rows, "sources": sources})
         }
         Err(e) => fail("refused", &e.to_string()),
+    }
+}
+
+/// Resolves each distinct proposer actor id against the domain's synced
+/// directory (`actors.display_name`). Actors absent from `actors` (or when
+/// the directory is not synced) are omitted so callers fall back to the id.
+fn proposer_names<'a>(
+    source: &keeper_ports::Source,
+    actors: impl IntoIterator<Item = &'a str>,
+) -> Map<String, Value> {
+    let ids: BTreeSet<&str> = actors.into_iter().filter(|id| !id.is_empty()).collect();
+    let mut resolved = Map::new();
+    for id in ids {
+        let name = source
+            .replica
+            .query(
+                "SELECT display_name FROM actors WHERE id = ?1",
+                &[Value::String(id.to_owned())],
+            )
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .and_then(|row| {
+                row.get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
+            resolved.insert(id.to_owned(), Value::String(name));
+        }
+    }
+    resolved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proposer_names;
+    use keeper_ports::{ReplicaSpec, Source};
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    #[test]
+    fn proposer_names_resolves_display_name_from_actors_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("alpha.sqlite");
+        let replica = keeper_replica::SyncularReplica::open(ReplicaSpec {
+            database: "alpha".to_owned(),
+            path: db_path.clone(),
+            client_id: Some("alice.dev".to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        })
+        .expect("opens");
+        let conn = rusqlite::Connection::open(&db_path).expect("sqlite");
+        conn.execute(
+            "INSERT INTO actors (id, kind, display_name, family, dir, created_at_ms, author_actor, author_client, _syncular_version)
+             VALUES (?1, 'tool', ?2, NULL, 'alpha', 1, 'server', 'server', 1)",
+            rusqlite::params!["tool:proposer-1", "Inbox Triage Proposer"],
+        )
+        .expect("insert actor");
+        drop(conn);
+
+        let source = Source {
+            database: "alpha".to_owned(),
+            replica: Arc::new(replica),
+            actor: "alice".to_owned(),
+            client: "alice.dev".to_owned(),
+        };
+        let resolved = proposer_names(&source, ["tool:proposer-1", "tool:missing", ""]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved.get("tool:proposer-1").and_then(Value::as_str),
+            Some("Inbox Triage Proposer")
+        );
+        assert!(!resolved.contains_key("tool:missing"));
     }
 }

@@ -37,9 +37,10 @@ pub const REMOVE_MEMBER_COMMAND: &str = "rooms.remove_member";
 pub const NOT_E2EE_NOTICE: &str =
     "This room is not end-to-end encrypted. Messages are stored in plaintext in this domain's database.";
 
-/// Notice shown when a room includes agents until story 6.4's bridge runs.
+/// Notice shown when a room includes agents and no live bridge presence is
+/// observed for them on `room:<room_id>`.
 pub const AGENT_SILENCE_NOTICE: &str =
-    "Agents in this room do not reply automatically yet. Addressing an agent records it for when the room bridge is enabled.";
+    "No bridge is currently serving an agent in this room. Addressing an agent records the message for when a bridge is running.";
 
 /// The contract's `syncular/limits.json`, compiled into keeper so client and
 /// server bounds cannot drift.
