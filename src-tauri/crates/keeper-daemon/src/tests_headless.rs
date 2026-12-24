@@ -1759,6 +1759,7 @@ fn companion_server() -> FakeCompanionServer {
             id: "p1".to_owned(),
             title: TITLE.to_owned(),
             workspace_root: Some(format!("/work/{TITLE}")),
+            pinned_at_ms: None,
             archived: false,
         }],
         threads: vec![ThreadRecord {

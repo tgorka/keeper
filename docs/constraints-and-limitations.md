@@ -317,9 +317,10 @@ why (`docs/android.md` has the whole list):
 
 ## Audited `unsafe` FFI inventory
 
-Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate may
-carry function-level, audited `#[allow(unsafe_code)]` exceptions for platform FFI with no
-safe binding. The graph worker `keeper-graph-query` carries exactly the eleven below (OD-1).
+Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
+the desktop-only `keeper-companion-host` crate may carry function-level, audited
+`#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
+`keeper-graph-query` carries exactly the eleven below (OD-1).
 Current inventory:
 
 ### Graph worker `keeper-graph-query` (OD-1; story 110.5)
@@ -737,7 +738,7 @@ no framework outside its pinned allowlist, each entry naming its crate):
   window's descriptor table; a release build has no such seam. Linux and macOS compile and test
   it; `keeperd` starts a window with one on both.
 - The companion window's page on macOS (companion E01 S5, CO/AD-8): four function-level
-  `#[allow(unsafe_code)]` in `crates/keeper/src/companion_process/view_macos.rs`, each with a
+  `#[allow(unsafe_code)]` in `crates/keeper-companion-host/src/companion_process/view_macos.rs`, each with a
   `// SAFETY:` comment, in the process that holds nothing of keeper's. `wry` gives a page's scripts
   no world of their own and answers a view's address by a panic when nothing loaded: `world`
   (`WKContentWorld worldWithName:`), `watch` (a `WKUserScript` in that world, given to the view's

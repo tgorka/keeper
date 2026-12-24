@@ -386,7 +386,7 @@ serve` hosts no companion, and a phone has none.
 
 The companion window (`companion_open`, keeper's own windows only) shows T3 Code's own web client in one window titled
 "Companion", on the server's loopback origin. It is not a window of keeper's process but keeper's program started
-again as `keeper --companion-window` (`crates/keeper/src/companion_process/`), which `main` answers before anything of
+again as `keeper --companion-window` (`crates/keeper-companion-host/src/companion_process/`), which `main` answers before anything of
 keeper's or Tauri's exists: it opens no data directory, store, log or lock, its web view has no message handler, and
 there is no Tauri in it, so its page has nothing of keeper's to call. keeper's window process starts it, keeps one at
 most and starts it again only when asked to open it. They speak over its standard input and output, one JSON object a

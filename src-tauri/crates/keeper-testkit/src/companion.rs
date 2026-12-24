@@ -604,9 +604,17 @@ impl CompanionServer for FakeCompanionServer {
             let origin = script.facts.clone()?.origin;
             let path = match target {
                 WindowTarget::Home => String::new(),
-                WindowTarget::Thread(id) => format!("thread/{id}"),
+                WindowTarget::Thread { id, prompt } => {
+                    match prompt.filter(|text| !text.trim().is_empty()) {
+                        Some(text) => format!("thread/{id}?prompt={text}"),
+                        None => format!("thread/{id}"),
+                    }
+                }
                 WindowTarget::New { prompt, .. } => {
-                    format!("new?prompt={}", prompt.unwrap_or_default())
+                    match prompt.filter(|text| !text.trim().is_empty()) {
+                        Some(text) => format!("new?prompt={text}"),
+                        None => String::new(),
+                    }
                 }
             };
             Ok(WindowPlace {

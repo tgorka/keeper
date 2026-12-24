@@ -91,6 +91,7 @@ fn files_tables_and_exact_scopes() {
         ),
         ("files_reviews", ("files_page", "page_key")),
         ("files_facts", ("files_facts", "facts_key")),
+        ("files_live", ("files_live", "live_key")),
     ]);
 
     let actual_files_tables: BTreeSet<&str> = ir

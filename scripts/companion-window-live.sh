@@ -54,7 +54,7 @@ cd "$REPO_ROOT/src-tauri"
 RUN="$run" nix-shell -p $PKGS --run '
   set -euo pipefail
   cargo build -p keeper --bin keeper --message-format=json > "$RUN/keeper.json"
-  cargo test -p keeper --lib --no-run --message-format=json > "$RUN/tests.json"
+  cargo test -p keeper-companion-host --lib --no-run --message-format=json > "$RUN/tests.json"
   # What a web view finds its parts by, as the build shell names it.
   env | grep -E "^(XDG_DATA_DIRS|GIO_EXTRA_MODULES|GST_PLUGIN_SYSTEM_PATH_1_0)=" > "$RUN/env" || true
 '
@@ -73,7 +73,7 @@ for line in sys.stdin:
 print(found)' "$1"
 }
 cp "$(built keeper <"$run/keeper.json")" "$run/bin/keeper"
-cp "$(built keeper_lib <"$run/tests.json")" "$run/bin/tests"
+cp "$(built keeper_companion_host <"$run/tests.json")" "$run/bin/tests"
 rm "$run"/*.json
 
 status=0

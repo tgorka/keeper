@@ -3,7 +3,7 @@
 //! The companion server's web client stands on `/pair` when it holds no
 //! session. The window says where its page stands; at each arrival there
 //! keeper asks the companion module once for a one-time code
-//! ([`crate::companion_ipc::sign_in`]): the module answers one at once the
+//! ([`Page::sign_in`]): the module answers one at once the
 //! first time after connecting and after the window's 30 days, and otherwise
 //! says to ask the person first, which keeper does in its own dialog. The code
 //! is loaded only when it is on the window's own origin. Once the page has left
@@ -18,9 +18,18 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_companion_api::WindowSignInVm;
+use keeper_runtime_api::OpError;
 use url::Url;
 
-use crate::companion_ipc::{sign_in, SignIn};
+/// What asking to sign the window in came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SignIn {
+    /// Load this address, once.
+    At(WindowSignInVm),
+    /// The session was taken back or lost: ask the person in keeper's own
+    /// dialog, then ask again `confirmed`.
+    AskFirst,
+}
 
 /// The server's sign-in page.
 const PAIR: &str = "/pair";
@@ -157,11 +166,14 @@ pub(crate) trait Page: Sync {
     fn waits(&self) -> bool;
     /// Ask the person whether keeper signs it in again.
     fn ask(&self) -> impl Future<Output = bool> + Send;
+    /// Ask the companion module for a one-time code; `confirmed` once the
+    /// person said yes.
+    fn sign_in(&self, confirmed: bool) -> impl Future<Output = Result<SignIn, OpError>> + Send;
 }
 
 /// What keeper's dialog says.
-pub(crate) const ASK_TITLE: &str = "Sign the companion in again?";
-pub(crate) const ASK_TEXT: &str = "The T3 Code page in the companion window asks keeper to \
+pub const ASK_TITLE: &str = "Sign the companion in again?";
+pub const ASK_TEXT: &str = "The T3 Code page in the companion window asks keeper to \
 sign it in again. Its earlier sign-in was taken back or lost. Sign it in?";
 
 pub(crate) fn lock(pairing: &Mutex<Pairing>) -> std::sync::MutexGuard<'_, Pairing> {
@@ -178,7 +190,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
             page.load(&place);
         }
         Step::SignIn => {
-            let answer = match sign_in(false).await {
+            let answer = match page.sign_in(false).await {
                 Ok(SignIn::AskFirst) => {
                     if !page.ask().await {
                         tracing::debug!("companion: the person did not sign the window in");
@@ -188,7 +200,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
                         tracing::debug!("companion: the window was signed in meanwhile");
                         return;
                     }
-                    sign_in(true).await
+                    page.sign_in(true).await
                 }
                 other => other,
             };
@@ -205,7 +217,7 @@ pub(crate) async fn step(pairing: &Mutex<Pairing>, stands: &Stands, page: &impl 
                 }
                 Err(error) => {
                     tracing::warn!(
-                        code = %error.code,
+                        code = %error.code.as_str(),
                         reason = %error.reason,
                         "companion: the window could not be signed in"
                     );

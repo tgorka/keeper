@@ -461,28 +461,37 @@ impl T3Server {
     }
 
     async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
-        if matches!(&target, WindowTarget::Thread(id) if !discover::thread_id(id)) {
+        if matches!(&target, WindowTarget::Thread { id, .. } if !discover::thread_id(id)) {
             return Err(CompanionError::ThreadNotFound);
         }
         let found = self.speaking().await?;
         let origin = found.base.origin();
         let url = match target {
             WindowTarget::Home => format!("{origin}/"),
-            WindowTarget::Thread(id) => found
-                .base
-                .url(&[&found.facts.environment_id, &id], None)
-                .to_string(),
-            WindowTarget::New { prompt, .. } => match prompt.filter(|text| !text.is_empty()) {
-                Some(text) => {
-                    let text: String =
-                        url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
-                    format!("{origin}/new?prompt={text}")
-                }
-                None => format!("{origin}/new"),
+            WindowTarget::Thread { id, prompt } => {
+                let query = prompt_query(prompt.as_deref());
+                found
+                    .base
+                    .url(&[&found.facts.environment_id, &id], query.as_deref())
+                    .to_string()
+            }
+            WindowTarget::New { prompt, .. } => match prompt_query(prompt.as_deref()) {
+                Some(query) => format!("{origin}/new?{query}"),
+                // T3 v0.1.17 rejects `/new` without a prompt (`parseNewThreadLink`);
+                // `/` opens a new draft in the most recent project (`_chat.index.tsx`).
+                None => format!("{origin}/"),
             },
         };
         Ok(WindowPlace { url, origin })
     }
+}
+
+/// Encoded `prompt=<text>` query string for a non-blank prompt; `None` when
+/// absent or whitespace-only.
+fn prompt_query(prompt: Option<&str>) -> Option<String> {
+    let text = prompt.filter(|text| !text.trim().is_empty())?;
+    let encoded: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+    Some(format!("prompt={encoded}"))
 }
 
 /// The `orchestration.dispatchCommand` payload of `change` (protocol note §7).

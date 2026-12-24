@@ -1,0 +1,40 @@
+-- Reads over a person's or agent's rooms (`room_member:<actor_id>`,
+-- `room:<room_id>`, `room_page:<room_id>/<yyyy-mm>`; the README's *Rooms*).
+query memberRooms(actorId: string) {
+  select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until
+  from room_members join rooms on rooms.id = room_members.room_id
+  where room_members.actor_id = :actorId
+  order by rooms.last_activity_ms desc, rooms.id desc;
+}
+
+query fileRooms(actorId: string, entryId: string) {
+  select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until
+  from room_members join rooms on rooms.id = room_members.room_id
+  where room_members.actor_id = :actorId
+    and rooms.entry_id = :entryId
+  order by rooms.last_activity_ms desc, rooms.id desc;
+}
+
+sync query roomMembers(roomId: string) by room_members.room_id {
+  select id, room_id, actor_id, role, added_by_actor, added_at_ms, read_until, author_actor, author_client
+  from room_members
+  where room_members.room_id = :roomId
+  order by added_at_ms, actor_id;
+}
+-- One month of one room's messages older than a (created_at_ms, id) cursor,
+-- newest first, at most pageSize rows and never more than 10,000 (twin of
+-- `sessionPage`).
+
+sync query roomPage(
+  pageKey: string,
+  beforeMs: integer,
+  beforeId: string,
+  pageSize: integer,
+) {
+  select id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, created_at_ms, author_actor, author_client
+  from room_messages
+  where room_messages.page_key = :pageKey
+    and(room_messages.created_at_ms < :beforeMs or(room_messages.created_at_ms = :beforeMs and room_messages.id < :beforeId))
+  order by created_at_ms desc, id desc
+  limit case when :pageSize between 1 and 10000 then :pageSize else 10000 end;
+}

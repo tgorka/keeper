@@ -76,6 +76,7 @@ fn project() -> ProjectRecord {
         id: "p1".to_owned(),
         title: "Demo Project".to_owned(),
         workspace_root: None,
+        pinned_at_ms: None,
         archived: false,
     }
 }

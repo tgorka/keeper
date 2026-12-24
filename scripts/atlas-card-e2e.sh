@@ -88,7 +88,7 @@ KEPT="$kept" WINDOW="$window" nix-shell -p $PKGS --run '
     --message-format=json >> "$KEPT/built.json"
   cargo test -p keeper-cli --test atlas_card_live --no-run --message-format=json >> "$KEPT/built.json"
   if [ "$WINDOW" = 1 ]; then
-    cargo test -p keeper --lib --no-run --message-format=json >> "$KEPT/built.json"
+    cargo test -p keeper-companion-host --lib --no-run --message-format=json >> "$KEPT/built.json"
   fi
   # What a web view finds its parts by, as the build shell names it.
   env | grep -E "^(XDG_DATA_DIRS|GIO_EXTRA_MODULES|GST_PLUGIN_SYSTEM_PATH_1_0)=" > "$KEPT/home/env" || true
@@ -110,7 +110,7 @@ print(found)' "$1" <"$kept/built.json"
 cp "$(built keeper)" "$run/bin/keeper"
 cp "$(built keeper-cli)" "$run/bin/keeper-cli"
 cp "$(built atlas_card_live)" "$run/bin/keepers-side"
-if [ "$window" = 1 ]; then cp "$(built keeper_lib)" "$run/bin/window-tests"; fi
+if [ "$window" = 1 ]; then cp "$(built keeper_companion_host)" "$run/bin/window-tests"; fi
 rm "$kept/built.json"
 
 status=0

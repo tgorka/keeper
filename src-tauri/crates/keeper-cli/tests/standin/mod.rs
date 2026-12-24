@@ -654,7 +654,7 @@ fn sync_answer(shared: &Mutex<Shared>, db: &str, req: &Message) -> Option<Vec<u8
     let domain = guard.domains.get_mut(db)?;
     domain.sync_requests += 1;
 
-    let mut schema_version = 19i32;
+    let mut schema_version = 20i32;
     let mut pull_cursor = -1i64;
     let mut progress_ids = Vec::new();
     let mut replica = [0; 32];
