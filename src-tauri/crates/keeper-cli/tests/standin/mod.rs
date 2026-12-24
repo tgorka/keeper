@@ -82,10 +82,14 @@ struct KeptRow {
 /// Answers one operation of the database it names, as the server decodes it;
 /// `None` is no answer at all.
 type Handler = Arc<dyn Fn(&str, &Value) -> Option<Value> + Send + Sync>;
+type AuthHandler = Arc<dyn Fn(&str, &str, &Value) -> Option<Value> + Send + Sync>;
 
 pub struct Shared {
     pub domains: BTreeMap<String, DomainSpec>,
     handler: Option<Handler>,
+    auth_handler: Option<AuthHandler>,
+    extra_tokens: BTreeSet<String>,
+    revoked_tokens: BTreeSet<String>,
     sockets: bool,
     pub discovery_requests: usize,
     pub operations: Vec<Value>,
@@ -120,6 +124,9 @@ impl StandInServer {
         let shared = Arc::new(Mutex::new(Shared {
             domains: map,
             handler: None,
+            auth_handler: None,
+            extra_tokens: BTreeSet::new(),
+            revoked_tokens: BTreeSet::new(),
             sockets: false,
             discovery_requests: 0,
             operations: Vec::new(),
@@ -221,6 +228,28 @@ impl StandInServer {
     /// From now on `handler` answers every operation.
     pub fn handle(&self, handler: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static) {
         self.shared.lock().unwrap().handler = Some(Arc::new(handler));
+    }
+
+    /// From now on `handler` answers every operation with `(db, bearer_token, request)`.
+    pub fn handle_with_token(
+        &self,
+        handler: impl Fn(&str, &str, &Value) -> Option<Value> + Send + Sync + 'static,
+    ) {
+        self.shared.lock().unwrap().auth_handler = Some(Arc::new(handler));
+    }
+
+    /// Admit an additional bearer token alongside [`STANDIN_TOKEN`].
+    pub fn allow_token(&self, token: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        guard.revoked_tokens.remove(token);
+        guard.extra_tokens.insert(token.to_owned());
+    }
+
+    /// Revoke a bearer token so subsequent requests using it receive `401`.
+    pub fn revoke_token(&self, token: &str) {
+        let mut guard = self.shared.lock().unwrap();
+        guard.extra_tokens.remove(token);
+        guard.revoked_tokens.insert(token.to_owned());
     }
 
     /// The server refuses `db`'s unit `value` of `variable`.
@@ -824,8 +853,16 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
     }
     let body = &buf[head_end..head_end + content_len];
 
-    let expected_auth = format!("Bearer {STANDIN_TOKEN}");
-    if auth.as_deref() != Some(expected_auth.as_str()) {
+    let bearer = auth
+        .as_deref()
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let token_ok = bearer.as_deref().is_some_and(|tok| {
+        let guard = shared.lock().unwrap();
+        !guard.revoked_tokens.contains(tok)
+            && (tok == STANDIN_TOKEN || guard.extra_tokens.contains(tok))
+    });
+    if !token_ok {
         write_http(
             &mut stream,
             "401 Unauthorized",
@@ -834,6 +871,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
         );
         return;
     }
+    let bearer_token = bearer.unwrap_or_default();
 
     if method == "GET" && path == "/databases" {
         let payload = {
@@ -889,21 +927,39 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
             forward(&mut stream, &files, path, body);
             return;
         }
-        let handler = shared.lock().unwrap().handler.clone();
+        let (handler, auth_handler) = {
+            let guard = shared.lock().unwrap();
+            (guard.handler.clone(), guard.auth_handler.clone())
+        };
         let asked = path.strip_prefix('/');
         let asked = asked.and_then(|path| path.strip_suffix("/operations"));
-        if let (Some(handler), Some(db)) = (handler, asked) {
-            let request = untagged(&serde_json::from_slice(body).unwrap());
-            shared.lock().unwrap().operations.push(request.clone());
-            if let Some(reply) = handler(db, &request) {
-                write_http(
-                    &mut stream,
-                    "200 OK",
-                    "application/vnd.syncular.operations.v1+json",
-                    &serde_json::to_vec(&tagged(&reply)).unwrap(),
-                );
+        if let Some(db) = asked {
+            if let Some(auth_handler) = auth_handler {
+                let request = untagged(&serde_json::from_slice(body).unwrap());
+                shared.lock().unwrap().operations.push(request.clone());
+                if let Some(reply) = auth_handler(db, &bearer_token, &request) {
+                    write_http(
+                        &mut stream,
+                        "200 OK",
+                        "application/vnd.syncular.operations.v1+json",
+                        &serde_json::to_vec(&tagged(&reply)).unwrap(),
+                    );
+                }
+                return;
             }
-            return;
+            if let Some(handler) = handler {
+                let request = untagged(&serde_json::from_slice(body).unwrap());
+                shared.lock().unwrap().operations.push(request.clone());
+                if let Some(reply) = handler(db, &request) {
+                    write_http(
+                        &mut stream,
+                        "200 OK",
+                        "application/vnd.syncular.operations.v1+json",
+                        &serde_json::to_vec(&tagged(&reply)).unwrap(),
+                    );
+                }
+                return;
+            }
         }
         if path == "/mine/operations" {
             let mut guard = shared.lock().unwrap();

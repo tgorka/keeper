@@ -77,6 +77,8 @@ mod state;
 mod thin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod workflows;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod workflows_proposer;
 
 /// Everything went as asked.
 const EXIT_OK: u8 = 0;

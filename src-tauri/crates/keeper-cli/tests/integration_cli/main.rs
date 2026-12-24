@@ -28,3 +28,5 @@ mod transfer_verb;
 mod vector_live;
 mod version;
 mod workflows;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod workflows_proposer;
