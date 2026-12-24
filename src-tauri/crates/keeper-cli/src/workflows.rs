@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use keeper_jobs::queue::EntryState;
@@ -49,10 +49,7 @@ use keeper_jobs::{Jobs, JobsError, Outcome, NODES_VARIABLE, PAGE_VARIABLE};
 use keeper_jobs_api::command::Descriptor;
 use keeper_jobs_api::model::{AttemptId, Job, JobState, RunsOn};
 use keeper_jobs_api::{canonical, LIMITS};
-use keeper_ports::{
-    Link, LinkState, Replica, ReplicaError, ReplicaSpec, Source, StoreSlot, WindowBase,
-};
-use keeper_replica::transfer::discovery_body;
+use keeper_ports::{Link, LinkState, Replica, ReplicaSpec, Source, StoreSlot, WindowBase};
 use keeper_replica::SyncularReplica;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -63,15 +60,19 @@ use tokio::task::JoinSet;
 
 use crate::files;
 use crate::output::Printer;
-use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
+use crate::runner_common::{
+    check_health_file, err_config, err_failure, has_control_char, load_token, now_ms,
+    read_config_text, sanitize_single_line, sentence, sleep_or_shutdown, truncate_utf8,
+    verify_domain_admitted, wait_for_shutdown_signal, write_json_atomic, BackoffState,
+    ALWAYS_STRIPPED_ENV_VARS,
+};
+use crate::{EXIT_FAILURE, EXIT_OK};
 
 const WORKFLOW_KIND: &str = "workflow.run";
 const WORKFLOW_CAPABILITY: &str = "workflow";
 const CONFIG_VERSION: u32 = 1;
 const MAX_CONCURRENT_LIMIT: usize = 32;
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAIM_WAIT: Duration = Duration::from_secs(15);
 const HEALTH_FILENAME: &str = "workflows-health.json";
 const ACTIVE_FILENAME: &str = "workflows-active.json";
@@ -80,11 +81,6 @@ const ERR_INVALID_INPUT: &str = "workflow.run.invalid_input";
 const ERR_UNKNOWN_WORKFLOW: &str = "workflow.run.unknown_workflow";
 const ERR_FAILED: &str = "workflow.run.failed";
 const ERR_RUNNER_UNAVAILABLE: &str = "workflow.run.runner_unavailable";
-
-/// Sensitive environment variables always stripped from every `t3` child
-/// process in addition to domain `token_env` variables (`op run` leaves
-/// `OP_SERVICE_ACCOUNT_TOKEN` in the runner's environment).
-const ALWAYS_STRIPPED_ENV_VARS: &[&str] = &["OP_SERVICE_ACCOUNT_TOKEN"];
 
 const NOTE_MAX_BYTES: usize = LIMITS.note_max_bytes as usize;
 const INLINE_MAX_BYTES: usize = LIMITS.inline_max_bytes as usize;
@@ -344,69 +340,8 @@ pub(crate) fn main(args: Args, printer: &Printer) -> u8 {
     code
 }
 
-fn sentence(answer: &Value) -> String {
-    if answer["ok"] == true {
-        if let Some(detail) = answer["detail"].as_str() {
-            return detail.to_owned();
-        }
-        return "ok".to_owned();
-    }
-    let code = answer["code"].as_str().unwrap_or("error");
-    let detail = answer["error"]
-        .as_str()
-        .or_else(|| answer["detail"].as_str())
-        .unwrap_or("failed");
-    format!("{code}: {detail}")
-}
-
-fn err_config(code: &str, message: &str) -> (u8, Value) {
-    (EXIT_CONFIG, files::failure(code, message))
-}
-
-fn err_failure(code: &str, message: &str) -> (u8, Value) {
-    (EXIT_FAILURE, files::failure(code, message))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
 fn check_health(path: &Path, max_age_ms: u64) -> Result<Value, (u8, Value)> {
-    let bytes = std::fs::read(path).map_err(|_| {
-        err_failure(
-            "unhealthy",
-            "workflow runner health file is missing or unreadable",
-        )
-    })?;
-    let snapshot: HealthSnapshot = serde_json::from_slice(&bytes)
-        .map_err(|_| err_failure("unhealthy", "workflow runner health file is malformed"))?;
-    let now = now_ms();
-    let age_ms = now.saturating_sub(snapshot.updated_at_ms);
-    if !snapshot.ok {
-        return Err(err_failure(
-            "unhealthy",
-            "workflow runner reported unhealthy",
-        ));
-    }
-    if age_ms > max_age_ms {
-        return Err(err_failure(
-            "stale",
-            &format!("workflow runner health file is stale ({age_ms} ms > {max_age_ms} ms)"),
-        ));
-    }
-    Ok(json!({
-        "ok": true,
-        "detail": format!("healthy ({} active, {} ms ago)", snapshot.active, age_ms),
-        "pid": snapshot.pid,
-        "updated_at_ms": snapshot.updated_at_ms,
-        "age_ms": age_ms,
-        "domains": snapshot.domains,
-        "active": snapshot.active,
-    }))
+    check_health_file(path, max_age_ms, "workflow runner")
 }
 
 fn run_command(
@@ -440,21 +375,7 @@ fn run_command(
 }
 
 fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
-    use std::io::Read as _;
-    let mut raw = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut raw))
-        .map_err(|e| {
-            err_config(
-                "config",
-                &format!("cannot read config {}: {e}", path.display()),
-            )
-        })?;
-    if raw.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(err_config("config", "config file exceeds 1 MiB"));
-    }
-    let text = String::from_utf8(raw)
-        .map_err(|_| err_config("config", "config file is not valid UTF-8"))?;
+    let text = read_config_text(path)?;
     let parsed: ConfigFile = toml::from_str(&text)
         .map_err(|e| err_config("config", &format!("invalid config TOML: {e}")))?;
 
@@ -555,50 +476,12 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
                 &format!("domain `{}` needs `actor` and `client`", entry.name),
             ));
         }
-        let token = match (&entry.token_file, &entry.token_env) {
-            (Some(file), None) => files::token_from_file(file).map_err(|v| (EXIT_CONFIG, v))?,
-            (None, Some(env_name)) => {
-                if env_name.trim().is_empty() {
-                    return Err(err_config(
-                        "config",
-                        &format!("domain `{}` has empty `token_env`", entry.name),
-                    ));
-                }
-                secret_env_vars.push(env_name.clone());
-                let raw_tok = std::env::var(env_name).map_err(|_| {
-                    err_config(
-                        "config",
-                        &format!("environment variable `{env_name}` is not set"),
-                    )
-                })?;
-                let trimmed = raw_tok.trim();
-                if trimmed.is_empty() {
-                    return Err(err_config(
-                        "config",
-                        &format!("environment variable `{env_name}` is empty"),
-                    ));
-                }
-                trimmed.to_owned()
-            }
-            (Some(_), Some(_)) => {
-                return Err(err_config(
-                    "config",
-                    &format!(
-                        "domain `{}` must set only one of `token_file` or `token_env`",
-                        entry.name
-                    ),
-                ));
-            }
-            (None, None) => {
-                return Err(err_config(
-                    "config",
-                    &format!(
-                        "domain `{}` must set `token_file` or `token_env`",
-                        entry.name
-                    ),
-                ));
-            }
-        };
+        let token = load_token(
+            entry.token_file.as_ref(),
+            entry.token_env.as_ref(),
+            &format!("domain `{}`", entry.name),
+            &mut secret_env_vars,
+        )?;
         let mut allowlist: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for rule in entry.allow {
             if !is_safe_workflow_name(&rule.workflow) {
@@ -670,8 +553,7 @@ struct OpenedDomain {
     nodes_set: Mutex<bool>,
     declared: Mutex<bool>,
     admitted: Mutex<bool>,
-    backoff: Mutex<Duration>,
-    next_try: Mutex<Instant>,
+    backoff: BackoffState,
 }
 
 impl OpenedDomain {
@@ -707,8 +589,7 @@ impl OpenedDomain {
             nodes_set: Mutex::new(false),
             declared: Mutex::new(false),
             admitted: Mutex::new(false),
-            backoff: Mutex::new(poll_interval),
-            next_try: Mutex::new(Instant::now()),
+            backoff: BackoffState::new(poll_interval),
         })
     }
 
@@ -726,38 +607,13 @@ impl OpenedDomain {
         // Check discovery at least once to make sure this credential opens this domain.
         let need_admit = self.admitted.lock().map_or(true, |g| !*g);
         if need_admit {
-            match discovery_body(&self.cfg.url, &self.cfg.token, REQUEST_TIMEOUT) {
-                Ok(body) => {
-                    let listed =
-                        body.get("databases")
-                            .and_then(Value::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter().any(|entry| {
-                                    entry.get("name").and_then(Value::as_str)
-                                        == Some(self.cfg.name.as_str())
-                                })
-                            });
-                    if !listed {
-                        return Err(format!(
-                            "credential does not open domain `{}`",
-                            self.cfg.name
-                        ));
-                    }
+            match verify_domain_admitted(&self.cfg.url, &self.cfg.token, &self.cfg.name)? {
+                true => {
                     if let Ok(mut g) = self.admitted.lock() {
                         *g = true;
                     }
                 }
-                Err(
-                    ReplicaError::Rejected { code, .. }
-                    | ReplicaError::Remote {
-                        code,
-                        retryable: false,
-                        ..
-                    },
-                ) => {
-                    return Err(format!("discovery refused ({code})"));
-                }
-                Err(_) => return Ok(false),
+                false => return Ok(false),
             }
         }
 
@@ -848,29 +704,15 @@ impl OpenedDomain {
     }
 
     fn reset_backoff(&self, poll_interval: Duration) {
-        if let Ok(mut b) = self.backoff.lock() {
-            *b = poll_interval;
-        }
-        if let Ok(mut next) = self.next_try.lock() {
-            *next = Instant::now();
-        }
+        self.backoff.reset(poll_interval);
     }
 
     fn bump_backoff(&self, max: Duration) {
-        let next_wait = if let Ok(mut b) = self.backoff.lock() {
-            let current = *b;
-            *b = (current.saturating_mul(2)).min(max);
-            current
-        } else {
-            max
-        };
-        if let Ok(mut next) = self.next_try.lock() {
-            *next = Instant::now() + next_wait;
-        }
+        self.backoff.bump(max);
     }
 
     fn is_due(&self) -> bool {
-        self.next_try.lock().map_or(true, |t| Instant::now() >= *t)
+        self.backoff.is_due()
     }
 }
 
@@ -1134,36 +976,6 @@ async fn run_loop(
         "detail": "workflow runner stopped cleanly",
         "domains": domain_names,
     }))
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        match (&mut sigterm, &mut sigint) {
-            (Some(t), Some(i)) => {
-                tokio::select! {
-                    _ = t.recv() => {}
-                    _ = i.recv() => {}
-                }
-            }
-            (Some(t), None) => {
-                let _ = t.recv().await;
-            }
-            (None, Some(i)) => {
-                let _ = i.recv().await;
-            }
-            (None, None) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 struct JobTaskContext {
@@ -2327,16 +2139,6 @@ async fn drive_release(
     }
 }
 
-async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    if *shutdown.borrow() {
-        return true;
-    }
-    tokio::select! {
-        _ = shutdown.changed() => *shutdown.borrow(),
-        _ = tokio::time::sleep(duration) => false,
-    }
-}
-
 enum RenewOutcome {
     Ok,
     CancelRequested,
@@ -2611,11 +2413,6 @@ fn validate_job_input(
     })
 }
 
-fn has_control_char(text: &str) -> bool {
-    text.chars()
-        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
-}
-
 fn is_safe_identifier(text: &str, max_bytes: usize) -> bool {
     if text.is_empty() || text.len() > max_bytes || text.contains("..") {
         return false;
@@ -2667,48 +2464,6 @@ struct NoteQuestion {
     id: String,
     prompt: String,
     url: Option<String>,
-}
-
-fn sanitize_single_line(text: &str, max_bytes: usize, fallback: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(max_bytes));
-    let mut prev_space = true;
-    for ch in text.chars() {
-        let code = ch as u32;
-        if code < 0x20 || code == 0x7f || ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        return truncate_utf8(fallback, max_bytes);
-    }
-    truncate_utf8(trimmed, max_bytes)
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    const ELLIPSIS: &str = "…";
-    if max_bytes <= ELLIPSIS.len() {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        return text[..end].to_owned();
-    }
-    let budget = max_bytes - ELLIPSIS.len();
-    let mut end = budget;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{}", text[..end].trim_end(), ELLIPSIS)
 }
 
 fn build_note(
@@ -3263,21 +3018,6 @@ fn write_health(path: &Path, domains: &[String], active: usize) {
         active,
     };
     let _ = write_json_atomic(path, &snapshot, 0o644);
-}
-
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T, mode: u32) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), now_ms()));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
-    }
-    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]

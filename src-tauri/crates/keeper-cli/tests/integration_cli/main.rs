@@ -19,6 +19,8 @@ mod link;
 #[path = "../reaped/mod.rs"]
 mod reaped;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rooms_bridge;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../standin/mod.rs"]
 mod standin;
 mod transfer_live;
