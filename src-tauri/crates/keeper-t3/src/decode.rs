@@ -961,7 +961,7 @@ pub(crate) fn apply_workflows_change(snapshot: &mut WorkflowsSnapshot, change: &
     snapshot.runs.extend(fresh_runs);
     snapshot
         .runs
-        .sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        .sort_by_key(|a| std::cmp::Reverse(a.started_at_ms));
 
     let closed: std::collections::HashSet<(&str, &str)> = rows(change, "closed")
         .filter_map(|c| Some((text(c, "runId")?, text(c, "name")?)))
