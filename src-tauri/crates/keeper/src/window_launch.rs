@@ -7,7 +7,6 @@
 
 use std::sync::Mutex;
 
-use keeper_core::platform::Platform as _;
 use keeper_core::vm::IpcError;
 use tauri::State;
 
