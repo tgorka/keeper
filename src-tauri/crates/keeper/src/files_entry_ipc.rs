@@ -697,9 +697,9 @@ fn read_document_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     subpath: &str,
-) -> Result<keeper_core::document::DocumentVm, IpcError> {
+) -> Result<keeper_document::DocumentVm, IpcError> {
     let resolved = resolve_in(open, held, subpath)?;
-    keeper_core::document::open_document(&resolved)
+    keeper_document::open_document(&resolved)
         .map_err(|err| open_failure(format!("could not read {subpath}: {err}")))
 }
 
@@ -709,7 +709,7 @@ pub async fn sync_read_document(
     state: tauri::State<'_, AppState>,
     id: String,
     subpath: String,
-) -> Result<keeper_core::document::DocumentVm, IpcError> {
+) -> Result<keeper_document::DocumentVm, IpcError> {
     let _ = &state;
     let named = subpath.clone();
     tokio::task::spawn_blocking(move || {

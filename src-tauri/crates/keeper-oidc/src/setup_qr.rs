@@ -119,7 +119,7 @@ mod tests {
     use super::*;
 
     const LINK: &str =
-        "keeper://setup?descriptor=https%3A%2F%2Felectra.siren-alsephina.ts.net%2Fkeeper%2Faccount.json";
+        "keeper://setup?descriptor=https%3A%2F%2Fid.acme.dev%2Fkeeper%2Faccount.json";
 
     fn view_box_side(svg: &str) -> usize {
         let start = svg.find(r#"viewBox="0 0 "#).expect("a viewBox") + r#"viewBox="0 0 "#.len();

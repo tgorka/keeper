@@ -3,12 +3,12 @@
 //! WARN/ERROR export layer (`debug_log`, R461), attached here.
 use std::sync::Arc;
 
-use keeper_core::telemetry::{
+use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_telemetry::{
     AccountConsentKnown, PublicConfig, Telemetry, TelemetryConsentVm, TelemetryError,
     TelemetryEventReq, TelemetryRemoteConfigVm, TelemetryStatusVm, TelemetryStudyConfigVm,
     TelemetryStudyPreviewVm,
 };
-use keeper_core::vm::{IpcError, IpcErrorCode};
 use tauri::{Emitter, Manager, State};
 
 pub fn init(app: &tauri::App) {

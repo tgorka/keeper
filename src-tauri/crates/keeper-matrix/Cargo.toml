@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 keeper-core = { path = "../keeper-core" }
+keeper-oidc = { path = "../keeper-oidc" }
 matrix-sdk = { workspace = true }
 matrix-sdk-ui = { workspace = true }
 matrix-sdk-crypto = { workspace = true }

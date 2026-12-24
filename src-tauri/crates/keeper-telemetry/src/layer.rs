@@ -28,10 +28,16 @@ use tracing_subscriber::EnvFilter;
 
 use super::{is_agent_target, redact, LogSite, Telemetry, FRONTEND_TARGET};
 
-/// Targets never forwarded, each with its reason: this module (the
-/// exporter's own lines), and the webview's reports (`keeper::frontend`),
-/// which leave as their own record.
-const NEVER_FORWARDED: &[&str] = &["keeper_core::telemetry", FRONTEND_TARGET];
+/// Targets never forwarded, each with its reason: this crate and its legacy
+/// module path (the exporter's own lines), the Android secret store (never
+/// let secret-store messages leave the device), and the webview's reports
+/// (`keeper::frontend`), which leave as their own record.
+const NEVER_FORWARDED: &[&str] = &[
+    "keeper_telemetry",
+    "keeper_core::telemetry",
+    "keeper_lib::secret_file",
+    FRONTEND_TARGET,
+];
 
 fn never_forwarded(target: &str) -> bool {
     NEVER_FORWARDED.iter().any(|prefix| {
@@ -258,6 +264,37 @@ impl Visit for Line {
                 let raw = format!("{value:?}");
                 let _ = write!(self.fields, " {name}={}", redact::redact_field(name, &raw));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::never_forwarded;
+    use crate::FRONTEND_TARGET;
+
+    #[test]
+    fn never_forwarded_guards_telemetry_secret_file_and_frontend_targets() {
+        for blocked in [
+            "keeper_telemetry",
+            "keeper_telemetry::wire",
+            "keeper_telemetry::layer",
+            "keeper_core::telemetry",
+            "keeper_core::telemetry::layer",
+            "keeper_lib::secret_file",
+            "keeper_lib::secret_file::tests",
+            FRONTEND_TARGET,
+        ] {
+            assert!(never_forwarded(blocked), "expected blocked: {blocked}");
+        }
+        for allowed in [
+            "keeper_oidc::oidc",
+            "keeper_document",
+            "keeper_core::archive",
+            "keeper_telemetry_other",
+            "keeper_lib::secret_file_other",
+        ] {
+            assert!(!never_forwarded(allowed), "expected allowed: {allowed}");
         }
     }
 }

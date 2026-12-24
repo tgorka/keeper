@@ -40,8 +40,6 @@ use keeper_core::config::{self as layers, AccountLayerSource};
 use keeper_core::device_name::{self, DeviceNameSource, DeviceNameVm};
 use keeper_core::error::CoreError;
 use keeper_core::forges::{self, ForgeSource};
-use keeper_core::oauth::{OAuthCallback, OAuthFlowRegistry};
-use keeper_core::org_account::attempt::{Attempts, Run};
 use keeper_core::org_account::descriptor::{self, AccountDescriptor, SetupInput};
 use keeper_core::org_account::device_state::{self, DeviceStateFile, MatrixState, RestorePending};
 use keeper_core::org_account::layout::{self, DeviceClass, DeviceEntry, RepoFiles, Resolution};
@@ -53,11 +51,14 @@ use keeper_core::org_account::state::{
     AccountOffersVm, AccountPhase, AccountProblem, AccountSetupVm, AccountShareVm, AccountStateVm,
     AccountStep, AccountVm, RestoreFacts,
 };
-use keeper_core::org_account::{log_upload, oidc, AccountError};
+use keeper_core::org_account::{log_upload, AccountError};
 use keeper_core::platform::Platform;
 use keeper_core::providers::{self, Provider, ProviderKind};
 use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_oidc::attempt::{Attempts, Run};
+use keeper_oidc::oauth::{OAuthCallback, OAuthFlowRegistry};
+use keeper_oidc::oidc;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
@@ -239,7 +240,7 @@ pub async fn provider_credential(
             .map_err(|error| AccountError::Internal(error.to_string()));
     };
     let http = http().map_err(AccountError::Internal)?;
-    keeper_core::providers::resolve_credential(platform, http, Some(&account), provider_id).await
+    keeper_oidc::providers::resolve_credential(platform, http, Some(&account), provider_id).await
 }
 
 /// Whether a provider has a credential to send: one set to the configured
@@ -1747,11 +1748,11 @@ fn start_matrix_sign_in(data_dir: &Path, account_id: &str, waiting: &[MatrixStat
     // (R500). The decisions are `keeper_core::org_account::state`'s.
     let mut attempt = None;
     update(|inner| {
-        attempt = Some(
-            inner
-                .restore
-                .begin_matrix_sign_in(&homeserver, &app.state::<AppState>().oauth_flows),
-        );
+        attempt = Some(keeper_oidc::restore::begin_matrix_sign_in(
+            &mut inner.restore,
+            &homeserver,
+            &app.state::<AppState>().oauth_flows,
+        ));
     });
     let Some(attempt) = attempt else {
         return;
@@ -2546,7 +2547,7 @@ pub fn account_share() -> Result<AccountShareVm, IpcError> {
         return Err(refusal("No account is set up on this device."));
     };
     let link = descriptor::setup_link(&d, source.as_ref());
-    let qr_svg = keeper_core::org_account::setup_qr::setup_qr_svg(&link);
+    let qr_svg = keeper_oidc::setup_qr::setup_qr_svg(&link);
     Ok(AccountShareVm { link, qr_svg })
 }
 

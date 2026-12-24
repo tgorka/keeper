@@ -11,7 +11,7 @@
 //!
 //! It is also the only place the work is testable. The Tauri shell does not
 //! build on a Linux developer machine (AD-55, AD-56, and the same reasoning
-//! [`crate::text_file`] spells out), so a parser living in `sync_ipc.rs` would
+//! `keeper_core::text_file` spells out), so a parser living in `sync_ipc.rs` would
 //! be a parser nobody could run until macOS. Everything below is proved over a
 //! temp directory on any machine.
 //!
@@ -71,13 +71,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::size::format_file_size;
+use keeper_core::size::format_file_size;
 
 /// The largest OOXML container keeper will open.
 ///
 /// 50 MB decimal, so it renders through [`format_file_size`] as `50.0 MB` and a
 /// person can compare it to the size in the same banner without arithmetic —
-/// the alignment [`crate::text_file::TEXT_EDIT_MAX_BYTES`] chose for the same
+/// the alignment `keeper_core::text_file::TEXT_EDIT_MAX_BYTES` chose for the same
 /// reason.
 ///
 /// This bounds the *container*, which is the number that decides whether keeper
@@ -201,7 +201,7 @@ pub struct DocumentVm {
     /// The file's real size in bytes.
     ///
     /// `number` rather than ts-rs's `bigint` for `u64`, the reading
-    /// [`crate::text_file::TextFileVm::size_bytes`] takes: Tauri delivers JSON,
+    /// `keeper_core::text_file::TextFileVm::size_bytes` takes: Tauri delivers JSON,
     /// a JSON number loses precision above 2^53, and 2^53 bytes is nine
     /// petabytes.
     #[ts(type = "number")]
@@ -574,7 +574,7 @@ fn ooxml_format<R: io::Read + io::Seek>(
 /// Read at most `limit` bytes from the head of a file.
 ///
 /// `Read::take` rather than `fs::read` followed by a slice, the same reasoning
-/// [`crate::text_file`] gives: the point is not to hold the whole file for even
+/// `keeper_core::text_file` gives: the point is not to hold the whole file for even
 /// an instant.
 fn read_prefix(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -1547,7 +1547,7 @@ fn probe_pdf(path: &Path, size_bytes: u64) -> io::Result<PdfProbeVm> {
     let servable = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(crate::file_asset::is_servable_path);
+        .is_some_and(keeper_core::file_asset::is_servable_path);
 
     if size_bytes > PDF_PROBE_MAX_BYTES {
         // The header is still worth having: it is the first eight bytes.
