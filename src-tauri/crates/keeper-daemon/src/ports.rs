@@ -3,7 +3,9 @@
 //! notes vaults keeper's window reports — `notes` stays the window's (vault
 //! IO, AD-56), so keeperd only names the vaults it holds.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use keeper_core::notes::index::IndexSnapshot;
@@ -20,6 +22,49 @@ use crate::shell::ShellLink;
 
 /// How long one request of a domain's transfer waits (the window's).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CACHED_TRANSFERS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TransferKey {
+    base_url: String,
+    token: String,
+    plan_dir: PathBuf,
+    store_origin: Option<String>,
+}
+
+static TRANSFERS: LazyLock<Mutex<HashMap<TransferKey, Arc<StoreTransfer>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_transfer(link: &DomainLink) -> Result<Arc<StoreTransfer>, String> {
+    let plan_dir = link.state_dir.join("plans");
+    let key = TransferKey {
+        base_url: link.base_url.clone(),
+        token: link.token.clone(),
+        plan_dir: plan_dir.clone(),
+        store_origin: link.store.get().map(|origin| origin.as_str().to_owned()),
+    };
+    let mut cache = TRANSFERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = cache.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
+    let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    let store = Arc::new(
+        StoreTransfer::new(
+            Arc::new(grants),
+            &link.base_url,
+            link.store.clone(),
+            TransferConfig::contract(plan_dir),
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    cache.retain(|k, _| k.base_url != key.base_url);
+    if cache.len() >= MAX_CACHED_TRANSFERS {
+        cache.clear();
+    }
+    cache.insert(key, Arc::clone(&store));
+    Ok(store)
+}
 
 /// `keeperd`'s ports.
 pub struct DaemonPorts {
@@ -128,16 +173,7 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         });
     };
     let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {
-        let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
-            .map_err(|error| error.to_string())?;
-        let store = StoreTransfer::new(
-            Arc::new(grants),
-            &link.base_url,
-            link.store.clone(),
-            TransferConfig::contract(link.state_dir.join("plans")),
-        )
-        .map_err(|error| error.to_string())?;
-        Some(Arc::new(store))
+        Some(cached_transfer(&link)?)
     } else {
         None
     };
@@ -208,5 +244,66 @@ impl NotesVaults for WindowVaults {
     }
     fn rename(&self, _: &str, _: &str, _: &str) -> Result<(), VaultError> {
         Err(windows())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use keeper_hq_client::DomainLink;
+    use keeper_ports::{Opener as _, ReplicaSpec, Source, StoreOrigin, StoreSlot};
+    use keeper_testkit::FakeOpener;
+
+    use super::cached_transfer;
+
+    fn sample_link(dir: &Path, domain: &str, token: &str, store: StoreSlot) -> DomainLink {
+        let replica = FakeOpener::default()
+            .open(ReplicaSpec {
+                database: domain.to_owned(),
+                path: dir.join(format!("{domain}.sqlite")),
+                client_id: Some("c1".to_owned()),
+                link: None,
+                units: Vec::new(),
+                watch_presence: None,
+            })
+            .expect("fake replica");
+        DomainLink {
+            source: Source {
+                database: domain.to_owned(),
+                replica,
+                actor: "ana".to_owned(),
+                client: "c1".to_owned(),
+            },
+            server: "https://hq.example.org".to_owned(),
+            base_url: format!("https://hq.example.org/{domain}"),
+            token: token.to_owned(),
+            store,
+            state_dir: dir.join(format!("{domain}.files")),
+            graph_state: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn cached_transfer_reuses_per_domain_and_invalidates_on_token_or_store_change() {
+        let dir = tempfile::tempdir().expect("dir");
+        let slot = StoreSlot::default();
+        let alpha = sample_link(dir.path(), "alpha", "tok-1", slot.clone());
+        let first = cached_transfer(&alpha).expect("first");
+        let second = cached_transfer(&alpha).expect("second");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let beta = sample_link(dir.path(), "beta", "tok-1", StoreSlot::default());
+        let beta_t = cached_transfer(&beta).expect("beta");
+        assert!(!Arc::ptr_eq(&first, &beta_t));
+
+        slot.set(StoreOrigin::parse("https://s3.example.org"));
+        let with_store = cached_transfer(&alpha).expect("with store");
+        assert!(!Arc::ptr_eq(&first, &with_store));
+
+        let rotated = sample_link(dir.path(), "alpha", "tok-2", slot);
+        let after_rotate = cached_transfer(&rotated).expect("rotated");
+        assert!(!Arc::ptr_eq(&with_store, &after_rotate));
     }
 }

@@ -13,8 +13,9 @@
 //! - `grants`: the server half over HTTP (`syncular/README.md` § *Objects
 //!   in parts*).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use keeper_ports::transfer::{
@@ -96,6 +97,38 @@ impl TransferConfig {
     }
 }
 
+const MAX_CACHED_AGENTS: usize = 16;
+
+static SHARED_AGENTS: LazyLock<Mutex<HashMap<Duration, ureq::Agent>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn make_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(timeout))
+        .timeout_recv_response(Some(timeout))
+        .timeout_per_read(Some(timeout))
+        .timeout_per_write(Some(timeout))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .new_agent()
+}
+
+/// Shared connection-pooling HTTP agent keyed by per-request `timeout`, so
+/// repeated grants and range transfers reuse warm TCP+TLS sockets without
+/// cross-request redirects or status-as-error mangling.
+pub(crate) fn shared_agent(timeout: Duration) -> ureq::Agent {
+    let mut cache = SHARED_AGENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(agent) = cache.get(&timeout) {
+        return agent.clone();
+    }
+    let agent = make_agent(timeout);
+    if cache.len() < MAX_CACHED_AGENTS {
+        cache.insert(timeout, agent.clone());
+    }
+    agent
+}
+
 /// [`FileTransfer`] over a database's grants and its announced store.
 pub struct StoreTransfer {
     pub(crate) grants: Arc<dyn TransferGrants>,
@@ -117,15 +150,7 @@ impl StoreTransfer {
         let server = url::Url::parse(base_url)
             .map_err(|error| ReplicaError::Client(format!("the server's address: {error}")))?
             .origin();
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(config.request_timeout))
-            .timeout_recv_response(Some(config.request_timeout))
-            .timeout_per_read(Some(config.request_timeout))
-            .timeout_per_write(Some(config.request_timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build()
-            .new_agent();
+        let agent = shared_agent(config.request_timeout);
         Ok(StoreTransfer {
             grants,
             server,
@@ -305,5 +330,84 @@ impl ScopedFileTransfer for StoreTransfer {
         self.grants
             .grant_download(content_id, Some(reference))
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// Two separately constructed `HttpGrants` + `StoreTransfer` instances with
+    /// the same timeout share the warm keep-alive socket pool instead of
+    /// performing a fresh TCP handshake per request.
+    #[test]
+    fn shared_agent_reuses_keep_alive_connection_across_instances() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accepts);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("one connection");
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            for n in 1..=2 {
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    let read = reader.read_line(&mut line).expect("header line");
+                    assert!(read > 0, "request {n} arrived on reused socket");
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().expect("content-length");
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    reader.read_exact(&mut body).expect("body");
+                }
+                let payload =
+                    format!("{{\"url\":\"http://{addr}/blob/{n}\",\"expiresAtMs\":1700000000000}}");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .expect("response");
+                stream.flush().expect("flush");
+            }
+        });
+
+        let base = format!("http://{addr}/tgdrive");
+        let timeout = Duration::from_millis(4_321);
+        let dir = tempfile::tempdir().expect("dir");
+        for n in 1..=2 {
+            let grants = Arc::new(HttpGrants::new(&base, "tok", timeout).expect("grants"));
+            let mut cfg = TransferConfig::contract(dir.path().join("plans"));
+            cfg.request_timeout = timeout;
+            let transfer =
+                StoreTransfer::new(grants, &base, StoreSlot::default(), cfg).expect("transfer");
+            let signed = transfer
+                .grant_download(
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    DownloadReference::Entry { entry_id: "e1" },
+                )
+                .expect("grant");
+            assert_eq!(signed.url, format!("http://{addr}/blob/{n}"));
+        }
+
+        server.join().expect("server");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
     }
 }

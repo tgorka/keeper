@@ -254,15 +254,7 @@ pub fn connections_body(
 }
 
 fn build_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(timeout))
-        .timeout_recv_response(Some(timeout))
-        .timeout_per_read(Some(timeout))
-        .timeout_per_write(Some(timeout))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .new_agent()
+    super::shared_agent(timeout)
 }
 
 fn normalize_http_base(raw: &str, label: &str) -> Result<String, ReplicaError> {
