@@ -1897,7 +1897,12 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                                     let expected_drive = validated.expected_drive.clone();
                                     let d_check = Arc::clone(&ctx.domain);
                                     let shutdown_check = ctx.shutdown.clone();
-                                    let batch = tokio::task::spawn_blocking(move || {
+                                    // What the lease answers while the proposals
+                                    // are made: a lost or cancelled job stops them.
+                                    let halt = Arc::new(Mutex::new(None::<StopReason>));
+                                    let halt_check = Arc::clone(&halt);
+                                    let mut lost = false;
+                                    let mut making = tokio::task::spawn_blocking(move || {
                                         proposer.apply_suggestions(
                                             &jid,
                                             expected_drive.as_deref(),
@@ -1905,6 +1910,11 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                                             || {
                                                 if *shutdown_check.borrow() {
                                                     return Some(StopReason::Shutdown);
+                                                }
+                                                if let Some(stop) =
+                                                    halt_check.lock().ok().and_then(|h| h.clone())
+                                                {
+                                                    return Some(stop);
                                                 }
                                                 d_check.source.replica.sync_now();
                                                 let cancelled = d_check
@@ -1920,9 +1930,38 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                                                 cancelled.then_some(StopReason::Cancelled)
                                             },
                                         )
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| ProposalBatchOutcome {
+                                    });
+                                    let made = loop {
+                                        tokio::select! {
+                                            made = &mut making => break made,
+                                            () = tokio::time::sleep(ctx.config.renew_interval) => {}
+                                        }
+                                        let stop =
+                                            match renew_attempt(&ctx.domain, &job.id, &attempt_id)
+                                                .await
+                                            {
+                                                RenewOutcome::CancelRequested => {
+                                                    StopReason::Cancelled
+                                                }
+                                                RenewOutcome::Lost => {
+                                                    lost = true;
+                                                    StopReason::Shutdown
+                                                }
+                                                RenewOutcome::Ok | RenewOutcome::Transient => {
+                                                    continue
+                                                }
+                                            };
+                                        if let Ok(mut halt) = halt.lock() {
+                                            *halt = Some(stop);
+                                        }
+                                    };
+                                    if lost {
+                                        // Another runner holds the job; the ids are the
+                                        // same there, so it finds what was made here.
+                                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                        return;
+                                    }
+                                    let batch = made.unwrap_or_else(|_| ProposalBatchOutcome {
                                         stop: Some(StopReason::FailedHalfWay(
                                             "proposer task failed".to_owned(),
                                         )),

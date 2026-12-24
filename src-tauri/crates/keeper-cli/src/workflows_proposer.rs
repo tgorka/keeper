@@ -1623,7 +1623,7 @@ fn classify_files_rejection(code: &str) -> FilesReceiptOutcome {
     if is_grant_refusal_code(code) {
         return FilesReceiptOutcome::GrantRefused(code.to_owned());
     }
-    if code == "invalid_change" {
+    if may_be_made_already(code) {
         return FilesReceiptOutcome::InvalidChange;
     }
     FilesReceiptOutcome::ItemRefused
@@ -1639,7 +1639,7 @@ fn classify_graph_code(code: &str) -> GraphOutcomeResult {
         GraphOutcomeResult::StaleContext
     } else if is_grant_refusal_code(code) {
         GraphOutcomeResult::GrantRefused(code.to_owned())
-    } else if code == "invalid_change" {
+    } else if may_be_made_already(code) {
         GraphOutcomeResult::InvalidChange
     } else {
         GraphOutcomeResult::ItemRefused
@@ -1661,8 +1661,8 @@ fn classify_graph_outcome(outcome: &GraphOutcome) -> GraphOutcomeResult {
         | GraphOutcome::Accepted { .. }
         | GraphOutcome::PendingVisibility { .. }
         | GraphOutcome::Pending { .. }
-        | GraphOutcome::IdempotencyMismatch
         | GraphOutcome::Unsupported => GraphOutcomeResult::ItemRefused,
+        GraphOutcome::IdempotencyMismatch => GraphOutcomeResult::InvalidChange,
     }
 }
 
@@ -1678,7 +1678,7 @@ fn classify_transport_error(error: &ReplicaError) -> TransportKind {
                 TransportKind::OpenLimit
             } else if is_grant_refusal_code(code) {
                 TransportKind::GrantRefused(code.clone())
-            } else if code == "invalid_change" {
+            } else if may_be_made_already(code) {
                 TransportKind::InvalidChange
             } else {
                 TransportKind::ItemRefused
@@ -1692,6 +1692,12 @@ fn classify_transport_error(error: &ReplicaError) -> TransportKind {
             retryable: true, ..
         } => TransportKind::Transient(sanitize_single_line(&error.to_string(), 160, "offline")),
     }
+}
+
+/// Refusals a proposal already made under the same ids also gets: the id is
+/// taken, or the request was asked before from another run's context.
+fn may_be_made_already(code: &str) -> bool {
+    matches!(code, "invalid_change" | "idempotency_mismatch")
 }
 
 fn is_grant_refusal_code(code: &str) -> bool {
@@ -2067,6 +2073,22 @@ mod tests {
     use super::*;
 
     const VALID_ENTRY: &str = "01J00000000000000000000001";
+
+    #[test]
+    fn a_request_asked_before_is_looked_up_rather_than_dropped() {
+        assert!(matches!(
+            classify_graph_outcome(&GraphOutcome::IdempotencyMismatch),
+            GraphOutcomeResult::InvalidChange
+        ));
+        assert!(matches!(
+            classify_graph_code("idempotency_mismatch"),
+            GraphOutcomeResult::InvalidChange
+        ));
+        assert!(matches!(
+            classify_files_rejection("idempotency_mismatch"),
+            FilesReceiptOutcome::InvalidChange
+        ));
+    }
 
     #[test]
     fn deterministic_ulids_are_valid_and_distinct_by_purpose_job_entry_kind() {

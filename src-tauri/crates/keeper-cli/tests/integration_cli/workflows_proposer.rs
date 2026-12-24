@@ -2362,6 +2362,55 @@ fn takeover_by_second_runner_makes_no_duplicate_proposal() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 5b: Proposals that take longer than the lease keep the job's one attempt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slow_proposals_renew_the_lease_and_finish_in_one_attempt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hq = ProposerHq::new("personal", false, 50);
+    // Every proposal after the first takes 4 s: three of them outlast 10 s.
+    let marker = tmp.path().join("first_done");
+    hq.state.lock().unwrap().crash_hook = Some((marker, Duration::from_secs(4)));
+    let suggestion = |entry: &str| {
+        json!({
+            "domain": DOMAIN_ALPHA,
+            "drive": "alpha",
+            "entry_id": entry,
+            "revision": "1",
+            "folder": "archive/2026",
+            "tags": ["invoices"],
+            "reason": "Invoice belongs in archive."
+        })
+    };
+    let t3 = FakeT3::new(
+        tmp.path(),
+        json!({
+            "state": "completed",
+            "links": [],
+            "proposals": [],
+            "summary": "Triaged inbox.",
+            "suggestions": [suggestion(NOTE_A), suggestion(NOTE_B)]
+        }),
+    );
+
+    let cfg = write_config(tmp.path(), &hq, &t3, true, false, 10_000);
+    let state = tmp.path().join("state");
+    hq.submit_workflow(
+        "01J00B00000000000000000006",
+        json!({ "workflow": "inbox-triage", "version": "1", "input": { "drive": "alpha" } }),
+    );
+    let (code, _, stderr) = RunnerGuard::spawn(&cfg, &state, &[], true).wait_output();
+    assert_eq!(code, 0, "stderr={stderr}");
+
+    let job = hq.job("01J00B00000000000000000006");
+    assert_eq!(job.state, JobState::Succeeded, "stderr={stderr}");
+    assert_eq!(job.attempt, 1);
+    let result = job.result.unwrap();
+    assert_eq!(result["proposals"].as_array().unwrap().len(), 4, "{result}");
+}
+
+// ---------------------------------------------------------------------------
 // Test 6: Later job does not duplicate open OR refused proposals at same rev;
 //         a newer file revision IS proposed again
 // ---------------------------------------------------------------------------
