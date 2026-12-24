@@ -11,10 +11,14 @@
 //! already, so no byte travels. It is asked for once and never waits in the
 //! queue: whoever restores looks at the list, and a restore sent later would
 //! come over what they did not see.
+//!
+//! A version whose content was removed (D-97) keeps its row, for the history does.
+//! That it went, and when, is asked beside it ([`Files::removed_of`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use keeper_files_api::refusal::Refusal;
 use keeper_files_api::rows::{
     ApprovalBasis, Entry, Event, Kind, Op, Operation, OriginClass, Outcome,
 };
@@ -25,6 +29,8 @@ use serde_json::{json, Value};
 
 use crate::command::{refusal, Delivered};
 use crate::editor::Unmarked;
+#[cfg(feature = "module")]
+use crate::outside::Side;
 use crate::queue::{Pending, PendingOp};
 use crate::tree::Listed;
 use crate::{Fetched, Files, FilesError, Target};
@@ -61,6 +67,9 @@ pub enum Restored {
     /// This device has bytes of the file that the server has not: nothing was
     /// written, and they go first.
     Unsent,
+    /// The version's content was removed, and when: nothing was written, and
+    /// nothing brings it back.
+    Removed { at_ms: i64 },
 }
 
 /// A version as the history tells it, before anybody is named.
@@ -75,6 +84,7 @@ struct Stood {
     change: VersionChange,
     size: Option<u64>,
     content_id: String,
+    removed_at_ms: Option<i64>,
     names: Vec<VersionName>,
 }
 
@@ -160,6 +170,7 @@ fn stood(event: &Event, op: &Op, content_id: &str, again: bool) -> Stood {
             .and_then(|value| value.get("size"))
             .and_then(Value::as_u64),
         content_id: content_id.to_owned(),
+        removed_at_ms: None,
         names: Vec::new(),
     }
 }
@@ -189,6 +200,7 @@ impl Names<'_> {
             change: stood.change,
             size: stood.size,
             content_id: stood.content_id.clone(),
+            removed_at_ms: stood.removed_at_ms,
             names: stood.names.clone(),
         }
     }
@@ -239,6 +251,27 @@ impl Files {
     fn named_past(&self, entry_id: &str) -> Result<Past, FilesError> {
         let mut past = self.past(entry_id)?;
         past.name(self.names_given(entry_id)?);
+        Ok(past)
+    }
+
+    /// [`Files::named_past`], each version whose content was removed with when.
+    /// The list stands where that cannot be asked: such a version then says so
+    /// once somebody wants it.
+    fn told_past(&self, entry_id: &str) -> Result<Past, FilesError> {
+        let mut past = self.named_past(entry_id)?;
+        // Only what another content replaced can be gone.
+        if past.versions.len() > 1 {
+            match self.removed_of(entry_id) {
+                Ok(removed) => {
+                    for version in &mut past.versions {
+                        version.removed_at_ms = removed.get(&version.revision).copied();
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "files: which versions were removed is not known");
+                }
+            }
+        }
         Ok(past)
     }
 
@@ -313,7 +346,7 @@ impl Files {
         named: bool,
     ) -> Result<VersionsPage, FilesError> {
         let entry = self.file_at(target)?;
-        let past = self.named_past(&entry.id)?;
+        let past = self.told_past(&entry.id)?;
         let end = match before {
             None => past.versions.len(),
             Some(before) => past
@@ -355,7 +388,7 @@ impl Files {
         revisions: [&str; 2],
     ) -> Result<(Entry, [FileVersion; 2]), FilesError> {
         let entry = self.file_at(target)?;
-        let past = self.named_past(&entry.id)?;
+        let past = self.told_past(&entry.id)?;
         let mut names = self.names();
         let mut one = |revision: &str| {
             let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
@@ -363,6 +396,33 @@ impl Files {
         };
         let both = [one(revisions[0])?, one(revisions[1])?];
         Ok((entry, both))
+    }
+
+    /// The version that stood at `revision` of the file `target` names, and the
+    /// file, also of one that was removed ([`Files::file_ever`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Files::versions_at`].
+    #[cfg(feature = "module")]
+    pub(crate) fn version_at(&self, target: &Target, revision: &str) -> Result<Side, FilesError> {
+        let entry = self.file_ever(target)?;
+        let past = self.past(&entry.id)?;
+        let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
+        let version = self.names().shown(stood);
+        Ok((entry, version))
+    }
+
+    /// Every version of the file `entry`, the newest first.
+    pub(crate) fn versions_of(&self, entry: &Entry) -> Result<Vec<FileVersion>, FilesError> {
+        let past = self.past(&entry.id)?;
+        let mut names = self.names();
+        Ok(past
+            .versions
+            .iter()
+            .rev()
+            .map(|one| names.shown(one))
+            .collect())
     }
 
     /// The bytes the file `target` names held at `revision`, in the cache:
@@ -380,7 +440,7 @@ impl Files {
         revision: Option<&str>,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<(Fetched, Option<FileVersion>), FilesError> {
-        let entry = self.file_at(target)?;
+        let entry = self.file_ever(target)?;
         let Some(revision) = revision.filter(|asked| *asked != entry.revision) else {
             return self.get(target, progress).map(|fetched| (fetched, None));
         };
@@ -419,8 +479,8 @@ impl Files {
     ///
     /// As [`Files::versions_at`]; [`FilesError::Marked`] when the mark stays;
     /// [`FilesError::Unanswered`] when it was sent and nobody said what became
-    /// of it, so it may have been done; the server's refusal, `content_absent` for a content that was
-    /// removed since. Nothing is queued in any of them.
+    /// of it, so it may have been done; the server's refusal, `content_absent` for a content that it
+    /// does not hold and did not say it removed. Nothing is queued in any of them.
     pub fn restore(
         &self,
         target: &Target,
@@ -443,6 +503,13 @@ impl Files {
         }
         if self.has_unsent(&entry, &past)? {
             return Ok(Restored::Unsent);
+        }
+        // Before anything of the file is touched: the mark that goes first does not
+        // come back. What goes in this very moment the server refuses by itself.
+        if let Ok(removed) = self.removed_of(&entry.id) {
+            if let Some(at_ms) = removed.get(&wanted.revision) {
+                return Ok(Restored::Removed { at_ms: *at_ms });
+            }
         }
         let size = wanted
             .size
@@ -540,7 +607,11 @@ impl Files {
                 // Somebody was faster by a moment, or the file went.
                 Outcome::Conflict => return Ok(Restored::Changed),
                 Outcome::Rejected | Outcome::Proposed => {
-                    return Err(refusal(receipt.reason.as_deref(), receipt.detail))
+                    let error = refusal(receipt.reason.as_deref(), receipt.detail);
+                    return match removed_by(&error) {
+                        Some(at_ms) => Ok(Restored::Removed { at_ms }),
+                        None => Err(error),
+                    };
                 }
             },
         }
@@ -572,6 +643,15 @@ impl Files {
         }
         Ok(Restored::Restored)
     }
+}
+
+/// When the content went that `error` refuses as removed; `None` for any other.
+fn removed_by(error: &FilesError) -> Option<i64> {
+    let FilesError::Refused { code, detail } = error else {
+        return None;
+    };
+    let (code, detail) = (*code, detail.clone());
+    Refusal { code, detail }.removed_at_ms()
 }
 
 fn no_version(revision: &str) -> FilesError {

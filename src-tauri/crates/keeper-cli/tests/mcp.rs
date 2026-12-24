@@ -929,12 +929,21 @@ async fn ac5_app_composition_caps_the_door_at_propose() {
         "graph.discard",
         "graph.acknowledge",
         "graph.reverse",
+        "files.start_removal",
     ] {
         assert!(catalogue.iter().all(|l| l["id"] != id), "{id} is listed");
         let described = door
             .call("describe_operation", json!({"operation": id}))
             .await;
         assert!(is_error(&described) && text(&described).starts_with("NOT_FOUND"));
+        let target = json!({"server": "local", "domain": "a"});
+        let called = door
+            .call(
+                "call_operation",
+                json!({"operation": id, "arguments": {"target": target}}),
+            )
+            .await;
+        assert!(is_error(&called) && text(&called).starts_with("NOT_FOUND"));
     }
     let sync = door
         .call(
@@ -1030,6 +1039,42 @@ async fn ac5_the_door_relays_and_offers_no_stream() {
         doors.iter().all(|d| *d == RtDoor::Mcp),
         "every call with door mcp: {doors:?}"
     );
+    door.close().await;
+}
+
+/// graph-modules E06 S6 (E06-REQ-19, *Not for programs*): over MCP the export of a
+/// collection is an operation nobody has: called, described or searched for, and
+/// its folder stays empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_exports_a_collection() {
+    let serve = Serve::start("refuse");
+    let out = private_dir();
+    let door = McpDoor::start_with(door_command(serve.path(), None), Mode::Discover).await;
+    let call = |operation: &'static str| {
+        let input = json!({"target": {"server": "local", "domain": "a"},
+            "collection": "01JE0000000000000000000001",
+            "folder": out.path().display().to_string()});
+        door.call(
+            "call_operation",
+            json!({"operation": operation, "arguments": input}),
+        )
+    };
+    let (unknown, refused) = (call("graph.nope").await, call("graph.export").await);
+    assert!(is_error(&refused) && text(&refused).starts_with("NOT_FOUND: "));
+    assert_eq!(text(&refused), text(&unknown));
+    let describe =
+        |operation: &'static str| door.call("describe_operation", json!({"operation": operation}));
+    let (unknown, described) = (describe("graph.nope").await, describe("graph.export").await);
+    assert_eq!(text(&described), text(&unknown));
+    let found = structured(
+        &door
+            .call("search_operations", json!({"query": "export"}))
+            .await,
+    );
+    assert!(search_lines(&found)
+        .iter()
+        .all(|line| line["id"] != "graph.export"));
+    assert_eq!(std::fs::read_dir(out.path()).expect("list").count(), 0);
     door.close().await;
 }
 

@@ -1130,6 +1130,7 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
         .collect();
     assert!(walled.contains(&"wire.settings_set"));
     assert!(walled.contains(&"graph.decide"));
+    assert!(walled.contains(&"graph.export"));
     let check = |answers: Vec<(String, WireError)>| {
         for (id, error) in answers {
             assert_eq!(error, unknown, "{id}");
@@ -1179,6 +1180,26 @@ async fn the_wall_holds_and_no_wire_frame_reaches_the_shell_as_local() {
     assert!(frames.iter().any(|f| f["door"] == "mcp"));
     assert!(frames.iter().any(|f| f["door"] == "web"));
     double.hang_up().await;
+    drop(headless.stop().await);
+}
+
+/// graph-modules E06 S6 (D-96): the person at keeper's own window has the export
+/// of a collection, which every door calls an unknown operation: what it is told
+/// is of the domain it asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keepers_window_has_the_export_no_door_has() {
+    let (dir, headless) = start(&[("wire.enabled", "1"), ("wire.domains", &listed())]);
+    let input = json!({"target": {"server": "https://none.example", "domain": "none"},
+        "collection": "01JE0000000000000000000001", "folder": "/none"});
+    let at_the_window = headless.local().call("graph.export", input.clone()).await;
+    assert_eq!(at_the_window.unwrap_err().reason, "unknown_domain");
+    let wire = client(dir.path()).await;
+    for d in [Door::Cli, Door::Mcp] {
+        let refused = wire.call("graph.export", input.clone(), door(d)).await;
+        let nobodys = wire.call("graph.nope", input.clone(), door(d)).await;
+        assert_eq!(refused, nobodys, "{d:?}");
+        assert_eq!(refused.unwrap_err().code, Code::NotFound);
+    }
     drop(headless.stop().await);
 }
 

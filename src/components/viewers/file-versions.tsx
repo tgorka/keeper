@@ -2,7 +2,8 @@
  * A file's versions (graph-modules E09 S1): one list for a file on the map, a file in the Files view
  * and a note of a drive. Rust says what a version is and whose (`files.versions`), which lines differ
  * between two (`files.compare`), and what became of one put back (`files.restore`); this draws it. A name
- * somebody gave a version stands beside its time (S3, D-90), and is given there (`version-name.tsx`).
+ * somebody gave a version stands beside its time (S3, D-90), and is given there (`version-name.tsx`). The
+ * row of a version whose content the server removed (S5, D-97) says so and when, and does nothing.
  *
  * It stands beside the file, never over it: the host draws {@link FileVersions} and, after it, the file,
  * and takes the file out of sight only while an older version or a comparison is shown in its place
@@ -29,6 +30,7 @@ import type {
   CompareAnswer,
   ComparedLine,
   FileVersion,
+  OutsideText,
   TextComparison,
   TextEnds,
 } from "@/lib/core/gen/operations";
@@ -36,6 +38,7 @@ import { logFailure } from "@/lib/failure";
 import { formatFileSize } from "@/lib/file-size";
 import { cn } from "@/lib/utils";
 import type { ViewerFile } from "@/lib/viewers";
+import { type ComparedWords, SIDE_WORDS } from "./compared-words";
 import { VersionBody } from "./version-body";
 import { type NameEntry, otherNames, stillNamed, VersionNames } from "./version-name";
 
@@ -47,6 +50,7 @@ export const VERSIONS_LABEL = "Versions";
 export const VERSIONS_CLOSE_LABEL = "Close versions";
 export const VERSIONS_MORE_LABEL = "Older versions";
 export const VERSION_NOW_LABEL = "Now";
+export const VERSIONS_OUTSIDE_LABEL = "From outside";
 export const VERSION_BACK_LABEL = "Back to the file";
 export const VERSION_COMPARE_NOW_LABEL = "Compare with now";
 export const VERSION_RESTORE_LABEL = "Restore this version";
@@ -71,6 +75,11 @@ export const RESTORE_UNANSWERED =
   "The server did not answer, so keeper cannot say whether this version was restored. The list says so once it does.";
 export const RESTORE_GONE_SENTENCE =
   "The server no longer holds the content of this version, so it cannot be restored.";
+/** The version's content went before somebody wanted it, and that nothing brings it back is the end of it. */
+export const removedSentence = (atMs: number | null | undefined): string =>
+  `The content of this version was removed${
+    atMs == null ? "" : ` on ${removedDay(atMs)}`
+  }, so it cannot be restored. Nothing brings it back in keeper.`;
 export const RESTORE_FORBIDDEN_SENTENCE = "You may not change this file, so nothing was restored.";
 export const COMPARE_UNREACHABLE =
   "The server cannot be reached, so these versions cannot be compared.";
@@ -133,6 +142,13 @@ export function versionTime(version: FileVersion): string {
     timeStyle: "short",
   });
 }
+
+const removedDay = (atMs: number): string =>
+  new Date(atMs).toLocaleDateString(undefined, { dateStyle: "medium" });
+
+/** What the row of a removed version says; `null` while its content is there. */
+export const versionRemoved = ({ removed_at_ms: at }: FileVersion): string | null =>
+  at == null ? null : `Content removed on ${removedDay(at)}`;
 
 /** The names a version was given, as one text; `null` without any. */
 export const versionNames = ({ names }: FileVersion): string | null =>
@@ -218,6 +234,8 @@ const entryOf = (entry: unknown): string =>
 interface Listed {
   entryId: string;
   versions: FileVersion[];
+  /** The texts from outside that stand or stood beside the file (D-95). */
+  outside: readonly OutsideText[];
   next: string | null;
   newest: string | null;
   canName: boolean;
@@ -226,7 +244,8 @@ interface Listed {
 type Shown =
   | { kind: "file" }
   | { kind: "version"; revision: string }
-  | { kind: "compared"; answer: CompareAnswer }
+  | { kind: "outside"; text: OutsideText }
+  | { kind: "compared"; answer: CompareAnswer; words?: ComparedWords }
   | { kind: "comparing" }
   | { kind: "not-compared"; sentence: string };
 
@@ -299,6 +318,7 @@ export function FileVersions({
         return {
           entryId: entryOf(came.entry),
           versions: older === null ? came.versions : [...older.versions, ...came.versions],
+          outside: older === null ? (came.outside ?? []) : older.outside,
           next: came.next ?? null,
           // A restore is asked over the newest version somebody saw here, and an older page may know
           // of one that came since.
@@ -352,6 +372,8 @@ export function FileVersions({
     (first !== null && first.revision === revision && revision === listed?.newest ? first : null);
   const versionShown = shown.kind === "version" ? known(shown.revision) : null;
   const newest = known(listed?.newest ?? null);
+  /** Two of them have a content to compare. */
+  const comparable = (listed?.versions.filter((one) => one.removed_at_ms == null).length ?? 0) > 1;
 
   // Before the next frame is drawn, or it would hold both, or neither.
   const showing = shown.kind === "version" ? versionShown !== null : shown.kind !== "file";
@@ -363,6 +385,13 @@ export function FileVersions({
   const compare = async (pair: readonly string[]): Promise<void> => {
     // A revision is a number that only grows, so the older of the two has the lower one.
     const [to, from] = [...pair].sort((a, b) => Number(b) - Number(a));
+    await compared({ from, to });
+  };
+
+  const compared = async (
+    pair: { from: string; to: string; to_entry?: string },
+    words?: ComparedWords,
+  ): Promise<void> => {
     show({ kind: "comparing" });
     const mine = comparing.current;
     try {
@@ -371,10 +400,9 @@ export function FileVersions({
       const answer = await client.call("files.compare", {
         target,
         ...fileRef.current.at,
-        from,
-        to,
+        ...pair,
       });
-      if (comparing.current === mine) setShown({ kind: "compared", answer });
+      if (comparing.current === mine) setShown({ kind: "compared", answer, words });
     } catch (error: unknown) {
       if (comparing.current !== mine) return;
       log(error);
@@ -418,7 +446,7 @@ export function FileVersions({
     try {
       const client = coreClient();
       const target = await targetOf(client, fileRef.current);
-      const { outcome } = await client.call("files.restore", {
+      const { outcome, removed_at_ms: removedAt } = await client.call("files.restore", {
         target,
         ...fileRef.current.at,
         revision: version.revision,
@@ -431,7 +459,9 @@ export function FileVersions({
             ? RESTORE_CHANGED_SENTENCE
             : outcome === "unsent"
               ? RESTORE_UNSENT_SENTENCE
-              : RESTORE_SAME_SENTENCE;
+              : outcome === "removed"
+                ? removedSentence(removedAt)
+                : RESTORE_SAME_SENTENCE;
       if (!here()) return;
       if (outcome === "restored" || outcome === "changed") onAnother?.(outcome === "restored");
     } catch (error: unknown) {
@@ -581,7 +611,7 @@ export function FileVersions({
             {named && listed.versions.length === 0 && (
               <p className="px-3 pt-2 text-meta text-muted-foreground">{VERSIONS_NONE_NAMED}</p>
             )}
-            {listed.versions.length > 1 && (
+            {comparable && (
               <p className="px-3 pt-2 text-meta text-muted-foreground">
                 Press one to read it, tick two to compare them.
               </p>
@@ -598,7 +628,7 @@ export function FileVersions({
                       : versionShown.revision === version.revision
                   }
                   ticked={ticked.includes(version.revision)}
-                  tickable={listed.versions.length > 1}
+                  tickable={comparable}
                   onPick={() => pick(version.revision)}
                   onTick={(on) => tick(version.revision, on)}
                   onName={
@@ -622,6 +652,16 @@ export function FileVersions({
                 />
               ))}
             </ol>
+            {listed.outside.length > 0 && (
+              <OutsideTexts
+                texts={listed.outside}
+                shown={shown.kind === "outside" ? shown.text : null}
+                onPick={(text) => {
+                  setTicked([]);
+                  show({ kind: "outside", text });
+                }}
+              />
+            )}
             {listed.next !== null && (
               <div className="px-3 pb-3">
                 <Button
@@ -689,19 +729,57 @@ export function FileVersions({
           />
         </Stand>
       )}
-      {shown.kind !== "file" && shown.kind !== "version" && (
+      {shown.kind === "outside" && (
+        <Stand
+          label={`The outside text of ${versionTime(shown.text.version)}`}
+          title={versionTime(shown.text.version)}
+          said="A text from outside, read only"
+          onBack={back}
+          onKeyDown={onKeyDown}
+          acts={
+            newest !== null && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  const { entry_id: to_entry, version } = shown.text;
+                  void compared(
+                    { from: newest.revision, to: version.revision, to_entry },
+                    SIDE_WORDS,
+                  );
+                  sectionRef.current?.focus();
+                }}
+              >
+                {VERSION_COMPARE_NOW_LABEL}
+              </Button>
+            )
+          }
+        >
+          <VersionBody
+            key={shown.text.version.content_id}
+            domain={file.domain}
+            entryId={shown.text.entry_id}
+            name={file.name}
+            kind={file.kind}
+            version={shown.text.version}
+          />
+        </Stand>
+      )}
+      {shown.kind !== "file" && shown.kind !== "version" && shown.kind !== "outside" && (
         <Stand
           label="Two versions compared"
           title={
             shown.kind === "compared"
-              ? `${versionCalled(shown.answer.from)} → ${versionCalled(shown.answer.to)}`
+              ? (shown.words?.title ??
+                `${versionCalled(shown.answer.from)} → ${versionCalled(shown.answer.to)}`)
               : "Two versions"
           }
           onBack={back}
           onKeyDown={onKeyDown}
         >
           {shown.kind === "compared" ? (
-            <Compared answer={shown.answer} />
+            <Compared answer={shown.answer} words={shown.words} />
           ) : shown.kind === "comparing" ? (
             <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
               Bringing both versions to this device…
@@ -718,8 +796,54 @@ export function FileVersions({
 }
 
 /**
- * One version: a name a person gave it stands beside its time, and its button gives one. Room for what it
- * may have to say later: that its content was removed takes the place of the second line.
+ * What a connection's runner put beside the file while it was changed on two sides: the text that is there
+ * now, and those that stood there and that the file itself never held byte for byte (D-95). Which of them a
+ * person chose is not told: a chosen one may come into the file with lines of the person's own.
+ */
+function OutsideTexts({
+  texts,
+  shown,
+  onPick,
+}: {
+  texts: readonly OutsideText[];
+  shown: OutsideText | null;
+  onPick(text: OutsideText): void;
+}) {
+  const heading = useId();
+  return (
+    <section aria-labelledby={heading} className="border-t pt-2 pb-1">
+      <h3 id={heading} className="px-3 text-meta text-muted-foreground">
+        {VERSIONS_OUTSIDE_LABEL}
+      </h3>
+      <ol className="flex flex-col py-1">
+        {texts.map((text) => (
+          <li
+            key={`${text.entry_id}/${text.version.revision}`}
+            className={cn("px-3", text === shown && "bg-accent")}
+          >
+            <button
+              type="button"
+              aria-current={text === shown}
+              className="w-full rounded-sm py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => onPick(text)}
+            >
+              <span className="block text-xs tabular-nums">{versionTime(text.version)}</span>
+              <span className="block text-meta break-words text-muted-foreground">
+                {text.now ? "Beside the file now" : "Stood beside the file"} ·{" "}
+                {versionSize(text.version)}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+/**
+ * One version: a name a person gave it stands beside its time, and its button gives one. One whose content
+ * was removed keeps who made it, when and how large it was, and has nothing to press: there is nothing to
+ * read, to compare or to restore, and a name would keep nothing.
  */
 function VersionRow({
   version,
@@ -746,6 +870,29 @@ function VersionRow({
 }) {
   const time = versionTime(version);
   const names = versionNames(version);
+  const removed = versionRemoved(version);
+  const first = (
+    <span className="flex flex-wrap items-baseline gap-x-2 text-xs">
+      <span className="tabular-nums">{time}</span>
+      {names !== null && <span className="max-w-full font-semibold break-words">{names}</span>}
+      {now && <span className="font-medium text-primary">{VERSION_NOW_LABEL}</span>}
+    </span>
+  );
+  const whose = (
+    <span className="block text-meta break-words text-muted-foreground">
+      {CHANGES[version.change]} · {versionBy(version)} · {versionSize(version)}
+    </span>
+  );
+  if (removed !== null) {
+    return (
+      // In line with the others, whose words stand after a box to tick.
+      <li data-removed="" className={cn("py-1.5 pr-3", tickable ? "pl-10" : "pl-3")}>
+        {first}
+        <span className="block text-meta">{removed}</span>
+        {whose}
+      </li>
+    );
+  }
   return (
     <li className={cn("flex flex-wrap items-start gap-x-3 px-3", current && "bg-accent")}>
       {tickable && (
@@ -762,14 +909,8 @@ function VersionRow({
         className="min-w-0 flex-1 rounded-sm py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onPick}
       >
-        <span className="flex flex-wrap items-baseline gap-x-2 text-xs">
-          <span className="tabular-nums">{time}</span>
-          {names !== null && <span className="max-w-full font-semibold break-words">{names}</span>}
-          {now && <span className="font-medium text-primary">{VERSION_NOW_LABEL}</span>}
-        </span>
-        <span className="block text-meta break-words text-muted-foreground">
-          {CHANGES[version.change]} · {versionBy(version)} · {versionSize(version)}
-        </span>
+        {first}
+        {whose}
       </button>
       {onName !== undefined && (
         <Button
@@ -880,21 +1021,35 @@ function Stand({
   );
 }
 
-function Compared({ answer }: { answer: CompareAnswer }) {
+const VERSION_WORDS: ComparedWords = {
+  counted: comparedSentence,
+  ends: lineEndsSentence,
+  place: ({ from_line: from, to_line: to }) => `From line ${from}, now line ${to}`,
+  spoken: { same: "", added: "Added: ", removed: "Removed: " },
+  names: ["Older", "Newer"],
+};
+
+export function Compared({
+  answer,
+  words = VERSION_WORDS,
+}: {
+  answer: CompareAnswer;
+  words?: ComparedWords;
+}) {
   const { from, to, text, not_compared: why } = answer;
   if (text == null) {
     return (
       <div className="flex flex-col gap-3 p-3">
         <p className="text-sm">{why === "too_large" ? TOO_LARGE_SENTENCE : NOT_TEXT_SENTENCE}</p>
-        <Facts from={from} to={to} />
+        <Facts from={from} to={to} names={words.names} />
       </div>
     );
   }
-  const ends = lineEndsSentence(text);
+  const ends = words.ends(text);
   return (
     <div className="flex flex-col">
       <div className="flex flex-col gap-1 border-b px-3 py-2 text-xs last:border-b-0">
-        <p>{comparedSentence(text)}</p>
+        <p>{words.counted(text)}</p>
         {ends !== null && <p>{ends}</p>}
         {text.cut && <p>More differs than is shown here.</p>}
       </div>
@@ -903,11 +1058,14 @@ function Compared({ answer }: { answer: CompareAnswer }) {
           key={`${part.from_line}-${part.to_line}`}
           className="border-b py-2 font-mono text-xs last:border-b-0"
         >
-          <p className="px-3 pb-1 text-meta text-muted-foreground">
-            From line {part.from_line}, now line {part.to_line}
-          </p>
+          <p className="px-3 pb-1 text-meta text-muted-foreground">{words.place(part)}</p>
           {numbered(part.lines, part.from_line, part.to_line).map(({ line, from, to }) => (
-            <ComparedRow key={`${from ?? ""}/${to ?? ""}`} line={line} at={to ?? from ?? 0} />
+            <ComparedRow
+              key={`${from ?? ""}/${to ?? ""}`}
+              line={line}
+              at={to ?? from ?? 0}
+              spoken={words.spoken[line.change]}
+            />
           ))}
         </div>
       ))}
@@ -926,9 +1084,8 @@ function numbered(compared: readonly ComparedLine[], fromLine: number, toLine: n
 }
 
 const SIGNS = { same: " ", added: "+", removed: "−" } as const;
-const SPOKEN = { same: "", added: "Added: ", removed: "Removed: " } as const;
 
-function ComparedRow({ line, at }: { line: ComparedLine; at: number }) {
+function ComparedRow({ line, at, spoken }: { line: ComparedLine; at: number; spoken: string }) {
   return (
     <div
       data-change={line.change}
@@ -948,14 +1105,22 @@ function ComparedRow({ line, at }: { line: ComparedLine; at: number }) {
         {SIGNS[line.change]}
       </span>
       <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">
-        <span className="sr-only">{SPOKEN[line.change]}</span>
+        <span className="sr-only">{spoken}</span>
         {line.text}
       </span>
     </div>
   );
 }
 
-function Facts({ from, to }: { from: FileVersion; to: FileVersion }) {
+function Facts({
+  from,
+  to,
+  names: [older, newer],
+}: {
+  from: FileVersion;
+  to: FileVersion;
+  names: ComparedWords["names"];
+}) {
   const named = versionNames(from) !== null || versionNames(to) !== null;
   const rows: [string, (version: FileVersion) => string][] = [
     ...(named
@@ -975,10 +1140,10 @@ function Facts({ from, to }: { from: FileVersion; to: FileVersion }) {
               <span className="sr-only">What</span>
             </th>
             <th scope="col" className="py-1.5 pr-2 font-medium">
-              Older
+              {older}
             </th>
             <th scope="col" className="py-1.5 font-medium">
-              Newer
+              {newer}
             </th>
           </tr>
         </thead>

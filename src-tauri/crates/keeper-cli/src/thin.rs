@@ -24,8 +24,10 @@ pub const DECIDE_ELSEWHERE: &str = "a proposal is decided in keeper's Settings, 
 /// The client's sentence for a linked verb the listener does not list, by
 /// the operation's class (XR-4).
 #[must_use]
-pub fn unlisted_sentence(effect: &str) -> &'static str {
+pub fn unlisted_sentence(id: &str, effect: &str) -> &'static str {
     match effect {
+        // The one decision no command line takes, with keeper quit or not (D-97).
+        "decide" if id == "files.start_removal" => keeper_files::module::NOT_BY_A_COMMAND,
         "decide" => DECIDE_ELSEWHERE,
         "secret" => "a secret is handled in keeper itself — never over the socket",
         _ => "the keeper listening here does not offer this operation",
@@ -277,7 +279,7 @@ async fn call(
         }
         Err(error) => {
             let detail = if verb.unlisted && error.code == Code::NotFound {
-                unlisted_sentence(&verb.effect).to_owned()
+                unlisted_sentence(&verb.id, &verb.effect).to_owned()
             } else {
                 error.message.clone()
             };

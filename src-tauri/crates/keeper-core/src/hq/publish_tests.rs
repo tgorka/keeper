@@ -7,12 +7,15 @@ use std::sync::atomic::AtomicBool;
 
 use keeper_accounts_api::discovery::DomainEntry;
 use keeper_accounts_api::DomainKind::{General, Group, Personal};
+use keeper_files_api::retention::{Layer, Scope};
 use keeper_settings::left_out::{
     SearchLeaves as Leaves, SearchLeftOutChange as Change, SearchLeftOutFrom as From,
 };
+use keeper_settings::old_versions::{OldVersionsKeepVm, OldVersionsSettingVm};
 use keeper_settings::publish::{SettingsPublicationState as State, SettingsPublicationVm};
 use keeper_settings_api::home::{CARD_KEY, FEATURES_KEY};
 use keeper_settings_api::search::SEARCH_KEY;
+use keeper_settings_api::versions::VERSIONS_KEY;
 use keeper_testkit::hub::{Hub, HubReplica};
 
 use super::*;
@@ -47,6 +50,18 @@ impl Server {
             .iter()
             .map(|(name, hub)| (*name, rows(hub)))
             .collect()
+    }
+
+    /// `text` as the document `key` of `domain`, written by its operator.
+    fn publish(&self, domain: &str, key: &str, text: &str) {
+        let serde_json::Value::Object(row) = serde_json::json!({
+            "key": key, "dir": domain, "value": serde_json::json!(text).to_string(),
+            "value_blob": null, "revision": 1, "issuer": "admin", "updated_at_ms": 1,
+            "author_actor": "admin", "author_client": "admin",
+        }) else {
+            unreachable!("an object literal")
+        };
+        self.hubs[domain].put("config_values", row);
     }
 
     fn card(&self, domain: &str) -> Option<(String, i64)> {
@@ -380,19 +395,17 @@ async fn a_removed_device_is_told_that_it_was_removed() {
     hq.shutdown().await;
 }
 
-/// E04-REQ-13, Save alone: outside this module and its tests, the two
-/// commands of keeper's own window are the only callers.
-#[test]
-fn nothing_but_the_windows_save_publishes() {
-    fn sources(dir: &std::path::Path, found: &mut Vec<String>, root: &std::path::Path) {
+/// The sources of keeper, its tests aside, that call `call`.
+fn callers(call: &str) -> Vec<String> {
+    fn sources(dir: &std::path::Path, found: &mut Vec<String>, root: &std::path::Path, call: &str) {
         for entry in std::fs::read_dir(dir).expect("reads").flatten() {
             let path = entry.path();
             let name = entry.file_name().into_string().unwrap_or_default();
             if path.is_dir() {
-                sources(&path, found, root);
+                sources(&path, found, root, call);
             } else if name.ends_with(".rs") && !name.contains("tests") {
                 let text = std::fs::read_to_string(&path).expect("reads");
-                if text.contains("publish_settings(") {
+                if text.contains(call) {
                     let path = path.strip_prefix(root).expect("under the crates");
                     found.push(path.display().to_string());
                 }
@@ -406,16 +419,46 @@ fn nothing_but_the_windows_save_publishes() {
     for entry in std::fs::read_dir(crates).expect("reads").flatten() {
         let src = entry.path().join("src");
         if src.is_dir() {
-            sources(&src, &mut found, crates);
+            sources(&src, &mut found, crates, call);
         }
     }
     found.sort();
+    found
+}
+
+/// E04-REQ-13, Save alone: outside this module and its tests, the two
+/// commands of keeper's own window are the only callers.
+#[test]
+fn nothing_but_the_windows_save_publishes() {
     assert_eq!(
-        found,
+        callers("publish_settings("),
         [
             "keeper-core/src/hq/publish.rs",
             "keeper-daemon/src/window/calls.rs",
             "keeper/src/settings_publish_ipc.rs",
+        ]
+    );
+}
+
+/// E09-REQ-14, E09-REQ-22: how long a drive keeps old versions is changed by
+/// keeper's own window alone, and the removal started by the files module's one
+/// operation, which only that window reaches.
+#[test]
+fn nothing_but_the_window_changes_the_setting_or_starts_the_removal() {
+    assert_eq!(
+        callers("old_versions_keep("),
+        [
+            "keeper-core/src/hq/old_versions.rs",
+            "keeper-daemon/src/window/calls.rs",
+            "keeper/src/old_versions_ipc.rs",
+        ]
+    );
+    assert_eq!(
+        callers("start_removal("),
+        [
+            "keeper-files/src/module.rs",
+            "keeper-files/src/module/versions.rs",
+            "keeper-files/src/old_versions.rs",
         ]
     );
 }
@@ -428,14 +471,7 @@ async fn what_the_search_leaves_out_is_each_drive_s_own() {
     let world = World::new();
     let server = Server::of(&["own", "crew", "makidrive"]);
     let general = "version = 1\n[meaning]\nexclude = [\"files/code\"]\n";
-    let serde_json::Value::Object(row) = serde_json::json!({
-        "key": SEARCH_KEY, "dir": "makidrive", "value": serde_json::json!(general).to_string(),
-        "value_blob": null, "revision": 1, "issuer": "admin", "updated_at_ms": 1,
-        "author_actor": "admin", "author_client": "admin",
-    }) else {
-        unreachable!("an object literal")
-    };
-    server.hubs["makidrive"].put("config_values", row);
+    server.publish("makidrive", SEARCH_KEY, general);
     world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
     let hq = device(&world, &server, Some(hers())).await;
 
@@ -514,4 +550,94 @@ async fn what_the_search_leaves_out_is_each_drive_s_own() {
     let general = hq.general_replica().expect("the organisation's");
     let own = &lock(&server.open)["makidrive"];
     assert_eq!(general.state().rows, own.state().rows);
+}
+
+/// E09-REQ-22: every drive of the device is listed with whose setting it goes by;
+/// the owner's change is written to that drive alone, and the organisation's stays.
+#[tokio::test]
+async fn how_long_versions_stay_is_each_drives_own() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    let general = "version = 1\nkeep_days = 90\nscope = \"media\"\n";
+    server.publish("makidrive", VERSIONS_KEY, general);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    let keeps = |vm: &OldVersionsSettingVm| {
+        let days = vm.keeps.map(|keeps| keeps.keep_days);
+        (vm.domain.clone(), vm.layer, days, vm.fixed.is_some())
+    };
+    let listed = |hq: &Hq| {
+        let all = hq.old_versions_setting(None);
+        all.iter().map(keeps).collect::<Vec<_>>()
+    };
+    let (drive, common) = (Some(Layer::Drive), Some(Layer::General));
+    assert_eq!(
+        listed(&hq),
+        [
+            ("own".to_owned(), common, Some(90), false),
+            ("crew".to_owned(), common, Some(90), false),
+            ("makidrive".to_owned(), drive, Some(90), true),
+        ]
+    );
+    let keep = |keep_days| OldVersionsKeepVm {
+        keep_days,
+        scope: Scope::Media,
+    };
+    let vm = hq.old_versions_keep("own", Some(keep(90)), keep(30));
+    assert_eq!(
+        keeps(&vm.expect("a drive")),
+        ("own".to_owned(), drive, Some(30), false)
+    );
+    let vm = hq.old_versions_keep("own", Some(keep(90)), keep(365));
+    let said = vm.expect("a drive").said.expect("a reason");
+    assert!(said.contains("changed elsewhere first"), "{said}");
+    let vm = hq.old_versions_keep("makidrive", Some(keep(90)), keep(0));
+    let vm = vm.expect("a drive");
+    assert!(vm
+        .fixed
+        .is_some_and(|why| why.contains("Only the operator")));
+    assert_eq!(vm.said, None, "said once");
+    assert_eq!(hq.old_versions_keep("elsewhere", None, keep(30)), None);
+    assert_eq!(
+        server.documents(),
+        [("crew", 0), ("makidrive", 1), ("own", 1)]
+    );
+    assert_eq!(
+        listed(&hq)[2],
+        ("makidrive".to_owned(), drive, Some(90), true)
+    );
+    hq.shutdown().await;
+}
+
+/// The organisation may have a default that this device does not hold: that
+/// nobody set anything is not known then, and nothing is written over it.
+#[tokio::test]
+async fn a_default_that_is_not_here_is_not_taken_for_none() {
+    let world = World::new();
+    let server = Server::of(&["own", "crew", "makidrive"]);
+    world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+    let hq = device(&world, &server, Some(hers())).await;
+    // The server lists it, and its copy is not open here.
+    lock(&hq.inner).dbs.retain(|db| db.name != "makidrive");
+    assert!(hq.organisation_beside("own").is_err());
+    let own = hq.old_versions_setting(Some("own")).remove(0);
+    assert_eq!((own.layer, own.keeps, own.known), (None, None, false));
+    let why = own.fixed.expect("a reason");
+    assert!(why.contains("not on this device yet"), "{why}");
+    let keep = OldVersionsKeepVm {
+        keep_days: 90,
+        scope: Scope::Media,
+    };
+    let said = hq.old_versions_keep("own", None, keep).expect("a drive");
+    assert_eq!((said.keeps, said.known), (None, false));
+    assert_eq!(server.documents()[2], ("own", 0));
+
+    // What the drive says itself is known without it.
+    let theirs = "version = 1\nkeep_days = 30\nscope = \"all\"\n";
+    server.publish("own", VERSIONS_KEY, theirs);
+    lock(&server.open)["own"].sync_now();
+    let own = hq.old_versions_setting(Some("own")).remove(0);
+    assert_eq!((own.layer, own.known), (Some(Layer::Drive), true));
+    assert_eq!(own.fixed, None);
+    hq.shutdown().await;
 }

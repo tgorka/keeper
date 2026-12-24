@@ -464,8 +464,8 @@ fn split_key(content: &str) -> Option<(&str, &str)> {
     }
     let bytes = content.as_bytes();
     let key_end = match bytes.first()? {
-        quote @ (b'"' | b'\'') => {
-            let close = content[1..].find(*quote as char)? + 1;
+        b'"' | b'\'' => {
+            let close = closing_quote(content)?;
             let after = content[close + 1..].trim_start_matches(' ');
             if !after.starts_with(':') {
                 return None;
@@ -488,6 +488,24 @@ fn split_key(content: &str) -> Option<(&str, &str)> {
         }
     };
     Some((&content[..key_end], &content[key_end + 1..]))
+}
+
+/// Where the quoted scalar at the start of `text` ends: at its closing quote,
+/// not at one the scalar itself holds (`\"`, `''`).
+fn closing_quote(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices().peekable();
+    let (_, quote) = chars.next()?;
+    while let Some((at, c)) = chars.next() {
+        if quote == '"' && c == '\\' {
+            chars.next();
+        } else if c == quote {
+            if quote == '"' || chars.peek().is_none_or(|(_, next)| *next != quote) {
+                return Some(at);
+            }
+            chars.next();
+        }
+    }
+    None
 }
 
 fn unquote_key(raw: &str) -> Result<String, String> {
@@ -650,7 +668,7 @@ fn flow_item(item: &str, schema: Schema, level: usize) -> Result<Value, String> 
 
 /// A plain scalar resolved as `schema` resolves it: null, a boolean, an
 /// integer, a float, else a string.
-fn plain_scalar(text: &str, schema: Schema) -> Value {
+pub(super) fn plain_scalar(text: &str, schema: Schema) -> Value {
     let text = text.trim();
     match text {
         "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
@@ -702,6 +720,13 @@ mod tests {
         assert_eq!(parsed.get("a"), Some(&s("one two\nthree")));
         assert_eq!(parsed.get("b"), Some(&s("x\ny\n")));
         assert_eq!(parsed.get("c"), Some(&s("z\n\n")));
+    }
+
+    #[test]
+    fn a_quoted_scalar_ends_at_its_own_closing_quote() {
+        let parsed = parse("- \"a\\\": b\"\n- 'it''s: c'\n- \"k\\\"\": v\n").expect("parses");
+        let key = Value::Map(vec![("k\"".to_owned(), s("v"))]);
+        assert_eq!(parsed, Value::List(vec![s("a\": b"), s("it's: c"), key]));
     }
 
     #[test]

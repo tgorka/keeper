@@ -52,6 +52,20 @@ pub fn parse(text: &str) -> Result<Setting, Refusal> {
         .ok_or(refused)
 }
 
+/// The whole document that says `setting`; the folders with days of their own are
+/// no part of it.
+#[must_use]
+pub fn render(setting: &Setting) -> String {
+    let scope = match setting.scope() {
+        Scope::Media => "media",
+        Scope::All => "all",
+    };
+    format!(
+        "version = {VERSION}\nkeep_days = {}\nscope = \"{scope}\"\n",
+        setting.keep_days()
+    )
+}
+
 /// The setting a domain goes by, and the layer it is from: the domain's own
 /// document wins whole over the general domain's, and each of its `connections`
 /// (`<name>` of `connections/<name>.toml` and the text) gives its folder days of

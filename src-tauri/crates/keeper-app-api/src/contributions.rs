@@ -376,6 +376,10 @@ pub const SYNC_VIEW_FILL: &str = "sync.view";
 /// Fill: what this device keeps of each drive.
 pub const SYNC_SETTINGS_FILL: &str = "sync.settings";
 
+/// Fill: a file that was changed here and at the source it is followed from, its
+/// two texts and the choice between them (graph-modules E12 S4, D-95).
+pub const SYNC_OPEN_FILL: &str = "sync.open";
+
 /// Fill: what this device uses now, on a node of `devices`.
 pub const DEVICES_VIEW_FILL: &str = "devices.view";
 
@@ -405,6 +409,21 @@ pub const NOTIFICATIONS_VIEW_FILL: &str = "notifications.view";
 
 /// Fill: the switches of notifications.
 pub const NOTIFICATIONS_SETTINGS_FILL: &str = "notifications.settings";
+
+/// Fill: how long each drive keeps old versions and what may go, on a node of
+/// `versions`, *Old versions* under `settings` (graph-modules E09 S5, D-97); its
+/// component id is its own id, as is that of each of the three after it.
+pub const VERSIONS_VIEW_FILL: &str = "versions.view";
+
+/// Fill: the page of one drive: what may go, by which setting, and its owner's
+/// start of the removal.
+pub const VERSIONS_OPEN_FILL: &str = "versions.open";
+
+/// Fill: the same setting on a node of `media`, whose old versions it is for.
+pub const MEDIA_VIEW_FILL: &str = "media.view";
+
+/// Fill: that setting to be changed there, as among the settings of recordings.
+pub const MEDIA_SETTINGS_FILL: &str = "media.settings";
 
 /// Fill: the address of what a node stands for outside keeper, where nothing
 /// opens it at once (graph-modules E07 S1, D-83). `source` is no module of a
@@ -890,6 +909,8 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 JOBS_VIEW_FILL,
                 NOTIFICATIONS_VIEW_FILL,
                 LOGS_VIEW_FILL,
+                MEDIA_VIEW_FILL,
+                VERSIONS_VIEW_FILL,
             ],
         },
         SlotDecl {
@@ -906,12 +927,19 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 DEVICES_SETTINGS_FILL,
                 NOTIFICATIONS_SETTINGS_FILL,
                 LOGS_SETTINGS_FILL,
+                MEDIA_SETTINGS_FILL,
             ],
         },
         SlotDecl {
             id: NODE_OPEN_SLOT,
             agents: false,
-            order: &[RECORDINGS_OPEN_FILL, LOGS_OPEN_FILL, SOURCE_OPEN_FILL],
+            order: &[
+                RECORDINGS_OPEN_FILL,
+                LOGS_OPEN_FILL,
+                SOURCE_OPEN_FILL,
+                SYNC_OPEN_FILL,
+                VERSIONS_OPEN_FILL,
+            ],
         },
     ],
     fills: &[
@@ -1044,9 +1072,39 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
         SlotFill {
+            id: MEDIA_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: MEDIA_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: MEDIA_SETTINGS_FILL,
+            slot: NODE_SETTINGS_SLOT,
+            component: MEDIA_SETTINGS_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: VERSIONS_VIEW_FILL,
+            slot: NODE_VIEW_SLOT,
+            component: VERSIONS_VIEW_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: VERSIONS_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: VERSIONS_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
             id: SOURCE_OPEN_FILL,
             slot: NODE_OPEN_SLOT,
             component: SOURCE_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
+        SlotFill {
+            id: SYNC_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: SYNC_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
     ],
@@ -1127,9 +1185,10 @@ mod tests {
         // Files' header slot is the files module's since 123.7; a node has four.
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
-        // the settings of recordings, how one opens, and the address of what is outside keeper; and what keeper
-        // does: seven views, four settings, and how a log opens.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 21);
+        // the settings of recordings, how one opens, the address of what is outside keeper, and a file in two
+        // texts; what keeper does: seven views, four settings, and how a log opens; and old versions: two
+        // views, a page, a setting.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 26);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

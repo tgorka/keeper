@@ -7,8 +7,19 @@
  * connection of one name are two rows a person tells apart (INV-1).
  */
 import { useEffect } from "react";
-import type { PlaceReading, PlaceRow, PlaceTone } from "@/components/graph-journey/places/contract";
-import { type ConnectionState, connectionState, lastWords } from "@/lib/connections";
+import type {
+  PlaceReading,
+  PlaceRow,
+  PlaceTarget,
+  PlaceTone,
+} from "@/components/graph-journey/places/contract";
+import {
+  type ConnectionState,
+  chosenWords,
+  connectionState,
+  hasTwoTexts,
+  lastWords,
+} from "@/lib/connections";
 import { countLabel } from "@/lib/count-label";
 import { connectionSyncNow, connectionsSubscribe, connectionsUnsubscribe } from "@/lib/ipc/client";
 import type { ConnectionFindVm } from "@/lib/ipc/gen/ConnectionFindVm";
@@ -19,6 +30,7 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { type Followed, type FollowedOf, giveFollowed } from "./followed";
 import { leadTo } from "./leads";
 import { CONFLICTS_LISTED, type Heard, streamed, useSignal } from "./signals";
+import { conflictId } from "./sync-conflict";
 import { fileName, folderOf } from "./sync-state";
 
 export const connectionsSignal = streamed<ConnectionsVm>(
@@ -56,6 +68,14 @@ function findRows(
   look: Pick<PlaceRow, "icon" | "tone">,
 ): PlaceRow[] {
   const base = { ...look, inset: true, drive: { domain } };
+  /** The two texts and the choice between them, where there is one (D-95); else the file itself. */
+  const pair = (find: ConnectionFindVm, title: string): PlaceTarget | null =>
+    of === "conflicts" && hasTwoTexts(find)
+      ? {
+          to: "open",
+          what: { module: "sync", id: conflictId(domain, name, find.entryId ?? ""), title },
+        }
+      : null;
   const id = `${of}:${domain}/${name}`;
   const target = document?.target ?? "";
   const listed = of === "conflicts" ? finds : finds.slice(0, CONFLICTS_LISTED);
@@ -63,16 +83,19 @@ function findRows(
     const { path, entryId, file } = find;
     const below = folderOf(path);
     const folder = file?.folder ?? (below === "" ? target : `${target}/${below}`);
+    const title = file?.name ?? fileName(path);
     return {
       ...base,
+      // Nothing is asked of the person while a choice of theirs is on its way.
+      ...(find.settle?.chosen == null ? {} : ({ tone: "live", icon: "clock" } as const)),
       id: `${id}/${entryId ?? path}`,
-      title: file?.name ?? fileName(path),
+      title,
       detail: folder === "" ? words(find) : `${words(find)}, in ${folder}`,
-      // A person chooses between the two versions from here (graph-modules E12 S4).
       target:
         file === null
           ? undefined
-          : leadTo(
+          : (pair(find, title) ??
+            leadTo(
               file.node === null
                 ? {
                     to: "files",
@@ -82,7 +105,7 @@ function findRows(
                     entryId: file.entryId,
                   }
                 : { to: "node", link: nodeLink(domain, file.node) },
-            ),
+            )),
     };
   });
   const left = finds.length - rows.length;
@@ -90,6 +113,15 @@ function findRows(
     rows.push({ ...base, id: `${id}/more`, title: `${countLabel(left, THINGS)} ${WORDS[of]}` });
   }
   return rows;
+}
+
+/**
+ * What is so with a conflict, what matters most first, for a row has one line: the choice that is on its
+ * way, why the last one settled nothing, else what it is.
+ */
+function conflictWords({ why, settle }: ConnectionFindVm): string {
+  if (settle?.chosen != null) return chosenWords(settle.chosen);
+  return settle?.again?.replace(/\.$/, "") ?? why ?? "Changed twice";
 }
 
 const WORDS = {
@@ -159,7 +191,7 @@ function rowsOf(drive: DriveConnectionsVm, one: ConnectionVm, title: string): Pl
   }
   if (found === null) return rows;
   rows.push(
-    ...findRows(drive, one, "conflicts", found.conflicts, ({ why }) => why ?? "Changed twice", {
+    ...findRows(drive, one, "conflicts", found.conflicts, conflictWords, {
       tone: "warn",
       icon: "conflict",
     }),
@@ -205,7 +237,9 @@ function readingOf(drives: readonly DriveConnectionsVm[]): PlaceReading | null {
   };
   const trouble = which("late", "late") ?? which("failed", "failed");
   if (trouble !== null) return { tone: "warn", text: trouble, icon: "warning" };
-  const conflicts = all.reduce((sum, { one }) => sum + (one.runs?.found?.conflicts.length ?? 0), 0);
+  const conflicts = all
+    .flatMap(({ one }) => one.runs?.found?.conflicts ?? [])
+    .filter(({ settle }) => settle?.chosen == null).length;
   if (conflicts > 0) {
     return { tone: "warn", text: countLabel(conflicts, CONFLICTS), icon: "warning" };
   }

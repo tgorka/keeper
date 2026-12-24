@@ -510,6 +510,7 @@ fn bind(
     let graph = graph
         .editing(domain_kinds(data_dir))
         .taking_programs(takes_programs(data_dir))
+        .exporting(Arc::new(crate::okf_files::OkfFiles))
         .tying(data_dir.to_path_buf())
         .telling(live);
     // Its ties are the graph module's changes (D-69).

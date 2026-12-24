@@ -147,7 +147,7 @@ fn read(
 }
 
 /// The time in an event's id, a ULID.
-fn written_at(event: &str) -> Option<i64> {
+pub(super) fn written_at(event: &str) -> Option<i64> {
     let id = ulid::Ulid::from_string(event).ok()?;
     i64::try_from(id.timestamp_ms()).ok()
 }
@@ -312,7 +312,10 @@ impl Graph<'_> {
     }
 
     /// The canonical texts of the tags of each of `ids`.
-    fn tags_among(&self, ids: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>, ReadError> {
+    pub(super) fn tags_among(
+        &self,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, ReadError> {
         let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for some in ids.chunks(CHUNK) {
             let sql = format!(

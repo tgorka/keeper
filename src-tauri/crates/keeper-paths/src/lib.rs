@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 pub mod conflict;
 pub mod identity;
 pub mod names;
+pub mod outside;
 mod stamp;
 mod write;
 pub use names::{ForDisplay, UnspellableName};

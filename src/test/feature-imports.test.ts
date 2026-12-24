@@ -77,6 +77,13 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "slash-menu/slash-menu": "the slash menu the composer and the editor share",
   "slash-menu/slash-menu-list": "the slash menu's list, shared with its inline form",
   "slash-menu/inline-slash-list": "the inline slash list the composer uses",
+  "files/outside-conflict":
+    "the two texts of a file changed on two sides and the choice between them (D-95): the map's viewer shows the same as Sync",
+  "viewers/compared-words":
+    "what the one comparison calls two texts of which neither is newer (D-95)",
+  "viewers/file-versions":
+    "the one comparison of two texts by line (D-81), which a conflict of two sides is drawn by too",
+  "viewers/version-body": "one version of a file, whole and read only, in the viewer the file has",
   "viewers/html-view":
     "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
   "viewers/markdown-preview": "the one Markdown renderer",
@@ -247,7 +254,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(38);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(42);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

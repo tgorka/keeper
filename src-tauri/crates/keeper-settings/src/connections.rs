@@ -15,14 +15,16 @@
 //! this person's for that, the list is read-only, and the next one that is taken
 //! opens it again.
 
+mod origin;
 mod places;
 mod runs;
+mod settle;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use keeper_ports::{Source, CONFLICT};
 use keeper_settings_api::connections::{
-    self as contract, Direction, Document, Every, Provider, Refused,
+    self as contract, Choice, Direction, Document, Every, Provider, Refused,
 };
 use keeper_settings_api::write::DomainKind;
 use keeper_settings_api::Refusal;
@@ -31,11 +33,13 @@ use serde_json::{json, Map, Value};
 use toml::Value as Word;
 use ts_rs::TS;
 
-pub use places::ConnectionFileVm;
+pub use origin::{origin, ConnectionOriginVm};
+pub use places::{ConnectionFileVm, ConnectionOutsideVm};
 pub use runs::{
     runs_of, ConnectionCountsVm, ConnectionEnd, ConnectionLastVm, ConnectionOpenState,
     ConnectionOpenVm, Run,
 };
+pub use settle::{ConnectionChosenVm, ConnectionSettleVm};
 
 use crate::publish::{
     connected, held, refusal, save, text_of, waiting_connections, NotPublished, Target, TABLE,
@@ -240,6 +244,9 @@ pub struct ConnectionFindVm {
     pub entry_id: Option<String>,
     /// Where it lies now; `null` where this device does not have it.
     pub file: Option<ConnectionFileVm>,
+    /// What a person may choose of a conflict and what became of it; `null` for
+    /// anything else.
+    pub settle: Option<ConnectionSettleVm>,
 }
 
 /// One change of a drive's connections.
@@ -309,6 +316,8 @@ pub struct Ask {
     pub connection: String,
     pub runner: String,
     pub at_ms: u64,
+    /// What it is to do about the conflicts of the run before.
+    pub choices: Vec<Choice>,
     /// The code and the sentence the server refused it with.
     pub refused: Option<(Option<String>, String)>,
 }
@@ -324,14 +333,19 @@ pub struct Known<'a> {
     pub asks: &'a [Ask],
 }
 
-/// The params of a run a person asks for.
+/// The params of a run a person asks for, with what they chose for the conflict
+/// of one file.
 #[must_use]
-pub fn asked_params(connection: &str, runner: &str) -> Map<String, Value> {
-    Map::from_iter([
+pub fn asked_params(connection: &str, runner: &str, choice: Option<&Choice>) -> Map<String, Value> {
+    let mut params = Map::from_iter([
         ("connection".to_owned(), json!(connection)),
         ("runner".to_owned(), json!(runner)),
         ("reason".to_owned(), json!("asked")),
-    ])
+    ]);
+    if let Some(choice) = choice {
+        params.insert(contract::RESOLVE.to_owned(), json!([choice]));
+    }
+    params
 }
 
 /// Why the server did not take a run, by its code.
@@ -608,6 +622,7 @@ impl RunsOf<'_> {
                 kind,
                 why,
                 entry_id,
+                settle: None,
             })
         };
         let found = ConnectionFoundVm {
@@ -616,7 +631,9 @@ impl RunsOf<'_> {
                 .filter_map(|one| {
                     let kind = word(one, "kind");
                     let why = kind.as_deref().map(conflict_words);
-                    find(one, kind, why)
+                    let found = find(one, kind, why)?;
+                    let settle = Some(self.settle(&found, run));
+                    Some(ConnectionFindVm { settle, ..found })
                 })
                 .collect(),
             skipped: list("skipped")

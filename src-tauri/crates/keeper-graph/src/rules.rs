@@ -45,15 +45,15 @@ fn said(error: ReadError) -> String {
 
 /// A `Guidance` node that is, or was, scoped to a place, as this device's
 /// waiting edits leave it.
-struct Rule {
-    id: String,
+pub(super) struct Rule {
+    pub(super) id: String,
     title: String,
     active: bool,
     /// The place is the only one it is scoped to.
     alone: bool,
     /// Its text: the content's id, the revision the server accepted last, and
     /// what it says.
-    content: Option<(String, String, String)>,
+    pub(super) content: Option<(String, String, String)>,
     waiting: bool,
 }
 
@@ -63,7 +63,11 @@ fn inline(body: &Value) -> Option<&str> {
 }
 
 /// The rules scoped to `place`, by id.
-fn scoped(graph: &Graph<'_>, overlay: &Overlay, place: &str) -> Result<Vec<Rule>, ReadError> {
+pub(super) fn scoped(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    place: &str,
+) -> Result<Vec<Rule>, ReadError> {
     let (gone, back) = (overlay.archived_edges(), overlay.restored_edges());
     let made = overlay.created_edges();
     // Every rule with an edge to the place, and each scope edge of those.

@@ -3,7 +3,8 @@
 //! and which it excludes, a document's title and description, the listings
 //! `okf index` writes, and where a link points. And what a page says of
 //! itself by OKF 0.3, or by the version before it that its drive declares
-//! ([`facts`], [`Doc::read_in`]).
+//! ([`facts`], [`Doc::read_in`]); and how such a page, a listing and a log
+//! are written ([`write`]).
 //!
 //! Written from the drive's `OKF-0.2-digest.md` and its config's comments;
 //! the drive's scripts carry no licence, so none of their code was read.
@@ -16,6 +17,7 @@ pub mod facts;
 pub mod index;
 pub mod links;
 pub mod matcher;
+pub mod write;
 pub mod yaml;
 
 pub use config::{declared_version, load_config, Bundle, Config, ConfigError, Listed};

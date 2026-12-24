@@ -394,3 +394,25 @@ fn graph_proposals_is_a_verb() {
     assert_eq!(proposals.dispatches, Some(1), "{proposals_json}");
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
+
+/// graph-modules E06 S6 (E06-REQ-19, *Not for programs*): an agent may run the
+/// command line, so it exports nothing: with a token or without one it says what
+/// it says of an operation nobody has, and the folder stays empty.
+#[test]
+fn the_command_line_exports_no_collection() {
+    let dir = scratch("export");
+    let out = dir.join("out");
+    std::fs::create_dir(&out).expect("a folder");
+    let folder = out.to_string_lossy().into_owned();
+    let verb = ["export", "01JE0000000000000000000001", &folder];
+    for token in [false, true] {
+        let ran = run(&dir.join("state"), token, true, &verb);
+        assert_eq!(
+            ran.stdout,
+            r#"{"detail":"no such operation, domain or entity","error":"unknown_operation","ok":false}"#
+        );
+        assert!(ran.code.is_some_and(|code| code != 0), "{:?}", ran.code);
+    }
+    assert_eq!(std::fs::read_dir(&out).expect("list").count(), 0);
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}

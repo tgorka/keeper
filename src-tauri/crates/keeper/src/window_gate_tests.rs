@@ -191,6 +191,27 @@ fn only_the_windows_of_the_map_open_what_is_outside_keeper() {
     }
 }
 
+/// The window of a file says where that is from and takes a person's choice
+/// between its two texts, which writes neither (D-95). What the drives follow, and
+/// a change of it, stay in keeper's app window.
+#[test]
+fn a_files_own_window_reads_its_origin_and_sends_a_choice() {
+    let journey = crate::journey_window::journey_label("keeper://d/tgdrive/node/n");
+    for name in ["connection_origin", "connection_keep"] {
+        assert!(admits("main", name) && admits(&journey, name), "{name}");
+        for label in ["messages", "quick-capture", "voice", "print-a1", "nobody"] {
+            assert!(!admits(label, name), "{label} {name}");
+        }
+    }
+    for name in [
+        "connections_subscribe",
+        "connection_change",
+        "connection_sync_now",
+    ] {
+        assert!(!admits(&journey, name), "{name}");
+    }
+}
+
 /// The gate is the handler: `lib.rs` wraps the one registration with it.
 #[test]
 fn the_one_registration_passes_the_gate() {
@@ -294,6 +315,26 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
     // The catalogue holds each kind a journey window must not reach.
     for effect in [Effect::Write, Effect::Decide, Effect::Present] {
         assert!(refused_effects.contains(&effect), "{effect:?}");
+    }
+    // The removal of old versions, which nothing undoes, is keeper's app window's
+    // alone: no other window starts it (D-97).
+    let start = keeper_files_api::catalogue::OPERATIONS
+        .iter()
+        .find(|spec| spec.id == "files.start_removal")
+        .expect("files.start_removal");
+    assert!(admit_effect("main", start.id, Some(start.effect)).is_ok());
+    for label in [
+        journey.as_str(),
+        crate::messages_window::LABEL,
+        "voice",
+        "print-a1",
+        "quick-capture",
+        "companion",
+    ] {
+        assert!(
+            admit_effect(label, start.id, Some(start.effect)).is_err(),
+            "{label}"
+        );
     }
     let edit = keeper_graph_api::OPERATIONS
         .iter()

@@ -392,8 +392,25 @@ fn a_log_is_there_for_the_logs_stone_alone_and_still_goes() {
             others.get(&target, &mut |_| {}).is_err_and(absent),
             "{target:?}"
         );
+        // By its versions, which a file that was removed still has, no more than by itself.
+        assert!(
+            others.versions(&target, None, 10, false).is_err_and(absent),
+            "{target:?}"
+        );
+        assert!(
+            others
+                .get_at(&target, Some("1"), &mut |_| {})
+                .is_err_and(absent),
+            "{target:?}"
+        );
+        assert!(
+            others.outside_texts(&target).is_err_and(absent),
+            "{target:?}"
+        );
     }
     assert!(others.cached_file(DOMAIN, &log.id).is_err());
+    let own = log.content_id.as_deref();
+    assert!(others.cached_body(DOMAIN, &log.id, own).is_err());
     others.list(&at(DRIVE, "")).expect("any other drive is");
 
     // Whoever opened them: Files, the map and Sync list the drives a person has files in.

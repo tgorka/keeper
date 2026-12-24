@@ -70,6 +70,7 @@ pub mod live;
 pub mod logs;
 pub mod members;
 pub mod mention;
+pub mod old_versions;
 pub mod pairing;
 pub mod publish;
 pub mod push;

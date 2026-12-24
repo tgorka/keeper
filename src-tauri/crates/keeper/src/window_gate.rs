@@ -19,7 +19,9 @@
 //!     this device (`journey_places_get`, `journey_places_change`,
 //!     `journey_places_watch`), the opening of what a node names outside keeper
 //!     (`source_open`, which takes a node and no address, and
-//!     `source_ask_again`) and the error report;
+//!     `source_ask_again`), where the file it shows is from and which of its two
+//!     texts a person keeps (`connection_origin`, and `connection_keep`, which
+//!     asks the connection's runner and writes nothing) and the error report;
 //!   - the print window (`print-*`): [`PRINT_COMMANDS`];
 //!   - the voice pill (`voice`): [`VOICE_COMMANDS`], none;
 //!   - a quick-capture window (`keeper_core::capture::is_capture_label`):
@@ -70,6 +72,8 @@ pub(crate) const JOURNEY_COMMANDS: &[&str] = &[
     "journey_places_watch",
     "source_open",
     "source_ask_again",
+    "connection_origin",
+    "connection_keep",
     "frontend_error_report",
 ];
 

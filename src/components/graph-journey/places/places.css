@@ -1148,6 +1148,15 @@
   grid-area: 1 / 2 / 3 / 3;
 }
 
+/* A choice of many takes a line of its own under the name, which would have no room beside it. */
+.place-setting > .place-stone-choice:has(> :nth-of-type(4)) {
+  grid-area: auto / 1 / auto / -1;
+  justify-self: start;
+  max-width: 100%;
+  flex-wrap: wrap;
+  margin-block: 3px;
+}
+
 .place-setting > .place-stone-refusal {
   grid-column: 1 / -1;
   margin: 0;
@@ -1165,6 +1174,8 @@
 }
 
 .place-setting-of {
+  /* Beside what changes it, or the whole line where that stands above it. */
+  grid-column-start: 1;
   margin: 0;
   color: var(--face-mist);
   line-height: 1.35;

@@ -45,9 +45,16 @@ export const NODE_OPENERS: Readonly<Record<string, PressedFill<NodeSlotProps>>> 
   "logs.open": pressedFill<NodeSlotProps>(async () => ({
     default: (await import("@/lib/places/logs-open")).LogsOpen,
   })),
+  "versions.open": pressedFill<NodeSlotProps>(async () => ({
+    default: (await import("@/lib/places/old-versions-open")).OldVersionsOpen,
+  })),
   // No module of a drive's: what a node stands for outside keeper, by its locator's kind (D-83).
   "source.open": pressedFill<NodeSlotProps>(async () => ({
     default: (await import("@/lib/sources/source-open")).SourceOpen,
+  })),
+  // A file that was changed here and at the source it is followed from (D-95).
+  "sync.open": pressedFill<NodeSlotProps>(async () => ({
+    default: (await import("@/lib/places/sync-open")).SyncOpen,
   })),
 };
 

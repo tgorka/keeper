@@ -41,6 +41,7 @@ use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::{ErrorCode, OpError};
 use keeper_settings::connections::ConnectionChange;
 use keeper_settings::left_out::SearchLeftOutChange;
+use keeper_settings::old_versions::OldVersionsKeepVm;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -146,6 +147,10 @@ pub const COMMANDS: &[&str] = &[
     "search_rules",
     "connection_change",
     "connection_sync_now",
+    "connection_keep",
+    "connection_origin",
+    "old_versions_setting",
+    "old_versions_keep",
     "hq_blob",
     "hq_blob_thumbnail",
 ];
@@ -471,6 +476,25 @@ args!(ChangeConnection {
 args!(SyncConnection {
     domain: String,
     name: String,
+});
+args!(KeepSide {
+    domain: String,
+    name: String,
+    entry_id: String,
+    keep: keeper_settings_api::connections::Keep,
+});
+args!(OriginOf {
+    domain: String,
+    entry_id: String,
+    text: Option<String>,
+});
+args!(KeptVersions {
+    domain: Option<String>,
+});
+args!(KeepVersions {
+    domain: String,
+    was: Option<OldVersionsKeepVm>,
+    keep: OldVersionsKeepVm,
 });
 args!(Blob {
     database: String,
@@ -1403,6 +1427,43 @@ async fn drive_reads(
         "connection_sync_now" => {
             let SyncConnection { domain, name } = read_args(args)?;
             blocking(host, move |hq| Ok(hq.sync_connection(&domain, &name))).await
+        }
+        "connection_keep" => {
+            let KeepSide {
+                domain,
+                name,
+                entry_id,
+                keep,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.keep_side(&domain, &name, &entry_id, keep))
+            })
+            .await
+        }
+        "connection_origin" => {
+            let OriginOf {
+                domain,
+                entry_id,
+                text,
+            } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.connection_origin(&domain, &entry_id, text.as_deref()))
+            })
+            .await
+        }
+        // How long a drive keeps old versions, and the person's change of it:
+        // `keeper_core::hq::old_versions`' answers. The removal itself is an
+        // operation of the files module.
+        "old_versions_setting" => {
+            let KeptVersions { domain } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.old_versions_setting(domain.as_deref()))
+            })
+            .await
+        }
+        "old_versions_keep" => {
+            let KeepVersions { domain, was, keep } = read_args(args)?;
+            blocking(host, move |hq| Ok(hq.old_versions_keep(&domain, was, keep))).await
         }
         // The same, for the window's index of the drive's notes.
         "search_rules" => {

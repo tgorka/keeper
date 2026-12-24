@@ -462,6 +462,11 @@ pub struct ReadOnlyEntryVm {
     pub node: Option<crate::graph::NodeMark>,
     /// Its node's tags.
     pub tags: Vec<String>,
+    /// The entry of the text from outside that stands beside it until a person
+    /// chooses one of the two (D-95). That one has no row of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub outside: Option<String>,
 }
 
 /// Webview view model describing a listed folder inside a read-only drive.
@@ -623,6 +628,7 @@ impl Files {
         let entries: Vec<ReadOnlyEntryVm> = listing
             .entries
             .into_iter()
+            .filter(|listed| listed.outside_of.is_none())
             .map(|listed| {
                 let entry = listed.entry;
                 let kind = entry_kind(entry.kind, entry.media_type.as_deref());
@@ -637,6 +643,7 @@ impl Files {
                     local: listed.local,
                     node: listed.node,
                     tags: listed.tags,
+                    outside: listed.outside,
                 }
             })
             .collect();
@@ -763,7 +770,12 @@ impl Files {
             return Err(FilesError::NotFound(format!("entry {entry_id}")));
         }
 
-        let entry = self.resolve(&crate::Target::Entry(entry_id.to_owned()))?;
+        let named = crate::Target::Entry(entry_id.to_owned());
+        // An older content of a file that was removed is read by its entry still.
+        let entry = match content_id {
+            Some(_) => self.file_ever(&named)?,
+            None => self.resolve(&named)?,
+        };
         if entry.kind != keeper_files_api::rows::Kind::File {
             return Err(FilesError::NotAFile(entry.id));
         }
@@ -772,7 +784,7 @@ impl Files {
             return Err(FilesError::Row(format!("file {} has no content", entry.id)));
         };
         let content_id = content_id.unwrap_or(own);
-        let own = content_id == own;
+        let own = content_id == own && entry.lifecycle == keeper_files_api::rows::Lifecycle::Live;
 
         self.now_theirs(content_id);
         let path = self.cache().path(content_id)?;

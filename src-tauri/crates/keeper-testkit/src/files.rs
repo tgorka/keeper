@@ -13,8 +13,10 @@ use keeper_files_api::facts::{
     self, Attempt, Catalogue, FactsRefusal, FactsRow, FactsState, Recorded,
 };
 use keeper_files_api::refusal::{Code, Refusal};
+use keeper_files_api::retention::{self, Layer, OldVersion, OldVersionsPage, Setting, Sum};
 use keeper_files_api::rows::{Entry, Event, Head, Op, Proposal, ProposalReviewer, Review};
 use keeper_files_api::rules::{self, evaluate, Accepted, Manifest, Server};
+use keeper_files_api::wire::START_REMOVAL;
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
     ReplicaError, ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase,
@@ -203,6 +205,85 @@ struct ServerState {
     commands: usize,
     /// `files.freshness`'s answer (118.4's server-only record), as a test sets it.
     freshness: Option<Value>,
+    old: Option<OldVersions>,
+}
+
+/// What a server says of a domain's old versions (graph-modules E09 S4): the
+/// test says which there are and when they are due, for the rule is not this
+/// crate's. The start is judged by the contract's own function.
+#[derive(Debug, Clone, Default)]
+pub struct OldVersions {
+    pub setting: Option<Setting>,
+    pub layer: Option<Layer>,
+    /// The setting the owner started, if any did.
+    pub started: Option<Setting>,
+    /// Another device changes the setting to this one right after the next page was
+    /// answered.
+    pub moves_to: Option<Setting>,
+    /// The server's time.
+    pub now_ms: i64,
+    /// In whatever order; a removed one is told only of its own file.
+    pub versions: Vec<OldVersion>,
+}
+
+impl OldVersions {
+    /// 0 due, 1 waiting, 2 removed: the order of the list.
+    fn group(&self, version: &OldVersion) -> u8 {
+        match (version.removed_at_ms, version.due_at_ms) {
+            (Some(_), _) => 2,
+            (None, Some(last)) if self.now_ms <= last => 1,
+            (None, _) => 0,
+        }
+    }
+
+    fn page(&self, caller: &Caller, params: &Value) -> Result<OldVersionsPage, Refusal> {
+        let asked = retention::parse_old_versions(caller, params)?;
+        let from: usize = match &asked.after {
+            None => 0,
+            Some(after) => {
+                let at = after.strip_prefix("at/").and_then(|at| at.parse().ok());
+                at.ok_or_else(|| Refusal::new(Code::InvalidChange))?
+            }
+        };
+        let mut rows: Vec<&OldVersion> = self
+            .versions
+            .iter()
+            .filter(|row| match &asked.entity_id {
+                Some(entry) => row.entity_id == *entry,
+                None => row.removed_at_ms.is_none(),
+            })
+            .collect();
+        rows.sort_by_key(|row| {
+            let largest = std::cmp::Reverse(row.size);
+            (self.group(row), largest, row.entity_id.clone())
+        });
+        let sum = |group: u8| {
+            let own = || rows.iter().filter(|row| self.group(row) == group);
+            let once: BTreeMap<&str, u64> = own()
+                .map(|row| (row.content_id.as_str(), row.size))
+                .collect();
+            Sum {
+                count: own().count() as u64,
+                bytes: once.values().sum(),
+            }
+        };
+        let end = from.saturating_add(asked.limit as usize);
+        Ok(OldVersionsPage {
+            setting: self.setting.clone(),
+            layer: self.layer,
+            state: retention::state(self.started.as_ref(), self.setting.as_ref()),
+            now_ms: self.now_ms,
+            due: sum(0),
+            waiting: sum(1),
+            versions: rows
+                .iter()
+                .skip(from)
+                .take(asked.limit as usize)
+                .map(|row| (*row).clone())
+                .collect(),
+            next: (end < rows.len()).then(|| format!("at/{end}")),
+        })
+    }
 }
 
 struct Snapshot {
@@ -288,6 +369,7 @@ impl FilesServer {
                 next_time_ms: INITIAL_RECORDED_AT_MS,
                 commands: 0,
                 freshness: None,
+                old: None,
             }),
             graph: Mutex::new(GraphRows::default()),
             facts: Mutex::new(FactsHalf::default()),
@@ -600,10 +682,63 @@ impl FilesServer {
                 );
                 result.map(|receipt| receipt.seq)
             }
+            START_REMOVAL => {
+                let mut state = self.lock();
+                state.commands += 1;
+                let recorded_at_ms = state.next_time_ms;
+                state.next_time_ms += RECORDED_AT_STEP_MS;
+                let present = state.old.as_ref().and_then(|old| old.setting.clone());
+                let result = retention::start(caller, &params, present.as_ref());
+                let (outcome, reason, detail) = match &result {
+                    Ok(_) => ("accepted".to_owned(), None, "{}".to_owned()),
+                    Err(refusal) => Self::refusal_receipt_fields(refusal),
+                };
+                if let (Ok(started), Some(old)) = (&result, &mut state.old) {
+                    old.started = Some(started.clone());
+                }
+                Self::record_receipt(
+                    &mut state,
+                    caller,
+                    client_id,
+                    descriptor,
+                    &params,
+                    recorded_at_ms,
+                    outcome,
+                    reason,
+                    None,
+                    None,
+                    detail,
+                );
+                result.map(|_| None)
+            }
             _ => self
                 .apply(caller, client_id, descriptor, params)
                 .map(|accepted| Some(accepted.event.seq)),
         }
+    }
+
+    /// From now on this server knows of old versions, and says `old` of them;
+    /// before that it is one that is older than the query.
+    pub fn set_old_versions(&self, old: OldVersions) {
+        self.lock().old = Some(old);
+    }
+
+    /// Changes what [`FilesServer::set_old_versions`] was given last.
+    pub fn change_old_versions(&self, change: impl FnOnce(&mut OldVersions)) {
+        change(self.lock().old.get_or_insert_default());
+    }
+
+    /// What this server knows of old versions, as it stands.
+    #[must_use]
+    pub fn old_versions(&self) -> Option<OldVersions> {
+        self.lock().old.clone()
+    }
+
+    /// When the content `id` was removed.
+    fn removed_at(state: &ServerState, id: &str) -> Option<i64> {
+        let gone = state.old.iter().flat_map(|old| &old.versions);
+        gone.filter(|one| one.content_id == id)
+            .find_map(|one| one.removed_at_ms)
     }
 
     /// Sets what `files.freshness` answers (the import's record, 118.4).
@@ -620,7 +755,7 @@ impl FilesServer {
         operation: &str,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let state = self.lock();
+        let mut state = self.lock();
         match operation {
             "files.history" => {
                 let page = rules::history(&state.manifest, caller, params)?;
@@ -642,6 +777,13 @@ impl FilesServer {
             }
             "files.unreviewed" => {
                 let page = rules::unreviewed(&state.manifest, caller, params)?;
+                serde_json::to_value(page).map_err(|_| Refusal::new(Code::InvalidChange))
+            }
+            retention::OLD_VERSIONS => {
+                let page = state.old.clone().unwrap_or_default().page(caller, params)?;
+                if let Some(old) = &mut state.old {
+                    old.setting = old.moves_to.take().or(old.setting.take());
+                }
                 serde_json::to_value(page).map_err(|_| Refusal::new(Code::InvalidChange))
             }
             "files.freshness" => {
@@ -677,13 +819,24 @@ impl FilesServer {
         state.next_time_ms += RECORDED_AT_STEP_MS;
         let server = self.make_server(recorded_at_ms, client_id);
 
+        let mut removed = None;
+        for id in collect_content_ids(&params) {
+            if let Some(at_ms) = Self::removed_at(&state, &id) {
+                state.manifest.objects.remove(&id);
+                removed = Some(at_ms);
+            }
+        }
         let result = evaluate(
             &mut state.manifest,
             &effective,
             descriptor,
             &params,
             &server,
-        );
+        )
+        .map_err(|refusal| match removed {
+            Some(at_ms) if refusal.code == Code::ContentAbsent => Refusal::version_removed(at_ms),
+            _ => refusal,
+        });
 
         let (outcome, reason, event_id, seq, detail) = match &result {
             Ok(accepted) => (
@@ -1273,6 +1426,32 @@ impl FilesReplica {
             rusqlite::params![entry_id, domain, serde_json::json!(sources).to_string()],
         )
         .expect("insert files_entry_sources");
+    }
+
+    /// Hold the rows by which a device knows a text from outside (D-95): the
+    /// `document` of a connection of `domain`, and `people`, the persons and
+    /// agents its directory names. A tool stands in no directory.
+    pub fn hold_connection(&self, domain: &str, document: &str, people: &[&str]) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS config_values \
+             (key TEXT PRIMARY KEY, dir TEXT, value TEXT, value_blob TEXT); \
+             CREATE TABLE IF NOT EXISTS actors (id TEXT PRIMARY KEY, dir TEXT, kind TEXT)",
+        )
+        .expect("create the directory's tables");
+        let key = "connections/papers.toml";
+        db.execute(
+            "INSERT OR REPLACE INTO config_values (key, dir, value) VALUES (?1, ?2, ?3)",
+            [key, domain, &serde_json::json!(document).to_string()],
+        )
+        .expect("insert a connection");
+        for id in people {
+            db.execute(
+                "INSERT OR REPLACE INTO actors (id, dir, kind) VALUES (?1, ?2, 'person')",
+                [*id, domain],
+            )
+            .expect("insert an actor");
+        }
     }
 
     /// Say of the file reference of `entry_id` here that it is of `graph`, as a
@@ -1885,6 +2064,14 @@ impl Replica for FilesReplica {
         self.requests.fetch_add(1, Ordering::SeqCst);
         if !self.online.load(Ordering::SeqCst) {
             return Err(offline_error());
+        }
+        // A server that is older than the query says so of any it does not know.
+        if operation_id == retention::OLD_VERSIONS && self.server.old_versions().is_none() {
+            return Err(ReplicaError::Remote {
+                code: "operation.unknown".to_owned(),
+                message: "unknown operation".to_owned(),
+                retryable: false,
+            });
         }
         match self.server.query(&self.caller, operation_id, &params) {
             Ok(Value::Object(map)) => Ok(vec![map]),

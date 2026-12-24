@@ -635,6 +635,24 @@
             "capability": null,
             "tier": null
           }
+        },
+        {
+          "id": "sync.open",
+          "module": "app",
+          "component": "sync.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "versions.open",
+          "module": "app",
+          "component": "versions.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
         }
       ]
     },
@@ -682,6 +700,15 @@
           "id": "logs.settings",
           "module": "app",
           "component": "logs.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "media.settings",
+          "module": "app",
+          "component": "media.settings",
           "condition": {
             "capability": null,
             "tier": null
@@ -778,6 +805,24 @@
           "id": "logs.view",
           "module": "app",
           "component": "logs.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "media.view",
+          "module": "app",
+          "component": "media.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "versions.view",
+          "module": "app",
+          "component": "versions.view",
           "condition": {
             "capability": null,
             "tier": null

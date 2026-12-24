@@ -1,9 +1,9 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — thirty-seven (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — thirty-eight (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
 //! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, its search's
 //! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, `notes`, `rules`,
-//! `set-rules` and `edit-version`, D-90, plus three
+//! `set-rules`, `edit-version`, D-90, and `export`, D-96, plus three
 //! execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
@@ -20,6 +20,7 @@
 //! `catalogue/vectors/` (CR-5).
 
 mod context;
+mod export_vm;
 mod gate;
 mod inputs;
 mod journey_vm;
@@ -35,6 +36,7 @@ mod ui_vm;
 mod wire_vm;
 
 pub use context::*;
+pub use export_vm::{Export, GraphExportLeftVm, GraphExportVm, DRIVE_MARK};
 pub use gate::{
     edit_gate, edit_to_proposal, propose_gate, rules_gate, rules_to_proposal, to_proposal,
     version_gate, wire_gate,
@@ -793,4 +795,14 @@ pub static OPERATIONS: &[OperationSpec] = &[
             &["/node"],
         )
     },
+    // `decide`: no door knows it, and the module refuses whoever is not at
+    // keeper's own window. It writes where a person chose, outside every drive.
+    command(
+        "graph.export",
+        Effect::Decide,
+        "write a collection with everything below it as an OKF 0.3 bundle into an empty folder of this computer; the person's alone, at keeper's own window",
+        (lean_defs::<Export>, lean::<GraphExportVm>),
+        &["graph", "export"],
+        &["/collection", "/folder"],
+    ),
 ];

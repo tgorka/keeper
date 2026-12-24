@@ -31,8 +31,32 @@ failed. A device out of reach of its server says what it heard last and calls no
 *Sync now* on such a row asks for a run at once, which an editor of the drive may do. It is one job however often it is
 pressed, waits here while there is no link, and is told as it goes: on its way, waiting for the runner, running, done.
 
+### Two texts of one file
+
+A file that was changed here and at its source is a row under its connection, *Changed here and at the source*. The runner
+sent nothing: it put the source's text beside the file, as `<stem>.outside.<ext>`. For a person the two are one entry of
+their folder, on the map as in Files, and a search finds either text as that one file.
+
+- **The row opens both**, compared line by line, each line said to stand *here* or *outside*. Of a sheet or a picture the
+  size and the time of both stand there. Either can be read whole. The file's own window on the map has the same behind
+  *Show both texts*.
+- ***Keep the one here*** or ***Keep the outside one*** asks the runner for a run that does it. keeper changes neither file.
+  Until that run ends the row says what was chosen and to which runner it was sent. If the run fails, or the runner asks
+  once more since one of the texts changed meanwhile, the conflict is there again and says why.
+- **The other text stays.** Is the outside one kept, yours is an older version of the file. Is yours kept, the outside one
+  stands under *Versions*, *From outside*, where it is read and compared.
+- **A Google file that was changed here alone**, where edits do not go back, may take Google's text in the same way.
+  GitHub, a calendar, and contacts that only come in offer no choice: their runs act on none.
+- **A name alone hides nothing.** The two are one only below the folder of a connection that can go both ways, and only
+  where no person and no agent wrote the text last. Any other file of such a name, one of a repository among them, is a file
+  like any other.
+
+**A copy of something in Google** says so once above its text in its own window: *Edits are sent* or *Edits stay here*, by the
+connection's `direction`, with *Open the original*. Edits of a presentation, a form and the tables beside a sheet stay here
+whatever the connection says. keeper knows such a file by its head (`google`) or by the last run that listed it.
+
 What the window shows is one view model, `keeper_settings::connections`; it is read by `keeper_core::hq::connections` in
-the app and in `keeperd` alike. Why it is built so: [D-88](decisions.md).
+the app and in `keeperd` alike. Why it is built so: [D-88](decisions.md), and for the two texts [D-95](decisions.md).
 
 ## The document
 
@@ -134,6 +158,8 @@ removed. An item may carry `over`, a content id: it then replaces or removes the
 - **What goes, goes first.** A folder the removals leave empty is dropped, unless somebody else made or renamed it.
   So a folder renamed only in case, and a file where a folder stood, arrive in one list. A folder that cannot be
   dropped, because something else is in it, keeps its name and takes the files as it is.
+- **`files ls` tells the runner all that is there**, the text it put beside a file among it, with `outside_of` where keeper
+  shows the two as one.
 - **`complete` goes by folders too.** A folder somebody else made or renamed is theirs with all that is in it: what
   the list does not name there stays, and is told as `changed_here`.
 - **At most 128 files and folders are one change,** each folder before what is in it. A list that was cut is given

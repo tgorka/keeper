@@ -625,6 +625,53 @@ async fn a_serve_takes_no_draft_of_a_message() {
     assert!(stop(&mut child).success());
 }
 
+/// graph-modules E06 S6 (E06-REQ-19, *Not for programs*): through the socket nobody
+/// exports a collection. The operation is an unknown one by either door, whatever
+/// is asked of it, nobody names it, and the folder stays as it was.
+#[tokio::test]
+async fn a_serve_exports_no_collection() {
+    let dir = fresh_state_dir();
+    let mut child = spawn_serve(dir.path());
+    let _ = wait_serving(&mut child);
+    let client = Client::connect(dir.path(), "export-test").await;
+    let client = client.expect("connects");
+    let out = tempfile::tempdir().expect("a folder");
+    for door in [Door::Cli, Door::Mcp] {
+        let through = || keeper_wire_api::client::CallOptions {
+            door: Some(door),
+            ..Default::default()
+        };
+        let input = |folder: &str| {
+            json!({"target": {"server": "local", "domain": "a"},
+                "collection": "01JE0000000000000000000001", "folder": folder})
+        };
+        let unknown = client.call("graph.nope", json!({}), through()).await;
+        let unknown = unknown.expect_err("no such operation");
+        assert_eq!(unknown.code, Code::NotFound);
+        let folder = out.path().display().to_string();
+        for input in [
+            input(&folder),
+            input("/none"),
+            json!({}),
+            json!({"run": "x"}),
+        ] {
+            let refused = client.call("graph.export", input, through()).await;
+            assert_eq!(refused, Err(unknown.clone()), "{door:?}");
+        }
+        let described = client
+            .describe(Describe {
+                door: Some(door),
+                ..Describe::default()
+            })
+            .await
+            .expect("describe");
+        let mut named = described.operations.iter();
+        assert!(!named.any(|entry| entry.id == "graph.export"));
+    }
+    assert_eq!(std::fs::read_dir(out.path()).expect("list").count(), 0);
+    assert!(stop(&mut child).success());
+}
+
 fn run_with(state: &Path, extra: &[&str]) -> (ExitStatus, Value) {
     let mut cmd = serve_cmd(state);
     cmd.args(extra).stdout(Stdio::piped()).stderr(Stdio::null());

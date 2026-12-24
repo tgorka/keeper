@@ -19,6 +19,7 @@ import type {
   VersionsAnswer,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { oldVersionsRig } from "./old-versions-fixture";
 import { leafEntryId, RIVER_DOMAIN, riverLeafText, riverViewNode } from "./river-fixture";
 
 /** What `?versions=` asks for; `null` without it. */
@@ -158,6 +159,7 @@ interface Asked {
   named?: boolean;
   from?: string;
   to?: string;
+  to_entry?: string;
   revision?: string;
   over?: string;
 }
@@ -202,6 +204,44 @@ function named(input: unknown): unknown {
   );
 }
 
+/** The texts from outside beside the rig's files (D-95), by the file's entry: whether one stands there now. */
+const BESIDE = new Map<string, boolean>();
+const outsideOf = (entry: string) => `${entry}-outside`;
+
+/** Puts a text beside the file `entry`, as a connection's runner does: its entry and its revision. */
+export function putOutside(
+  entry: string,
+  change: (text: string) => string,
+): { entryId: string; revision: string } {
+  const all = past(entry);
+  const { body } = all[all.length - 1];
+  const other = version(1, change(body), {
+    at_ms: NOW + 30 * 60_000,
+    by: "connection-tgdrive",
+    origin: "tool",
+  });
+  HELD.set(outsideOf(entry), [other]);
+  BESIDE.set(entry, true);
+  return { entryId: outsideOf(entry), revision: other.revision };
+}
+
+/** The run a person's choice went to is done: the outside text is the file's now, or only stood there. */
+export function settleOutside(entry: string, keep: "here" | "outside"): void {
+  const [text] = HELD.get(outsideOf(entry)) ?? [];
+  if (text === undefined) return;
+  BESIDE.set(entry, false);
+  if (keep === "here") return;
+  const all = past(entry);
+  const revision = String(Number(all[all.length - 1].revision) + 1);
+  all.push({ ...text, revision, event_id: `ev-${revision}`, at_ms: Date.now() });
+}
+
+/** The revision a file of the rig has now. */
+export const revisionNow = (entry: string): string => {
+  const all = past(entry);
+  return all[all.length - 1].revision;
+};
+
 /** The answer to one of the three operations; `undefined` for any other. */
 export function versionsCall(operation: string, input: unknown): unknown {
   if (operation === "graph.view_node" && versionsParam !== null) {
@@ -219,6 +259,8 @@ export function versionsCall(operation: string, input: unknown): unknown {
   const at = (revision: string | undefined): Held =>
     all.find((one) => one.revision === revision) ?? refuse("NOT_FOUND", "not_found");
   const newest = all[all.length - 1];
+  // What the sweep removed after a start (`dev/old-versions-fixture.ts`), and nothing brings back.
+  for (const one of all) one.removed_at_ms = oldVersionsRig.removedAt(entry, one.revision);
   if (operation === "files.versions") {
     const end = asked.before === undefined ? all.length : all.indexOf(at(asked.before));
     const some = all.slice(0, end).filter((one) => !asked.named || (one.names?.length ?? 0) > 0);
@@ -231,10 +273,18 @@ export function versionsCall(operation: string, input: unknown): unknown {
       newest: newest.revision,
       can_name: true,
     };
+    const now = BESIDE.get(entry);
+    const [text] = HELD.get(outsideOf(entry)) ?? [];
+    if (asked.before === undefined && now !== undefined && text !== undefined) {
+      const held = all.some((one) => one.content_id === text.content_id);
+      if (!held) answer.outside = [{ entry_id: outsideOf(entry), now, version: shown(text) }];
+    }
     return answer;
   }
   if (operation === "files.compare") {
-    const [from, to] = [at(asked.from), at(asked.to)];
+    const from = at(asked.from);
+    const other = asked.to_entry === undefined ? undefined : HELD.get(asked.to_entry);
+    const to = other?.find((one) => one.revision === asked.to) ?? at(asked.to);
     const text = !from.body.startsWith("data:");
     const answer: CompareAnswer = {
       ...answered,
@@ -257,6 +307,9 @@ export function versionsCall(operation: string, input: unknown): unknown {
   if (asked.over !== all[all.length - 1].revision) return done("changed");
   const wanted = at(asked.revision);
   if (wanted.content_id === newest.content_id) return done("unchanged");
+  if (wanted.removed_at_ms != null) {
+    return { ...done("removed"), removed_at_ms: wanted.removed_at_ms };
+  }
   add(wanted.body, { change: "restored", size: wanted.size });
   return done("restored");
 }

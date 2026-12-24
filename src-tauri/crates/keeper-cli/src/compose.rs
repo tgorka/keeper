@@ -499,7 +499,7 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 37, "{graph:?}");
+        assert_eq!(graph.len(), 38, "{graph:?}");
         // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
         // with no proposal form and no wire rule of its own.
         let accounts: Vec<&OperationSpec> = catalogue
@@ -543,7 +543,7 @@ mod tests {
                 ("jobs.submit", Effect::Write),
             ]
         );
-        // 123.7-AC2 (files): ten reads, six writes, one secret and four decisions,
+        // 123.7-AC2 (files): reads, writes, one secret and five decisions,
         // each addressing a domain at `/target`. `files.put`, `files.move`
         // and `files.delete` are proposed through `files.propose` (`Itself`,
         // addressed to the device's person for a week); a wire caller may
@@ -638,6 +638,7 @@ mod tests {
                     ProposalForm::Via("files.propose"),
                     change_forbid
                 ),
+                ("files.old_versions", Effect::Read, ProposalForm::None, none),
                 (
                     "files.preview_reversal",
                     Effect::Read,
@@ -660,6 +661,12 @@ mod tests {
                 ),
                 ("files.restore", Effect::Write, ProposalForm::None, none),
                 ("files.reverse", Effect::Decide, ProposalForm::None, none),
+                (
+                    "files.start_removal",
+                    Effect::Decide,
+                    ProposalForm::None,
+                    none
+                ),
                 ("files.unreviewed", Effect::Read, ProposalForm::None, none),
                 ("files.versions", Effect::Read, ProposalForm::None, none),
             ]
@@ -674,7 +681,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 74);
+        assert_eq!(ids.len(), 77);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(
@@ -706,9 +713,11 @@ mod tests {
                 "files.decide",
                 "files.memory_review",
                 "files.reverse",
+                "files.start_removal",
                 "graph.acknowledge",
                 "graph.decide",
                 "graph.discard",
+                "graph.export",
                 "graph.reverse"
             ]
         );
@@ -768,6 +777,7 @@ mod tests {
             "graph.acknowledge",
             "graph.reverse",
             "graph.discard",
+            "graph.export",
         ] {
             let op = entry(id);
             assert_eq!(op["effect"], "decide", "{id}");

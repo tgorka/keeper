@@ -18,6 +18,7 @@ import {
   type DomainsAnswer,
   type DomainsInput,
   type GraphEditInput,
+  type GraphExportInput,
   type GraphFindInput,
   type GraphRiverInput,
   type GraphRulesInput,
@@ -31,6 +32,7 @@ import {
   acceptRiverEdits,
   bumpRiverRevision,
   editNode,
+  exportPlace,
   findNodes,
   RIVER_DOMAIN,
   type RiverDoor,
@@ -161,6 +163,8 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
         return rulesOf(input as GraphRulesInput);
       case "graph.set_rules":
         return setRules(input as GraphSetRulesInput, door, options.proposal);
+      case "graph.export":
+        return exportPlace(input as GraphExportInput);
       case "graph.edit": {
         const asked = input as GraphEditInput;
         const programs = options.programs?.includes(asked.target.domain) === true;

@@ -24,6 +24,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Logs | the module `logs` of your own drive, else a stone of its own | how many logs were sent, and how old the newest is | your devices, this one first: when it wrote its last line, and when each other one sent its log; each opens as its newest 500 lines; whether this device sends its own daily, and `Send log now` |
 | Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
+| Old versions | the drives' module `versions` under `settings`, else a stone of its own; on the drives' module `media` too | how many versions may go | a line for each drive: how many and how large, for how long it keeps them and whose setting that is; each opens the drive's page |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
 
@@ -66,6 +67,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   the map takes each of it back with `Undo`. What an agent wants to write there waits for you in Settings as a proposal.
   Agents get the rules through the [context door](#a-places-rules), of your personal drive alone: in a drive of several
   people they are kept and shown, and no agent follows them yet.
+- **Export as a bundle…** in a stone's menu writes the place and everything below it into an empty folder you choose, outside your
+  drives: a copy for others that any reader of OKF 0.3 understands. Each note is a page with the title, tags and dates the map
+  shows and with its text as it is, every other file is copied, and each folder gets a listing. Your rules for agents and pages
+  tagged `private` are in it too, and the dialog says how many of those there are. It names everything that is not in it, with
+  the reason. Nothing in the drive changes. It is in keeper's app window alone, and no program can ask for it.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **What you make waits in the inbox.** In a drive with an `inbox`, a new note and files you add from the map go to
@@ -154,6 +160,25 @@ further file, while the one on its way still comes. What was fetched stays in ke
 about again while it is there; the row goes on saying `On the server`, for the drive's folder does not have it. Closing leads
 back to the row, in the list as it was. For another player, `Reveal` on the row shows the recording's folder.
 
+**Old versions of large files may go after a time.** Until a drive has a setting for it, every version of every file is kept for ever. *Old
+versions*, a line under Settings, lists your drives; one press opens a drive's page. It says first how many versions are due and how
+much their removal frees, and how many wait for their days. Then it says for how long the drive keeps a replaced version, 30, 90, 180 or 365
+days or for ever, whether that is for audio and video or for every file, and whose setting that is: the drive's own, the organisation's, or
+nobody's. A folder that a connection brings its files into may have days of its own, which are only for what the connection brought. The
+versions stand below with their file, date and size, the largest first.
+
+**Nothing goes before an owner of the drive starts it**, once, with the button at the end of that page. keeper asks once more, with the
+number, the size and the setting: what is removed cannot be brought back in keeper. Then the server removes what is due within the
+hour, and goes on with what becomes due later by the same setting. Fewer days, more files or another connection have to be
+started anew, and *For ever* stops it. If the setting was changed meanwhile, nothing is started and the new list stands there. A version with
+a name is never in the list; take the name away, and it is listed for all its days first. Also kept are what a file holds now, everything
+under `files/legal` and `files/records`, and what was deleted. No device is told who owns a drive: once the server refused a person's
+change, they see all of it with no control, and one sentence says who may. The same setting stands among those of the stones `media`
+and `recordings`. A backup keeps what it has for as long as it lives (D-97).
+
+In the list of a file's versions the row of one that went stays, with who made it, when and how large it was, and says `Content
+removed` with the day. It can be neither read nor restored.
+
 A recording can be paused on Linux. On a Mac it cannot be yet.
 
 **A file shows its versions.** `Versions` at the head of an opened file, or in its menu, lists each content the file had, the
@@ -205,8 +230,8 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, Sync, Devices and Notifications a view and
-settings, and Logs these two and how one opens. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
+Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, Sync, Devices, Notifications and Media a view and
+settings, Logs these two and how one opens, and Old versions (`versions`) a view and how it opens a drive's page. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
 publishes, so the two never say different things. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
 in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
 settings is given, and in `opened` what a person opened, which only a fill of `node/open/v1` is given. To add a module:
@@ -274,8 +299,9 @@ place that knows this. To read them:
 
 | Who reads | How | What it gets |
 | --- | --- | --- |
-| the map, an export, any program | `graph.rules` with the place's node | `written`, the place's own, with its title and all its text; `others`, the titles of further rules that hold there; `file`, the `AGENTS.md` of its folder |
+| the map, any program | `graph.rules` with the place's node | `written`, the place's own, with its title and all its text; `others`, the titles of further rules that hold there; `file`, the `AGENTS.md` of its folder |
 | Rust beside the graph's rows | `ui::rules::read` over a `Graph` and an `Overlay` | the same |
+| an export | `ui::rules::scoped`, for each place it holds | every rule that is scoped to it |
 | an agent that is to follow them | the context door, `keeper-cli mcp --context` | `rules`, beside the node or the text it asked for |
 
 - `written` is absent where nobody wrote any and where they were taken away: the node is archived then and keeps its text and
@@ -292,6 +318,39 @@ folder of its file, and in the topics of its tags; a topic without rules leads o
 agent follows, its title is only a name. They come beside one node or a text: `context_focus` and the first page of a
 `context_map`, `context_read`, `context_expand` and `context_assemble`. They count to the bound of that answer: a rule that does
 not fit is named by its title without its text, and `context_focus` on its `place` gives all of it.
+
+### A bundle
+
+`graph.export` ([D-96](decisions.md)) is `keeper-graph/src/export.rs`: what there is and where it goes, which files can be had, then
+the writing. `export_page.rs` makes one page and `export_folder.rs` is all that touches the folder. The graph module links no OKF: it
+says what it needs of the format in `export_port.rs`, and `keeper-daemon/src/okf_files.rs` answers that with the reader and the
+writer of `keeper-ported` (`okf/write.rs` knows how a page, a listing and a log are written). No other code of keeper writes an
+`index.md` or a `log.md`, and a test holds it to that.
+
+| In the bundle | What it is |
+| --- | --- |
+| `<file>.md` | a text of the drive, in the folder it lies in and under its name there; or a node without a file, named after its title |
+| any other file | copied as it is |
+| `<file>.<ending>.md` | what the node of such a file says beyond its line in the listing; `resource` leads to the file |
+| `overview.md`, `type: Overview` | a folder's overview, its tags and its relations |
+| `Rules of ….md`, `type: Guidance` | the rules of a place |
+| `index.md` | a folder's listing: folders, pages, files, by priority and title. The root's says `okf_version: "0.3"` and is written last |
+| `log.md` | at the root: the days on which its pages changed, by the events this device holds; none, no file |
+
+| A key of keeper's | Says |
+| --- | --- |
+| `x-keeper-<relation>` | where a relation leads, for each kind OKF has no key for: `variant-of`, `about`, `target`, `guidance-scope`, a person's own |
+| `x-keeper-links-to` | a link of the map that the page's text does not make |
+| `x-keeper-<property>` | a property of the node that is no key of OKF: `priority`, `status`, a person's own |
+| `x-keeper-outside` | `true`: somebody else's text or file |
+| `x-keeper-generated` | who wrote the title, the sentence or the overview of a page whose text is somebody else's; `x-keeper-of` in it, and in `generated`, says which of them |
+| `x-keeper-file-<key>` | what the file has under a key of OKF in a shape its reader makes nothing of |
+| `x-keeper-verified` | what the file says of checks that do not hold, or that the graph does not know |
+| `x-keeper-overview`, `x-keeper-notes` | a longer text of the node, and what people wrote on it |
+
+A path keeper writes into the block starts with `/`, the root of the bundle. One the file has stays while it leads where it led, and
+one to something outside the bundle starts with `../`. To carry one more thing of a node, give it a key in `export_page.rs`; what the
+map or the drive keeps for itself is in `NOT_CARRIED` there.
 
 ### What stands for something outside keeper
 

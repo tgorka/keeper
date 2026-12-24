@@ -1,6 +1,7 @@
 /**
  * What the drives follow outside keeper (D-88), for its section of Settings: the stream while the section
- * is open. The same as the map's Sync hears; both read one view model of Rust's.
+ * is open, and for a conflict opened over the map (D-95). The same as the map's Sync hears; all read one view
+ * model of Rust's.
  */
 import { useEffect, useState } from "react";
 import { logFailure } from "@/lib/failure";

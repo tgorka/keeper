@@ -4396,3 +4396,158 @@ lines. This device's comes from its file; another's is what it sent into the dri
   then: older than this story, which does not change when a log is sent.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled by CI's
   macOS job alone.
+
+## D-95 — Two texts of one file are one entry until a person chooses, and the runner does what they chose
+
+graph-modules E12 S4: a conflict of D-88 as a person settles it, for any connection whose runner keeps the source's text beside
+the file (`<stem>.outside.<ext>`). How it looks: [connections.md](connections.md#two-texts-of-one-file).
+
+- **keeper writes neither text.** A choice is an `asked` run with `resolve`, one a choice, through the queue *Sync now* uses. It
+  may be asked for while another run is open, which began without knowing of it; the runner takes one after the other. A second
+  choice for the same file is refused until the first one ended.
+- **What became of it is read from the jobs**, and from nothing kept here: where the run is and whose; the sentence of one that
+  failed after the last result; and of one that ended well with the conflict still in it, what the runner said it left, or that one
+  of the texts changed. So every device says the same, and a choice made without a link is told as on its way.
+- **What a text from outside is, one function says** (`keeper_ports::outside`), for the listing, the map, `graph.find`, the search and
+  the counts. It lies below the folder of a connection that can go both ways, for only such a runner keeps both texts
+  (`Provider::goes_both_ways`); the file it is named after lies beside it; and **nobody the directory names wrote it last**. A runner
+  is a tool and stands in no directory. While the directory is not on the device, no file is one. A name alone would hide what
+  somebody called so, and a `click.outside.ts` of a repository.
+- **`files.ls` still lists it**, with `outside_of`. The runner finds its own text by that listing and would bring it again and again.
+  The folder a person sees leaves it out and marks the file.
+- **The search finds the pair as one**: the text's home in the index is the file's node, or the file, and so is the home of a node the
+  import made of it. The map takes that node out of what a folder lists and counts, by the drive's files that have a node, and only
+  where the drive has such a folder. The index looks again when the directory or a connection changes, though no file did.
+- **One comparison.** `files.compare` takes `to_entry`, for the outside text is a version of another entry. `file-versions.tsx`
+  draws it with words of its own (`compared-words.ts`): of the two neither is older.
+- **The text that was not chosen is read from where it lies.** Is the one here kept, the runner removes the outside entry, and its
+  versions stay with that entry. `files.versions` tells them as `outside`: what a tool brought under the name a text beside this
+  file has, wherever the file was, since the file came, and what it never held itself. So a version of a removed file can be
+  read by its entry; the server granted that already. It is not restored from there: it is no version of the file, and *Keep the
+  outside one* was the way.
+- **Where a file is from** is told by its own head or by the last run that listed it, never by its folder: a person may put a file
+  of their own there. An address counts only at `https://` and `google.com`, since a head may be anybody's words; so *Open the original*
+  asks nothing, as no web link does (D-89).
+- **`Edits are sent` is held to what the runner sends**: a presentation, a form and a sheet's `.csv` stay here though `direction` is
+  `both`, and it says so.
+- **A file's own window may ask where the file is from and send a choice** (`connection_origin`, `connection_keep`). It may save that
+  file already. What the drives follow and a change of it stay in the app's window, and no operation of the catalogue does any of
+  this: an agent chooses no text.
+- **Without the text beside it** a choice is offered only where the runner acts on one: for Google's files, the outside one where a
+  file was changed here alone, and for contacts whose edits go back. A calendar's runs act on none.
+- **An address is refused where a browser would read it otherwise** (`\`, `@`, a space), since *Open the original* asks nothing.
+- **Refused:** hiding by the name; keeping a list of pairs from the runs' results, which are cut at 15 KB and gone after two months;
+  a copy of the outside text among the file's own versions, which keeper would have to write; a second comparison.
+- **Known limits.** A Google document called `Plan.outside` beside one called `Plan` counts as its text, and so does a file of such a
+  name by somebody who left the drive: nothing on a device tells them apart. The view of a notes vault reads its folder and lists such
+  a text as a note. A runner's text that a person edited is theirs and is listed. A conflict the runner cut from its result has no
+  row, though the file shows both under *Versions*. Under *From outside* a text a person did choose may stand too, where it came into
+  the file with lines of their own.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E12 S4.
+
+## D-96 — A collection leaves as an OKF 0.3 bundle, written by the person's own window into a folder outside every drive
+
+graph-modules E06 S6 (keeper-hq's planning tree): `graph.export` writes a folder, a topic or a module with everything below it as a
+bundle of [OKF 0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md). It is a copy for
+others. What is in it and where: [river.md](river.md#a-bundle).
+
+- **No program reaches it.** Its class is `decide`, which no door knows: the socket, MCP and the browser get the bytes of an
+  unknown operation. The command line runs the same module in its own process and an agent may run it, so the module answers it the
+  same (`at_the_window`), before it looks at anything. The verb stands in the catalogue and never does anything.
+- **It reads the drive and writes into the folder the person chose.** That folder has to be there, be empty and lie in no drive. A
+  drive's folder is known by the mark keeper keeps in it, on any way up from where the folder really lies, so a link into a
+  drive is no way in. It is looked at again before the first file is written, and takes one export at a time. Everything is written
+  through the folder's own descriptor: no link in it is followed, and nothing that has a name already is written over, whoever put
+  it there meanwhile. Then the export stops.
+- **Only a drive that is wholly on this device is exported**, its map and its list of files: what has not arrived could not even be
+  named. A file's bytes may still be on the server; one that cannot be had is left out and named.
+- **A name from a title is made plain first**: one step, not hidden, and without the signs a disk may refuse. It never takes the name
+  of a file of the drive. The second of a name is numbered, and the answer says so.
+- **The node's word goes first** (D-75), a description somebody took off included; what it does not say is the file's own. A
+  `private` tag in the file counts, as everywhere.
+- **The text is the file's, byte for byte, and the block is always keeper's own writing.** keeper reads blocks that are no YAML for
+  others (`description: Note: this`), and a bundle is conformant only when each block parses. A value stays the value, a number with
+  its digits; a comment in a block does not come along. A block keeper cannot read either stays at the top of the text, and the
+  answer says so.
+- **A file stands where it lies in its drive**, also where the map holds it elsewhere, for the links in the texts cannot be changed. A
+  path in the block is written anew where it would lead somewhere else, and one to something outside the bundle so that it leads
+  out of it, with no name of a folder it did not have. A link the text no longer makes is said beside it. A key of OKF in a shape
+  its reader makes nothing of is kept as `x-keeper-file-<key>`.
+- **A relation leaves as a path under `x-keeper-` and its name**, a variant with `x-keeper-variant-of` its main file (D-90). What
+  lies outside the collection was not chosen: a relation to it is counted and not named.
+- **A place's rules are a page of their place, with `type: Guidance`** (D-92). OKF 0.3 has a place for them: it registers no
+  types, and a reader takes one it does not know for a page like any other. So to somebody else's agent they are data, as they
+  should be, and to whoever reads the bundle back they are what they were.
+- **A person's check is only one the graph calls current.** Any program can write `human:` into a file. What a file says of a
+  person's check, and every check older than the last change, is kept under `x-keeper-verified`, which gives a page no trust.
+- **What a model wrote says so.** `generated` says who made the text of a page, so it names the model where that is the page's text,
+  as in a folder's overview. Where a model wrote the title or the sentence of somebody's page, `x-keeper-generated` says it: the
+  page stays its author's, and the checks of it hold.
+- **What came from outside goes along and says `x-keeper-outside: true`.** A file that is no text says it on a page beside it, which
+  is also where its tags and relations stand. Whatever lies in a folder the map marks so is outside content too. A note of the
+  person's own in an inbox is no such thing only while this device holds every step of its history (D-59).
+- **A folder's overview is a page of type `Overview`**, which also has the folder's tags and relations; its title and sentence are
+  in the listing above it.
+- **Private pages are exported**, since the person chose the place, and the answer says how many there are.
+- **The graph module asks for OKF by a port**, which the composition behind keeper's window answers, as it does for what a document
+  says (`document_facts.rs`): a module links no legacy crate (`check:module-edges`). A composition without it has no export.
+- **It answers in steps.** A call of the window ends after two minutes and an export may take longer, so each answer says how far it
+  is, and the next call asks for the same `run`. Closing the dialog does not stop it.
+- **The listing at the root is written last**, so a folder without it holds no whole bundle. One that stopped says how many pages
+  and files stand there; each of them is whole. Nothing is cleaned up.
+- **Known limits.** A link that starts at the drive's root (`/notes/a.md`) leads elsewhere in a bundle made of a part of the drive;
+  it stands in the text and stays. Names of versions, the order a person gave and the map's own settings stay behind. A drive's
+  own `index.md` and `log.md` without a node are left out and named. Topics bring what the drive's server knows of tags, not a tag
+  still waiting on this device. On macOS the folder has to be one keeper may write in.
+- **Refused:** a cleaned-up folder after a stop; a bundle written into a drive; an archive file instead of a folder; leaving out
+  what is private or from outside without being asked to.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E06 S6; the owner.
+
+## D-97 — Old versions go only by one press in keeper's own window, asked once in full words
+
+graph-modules E09 S5, over the rule of D-76 and the server's half (keeper-hq 9.4). It is the one act of keeper that
+nothing undoes, so it has the plainest page. How it looks: [river.md](river.md).
+
+- **A page, not a row.** *Old versions* is a module of its own, `versions`, on a node under `settings` or on a stone of its own.
+  Its stone has a line for each drive, and a line opens the drive's page in the frame of `node/open/v1` (D-77). The numbers
+  stand first, then the setting and whose it is, then the versions, and the button last, always in sight.
+- **The same setting stands on the stones of `media` and `recordings`**, by the slot `node/settings/v1` (D-70): the days and which
+  files, for each drive of the stone, with whose document says it. `media` got a view for it, only where a drive has that node.
+- **What may go is what the server says.** `files.old_versions` answers its numbers, its list in its order, and its own time. A
+  date is counted from that time and never from this device's clock. keeper joins a file's name to each version and works
+  out nothing else. While nobody looks no server is asked, for it judges every version anew each time.
+- **A server from before the question is an answer, not an error** (`known: false`): old versions are kept for ever there. One that
+  cannot be reached says nothing, and then there is the setting as this device's documents have it, and no button.
+- **The question names what will be sent.** The press asks the server anew; the number, the size and the setting it answers,
+  its folders too, stand in the question, and the start carries that very setting. The question also says that the server
+  goes on by it. Escape and *Keep them* take it back. The answer stands where the button stood, so for half a second a press
+  counts for nothing: it was the second of two quick ones. After the answer the server is asked once more, and where
+  another number or size may go by then the question is put anew.
+- **A setting that moved starts nothing**, at three places: the page compares after each press, Rust asks the server right before it
+  sends, and the server judges. The new list stands there with the reason, and nothing is sent again without a new
+  press and a new question. Nor can it be started while the person's own change of the setting is on its way: the server
+  would remove by the one before it.
+- **Not known is not *for ever*.** A drive whose documents, or whose organisation's, are not on this device says so.
+- **It never waits.** Without the server nothing is sent and nothing is kept to be sent. When it was sent and nobody answered,
+  keeper says that it cannot tell, and the page read again does. Once it is started, the open page looks every minute until nothing
+  is due any more.
+- **Nothing due, nothing to start.** The server would take a start with an empty list. The owner is to have seen what goes.
+- **No program starts it, by any door.** `files.start_removal` is a decision, so the socket, MCP and the browser's door do not know it
+  (INV-3). The command line runs as the person in its own process and may be an agent's, so the files module answers
+  there, too, that there is no such operation, unless the composition is the one with keeper's window in front of it. A node's
+  own window and the messages window are refused it, and so is a background service that was not asked by the window. The
+  setting itself is no operation at all: a command of the window's, as what the search leaves out is (D-60).
+- **The owner writes one document, whole**, `drive/versions.toml`, over what they were shown. The general domain's is shown and never written.
+  Whether a person is an owner no device is told: as with connections (D-88) the controls are there until the server refused
+  once, and from then on the setting is only shown, with who may change it.
+- **A removed version keeps its row.** `files.versions` joins when it went, from the same query, for the history does not say. The row
+  says who, when, how large and `Content removed on …`, and has nothing to press. If that cannot be asked the list stands
+  without it.
+- **A restore of one is answered, not refused**: `removed`, with when. keeper asks before it touches anything, for the mark that a note is its
+  person's own goes first and does not come back (D-59); what goes in that very moment the server refuses by itself.
+- **Left for later:** taking the drive's own document away, so that it goes by the organisation's again; a way from a row of the list to
+  its file; and what `graph.level` tells an agent of this setting.
+- **Refused:** a start for a part of the list, which the contract does not have; numbers kept from an earlier look; a second question, which
+  people learn to press through.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E09 S5; the owner. No start was sent to
+  a deployed server: the first on a live drive is the owner's own press.

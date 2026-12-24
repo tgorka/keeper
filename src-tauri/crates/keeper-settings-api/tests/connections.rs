@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use keeper_settings_api::connections::{
-    check, due, due_ms, is_name, keep_days, key_of, late_since_ms, may_show, name_of, parse,
+    self, check, due, due_ms, is_name, keep_days, key_of, late_since_ms, may_show, name_of, parse,
     read_all, untrusted, Document, Every, Runs, DOCUMENT, KEYS, NAME, PATTERNS,
 };
 use serde::Deserialize;
@@ -203,4 +203,61 @@ fn a_refused_document_is_shown_only_without_a_secret() {
     ] {
         assert_eq!(may_show(text), shown, "{text}");
     }
+}
+
+/// E12-REQ-13: a choice is written and read as the contract has it, and what does
+/// not read as one is none.
+#[test]
+fn a_choice_is_the_contracts() {
+    let choice = connections::Choice {
+        entry_id: "01JF".to_owned(),
+        keep: connections::Keep::Outside,
+    };
+    let written = json!({"entry_id": "01JF", "keep": "outside"});
+    assert_eq!(serde_json::to_value(&choice).expect("writes"), written);
+    let params = json!({"resolve": [written, {"entry_id": "x", "keep": "both"}, 7]});
+    assert_eq!(connections::choices(&params), [choice]);
+    assert_eq!(connections::choices(&json!({})), []);
+}
+
+/// Where a path lies below a target, by the drive's own comparison of names.
+#[test]
+fn a_path_below_a_target_is_told_from_there() {
+    for (target, path, below) in [
+        ("files/papers", "files/papers/Plan.md", Some("Plan.md")),
+        (
+            "files/papers",
+            "Files/PAPERS/Trips/Plan.md",
+            Some("Trips/Plan.md"),
+        ),
+        ("files/papers", "files/papers", None),
+        ("files/papers", "files/papers-2/Plan.md", None),
+        ("files/papers", "files/Plan.md", None),
+    ] {
+        assert_eq!(connections::below(target, path), below, "{path}");
+    }
+}
+
+/// Only a source that takes edits has a runner that keeps both texts.
+#[test]
+fn both_texts_are_kept_below_what_goes_both_ways() {
+    let document = |provider: &str, target: &str, more: &str| {
+        format!(
+            "version = 1\nprovider = \"{provider}\"\naccount = \"ada\"\nrunner = \"runner-1\"\n\
+             target = \"{target}\"\n{more}"
+        )
+    };
+    let google = "secret = \"op://connections/ada\"\ninclude = [\"file:doc\"]\n";
+    let documents = [
+        (
+            "code",
+            document("github", "files/code", "include = [\"ada/*\"]\n"),
+        ),
+        ("papers", document("google", "files/papers", google)),
+        ("broken", document("google", "files/broken", "")),
+    ]
+    .map(|(name, text)| (connections::key_of(name), text));
+    assert_eq!(connections::both_ways(&documents), ["files/papers"]);
+    assert_eq!(connections::one_way(&documents), ["files/code"]);
+    assert!(connections::both_ways(&documents[..1]).is_empty());
 }

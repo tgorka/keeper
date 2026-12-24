@@ -7,12 +7,13 @@ use std::path::Path;
 use keeper_jobs_api::model::{Job, JobClaim};
 use keeper_ports::{Rejection, Source, Unit};
 use keeper_settings::connections::{
-    change, is_saving, read, refused_before, refused_since, Ask, ConnectionChange as Change,
-    ConnectionDocumentVm, ConnectionEnd, ConnectionOpenState as Open, ConnectionRefusedVm,
-    ConnectionRunsVm, ConnectionVm, DriveConnectionsVm, Known, Run,
+    asked_params, change, is_saving, origin, read, refused_before, refused_since, Ask,
+    ConnectionChange as Change, ConnectionDocumentVm, ConnectionEnd, ConnectionFindVm,
+    ConnectionOpenState as Open, ConnectionOriginVm, ConnectionRefusedVm, ConnectionRunsVm,
+    ConnectionSettleVm, ConnectionVm, DriveConnectionsVm, Known, Run,
 };
 use keeper_settings::publish::{send_waiting, Target};
-use keeper_settings_api::connections::{key_of, Direction, Every, Provider};
+use keeper_settings_api::connections::{key_of, Choice, Direction, Every, Keep, Provider};
 use keeper_settings_api::write::DomainKind;
 use keeper_testkit::hub::Hub;
 use serde_json::{json, Map, Value};
@@ -636,6 +637,7 @@ fn an_ask_is_said_before_its_job_is_here() {
             connection: "code".to_owned(),
             runner: "runner-1".to_owned(),
             at_ms: NOW,
+            choices: Vec::new(),
             refused: refused.map(|code| (Some(code.to_owned()), code.to_owned())),
         }];
         // The same while the drive's other runs are not here: one is enough.
@@ -890,4 +892,364 @@ fn a_device_out_of_reach_calls_nobody_late() {
     let unknown = "No run is known on this device.";
     assert_eq!((said.no_run.as_deref(), said.due_ms), (Some(unknown), None));
     assert_eq!(only(seen(&target, Known::default(), NOW)).runs, None);
+}
+
+// ── What a person chooses (E12 S4, D-95) ──────────────────────────────────
+
+/// A drive that follows papers of Google's into `files/papers`, with a plan that
+/// was changed on two sides, a talk that was too, and a note changed here alone.
+struct Papers {
+    hub: Hub,
+    source: Source,
+    dir: tempfile::TempDir,
+}
+
+const PLAN_URL: &str = "https://docs.google.com/document/d/doc/edit";
+const TALK_URL: &str = "https://docs.google.com/presentation/d/talk/edit";
+
+fn entry_id(n: u32) -> String {
+    format!("01JF{n:022}")
+}
+
+/// `google`'s document, whose edits go `direction`.
+fn googles(direction: &str) -> String {
+    format!(
+        "version = 1\nprovider = \"google\"\naccount = \"ada\"\ninclude = [\"file:doc\"]\n\
+         secret = \"op://connections/ada\"\nrunner = \"runner-1\"\n\
+         target = \"files/papers\"\ndirection = \"{direction}\"\n"
+    )
+}
+
+impl Papers {
+    fn new(direction: &str) -> Self {
+        let hub = Hub::new();
+        put(&hub, "code", &googles(direction), NOW - DAY);
+        hub.put("actors", object(json!({"id": "ana", "kind": "person"})));
+        let (source, _) = hub.source("own", "ana", "ana.1");
+        let unit = Unit::of("files_drive", "own/main");
+        source.replica.subscribe(unit).expect("asked");
+        let papers = Self {
+            hub,
+            source,
+            dir: tempfile::tempdir().expect("a directory"),
+        };
+        papers.entry(1, 1, "main", "dir", "server");
+        papers.entry(2, 1, "files", "dir", "ana");
+        papers.entry(3, 2, "papers", "dir", "ana");
+        papers.entry(4, 3, "Plan.md", "file", "ana");
+        papers.entry(5, 3, "Plan.outside.md", "file", "connection-own");
+        papers.entry(6, 3, "Talk.pptx", "file", "ana");
+        papers.entry(7, 3, "Talk.outside.pptx", "file", "connection-own");
+        papers.entry(8, 3, "Note.md", "file", "ana");
+        papers
+    }
+
+    fn entry(&self, n: u32, parent: u32, name: &str, kind: &str, author: &str) {
+        self.hub.put(
+            "files_entries",
+            object(json!({
+                "id": entry_id(n), "domain": "own", "drive_key": "own/main",
+                "parent_id": entry_id(parent), "name": name, "name_fold": name.to_lowercase(),
+                "kind": kind, "lifecycle": "live", "revision": format!("{n}0"),
+                "author_actor": author,
+            })),
+        );
+        self.source.replica.sync_now();
+    }
+
+    fn with<T>(
+        &self,
+        runs: &[Run],
+        asks: &[Ask],
+        f: impl FnOnce(&Target<'_>, Known<'_>) -> T,
+    ) -> T {
+        let known = Known {
+            runs: Some(runs),
+            since_ms: Some(1),
+            asks,
+        };
+        f(
+            &target(&self.source, DomainKind::Personal, self.dir.path()),
+            known,
+        )
+    }
+
+    /// The conflicts by their names here.
+    fn conflicts(&self, runs: &[Run], asks: &[Ask]) -> Vec<ConnectionFindVm> {
+        let said = self.with(runs, asks, |target, known| {
+            only(seen(target, known, NOW)).runs
+        });
+        let found = said.expect("they are here").found.expect("a run told");
+        found.conflicts
+    }
+
+    fn settle(&self, runs: &[Run], asks: &[Ask], n: u32) -> ConnectionSettleVm {
+        let mut conflicts = self.conflicts(runs, asks).into_iter();
+        let conflict = conflicts.find(|one| one.entry_id == Some(entry_id(n)));
+        conflict.and_then(|one| one.settle).expect("a conflict")
+    }
+
+    fn origin(&self, runs: &[Run], n: u32, head: Option<&str>) -> Option<ConnectionOriginVm> {
+        self.with(runs, &[], |target, known| {
+            origin(target, known, NOW, &entry_id(n), head).expect("reads")
+        })
+    }
+}
+
+/// A result as the runner writes one, with these `conflicts`.
+fn told(ended_ms: u64, conflicts: &[(&str, u32, &str)], skipped: Value) -> Value {
+    let conflicts: Vec<Value> = conflicts
+        .iter()
+        .map(|(path, n, kind)| json!({"path": path, "entry_id": entry_id(*n), "kind": kind}))
+        .collect();
+    let item = |name: &str, path: &str, url: &str| json!({"name": name, "revision": "2026-12-20T08:14:03.120Z", "path": path, "url": url});
+    json!({"ended_at_ms": ended_ms, "result": {
+        "connection": "code", "outcome": if conflicts.is_empty() { "ok" } else { "partial" },
+        "counts": {"added": 0, "changed": 0, "removed": 0, "unchanged": 3, "sent": 0},
+        "items": [item("Plan", "Plan.md", PLAN_URL), item("Talk", "Talk.pptx", TALK_URL)],
+        "conflicts": conflicts, "skipped": skipped, "offered": [], "more": 0,
+    }})
+}
+
+const BOTH: [(&str, u32, &str); 3] = [
+    ("Plan.md", 4, "changed_both"),
+    ("Talk.pptx", 6, "changed_both"),
+    ("Note.md", 8, "changed_here"),
+];
+
+fn scheduled(n: u32, ended_ms: u64, more: Value) -> Run {
+    run(job(n, "succeeded", ended_ms - 60_000, more))
+}
+
+/// The run that carries `keep` for the file `entry`, asked for at `at_ms`.
+fn resolving(n: u32, state: &str, at_ms: u64, entry: u32, keep: &str, more: Value) -> Job {
+    let mut job = job(n, state, at_ms, more);
+    let input = json!({"refs": [], "params": {
+        "connection": "code", "runner": "runner-1", "reason": "asked",
+        "resolve": [{"entry_id": entry_id(entry), "keep": keep}],
+    }});
+    job.input = Some(serde_json::from_value(input).expect("an input"));
+    job
+}
+
+/// E12-REQ-12: each conflict names the text beside it, with what both are compared
+/// by, and offers both; one that was only changed here offers the outside one.
+#[test]
+fn a_conflict_offers_the_two_texts_a_runner_acts_on() {
+    let papers = Papers::new("both");
+    let runs = [scheduled(1, NOW - HOUR, told(NOW - HOUR, &BOTH, json!([])))];
+    let conflicts = papers.conflicts(&runs, &[]);
+    assert_eq!(conflicts.len(), 3);
+    let plan = papers.settle(&runs, &[], 4);
+    let outside = plan.outside.expect("it stands beside it");
+    assert_eq!(
+        (outside.entry_id.as_str(), outside.revision.as_str()),
+        (entry_id(5).as_str(), "50")
+    );
+    assert_eq!(plan.revision.as_deref(), Some("40"));
+    assert_eq!(plan.keeps, [Keep::Here, Keep::Outside]);
+    assert_eq!((plan.chosen, plan.again), (None, None));
+    assert_eq!(papers.settle(&runs, &[], 6).keeps.len(), 2);
+    let note = papers.settle(&runs, &[], 8);
+    assert_eq!((note.outside, note.keeps), (None, vec![Keep::Outside]));
+
+    // A person's own file of the name is no text from outside.
+    papers.entry(5, 3, "Plan.outside.md", "file", "ana");
+    assert_eq!(papers.settle(&runs, &[], 4).outside, None);
+    // A runner of a source that is only read keeps no second text and acts on no
+    // choice, so a file of such a name is one of the source's own.
+    let text = googles("both");
+    let text = text.replace("google", "omi").replace("\"both\"", "\"in\"");
+    put(
+        &papers.hub,
+        "code",
+        &text.replace("file:doc", "*"),
+        NOW - DAY,
+    );
+    papers.source.replica.sync_now();
+    assert_eq!(papers.settle(&runs, &[], 8).keeps, []);
+    let talk = papers.settle(&runs, &[], 6);
+    assert_eq!((talk.outside, talk.keeps), (None, vec![]));
+
+    // Google's runs act on one for files, and for contacts whose edits go back.
+    for (what, direction, keeps) in [
+        ("folder:1XyZ", "in", vec![Keep::Outside]),
+        ("contacts", "both", vec![Keep::Outside]),
+        ("contacts", "in", vec![]),
+        ("calendar:primary", "in", vec![]),
+    ] {
+        let text = googles(direction).replace("file:doc", what);
+        put(&papers.hub, "code", &text, NOW - DAY);
+        papers.source.replica.sync_now();
+        let note = papers.settle(&runs, &[], 8);
+        assert_eq!(note.keeps, keeps, "{what} {direction}");
+    }
+}
+
+/// E12-REQ-13: from the press to its end a choice says where it is and to whom it
+/// went, and nothing more can be chosen for that file meanwhile.
+#[test]
+fn a_choice_says_where_it_is_until_its_run_ends() {
+    let papers = Papers::new("both");
+    let found = scheduled(1, NOW - HOUR, told(NOW - HOUR, &BOTH, json!([])));
+    let ask = |refused: Option<&str>| Ask {
+        connection: "code".to_owned(),
+        runner: "runner-1".to_owned(),
+        at_ms: NOW - 1_000,
+        choices: vec![Choice {
+            entry_id: entry_id(4),
+            keep: Keep::Outside,
+        }],
+        refused: refused.map(|code| (Some(code.to_owned()), code.to_owned())),
+    };
+    let sending = papers.settle(std::slice::from_ref(&found), &[ask(None)], 4);
+    let chosen = sending.chosen.expect("it is on its way");
+    assert_eq!(
+        (chosen.keep, chosen.state, chosen.runner.as_str()),
+        (Keep::Outside, Open::Sending, "runner-1")
+    );
+    assert_eq!(sending.keeps, []);
+    let other = papers.settle(std::slice::from_ref(&found), &[ask(None)], 6);
+    assert_eq!((other.chosen, other.keeps.len()), (None, 2));
+
+    let queued = resolving(2, "queued", NOW - 900, 4, "outside", json!({}));
+    let runs = [found.clone(), run(queued)];
+    let waits = papers.settle(&runs, &[], 4).chosen.expect("it waits");
+    assert_eq!((waits.state, waits.since_ms), (Open::Waiting, NOW - 900));
+    let claimed = resolving(2, "claimed", NOW - 900, 4, "outside", json!({}));
+    let runs = [found.clone(), held(claimed, NOW - 500)];
+    let runs_now = papers.settle(&runs, &[], 4).chosen.expect("it runs");
+    assert_eq!(
+        (runs_now.state, runs_now.since_ms),
+        (Open::Running, NOW - 500)
+    );
+
+    // The run settled it: the next result does not name it any more.
+    let left = &BOTH[1..];
+    let done = resolving(
+        2,
+        "succeeded",
+        NOW - 900,
+        4,
+        "outside",
+        told(NOW - 10, left, json!([])),
+    );
+    let conflicts = papers.conflicts(&[found.clone(), run(done)], &[]);
+    let names: Vec<&str> = conflicts.iter().map(|one| one.path.as_str()).collect();
+    assert_eq!(names, ["Talk.pptx", "Note.md"]);
+
+    // The server did not take it: it may be chosen again, and says why.
+    let refused = papers.settle(&[found], &[ask(Some("hq.job.forbidden"))], 4);
+    assert_eq!(refused.keeps.len(), 2);
+    let why = "Only an editor of this drive can start a run.";
+    assert_eq!(refused.again.as_deref(), Some(why));
+}
+
+/// E12-REQ-13: when the run fails the conflict is there again with its sentence,
+/// and so is one a run that ended well left as it was.
+#[test]
+fn a_choice_that_settled_nothing_says_why() {
+    let papers = Papers::new("both");
+    let found = scheduled(1, NOW - HOUR, told(NOW - HOUR, &BOTH, json!([])));
+    let after = |state: &str, more: Value| {
+        let choosing = run(resolving(2, state, NOW - 900, 4, "here", more));
+        let said = papers.settle(&[found.clone(), choosing], &[], 4);
+        assert_eq!((said.chosen, said.keeps.len()), (None, 2));
+        said.again.expect("a sentence")
+    };
+    let failed = json!({
+        "ended_at_ms": NOW - 10, "error_code": "connection.sync.signed_out",
+        "error_sentence": "Google wants the account to sign in again.",
+    });
+    assert_eq!(
+        after("failed", failed),
+        "The run failed. The runner could not sign in to the source. \
+         Google wants the account to sign in again."
+    );
+    assert_eq!(
+        after("cancelled", json!({"ended_at_ms": NOW - 10})),
+        "The run was cancelled before it settled this."
+    );
+    let why = "Google does not let this account change it";
+    let left = json!([{"path": "Plan.md", "reason": why}]);
+    assert_eq!(
+        after("succeeded", told(NOW - 10, &BOTH, left)),
+        format!("The runner left it: {why}.")
+    );
+    assert_eq!(
+        after("succeeded", told(NOW - 10, &BOTH, json!([]))),
+        "The run ended and left it as it was. It asks once more where one of the texts changed \
+         after the choice."
+    );
+
+    // Once another run looked, an older choice has nothing to say any more.
+    let old = json!({"ended_at_ms": NOW - 2 * HOUR, "error_code": null, "error_sentence": null});
+    let old = run(resolving(3, "dead", NOW - 3 * HOUR, 4, "here", old));
+    assert_eq!(papers.settle(&[old, found], &[], 4).again, None);
+}
+
+/// The choice goes as the contract's `resolve`, and only where there is one.
+#[test]
+fn the_params_of_a_run_carry_a_choice() {
+    let choice = Choice {
+        entry_id: entry_id(4),
+        keep: Keep::Outside,
+    };
+    let params = asked_params("code", "runner-1", Some(&choice));
+    assert_eq!(
+        Value::Object(params),
+        json!({
+            "connection": "code", "runner": "runner-1", "reason": "asked",
+            "resolve": [{"entry_id": entry_id(4), "keep": "outside"}],
+        })
+    );
+    assert!(!asked_params("code", "runner-1", None).contains_key("resolve"));
+}
+
+/// E12-REQ-14: a file is known as Google's by the last run or by its own head,
+/// with its original's address and whether edits go back; no other file is.
+#[test]
+fn a_copy_of_googles_is_known_with_its_original() {
+    let runs = [scheduled(1, NOW - HOUR, told(NOW - HOUR, &BOTH, json!([])))];
+    for (direction, sends) in [("in", false), ("both", true)] {
+        let papers = Papers::new(direction);
+        let plan = papers.origin(&runs, 4, None).expect("a copy");
+        assert_eq!((plan.copy, plan.provider), (true, Provider::Google));
+        assert_eq!(plan.connection.as_deref(), Some("code"));
+        assert_eq!(plan.url.as_deref(), Some(PLAN_URL));
+        assert_eq!((plan.sends, plan.stays), (sends, None), "{direction}");
+        assert_eq!(plan.conflict.expect("it is in one").path, "Plan.md");
+
+        // A presentation never goes back, whatever the connection does.
+        let talk = papers.origin(&runs, 6, None).expect("a copy");
+        assert!(!talk.sends);
+        assert_eq!(talk.stays.is_some(), sends, "{direction}");
+
+        // Without a run that lists it the file's own head tells it.
+        papers.entry(9, 3, "Form.md", "file", "connection-own");
+        assert_eq!(papers.origin(&runs, 9, None), None);
+        let head = "https://docs.google.com/forms/d/f/edit";
+        let form = papers.origin(&[], 9, Some(head)).expect("a copy");
+        assert_eq!((form.url.as_deref(), form.sends), (Some(head), false));
+        // Its head may be anybody's words: only an address of Google's is one.
+        for odd in [
+            "http://docs.google.com/document/d/x/edit",
+            "https://docs.google.com.example.org/document/d/x",
+            "https://example.org/?docs.google.com",
+            "https://example.org\\.google.com/x",
+            "https://docs.google.com@example.org/x",
+            "https://example.org\t.google.com/x",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(papers.origin(&[], 9, Some(odd)), None, "{odd}");
+        }
+    }
+    let papers = Papers::new("both");
+    // What lies elsewhere in the drive is its person's own, unless it says so.
+    papers.entry(10, 2, "Mine.md", "file", "ana");
+    assert_eq!(papers.origin(&runs, 10, None), None);
+    let left = papers.origin(&runs, 10, Some(PLAN_URL)).expect("a copy");
+    assert_eq!((left.connection, left.sends), (None, false));
+    assert!(left.stays.is_some());
+    assert_eq!(papers.origin(&runs, 99, None), None);
 }

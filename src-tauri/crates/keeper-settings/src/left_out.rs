@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use keeper_paths::names::name_fold;
+use keeper_ports::outside::{self, Among};
 use keeper_ports::{LinkState, Replica, Source, CONFLICT};
+use keeper_settings_api::connections::both_ways;
 use keeper_settings_api::search::{is_temp, LeftOut, Reach, SearchDoc, SEARCH_KEY, TEMP};
 use keeper_settings_api::write::DomainKind;
 use keeper_settings_api::Refusal;
@@ -199,7 +201,7 @@ fn text_of(own: Option<String>, general: General<'_>) -> Result<Option<String>, 
     match (own, general) {
         (Some(text), _) => Ok(Some(text)),
         (None, None) => Ok(None),
-        (None, Some(general)) => match text_in(general) {
+        (None, Some(general)) => match text_in(general, SEARCH_KEY) {
             None if !is_here(general) => Err(()),
             text => Ok(text),
         },
@@ -314,11 +316,11 @@ const TAGGED: &str = "WITH RECURSIVE above (parent, path, depth) AS ( \
      SELECT a.path AS path FROM above a JOIN files_entries p ON p.id = a.parent \
      WHERE p.id = p.parent_id";
 
-/// The document's text in the general domain's replica.
-fn text_in(replica: &dyn Replica) -> Option<String> {
+/// The text of the document `key` in the general domain's replica.
+pub(crate) fn text_in(replica: &dyn Replica, key: &str) -> Option<String> {
     let sql = "SELECT key, value, value_blob FROM config_values WHERE key = ?1";
-    let rows = replica.query(sql, &[json!(SEARCH_KEY)]).ok()?;
-    let row = rows.iter().find(|row| text(row, "key") == SEARCH_KEY)?;
+    let rows = replica.query(sql, &[json!(key)]).ok()?;
+    let row = rows.iter().find(|row| text(row, "key") == key)?;
     row_text(row, |blob| replica.cached_blob(blob)).ok()
 }
 
@@ -499,6 +501,8 @@ struct Drive {
     folders: HashMap<String, (String, String)>,
     children: HashMap<String, Vec<String>>,
     files: HashMap<String, u32>,
+    /// The texts from outside, each counted with the file it stands beside (D-95).
+    outside: Vec<String>,
 }
 
 impl Drive {
@@ -507,6 +511,7 @@ impl Drive {
             folders: HashMap::new(),
             children: HashMap::new(),
             files: HashMap::new(),
+            outside: Vec::new(),
         };
         // A page at a time: the replica has one reader for everybody.
         let folders = "SELECT id, parent_id, name FROM files_entries \
@@ -537,6 +542,14 @@ impl Drive {
             drive
                 .files
                 .insert(text(&row, "parent_id").to_owned(), number(&row, "files"));
+        }
+        let replica = source.replica.as_ref();
+        let kept = outside::folders(replica, both_ways)?;
+        for text in outside::beside(replica, &source.database, &kept, Among::All)? {
+            if let Some(files) = drive.files.get_mut(&text.folder) {
+                *files = files.saturating_sub(1);
+            }
+            drive.outside.push(text.text);
         }
         Ok(drive)
     }
@@ -589,11 +602,14 @@ impl Drive {
             Some(tag) => {
                 let sql = "SELECT count(*) AS files FROM kg_file_refs r \
                      JOIN files_entries e ON e.id = r.entry_id \
-                     WHERE r.graph = ?1 AND e.kind = 'file' AND e.lifecycle = 'live' AND EXISTS \
+                     WHERE r.graph = ?1 AND e.kind = 'file' AND e.lifecycle = 'live' \
+                     AND e.id NOT IN (SELECT value FROM json_each(?3)) AND EXISTS \
                      (SELECT 1 FROM kg_node_tags nt JOIN kg_tags t ON t.id = nt.tag_id \
                       WHERE nt.graph = r.graph AND nt.node_id = r.node_id \
                       AND (t.text = ?2 OR substr(t.text, 1, length(?2) + 1) = ?2 || '/'))";
-                let found = rows(source, sql, &[json!(source.database), json!(tag)])?;
+                let outside = json!(json!(self.outside).to_string());
+                let asked = [json!(source.database), json!(tag), outside];
+                let found = rows(source, sql, &asked)?;
                 Some(found.first().map_or(0, |row| number(row, "files")))
             }
         };

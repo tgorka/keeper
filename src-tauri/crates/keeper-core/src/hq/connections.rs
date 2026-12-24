@@ -4,8 +4,8 @@
 //!
 //! It finds the domains, who the person is in them and their jobs; what is
 //! shown, what is written and every sentence is [`keeper_settings::connections`]'s.
-//! As with a home document, only keeper's own window reaches it: no operation of
-//! the catalogue changes a connection or starts a run of one.
+//! As with a home document, only keeper's own windows reach it: no operation of
+//! the catalogue changes a connection, starts a run of one or chooses for one.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -18,13 +18,15 @@ use keeper_jobs_api::command::JobInput;
 use keeper_jobs_api::model::RunsOn;
 use keeper_ports::{LinkState, Replica, Unit};
 use keeper_settings::connections::{
-    ask_refusal, asked_params, change, is_saving, read, refused_before, refused_since, Ask,
-    ConnectionChange, ConnectionRefusedVm, ConnectionsVm, Known, Run,
+    ask_refusal, asked_params, change, is_saving, origin, read, refused_before, refused_since, Ask,
+    ConnectionChange, ConnectionOriginVm, ConnectionRefusedVm, ConnectionVm, ConnectionsVm, Known,
+    Run,
 };
-use keeper_settings_api::connections::{CAPABILITY, JOB_KIND, MAX_ATTEMPTS};
+use keeper_settings_api::connections::{choices, Choice, Keep, CAPABILITY, JOB_KIND, MAX_ATTEMPTS};
 
 use crate::hq::left_out::Held;
 use crate::hq::{lock, sessions, Hq};
+use crate::notes::frontmatter::{FieldValue, Frontmatter};
 
 const NOT_HERE: &str =
     "This drive's settings are not on this device yet. They come with its next sync.";
@@ -178,6 +180,81 @@ impl Hq {
     /// there is none, or `None` once it is asked for, or waits to be. Blocking.
     #[must_use]
     pub fn sync_connection(&self, domain: &str, name: &str) -> Option<String> {
+        self.ask_for_run(domain, name, None, |connection| {
+            connection.runs.as_ref()?.ask_off.clone()
+        })
+    }
+
+    /// The person keeps one text of the conflict of the file `entry_id`, which the
+    /// connection `name` of `domain` is in: why nothing was sent, or `None` once a
+    /// run that names it was asked for, or waits to be. No file is written here:
+    /// the runner does it (D-95). A run under way is no reason to wait with it, for
+    /// it began without knowing. Blocking.
+    #[must_use]
+    pub fn keep_side(
+        &self,
+        domain: &str,
+        name: &str,
+        entry_id: &str,
+        keep: Keep,
+    ) -> Option<String> {
+        let choice = Choice {
+            entry_id: entry_id.to_owned(),
+            keep,
+        };
+        self.ask_for_run(domain, name, Some(&choice), |connection| {
+            // Without the drive's runs nobody here knows of a conflict.
+            let found = connection
+                .runs
+                .as_ref()
+                .and_then(|runs| runs.found.as_ref());
+            let mut conflicts = found.into_iter().flat_map(|found| &found.conflicts);
+            let conflict = conflicts.find(|one| one.entry_id.as_deref() == Some(entry_id));
+            let settle = conflict.and_then(|one| one.settle.as_ref());
+            match settle {
+                None => Some("This conflict is over: no run names it any more.".to_owned()),
+                Some(settle) if settle.chosen.is_some() => {
+                    Some("One of the two was chosen already.".to_owned())
+                }
+                Some(settle) if !settle.keeps.contains(&keep) => {
+                    Some("The runner takes no choice for this file.".to_owned())
+                }
+                Some(_) => None,
+            }
+        })
+    }
+
+    /// Where the file `entry_id` of `domain` is from, and the conflict it is in;
+    /// `None` where it is of its drive alone, and while that cannot be read. `text`
+    /// is the file's own, whose head may say it. Blocking.
+    #[must_use]
+    pub fn connection_origin(
+        &self,
+        domain: &str,
+        entry_id: &str,
+        text: Option<&str>,
+    ) -> Option<ConnectionOriginVm> {
+        let held = self.domains_held(Some(domain)).pop()?;
+        let now = now_ms();
+        let seen = self.runs_seen(&held, now);
+        let head = text.and_then(googles_address);
+        let found =
+            held.with(|target| origin(target, seen.known(), now, entry_id, head.as_deref()));
+        found.unwrap_or_else(|error| {
+            tracing::warn!(domain, %error, "where a file is from was not read");
+            None
+        })
+    }
+
+    /// Ask for a run of the connection `name` of `domain`, to do `choice` where
+    /// there is one, unless `off` says why not.
+    fn ask_for_run(
+        &self,
+        domain: &str,
+        name: &str,
+        choice: Option<&Choice>,
+        off: impl FnOnce(&ConnectionVm) -> Option<String>,
+    ) -> Option<String> {
         // Two presses are one run: the second sees what the first asked for.
         let one = asking(domain);
         let _one = lock(&one);
@@ -198,7 +275,7 @@ impl Hq {
         let Some(connection) = vm.connections.into_iter().find(|one| one.name == name) else {
             return no("This connection is not there any more.");
         };
-        if let Some(off) = connection.runs.and_then(|runs| runs.ask_off) {
+        if let Some(off) = off(&connection) {
             return Some(off);
         }
         let Some(document) = connection.document else {
@@ -208,7 +285,7 @@ impl Hq {
             kind: JOB_KIND.to_owned(),
             input: Some(JobInput {
                 refs: Vec::new(),
-                params: asked_params(name, &document.runner),
+                params: asked_params(name, &document.runner, choice),
             }),
             runs_on: RunsOn::Node(CAPABILITY.to_owned()),
             max_attempts: MAX_ATTEMPTS,
@@ -313,6 +390,7 @@ impl Hq {
                     connection: word("connection")?,
                     runner: word("runner")?,
                     at_ms: entry.queued_at_ms,
+                    choices: choices(params),
                     refused: (entry.state == EntryState::Refused)
                         .then(|| (entry.code, entry.sentence.unwrap_or_default())),
                 })
@@ -340,6 +418,18 @@ impl Hq {
         }
         seen
     }
+}
+
+/// The address a file's own head names as its original at Google.
+fn googles_address(text: &str) -> Option<String> {
+    let (head, _) = Frontmatter::parse(text);
+    let Some(FieldValue::Map(google)) = head.get("google") else {
+        return None;
+    };
+    google.iter().find_map(|(key, value)| match value {
+        FieldValue::Str(url) if key == "url" => Some(url.clone()),
+        _ => None,
+    })
 }
 
 /// Send what `hq`'s drives follow at once, then again whenever it differs from

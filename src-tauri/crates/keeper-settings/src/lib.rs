@@ -25,6 +25,9 @@
 //! - [`left_out`]: what a drive leaves out of the search, with how many files
 //!   each line leaves out, and a change of it written to its domain's
 //!   `config_values` row.
+//! - [`old_versions`]: how long a drive keeps old versions, whose document says
+//!   it, and an owner's change of it written to its domain's `config_values` row
+//!   (D-97).
 //! - `live` (feature `module`): what is set for a drive, as the graph's levels
 //!   say it (D-78).
 //! - [`publish`]: a home document a person saved in their own drive, written
@@ -66,6 +69,7 @@ pub mod live;
 pub mod models;
 pub mod move_once;
 pub mod moved;
+pub mod old_versions;
 pub mod publish;
 pub mod records;
 pub mod restore;

@@ -41,6 +41,14 @@ pub struct Listed {
     /// path (122.6); a listing fills it, absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<EntryFacts>,
+    /// The entry of the text from outside that stands beside it until a person
+    /// chooses one of the two (D-95); a listing fills it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
+    /// It is such a text itself, of the file with this entry: a person sees the
+    /// two as one. The runner that wrote it finds it by its listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_of: Option<String>,
 }
 
 /// A folder and its live entries, root excluded, ordered by fold then id.
@@ -305,6 +313,12 @@ impl Files {
         Ok(current)
     }
 
+    /// Whether whoever opened this may know of `entry` ([`Files::without_logs`]).
+    /// Every way from an id to a file asks here, one that was removed too.
+    pub(crate) fn shows(&self, entry: &Entry) -> bool {
+        !self.logs_hidden || !is_reserved_drive_key(&entry.drive_key)
+    }
+
     /// The live entry `target` names.
     pub fn resolve(&self, target: &Target) -> Result<Entry, FilesError> {
         match target {
@@ -312,7 +326,7 @@ impl Files {
             Target::Entry(id) => self
                 .entry(id)?
                 .filter(|entry| entry.lifecycle == Lifecycle::Live)
-                .filter(|entry| !self.logs_hidden || !is_reserved_drive_key(&entry.drive_key))
+                .filter(|entry| self.shows(entry))
                 .ok_or_else(|| FilesError::NotFound(format!("entry {id}"))),
         }
     }
@@ -405,6 +419,8 @@ impl Files {
             node: None,
             tags: Vec::new(),
             facts: None,
+            outside: None,
+            outside_of: None,
         }
     }
 
@@ -448,6 +464,7 @@ impl Files {
             .map(|(entry, path)| (entry, path.as_str()))
             .collect();
         let mut facts = self.facts_of(&pairs, &untrusted)?;
+        let besides = self.besides(&folder.id, &children)?;
         let entries = children
             .iter()
             .zip(paths)
@@ -466,6 +483,13 @@ impl Files {
                     listed.tags = note.tags;
                 }
                 listed.facts = facts.remove(&entry.id);
+                for one in &besides {
+                    if one.of == entry.id {
+                        listed.outside = Some(one.text.clone());
+                    } else if one.text == entry.id {
+                        listed.outside_of = Some(one.of.clone());
+                    }
+                }
                 Ok(listed)
             })
             .collect::<Result<Vec<_>, FilesError>>()?;

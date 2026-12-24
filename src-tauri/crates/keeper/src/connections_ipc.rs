@@ -1,6 +1,6 @@
 //! What the drives of this device follow outside keeper (D-88), for Settings and
-//! for Sync on the map: the stream both read and the two commands keeper's app
-//! window asks. What is shown, what is written and every sentence is
+//! for Sync on the map: the stream both read and the commands keeper's windows
+//! ask. What is shown, what is written and every sentence is
 //! `keeper_core::hq::connections`'s; this calls it here or, in daemon mode, in
 //! `keeperd`, which holds the drives.
 //!
@@ -9,7 +9,10 @@
 
 use keeper_core::hq::connections::follow;
 use keeper_core::vm::IpcError;
-use keeper_settings::connections::{ConnectionChange, ConnectionRefusedVm, ConnectionsVm};
+use keeper_settings::connections::{
+    ConnectionChange, ConnectionOriginVm, ConnectionRefusedVm, ConnectionsVm,
+};
+use keeper_settings_api::connections::Keep;
 use tauri::ipc::Channel;
 
 use crate::files_entry_ipc::open_failure;
@@ -74,4 +77,50 @@ pub async fn connection_sync_now(
     tauri::async_runtime::spawn_blocking(move || Relayed::Here(hq.sync_connection(&domain, &name)))
         .await
         .map_err(|error| open_failure(error.to_string()))
+}
+
+/// The person keeps one text of the conflict of the file `entry_id`, by a run of
+/// the connection `name` of `domain` (D-95): why none was asked for; `null` once
+/// one is, or waits to be. Neither text is written here.
+#[tauri::command]
+pub async fn connection_keep(
+    domain: String,
+    name: String,
+    entry_id: String,
+    keep: Keep,
+) -> Result<Relayed<Option<String>>, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let args = serde_json::json!({
+            "domain": domain, "name": name, "entry_id": entry_id, "keep": keep,
+        });
+        return crate::left_out_ipc::pair::ask("connection_keep", args).await;
+    }
+    let hq = crate::hq_ipc::require()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Relayed::Here(hq.keep_side(&domain, &name, &entry_id, keep))
+    })
+    .await
+    .map_err(|error| open_failure(error.to_string()))
+}
+
+/// Where the file `entry_id` of `domain` is from, and the conflict it is in;
+/// `null` where it is of its drive alone. `text` is what the window shows of it.
+#[tauri::command]
+pub async fn connection_origin(
+    domain: String,
+    entry_id: String,
+    text: Option<String>,
+) -> Result<Relayed<Option<ConnectionOriginVm>>, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let args = serde_json::json!({"domain": domain, "entry_id": entry_id, "text": text});
+        return crate::left_out_ipc::pair::ask("connection_origin", args).await;
+    }
+    let hq = crate::hq_ipc::require()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Relayed::Here(hq.connection_origin(&domain, &entry_id, text.as_deref()))
+    })
+    .await
+    .map_err(|error| open_failure(error.to_string()))
 }
