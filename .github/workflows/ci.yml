@@ -171,13 +171,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo clippy -p keeper -p keeper-companion-host --all-targets -- -D warnings
+      - run: cargo clippy -p keeper -p keeper-recorder -p keeper-companion-host --all-targets -- -D warnings
         working-directory: src-tauri
       # The shell's Linux wire test spawns `keeper-cli mcp` beside its own
       # test binary (`target/debug/keeper-cli`, E02.2).
       - run: cargo build -p keeper-cli
         working-directory: src-tauri
-      - run: cargo nextest run -p keeper -p keeper-companion-host --no-tests=pass
+      - run: cargo nextest run -p keeper -p keeper-recorder -p keeper-companion-host --no-tests=pass
         working-directory: src-tauri
       # The test run rewrites the ts-rs bindings of every type it exports; a
       # committed binding that differs from what the Rust says fails here.

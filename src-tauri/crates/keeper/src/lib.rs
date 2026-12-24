@@ -119,14 +119,8 @@ mod org_models;
 mod providers_ipc;
 #[cfg(desktop)]
 mod quitting;
-mod recorder;
-// Audio on Linux: the microphone and the computer's sound through GStreamer.
-#[cfg(target_os = "linux")]
-mod recorder_linux;
 // Dictation on Linux: the microphone for as long as a person speaks a draft (story 2.7).
 mod dictation_ipc;
-#[cfg(target_os = "linux")]
-mod dictation_linux;
 // Audio recording as the river map asks for it: setup, start, pause, resume.
 mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
