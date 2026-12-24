@@ -12,6 +12,7 @@ import { NodeOpen, openerFor } from "@/lib/contributions/node-open";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { OldVersionsKeepVm } from "@/lib/ipc/gen/OldVersionsKeepVm";
+import { RIPE_MS } from "@/lib/stores/proposed-drafts";
 import {
   DAY_MS,
   type FakeDrive,
@@ -22,27 +23,32 @@ import { VERSIONS_SIGN } from "./later";
 import { areOpen, offerSettings, settingsStore, useSettingsHere } from "./module-settings";
 import { MediaPlace, pageOf, VERSIONS_EVERY_MS, VersionsPlace, versionsVm } from "./old-versions";
 import {
+  GREW_SENTENCE,
   KEEP_LABEL,
   LISTED,
   MORE_LABEL,
   MOVED_SENTENCE,
+  NOT_HEARD,
   NOTHING_DUE,
   questionOf,
   REMOVE_LABEL,
+  SETTLES_EVERY_MS,
   START_AWAY,
   START_FORBIDDEN,
   START_UNANSWERED,
-  STARTED_ELSEWHERE,
+  STARTED_BEFORE,
   STARTED_SENTENCE,
   SWEPT_EVERY_MS,
   SWEPT_SENTENCE,
   TRY_LABEL,
+  UNSETTLED,
 } from "./old-versions-open";
 import {
   dayOf,
   NO_VERSIONS,
   readVersions,
   SERVER_OLDER,
+  SETTING_AWAY,
   VERSIONS_AWAY,
   versionsStore,
 } from "./old-versions-read";
@@ -125,6 +131,8 @@ const alpha = (more: Partial<FakeDrive> = {}) =>
   drive("alpha", { own: MEDIA_90, versions: theirs(), ...more });
 
 beforeEach(() => {
+  // Only what the clock says: an answer has to be meant for the question it stands under.
+  vi.useFakeTimers({ toFake: ["Date"] });
   calls = [];
   drawnStore.setState({ drawn: true });
   showingStore.setState({ ids: [] });
@@ -135,6 +143,7 @@ afterEach(() => {
   offerSettings([]);
   resetCoreClientForTest();
   vi.clearAllMocks();
+  vi.useRealTimers();
 });
 
 // ── The page ─────────────────────────────────────────────────────────────────────────────────
@@ -155,6 +164,27 @@ const setting = () => within(page()).getByRole("region", { name: "The setting" }
 const rows = (of: string) =>
   within(within(page()).getByRole("region", { name: of })).getAllByRole("listitem");
 const question = () => within(page()).queryByRole("group", { name: REMOVE_LABEL });
+/** The press of the button, until the question stands there. */
+const ask = async () => {
+  press(REMOVE_LABEL);
+  await waitFor(() => expect(question()).not.toBeNull());
+};
+/** An answer to the question that came up a while ago. */
+const answer = (name: string) => {
+  vi.setSystemTime(Date.now() + RIPE_MS);
+  press(name);
+};
+const moreDays = (days: number): OldVersionsKeepVm => ({ keepDays: days, scope: "media" });
+/** One more, due by 180 days too. */
+const quay = () => old("quay", { size: 2_000_000, replaced_at_ms: NOW - 200 * DAY_MS });
+/** What looks by itself every `ms` now. */
+const lookers = (every: { mock: { calls: unknown[][] } }, ms: number) =>
+  every.mock.calls.filter(([, each]) => each === ms).map(([look]) => look as () => void);
+const lookNow = async (looks: (() => void)[]) => {
+  const before = asked("files.old_versions").length;
+  await act(async () => looks[looks.length - 1]());
+  await waitFor(() => expect(asked("files.old_versions").length).toBeGreaterThan(before));
+};
 /** What the page says of an act. */
 const said = (sentence: string) => within(page()).findByText(sentence);
 
@@ -245,6 +275,57 @@ describe("whose setting it is (E09-REQ-22)", () => {
     expect(button(REMOVE_LABEL)).toBeNull();
   });
 
+  it("does not take a setting it cannot know for none", async () => {
+    const fake = oldVersionsFake({ now: NOW, drives: [alpha({ notHere: true })] });
+    fake.setAway(true);
+    serve(fake);
+    await openPage();
+    expect(setting()).toHaveTextContent(SETTING_AWAY);
+    expect(setting()).toHaveTextContent("not on this device yet");
+    expect(setting()).not.toHaveTextContent("nobody set anything");
+    expect(within(page()).queryByRole("radio")).toBeNull();
+    // The server knows it.
+    fake.setAway(false);
+    press("Try again");
+    await waitFor(() => expect(setting()).toHaveTextContent("90 days, audio and video"));
+    expect(setting()).not.toHaveTextContent(SETTING_AWAY);
+  });
+
+  it("names no folder's days where everything is kept for ever", async () => {
+    serve(oldVersionsFake({ now: NOW, drives: [alpha({ own: moreDays(0), folders: FOLDERS })] }));
+    await openPage();
+    expect(setting()).toHaveTextContent(`Kept for ever: ${THIS_DRIVES_OWN} setting.`);
+    expect(setting()).not.toHaveTextContent("files/code");
+    expect(setting()).not.toHaveTextContent("The days run from");
+  });
+
+  it("starts nothing while their own change is on its way, and looks until it is there", async () => {
+    const fake = oldVersionsFake({ now: NOW, drives: [alpha({ onItsWay: moreDays(365) })] });
+    serve(fake);
+    const every = vi.spyOn(globalThis, "setInterval");
+    await openPage();
+    // The server lists by the days before it still.
+    expect(setting()).toHaveTextContent("90 days, audio and video");
+    expect(within(setting()).getByRole("radio", { name: "365 days" })).toBeChecked();
+    expect(page()).toHaveTextContent(UNSETTLED);
+    expect(button(REMOVE_LABEL)).toBeNull();
+    Object.assign(fake.drive("alpha"), { own: moreDays(365), onItsWay: null });
+    await lookNow(lookers(every, SETTLES_EVERY_MS));
+    expect(await said(NOTHING_DUE)).toBeInTheDocument();
+    expect(setting()).toHaveTextContent("365 days, audio and video");
+    expect(page()).not.toHaveTextContent(UNSETTLED);
+    expect(started()).toEqual([]);
+    every.mockRestore();
+  });
+
+  it("says once who may, when a change is refused", async () => {
+    serve(oldVersionsFake({ now: NOW, drives: [alpha({ owner: false })] }));
+    await openPage();
+    fireEvent.click(within(setting()).getByRole("radio", { name: "365 days" }));
+    await waitFor(() => expect(within(page()).queryByRole("radio")).toBeNull());
+    expect(within(page()).getAllByText(/Only an owner of this drive/)).toHaveLength(1);
+  });
+
   it("removes nothing by a setting that cannot be followed, and says so", async () => {
     serve(oldVersionsFake({ now: NOW, drives: [alpha({ broken: true })] }));
     await openPage();
@@ -309,8 +390,7 @@ describe("the start (E09-REQ-14)", () => {
     // The last thing of the page, but for the frame's own way back.
     const all = within(page()).getAllByRole("button");
     expect(all[all.length - 2]).toHaveTextContent(REMOVE_LABEL);
-    press(REMOVE_LABEL);
-    await waitFor(() => expect(question()).not.toBeNull());
+    await ask();
     expect(started()).toEqual([]);
     expect(question()).toHaveFocus();
     expect(question()).toHaveTextContent(
@@ -320,8 +400,8 @@ describe("the start (E09-REQ-14)", () => {
       "The setting: 90 days, audio and video; files/code: 7 days; files/google: as the rest of the drive.",
     );
     expect(button(REMOVE_LABEL)).toBeNull();
-    fireEvent.click(button("Remove 3 old versions") as HTMLElement);
-    fireEvent.click(button("Starting…") as HTMLElement);
+    answer("Remove 3 old versions");
+    press("Starting…");
     expect(await said(STARTED_SENTENCE)).toBeInTheDocument();
     expect(started()).toHaveLength(1);
     expect(started()[0].input).toEqual({
@@ -344,25 +424,18 @@ describe("the start (E09-REQ-14)", () => {
     const fake = oldVersionsFake({ now: NOW, drives: [alpha()] });
     serve(fake);
     const every = vi.spyOn(globalThis, "setInterval");
-    const looks = () => every.mock.calls.filter(([, ms]) => ms === SWEPT_EVERY_MS);
+    const looks = () => lookers(every, SWEPT_EVERY_MS);
     await openPage();
     expect(looks()).toEqual([]);
-    press(REMOVE_LABEL);
-    await waitFor(() => expect(question()).not.toBeNull());
-    press("Remove 3 old versions");
+    await ask();
+    answer("Remove 3 old versions");
     await said(STARTED_SENTENCE);
     expect(looks()).toHaveLength(1);
-    const tick = async () => {
-      const before = asked("files.old_versions").length;
-      const [look] = looks()[looks().length - 1];
-      await act(async () => (look as () => void)());
-      await waitFor(() => expect(asked("files.old_versions").length).toBeGreaterThan(before));
-    };
-    await tick();
+    await lookNow(looks());
     expect(page()).toHaveTextContent(STARTED_SENTENCE);
     expect(rows("Due now, the largest first")).toHaveLength(DUE);
     fake.sweep();
-    await tick();
+    await lookNow(looks());
     expect(await said(SWEPT_SENTENCE)).toBeInTheDocument();
     expect(page()).not.toHaveTextContent(STARTED_SENTENCE);
     expect(page().querySelector("dl > div")?.textContent).toMatch(/^Due now00 bytes/);
@@ -378,7 +451,7 @@ describe("the start (E09-REQ-14)", () => {
     await openPage();
     fake.drive("alpha").started = { keep_days: 90, scope: "media" };
     press(REMOVE_LABEL);
-    expect(await said(STARTED_ELSEWHERE)).toBeInTheDocument();
+    expect(await said(STARTED_BEFORE)).toBeInTheDocument();
     expect(question()).toBeNull();
     expect(button(REMOVE_LABEL)).toBeNull();
     expect(started()).toEqual([]);
@@ -401,38 +474,131 @@ describe("the start (E09-REQ-14)", () => {
     expect(started()).toEqual([]);
   });
 
+  it("takes no second of two quick clicks for the answer", async () => {
+    serve(oldVersionsFake({ now: NOW, drives: [alpha()] }));
+    await openPage();
+    await ask();
+    // It stands where the button stood that was pressed.
+    press("Remove 3 old versions");
+    expect(button("Remove 3 old versions")).toBeEnabled();
+    expect(started()).toEqual([]);
+    answer("Remove 3 old versions");
+    await said(STARTED_SENTENCE);
+    expect(started()).toHaveLength(1);
+  });
+
+  it("asks anew when more is due by the answer than the question said", async () => {
+    const fake = oldVersionsFake({ now: NOW, drives: [alpha()] });
+    serve(fake);
+    await openPage();
+    await ask();
+    fake.drive("alpha").versions.push(quay());
+    answer("Remove 3 old versions");
+    expect(await said(GREW_SENTENCE)).toBeInTheDocument();
+    expect(started()).toEqual([]);
+    expect(question()).toHaveTextContent("Remove 4 old versions, 8.5 MB, from this drive?");
+    await waitFor(() => expect(question()).toHaveFocus());
+    // Nor is a quick click the answer to this one.
+    press("Remove 4 old versions");
+    expect(started()).toEqual([]);
+    answer("Remove 4 old versions");
+    await said(STARTED_SENTENCE);
+    expect(started()).toHaveLength(1);
+  });
+
   it("asks nothing when another device changed the days before the press, and shows the new list", async () => {
     const fake = oldVersionsFake({ now: NOW, drives: [alpha()] });
     serve(fake);
     await openPage();
-    fake.drive("alpha").own = { keepDays: 30, scope: "media" };
+    fake.drive("alpha").own = moreDays(30);
     press(REMOVE_LABEL);
     expect(await said(MOVED_SENTENCE)).toBeInTheDocument();
     expect(question()).toBeNull();
-    expect(rows("Due now, the largest first")).toHaveLength(DUE + 1);
+    // A stricter setting begins the days anew.
+    expect(rows("Waiting for their days")).toHaveLength(DUE + 1);
     expect(setting()).toHaveTextContent("30 days, audio and video");
     expect(started()).toEqual([]);
   });
 
-  it("starts nothing when the days changed under the question, and does not try again by itself", async () => {
+  it("starts nothing when the days changed under the question", async () => {
     const fake = oldVersionsFake({ now: NOW, drives: [alpha()] });
     serve(fake);
     await openPage();
+    await ask();
+    fake.drive("alpha").own = moreDays(180);
+    answer("Remove 3 old versions");
+    expect(await said(MOVED_SENTENCE)).toBeInTheDocument();
+    expect(question()).toBeNull();
+    expect(setting()).toHaveTextContent("180 days, audio and video");
+    expect(started()).toEqual([]);
+
+    // Nor when the list is read on meanwhile.
+    cleanup();
+    const long = Array.from({ length: LISTED + 7 }, (_, n) => old(`film-${n}`));
+    const other = oldVersionsFake({ now: NOW, drives: [alpha({ versions: long })] });
+    serve(other);
+    await openPage();
+    await ask();
+    other.drive("alpha").own = moreDays(180);
+    press(MORE_LABEL);
+    expect(await said(MOVED_SENTENCE)).toBeInTheDocument();
+    expect(question()).toBeNull();
+    expect(started()).toEqual([]);
+  });
+
+  it("starts nothing when the days change as it is sent, and does not try again by itself", async () => {
+    const versions = [...theirs(), quay()];
+    const fake = oldVersionsFake({ now: NOW, drives: [alpha({ versions })] });
+    serve(fake);
+    await openPage();
     fake.beforeStart(() => {
-      fake.drive("alpha").own = { keepDays: 30, scope: "media" };
+      fake.drive("alpha").own = moreDays(180);
     });
-    press(REMOVE_LABEL);
-    await waitFor(() => expect(question()).not.toBeNull());
-    press("Remove 3 old versions");
+    await ask();
+    answer("Remove 4 old versions");
     expect(await said(MOVED_SENTENCE)).toBeInTheDocument();
     expect(fake.starts).toHaveLength(1);
     expect(fake.drive("alpha").started).toBeNull();
-    expect(rows("Due now, the largest first")).toHaveLength(DUE + 1);
+    expect(rows("Due now, the largest first")).toHaveLength(1);
     expect(question()).toBeNull();
     // The new list may be started, by another press and another question.
     expect(button(REMOVE_LABEL)).not.toBeNull();
     fake.sweep();
-    expect(fake.removedAt("walk", "1")).toBeUndefined();
+    expect(fake.removedAt("quay", "1")).toBeUndefined();
+  });
+
+  it("starts nothing when the server is not heard once more", async () => {
+    const fake = oldVersionsFake({ now: NOW, drives: [alpha()] });
+    serve(fake);
+    await openPage();
+    await ask();
+    fake.setAway(true);
+    answer("Remove 3 old versions");
+    expect(await said(NOT_HEARD)).toBeInTheDocument();
+    expect(question()).toBeNull();
+    expect(started()).toEqual([]);
+  });
+
+  it("says that it was started when the start arrived and its answer did not", async () => {
+    const fake = oldVersionsFake({ now: NOW, drives: [alpha()] });
+    serve(fake);
+    await openPage();
+    await ask();
+    fake.beforeStart(() => {
+      fake.drive("alpha").started = { keep_days: 90, scope: "media" };
+      throw { code: "UNAVAILABLE", reason: "unanswered", message: "", retryable: true };
+    });
+    answer("Remove 3 old versions");
+    expect(await said(STARTED_SENTENCE)).toBeInTheDocument();
+    expect(page()).not.toHaveTextContent(START_UNANSWERED);
+  });
+
+  it("says that it is for every drive where the list has several", async () => {
+    const versions = [old("walk"), old("pier", { drive: "archive" })];
+    serve(oldVersionsFake({ now: NOW, drives: [alpha({ versions })] }));
+    await openPage();
+    await ask();
+    expect(question()).toHaveTextContent("The setting, for all drives of alpha: 90 days");
   });
 
   it("says why it was not started, and what nobody can say", async () => {
@@ -440,9 +606,8 @@ describe("the start (E09-REQ-14)", () => {
     serve(fake);
     await openPage();
     const start = async () => {
-      press(REMOVE_LABEL);
-      await waitFor(() => expect(question()).not.toBeNull());
-      press("Remove 3 old versions");
+      await ask();
+      answer("Remove 3 old versions");
     };
     for (const [reason, sentence] of [
       ["offline", START_AWAY],
@@ -470,7 +635,7 @@ describe("the start (E09-REQ-14)", () => {
     await waitFor(() => expect(question()).not.toBeNull());
     fireEvent.click(within(setting()).getByRole("radio", { name: "30 days" }));
     expect(question()).toBeNull();
-    await waitFor(() => expect(rows("Due now, the largest first")).toHaveLength(DUE + 1));
+    await waitFor(() => expect(rows("Waiting for their days")).toHaveLength(DUE + 1));
     expect(started()).toEqual([]);
   });
 
@@ -584,6 +749,20 @@ describe("on the map (E09-REQ-22)", () => {
     expect(line()).toBe(`None due · ${by}`);
   });
 
+  it("does not say 'for ever' of a drive whose setting is not here yet", async () => {
+    offerSettings(["media"]);
+    const all = oldVersionsFake({ now: NOW, drives: [alpha({ notHere: true })] });
+    all.setAway(true);
+    serve(all);
+    render(<Stones media={["alpha"]} />);
+    await waitFor(() =>
+      expect(place("versions")?.face.rows[0]?.detail).toBe("Its setting is not known here yet"),
+    );
+    act(() => void place("media")?.face.acts[0]?.run());
+    await waitFor(() => expect(settingRows()?.[0]?.value).toBe("Not known"));
+    expect(settingRows()[0]).toMatchObject({ layer: SETTING_AWAY, control: null });
+  });
+
   it("is no place where the device has no drive", async () => {
     serve();
     render(<Stones media={[]} />);
@@ -634,7 +813,7 @@ describe("on the map (E09-REQ-22)", () => {
     });
     expect(refused).toBeNull();
     expect(all.drive("alpha").own).toEqual({ keepDays: 30, scope: "media" });
-    await waitFor(() => expect(settingRows()[0].layer).toContain("4 old versions"));
+    await waitFor(() => expect(settingRows()[0].layer).toContain("none due"));
     expect(started()).toEqual([]);
 
     // Another device was first: nothing is written over, and the row says why.

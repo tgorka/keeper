@@ -155,8 +155,9 @@ number, the size and the setting: what is removed cannot be brought back in keep
 hour, and goes on with what becomes due later by the same setting. Fewer days, more files or another connection have to be
 started anew, and *For ever* stops it. If the setting was changed meanwhile, nothing is started and the new list stands there. A version with
 a name is never in the list; take the name away, and it is listed for all its days first. Also kept are what a file holds now, everything
-under `files/legal` and `files/records`, and what was deleted. Who is no owner sees all of it and no button. The same setting stands
-among those of the stones `media` and `recordings`. A backup keeps what it has for as long as it lives (D-97).
+under `files/legal` and `files/records`, and what was deleted. No device is told who owns a drive: once the server refused a person's
+change, they see all of it with no control, and one sentence says who may. The same setting stands among those of the stones `media`
+and `recordings`. A backup keeps what it has for as long as it lives (D-97).
 
 In the list of a file's versions the row of one that went stays, with who made it, when and how large it was, and says `Content
 removed` with the day. It can be neither read nor restored.

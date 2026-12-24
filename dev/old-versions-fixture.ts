@@ -22,6 +22,7 @@ import type { OldVersionsSettingVm } from "@/lib/ipc/gen/OldVersionsSettingVm";
 export const DAY_MS = 86_400_000;
 const CHOICES = [0, 30, 90, 180, 365];
 const OFFERED: OldVersionsKeepVm = { keepDays: 90, scope: "media" };
+const NOT_HERE = "This drive's settings are not on this device yet. They come with its next sync.";
 const NOT_OWNER = "Only an owner of this drive changes this, and the server says you are none.";
 const OPERATOR =
   "Only the operator of your keeper server changes this. It holds for every drive that has no setting of its own.";
@@ -54,6 +55,10 @@ export interface FakeDrive {
   broken?: boolean;
   /** The server refused a change of theirs. */
   refused?: boolean;
+  /** A change of theirs that is not with the server yet. */
+  onItsWay?: OldVersionsKeepVm | null;
+  /** Its documents are not all on this device. */
+  notHere?: boolean;
 }
 
 const failure = (code: string, reason: string) => ({
@@ -98,6 +103,24 @@ export function oldVersionsFake(options: {
   /** What happens once, right before the next start is judged. */
   let before: (() => void) | null = null;
   let away = false;
+  /** What each drive went by, the first since long ago: the server writes down when that changed. */
+  const inForce = new Map<string, { from: number; keeps: OldVersionsKeepVm | null }[]>();
+
+  /**
+   * Since when a drive's setting covers such a file as far as the present one does (`covered_since` of
+   * the contract): a stricter setting begins the days anew.
+   */
+  function coveredSince(domain: string, media: boolean): number {
+    const all = inForce.get(domain) ?? [];
+    const now = all[all.length - 1]?.keeps?.keepDays ?? 0;
+    let since = 0;
+    for (const { from, keeps } of [...all].reverse()) {
+      if (keeps === null || keeps.keepDays === 0 || keeps.keepDays > now) break;
+      if (!media && keeps.scope !== "all") break;
+      since = from;
+    }
+    return since;
+  }
 
   const at = (domain: string): FakeDrive => {
     const drive = drives.find((one) => one.domain === domain);
@@ -106,6 +129,10 @@ export function oldVersionsFake(options: {
   };
   const goesBy = (drive: FakeDrive) => {
     const keeps = drive.own ?? general;
+    const known = inForce.get(drive.domain) ?? [];
+    if (JSON.stringify(known[known.length - 1]?.keeps) !== JSON.stringify(keeps)) {
+      inForce.set(drive.domain, [...known, { from: known.length === 0 ? 0 : now, keeps }]);
+    }
     const setting =
       keeps === null || drive.broken === true ? null : settingOf(keeps, drive.folders);
     // A setting that covers more ends the start, and it stays ended when that turns back.
@@ -113,6 +140,10 @@ export function oldVersionsFake(options: {
     const layer = drive.own !== null ? "drive" : general !== null ? "general" : null;
     return { setting, layer } as const;
   };
+
+  const endsAt = ({ domain }: FakeDrive, one: Old, setting: OldVersionsSetting | null): number =>
+    Math.max(one.replaced_at_ms, coveredSince(domain, one.media !== false)) +
+    (setting?.keep_days ?? 0) * DAY_MS;
 
   function oldVersions(input: {
     target: { domain: string };
@@ -147,7 +178,7 @@ export function oldVersionsFake(options: {
           : on && (setting.scope === "all" || one.media !== false),
       )
       .map((one) => {
-        const due_at_ms = one.replaced_at_ms + (setting?.keep_days ?? 0) * DAY_MS;
+        const due_at_ms = endsAt(drive, one, setting);
         const due = one.removed_at_ms === undefined && now > due_at_ms;
         const group = one.removed_at_ms !== undefined ? 2 : due ? 0 : 1;
         return { one, due_at_ms, due, group };
@@ -207,18 +238,20 @@ export function oldVersionsFake(options: {
 
   const vmOf = (drive: FakeDrive): OldVersionsSettingVm => {
     const { layer } = goesBy(drive);
-    const refused = drive.refused === true;
+    const { notHere = false, onItsWay = null } = drive;
+    const refused = drive.refused === true && !notHere;
     return {
       domain: drive.domain,
       displayName: drive.displayName,
-      layer,
-      keeps: drive.own ?? general,
+      layer: notHere ? null : onItsWay !== null ? "drive" : layer,
+      keeps: notHere ? null : (onItsWay ?? drive.own ?? general),
+      known: !notHere,
       choices: CHOICES,
       offered: OFFERED,
-      fixed: drive.owner === null ? OPERATOR : refused ? NOT_OWNER : null,
+      fixed: drive.owner === null ? OPERATOR : notHere ? NOT_HERE : refused ? NOT_OWNER : null,
       again: drive.owner !== null && refused,
-      said: null,
-      saving: false,
+      said: onItsWay === null ? null : "Saving…",
+      waits: onItsWay !== null,
     };
   };
 
@@ -232,8 +265,7 @@ export function oldVersionsFake(options: {
         if (drive.started == null || setting === null) continue;
         for (const one of drive.versions) {
           const covered = setting.scope === "all" || one.media !== false;
-          const over = now > one.replaced_at_ms + setting.keep_days * DAY_MS;
-          if (covered && over) one.removed_at_ms ??= now;
+          if (covered && now > endsAt(drive, one, setting)) one.removed_at_ms ??= now;
         }
       }
     },

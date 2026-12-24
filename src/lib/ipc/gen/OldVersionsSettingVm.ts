@@ -14,6 +14,11 @@ layer: "drive" | "general" | null,
  */
 keeps: OldVersionsKeepVm | null, 
 /**
+ * Whether `keeps` is what the drive goes by. If not, `layer`'s document does
+ * not read here, or, without a `layer`, not every document is here yet.
+ */
+known: boolean, 
+/**
  * The days that may be chosen, and what keeper offers where there is no
  * setting.
  */
@@ -32,6 +37,7 @@ again: boolean,
  */
 said: string | null, 
 /**
- * A change is on its way: this answer is about to be another.
+ * A change made here is not with the server yet: what the server says is
+ * still by the setting before it.
  */
-saving: boolean, };
+waits: boolean, };

@@ -58,6 +58,9 @@ pub struct OldVersionsSettingVm {
     pub layer: Option<Layer>,
     /// What it says; `null` without one, and for one that does not read here.
     pub keeps: Option<OldVersionsKeepVm>,
+    /// Whether `keeps` is what the drive goes by. If not, `layer`'s document does
+    /// not read here, or, without a `layer`, not every document is here yet.
+    pub known: bool,
     /// The days that may be chosen, and what keeper offers where there is no
     /// setting.
     pub choices: Vec<u32>,
@@ -69,8 +72,9 @@ pub struct OldVersionsSettingVm {
     pub again: bool,
     /// What became of the last change made here.
     pub said: Option<String>,
-    /// A change is on its way: this answer is about to be another.
-    pub saving: bool,
+    /// A change made here is not with the server yet: what the server says is
+    /// still by the setting before it.
+    pub waits: bool,
 }
 
 /// A drive's document as this device holds it.
@@ -138,11 +142,13 @@ pub fn read(
     let last = last(target)?;
     let fixed = fixed(target).or(held.unsure);
     let again = fixed.is_none() && last.not_owner;
+    let reads = held.layer.is_none() || held.keeps.is_some();
     Ok(OldVersionsSettingVm {
         domain: target.source.database.clone(),
         display_name: display_name.to_owned(),
         layer: held.layer,
         keeps: held.keeps,
+        known: held.unsure.is_none() && reads,
         choices: KEEP_DAYS.to_vec(),
         offered: (&OFFERED).into(),
         fixed: fixed
@@ -150,7 +156,7 @@ pub fn read(
             .map(str::to_owned),
         again,
         said: last.said.map(str::to_owned),
-        saving: last.saving,
+        waits: last.waits,
     })
 }
 
@@ -205,6 +211,9 @@ fn fixed(target: &Target<'_>) -> Option<&'static str> {
 #[derive(Default)]
 struct Last {
     said: Option<&'static str>,
+    /// The server did not judge it yet.
+    waits: bool,
+    /// It is about to.
     saving: bool,
     /// The server refused it because this person is no owner of the drive.
     not_owner: bool,
@@ -220,12 +229,14 @@ fn last(target: &Target<'_>) -> Result<Last, SettingsError> {
     if waits && !connected {
         return Ok(Last {
             said: Some("Waiting. It is saved when this device is online."),
+            waits: true,
             ..Last::default()
         });
     }
     if waits || !writes.pending.is_empty() {
         return Ok(Last {
             said: Some("Saving…"),
+            waits: true,
             saving: connected,
             not_owner: false,
         });
@@ -241,8 +252,8 @@ fn last(target: &Target<'_>) -> Result<Last, SettingsError> {
     Ok(Last {
         // That they are no owner is said of the setting itself.
         said: (!not_owner).then(|| sentence(&why)),
-        saving: false,
         not_owner,
+        ..Last::default()
     })
 }
 

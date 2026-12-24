@@ -28,6 +28,7 @@ import { countLabel } from "@/lib/count-label";
 import { logFailure } from "@/lib/failure";
 import { formatFileSize } from "@/lib/file-size";
 import type { OldVersionsKeepVm } from "@/lib/ipc/gen/OldVersionsKeepVm";
+import { meantForAnother } from "@/lib/stores/proposed-drafts";
 import {
   type DriveVersions,
   dayOf,
@@ -51,6 +52,8 @@ import { polled } from "./signals";
 export const LISTED = 50;
 /** The server removes in its own time: how often the page looks whether it did, while it is open. */
 export const SWEPT_EVERY_MS = 60_000;
+/** And whether it has the person's own change of the setting. */
+export const SETTLES_EVERY_MS = 5_000;
 
 export const REMOVE_LABEL = "Remove old versions";
 export const KEEP_LABEL = "Keep them";
@@ -60,9 +63,17 @@ export const STARTED_SENTENCE =
   "Started. The server removes what is due within the hour, and this page says so once it did.";
 /** What is left of it: a version may have got a name meanwhile, so it is not said to be removed. */
 export const SWEPT_SENTENCE = "Nothing of this drive is due any more.";
-export const STARTED_ELSEWHERE = "Somebody else started the removal meanwhile.";
+export const STARTED_BEFORE = "The removal was started already.";
 export const MOVED_SENTENCE =
   "The setting of this drive was changed meanwhile, so nothing was started. This is the list by the setting it has now.";
+/** What was asked about is not so any more. */
+export const GREW_SENTENCE =
+  "What may go changed since the question, so nothing was started. This is the question for what may go now.";
+export const NOT_HEARD =
+  "The server was asked once more and did not say what may go, so nothing was started.";
+/** Until the server has the person's own change it lists, and would remove, by the setting before it. */
+export const UNSETTLED =
+  "Your change of the setting is not with the server yet. The removal can be started once it is.";
 export const START_AWAY = "The server cannot be reached, so nothing was started.";
 export const START_UNANSWERED =
   "The server did not answer, so keeper cannot say whether the removal was started. This page says so once it can be read again.";
@@ -77,7 +88,7 @@ const NOT_STARTED =
 const NOBODYS = "nobody set anything for this drive or for the organisation.";
 const NOT_OWNER = "Only an owner of this drive changes this or starts the removal.";
 const DAYS_FROM =
-  "The days run from when a newer version replaced the old one, and never before it was listed here.";
+  "The days run from when a newer version replaced the old one, and never before it was listed here. Moving the file or a stricter setting begins them anew.";
 const NOTES = [
   "A version with a name is not in this list and stays. Take its name away, and it is listed for all its days before it may go.",
   "The current version of a file, files under files/legal and files/records, and deleted files are not touched.",
@@ -114,6 +125,13 @@ const isLike = (...pair: [unknown, unknown]): boolean =>
 /** Whether two answers are of one list; what is started goes by its setting. */
 const isSame = (a: OldVersionsAnswer, b: OldVersionsAnswer): boolean =>
   isLike([a.setting, a.state], [b.setting, b.state]);
+
+/** All of a drive that the page says, but for the list itself. */
+const toldOf = ({ setting, said, failed }: DriveVersions) => [
+  setting,
+  said && [said.setting, said.layer, said.state, said.due, said.waiting],
+  failed,
+];
 
 /** Why it was not started, in a sentence; what nobody can say is said to be so. */
 function unstarted(raw: unknown): string {
@@ -207,6 +225,8 @@ function Setting({
   const { keeps, layer, trouble } = goesBy(drive);
   const folders = said?.setting?.folders ?? [];
   const nobodys = trouble === null && (said === null ? setting?.layer : said.layer) == null;
+  // For ever is for ever: a folder's own days count for nothing then.
+  const on = keeps !== null && keeps.keepDays > 0;
   const now = setting?.keeps ?? null;
   const keepDays = now?.keepDays ?? 0;
   const scope = now?.scope ?? setting?.offered.scope ?? "media";
@@ -218,10 +238,10 @@ function Setting({
       ) : (
         <p>
           {keepsWords(keeps)}: {nobodys ? NOBODYS : `${layer} setting.`}{" "}
-          {!nobodys && <span className="text-muted-foreground">{DAYS_FROM}</span>}
+          {on && <span className="text-muted-foreground">{DAYS_FROM}</span>}
         </p>
       )}
-      {folders.length > 0 && (
+      {on && folders.length > 0 && (
         <div className="flex flex-col gap-1">
           <ul aria-label="Folders with days of their own" className="flex flex-col gap-0.5">
             {folders.map((folder) => (
@@ -249,7 +269,7 @@ function Setting({
         <>
           <Choice
             label="Keep a replaced version for"
-            value={String(keepDays)}
+            value={now === null && trouble !== null ? "" : String(keepDays)}
             options={(setting?.choices ?? []).map((one) => ({
               id: String(one),
               label: daysWords(one),
@@ -338,6 +358,8 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
   const [noOwner, setNoOwner] = useState(false);
   /** They try in spite of what the server said of them once. */
   const [trying, setTrying] = useState(false);
+  /** When the question came up. Its answer stands where the button was that asked for it. */
+  const askedAt = useRef(0);
   const turn = useRef(0);
   const question = useRef<HTMLDivElement>(null);
   const start = useRef<HTMLButtonElement>(null);
@@ -377,28 +399,33 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
   const said = drive?.said ?? null;
   const setting = drive?.setting ?? null;
 
-  const going = said?.state === "started" && said.due.count > 0 ? said : null;
+  const going = said?.state === "started" && said.due.count > 0;
+  const unsettled = setting?.waits === true;
+  const every = unsettled ? SETTLES_EVERY_MS : going ? SWEPT_EVERY_MS : null;
   useEffect(() => {
-    if (going === null) return;
+    if (every === null || drive == null) return;
     const look = async () => {
       const mine = turn.current;
       const found = await readDrive(domain, LISTED).catch((raw: unknown) => {
         log(raw);
         return null;
       });
-      const now = found?.said;
-      // Nothing new, and nobody asked for it: the list stays as far as it was read.
-      if (mine !== turn.current || now == null) return;
-      const same = isSame(now, going);
-      if (same && isLike([now.due, now.waiting], [going.due, going.waiting])) return;
+      if (mine !== turn.current || found === null) return;
+      // Nobody asked for it, so what was read stands: where the server is away now, and as far as the
+      // list was read where nothing is new.
+      if (found.said === null && drive.said !== null) return;
+      if (isLike(toldOf(found), toldOf(drive))) return;
       turn.current += 1;
       show(found);
-      if (!same) setNotice(null);
-      else if (now.due.count === 0) setNotice(SWEPT_SENTENCE);
+      if (going && found.said !== null) {
+        const same = drive.said !== null && isSame(found.said, drive.said);
+        if (!same) setNotice(null);
+        else if (found.said.due.count === 0) setNotice(SWEPT_SENTENCE);
+      }
       void readVersions();
     };
-    return polled(null, SWEPT_EVERY_MS, look, () => {});
-  }, [going, domain, show]);
+    return polled(null, every, look, () => {});
+  }, [every, going, drive, domain, show]);
 
   const more = async () => {
     if (drive == null || said === null || next === null) return;
@@ -408,8 +435,10 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
       const answer = await oldVersionsPage(drive, { after: next, limit: LISTED });
       if (mine !== turn.current) return;
       if (!isSame(answer, said)) {
-        // These are of another list.
-        await read();
+        // These are of another list, and so was a question that is still open.
+        const now = (await read())?.said;
+        setAsked(null);
+        if (now != null && !isLike(now.setting, said.setting)) setNotice(MOVED_SENTENCE);
         return;
       }
       setRows((had) => {
@@ -431,11 +460,44 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
     setAsked(null);
     setNotice(null);
     const { refused } = await keepVersions(drive, wanted);
-    await read();
+    const now = await read();
     void readVersions();
     setTrying(false);
-    setNotice(refused);
+    // That they may not is said beside the setting then.
+    setNotice(refused === now?.setting?.fixed ? null : refused);
     setBusy(null);
+  };
+
+  /**
+   * What the server says right before a question or a start, held against `before`: the setting the person
+   * saw and, once they were asked, how much. `true`: it is so still. Else the reason stands there, and what
+   * may be asked about now is asked anew.
+   */
+  const isStill = (
+    found: DriveVersions | null | undefined,
+    before: { setting: OldVersionsAnswer["setting"]; due?: OldVersionsAnswer["due"] },
+  ): boolean => {
+    const now = found?.said;
+    const because = (why: string | null): false => {
+      setAsked(null);
+      setNotice(why);
+      // The answer that was pressed is gone.
+      if (before.due !== undefined) page.current?.focus();
+      return false;
+    };
+    // Read by nobody any more, or the page says itself why the server was not heard.
+    if (now == null) return because(before.due === undefined ? null : NOT_HEARD);
+    if (!isLike(now.setting, before.setting)) return because(MOVED_SENTENCE);
+    if (now.state !== "listed") return because(STARTED_BEFORE);
+    // The page says itself that nothing is due, or that their own change is on its way.
+    if (now.setting == null || now.due.count === 0 || found?.setting?.waits === true) {
+      return because(null);
+    }
+    if (isLike(now.due, before.due)) return true;
+    setAsked({ due: now.due, setting: now.setting });
+    askedAt.current = Date.now();
+    if (before.due !== undefined) setNotice(GREW_SENTENCE);
+    return false;
   };
 
   /** The press of the button: what would go is asked of the server anew, and then of the person. */
@@ -443,25 +505,30 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
     if (said === null || busy !== null) return;
     setBusy("look");
     setNotice(null);
-    const now = (await read())?.said;
+    isStill(await read(), { setting: said.setting });
     setBusy(null);
-    if (now == null) return;
-    if (!isLike(now.setting, said.setting)) setNotice(MOVED_SENTENCE);
-    else if (now.state !== "listed") setNotice(STARTED_ELSEWHERE);
-    else if (now.setting != null && now.due.count > 0) {
-      setAsked({ due: now.due, setting: now.setting });
-    }
   };
 
   const close = () => {
     setAsked(null);
+    setNotice(null);
     requestAnimationFrame(() => start.current?.focus());
   };
 
-  /** One question, one command: for the setting that stood in the question, and never again by itself. */
+  /**
+   * One question, one command: for the setting that stood in the question, and never again by itself. A
+   * question may stand for long, so the server is asked once more whether it is still that much.
+   */
   const remove = async () => {
     if (drive == null || asked === null || busy !== null) return;
+    // The second of two quick clicks was for the button that stood here before.
+    if (meantForAnother(askedAt.current)) return;
     setBusy("start");
+    setNotice(null);
+    if (!isStill(await read(), asked)) {
+      setBusy(null);
+      return;
+    }
     let outcome: string;
     try {
       const target = { server: drive.server, domain };
@@ -476,9 +543,11 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
       if (outcome === START_FORBIDDEN) setNoOwner(true);
     }
     setAsked(null);
-    await read();
+    const now = (await read())?.said;
     void readVersions();
-    setNotice(outcome);
+    // It arrived, though its answer did not.
+    const arrived = now?.state === "started" && isLike(now.setting, asked.setting);
+    setNotice(outcome === START_UNANSWERED && arrived ? STARTED_SENTENCE : outcome);
     setBusy(null);
     page.current?.focus();
   };
@@ -495,7 +564,8 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
   const again = setting?.again === true && !noOwner;
   const why = again && trying ? null : (fixed ?? (noOwner ? NOT_OWNER : null));
   const several = new Set(rows.flatMap((one) => one.drive ?? [])).size > 1;
-  const waits = said !== null && said.state === "listed" && why === null;
+  const theirs = said !== null && said.state === "listed" && why === null;
+  const waits = theirs && !unsettled;
   const now = said?.now_ms ?? 0;
 
   return (
@@ -579,6 +649,7 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
           <div role="status" className="empty:hidden">
             {notice}
           </div>
+          {theirs && unsettled && <p>{UNSETTLED}</p>}
           {waits && asked === null && said.due.count === 0 && <p>{NOTHING_DUE}</p>}
           {waits && asked === null && said.due.count > 0 && (
             <Button
@@ -612,8 +683,9 @@ export function OldVersionsOpen({ opened }: Partial<NodeSlotProps>) {
               <div id={questionId} className="flex flex-col gap-1">
                 <p className="text-title">{questionOf(asked)}</p>
                 <p>
-                  The setting: {settingInWords(asked.setting)}. The server goes on by it, and later
-                  removes what becomes due without asking again.
+                  {several ? `The setting, for all drives of ${domain}` : "The setting"}:{" "}
+                  {settingInWords(asked.setting)}. The server goes on by it, and later removes what
+                  becomes due without asking again.
                 </p>
               </div>
               <div className="flex flex-wrap justify-end gap-2">

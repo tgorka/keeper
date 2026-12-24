@@ -37,6 +37,9 @@ export const SERVER_OLDER =
   "The server of this drive does not know this setting yet. Old versions are kept for ever there.";
 export const NOT_FOLLOWED =
   "The setting of this drive, or of a connection of it, cannot be followed now. Nothing is removed until it can be.";
+/** Before its documents are here, a device cannot say that nobody set anything. */
+export const SETTING_AWAY =
+  "For how long this drive keeps old versions is not known on this device yet.";
 const SETTING_UNREAD = "Whether you may change this could not be read on this device.";
 const NOT_HERE = "This drive is no longer on this device.";
 const NOT_SAVED = "The setting could not be saved. Try again.";
@@ -98,11 +101,9 @@ export function goesBy({ said, setting }: DriveVersions): {
   trouble: string | null;
 } {
   if (said === null) {
-    return {
-      keeps: setting?.keeps ?? null,
-      layer: sharedLayer(setting?.layer ?? null),
-      trouble: null,
-    };
+    const { keeps = null, layer: whose = null, known = false } = setting ?? {};
+    const trouble = known ? null : whose === null ? SETTING_AWAY : NOT_FOLLOWED;
+    return { keeps, layer: sharedLayer(whose), trouble };
   }
   if (!said.known) return { keeps: null, layer: sharedLayer(null), trouble: SERVER_OLDER };
   const layer = sharedLayer(said.layer ?? null);

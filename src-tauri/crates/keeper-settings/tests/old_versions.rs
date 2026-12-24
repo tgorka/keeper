@@ -120,7 +120,7 @@ fn each_layer_is_named_and_the_general_one_is_only_shown() {
         (Some(Layer::General), default, None)
     );
     let none = crew.vm(None);
-    assert_eq!((none.layer, none.keeps), (None, None));
+    assert_eq!((none.layer, none.keeps, none.known), (None, None, true));
     assert_eq!(none.offered, keep(90, Scope::Media));
     assert_eq!(none.choices, [0, 30, 90, 180, 365]);
 
@@ -182,13 +182,25 @@ fn a_document_that_does_not_read_is_left_alone() {
     let own = Device::new(&hub, "own", "ana.1", DomainKind::Personal);
     let vm = own.vm(None);
     assert_eq!(
-        (vm.layer, vm.keeps, vm.again),
-        (Some(Layer::Drive), None, false)
+        (vm.layer, vm.keeps, vm.known, vm.again),
+        (Some(Layer::Drive), None, false, false)
     );
     let fixed = vm.fixed.expect("why");
     assert!(fixed.contains("cannot read"), "{fixed}");
     assert_eq!(own.change(None, None, keep(30, Scope::Media)), Some(fixed));
     assert_eq!(stored(&hub).as_deref(), Some(newer));
+
+    // The organisation's: what it says is not known, and the owner may write
+    // their own over it.
+    let (crew, everyone) = (Hub::new(), Hub::new());
+    everyone.put("config_values", document("makidrive", newer));
+    let general = Device::new(&everyone, "makidrive", "ana.1", DomainKind::General);
+    let crew = Device::new(&crew, "crew", "ana.1", DomainKind::Group);
+    let vm = crew.vm(Some(&general));
+    assert_eq!(
+        (vm.layer, vm.keeps, vm.known, vm.fixed),
+        (Some(Layer::General), None, false, None)
+    );
 }
 
 /// Whose drive a group's is the server says: from its refusal on the setting is
@@ -232,6 +244,7 @@ fn a_change_made_offline_waits() {
     assert_eq!(device.change(None, None, keep(90, Scope::Media)), None);
     let vm = device.vm(None);
     assert_eq!(vm.keeps, Some(keep(90, Scope::Media)), "it is shown");
+    assert!(vm.waits, "the server goes by the setting before it");
     let said = vm.said.expect("it waits");
     assert_eq!(said, "Waiting. It is saved when this device is online.");
     assert_eq!(stored(&hub), None);
@@ -241,7 +254,7 @@ fn a_change_made_offline_waits() {
     device.sync();
     assert_eq!(stored(&hub).as_deref(), Some(MEDIA_90));
     let vm = device.vm(None);
-    assert_eq!((vm.said, vm.saving), (None, false));
+    assert_eq!((vm.said, vm.waits), (None, false));
 }
 
 /// Before the organisation's documents are here nobody knows what a drive goes
@@ -253,7 +266,9 @@ fn nothing_is_changed_before_the_general_documents_are_here() {
     let (general, _) = everyone.source("makidrive", "ana", "ana.1");
     let to = target(&own.source, own.kind, own.waiting.path());
     let general = Some(general.replica.as_ref());
-    let fixed = read(&to, "Mine", general).expect("reads").fixed;
+    let vm = read(&to, "Mine", general).expect("reads");
+    assert_eq!((vm.layer, vm.keeps, vm.known), (None, None, false));
+    let fixed = vm.fixed;
     assert!(fixed
         .as_deref()
         .is_some_and(|why| why.contains("not on this device yet")));

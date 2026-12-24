@@ -37,7 +37,8 @@ impl Hq {
         keep: OldVersionsKeepVm,
     ) -> Option<OldVersionsSettingVm> {
         let held = self.domains_held(Some(domain)).pop()?;
-        let refused = if held.is_here() || held.removed {
+        let before = self.keeps_of(&held)?;
+        let refused = if before.known || before.layer.is_some() {
             let general = self.general_beside(&held);
             let _one = lock(&self.publishing);
             held.with(|target| change(target, general.as_deref(), was, keep, sessions::now_ms()))
@@ -69,9 +70,15 @@ impl Hq {
                 tracing::warn!(%domain, %error, "how long a drive keeps versions could not be read");
             })
             .ok()?;
-        if !held.is_here() && (vm.fixed.is_none() || vm.again) {
-            vm.fixed = Some(NOT_HERE.to_owned());
-            vm.again = false;
+        // The organisation's default may be one that this device does not hold.
+        let default_away =
+            || vm.layer.is_none() && self.organisation_beside(&held.source.database).is_err();
+        if !held.is_here() || default_away() {
+            (vm.layer, vm.keeps, vm.known) = (None, None, false);
+            if vm.fixed.is_none() || vm.again {
+                vm.fixed = Some(NOT_HERE.to_owned());
+                vm.again = false;
+            }
         }
         Some(vm)
     }
