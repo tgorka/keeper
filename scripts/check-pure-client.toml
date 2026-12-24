@@ -410,6 +410,7 @@ S4 = [
 "fn:files_organise_ipc::with_domain:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_readonly_ipc::CardFiles::open:hq" = "embedded only: the card file reader `hq_ipc::ensure` gives the window's Hq"
 "fn:files_readonly_ipc::CardFiles::open:refuses" = "embedded only: the card file reader `hq_ipc::ensure` gives the window's Hq"
+"fn:files_readonly_ipc::open_to_fetch:refuses" = "embedded side of `files_readonly_get`, which relays first (`relayed!`)"
 "fn:files_readonly_ipc::read_here:refuses" = "embedded side of relayed calls: `recordings_in_drives` and `transcribe_arrivals` relay first (`relayed!` / `if in_daemon_mode()`)"
 "fn:files_sync_ipc::hq:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"
 "fn:hq_ipc::blocking:refuses" = "embedded side of relayed commands: every caller relays first (`relayed!` / `if in_daemon_mode()`)"

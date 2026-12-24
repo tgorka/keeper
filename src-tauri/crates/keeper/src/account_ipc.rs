@@ -1484,6 +1484,23 @@ fn record_log_checked(account: &str, rel: &str) {
     *lock(&RUNTIME.log_checked) = Some((account.to_owned(), rel.to_owned(), now_ms() / 1000));
 }
 
+/// The last lines of the log at `path`: what the upload keeps of one, and a little more. Blocking.
+pub(crate) fn log_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let want = (log_upload::MAX_BYTES + 64 * 1024) as u64;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(want);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity(len.min(want) as usize);
+    file.take(want).read_to_end(&mut bytes)?;
+    if start > 0 {
+        log_upload::drop_partial_first_line(&mut bytes);
+    }
+    Ok(bytes)
+}
+
 /// This device's log as the upload carries it: the newest rotated generation,
 /// then the live file, either read as empty when it is not there. Empty when
 /// neither holds a line. Blocking.
@@ -1494,23 +1511,17 @@ fn record_log_checked(account: &str, rel: &str) {
 /// cannot be read fails the whole upload rather than replacing the
 /// repository's copy with less than the log holds.
 fn log_bundle(device: &str) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+    let home = std::env::var("HOME").ok();
+    log_bundle_of(&crate::debug_log::app_log_path(), home.as_deref(), device)
+}
 
-    let path = crate::debug_log::app_log_path();
-    let want = (log_upload::MAX_BYTES + 64 * 1024) as u64;
-    let tail = |path: &Path| -> std::io::Result<Vec<u8>> {
-        let mut file = std::fs::File::open(path)?;
-        let len = file.metadata()?.len();
-        let start = len.saturating_sub(want);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::with_capacity(len.min(want) as usize);
-        file.take(want).read_to_end(&mut bytes)?;
-        if start > 0 {
-            log_upload::drop_partial_first_line(&mut bytes);
-        }
-        Ok(bytes)
-    };
-    let read = |path: &Path| match tail(path) {
+/// [`log_bundle`] of the log at `path`, with `home` written as `~`.
+pub(crate) fn log_bundle_of(
+    path: &Path,
+    home: Option<&str>,
+    device: &str,
+) -> Result<Vec<u8>, String> {
+    let read = |path: &Path| match log_tail(path) {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(format!(
@@ -1518,13 +1529,12 @@ fn log_bundle(device: &str) -> Result<Vec<u8>, String> {
             path.display()
         )),
     };
-    let older = read(&keeper_logfile::RotatingFile::generation(&path, 1))?;
-    let current = read(&path)?;
-    let home = std::env::var("HOME").ok();
+    let older = read(&keeper_logfile::RotatingFile::generation(path, 1))?;
+    let current = read(path)?;
     Ok(log_upload::bundle(
         &older,
         &current,
-        home.as_deref(),
+        home,
         log_upload::Header {
             device,
             version: KEEPER_VERSION,

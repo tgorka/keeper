@@ -513,6 +513,8 @@ mod tests_forged;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_headless;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_logs;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_messages;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_pair;

@@ -316,6 +316,8 @@ pub struct Files {
     /// The extractors' data file a listing reads facts through (122.6);
     /// `None` if the shipped file does not read, and then no facts show.
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
+    /// Whether the devices' logs are not there ([`Files::without_logs`]).
+    logs_hidden: bool,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -351,6 +353,7 @@ impl Files {
             marks: None,
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
+            logs_hidden: false,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -405,6 +408,15 @@ impl Files {
     #[must_use]
     pub fn with_facts_catalogue(mut self, catalogue: keeper_files_api::facts::Catalogue) -> Self {
         self.facts = Some(Arc::new(catalogue));
+        self
+    }
+
+    /// For whoever is not keeper's own Logs stone (D-94): the drive the devices
+    /// send their logs to is not there, and neither is anything in it, by its
+    /// path or by its id. What waits here to be sent into it still goes.
+    #[must_use]
+    pub fn without_logs(mut self) -> Self {
+        self.logs_hidden = true;
         self
     }
 

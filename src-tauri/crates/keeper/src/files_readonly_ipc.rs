@@ -88,6 +88,12 @@ impl keeper_core::hq::approvals::card::DriveFiles for CardFiles {
     }
 }
 
+/// `domain` as a window brings one of its files here: a log of a device is
+/// not among them, which keeper's own window alone reads (`log_ipc`, D-94).
+fn open_to_fetch(hq: &Hq, domain: &str) -> Result<Files, String> {
+    open(hq, domain, true).map(Files::without_logs)
+}
+
 /// `domain` as a reader of what this device holds: the replica as it is and
 /// the cache, with no transfer and no subscription. It hands out no body
 /// (`Files::cached_file` refuses without a transfer to ask the server).
@@ -116,6 +122,8 @@ pub(crate) fn read_here(service: &Hq, domain: &str) -> Result<Files, String> {
 /// media element sends one request per seek; the entry it names was read,
 /// and its body cached, by `files_readonly_get` through [`open`].
 ///
+/// No log of a device is served: other windows than keeper's own ask here (D-94).
+///
 /// Never in daemon mode: the window opens no replica there, and keeperd
 /// answers where its cache holds a body (`keeperds_cached_file`).
 pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
@@ -123,7 +131,7 @@ pub(crate) fn open_served(hq: &Hq, domain: &str) -> Result<Files, String> {
     if crate::hq_ipc::in_daemon_mode() {
         return Err("keeper's background service serves this file".to_owned());
     }
-    build(hq, domain, true).map(|(_, files)| files)
+    build(hq, domain, true).map(|(_, files)| files.without_logs())
 }
 
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
@@ -329,7 +337,7 @@ pub async fn files_readonly_get(
     );
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
-        let files = open(&hq, &domain, true)?;
+        let files = open_to_fetch(&hq, &domain)?;
         let (fetched, version) = files
             .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
             .map_err(|error| error.to_string())?;
@@ -857,6 +865,51 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// D-94: what the windows of the map read a file by, its id, finds no log,
+    /// though the same id is a live file of the domain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_window_reads_a_log_by_its_id() {
+        let data_dir = TempDir::new().expect("data_dir");
+        let opener = Arc::new(FakeOpener::default());
+        let hq = Hq::new(
+            Arc::new(TestPlatform::new(data_dir.path().to_path_buf())),
+            Arc::clone(&opener) as Arc<dyn keeper_ports::Opener>,
+            Arc::new(TestRoutes::new(&["alpha"])) as Arc<dyn Routes>,
+            Arc::new(NoAccount),
+            "keeper on test".to_owned(),
+            || DeviceHosts::same("test"),
+        );
+        hq.set_server("https://hq.example.org")
+            .await
+            .expect("set server");
+        hq.pair_redeem("0000-0000-0000-0000-0000-0000")
+            .await
+            .expect("pair");
+        until("alpha linked", || hq.domain_link("alpha").is_some()).await;
+
+        let resolves = |files: Files| files.resolve(&Target::Entry("e1".to_owned())).is_ok();
+        for (drive, served) in [(keeper_files_api::RESERVED_DRIVE, false), ("notes", true)] {
+            let row = serde_json::json!({
+                "id": "e1", "domain": "alpha", "drive_key": format!("alpha/{drive}"),
+                "parent_id": "root", "name": "01DEVICE.log", "name_fold": "01device.log",
+                "kind": "file", "content_id": "sha256:00", "size": 1, "media_type": null,
+                "mtime_ms": 1, "mode": "normal", "revision": "1", "lifecycle": "live",
+                "created_event_id": "v", "updated_event_id": "v", "updated_seq": "1",
+            });
+            for replica in opener.all() {
+                replica.replicate(vec![row.as_object().expect("a row").clone()]);
+            }
+            assert!(
+                resolves(open(&hq, "alpha", true).expect("opens")),
+                "{drive}"
+            );
+            for opened in [open_to_fetch(&hq, "alpha"), open_served(&hq, "alpha")] {
+                assert_eq!(resolves(opened.expect("opens")), served, "{drive}");
+            }
+        }
+        hq.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

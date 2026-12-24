@@ -4310,3 +4310,46 @@ writes on a stone is their own instruction, and the context door hands it over a
 - **Refused:** more kinds of rules than text; writing the text back into `AGENTS.md`; a member of its own in `graph.view_node`,
   where an agent would read rules as data beside a node's properties.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner decided that rules live on the map.
+
+## D-94 — A log is read in keeper's own window alone, and every other door to it is closed
+
+graph-modules E05 S5: the stone `logs` lists the person's devices with the age of each log, and opens one as its newest 500
+lines. This device's comes from its file; another's is what it sent into the drive `.keeper-logs` of the person's own domain
+(story 121.2), fetched when it is opened. How it looks: [river.md](river.md).
+
+- **Two commands, and only the app's window has them:** `logs_list` says which logs there are, `log_read` answers the lines of
+  one. They are in no other window's list and ask who calls them. In daemon mode the window asks `keeperd` for the same over
+  its own pair (`logs_sent`, `log_fetch`), which no program reaches. They name a device, never a path.
+- **Only in a drive that is the person's own by D-86's rule:** a personal one that names them and nobody else. Rust decides that
+  before anything is opened; the stone goes by the same rule, so a node `logs` of any other drive is a plain folder. Devices
+  goes by that rule too, Tokens (D-87) by the drive's kind alone.
+- **The drive for logs is nobody else's to see.** Until now it stood in Files, in the Sync stone and in `files.drives`, and
+  `files.get` gave an agent on the local socket the log in it. Now `Files::without_logs` leaves it out for every caller of a
+  `files.*` operation, for the text a level of the graph reads of a file, and for the windows' reads of a file by its id
+  (`files_readonly_get`, `_text`, `_bytes`, `keeper-hq-file://`). The Files view and Sync list `Files::person_drives`. The search left
+  it out of its answers already and now keeps no line of a log in its index either. `keeper-cli`'s own verbs are over the same
+  closed files. The daily send and *Send log now* are as they were.
+- **`graph.level` says that there are logs and how old they are**, in a part of `activity` that stands in the person's own
+  domain alone (`stands_in`): how many devices sent one, and when. No line and no device's name. What the part of sync lists as
+  waiting for the server says `a log` for one.
+- **Every line passes `log_upload::bundle`**, this device's and another's, which masked its own before: an older keeper may have
+  known less of what a secret looks like.
+- **The lines are text.** They are drawn as one text, held by the opened viewer alone, and read again only when the person asks.
+  The stone reads times and never a line.
+- **The name comes from the list of devices**, by the client that the log's record (`settings_devices`) names. A log whose device is not in
+  the list goes by the name in its record.
+- **What is not known is said:** a device whose log is not there `No log was sent`, and `Not known` while the drive's rows are
+  not on this device, or a log's record is not.
+- **What Settings › About said of the log was old:** it names the person's own drive now, as the stone does, and no repository, to
+  which no device sends since 121.4.
+- **Refused:** the drive among the read-only roots, from which every other reader of roots would have it; an operation of the
+  catalogue for the person alone, whose door would be one more to hold closed; the lines in the graph's level; colouring lines by
+  their level, which would read a text that others may have written.
+- **Known limits.** That a log was sent, by which record and how large it was, stands in the domain's own history
+  (`files.history`) as every change does; its content does not. A program that runs as the person can read this device's log file
+  itself, as it can any file of theirs. A folder that somebody chose for the drive while Files still listed it stays on the disk
+  as it is; keeper counts it among its drives no more. In daemon mode *Send log now* is still refused, as in Settings (121.2 sends in
+  embedded mode). It says `Sent` also of a log that only waits for the server, which is then not sent, since its file is gone by
+  then: older than this story, which does not change when a log is sent.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled by CI's
+  macOS job alone.

@@ -229,7 +229,7 @@ async fn search(d: &LocalDispatcher, mut input: Value) -> Value {
     d.call("graph.search", input).await.expect("an answer")
 }
 
-async fn until_built(d: &LocalDispatcher) {
+pub(crate) async fn until_built(d: &LocalDispatcher) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let index = search(d, json!({"text": "x"})).await["index"].take();
@@ -261,7 +261,7 @@ fn marked(hit: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn index_of(dir: &Path) -> PathBuf {
+pub(crate) fn index_of(dir: &Path) -> PathBuf {
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .unwrap()
         .unwrap();

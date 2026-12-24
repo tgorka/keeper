@@ -16,6 +16,7 @@ mod memory;
 mod review;
 mod versions;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,6 +44,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::readonly::Writes;
+use crate::tree::is_for_logs;
 use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
 
 /// What the module adds to the interface: Files' header, acting on the
@@ -97,7 +99,7 @@ impl EntryTexts for Texts {
             .map_err(|error| error.detail)
             .and_then(|binding| (binding.open)());
         match opened {
-            Ok(files) => entry_text(&files, entry, most),
+            Ok(files) => entry_text(&files.without_logs(), entry, most),
             Err(why) => EntryText::Unreadable(why),
         }
     }
@@ -438,7 +440,7 @@ fn not_a_root(
 /// # Errors
 /// The drives cannot be read from the replica.
 pub fn drives(files: &Files) -> Result<Value, OpError> {
-    let drives = files.drives().map_err(|e| op_error(&e))?;
+    let drives = files.person_drives().map_err(|e| op_error(&e))?;
     Ok(json!({ "drives": drives }))
 }
 
@@ -730,8 +732,21 @@ pub fn call(
     files: &Files,
     verb: impl FnOnce(&Files) -> Result<Value, OpError>,
 ) -> Result<Value, OpError> {
+    // A log that goes with them is told to nobody (D-94).
+    let logs: HashSet<String> = files
+        .pending()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|put| is_for_logs(&put.drive))
+        .map(|put| put.request_id)
+        .collect();
     let (flushed, flush_error) = match files.flush() {
-        Ok(reports) => (reports.iter().map(put_answer).collect::<Vec<_>>(), None),
+        Ok(reports) => {
+            let told = reports
+                .iter()
+                .filter(|report| !logs.contains(&report.request_id));
+            (told.map(put_answer).collect::<Vec<_>>(), None)
+        }
         Err(e) => (Vec::new(), Some(failure_answer(&e))),
     };
     let at = json!(files.at());
@@ -761,7 +776,8 @@ fn chosen<'a>(
 }
 
 /// Open the asked domain and run `verb` through [`call`], off the async
-/// workers: the replica's commands and the transfer block.
+/// workers: the replica's commands and the transfer block. No caller of an
+/// operation reads the devices' logs (D-94).
 async fn blocking<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
@@ -775,7 +791,8 @@ where
     tokio::task::spawn_blocking(move || {
         let binding = chosen(&bindings, &target)?;
         let files = (binding.open)()
-            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?;
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
+            .without_logs();
         if !run_round {
             // A read on a node must not flush puts left by a previous writer.
             let mut answer = verb(&files)?;

@@ -221,7 +221,7 @@ impl Files {
         }
         let verdict = write_verdict(writes);
         let freshness = freshness_vm(&self.freshness()?, now_ms);
-        let drives = self.drives()?;
+        let drives = self.person_drives()?;
         Ok(drives
             .into_iter()
             .map(|drive| ReadOnlyRoot {
@@ -532,7 +532,7 @@ impl Files {
         if writes == Some(Writes::Open) {
             return Ok(Vec::new());
         }
-        let drives = self.drives()?;
+        let drives = self.person_drives()?;
         if drives.is_empty() {
             return Ok(Vec::new());
         }
@@ -573,7 +573,7 @@ impl Files {
         writes: Option<Writes>,
         now_ms: i64,
     ) -> Result<Vec<ReadOnlyRootVm>, FilesError> {
-        let drives = self.drives()?;
+        let drives = self.person_drives()?;
         if drives.is_empty() {
             return Ok(Vec::new());
         }

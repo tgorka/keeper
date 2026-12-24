@@ -116,6 +116,21 @@ fn a_put_that_landed_waits_for_nothing() {
     assert_eq!(said, told(LinkState::Connected, 0, &[]));
 }
 
+/// D-94: that a log waits is said, and not whose it is, which its name tells.
+#[test]
+fn a_log_is_told_without_its_name() {
+    let mut log = put("01DEVICE.log", false, false);
+    log.drive = ".keeper-logs".to_owned();
+    let said = told(LinkState::Offline, 0, &[log, put("tides.md", false, false)]);
+    assert_eq!(
+        said.lines,
+        [
+            "a log (2 KB): waiting for the server to have it",
+            "tides.md (2 KB): waiting for the server to have it",
+        ]
+    );
+}
+
 /// No row of the domain has it, so who reads the domain cannot know its name.
 #[test]
 fn a_new_file_is_told_without_its_name() {

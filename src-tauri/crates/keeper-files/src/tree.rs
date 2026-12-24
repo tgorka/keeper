@@ -8,9 +8,11 @@ use std::path::PathBuf;
 
 use keeper_files_api::facts::EntryFacts;
 use keeper_files_api::local::{LocalState, PinSource};
+use keeper_files_api::names::fold;
 use keeper_files_api::rows::{Drive, Entry, Kind, Lifecycle};
+use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_files_api::view::{DriveVm, EntryVm};
-use keeper_files_api::{DomainRef, MAX_DEPTH};
+use keeper_files_api::{DomainRef, MAX_DEPTH, RESERVED_DRIVE};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -109,6 +111,11 @@ fn json_column(value: Option<&Value>) -> Result<Value, FilesError> {
     }
 }
 
+/// Whether the drive named `drive` is the one devices send their logs to.
+pub(crate) fn is_for_logs(drive: &str) -> bool {
+    fold(drive) == fold(RESERVED_DRIVE)
+}
+
 impl Files {
     /// The domain's drives, from `files_head.drives`, sorted by name.
     pub fn drives(&self) -> Result<Vec<DriveVm>, FilesError> {
@@ -134,6 +141,28 @@ impl Files {
             .collect();
         drives.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(drives)
+    }
+
+    /// The drives a person has files in: [`Files::drives`] without the one their
+    /// devices send logs to, which is no drive of the map, of Files or of a
+    /// program (D-94).
+    ///
+    /// # Errors
+    ///
+    /// As [`Files::drives`].
+    pub fn person_drives(&self) -> Result<Vec<DriveVm>, FilesError> {
+        let mut drives = self.drives()?;
+        drives.retain(|drive| !is_for_logs(&drive.name));
+        Ok(drives)
+    }
+
+    /// The drives a name is looked for among ([`Files::without_logs`]).
+    pub(crate) fn named_drives(&self) -> Result<Vec<DriveVm>, FilesError> {
+        if self.logs_hidden {
+            self.person_drives()
+        } else {
+            self.drives()
+        }
     }
 
     /// The entry `id`, whatever its lifecycle.
@@ -231,7 +260,7 @@ impl Files {
 
     /// The drive named `drive` (exactly, or under the fold).
     pub(crate) fn drive(&self, drive: &str) -> Result<DriveVm, FilesError> {
-        let drives = self.drives()?;
+        let drives = self.named_drives()?;
         let fold = keeper_paths::names::name_fold(drive);
         drives
             .iter()
@@ -283,6 +312,7 @@ impl Files {
             Target::Entry(id) => self
                 .entry(id)?
                 .filter(|entry| entry.lifecycle == Lifecycle::Live)
+                .filter(|entry| !self.logs_hidden || !is_reserved_drive_key(&entry.drive_key))
                 .ok_or_else(|| FilesError::NotFound(format!("entry {id}"))),
         }
     }

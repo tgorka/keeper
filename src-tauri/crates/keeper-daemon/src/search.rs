@@ -456,7 +456,8 @@ impl HeldTexts {
         let mut files = lock(&self.files);
         if files.is_none() {
             match self.shell.open_files_here(&self.hq, &self.domain) {
-                Ok(opened) => *files = Some(opened),
+                // No line of a device's log is kept in the index (D-94).
+                Ok(opened) => *files = Some(opened.without_logs()),
                 Err(error) => {
                     tracing::debug!(domain = %self.domain, %error, "search: a drive's files are not here");
                 }

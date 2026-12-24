@@ -67,6 +67,7 @@ pub mod instances;
 pub mod kce;
 pub mod left_out;
 pub mod live;
+pub mod logs;
 pub mod members;
 pub mod mention;
 pub mod pairing;

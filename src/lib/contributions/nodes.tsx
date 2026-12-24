@@ -22,6 +22,7 @@ import {
   DEVICES_SIGN,
   INBOX_SIGN,
   JOBS_SIGN,
+  LOGS_SIGN,
   laterCreate,
   laterFeed,
   laterSettings,
@@ -89,6 +90,9 @@ const LateDevicesPlace = laterFeed<NodeSlotProps>(DEVICES_SIGN, async () => ({
 const LateTokensPlace = laterFeed<NodeSlotProps>(TOKENS_SIGN, async () => ({
   default: (await import("@/lib/places/tokens")).TokensPlace,
 }));
+const LateLogsPlace = laterFeed<NodeSlotProps>(LOGS_SIGN, async () => ({
+  default: (await import("@/lib/places/logs")).LogsPlace,
+}));
 
 /** What was seen is kept with the pins: the one feed that writes there. */
 const KeptNotificationsPlace = ({ at }: NodeSlotProps) => (
@@ -111,6 +115,7 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     "sync.view": SyncPlace,
     "devices.view": LateDevicesPlace,
     "tokens.view": LateTokensPlace,
+    "logs.view": LateLogsPlace,
     "jobs.view": LateJobsPlace,
     "notifications.view": KeptNotificationsPlace,
   },
@@ -130,6 +135,9 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     })),
     "devices.settings": laterSettings<NodeSlotProps>("devices", async () => ({
       default: (await import("@/lib/places/devices-settings")).DevicesSettings,
+    })),
+    "logs.settings": laterSettings<NodeSlotProps>("logs", async () => ({
+      default: (await import("@/lib/places/logs-settings")).LogsSettings,
     })),
     "notifications.settings": laterSettings<NodeSlotProps>("notifications", async () => ({
       default: (await import("@/lib/places/notifications-settings")).NotificationsSettings,
