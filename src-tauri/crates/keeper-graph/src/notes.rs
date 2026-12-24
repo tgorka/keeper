@@ -174,9 +174,12 @@ fn said(overlay: &Overlay, node: NodeRow, tags: Option<&BTreeSet<String>>) -> Gr
         title: node.title,
         description: node.description,
         tags: tags.into_iter().collect(),
-        created: extra
-            .get("created")
+        created: node
+            .properties
+            .get(keeper_graph_protocol::okf::CREATED_AT)
+            .filter(|v| keeper_graph_protocol::okf::admits_timestamp(v))
             .and_then(Value::as_str)
+            .or_else(|| extra.get("created").and_then(Value::as_str))
             .map(str::to_owned),
         waiting,
         captured: keeper.is_some_and(|keeper| keeper.get("capture") == Some(&json!(true))),
