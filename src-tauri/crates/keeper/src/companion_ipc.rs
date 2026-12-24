@@ -50,7 +50,7 @@ pub async fn companion_open(
 /// mode keeper runs the window is this process's.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn tried(
-    host: &impl crate::companion_window::Host,
+    host: &impl crate::companion_window::IntoHost,
     operation: &str,
     done: bool,
 ) -> Result<(), CoreError> {
@@ -75,17 +75,20 @@ pub(crate) use linked::loopback;
 // The window asks for them when its page stands on the server's sign-in page
 // (`companion_window::pairing`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use linked::{sign_in, SignIn};
+pub(crate) use keeper_companion_host::companion_window::pairing::SignIn;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use linked::sign_in;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod linked {
     use keeper_companion_api::{
         CompanionNoInput, CompanionSettingsVm, WindowInput, WindowPlaceVm, WindowSignInInput,
-        WindowSignInVm, ASK_FIRST, SETTINGS, WINDOW, WINDOW_SIGN_IN,
+        ASK_FIRST, SETTINGS, WINDOW, WINDOW_SIGN_IN,
     };
     use serde::Serialize;
     use serde_json::Value;
 
+    use super::SignIn;
     use crate::core_ipc::{native_call, person_call, CoreError};
 
     /// How long the list of destinations waits for the companion's answer.
@@ -104,16 +107,6 @@ mod linked {
         native_call(WINDOW, sent(WindowInput { thread_id, prompt }))
             .await?
             .read()
-    }
-
-    /// What asking to sign the window in came to.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum SignIn {
-        /// Load this address, once.
-        At(WindowSignInVm),
-        /// The session was taken back or lost: ask the person in keeper's own
-        /// dialog, then ask again `confirmed`.
-        AskFirst,
     }
 
     /// A one-time code for the window whose page stands on the server's

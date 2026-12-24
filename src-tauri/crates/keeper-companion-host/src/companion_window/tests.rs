@@ -71,6 +71,9 @@ impl Host for Shell {
     async fn ask(&self) -> bool {
         false
     }
+    async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+        Err(OpError::new(ErrorCode::Unavailable, "no_sign_in", "none"))
+    }
     async fn forget_store(&self, id: [u8; 16]) -> Result<(), String> {
         self.forgot.lock().expect("store").push(id);
         self.store.lock().expect("store").clone()
@@ -152,7 +155,7 @@ fn place(origin: &str, path: &str) -> WindowPlaceVm {
 }
 
 /// The error's reason, one of the window's own.
-fn reason(error: &CoreError) -> &'static str {
+fn reason(error: &OpError) -> &'static str {
     match error.reason.as_str() {
         "window_failed" => "window_failed",
         "window_data_left" => "window_data_left",

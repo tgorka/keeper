@@ -295,7 +295,7 @@ mod keeper_windows;
 // The window itself: this program in a process of its own, which `main` asks
 // about before anything of keeper's or Tauri's exists.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub mod companion_process;
+pub use keeper_companion_host::companion_process;
 // Which window may invoke which of keeper's commands (journey E02 S4): one
 // check in front of the one handler registration.
 mod window_gate;
