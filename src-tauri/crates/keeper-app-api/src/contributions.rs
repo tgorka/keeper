@@ -1211,9 +1211,9 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
         // the settings of recordings, how one opens, the address of what is outside keeper, and a file in two
-        // texts; what keeper does: seven views, four settings, and how a log opens; and old versions: two
-        // views, a page, a setting.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 26);
+        // texts; what keeper does: seven views, four settings, and how a log opens; old versions: two
+        // views, a page, a setting; and how a room opens.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 27);
         assert_eq!(CONTRIBUTIONS.commands.len(), 2);
     }
 
