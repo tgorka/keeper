@@ -106,7 +106,6 @@ import {
   recordingOpenPath,
   recordingSessionMeta,
   revealPath,
-  sessionsFileRename,
   syncReadFrontmatter,
   syncWriteFrontmatter,
   tagsVocabulary,
@@ -1185,7 +1184,7 @@ export function FileProperties({
   profileId,
   relativePath,
   onWritten,
-  onRenamed,
+  onRenamed: _onRenamed,
   onBlock,
 }: FilePropertiesProps) {
   const [block, setBlock] = useState<string | null>(null);
@@ -1242,49 +1241,9 @@ export function FileProperties({
               throw new Error(refusalSentence(error, FILE_WRITE_FAILED));
             },
           ),
-        // The block is not adopted from the answer here, unlike `write` above:
-        // this command answers with the file's new SUBPATH rather than with the
-        // block it wrote.
-        //
-        // That subpath is forwarded rather than dropped, because it is the only
-        // thing that can tell a host WHERE the file went — Rust returns it for
-        // exactly this (`sessions_ipc.rs:3655-3656`) and joining the old path to
-        // the new title here would be the webview composing a path (AD-65). A
-        // host that can re-address itself gets `onRenamed` and does not want
-        // `onWritten`: re-reading the old address is what rendered "is no longer
-        // in tgdrive" over a file that had only been renamed. A host with no
-        // panel target to move gets today's `onWritten` unchanged.
-        //
-        // **And so does a rename that answered with the path this panel is
-        // already addressed by**, which is not an edge case: it is the session
-        // record and every other one of the three names whose filename does not
-        // follow its title (`files::renames`), and it is any title edit whose
-        // slug is unchanged (`files::rename_target`). The title was still
-        // written, so the bytes beside this panel are stale, and `onRenamed`
-        // with a path its host already holds re-points nothing — the buffer
-        // would keep the OLD block and the next Save would put it back, which is
-        // the one way this panel could lose somebody's edit. So the news goes to
-        // `onWritten`, and this panel re-reads its own block for the same
-        // reason: it is holding a block that no longer matches the file, and the
-        // next property edit spliced out of it would refuse as a clobber.
-        rename: (nextBlock) =>
-          sessionsFileRename(profileId, relativePath, block, nextBlock).then(
-            (nextRelativePath) => {
-              if (nextRelativePath === relativePath) {
-                setReload((n) => n + 1);
-                onWritten();
-                return;
-              }
-              if (onRenamed === undefined) {
-                onWritten();
-                return;
-              }
-              onRenamed(nextRelativePath);
-            },
-            (error: unknown) => {
-              throw new Error(refusalSentence(error, FILE_WRITE_FAILED));
-            },
-          ),
+        // The sessions board's file-rename command retired in story 2.5; a title edit
+        // writes the frontmatter block via `syncWriteFrontmatter` like any other key.
+        rename: null,
         reread: () => setReload((n) => n + 1),
       }}
     />

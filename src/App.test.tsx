@@ -32,6 +32,8 @@ const mockHomeSubscribe = vi.hoisted(() =>
 const mockCoreWatch = vi.hoisted(() =>
   vi.fn((..._args: unknown[]) => new Promise<number>(() => {})),
 );
+const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
+const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -55,6 +57,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     firstRunSetupSkippedSet: vi.fn(async () => {}),
     coreWatch: mockCoreWatch,
     homeSubscribe: mockHomeSubscribe,
+    uiStartViewGet: mockStartViewGet,
+    windowFullscreenGet: mockWindowFullscreenGet,
   };
 });
 
@@ -444,5 +448,16 @@ describe("App", () => {
     await waitFor(() => expect(mockCoreWatch).toHaveBeenCalledTimes(1));
     expect(mockCoreWatch.mock.calls[0]?.[0]).toBe("a2ui.state_watch");
     resetA2uiAppForTest();
+  });
+
+  it("lands on the river on a first desktop start (C1-REQ-08, C1-REQ-10)", async () => {
+    mockCapabilities.mockResolvedValue({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+    mockStartViewGet.mockResolvedValue("journey");
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    render(<App />);
+
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe("journey"));
+    expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
   });
 });

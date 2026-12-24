@@ -43,30 +43,28 @@ afterEach(() => {
 });
 
 describe("useCapabilitiesHydrate", () => {
-  it("asks again when Rust says a capability changed: a phone's first sessions zone", async () => {
+  it("asks again when Rust says a capability changed", async () => {
     renderHook(() => useCapabilitiesHydrate());
     await waitFor(() => expect(capabilitiesStore.getState().hydrated).toBe(true));
-    expect(capabilitiesStore.getState().capabilities.sessions).toBe(false);
+    expect(capabilitiesStore.getState().capabilities.recording).toBe(false);
     await waitFor(() => expect(fireChanged).toBeTypeOf("function"));
 
-    served = { ...PHONE, sessions: true };
+    served = { ...PHONE, recording: true };
     fireChanged?.();
 
-    await waitFor(() => expect(capabilitiesStore.getState().capabilities.sessions).toBe(true));
+    await waitFor(() => expect(capabilitiesStore.getState().capabilities.recording).toBe(true));
   });
 
   it("misses no change that lands while it is still subscribing", async () => {
     holdListen = true;
     renderHook(() => useCapabilitiesHydrate());
     await waitFor(() => expect(capabilitiesStore.getState().hydrated).toBe(true));
-    expect(capabilitiesStore.getState().capabilities.sessions).toBe(false);
+    expect(capabilitiesStore.getState().capabilities.recording).toBe(false);
 
-    // The first zone lands before the subscription is in place: Rust's one
-    // event for it reaches nobody.
-    served = { ...PHONE, sessions: true };
+    served = { ...PHONE, recording: true };
     await waitFor(() => expect(releaseListen).toBeTypeOf("function"));
     releaseListen?.();
 
-    await waitFor(() => expect(capabilitiesStore.getState().capabilities.sessions).toBe(true));
+    await waitFor(() => expect(capabilitiesStore.getState().capabilities.recording).toBe(true));
   });
 });

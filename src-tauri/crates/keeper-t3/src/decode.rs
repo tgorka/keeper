@@ -4,8 +4,9 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use keeper_ports::companion::{
-    Archived, CompanionError, Cursor, FinishedRun, Message, Page, Pending, ProjectRecord, Role,
-    Snapshot, ThreadRecord, Transcript,
+    Archived, CompanionError, Cursor, FinishedRun, Message, Page, Pending, PendingApproval,
+    ProjectRecord, Role, RunPhase, Snapshot, ThreadDelta, ThreadGroup, ThreadItem, ThreadRecord,
+    ThreadSnapshot, ToolCallRecord, ToolCallStatus, Transcript,
 };
 use serde_json::{json, Value};
 
@@ -15,11 +16,13 @@ pub(crate) const OLDER_MAX: u32 = 50;
 /// The statuses of a run that goes on (protocol note §6).
 const ACTIVE: [&str; 5] = ["preparing", "queued", "starting", "running", "waiting"];
 
-/// The transcript items that are a tool call (protocol note §8).
-const TOOL_CALLS: [&str; 5] = [
+/// The transcript items that are a tool call (protocol note §8 and T3 0.1.17).
+const TOOL_CALLS: [&str; 7] = [
     "command_execution",
     "file_change",
+    "file_search",
     "mcp_tool_call",
+    "dynamic_tool",
     "dynamic_tool_call",
     "web_search",
 ];
@@ -76,8 +79,36 @@ pub(crate) fn project(value: &Value) -> Option<ProjectRecord> {
         id: owned(value, "id").filter(|id| !id.is_empty())?,
         title: owned(value, "title").unwrap_or_default(),
         workspace_root: owned(value, "workspaceRoot"),
+        pinned_at_ms: time(value, "pinnedAt"),
         archived: text(value, "archivedAt").is_some(),
     })
+}
+
+fn thread_group(value: &Value) -> Option<ThreadGroup> {
+    let group = value.get("group").filter(|group| group.is_object())?;
+    let id = text(group, "id")?.trim();
+    let name = text(group, "name")?.trim();
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some(ThreadGroup {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+fn thread_tags(value: &Value) -> Vec<String> {
+    let mut tags = Vec::new();
+    for tag in rows(value, "tags")
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+    {
+        if !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
 }
 
 /// One conversation's row.
@@ -108,6 +139,10 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
     let model = value
         .get("modelSelection")
         .and_then(|selection| owned(selection, "model"));
+    let pin_order_key = text(value, "pinOrderKey")
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
     Some(ThreadRecord {
         id,
         project_id: owned(value, "projectId").unwrap_or_default(),
@@ -121,6 +156,9 @@ pub(crate) fn thread(value: &Value) -> Option<ThreadRecord> {
         settled_at_ms: time(value, "settledAt"),
         snoozed_until_ms: time(value, "snoozedUntil"),
         pinned_at_ms: time(value, "pinnedAt"),
+        pin_order_key,
+        group: thread_group(value),
+        tags: thread_tags(value),
         updated_at_ms: time(value, "updatedAt").unwrap_or_default(),
         created_at_ms: time(value, "createdAt").unwrap_or_default(),
         model,
@@ -268,4 +306,414 @@ pub(crate) fn transcript(value: &Value) -> Result<Transcript, CompanionError> {
         last_id,
         next: None,
     })
+}
+
+/// Map T3's run/thread status spelling to [`RunPhase`].
+pub(crate) fn run_phase(status: Option<&str>, has_pending: bool) -> RunPhase {
+    if has_pending {
+        return RunPhase::Waiting;
+    }
+    match status {
+        Some("preparing" | "queued" | "starting" | "running") => RunPhase::Running,
+        Some("waiting") => RunPhase::Waiting,
+        Some("completed") => RunPhase::Completed,
+        Some("interrupted" | "cancelled" | "rolled_back") => RunPhase::Interrupted,
+        Some("failed") => RunPhase::Failed,
+        _ => RunPhase::Idle,
+    }
+}
+
+fn tool_status(status: Option<&str>) -> ToolCallStatus {
+    match status {
+        Some("running" | "waiting") => ToolCallStatus::Running,
+        Some("completed") => ToolCallStatus::Completed,
+        Some("failed") => ToolCallStatus::Failed,
+        Some("cancelled" | "interrupted") => ToolCallStatus::Cancelled,
+        _ => ToolCallStatus::Pending,
+    }
+}
+
+fn item_time(item: &Value) -> u64 {
+    ["createdAt", "startedAt", "completedAt", "updatedAt"]
+        .iter()
+        .find_map(|field| time(item, field))
+        .unwrap_or_default()
+}
+
+/// Decode one tool-call turn item into a [`ToolCallRecord`].
+fn tool_call(item: &Value, kind: &str) -> Option<ToolCallRecord> {
+    let id = owned(item, "id").filter(|id| !id.is_empty())?;
+    if id.contains(PREPARATION) {
+        return None;
+    }
+    let name = match kind {
+        "dynamic_tool" | "dynamic_tool_call" | "mcp_tool_call" => owned(item, "toolName")
+            .or_else(|| owned(item, "name"))
+            .unwrap_or_else(|| kind.to_owned()),
+        other => other.to_owned(),
+    };
+    let title = owned(item, "title")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| match kind {
+            "command_execution" => owned(item, "description")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| owned(item, "input").filter(|s| !s.trim().is_empty())),
+            "file_change" => owned(item, "fileName").filter(|s| !s.trim().is_empty()),
+            "file_search" => owned(item, "pattern").filter(|s| !s.trim().is_empty()),
+            "web_search" => rows(item, "patterns")
+                .filter_map(Value::as_str)
+                .next()
+                .map(str::to_owned),
+            _ => None,
+        });
+    Some(ToolCallRecord {
+        id,
+        name,
+        title,
+        status: tool_status(text(item, "status")),
+        at_ms: item_time(item),
+    })
+}
+
+/// Decode a waiting `approval_request` or `user_input_request` turn item.
+fn pending_approval_from_item(item: &Value, kind: &str) -> Option<PendingApproval> {
+    if text(item, "status") != Some("waiting") {
+        return None;
+    }
+    let request_id = owned(item, "requestId")
+        .or_else(|| owned(item, "id"))
+        .filter(|id| !id.is_empty())?;
+    let at_ms = item_time(item);
+    match kind {
+        "approval_request" => Some(PendingApproval {
+            request_id,
+            kind: Pending::Approval,
+            label: owned(item, "appName").or_else(|| owned(item, "requestKind")),
+            prompt: owned(item, "prompt").or_else(|| owned(item, "reason")),
+            at_ms,
+        }),
+        "user_input_request" => {
+            let prompt = rows(item, "questions").find_map(|q| {
+                owned(q, "question")
+                    .or_else(|| owned(q, "header"))
+                    .or_else(|| owned(q, "prompt"))
+            });
+            Some(PendingApproval {
+                request_id,
+                kind: Pending::Question,
+                label: None,
+                prompt,
+                at_ms,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Decode a `runtimeRequests` entry or `runtime-request.updated` payload when pending.
+fn pending_approval_from_request(request: &Value) -> Option<PendingApproval> {
+    if let Some(status) = text(request, "status") {
+        if status != "pending" && status != "waiting" {
+            return None;
+        }
+    }
+    let request_id = owned(request, "id")
+        .or_else(|| owned(request, "requestId"))
+        .filter(|id| !id.is_empty())?;
+    let kind = match text(request, "kind") {
+        Some("user_input") => Pending::Question,
+        _ => Pending::Approval,
+    };
+    let label = owned(request, "appName")
+        .or_else(|| owned(request, "requestKind"))
+        .or_else(|| owned(request, "kind"));
+    let prompt = owned(request, "prompt")
+        .or_else(|| owned(request, "reason"))
+        .or_else(|| owned(request, "title"));
+    Some(PendingApproval {
+        request_id,
+        kind,
+        label,
+        prompt,
+        at_ms: item_time(request),
+    })
+}
+
+/// Decode a single turn item into a [`ThreadItem`], ignoring unknown kinds (CO/AD-6).
+fn thread_item(item: &Value, inherited: bool) -> Option<ThreadItem> {
+    let kind = text(item, "type")?;
+    match kind {
+        "user_message" => Some(ThreadItem::Message {
+            id: owned(item, "messageId")
+                .or_else(|| owned(item, "id"))
+                .unwrap_or_default(),
+            role: Role::Person,
+            text: owned(item, "text").unwrap_or_default(),
+            streaming: false,
+            at_ms: item_time(item),
+            inherited,
+            attachments: attachment_names(item),
+        }),
+        "assistant_message" => Some(ThreadItem::Message {
+            id: owned(item, "messageId")
+                .or_else(|| owned(item, "id"))
+                .unwrap_or_default(),
+            role: Role::Model,
+            text: owned(item, "text").unwrap_or_default(),
+            streaming: item
+                .get("streaming")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| text(item, "status") == Some("running")),
+            at_ms: item_time(item),
+            inherited,
+            attachments: attachment_names(item),
+        }),
+        "approval_request" | "user_input_request" => {
+            pending_approval_from_item(item, kind).map(ThreadItem::PendingApproval)
+        }
+        "error" => {
+            let message = item
+                .get("failure")
+                .and_then(|f| owned(f, "message"))
+                .or_else(|| owned(item, "message"))
+                .unwrap_or_default();
+            if message.is_empty() {
+                return None;
+            }
+            Some(ThreadItem::Error {
+                id: owned(item, "id").unwrap_or_default(),
+                message,
+                at_ms: item_time(item),
+            })
+        }
+        _ if TOOL_CALLS.contains(&kind) => tool_call(item, kind).map(ThreadItem::ToolCall),
+        _ => None,
+    }
+}
+
+/// Decode an `orchestration.subscribeThread` `snapshot` frame into a [`ThreadSnapshot`].
+pub(crate) fn thread_snapshot(
+    fallback_thread_id: &str,
+    frame: &Value,
+) -> Result<ThreadSnapshot, CompanionError> {
+    let seq = sequence(frame, "snapshotSequence")?;
+    let projection = frame.get("projection").ok_or(CompanionError::Protocol)?;
+    let thread_obj = projection.get("thread").unwrap_or(&Value::Null);
+    let thread_id = owned(thread_obj, "id")
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| fallback_thread_id.to_owned());
+    let title = owned(thread_obj, "title").unwrap_or_default();
+
+    let mut items = Vec::new();
+    let mut pending: Option<PendingApproval> = None;
+
+    let visible: Vec<&Value> = rows(projection, "visibleTurnItems").collect();
+    if !visible.is_empty() {
+        let mut sorted = visible;
+        sorted.sort_by_key(|entry| {
+            entry
+                .get("position")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MAX)
+        });
+        for entry in sorted {
+            let item = entry.get("item").unwrap_or(&Value::Null);
+            let inherited = text(entry, "sourceThreadId").is_some_and(|source| source != thread_id);
+            if let Some(decoded) = thread_item(item, inherited) {
+                if let ThreadItem::PendingApproval(ref approval) = decoded {
+                    pending = Some(approval.clone());
+                }
+                items.push(decoded);
+            }
+        }
+    } else {
+        let raw_items: Vec<&Value> = rows(projection, "turnItems").collect();
+        if !raw_items.is_empty() {
+            let mut sorted = raw_items;
+            sorted.sort_by_key(|item| {
+                item.get("ordinal")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX)
+            });
+            for item in sorted {
+                if let Some(decoded) = thread_item(item, false) {
+                    if let ThreadItem::PendingApproval(ref approval) = decoded {
+                        pending = Some(approval.clone());
+                    }
+                    items.push(decoded);
+                }
+            }
+        } else {
+            for msg in rows(projection, "messages") {
+                let role = match text(msg, "role") {
+                    Some("user") => Role::Person,
+                    Some("assistant") => Role::Model,
+                    _ => continue,
+                };
+                items.push(ThreadItem::Message {
+                    id: owned(msg, "id").unwrap_or_default(),
+                    role,
+                    text: owned(msg, "text").unwrap_or_default(),
+                    streaming: msg
+                        .get("streaming")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    at_ms: item_time(msg),
+                    inherited: false,
+                    attachments: attachment_names(msg),
+                });
+            }
+        }
+    }
+
+    if pending.is_none() {
+        pending = rows(projection, "runtimeRequests")
+            .filter_map(pending_approval_from_request)
+            .last()
+            .or_else(|| {
+                thread_obj
+                    .get("pendingRuntimeRequest")
+                    .filter(|req| req.is_object())
+                    .and_then(pending_approval_from_request)
+            });
+    }
+
+    let latest_run = rows(projection, "runs").max_by_key(|run| {
+        run.get("ordinal")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    });
+    let run_id = owned(thread_obj, "activeRunId")
+        .or_else(|| owned(thread_obj, "latestRunId"))
+        .or_else(|| latest_run.and_then(|run| owned(run, "id")));
+    let raw_status = latest_run
+        .and_then(|run| text(run, "status"))
+        .or_else(|| text(thread_obj, "status"));
+    let last_error = owned(thread_obj, "lastError");
+
+    Ok(ThreadSnapshot {
+        thread_id,
+        title,
+        sequence: seq,
+        run_id,
+        run_phase: run_phase(raw_status, pending.is_some()),
+        last_error,
+        pending,
+        items,
+    })
+}
+
+/// Decode one live item from `orchestration.subscribeThread` into a [`ThreadDelta`].
+pub(crate) fn thread_delta(item: &Value) -> Option<(u64, ThreadDelta)> {
+    let seq = item.get("sequence").and_then(Value::as_u64)?;
+    match text(item, "kind") {
+        Some("text-delta") => {
+            if text(item, "target") != Some("message") {
+                return None;
+            }
+            let message_id = owned(item, "id").filter(|id| !id.is_empty())?;
+            let offset = item
+                .get("offset")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let chunk = owned(item, "chunk").unwrap_or_default();
+            let done = item.get("done").and_then(Value::as_bool).unwrap_or(false);
+            Some((
+                seq,
+                ThreadDelta::TextDelta {
+                    message_id,
+                    offset,
+                    chunk,
+                    done,
+                },
+            ))
+        }
+        Some("event") => {
+            let event = item.get("event")?;
+            let payload = event.get("payload")?;
+            match text(event, "type") {
+                Some("run.updated") => {
+                    let run_id = owned(payload, "id").unwrap_or_default();
+                    let status = text(payload, "status");
+                    let error = payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| payload.get("failure").and_then(|f| owned(f, "message")));
+                    Some((
+                        seq,
+                        ThreadDelta::RunState {
+                            run_id,
+                            phase: run_phase(status, false),
+                            error,
+                        },
+                    ))
+                }
+                Some("turn-item.updated") => {
+                    let kind = text(payload, "type")?;
+                    match kind {
+                        "user_message" => Some((
+                            seq,
+                            ThreadDelta::MessageUpdated {
+                                id: owned(payload, "messageId")
+                                    .or_else(|| owned(payload, "id"))
+                                    .unwrap_or_default(),
+                                role: Role::Person,
+                                text: owned(payload, "text").unwrap_or_default(),
+                                streaming: false,
+                                at_ms: item_time(payload),
+                            },
+                        )),
+                        "assistant_message" => Some((
+                            seq,
+                            ThreadDelta::MessageUpdated {
+                                id: owned(payload, "messageId")
+                                    .or_else(|| owned(payload, "id"))
+                                    .unwrap_or_default(),
+                                role: Role::Model,
+                                text: owned(payload, "text").unwrap_or_default(),
+                                streaming: payload
+                                    .get("streaming")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or_else(|| text(payload, "status") == Some("running")),
+                                at_ms: item_time(payload),
+                            },
+                        )),
+                        "approval_request" | "user_input_request" => Some((
+                            seq,
+                            ThreadDelta::PendingApproval(pending_approval_from_item(payload, kind)),
+                        )),
+                        "error" => {
+                            let message = payload
+                                .get("failure")
+                                .and_then(|f| owned(f, "message"))
+                                .or_else(|| owned(payload, "message"))
+                                .unwrap_or_default();
+                            if message.is_empty() {
+                                return None;
+                            }
+                            Some((
+                                seq,
+                                ThreadDelta::Error {
+                                    id: owned(payload, "id").unwrap_or_default(),
+                                    message,
+                                    at_ms: item_time(payload),
+                                },
+                            ))
+                        }
+                        _ if TOOL_CALLS.contains(&kind) => tool_call(payload, kind)
+                            .map(|tc| (seq, ThreadDelta::ToolCallUpdated(tc))),
+                        _ => None,
+                    }
+                }
+                Some("runtime-request.updated") => Some((
+                    seq,
+                    ThreadDelta::PendingApproval(pending_approval_from_request(payload)),
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }

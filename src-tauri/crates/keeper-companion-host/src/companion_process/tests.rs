@@ -1,0 +1,185 @@
+//! The window's process, without a window: its arguments, what it keeps of
+//! its size and place, and what its sources may name. What needs a display is
+//! `companion_window`'s live tests'.
+
+use std::path::Path;
+
+use super::*;
+
+const PLACED: Geometry = Geometry {
+    width: 900,
+    height: 700,
+    place: Some((-20, 40)),
+    maximized: true,
+};
+
+/// The arguments say where the web data is and how the window stood, and are
+/// read back as they were; an address is no argument, and what is not one of
+/// them starts nothing.
+#[test]
+fn the_arguments_carry_no_address() {
+    for (geometry, decorated) in [(None, true), (Some(PLACED), false)] {
+        let start = Start {
+            web_data: PathBuf::from("/data/companion/window"),
+            geometry,
+            decorated,
+        };
+        let arguments = start.arguments();
+        assert_eq!(arguments[0], ARGUMENT);
+        assert_eq!(Start::read(arguments.into_iter().skip(1)), Some(start));
+    }
+    let read = |arguments: &[&str]| Start::read(arguments.iter().map(|a| (*a).into()));
+    for wrong in [
+        &[][..],
+        &["--web-data"],
+        &["--web-data", "relative"],
+        &["--web-data", "/d", "http://127.0.0.1:1/"],
+        &["--web-data", "/d", "--geometry", "{}"],
+        &["--web-data", "/d", "--url", "http://127.0.0.1:1/"],
+    ] {
+        assert_eq!(read(wrong), None, "{wrong:?}");
+    }
+}
+
+/// The process leaves no core dump and cannot be looked into, and that is
+/// done before keeper's first word is read.
+#[test]
+fn the_process_keeps_to_itself() {
+    use rustix::process::{getrlimit, Resource};
+    keep_to_itself().expect("kept");
+    let core = getrlimit(Resource::Core);
+    assert_eq!((core.current, core.maximum), (Some(0), Some(0)));
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        rustix::process::dumpable_behavior().expect("said"),
+        rustix::process::DumpableBehavior::NotDumpable
+    );
+    let source = include_str!("mod.rs");
+    let body = &source[source.find("pub fn run_if_asked()").expect("it")..];
+    let at = |what: &str| body.find(what).expect("in it");
+    assert!(
+        at("keep_to_itself()") < at("Start::read(") && at("keep_to_itself()") < at("channel()")
+    );
+}
+
+/// The name of the web data directory is the data store's identifier where
+/// WebKit takes one.
+#[test]
+fn a_web_data_directory_names_its_data_store() {
+    let id = |name: &str| data_store(&Path::new("/data/companion/window").join(name));
+    assert_eq!(
+        id("000102030405060708090a0b0c0d0eff"),
+        Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255])
+    );
+    for name in [
+        "",
+        "window",
+        "+0102030405060708090a0b0c0d0eff",
+        "000102030405060708090A0B0C0D0EFF",
+    ] {
+        assert_eq!(id(name), None, "{name}");
+    }
+}
+
+/// Any other start of keeper is not this process's (this test's own
+/// arguments are one).
+#[test]
+fn another_start_of_keeper_is_not_the_windows() {
+    assert_eq!(run_if_asked(), None);
+}
+
+/// A remembered window has a size a window can have, and its place only
+/// while it shows on a screen there is.
+#[test]
+fn a_remembered_window_shows() {
+    let odd = within(Geometry {
+        width: 3,
+        height: 999_999,
+        ..PLACED
+    });
+    assert_eq!((odd.width, odd.height), (MIN_SIZE.0, MAX_SIZE.1));
+    assert_eq!(within(PLACED), PLACED);
+
+    let screens = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+    for (place, there) in [
+        ((0, 0), true),
+        ((-20, 40), true),
+        ((3000, 900), true),
+        ((3190, 10), false),
+        ((-400, 40), false),
+        ((100, 1400), false),
+    ] {
+        assert_eq!(shows(place, screens.into_iter()), there, "{place:?}");
+    }
+    assert!(!shows((0, 0), std::iter::empty()));
+}
+
+/// A no holds for a while, for that host alone.
+#[test]
+fn a_refused_host_is_not_asked_about_again_at_once() {
+    let mut refused = Refused::default();
+    let start = Instant::now();
+    refused.add("example.com".to_owned(), start);
+    assert!(refused.holds("example.com", start + Duration::from_secs(59)));
+    assert!(!refused.holds("example.org", start));
+    assert!(!refused.holds("example.com", start + Duration::from_secs(61)));
+}
+
+/// This module is the process that holds nothing of keeper's (E01-REQ-13):
+/// its sources name no crate of keeper's, no Tauri, no log and no module of
+/// the shell but this one; and `main` reaches it before anything else.
+#[test]
+fn the_window_process_holds_nothing_of_keepers() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut read = 0;
+    for entry in std::fs::read_dir(src.join("companion_process")).expect("the module") {
+        let path = entry.expect("an entry").path();
+        let name = path
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        if !name.ends_with(".rs") || name == "tests.rs" {
+            continue;
+        }
+        read += 1;
+        let text = std::fs::read_to_string(&path).expect("read");
+        for (at, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            for named in [
+                "keeper_",
+                "tauri::",
+                "tauri_",
+                "use tauri",
+                "tracing",
+                "println!",
+                "dbg!",
+                "ipc_handler",
+            ] {
+                assert!(!code.contains(named), "{name}:{}: {named}", at + 1);
+            }
+            for (_, after) in code
+                .match_indices("crate::")
+                .map(|(i, m)| (i, &code[i + m.len()..]))
+            {
+                assert!(after.starts_with("companion_process"), "{name}:{}", at + 1);
+            }
+        }
+    }
+    assert!(read >= 5, "{read}");
+
+    let main = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper/src/main.rs"),
+    )
+    .expect("main");
+    let body = &main[main.find("fn main() {").expect("main")..];
+    let first = body
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with("#["));
+    assert_eq!(
+        first,
+        Some("if let Some(code) = keeper_lib::companion_process::run_if_asked() {")
+    );
+}

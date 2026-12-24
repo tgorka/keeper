@@ -48,6 +48,7 @@ const REGISTRY: ShellRegistryVm = {
     { id: "note", module: "app", fallbackName: "Note", component: "note" },
   ],
   slots: [],
+  commands: [],
 };
 
 const VIEWS = {

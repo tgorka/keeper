@@ -8,32 +8,29 @@
  * `client.ts` invokes no `a2ui_*` command, and `core_ipc.rs` holds no branch on an operation's name
  * (`command-registration.test.ts` proves every invoked command is registered).
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const SHELL_LIB = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/lib.rs"), "utf8");
+const COMMANDS_DIR = resolve(ROOT, "src-tauri/crates/keeper/src/commands");
+const COMMAND_SOURCES = readdirSync(COMMANDS_DIR)
+  .filter((name) => name.endsWith(".rs") && name !== "mod.rs" && !name.endsWith("_tests.rs"))
+  .sort()
+  .map((name) => readFileSync(resolve(COMMANDS_DIR, name), "utf8"));
 const CORE_IPC = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/core_ipc.rs"), "utf8");
 const CLIENT = readFileSync(resolve(ROOT, "src/lib/ipc/client.ts"), "utf8");
 
-/** The four generic commands, in the order `lib.rs` lists them. */
+/** The four generic commands, in the order `commands/windows.rs` lists them. */
 const CORE_COMMANDS = ["core_call", "core_watch", "core_cancel", "core_describe"];
 
-/** A `keeper_with_commands!` call site's splice, as `command-registration.test.ts` reads it. */
-function splice(cfg: "#[cfg(desktop)]" | "#[cfg(not(desktop))]"): string {
-  const at = SHELL_LIB.indexOf(`${cfg}\n    let builder = keeper_with_commands!(`);
-  if (at < 0) {
-    throw new Error(`no ${cfg} keeper_with_commands! call site — the shell's shape changed`);
-  }
-  const open = SHELL_LIB.indexOf("(", SHELL_LIB.indexOf("keeper_with_commands!", at));
-  return SHELL_LIB.slice(open, SHELL_LIB.indexOf("\n    );", open));
-}
-
-/** The macro body's shared list: what every target registers. */
-function shared(): string {
-  const body = SHELL_LIB.indexOf("tauri::generate_handler![");
-  return SHELL_LIB.slice(body, SHELL_LIB.indexOf("\n            ]", body));
+/** Every `section: [...]` block across `commands/*.rs`. */
+function section(name: "shared" | "desktop" | "mobile"): string {
+  const re = new RegExp(`\\b${name}\\s*:\\s*\\[([^\\]]*)\\]`, "g");
+  return COMMAND_SOURCES.flatMap((text) =>
+    [...text.replace(/\/\/[^\n]*/g, "").matchAll(re)].map((m) => m[1] ?? ""),
+  ).join("\n");
 }
 
 /** Every `<path>::<prefix><name>` registered in `text`. */
@@ -52,7 +49,7 @@ function production(): string {
 
 describe("the shell's commands for agent surfaces", () => {
   it("register no a2ui_* command on any target", () => {
-    expect(registered(SHELL_LIB, "a2ui_")).toEqual([]);
+    expect(registered([SHELL_LIB, ...COMMAND_SOURCES].join("\n"), "a2ui_")).toEqual([]);
     expect(SHELL_LIB).not.toContain("mod a2ui_ipc");
   });
 
@@ -72,9 +69,9 @@ describe("the shell's commands for agent surfaces", () => {
   });
 
   it("register the four core_* commands on every target, in the shared list only", () => {
-    expect(registered(shared(), "core_")).toEqual(CORE_COMMANDS);
-    expect(registered(splice("#[cfg(desktop)]"), "core_")).toEqual([]);
-    expect(registered(splice("#[cfg(not(desktop))]"), "core_")).toEqual([]);
+    expect(registered(section("shared"), "core_")).toEqual(CORE_COMMANDS);
+    expect(registered(section("desktop"), "core_")).toEqual([]);
+    expect(registered(section("mobile"), "core_")).toEqual([]);
   });
 
   it("decide nothing: no authority by an operation's name; names only the binding-free app reads", () => {

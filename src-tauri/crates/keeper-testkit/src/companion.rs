@@ -21,9 +21,10 @@ use std::task::{Context, Poll};
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
     ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, Organize,
-    Page, ProjectRecord, Refusal, SecretError, Secrets, ServerFacts, SessionFile, Snapshot,
-    StoreError, Switch, ThreadRecord, Transcript, WatchEvent, WindowCode, WindowPlace,
-    WindowSession, WindowTarget, Written,
+    Page, ProjectRecord, Refusal, RunPhase, SecretError, Secrets, ServerFacts, SessionFile,
+    Snapshot, StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot,
+    ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
+    Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -61,9 +62,13 @@ pub struct Script {
     /// Each conversation's transcript, page by page; a page that names no
     /// conversation is answered as the one asked for.
     pub transcripts: BTreeMap<String, Vec<Transcript>>,
+    /// Each conversation's live thread snapshot for `watch_thread`.
+    pub thread_snapshots: BTreeMap<String, ThreadSnapshot>,
     /// Each transcript's last page gives the cursor of its second again, for
     /// ever.
     pub transcripts_loop: bool,
+    /// Per-environment errors for `WindowTarget::LinkedThread` (C2-REQ-08).
+    pub linked_errors: BTreeMap<String, CompanionError>,
     /// When set, every call answers this error.
     pub error: Option<CompanionError>,
 }
@@ -86,7 +91,9 @@ impl Default for Script {
             archived_projects: Vec::new(),
             archived: Vec::new(),
             transcripts: BTreeMap::new(),
+            thread_snapshots: BTreeMap::new(),
             transcripts_loop: false,
+            linked_errors: BTreeMap::new(),
             error: None,
         }
     }
@@ -108,7 +115,20 @@ impl Script {
 /// A command the fake received: what changes the server or its sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Organize { thread_id: String, change: Organize },
+    Organize {
+        thread_id: String,
+        change: Organize,
+    },
+    Send {
+        thread_id: String,
+        command_id: String,
+        message_id: String,
+        text: String,
+    },
+    Stop {
+        thread_id: String,
+        command_id: String,
+    },
     Issue,
     Revoke,
     WindowCode,
@@ -123,6 +143,13 @@ struct Feed {
     ended_at: usize,
 }
 
+/// What every open thread watch for one thread is sent, in order.
+#[derive(Default)]
+struct ThreadFeed {
+    sent: Vec<ThreadWatchEvent>,
+    ended_at: usize,
+}
+
 struct Inner {
     script: Mutex<Script>,
     calls: Mutex<Vec<&'static str>>,
@@ -132,6 +159,10 @@ struct Inner {
     feed: Mutex<Feed>,
     /// Moves with every event sent, so an open stream wakes.
     moved: watch::Sender<u64>,
+    thread_feeds: Mutex<HashMap<String, ThreadFeed>>,
+    thread_moved: watch::Sender<u64>,
+    /// Idempotency map: `command_id` -> sequence returned on first application.
+    applied_commands: Mutex<HashMap<String, u64>>,
     sequence: AtomicU64,
     watching: AtomicU64,
 }
@@ -160,6 +191,9 @@ impl FakeCompanionServer {
                 held: Mutex::default(),
                 feed: Mutex::default(),
                 moved: watch::Sender::new(0),
+                thread_feeds: Mutex::default(),
+                thread_moved: watch::Sender::new(0),
+                applied_commands: Mutex::default(),
                 sequence: AtomicU64::new(1),
                 watching: AtomicU64::new(0),
             }),
@@ -238,6 +272,23 @@ impl FakeCompanionServer {
     pub fn event(&self, event: WatchEvent) {
         lock(&self.0.feed).sent.push(event);
         self.0.moved.send_modify(|n| *n += 1);
+    }
+
+    /// Send `event` to every open `watch_thread` stream for `thread_id`.
+    pub fn thread_event(&self, thread_id: &str, event: ThreadWatchEvent) {
+        lock(&self.0.thread_feeds)
+            .entry(thread_id.to_owned())
+            .or_default()
+            .sent
+            .push(event);
+        self.0.thread_moved.send_modify(|n| *n += 1);
+    }
+
+    /// Send `delta` at the next sequence to every open `watch_thread` stream for `thread_id`.
+    pub fn thread_delta(&self, thread_id: &str, delta: ThreadDelta) -> u64 {
+        let sequence = self.0.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        self.thread_event(thread_id, ThreadWatchEvent::Delta { sequence, delta });
+        sequence
     }
 
     /// Say `event` on every open watch and end it, as after a
@@ -445,6 +496,86 @@ impl futures_core::Stream for Lost {
     }
 }
 
+/// One open thread watch: initial snapshot + live, then events sent to that thread's feed.
+struct ThreadWatching {
+    inner: Arc<Inner>,
+    thread_id: String,
+    initial: VecDeque<ThreadWatchEvent>,
+    opened: usize,
+    at: usize,
+    waiting: Option<BoxFuture<'static, ()>>,
+}
+
+impl ThreadWatching {
+    fn new(inner: &Arc<Inner>, thread_id: String, snapshot: ThreadSnapshot) -> Self {
+        let opened = lock(&inner.thread_feeds)
+            .get(&thread_id)
+            .map_or(0, |feed| feed.sent.len());
+        let sequence = snapshot.sequence;
+        let mut initial = VecDeque::new();
+        initial.push_back(ThreadWatchEvent::Snapshot(Box::new(snapshot)));
+        initial.push_back(ThreadWatchEvent::Live { sequence });
+        Self {
+            inner: Arc::clone(inner),
+            thread_id,
+            initial,
+            opened,
+            at: opened,
+            waiting: None,
+        }
+    }
+}
+
+impl futures_core::Stream for ThreadWatching {
+    type Item = ThreadWatchEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ThreadWatchEvent>> {
+        if let Some(event) = self.initial.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        loop {
+            let mut moved = self.inner.thread_moved.subscribe();
+            let (next, ended) = {
+                let feeds = lock(&self.inner.thread_feeds);
+                match feeds.get(&self.thread_id) {
+                    Some(feed) => (
+                        feed.sent.get(self.at).cloned(),
+                        feed.ended_at > self.opened && self.at >= feed.ended_at,
+                    ),
+                    None => (None, false),
+                }
+            };
+            if ended {
+                return Poll::Ready(None);
+            }
+            if let Some(event) = next {
+                self.at += 1;
+                self.waiting = None;
+                return Poll::Ready(Some(event));
+            }
+            let waiting = self.waiting.get_or_insert_with(|| {
+                Box::pin(async move {
+                    let _ = moved.changed().await;
+                })
+            });
+            match waiting.as_mut().poll(cx) {
+                Poll::Ready(()) => self.waiting = None,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+struct ThreadLost(Option<ThreadWatchEvent>);
+
+impl futures_core::Stream for ThreadLost {
+    type Item = ThreadWatchEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<ThreadWatchEvent>> {
+        Poll::Ready(self.0.take())
+    }
+}
+
 impl CompanionServer for FakeCompanionServer {
     fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>> {
         let answer = self.answer("probe", |script| script.facts.clone());
@@ -567,6 +698,171 @@ impl CompanionServer for FakeCompanionServer {
         })
     }
 
+    fn watch_thread(&self, thread_id: &str) -> BoxStream<'static, ThreadWatchEvent> {
+        lock(&self.0.calls).push("watch_thread");
+        let queued = lock(&self.0.failures)
+            .get_mut("watch_thread")
+            .and_then(VecDeque::pop_front);
+        let script = lock(&self.0.script);
+        if let Some(error) = queued.or_else(|| script.error.clone()) {
+            return Box::pin(ThreadLost(Some(ThreadWatchEvent::Lost(error))));
+        }
+        let snapshot = if let Some(snapshot) = script.thread_snapshots.get(thread_id) {
+            snapshot.clone()
+        } else if let Some(row) = script
+            .threads
+            .iter()
+            .chain(script.archived.iter())
+            .find(|row| row.id == thread_id)
+        {
+            let items = script
+                .transcripts
+                .get(thread_id)
+                .map(|pages| {
+                    pages
+                        .iter()
+                        .flat_map(|page| page.messages.iter())
+                        .map(|m| ThreadItem::Message {
+                            id: m.id.clone(),
+                            role: m.role,
+                            text: m.text.clone(),
+                            streaming: false,
+                            at_ms: m.at_ms,
+                            inherited: m.inherited,
+                            attachments: m.attachments.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ThreadSnapshot {
+                thread_id: row.id.clone(),
+                title: row.title.clone(),
+                sequence: self.0.sequence.load(Ordering::SeqCst),
+                run_id: None,
+                run_phase: if row.active {
+                    RunPhase::Running
+                } else {
+                    RunPhase::Idle
+                },
+                last_error: row.last_error.clone(),
+                pending: None,
+                items,
+            }
+        } else {
+            return Box::pin(ThreadLost(Some(ThreadWatchEvent::Lost(
+                CompanionError::ThreadNotFound,
+            ))));
+        };
+        drop(script);
+        Box::pin(ThreadWatching::new(&self.0, thread_id.to_owned(), snapshot))
+    }
+
+    fn send_message(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        let command_id = command_id.to_owned();
+        let message_id = message_id.to_owned();
+        let text = text.to_owned();
+        self.command(Command::Send {
+            thread_id: thread_id.clone(),
+            command_id: command_id.clone(),
+            message_id: message_id.clone(),
+            text: text.clone(),
+        });
+        let inner = Arc::clone(&self.0);
+        let thread_for_event = thread_id.clone();
+        let msg_for_event = message_id.clone();
+        let text_for_event = text.clone();
+        let cmd_for_check = command_id.clone();
+        let answer = self.answer("send_message", move |script| {
+            if let Some(&seq) = lock(&inner.applied_commands).get(&cmd_for_check) {
+                return Ok((seq, false));
+            }
+            if script.archived.iter().any(|row| row.id == thread_id) {
+                return Err(CompanionError::Refused(Refusal::new(&format!(
+                    "Thread {thread_id} is archived."
+                ))));
+            }
+            let exists = script.threads.iter().any(|row| row.id == thread_id)
+                || script.thread_snapshots.contains_key(&thread_id);
+            if !exists {
+                return Err(CompanionError::ThreadNotFound);
+            }
+            let seq = inner.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+            lock(&inner.applied_commands).insert(cmd_for_check, seq);
+            Ok((seq, true))
+        });
+        Box::pin(async move {
+            let (seq, is_new) = answer.await?;
+            if is_new {
+                self.thread_event(
+                    &thread_for_event,
+                    ThreadWatchEvent::Delta {
+                        sequence: seq,
+                        delta: ThreadDelta::MessageUpdated {
+                            id: msg_for_event,
+                            role: keeper_ports::companion::Role::Person,
+                            text: text_for_event,
+                            streaming: false,
+                            at_ms: 1,
+                        },
+                    },
+                );
+            }
+            Ok(seq)
+        })
+    }
+
+    fn stop_thread(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+        let thread_id = thread_id.to_owned();
+        let command_id = command_id.to_owned();
+        self.command(Command::Stop {
+            thread_id: thread_id.clone(),
+            command_id: command_id.clone(),
+        });
+        let inner = Arc::clone(&self.0);
+        let thread_for_event = thread_id.clone();
+        let answer = self.answer("stop_thread", move |script| {
+            if let Some(&seq) = lock(&inner.applied_commands).get(&command_id) {
+                return Ok((seq, false));
+            }
+            let exists = script.threads.iter().any(|row| row.id == thread_id)
+                || script.thread_snapshots.contains_key(&thread_id);
+            if !exists {
+                return Err(CompanionError::ThreadNotFound);
+            }
+            let seq = inner.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+            lock(&inner.applied_commands).insert(command_id, seq);
+            Ok((seq, true))
+        });
+        Box::pin(async move {
+            let (seq, is_new) = answer.await?;
+            if is_new {
+                self.thread_event(
+                    &thread_for_event,
+                    ThreadWatchEvent::Delta {
+                        sequence: seq,
+                        delta: ThreadDelta::RunState {
+                            run_id: String::new(),
+                            phase: RunPhase::Interrupted,
+                            error: None,
+                        },
+                    },
+                );
+            }
+            Ok(seq)
+        })
+    }
+
     fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {
         self.command(Command::Issue);
         self.answer("issue", |script| {
@@ -601,12 +897,47 @@ impl CompanionServer for FakeCompanionServer {
         target: WindowTarget,
     ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>> {
         self.answer("window_place", move |script| {
-            let origin = script.facts.clone()?.origin;
+            let facts = script.facts.clone()?;
+            let origin = facts.origin;
             let path = match target {
                 WindowTarget::Home => String::new(),
-                WindowTarget::Thread(id) => format!("thread/{id}"),
+                WindowTarget::Thread { id, prompt } => {
+                    match prompt.filter(|text| !text.trim().is_empty()) {
+                        Some(text) => format!("thread/{id}?prompt={text}"),
+                        None => format!("thread/{id}"),
+                    }
+                }
+                WindowTarget::LinkedThread {
+                    environment_id,
+                    id,
+                    prompt,
+                } => {
+                    if environment_id == facts.environment_id {
+                        match prompt.filter(|text| !text.trim().is_empty()) {
+                            Some(text) => format!("thread/{id}?prompt={text}"),
+                            None => format!("thread/{id}"),
+                        }
+                    } else {
+                        if let Some(error) = script.linked_errors.get(&environment_id) {
+                            return Err(error.clone());
+                        }
+                        match prompt.filter(|text| !text.trim().is_empty()) {
+                            Some(text) => format!(
+                                "linked/{}/{environment_id}/{id}?connect=true&prompt={text}",
+                                facts.environment_id
+                            ),
+                            None => format!(
+                                "linked/{}/{environment_id}/{id}?connect=true",
+                                facts.environment_id
+                            ),
+                        }
+                    }
+                }
                 WindowTarget::New { prompt, .. } => {
-                    format!("new?prompt={}", prompt.unwrap_or_default())
+                    match prompt.filter(|text| !text.trim().is_empty()) {
+                        Some(text) => format!("new?prompt={text}"),
+                        None => String::new(),
+                    }
                 }
             };
             Ok(WindowPlace {

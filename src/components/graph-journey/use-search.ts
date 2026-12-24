@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DomainVm, GraphCypherCellVm, GraphSearchIndexVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   type AskedWhere,
   type Atlas,
@@ -27,6 +28,10 @@ import {
   type SearchHit,
   type SoFar,
 } from "./atlas";
+import { CLAUSE, isCommandInput, isQuery } from "./commands/detect";
+
+export { isQuery };
+
 import type { CypherTitle, CypherVocabulary } from "./cypher/contract";
 import {
   keepQuery,
@@ -62,11 +67,6 @@ const AGAIN_MS = { words: 2_500, soon: 3_000, meaning: 30_000, away: 30_000 };
 const MOST_TITLES = 10;
 
 export type SearchOrder = "best" | "newest" | "name";
-
-/** Text that begins as a query does, after what it says of itself; and the word it begins with. */
-const CLAUSE =
-  /^((?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*)(optional\s+match|match|call|unwind|with|return)(?=[\s([{])/i;
-export const isQuery = (text: string): boolean => CLAUSE.test(text);
 
 /** A cell of a query's answer. */
 export interface AnswerCell extends GraphCypherCellVm {
@@ -472,10 +472,15 @@ export function useSearch(
     [written],
   );
 
-  /** Ask `next` now, or nothing when it says nothing. */
+  /** Ask `next` now, or nothing when it says nothing or is a bar command (C3-REQ-05). */
   const put = useCallback(
     (next: SearchQuestion) => {
       settle();
+      const commands = shellRegistryStore.getState().registry?.commands ?? [];
+      if (next.how !== "cypher" && isCommandInput(next.text, commands)) {
+        setAsked(null);
+        return;
+      }
       const asking = askable(next);
       setAsked(asking.text === "" ? null : asking);
     },
@@ -537,6 +542,12 @@ export function useSearch(
       }
       if (typed && now.how === "cypher" && (whole || part.sentence != null)) displace(next.text);
       setQuestion(next);
+      const commands = shellRegistryStore.getState().registry?.commands ?? [];
+      if (next.how !== "cypher" && isCommandInput(next.text, commands)) {
+        // Commands and unknown commands never reach `graph.search` (C3-REQ-05).
+        settle();
+        return;
+      }
       if (next.how === "cypher" || next.text.trim() === "") {
         // A query stands until it is run again, or taken out.
         if (next.text.trim() === "") put(NO_QUESTION);

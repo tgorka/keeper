@@ -349,6 +349,8 @@ export interface TextEditorMountOptions {
    * drop a stale load when the file changes under it.
    */
   onLanguageSettled?: (id: string | null, loaded: boolean) => void;
+  /** Fires whenever CodeMirror's selection changes (used by passage comments, story 1.4). */
+  onSelection?: (view: EditorView) => void;
 }
 
 /**
@@ -455,6 +457,9 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
         grammar.of([]),
         editable.of(readOnlyExtensions(view, state, options.readOnly)),
         view.EditorView.updateListener.of((update) => {
+          if (update.selectionSet) {
+            options.onSelection?.(update.view);
+          }
           if (!update.docChanged || adopting) {
             return;
           }

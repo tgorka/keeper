@@ -12,6 +12,7 @@ use keeper_ports::companion::{
 };
 use serde_json::{json, Value};
 
+mod chat;
 mod fake;
 mod far_end;
 mod hostile;
@@ -726,10 +727,36 @@ async fn the_window_is_placed_signed_in_and_ended() {
         (format!("{origin}/").as_str(), origin.as_str())
     );
     let place = provider
-        .window_place(WindowTarget::Thread("t-1".to_owned()))
+        .window_place(WindowTarget::Thread {
+            id: "t-1".to_owned(),
+            prompt: None,
+        })
         .await
         .expect("a thread");
     assert_eq!(place.url, format!("{origin}/{ENVIRONMENT}/t-1"));
+    let place = provider
+        .window_place(WindowTarget::Thread {
+            id: "t-1".to_owned(),
+            prompt: Some("   ".to_owned()),
+        })
+        .await
+        .expect("a thread with blank prompt");
+    assert_eq!(place.url, format!("{origin}/{ENVIRONMENT}/t-1"));
+    let place = provider
+        .window_place(WindowTarget::Thread {
+            id: "t-1".to_owned(),
+            prompt: Some("draft & check=1 #now\nŻółw".to_owned()),
+        })
+        .await
+        .expect("a thread with prompt");
+    let parsed = url::Url::parse(&place.url).expect("a valid thread prompt url");
+    let segments: Vec<&str> = parsed.path_segments().expect("segments").collect();
+    assert_eq!(segments, [ENVIRONMENT, "t-1"]);
+    let query_pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        query_pairs,
+        [("prompt".to_owned(), "draft & check=1 #now\nŻółw".to_owned())]
+    );
     let place = provider
         .window_place(WindowTarget::New {
             project_id: None,
@@ -741,15 +768,333 @@ async fn the_window_is_placed_signed_in_and_ended() {
         place.url,
         format!("{origin}/new?prompt=fix+the+build+%26+ship")
     );
+    for blank in [None, Some(String::new()), Some("  \n\t ".to_owned())] {
+        let place = provider
+            .window_place(WindowTarget::New {
+                project_id: None,
+                prompt: blank.clone(),
+            })
+            .await
+            .expect("empty new conversation");
+        assert_eq!(
+            place.url,
+            format!("{origin}/"),
+            "T3 v0.1.17 rejects /new without a prompt ({blank:?})"
+        );
+    }
+    assert_eq!(scene.argv().len(), 1, "placing issues nothing");
+}
+
+/// C2-REQ-01 / C2-REQ-02: every URL `window_place` produces satisfies T3 v0.1.17's
+/// own link parser rules (`packages/shared/src/promptLinks.ts`):
+/// - `/new` is only emitted when `prompt` is non-empty after trim and <= 8,000 UTF-16 units;
+/// - an empty or blank new-conversation target opens `/` (`_chat.index.tsx` draft landing);
+/// - a thread target uses `/<env>/<encoded-thread-id>` with `?prompt=<draft>` only when non-blank.
+#[tokio::test]
+async fn window_places_follow_t3_v0_1_17_link_parser_rules() {
+    let (_scene, provider) = connected().await;
+    let t3_prompt_ok = |url: &url::Url| -> Result<Option<String>, &'static str> {
+        let prompt = url
+            .query_pairs()
+            .find(|(key, _)| key == "prompt")
+            .map(|(_, value)| value.into_owned());
+        let Some(raw) = prompt else {
+            return Ok(None);
+        };
+        if raw.encode_utf16().count() > 8_000 {
+            return Err("prompt-too-long");
+        }
+        let trimmed = raw.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+    };
+
+    // Empty / blank new conversation must NOT hit `/new` (T3 returns missing-prompt).
+    for target in [
+        WindowTarget::Home,
+        WindowTarget::New {
+            project_id: None,
+            prompt: None,
+        },
+        WindowTarget::New {
+            project_id: None,
+            prompt: Some(String::new()),
+        },
+        WindowTarget::New {
+            project_id: None,
+            prompt: Some(" \r\n\t ".to_owned()),
+        },
+    ] {
+        let place = provider.window_place(target).await.expect("place");
+        let parsed = url::Url::parse(&place.url).expect("url");
+        assert_eq!(parsed.path(), "/", "must open index draft landing");
+        assert_eq!(parsed.query(), None);
+        assert_eq!(parsed.fragment(), None);
+    }
+
+    // New conversation with text hits `/new?prompt=...` and passes `parseNewThreadLink`.
     let place = provider
         .window_place(WindowTarget::New {
             project_id: None,
+            prompt: Some("hello & world = 100%".to_owned()),
+        })
+        .await
+        .expect("new with prompt");
+    let parsed = url::Url::parse(&place.url).expect("url");
+    assert_eq!(parsed.path(), "/new");
+    assert_eq!(
+        t3_prompt_ok(&parsed),
+        Ok(Some("hello & world = 100%".to_owned()))
+    );
+
+    // Thread with and without text matches `isThreadRoutePathname` and `parseThreadLinkPrompt`.
+    for (id, prompt, expected_prompt) in [
+        ("t-plain", None, None),
+        ("t-plain", Some(""), None),
+        ("t-plain", Some("   "), None),
+        ("t-plain", Some("draft text"), Some("draft text")),
+        (
+            "mcp:launch:abc%2F1",
+            Some("line 1\nline 2 & more"),
+            Some("line 1\nline 2 & more"),
+        ),
+    ] {
+        let place = provider
+            .window_place(WindowTarget::Thread {
+                id: id.to_owned(),
+                prompt: prompt.map(str::to_owned),
+            })
+            .await
+            .expect("thread place");
+        let parsed = url::Url::parse(&place.url).expect("url");
+        let segments: Vec<&str> = parsed.path_segments().expect("segments").collect();
+        assert_eq!(segments.len(), 2, "{}", place.url);
+        assert_eq!(segments[0], ENVIRONMENT);
+        assert_eq!(read_back(segments[1]), id);
+        assert_eq!(
+            t3_prompt_ok(&parsed),
+            Ok(expected_prompt.map(str::to_owned))
+        );
+        if expected_prompt.is_none() {
+            assert_eq!(parsed.query(), None);
+        }
+    }
+}
+
+/// C2-REQ-06 / C2-REQ-08 / CV/AD-5 / CO/AD-2: a pinned thread on a linked
+/// environment opens at `/linked/<via>/<environment>/<thread>?connect=true` on
+/// the same loopback origin, verifies pairing via `peerLinks.names` and
+/// reachability via `peerLinks.subscribeThread`, and refuses clearly when the
+/// link is not paired or the other machine is asleep.
+#[tokio::test]
+async fn linked_window_place_builds_loopback_url_and_reports_unpaired_or_asleep() {
+    let (scene, provider) = connected().await;
+    let origin = format!("http://127.0.0.1:{}", scene.server.port);
+
+    // Same environment as local T3: opens as a direct local thread without peer checks.
+    let local = provider
+        .window_place(WindowTarget::LinkedThread {
+            environment_id: ENVIRONMENT.to_owned(),
+            id: "t-local".to_owned(),
+            prompt: Some("draft".to_owned()),
+        })
+        .await
+        .expect("local env thread");
+    assert_eq!(
+        local.url,
+        format!("{origin}/{ENVIRONMENT}/t-local?prompt=draft")
+    );
+    assert_eq!(local.origin, origin);
+
+    // Paired & awake linked environment: returns `/linked/<via>/<env>/<thread>?connect=true`
+    // (with `&prompt=` when given) on the SAME loopback origin.
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Chunk",
+                        "requestId": id,
+                        "values": [{ "kind": "snapshot" }]
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    let linked = provider
+        .window_place(WindowTarget::LinkedThread {
+            environment_id: "env-peer-1".to_owned(),
+            id: "t-remote-1".to_owned(),
             prompt: None,
         })
         .await
-        .expect("new");
-    assert_eq!(place.url, format!("{origin}/new"));
-    assert_eq!(scene.argv().len(), 1, "placing issues nothing");
+        .expect("linked place");
+    assert_eq!(linked.origin, origin);
+    assert_eq!(
+        linked.url,
+        format!("{origin}/linked/{ENVIRONMENT}/env-peer-1/t-remote-1?connect=true")
+    );
+
+    let linked_draft = provider
+        .window_place(WindowTarget::LinkedThread {
+            environment_id: "env-peer-1".to_owned(),
+            id: "t-remote-1".to_owned(),
+            prompt: Some("check & report".to_owned()),
+        })
+        .await
+        .expect("linked place with draft");
+    let parsed = url::Url::parse(&linked_draft.url).expect("valid url");
+    let segments: Vec<&str> = parsed.path_segments().expect("segments").collect();
+    assert_eq!(
+        segments,
+        ["linked", ENVIRONMENT, "env-peer-1", "t-remote-1"]
+    );
+    let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs,
+        [
+            ("connect".to_owned(), "true".to_owned()),
+            ("prompt".to_owned(), "check & report".to_owned()),
+        ]
+    );
+
+    // Unpaired link: `peerLinks.names` does not list `env-unpaired`.
+    assert_eq!(
+        provider
+            .window_place(WindowTarget::LinkedThread {
+                environment_id: "env-unpaired".to_owned(),
+                id: "t-remote-1".to_owned(),
+                prompt: None,
+            })
+            .await,
+        Err(CompanionError::LinkNotPaired)
+    );
+
+    // Paired link, but peer machine is asleep / unreachable.
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Failure",
+                            "cause": {
+                                "_tag": "Fail",
+                                "error": {
+                                    "_tag": "PeerLinkThreadReadError",
+                                    "reason": "unreachable",
+                                    "label": "Peer",
+                                    "message": "Peer did not answer."
+                                }
+                            }
+                        }
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(
+        provider
+            .window_place(WindowTarget::LinkedThread {
+                environment_id: "env-peer-1".to_owned(),
+                id: "t-remote-1".to_owned(),
+                prompt: None,
+            })
+            .await,
+        Err(CompanionError::PeerUnreachable)
+    );
+
+    // Paired link whose remote token was rejected/expired maps to LinkNotPaired.
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Failure",
+                            "cause": {
+                                "_tag": "Fail",
+                                "error": {
+                                    "_tag": "PeerLinkThreadReadError",
+                                    "reason": "rejected",
+                                    "label": "Peer",
+                                    "message": "Peer refused the read."
+                                }
+                            }
+                        }
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(
+        provider
+            .window_place(WindowTarget::LinkedThread {
+                environment_id: "env-peer-1".to_owned(),
+                id: "t-remote-1".to_owned(),
+                prompt: None,
+            })
+            .await,
+        Err(CompanionError::LinkNotPaired)
+    );
+}
+
+#[tokio::test]
+async fn the_window_sign_in_and_end_work() {
+    let (scene, provider) = connected().await;
+    let origin = format!("http://127.0.0.1:{}", scene.server.port);
+    let _ = provider
+        .window_place(WindowTarget::Home)
+        .await
+        .expect("home");
 
     assert_eq!(provider.window_session().await, Ok(WindowSession::Never));
     scene.cli_says(
@@ -922,6 +1267,74 @@ fn the_recorded_states_decode() {
         ""
     );
     assert!(crate::decode::thread(&json!({ "title": "no id" })).is_none());
+}
+
+/// C2-REQ-03 / C2-REQ-04 / C2-REQ-05: decoder fixtures for `group`, `tags`,
+/// `pinOrderKey` and project `pinnedAt`; missing, null or mistyped fields
+/// decode to empty/`None` so older servers leave the list unchanged.
+#[test]
+fn thread_and_project_organisation_fields_decode() {
+    let mut project_raw = body("http-shell")["projects"][0].clone();
+    let legacy_project = crate::decode::project(&project_raw).expect("legacy project");
+    assert_eq!(legacy_project.pinned_at_ms, None);
+
+    project_raw["pinnedAt"] = json!("2026-12-22T10:55:31.815Z");
+    let pinned_project = crate::decode::project(&project_raw).expect("pinned project");
+    assert_eq!(
+        pinned_project.pinned_at_ms,
+        Some(at("2026-12-22T10:55:31.815Z"))
+    );
+
+    project_raw["pinnedAt"] = json!("not-a-date");
+    assert_eq!(
+        crate::decode::project(&project_raw)
+            .expect("bad date")
+            .pinned_at_ms,
+        None
+    );
+
+    let mut thread_raw = body("http-shell")["threads"][0].clone();
+    let legacy_thread = crate::decode::thread(&thread_raw).expect("legacy thread");
+    assert_eq!(legacy_thread.pin_order_key, None);
+    assert_eq!(legacy_thread.group, None);
+    assert!(legacy_thread.tags.is_empty());
+
+    thread_raw["pinnedAt"] = json!("2026-12-22T10:55:31.815Z");
+    thread_raw["pinOrderKey"] = json!("  a0  ");
+    thread_raw["group"] = json!({
+        "id": "grp-release",
+        "name": "  Release train  ",
+        "icon": { "kind": "emoji", "emoji": "🚢" }
+    });
+    thread_raw["tags"] = json!(["urgent", "  v1  ", "", "   ", 42, "urgent", "alpha"]);
+    let rich = crate::decode::thread(&thread_raw).expect("rich thread");
+    assert_eq!(rich.pin_order_key.as_deref(), Some("a0"));
+    assert_eq!(
+        rich.group,
+        Some(keeper_ports::companion::ThreadGroup {
+            id: "grp-release".to_owned(),
+            name: "Release train".to_owned(),
+        })
+    );
+    assert_eq!(rich.tags, ["urgent", "v1", "alpha"]);
+
+    // Missing, null, empty or mistyped values collapse to None / empty.
+    for bad_group in [
+        json!(null),
+        json!("not-an-object"),
+        json!({ "id": "  ", "name": "Ok" }),
+        json!({ "id": "g1", "name": "   " }),
+        json!({ "id": "g1" }),
+    ] {
+        let mut raw = body("http-shell")["threads"][0].clone();
+        raw["group"] = bad_group;
+        raw["pinOrderKey"] = json!("   ");
+        raw["tags"] = json!("not-an-array");
+        let decoded = crate::decode::thread(&raw).expect("decoded");
+        assert_eq!(decoded.group, None);
+        assert_eq!(decoded.pin_order_key, None);
+        assert!(decoded.tags.is_empty());
+    }
 }
 
 /// A transcript: the two kinds of message in order, the agent's tool calls
@@ -1404,7 +1817,10 @@ async fn any_id_of_t3s_is_one_segment_of_its_address() {
         longest.as_str(),
     ] {
         let place = provider
-            .window_place(WindowTarget::Thread(id.to_owned()))
+            .window_place(WindowTarget::Thread {
+                id: id.to_owned(),
+                prompt: None,
+            })
             .await
             .unwrap_or_else(|error| panic!("{id}: {error}"));
         let url = url::Url::parse(&place.url).expect("an address");
@@ -1443,7 +1859,20 @@ async fn a_thread_id_that_is_a_path_is_refused() {
         );
         assert_eq!(
             provider
-                .window_place(WindowTarget::Thread(id.to_owned()))
+                .window_place(WindowTarget::Thread {
+                    id: id.to_owned(),
+                    prompt: None,
+                })
+                .await,
+            Err(CompanionError::ThreadNotFound),
+            "{id:?}"
+        );
+        assert_eq!(
+            provider
+                .window_place(WindowTarget::Thread {
+                    id: id.to_owned(),
+                    prompt: Some("draft".to_owned()),
+                })
                 .await,
             Err(CompanionError::ThreadNotFound),
             "{id:?}"

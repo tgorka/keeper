@@ -18,7 +18,8 @@ use keeper_runtime_api::{BoxFuture, BoxStream, ErrorCode, OpError, Reply};
 use keeper_testkit::companion::{Command, FakeCompanionServer, Script, WINDOW_CODE};
 use serde_json::{json, Value};
 
-use super::linked::{loopback, place, sign_in, SignIn};
+use super::linked::{loopback, place, sign_in};
+use super::SignIn;
 use crate::companion_window::data;
 use crate::companion_window::Host;
 use crate::core_ipc::{from_webview, CoreError};
@@ -43,6 +44,7 @@ fn server() -> FakeCompanionServer {
             id: "p1".to_owned(),
             title: "Demo".to_owned(),
             workspace_root: None,
+            pinned_at_ms: None,
             archived: false,
         }],
         threads: vec![ThreadRecord {
@@ -69,6 +71,9 @@ fn input(operation: &str) -> Value {
         "companion.organize" => json!({"threadId": "t1", "change": "pin"}),
         "companion.keep" => json!({"scope": "all", "drive": null, "readersSeen": []}),
         "companion.save" => json!({"threadId": "t1"}),
+        "companion.transcript" => json!({"threadId": "t1"}),
+        "companion.send" => json!({"threadId": "t1", "text": "hello", "commandId": "cmd-1"}),
+        "companion.stop" => json!({"threadId": "t1", "commandId": "cmd-stop-1"}),
         "companion.window_sign_in" => json!({"confirmed": true}),
         _ => json!({}),
     }
@@ -106,6 +111,13 @@ impl Process {
     }
 }
 
+impl crate::companion_window::IntoHost for Process {
+    type Host = Self;
+    fn to_host(&self) -> Self {
+        self.clone()
+    }
+}
+
 impl Host for Process {
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.path().to_owned())
@@ -116,6 +128,9 @@ impl Host for Process {
     fn browse(&self, _: &url::Url) {}
     async fn ask(&self) -> bool {
         false
+    }
+    async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+        Err(OpError::new(ErrorCode::Unavailable, "no_sign_in", "none"))
     }
     async fn forget_store(&self, _: [u8; 16]) -> Result<(), String> {
         if self.stays.load(Ordering::SeqCst) {
@@ -177,20 +192,36 @@ async fn native_is_answered(server: &FakeCompanionServer) {
     let before = server.commands();
     for (thread, prompt, ends) in [
         (None, None, "/"),
+        (None, Some(""), "/"),
         (Some("t1"), None, "/thread/t1"),
+        (Some("t1"), Some("write"), "/thread/t1?prompt=write"),
         (None, Some("write"), "/new?prompt=write"),
     ] {
-        let place = place(thread.map(str::to_owned), prompt.map(str::to_owned))
+        let place = place(thread.map(str::to_owned), None, prompt.map(str::to_owned))
             .await
             .expect("a place");
         assert!(place.url.ends_with(ends), "{}", place.url);
         assert!(place.fresh, "no window was signed in yet");
     }
     assert_eq!(server.commands(), before, "no code, no command");
-    let both = place(Some("t1".to_owned()), Some("write".to_owned()))
+    let linked_place = place(
+        Some("t1".to_owned()),
+        Some("env-peer".to_owned()),
+        Some("draft".to_owned()),
+    )
+    .await
+    .expect("linked place");
+    assert!(
+        linked_place
+            .url
+            .ends_with("/linked/env-fake/env-peer/t1?connect=true&prompt=draft"),
+        "{}",
+        linked_place.url
+    );
+    let invalid = place(Some(" ".to_owned()), None, Some("write".to_owned()))
         .await
-        .expect_err("both");
-    assert_eq!(both.code, "INVALID_ARGUMENT");
+        .expect_err("blank threadId");
+    assert_eq!(invalid.code, "INVALID_ARGUMENT");
 
     let SignIn::At(code) = sign_in(false).await.expect("the first time") else {
         panic!("the first sign-in is expected");
@@ -198,11 +229,11 @@ async fn native_is_answered(server: &FakeCompanionServer) {
     assert!(code.url.contains(WINDOW_CODE));
     assert_eq!(sign_in(false).await.ok(), Some(SignIn::AskFirst));
     assert!(matches!(sign_in(true).await, Ok(SignIn::At(_))));
-    assert!(!place(None, None).await.expect("a place").fresh);
+    assert!(!place(None, None, None).await.expect("a place").fresh);
     assert_eq!(loopback().await.as_deref(), Some("http://127.0.0.1:1"));
 
     server.script(|script| script.facts = Err(CompanionError::NotRunning));
-    let down = place(None, None).await.expect_err("not running");
+    let down = place(None, None, None).await.expect_err("not running");
     assert_eq!(down.reason, "not_running", "said, and no empty window");
     assert_eq!(loopback().await, None);
 }
@@ -245,7 +276,7 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
         if reason.is_none() {
             // Whatever is left on this device: a keeper started later is told
             // that its window is a first one.
-            assert!(place(None, None).await.expect("a place").fresh);
+            assert!(place(None, None, None).await.expect("a place").fresh);
         }
         let commands = server.commands();
         assert_eq!(
@@ -361,8 +392,9 @@ fn the_commands_are_the_dispatch_and_a_bool() {
 /// calls `native_call`, so no other command can answer what it is answered.
 #[test]
 fn only_the_opener_calls_what_no_page_may() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut callers = Vec::new();
-    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut dirs = vec![src_root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).expect("the shell's sources") {
             let path = entry.expect("an entry").path();
@@ -373,7 +405,12 @@ fn only_the_opener_calls_what_no_page_may() {
                     .expect("read")
                     .contains("native_call(")
             {
-                callers.push(path.file_name().expect("a name").to_owned());
+                let rel = path
+                    .strip_prefix(&src_root)
+                    .expect("under src")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                callers.push(rel);
             }
         }
     }
@@ -385,7 +422,7 @@ fn only_the_opener_calls_what_no_page_may() {
             "companion_ipc.rs",
             "companion_ipc_tests.rs",
             "core_ipc.rs",
-            "window_gate.rs",
+            "window_gate/mod.rs",
             "window_gate_tests.rs",
         ]
     );

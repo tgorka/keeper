@@ -61,6 +61,12 @@ pub enum CompanionError {
     /// No such conversation.
     #[error("no such conversation")]
     ThreadNotFound,
+    /// The local companion server has not paired with the linked environment.
+    #[error("the local companion server has not paired with that linked environment")]
+    LinkNotPaired,
+    /// The linked environment's machine did not answer (asleep or offline).
+    #[error("the linked environment's machine did not answer")]
+    PeerUnreachable,
     /// The server refused a command (an archived thread settled, a running
     /// one archived), or keeper refused what it answered: one sentence.
     #[error("{0}")]
@@ -192,13 +198,21 @@ pub enum Pending {
 }
 
 /// One project, as the server lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectRecord {
     pub id: String,
     pub title: String,
     /// The project's folder on this device.
     pub workspace_root: Option<String>,
+    pub pinned_at_ms: Option<u64>,
     pub archived: bool,
+}
+
+/// One conversation group, as the server names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadGroup {
+    pub id: String,
+    pub name: String,
 }
 
 /// A run that ended.
@@ -227,6 +241,12 @@ pub struct ThreadRecord {
     pub settled_at_ms: Option<u64>,
     pub snoozed_until_ms: Option<u64>,
     pub pinned_at_ms: Option<u64>,
+    /// The server's own sort key among pinned conversations.
+    pub pin_order_key: Option<String>,
+    /// The group this conversation belongs to in the server.
+    pub group: Option<ThreadGroup>,
+    /// Tags attached to this conversation in the server.
+    pub tags: Vec<String>,
     pub updated_at_ms: u64,
     pub created_at_ms: u64,
     /// The model it runs on, as the server names it.
@@ -340,6 +360,130 @@ pub struct Transcript {
     pub next: Option<Cursor>,
 }
 
+/// The phase of a conversation's latest run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunPhase {
+    #[default]
+    Idle,
+    Running,
+    Waiting,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// The state of a single tool call inside a conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolCallStatus {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// One tool call made by the model inside a conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCallRecord {
+    pub id: String,
+    /// Tool identifier or kind (e.g. `command_execution`, `file_change`, or tool name).
+    pub name: String,
+    /// Short one-line summary of the call, if the server gave one.
+    pub title: Option<String>,
+    pub status: ToolCallStatus,
+    pub at_ms: u64,
+}
+
+/// A pending approval or question waiting for the person in the companion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub kind: Pending,
+    /// What kind of approval or app asked for it, if any.
+    pub label: Option<String>,
+    /// Short description of what is being asked.
+    pub prompt: Option<String>,
+    pub at_ms: u64,
+}
+
+/// One ordered item in a live conversation snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadItem {
+    Message {
+        id: String,
+        role: Role,
+        text: String,
+        streaming: bool,
+        at_ms: u64,
+        inherited: bool,
+        attachments: Vec<String>,
+    },
+    ToolCall(ToolCallRecord),
+    PendingApproval(PendingApproval),
+    Error {
+        id: String,
+        message: String,
+        at_ms: u64,
+    },
+}
+
+/// The complete state of one conversation at a sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadSnapshot {
+    pub thread_id: String,
+    pub title: String,
+    pub sequence: u64,
+    pub run_id: Option<String>,
+    pub run_phase: RunPhase,
+    pub last_error: Option<String>,
+    pub pending: Option<PendingApproval>,
+    pub items: Vec<ThreadItem>,
+}
+
+/// One incremental update on a live conversation stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadDelta {
+    RunState {
+        run_id: String,
+        phase: RunPhase,
+        error: Option<String>,
+    },
+    MessageUpdated {
+        id: String,
+        role: Role,
+        text: String,
+        streaming: bool,
+        at_ms: u64,
+    },
+    TextDelta {
+        message_id: String,
+        offset: usize,
+        chunk: String,
+        done: bool,
+    },
+    ToolCallUpdated(ToolCallRecord),
+    PendingApproval(Option<PendingApproval>),
+    Error {
+        id: String,
+        message: String,
+        at_ms: u64,
+    },
+}
+
+/// What [`CompanionServer::watch_thread`] sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadWatchEvent {
+    /// A full snapshot of the conversation, replacing any prior state.
+    Snapshot(Box<ThreadSnapshot>),
+    /// One incremental change at `sequence`.
+    Delta { sequence: u64, delta: ThreadDelta },
+    /// Caught up to `sequence` and following the server live.
+    Live { sequence: u64 },
+    /// Connection lost or refused; fatal errors end the stream.
+    Lost(CompanionError),
+}
+
 /// What the person does to a conversation (CO/AD-4's `organize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Organize {
@@ -385,10 +529,21 @@ pub enum WindowTarget {
     /// The server's own first page.
     #[default]
     Home,
-    /// One conversation.
-    Thread(String),
-    /// The server's own new-conversation page, with `prompt` filled in and
+    /// One conversation, optionally with `prompt` filled in as a draft and
     /// never sent.
+    Thread { id: String, prompt: Option<String> },
+    /// One conversation on an environment linked from this device's companion
+    /// server (CV/AD-5), opened on the same loopback origin at
+    /// `/linked/<via>/<environment>/<thread>?connect=true`, optionally with
+    /// `prompt` filled in as a draft and never sent.
+    LinkedThread {
+        environment_id: String,
+        id: String,
+        prompt: Option<String>,
+    },
+    /// The server's own new-conversation page, with `prompt` filled in and
+    /// never sent; without text, opens a page the server accepts for a new
+    /// conversation.
     New {
         project_id: Option<String>,
         prompt: Option<String>,
@@ -476,6 +631,25 @@ pub trait CompanionServer: Send + Sync {
         thread_id: &str,
         change: Organize,
     ) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Follow one conversation live (snapshot, then incremental deltas).
+    /// Dropping the stream closes its connection.
+    fn watch_thread(&self, thread_id: &str) -> BoxStream<'static, ThreadWatchEvent>;
+    /// Send one user message to `thread_id`, carrying `command_id` and
+    /// `message_id`. A retry after a dropped connection sends the same
+    /// `command_id` so the server applies it at most once.
+    fn send_message(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>>;
+    /// Stop an active run on `thread_id`, carrying `command_id`.
+    fn stop_thread(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>>;
     /// Take keeper's credential (CO/AD-5) in place of any it holds, and keep
     /// it: one the secret store does not keep, or one granted other than
     /// asked, is given back and refused. The window's session is

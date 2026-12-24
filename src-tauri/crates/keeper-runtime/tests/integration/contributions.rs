@@ -427,7 +427,7 @@ fn the_app_module_starts_and_declares_todays_interface() {
         Runtime::build(info(&["open-inbox"]), vec![app_module()]).expect("app module should start");
 
     let registry = runtime.shell_registry();
-    assert_eq!(registry.views.len(), 14);
+    assert_eq!(registry.views.len(), 13);
     let first_three: Vec<&str> = registry
         .views
         .iter()
@@ -446,7 +446,7 @@ fn the_app_module_starts_and_declares_todays_interface() {
         .iter()
         .map(|category| category.sections.len())
         .sum();
-    assert_eq!(total_sections, 30);
+    assert_eq!(total_sections, 29);
 
     let panel_kind_ids: Vec<&str> = registry
         .panel_kinds

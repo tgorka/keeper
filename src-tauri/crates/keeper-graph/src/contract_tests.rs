@@ -259,12 +259,12 @@ fn shared_tag_vectors_hold_under_the_notes_policy() {
 #[test]
 fn compiled_schema_scopes_graph_tables_by_one_variable() {
     let ir = keeper_replica::schema().expect("schema");
-    // The contract's head is 19 (116.5's `kg_file_refs` at 13, 116.6's files review tables at 14,
+    // The contract's head is 20 (116.5's `kg_file_refs` at 13, 116.6's files review tables at 14,
     // 122.6's `files_facts` at 15, the reviewer inbox `kg_proposal_reviewers` at 16, 120.2's agent
-    // writes at 17, 117.3's `kg_contents.generated_by` at 18, the A2UI tables at 19); the worker
-    // protocol's tables are still 8's (the frames carry no `generated_by`; a consumer derives it
-    // from the events, `generated::Marks`).
-    assert_eq!(ir["schemaVersion"], 19);
+    // writes at 17, 117.3's `kg_contents.generated_by` at 18, the A2UI tables at 19, rooms and
+    // live files at 20); the worker protocol's tables are still 8's (the frames carry no
+    // `generated_by`; a consumer derives it from the events, `generated::Marks`).
+    assert_eq!(ir["schemaVersion"], 20);
     assert_eq!(SCHEMA_VERSION, 8);
     let tables = ir["tables"].as_array().expect("tables");
     let scopes = |name: &str| -> Vec<(String, String)> {

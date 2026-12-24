@@ -7,9 +7,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use keeper_companion_api::{
-    CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, ThreadsInput, WindowInput,
-    WindowSignInInput, ASK_FIRST, CONNECT, DISCONNECT, KEEP, MODULE, NEXT, OPERATIONS, ORGANIZE,
-    SAVE, SERVER_REFUSED, SETTINGS, STATUS, THREADS, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN,
+    CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, SendInput, StopInput,
+    ThreadsInput, TranscriptInput, WindowInput, WindowSignInInput, ASK_FIRST, CONNECT, DISCONNECT,
+    KEEP, LINK_NOT_PAIRED, MODULE, NEXT, OPERATIONS, ORGANIZE, PEER_UNREACHABLE, SAVE, SEND,
+    SERVER_REFUSED, SETTINGS, STATUS, STOP, THREADS, TRANSCRIPT, UNKNOWN_THREAD, WINDOW,
+    WINDOW_SIGN_IN,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -17,7 +19,9 @@ use keeper_runtime_api::{
 };
 use serde::Serialize;
 
-use crate::{connect, history, index, organize, settings, status, window, Companion, Fault};
+use crate::{
+    connect, history, index, organize, send, settings, status, transcript, window, Companion, Fault,
+};
 
 /// The companion module over the one state its composition root keeps: each
 /// composition makes another module, over the same [`Companion`].
@@ -49,6 +53,16 @@ pub fn op_error(fault: Fault) -> OpError {
             ErrorCode::NotFound,
             UNKNOWN_THREAD,
             "The companion server holds no such conversation.",
+        ),
+        Fault::LinkNotPaired => OpError::new(
+            ErrorCode::Unavailable,
+            LINK_NOT_PAIRED,
+            "Your local T3 Code has not paired with that linked environment yet; pair it in T3 Code's Settings → Connections and try again.",
+        ),
+        Fault::PeerUnreachable => OpError::new(
+            ErrorCode::Unavailable,
+            PEER_UNREACHABLE,
+            "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
         ),
         Fault::Invalid { field, detail } => OpError::invalid_argument(field, detail),
     }
@@ -126,6 +140,23 @@ impl Module for CompanionModule {
             history::save(&c, input).await
         });
         bindings.decide(SAVE, move |_: CallContext<Decide>, input| save(input));
+
+        let read_transcript = run(&self.companion, |c, input: TranscriptInput| async move {
+            transcript::transcript(&c, input).await
+        });
+        bindings.secret(TRANSCRIPT, move |_: CallContext<Secret>, input| {
+            read_transcript(input)
+        });
+
+        let dispatch = run(&self.companion, |c, input: SendInput| async move {
+            send::send(&c, input).await
+        });
+        bindings.decide(SEND, move |_: CallContext<Decide>, input| dispatch(input));
+
+        let stop_run = run(&self.companion, |c, input: StopInput| async move {
+            send::stop(&c, input).await
+        });
+        bindings.decide(STOP, move |_: CallContext<Decide>, input| stop_run(input));
 
         let shown = run(&self.companion, |c, _: CompanionNoInput| async move {
             settings::settings(&c).await

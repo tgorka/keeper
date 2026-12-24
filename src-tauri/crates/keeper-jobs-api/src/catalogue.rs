@@ -143,6 +143,10 @@ pub struct JobAnswer {
     /// What it waits on that no claimant can take.
     pub waiting: Option<String>,
     pub cancel: Option<String>,
+    /// The worker's current progress step, trimmed; absent when unset or blank.
+    pub note: Option<String>,
+    /// Whether this device's person may cancel the job now.
+    pub can_cancel: bool,
 }
 
 /// Where a command written on this device stands.

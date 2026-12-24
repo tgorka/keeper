@@ -1,0 +1,76 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { WindowLaunchSettings } from "@/components/settings/window-launch-settings";
+import type { StartView } from "@/lib/ipc/client";
+import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
+
+const startViewGet = vi.hoisted(() => vi.fn<() => Promise<StartView>>());
+const startViewSet = vi.hoisted(() => vi.fn<(view: StartView) => Promise<void>>());
+const startFullscreenGet = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
+const startFullscreenSet = vi.hoisted(() => vi.fn<(enabled: boolean) => Promise<void>>());
+const openInWindowGet = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
+const openInWindowSet = vi.hoisted(() => vi.fn<(inWindow: boolean) => Promise<void>>());
+
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  uiStartViewGet: startViewGet,
+  uiStartViewSet: startViewSet,
+  uiStartFullscreenGet: startFullscreenGet,
+  uiStartFullscreenSet: startFullscreenSet,
+  uiOpenFilesInWindowGet: openInWindowGet,
+  uiOpenFilesInWindowSet: openInWindowSet,
+}));
+
+beforeEach(() => {
+  resetOpenFilesPrefForTest();
+  startViewGet.mockReset().mockResolvedValue("journey");
+  startViewSet.mockReset().mockResolvedValue(undefined);
+  startFullscreenGet.mockReset().mockResolvedValue(true);
+  startFullscreenSet.mockReset().mockResolvedValue(undefined);
+  openInWindowGet.mockReset().mockResolvedValue(false);
+  openInWindowSet.mockReset().mockResolvedValue(undefined);
+});
+
+describe("WindowLaunchSettings (C1-REQ-08, C1-REQ-12)", () => {
+  it("loads defaults and persists start view, start full screen, and open-files-in-window", async () => {
+    render(<WindowLaunchSettings open />);
+
+    const riverRadio = await screen.findByRole("radio", { name: "River" });
+    await waitFor(() => expect(riverRadio).toBeChecked());
+    const fullscreenSwitch = screen.getByRole("switch", { name: "Start full screen" });
+    await waitFor(() => expect(fullscreenSwitch).toBeChecked());
+    const windowSwitch = screen.getByRole("switch", { name: "Open files in a separate window" });
+    await waitFor(() => expect(windowSwitch).not.toBeChecked());
+
+    fireEvent.click(screen.getByRole("radio", { name: "Chats" }));
+    await waitFor(() => expect(startViewSet).toHaveBeenCalledWith("inbox"));
+
+    fireEvent.click(fullscreenSwitch);
+    await waitFor(() => expect(startFullscreenSet).toHaveBeenCalledWith(false));
+
+    fireEvent.click(windowSwitch);
+    await waitFor(() => expect(openInWindowSet).toHaveBeenCalledWith(true));
+    expect(openFilesPrefStore.getState().openInWindow).toBe(true);
+  });
+
+  it("reverts open-files-in-window and its store mirror when persistence fails", async () => {
+    openInWindowSet.mockRejectedValue(new Error("disk full"));
+    render(<WindowLaunchSettings open />);
+
+    const windowSwitch = screen.getByRole("switch", { name: "Open files in a separate window" });
+    await waitFor(() => expect(windowSwitch).toBeEnabled());
+
+    fireEvent.click(windowSwitch);
+    await waitFor(() => expect(openInWindowSet).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(windowSwitch).not.toBeChecked());
+    expect(openFilesPrefStore.getState().openInWindow).toBe(false);
+  });
+
+  it("shows River when a stored legacy start view names the retired sessions board (C2-REQ-16)", async () => {
+    startViewGet.mockResolvedValue("sessions" as unknown as StartView);
+    render(<WindowLaunchSettings open />);
+
+    const riverRadio = await screen.findByRole("radio", { name: "River" });
+    await waitFor(() => expect(riverRadio).toBeChecked());
+  });
+});

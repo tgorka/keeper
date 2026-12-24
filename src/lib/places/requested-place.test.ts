@@ -1,0 +1,102 @@
+import { act, renderHook } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { homeStore } from "@/lib/stores/home";
+import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { homeVm } from "@/test/home-vm";
+import {
+  COMPANION_PLACE_ID,
+  openCompanionConversations,
+  requestedPlaceStore,
+  requestRiverPlace,
+  resetRequestedPlaceForTest,
+  useRequestedPlace,
+} from "./requested-place";
+
+const DESKTOP = { ...DEFAULT_CAPABILITIES, trayIcon: true };
+
+function registryWithoutJourney(): ShellRegistryVm {
+  const current = shellRegistryStore.getState().registry;
+  if (current === null) throw new Error("expected setup.ts shell registry");
+  return { ...current, views: current.views.filter((v) => v.id !== "journey") };
+}
+
+beforeEach(() => {
+  resetRequestedPlaceForTest();
+  capabilitiesStore.getState().applySnapshot(DESKTOP);
+  homeStore.setState({ home: null, settled: true });
+  primaryViewStore.setState({ view: "inbox" });
+});
+
+describe("openCompanionConversations (C2-REQ-16)", () => {
+  it("opens the river and requests the Companion place when journey is present", () => {
+    expect(openCompanionConversations()).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
+  });
+
+  it("holds until journey joins the shell registry, then lands on the river and Companion place", () => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
+    try {
+      expect(openCompanionConversations()).toBe(false);
+      expect(primaryViewStore.getState().view).toBe("inbox");
+      expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
+
+      shellRegistryStore.getState().applyRegistry(full);
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
+    } finally {
+      shellRegistryStore.getState().applyRegistry(full);
+    }
+  });
+
+  it("does not override when the river is hidden by this device's home", () => {
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] }));
+    expect(openCompanionConversations()).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+  });
+
+  it("redirects restored navigation naming 'sessions' to the river and Companion place", () => {
+    primaryViewStore.getState().setView("sessions" as PrimaryView);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
+  });
+});
+
+describe("useRequestedPlace", () => {
+  const companion = { id: COMPANION_PLACE_ID, title: "Companion" } as PlaceVm;
+
+  it("opens the requested place once it is published on the map, once per request", () => {
+    const goPlace = vi.fn();
+    requestRiverPlace(COMPANION_PLACE_ID);
+    const { rerender } = renderHook(
+      ({ places }: { places: ReadonlyMap<string, PlaceVm> }) =>
+        useRequestedPlace(places, goPlace, false),
+      { initialProps: { places: new Map<string, PlaceVm>() } },
+    );
+    expect(goPlace).not.toHaveBeenCalled();
+
+    rerender({ places: new Map([[COMPANION_PLACE_ID, companion]]) });
+    expect(goPlace).toHaveBeenCalledTimes(1);
+    expect(goPlace).toHaveBeenCalledWith(COMPANION_PLACE_ID);
+
+    // Re-rendering with the same places does not re-open it.
+    rerender({ places: new Map([[COMPANION_PLACE_ID, companion]]) });
+    expect(goPlace).toHaveBeenCalledTimes(1);
+
+    // A second request opens it again.
+    act(() => requestRiverPlace(COMPANION_PLACE_ID));
+    expect(goPlace).toHaveBeenCalledTimes(2);
+  });
+
+  it("does nothing in a detached river window", () => {
+    const goPlace = vi.fn();
+    requestRiverPlace(COMPANION_PLACE_ID);
+    renderHook(() => useRequestedPlace(new Map([[COMPANION_PLACE_ID, companion]]), goPlace, true));
+    expect(goPlace).not.toHaveBeenCalled();
+  });
+});

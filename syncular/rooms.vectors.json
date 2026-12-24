@@ -1,0 +1,2001 @@
+{
+  "about": "The rooms contract's shared vectors (epic-rooms story 6.1, CV/AD-10, syncular/README.md *Rooms*). `limits` mirrors the room* bounds of limits.json. `refusals` lists every stable refusal code; `addressing` pins CV/AD-10 client-side `to_actors` resolution; `commits` pins server-side row/commit validation and `rooms.remove_member` for every accepted operation and every refusal code. Domains are called alpha and beta; no private names.",
+  "contract_version": 1,
+  "limits": {
+    "roomTitleMaxBytes": 200,
+    "roomMaxMembers": 64,
+    "roomMessageMaxBytes": 65536,
+    "roomMetadataMaxBytes": 8192,
+    "roomJsonMaxDepth": 16,
+    "roomUnusedIdsWindow": 16
+  },
+  "refusals": [
+    "rooms.forged_author",
+    "rooms.invalid_id",
+    "rooms.agent_cannot_create",
+    "rooms.missing_owner_member",
+    "rooms.invalid_title",
+    "rooms.invalid_entry",
+    "rooms.owner_only",
+    "rooms.field_immutable",
+    "rooms.delete_refused",
+    "rooms.archived",
+    "rooms.invalid_invite",
+    "rooms.unknown_actor",
+    "rooms.remove_via_command",
+    "rooms.member_write_refused",
+    "rooms.owner_cannot_leave",
+    "rooms.remove_member.not_owner",
+    "rooms.remove_member.self",
+    "rooms.remove_member.owner",
+    "rooms.remove_member.not_member",
+    "rooms.member_changed",
+    "rooms.not_member",
+    "rooms.invalid_page_key",
+    "rooms.invalid_addressees",
+    "rooms.self_addressed",
+    "rooms.addressee_not_member",
+    "rooms.agent_cannot_address_agent",
+    "rooms.invalid_reply_target",
+    "rooms.message_empty",
+    "rooms.message_too_large",
+    "rooms.metadata_invalid",
+    "rooms.metadata_too_large",
+    "rooms.message_immutable"
+  ],
+  "addressing": [
+    {
+      "name": "explicit mention of one agent in multi-party room",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" },
+        { "actor_id": "agent-b", "kind": "agent" }
+      ],
+      "mentions": ["agent-a"],
+      "reply_to_author": null,
+      "expect": ["agent-a"]
+    },
+    {
+      "name": "explicit mention of multiple agents and a person sorted ascending",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" },
+        { "actor_id": "agent-b", "kind": "agent" }
+      ],
+      "mentions": ["person-b", "agent-b", "agent-a"],
+      "reply_to_author": null,
+      "expect": ["agent-a", "agent-b", "person-b"]
+    },
+    {
+      "name": "mention wins over reply target",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": ["agent-a"],
+      "reply_to_author": "person-b",
+      "expect": ["agent-a"]
+    },
+    {
+      "name": "reply addresses replied message author",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": "agent-a",
+      "expect": ["agent-a"]
+    },
+    {
+      "name": "one person and one agent defaults to the agent",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": null,
+      "expect": ["agent-a"]
+    },
+    {
+      "name": "two people and one agent defaults to the other people (not the agent)",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "person-c", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": null,
+      "expect": ["person-b", "person-c"]
+    },
+    {
+      "name": "one person and two agents defaults to empty (no agent silently woken)",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" },
+        { "actor_id": "agent-b", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": null,
+      "expect": []
+    },
+    {
+      "name": "solo person room defaults to empty array",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [{ "actor_id": "person-a", "kind": "person" }],
+      "mentions": [],
+      "reply_to_author": null,
+      "expect": []
+    },
+    {
+      "name": "reply to departed member falls back to people default",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": "person-departed",
+      "expect": ["person-b"]
+    },
+    {
+      "name": "reply to own message falls back to default",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": "person-a",
+      "expect": ["agent-a"]
+    },
+    {
+      "name": "speech to-the-agent switch addresses sole agent in multi-person room",
+      "sender": "person-a",
+      "sender_kind": "person",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": null,
+      "speech_to_agent": true,
+      "expect": ["agent-a"]
+    },
+    {
+      "name": "agent reply addresses the person who asked",
+      "sender": "agent-a",
+      "sender_kind": "agent",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" },
+        { "actor_id": "agent-b", "kind": "agent" }
+      ],
+      "mentions": ["agent-b"],
+      "reply_to_author": "person-a",
+      "expect": ["person-a"]
+    },
+    {
+      "name": "agent reply to another agent falls back to people, never an agent",
+      "sender": "agent-a",
+      "sender_kind": "agent",
+      "members": [
+        { "actor_id": "person-a", "kind": "person" },
+        { "actor_id": "person-b", "kind": "person" },
+        { "actor_id": "agent-a", "kind": "agent" },
+        { "actor_id": "agent-b", "kind": "agent" }
+      ],
+      "mentions": [],
+      "reply_to_author": "agent-b",
+      "expect": ["person-a", "person-b"]
+    }
+  ],
+  "commits": [
+    {
+      "name": "person creates standalone room with invite and opening message offline in one commit",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": {
+          "person-a": { "kind": "person", "role": "editor" },
+          "person-b": { "kind": "person", "role": "reader" },
+          "agent-a": { "kind": "agent" }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Alpha planning",
+            "entry_id": null,
+            "invite": ["person-b", "agent-a"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        },
+        {
+          "table": "room_members",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1/person-a",
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        },
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000001",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["agent-a"],
+            "reply_to_id": null,
+            "body": "Welcome to the room.",
+            "metadata": null,
+            "created_at_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "person creates file-bound room naming a live file entry",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": {
+          "person-a": { "kind": "person", "role": "reader" }
+        },
+        "files": {
+          "01J0000000000000000000F001": { "kind": "file", "lifecycle": "live" }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Notes discussion",
+            "entry_id": "01J0000000000000000000F001",
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        },
+        {
+          "table": "room_members",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1/person-a",
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "owner invites a new person and agent via rooms.invite",
+      "state": {
+        "now_ms": 1792454405000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" },
+          "agent-a": { "kind": "agent" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha planning",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "update",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Alpha planning",
+            "entry_id": null,
+            "invite": ["person-b", "agent-a"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "member updates own read_until",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-b": { "kind": "person" } },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_members",
+          "op": "update",
+          "row": {
+            "id": "dev-a.1/person-b",
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": 1792454409000,
+            "author_actor": "person-b",
+            "author_client": "dev-b"
+          }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "non-owner leaves room by deleting own membership row",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-b": { "kind": "person" } },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_members",
+          "op": "delete",
+          "row": { "id": "dev-a.1/person-b", "room_id": "dev-a.1", "actor_id": "person-b" }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "owner removes agent member through rooms.remove_member",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "agent-a": { "kind": "agent" }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "agent-a",
+            "role": "agent",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "remove_member",
+      "command": {
+        "roomId": "dev-a.1",
+        "actorId": "agent-a",
+        "expectedAddedAtMs": 1792454401000
+      },
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "agent replies to a person in the room",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "agent-a": { "kind": "agent" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["agent-a"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "agent-a",
+            "role": "agent",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ],
+        "messages": [
+          {
+            "id": "01J00000000000000000000001",
+            "room_id": "dev-a.1",
+            "author_actor": "person-a"
+          }
+        ]
+      },
+      "caller": { "actor_id": "agent-a", "client_id": "bridge-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000002",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "agent",
+            "to_actors": ["person-a"],
+            "reply_to_id": "01J00000000000000000000001",
+            "body": "Here is the summary.",
+            "metadata": { "thread_id": "t-1" },
+            "created_at_ms": 1792454420000,
+            "author_actor": "agent-a",
+            "author_client": "bridge-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "refuse forged author_actor on room_messages",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["person-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000010",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-a"],
+            "reply_to_id": null,
+            "body": "Impersonating owner.",
+            "metadata": null,
+            "created_at_ms": 1792454410000,
+            "author_actor": "person-a",
+            "author_client": "dev-b"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.forged_author" }
+    },
+    {
+      "name": "refuse forged author_kind (agent claiming person)",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "agent-a": { "kind": "agent" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["agent-a"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "agent-a",
+            "role": "agent",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "agent-a", "client_id": "bridge-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000011",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-a"],
+            "reply_to_id": null,
+            "body": "Pretending to be a person.",
+            "metadata": null,
+            "created_at_ms": 1792454410000,
+            "author_actor": "agent-a",
+            "author_client": "bridge-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.forged_author" }
+    },
+    {
+      "name": "refuse room id not starting with caller client id",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": { "person-a": { "kind": "person" } }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-b.1",
+            "title": "Wrong client",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_id" }
+    },
+    {
+      "name": "refuse agent creating a room",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": { "agent-a": { "kind": "agent" } }
+      },
+      "caller": { "actor_id": "agent-a", "client_id": "bridge-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "bridge-a.1",
+            "title": "Agent room",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "agent-a",
+            "created_by_client": "bridge-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "agent-a",
+            "author_client": "bridge-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.agent_cannot_create" }
+    },
+    {
+      "name": "refuse room insert without creator owner membership in same commit",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": { "person-a": { "kind": "person" } }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "No owner row",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.missing_owner_member" }
+    },
+    {
+      "name": "refuse whitespace-only room title",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": { "person-a": { "kind": "person" } }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "   ",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_title" }
+    },
+    {
+      "name": "refuse room naming an absent or deleted file entry",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "files": {
+          "01J0000000000000000000F002": { "kind": "file", "lifecycle": "deleted" }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Deleted file room",
+            "entry_id": "01J0000000000000000000F002",
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_entry" }
+    },
+    {
+      "name": "refuse non-owner updating room invite",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" },
+          "person-c": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["person-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "update",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["person-b", "person-c"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-b",
+            "author_client": "dev-b"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.owner_only" }
+    },
+    {
+      "name": "refuse changing immutable entry_id on rooms",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "update",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Alpha",
+            "entry_id": "01J0000000000000000000F001",
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.field_immutable" }
+    },
+    {
+      "name": "refuse deleting a room row",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [{ "table": "rooms", "op": "delete", "row": { "id": "dev-a.1" } }],
+      "expect": { "outcome": "rejected", "code": "rooms.delete_refused" }
+    },
+    {
+      "name": "refuse posting a message to an archived room",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Archived",
+            "entry_id": null,
+            "invite": [],
+            "archived": true,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000012",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "Late message",
+            "metadata": null,
+            "created_at_ms": 1792454410000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.archived" }
+    },
+    {
+      "name": "refuse duplicate actor in rooms.invite",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Dup invite",
+            "entry_id": null,
+            "invite": ["person-b", "person-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_invite" }
+    },
+    {
+      "name": "refuse inviting an actor outside this database directory (INV-1)",
+      "state": {
+        "now_ms": 1792454400000,
+        "actors": { "person-a": { "kind": "person" } }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Cross-domain invite",
+            "entry_id": null,
+            "invite": ["beta-stranger"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.unknown_actor" }
+    },
+    {
+      "name": "refuse removing a current member by shrinking rooms.invite directly",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["person-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "rooms",
+          "op": "update",
+          "row": {
+            "id": "dev-a.1",
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.remove_via_command" }
+    },
+    {
+      "name": "refuse client inserting another actor's room_members row directly",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_members",
+          "op": "insert",
+          "row": {
+            "id": "dev-a.1/person-b",
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454410000,
+            "read_until": null,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.member_write_refused" }
+    },
+    {
+      "name": "refuse owner leaving own room",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-a": { "kind": "person" } },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_members",
+          "op": "delete",
+          "row": { "id": "dev-a.1/person-a", "room_id": "dev-a.1", "actor_id": "person-a" }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.owner_cannot_leave" }
+    },
+    {
+      "name": "refuse remove_member by non-owner",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" },
+          "person-c": { "kind": "person" }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-c",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454402000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "kind": "remove_member",
+      "command": {
+        "roomId": "dev-a.1",
+        "actorId": "person-c",
+        "expectedAddedAtMs": 1792454402000
+      },
+      "expect": { "outcome": "rejected", "code": "rooms.remove_member.not_owner" }
+    },
+    {
+      "name": "refuse remove_member targeting self",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": { "person-a": { "kind": "person" } },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "remove_member",
+      "command": {
+        "roomId": "dev-a.1",
+        "actorId": "person-a",
+        "expectedAddedAtMs": 1792454400000
+      },
+      "expect": { "outcome": "rejected", "code": "rooms.remove_member.self" }
+    },
+    {
+      "name": "refuse remove_member targeting another owner",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "remove_member",
+      "command": {
+        "roomId": "dev-a.1",
+        "actorId": "person-b",
+        "expectedAddedAtMs": 1792454401000
+      },
+      "expect": { "outcome": "rejected", "code": "rooms.remove_member.owner" }
+    },
+    {
+      "name": "refuse remove_member for actor not in room",
+      "state": {
+        "now_ms": 1792454410000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-c": { "kind": "person" }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "remove_member",
+      "command": {
+        "roomId": "dev-a.1",
+        "actorId": "person-c",
+        "expectedAddedAtMs": 1792454401000
+      },
+      "expect": { "outcome": "rejected", "code": "rooms.remove_member.not_member" }
+    },
+    {
+      "name": "refuse remove_member with stale expectedAddedAtMs",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454415000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "remove_member",
+      "command": {
+        "roomId": "dev-a.1",
+        "actorId": "person-b",
+        "expectedAddedAtMs": 1792454401000
+      },
+      "expect": { "outcome": "rejected", "code": "rooms.member_changed" }
+    },
+    {
+      "name": "refuse message from removed non-member",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000020",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-a"],
+            "reply_to_id": null,
+            "body": "After removal.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-b",
+            "author_client": "dev-b"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.not_member" }
+    },
+    {
+      "name": "refuse mismatched page_key month on room_messages",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000021",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-11",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "Wrong month.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_page_key" }
+    },
+    {
+      "name": "refuse duplicate entry in to_actors",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-b": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["person-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-b",
+            "role": "person",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000022",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-b", "person-b"],
+            "reply_to_id": null,
+            "body": "Duplicate addressee.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_addressees" }
+    },
+    {
+      "name": "refuse self-addressed message",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000023",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-a"],
+            "reply_to_id": null,
+            "body": "Talking to self.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.self_addressed" }
+    },
+    {
+      "name": "refuse addressee outside the room (C6-REQ-06)",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "person-c": { "kind": "person" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000024",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": ["person-c"],
+            "reply_to_id": null,
+            "body": "Addressing non-member.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.addressee_not_member" }
+    },
+    {
+      "name": "refuse agent addressing another agent (C6-REQ-06, CV/AD-10)",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": {
+          "person-a": { "kind": "person" },
+          "agent-a": { "kind": "agent" },
+          "agent-b": { "kind": "agent" }
+        },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": ["agent-a", "agent-b"],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "agent-a",
+            "role": "agent",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454401000,
+            "read_until": null
+          },
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "agent-b",
+            "role": "agent",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454402000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "agent-a", "client_id": "bridge-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000025",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "agent",
+            "to_actors": ["agent-b"],
+            "reply_to_id": null,
+            "body": "Loop attempt.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "agent-a",
+            "author_client": "bridge-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.agent_cannot_address_agent" }
+    },
+    {
+      "name": "refuse reply_to_id naming a message in another room",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ],
+        "messages": [
+          {
+            "id": "01J00000000000000000000099",
+            "room_id": "dev-a.2",
+            "author_actor": "person-a"
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000026",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": "01J00000000000000000000099",
+            "body": "Cross-room reply.",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.invalid_reply_target" }
+    },
+    {
+      "name": "refuse empty room message body",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000027",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "   \n\t ",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.message_empty" }
+    },
+    {
+      "name": "refuse room message body past roomMessageMaxBytes (65536 + 1)",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000028",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "$REPEAT:65537:a",
+            "metadata": null,
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.message_too_large" }
+    },
+    {
+      "name": "refuse non-object metadata on room_messages",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000029",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "Bad metadata shape.",
+            "metadata": ["not-an-object"],
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.metadata_invalid" }
+    },
+    {
+      "name": "refuse metadata past roomMetadataMaxBytes (8192)",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } },
+        "rooms": {
+          "dev-a.1": {
+            "title": "Alpha",
+            "entry_id": null,
+            "invite": [],
+            "archived": false,
+            "created_by_actor": "person-a",
+            "created_by_client": "dev-a",
+            "created_at_ms": 1792454400000,
+            "last_activity_ms": 1792454400000
+          }
+        },
+        "members": [
+          {
+            "room_id": "dev-a.1",
+            "actor_id": "person-a",
+            "role": "owner",
+            "added_by_actor": "person-a",
+            "added_at_ms": 1792454400000,
+            "read_until": null
+          }
+        ]
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "insert",
+          "row": {
+            "id": "01J00000000000000000000030",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "Oversized metadata.",
+            "metadata": { "pad": "$REPEAT:8200:x" },
+            "created_at_ms": 1792454420000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.metadata_too_large" }
+    },
+    {
+      "name": "refuse updating or deleting an existing room_messages row",
+      "state": {
+        "now_ms": 1792454420000,
+        "actors": { "person-a": { "kind": "person" } }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "kind": "commit",
+      "ops": [
+        {
+          "table": "room_messages",
+          "op": "update",
+          "row": {
+            "id": "01J00000000000000000000001",
+            "room_id": "dev-a.1",
+            "page_key": "dev-a.1/2026-10",
+            "author_kind": "person",
+            "to_actors": [],
+            "reply_to_id": null,
+            "body": "Edited.",
+            "metadata": null,
+            "created_at_ms": 1792454400000,
+            "author_actor": "person-a",
+            "author_client": "dev-a"
+          }
+        }
+      ],
+      "expect": { "outcome": "rejected", "code": "rooms.message_immutable" }
+    }
+  ]
+}

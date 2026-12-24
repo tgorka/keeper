@@ -17,6 +17,17 @@ use crate::{Companion, Fault};
 /// The most bytes of a new conversation's text: it travels in an address.
 pub const PROMPT_MAX: usize = 8_000;
 
+/// The most characters of an environment's id.
+const ENVIRONMENT_ID_MAX: usize = 128;
+
+fn valid_environment_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= ENVIRONMENT_ID_MAX
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
     let invalid = |field, detail: &str| {
         Err(Fault::Invalid {
@@ -24,24 +35,44 @@ fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
             detail: detail.to_owned(),
         })
     };
-    match (input.thread_id, input.prompt) {
-        (Some(_), Some(_)) => invalid(
-            "threadId",
-            "open the companion at a conversation or with a new one's text, not both",
-        ),
-        (Some(id), None) if id.trim().is_empty() || id.chars().count() > THREAD_ID_MAX => {
-            invalid("threadId", "not a conversation's id")
+    if let Some(id) = input.thread_id.as_deref() {
+        if id.trim().is_empty() || id.chars().count() > THREAD_ID_MAX {
+            return invalid("threadId", "not a conversation's id");
         }
-        (Some(id), None) => Ok(WindowTarget::Thread(id)),
-        (None, Some(prompt)) if prompt.len() > PROMPT_MAX => invalid(
-            "prompt",
-            "longer than a new conversation's text may be here",
-        ),
-        (None, Some(prompt)) => Ok(WindowTarget::New {
+    }
+    let environment_id = match input.environment_id {
+        Some(env) => {
+            if !valid_environment_id(&env) {
+                return invalid("environmentId", "not an environment's id");
+            }
+            if input.thread_id.is_none() {
+                return invalid("environmentId", "an environment needs a conversation's id");
+            }
+            Some(env)
+        }
+        None => None,
+    };
+    if let Some(prompt) = input.prompt.as_deref() {
+        if prompt.len() > PROMPT_MAX {
+            return invalid("prompt", "longer than a conversation's text may be here");
+        }
+    }
+    match (input.thread_id, environment_id, input.prompt) {
+        (Some(id), Some(environment_id), prompt) => Ok(WindowTarget::LinkedThread {
+            environment_id,
+            id,
+            prompt: prompt.filter(|text| !text.trim().is_empty()),
+        }),
+        (Some(id), None, prompt) => Ok(WindowTarget::Thread {
+            id,
+            prompt: prompt.filter(|text| !text.trim().is_empty()),
+        }),
+        (None, None, Some(prompt)) => Ok(WindowTarget::New {
             project_id: None,
             prompt: (!prompt.trim().is_empty()).then_some(prompt),
         }),
-        (None, None) => Ok(WindowTarget::Home),
+        (None, None, None) => Ok(WindowTarget::Home),
+        (None, Some(_), _) => invalid("environmentId", "an environment needs a conversation's id"),
     }
 }
 

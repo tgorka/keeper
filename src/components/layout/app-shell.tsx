@@ -25,18 +25,19 @@ import { useBridgesShortcut } from "@/hooks/use-bridges-shortcut";
 import { useCheatSheetShortcut } from "@/hooks/use-cheat-sheet-shortcut";
 import { useCommandPaletteShortcut } from "@/hooks/use-command-palette-shortcut";
 import { useEncryptionStatuses } from "@/hooks/use-encryption-statuses";
+import { useFullscreenControl } from "@/hooks/use-fullscreen";
 import { useGlobalHotkey } from "@/hooks/use-global-hotkey";
 import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { useKeyBackupStatuses } from "@/hooks/use-key-backup-statuses";
 import { useMenuActions } from "@/hooks/use-menu-actions";
 import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
+import { usePinnedCompanionSync } from "@/hooks/use-pinned-companion";
 import { useQuickSwitcher } from "@/hooks/use-quick-switcher";
 import { useQuitting } from "@/hooks/use-quitting";
 import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
-import { useSessionsShortcut } from "@/hooks/use-sessions-shortcut";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
@@ -93,15 +94,16 @@ export function AppShell() {
   // chord self-gates on the `notes` capability, so none of them is a dead key
   // where notes cannot exist.
   useNotesShortcut();
-  // Wire ⌘7 to the Sessions board and ⌘⌥L to log-today (Phase 7, FR-251);
-  // self-gated on the sessions capability by the same rule.
-  useSessionsShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
   // What was typed a moment ago is written before keeper quits.
   useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
+  // Keep main-window full-screen state synced and bind F11 / Ctrl+Cmd+F on desktops (C1-REQ-09).
+  useFullscreenControl(!phone);
+  // Hydrate the device's pinned companion conversation and surface shortcut/deep-link refusals (Story 2.3).
+  usePinnedCompanionSync(!phone);
   // Wire ⌘K to toggle the command palette (Story 9.1).
   useCommandPaletteShortcut();
   // Wire ⌘? to toggle the shortcut cheat sheet (Story 9.3).

@@ -3105,12 +3105,10 @@ pub async fn notes_widget(
 
 /// Move one card on a board widget: which column, and where in that column.
 ///
-/// The note-side twin of [`crate::sessions_ipc::sessions_task_move`], and
-/// deliberately not a call into it: a session's move compiles a [`Plan`] against
-/// a session folder and runs through the sessions executor, while a note is
-/// written through the vault's own writer with its own trash and sync ledger.
-/// The *arithmetic* is shared — both ask [`order::drop_order`] where a card
-/// goes — which is the part that could have drifted.
+/// Historically the note-side twin of the retired sessions board's
+/// `sessions_task_move`: a note is written through the vault's own writer with
+/// its own trash and sync ledger, while the *arithmetic* is shared — asking
+/// [`order::drop_order`] where a card goes.
 ///
 /// `status` is the column's own word rather than a parsed enum: a board widget
 /// in an ordinary note has no closed column set, because the note's own callout

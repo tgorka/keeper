@@ -26,6 +26,7 @@ export {
   extensionOf,
   FILE_FORMAT_ENTRIES,
   FILE_FORMATS,
+  PLAIN_TEXT_ENTRY,
   registeredViewerIds,
   resolveViewer,
   UNKNOWN_ENTRY,

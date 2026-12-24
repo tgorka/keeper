@@ -308,6 +308,7 @@ function PlaceFlag({
     <div
       className="place-flag"
       data-slot={slot}
+      data-place-pin={flag.key.startsWith("place:") ? flag.key.slice(6) : undefined}
       data-form={box.form}
       data-shaded={box.shaded ? "" : undefined}
       data-tone={reading.tone}

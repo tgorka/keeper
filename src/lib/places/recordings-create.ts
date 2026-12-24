@@ -45,7 +45,7 @@ export interface NewRecordingState extends Pick<RecordingsHere, "setup" | "folde
   at: NodeSlotProps["at"];
   ask: RecordingAsk | null;
   do: {
-    ask(): null;
+    ask(drive?: string | null): string | null;
     change(part: Partial<RecordingAsk>): void;
     cancel(): void;
     start(): Promise<string | null>;
@@ -232,15 +232,60 @@ function asking(
   };
 }
 
+/** How a bar command's drive name matched the stone's offers (`recordings::new::<drive>`). */
+export type DriveMatch =
+  | { kind: "found"; offer: Offer }
+  | { kind: "ambiguous"; message: string }
+  | { kind: "missing"; message: string }
+  | { kind: "refused"; message: string };
+
+/** Match a drive name typed in the command bar against this stone's offers (C3-REQ-03). */
+export function matchDriveOffer(offers: readonly Offer[], drive: string): DriveMatch {
+  const wanted = drive.trim();
+  const needle = wanted.toLowerCase();
+  const byName = offers.filter((offer) => offer.name.toLowerCase() === needle);
+  if (byName.length === 1) {
+    return byName[0].off === null
+      ? { kind: "found", offer: byName[0] }
+      : { kind: "refused", message: byName[0].off };
+  }
+  if (byName.length > 1) {
+    return { kind: "ambiguous", message: `More than one drive matches “${wanted}”.` };
+  }
+  const byDomain = offers.filter((offer) => offer.domain.toLowerCase() === needle);
+  if (byDomain.length === 1) {
+    return byDomain[0].off === null
+      ? { kind: "found", offer: byDomain[0] }
+      : { kind: "refused", message: byDomain[0].off };
+  }
+  if (byDomain.length > 1) {
+    return { kind: "ambiguous", message: `More than one drive matches “${wanted}”.` };
+  }
+  return { kind: "missing", message: `No drive “${wanted}” takes recordings here.` };
+}
+
 /** What can be started on the stone now, and what that asks. */
 export function newRecording(state: NewRecordingState): NodeCreate {
-  const { setup, ask } = state;
+  const { setup, ask, at } = state;
   const offers = offersOf(state);
   const off = offOf(setup, offers);
+  const drives =
+    setup === null
+      ? [...new Set(at.map(({ domain }) => domain))]
+      : offers.filter((offer) => offer.off === null).map((offer) => offer.name);
   return {
-    act: { id: "new", label: "New recording", icon: "mic", main: true, off, run: state.do.ask },
+    act: {
+      id: "new",
+      label: "New recording",
+      icon: "mic",
+      main: true,
+      off,
+      run: () => state.do.ask(),
+    },
     why: setup === null ? null : off,
     asks: ask === null || setup === null ? null : asking(state, ask, setup, offers),
+    drives,
+    open: (drive?: string | null) => state.do.ask(drive),
   };
 }
 
@@ -261,12 +306,20 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
 
   const act = useMemo<NewRecordingState["do"]>(
     () => ({
-      ask() {
+      ask(drive?: string | null) {
         // A microphone may have been plugged in since: asked again as the choices open.
         readRecordingSetup();
+        const offers = offersOf(stone.current);
+        if (drive != null && drive.trim() !== "") {
+          if (stone.current.setup === null) return "Asking this device what it can record.";
+          const matched = matchDriveOffer(offers, drive);
+          if (matched.kind !== "found") return matched.message;
+          put({ ...NEW_ASK, profileId: matched.offer.id });
+          return null;
+        }
         // What is offered first is kept as if chosen: what is read later never moves it to another drive.
         const last = stone.current.setup?.lastProfileId ?? null;
-        const first = chosenOffer(offersOf(stone.current), NEW_ASK, last);
+        const first = chosenOffer(offers, NEW_ASK, last);
         put({ ...NEW_ASK, profileId: first?.id ?? null });
         return null;
       },

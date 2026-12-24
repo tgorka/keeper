@@ -36,8 +36,6 @@ function sourceForView(): SearchSource {
   switch (primaryViewStore.getState().view) {
     case "notes":
       return "notes";
-    case "sessions":
-      return "sessions";
     default:
       return "messages";
   }

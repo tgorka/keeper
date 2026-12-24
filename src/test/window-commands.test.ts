@@ -20,10 +20,15 @@ import type { Unbuilt } from "../../dev/messenger/shape";
 import { windowCommands } from "../../scripts/window-commands";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const GATE = readFileSync(resolve(ROOT, "src-tauri/crates/keeper/src/window_gate.rs"), "utf8");
+const GATE_DIR = resolve(ROOT, "src-tauri/crates/keeper/src/window_gate");
+const GATE = readdirSync(GATE_DIR)
+  .filter((name) => name.endsWith(".rs"))
+  .sort()
+  .map((name) => readFileSync(resolve(GATE_DIR, name), "utf8"))
+  .join("\n");
 const CLIENT = readFileSync(resolve(ROOT, "src/lib/ipc/client.ts"), "utf8");
 
-/** The names in `pub(crate) const NAME: &[&str] = &[ … ];` of window_gate.rs. */
+/** The names in `pub(crate) const NAME: &[&str] = &[ … ];` across `window_gate/`. */
 function list(name: string): string[] {
   const body = new RegExp(`pub\\(crate\\) const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`).exec(
     GATE,
@@ -222,9 +227,10 @@ describe("each window's allowlist", () => {
  * unresolved — or are followed; and each walk reads the tree as it is now.
  */
 describe("what the walk cannot see, it says", () => {
-  const DIR = "src/__window_commands_fixture";
+  // Beside the sources, not among them: other tests read all of `src/` while this one writes.
+  const DIR = "node_modules/.cache/window-commands-fixture";
 
-  /** Write `files` (name → source) into a throwaway folder under `src/`, run `body`, remove it. */
+  /** Write `files` (name → source) into a throwaway folder, run `body`, remove it. */
   function withFixture(files: Record<string, string>, body: () => void) {
     const dir = resolve(ROOT, DIR);
     mkdirSync(dir, { recursive: true });

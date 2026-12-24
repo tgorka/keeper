@@ -1,0 +1,8 @@
+-- Read of one open live file row (`files_live:<domain>/<entry_id>`; the
+-- README's *Live files*).
+sync query filesLiveRow(liveKey: string) {
+  select id, domain, live_key, drive_key, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, checkpoint_at_ms, updated_at_ms, author_actor, author_client
+  from files_live
+  where files_live.live_key = :liveKey
+  order by id;
+}

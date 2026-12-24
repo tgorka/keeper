@@ -22,6 +22,7 @@ import { failureNoticesStore } from "@/lib/stores/failure-notices";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { useUpdateStore } from "@/lib/stores/update";
+import { NOTIFICATIONS_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
@@ -171,10 +172,7 @@ export function notificationsVm(
         ? "Everything here is seen."
         : null;
   return {
-    id: "notifications",
-    title: "Notifications",
-    icon: "bell",
-    cloth: "amber",
+    ...NOTIFICATIONS_SIGN,
     folders: stonesOf(at, []),
     reading: reading(notices.length, fresh.length, seen, signals),
     face: settings?.face ?? {

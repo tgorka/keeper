@@ -6,11 +6,21 @@
  */
 import type { ComponentType } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
+import type { Collide } from "@/lib/ipc/gen/Collide";
 import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
+import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
+import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
+import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { SourcesPort } from "@/lib/sources/port";
+import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
+
+/** OS file/folder drag-and-drop event over the desktop window (physical pixel position). */
+export type WindowFileDropEvent =
+  | { type: "enter" | "over" | "drop"; paths: string[]; position: { x: number; y: number } }
+  | { type: "leave" };
 
 /**
  * keeper's own window's bridges for drive file/folder organisation (`keeper_files::organise`). A
@@ -21,12 +31,50 @@ export interface JourneyFilesShell {
   rename(domain: string, drive: string, path: string, name: string): Promise<string>;
   deletePlan(domain: string, drive: string, path: string): Promise<DeletePlanVm>;
   delete(domain: string, drive: string, path: string): Promise<void>;
+  /** Plan a path-based upload of local files/folders into `folder` of `drive` (zero bytes in JS). */
+  uploadPlan?(
+    domain: string,
+    drive: string,
+    folder: string,
+    sources: string[],
+  ): Promise<UploadPlanVm>;
+  /** Run a planned path-based upload with progress and cancel. */
+  uploadRun?(
+    domain: string,
+    drive: string,
+    folder: string,
+    sources: string[],
+    collide: Collide,
+    runId: string,
+    onProgress: (progress: UploadProgressVm) => void,
+  ): Promise<UploadRunVm>;
+  /** Cancel an in-flight path-based upload before its next file. */
+  uploadCancel?(runId: string): Promise<void>;
+  /** Native OS picker for files or folders; returns absolute paths (or `null` if cancelled). */
+  pickSources?(folders: boolean): Promise<string[] | null>;
+  /** Subscribe to OS file/folder drag-and-drop events on the current window (desktop). */
+  onFileDrop?(listener: (event: WindowFileDropEvent) => void): Promise<() => void>;
 }
 
 /** What draws a thing its module opens (`node/open/v1`, D-77), over the map. */
 export interface NodeOpenProps {
   opened: Opened;
   onClose(): void;
+}
+
+/**
+ * What the river bar's commands need from the shell (epic-commands, CV/AD-6):
+ * opening Nixi as a draft (never sent by itself; INV-2) and preparing a module's
+ * creation form (`node/create/v1`) with node-decided drives.
+ */
+export interface JourneyCommandsShell {
+  openCompanion?: OpenCompanion;
+  /** Read the device's pinned companion conversation, if any (Story 2.3). */
+  pinnedCompanion?: ReadPinnedCompanion;
+  /** Drives the module's nodes offer for `module::action::<drive>` completion; `null` while loading. */
+  moduleDrives?(module: string): readonly string[] | null;
+  /** Open the module's prepared create form with optional `drive`; returns refusal text or `null`. */
+  prepareCreate?(module: string, drive?: string | null): string | null;
 }
 
 export interface JourneyShell {
@@ -84,4 +132,6 @@ export interface JourneyShell {
    * on the web, where no feature stands. A node that no module opens is the `LeafViewer`'s.
    */
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
+  /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
+  commands?: JourneyCommandsShell;
 }

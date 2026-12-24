@@ -27,12 +27,12 @@ import {
   laterFeed,
   laterSettings,
   MEDIA_SIGN,
+  NOTIFICATIONS_SIGN,
+  RECORDINGS_SIGN,
   TOKENS_SIGN,
   VERSIONS_SIGN,
 } from "@/lib/places/later";
 import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
-import { NotificationsPlace } from "@/lib/places/notifications";
-import { RecordingsPlace } from "@/lib/places/recordings";
 import { SyncPlace } from "@/lib/places/sync";
 
 /** Where a fill stands: a view speaks from its stone, and for the flag and the strip with it. */
@@ -66,6 +66,10 @@ const LateCalendarPlace = laterFeed<NodeSlotProps>(
   async () => ({ default: (await import("@/lib/places/calendar")).CalendarPlace }),
   ({ at }) => at.length > 0,
 );
+
+const LateRecordingsPlace = laterFeed<NodeSlotProps>(RECORDINGS_SIGN, async () => ({
+  default: (await import("@/lib/places/recordings")).RecordingsPlace,
+}));
 
 /** What a module says on its node. */
 export const NODE_VIEW_SLOT = "node/view/v1";
@@ -108,9 +112,10 @@ const LateMediaPlace = laterFeed<NodeSlotProps>(
 );
 
 /** What was seen is kept with the pins: the one feed that writes there. */
-const KeptNotificationsPlace = ({ at }: NodeSlotProps) => (
-  <NotificationsPlace kept={keptPlaces} at={at} />
-);
+const LateNotificationsPlace = laterFeed<NodeSlotProps>(NOTIFICATIONS_SIGN, async () => {
+  const { NotificationsPlace } = await import("@/lib/places/notifications");
+  return { default: ({ at }) => <NotificationsPlace kept={keptPlaces} at={at} /> };
+});
 
 /** A module's settings, mounted while they are open: said by `giveSettings` (`module-settings.ts`). */
 export const NODE_SETTINGS_SLOT = "node/settings/v1";
@@ -121,7 +126,7 @@ export const NODE_SETTINGS_SLOT = "node/settings/v1";
  */
 export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
   [NODE_VIEW_SLOT]: {
-    "recordings.view": RecordingsPlace,
+    "recordings.view": LateRecordingsPlace,
     "calendar.view": LateCalendarPlace,
     "inbox.view": LateInboxPlace,
     "activity.view": LateActivityPlace,
@@ -130,7 +135,7 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     "tokens.view": LateTokensPlace,
     "logs.view": LateLogsPlace,
     "jobs.view": LateJobsPlace,
-    "notifications.view": KeptNotificationsPlace,
+    "notifications.view": LateNotificationsPlace,
     "media.view": LateMediaPlace,
     "versions.view": LateVersionsPlace,
   },

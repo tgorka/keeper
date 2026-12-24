@@ -1,0 +1,706 @@
+{
+  "about": "The live files contract's shared vectors (epic-rooms story 6.1, CV/AD-12, syncular/README.md *Live files*). `limits` mirrors the filesLive* bounds of limits.json (text 512 KiB, its Yjs document 4 MiB). `refusals` lists every stable refusal code; `cases` pins open, sparse CRDT edits, role fences (reader, agent, lost role), both bounds, metadata immutability, checkpoint, outside-change merge without conflict copy, and close. Domains are called alpha and beta; no private names.",
+  "contract_version": 1,
+  "limits": {
+    "filesLiveMaxBytes": 524288,
+    "filesLiveCrdtMaxBytes": 4194304,
+    "filesLiveMaxOpenPerDomain": 64,
+    "filesLiveCheckpointIntervalMs": 30000,
+    "filesLiveIdleTtlMs": 300000,
+    "filesLivePresenceMaxBytes": 8192
+  },
+  "refusals": [
+    "files_live.agent_refused",
+    "files_live.not_editor",
+    "files_live.open_via_command",
+    "files_live.close_via_command",
+    "files_live.metadata_immutable",
+    "files_live.invalid_crdt",
+    "files_live.too_large",
+    "files_live.entry_not_found",
+    "files_live.not_a_file",
+    "files_live.not_text",
+    "files_live.too_many_open",
+    "files_live.not_open",
+    "files_live.entry_deleted",
+    "files_live.conflict",
+    "files_live.invalid_request",
+    "files_live.unsupported_version",
+    "files_live.idempotency_mismatch"
+  ],
+  "cases": [
+    {
+      "name": "editor opens a markdown file as live",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 1024,
+            "revision": "3",
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R001",
+        "entry_id": "01J0000000000000000000F001"
+      },
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "editor opens an HTML file live as source (CV/AD-12)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "owner" } },
+        "entries": {
+          "01J0000000000000000000F002": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/html",
+            "is_utf8": true,
+            "size": 2048,
+            "revision": "1",
+            "content_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R002",
+        "entry_id": "01J0000000000000000000F002"
+      },
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "second editor calling files.live_open on an already-open file is idempotent",
+      "state": {
+        "domain": "alpha",
+        "open_count": 64,
+        "actors": { "person-b": { "kind": "person", "role": "reviewer" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 1024,
+            "revision": "3",
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        },
+        "live": {
+          "01J0000000000000000000F001": {
+            "domain": "alpha",
+            "live_key": "alpha/01J0000000000000000000F001",
+            "drive_key": "alpha/notes",
+            "base_revision": "3",
+            "base_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "crdt_bytes": 1200,
+            "text_bytes": 1024,
+            "row_version": 2,
+            "opened_by_actor": "person-a",
+            "opened_at_ms": 1792454400000,
+            "checkpoint_at_ms": null,
+            "updated_at_ms": 1792454400000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R003",
+        "entry_id": "01J0000000000000000000F001"
+      },
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "editor goes on in a file whose edit history outgrew its text",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {},
+        "live": {
+          "01J0000000000000000000F001": {
+            "domain": "alpha",
+            "live_key": "alpha/01J0000000000000000000F001",
+            "drive_key": "alpha/notes",
+            "base_revision": "3",
+            "base_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "crdt_bytes": 1200,
+            "text_bytes": 1024,
+            "row_version": 2,
+            "opened_by_actor": "person-a",
+            "opened_at_ms": 1792454400000,
+            "checkpoint_at_ms": null,
+            "updated_at_ms": 1792454400000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 4194304,
+        "merged_crdt_bytes": 4194304,
+        "merged_text_bytes": 524288
+      },
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "checkpoint merges outside files.put change without creating a conflict copy (C6-REQ-15)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 1500,
+            "revision": "4",
+            "content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        },
+        "live": {
+          "01J0000000000000000000F001": {
+            "domain": "alpha",
+            "live_key": "alpha/01J0000000000000000000F001",
+            "drive_key": "alpha/notes",
+            "base_revision": "3",
+            "base_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "crdt_bytes": 1600,
+            "text_bytes": 1400,
+            "row_version": 5,
+            "opened_by_actor": "person-a",
+            "opened_at_ms": 1792454400000,
+            "checkpoint_at_ms": null,
+            "updated_at_ms": 1792454400000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_checkpoint",
+        "version": 1,
+        "request_id": "01J0000000000000000000R004",
+        "entry_id": "01J0000000000000000000F001",
+        "outside_revision_moved": true,
+        "merged_crdt_bytes": 2000,
+        "merged_text_bytes": 1700
+      },
+      "expect": { "outcome": "accepted", "merged_outside": true, "conflict_copy": false }
+    },
+    {
+      "name": "editor closes live file at matching row version",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 1400,
+            "revision": "4",
+            "content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          }
+        },
+        "live": {
+          "01J0000000000000000000F001": {
+            "domain": "alpha",
+            "live_key": "alpha/01J0000000000000000000F001",
+            "drive_key": "alpha/notes",
+            "base_revision": "4",
+            "base_content_id": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "crdt_bytes": 1600,
+            "text_bytes": 1400,
+            "row_version": 5,
+            "opened_by_actor": "person-a",
+            "opened_at_ms": 1792454400000,
+            "checkpoint_at_ms": 1792454410000,
+            "updated_at_ms": 1792454410000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_close",
+        "version": 1,
+        "request_id": "01J0000000000000000000R005",
+        "entry_id": "01J0000000000000000000F001",
+        "expected_row_version": 5
+      },
+      "expect": { "outcome": "accepted" }
+    },
+    {
+      "name": "refuse agent opening or writing files_live (C6-REQ-13, CV/AD-12)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "agent-a": { "kind": "agent", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 100,
+            "revision": "1",
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "caller": { "actor_id": "agent-a", "client_id": "bridge-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 100,
+        "merged_crdt_bytes": 100,
+        "merged_text_bytes": 50
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.agent_refused" }
+    },
+    {
+      "name": "refuse reader pushing an edit to files_live (C6-REQ-13)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-b": { "kind": "person", "role": "reader" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-b", "client_id": "dev-b" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 100,
+        "merged_crdt_bytes": 100,
+        "merged_text_bytes": 50
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.not_editor" }
+    },
+    {
+      "name": "refuse person who lost editor role while offline (C6-REQ-13)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-c": { "kind": "person", "role": "none" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-c", "client_id": "dev-c" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 100,
+        "merged_crdt_bytes": 100,
+        "merged_text_bytes": 50
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.not_editor" }
+    },
+    {
+      "name": "refuse raw client insert of files_live",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "insert",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["id", "crdt"]
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.open_via_command" }
+    },
+    {
+      "name": "refuse raw client delete of files_live",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "delete",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": []
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.close_via_command" }
+    },
+    {
+      "name": "refuse client changing non-crdt metadata column on files_live",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt", "base_revision"]
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.metadata_immutable" }
+    },
+    {
+      "name": "refuse malformed crdt bytes on files_live",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": false
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.invalid_crdt" }
+    },
+    {
+      "name": "refuse a merged Yjs document past 4 MiB (4194304 + 1, C6-REQ-13)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 1000,
+        "merged_crdt_bytes": 4194305,
+        "merged_text_bytes": 400000
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.too_large" }
+    },
+    {
+      "name": "refuse merged text past 512 KiB (524288 + 1, C6-REQ-13)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "row_write",
+        "op": "update",
+        "entry_id": "01J0000000000000000000F001",
+        "changed_columns": ["crdt"],
+        "crdt_valid": true,
+        "incoming_crdt_bytes": 1000,
+        "merged_crdt_bytes": 600000,
+        "merged_text_bytes": 524289
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.too_large" }
+    },
+    {
+      "name": "refuse opening a missing or deleted entry",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R010",
+        "entry_id": "01J0000000000000000000F999"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.entry_not_found" }
+    },
+    {
+      "name": "refuse opening a directory as live",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000D001": {
+            "kind": "dir",
+            "lifecycle": "live",
+            "media_type": "",
+            "is_utf8": false,
+            "size": 0,
+            "revision": "1",
+            "content_id": ""
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R011",
+        "entry_id": "01J0000000000000000000D001"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.not_a_file" }
+    },
+    {
+      "name": "refuse opening a binary non-UTF-8 file",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F003": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "image/png",
+            "is_utf8": false,
+            "size": 4096,
+            "revision": "1",
+            "content_id": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R012",
+        "entry_id": "01J0000000000000000000F003"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.not_text" }
+    },
+    {
+      "name": "refuse opening a new live file past filesLiveMaxOpenPerDomain (64)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 64,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F004": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/plain",
+            "is_utf8": true,
+            "size": 100,
+            "revision": "1",
+            "content_id": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R013",
+        "entry_id": "01J0000000000000000000F004"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.too_many_open" }
+    },
+    {
+      "name": "refuse checkpoint for an entry with no open live row",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 100,
+            "revision": "1",
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_checkpoint",
+        "version": 1,
+        "request_id": "01J0000000000000000000R014",
+        "entry_id": "01J0000000000000000000F001"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.not_open" }
+    },
+    {
+      "name": "refuse checkpoint/close when underlying file was deleted (keeps live row, INV-3)",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "deleted",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 100,
+            "revision": "2",
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        },
+        "live": {
+          "01J0000000000000000000F001": {
+            "domain": "alpha",
+            "live_key": "alpha/01J0000000000000000000F001",
+            "drive_key": "alpha/notes",
+            "base_revision": "1",
+            "base_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "crdt_bytes": 200,
+            "text_bytes": 120,
+            "row_version": 2,
+            "opened_by_actor": "person-a",
+            "opened_at_ms": 1792454400000,
+            "checkpoint_at_ms": null,
+            "updated_at_ms": 1792454400000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_close",
+        "version": 1,
+        "request_id": "01J0000000000000000000R015",
+        "entry_id": "01J0000000000000000000F001",
+        "expected_row_version": 2
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.entry_deleted" }
+    },
+    {
+      "name": "refuse close when another edit moved row_version concurrently",
+      "state": {
+        "domain": "alpha",
+        "open_count": 1,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {
+          "01J0000000000000000000F001": {
+            "kind": "file",
+            "lifecycle": "live",
+            "media_type": "text/markdown",
+            "is_utf8": true,
+            "size": 100,
+            "revision": "1",
+            "content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        },
+        "live": {
+          "01J0000000000000000000F001": {
+            "domain": "alpha",
+            "live_key": "alpha/01J0000000000000000000F001",
+            "drive_key": "alpha/notes",
+            "base_revision": "1",
+            "base_content_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "crdt_bytes": 250,
+            "text_bytes": 150,
+            "row_version": 6,
+            "opened_by_actor": "person-a",
+            "opened_at_ms": 1792454400000,
+            "checkpoint_at_ms": null,
+            "updated_at_ms": 1792454400000
+          }
+        }
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_close",
+        "version": 1,
+        "request_id": "01J0000000000000000000R016",
+        "entry_id": "01J0000000000000000000F001",
+        "expected_row_version": 5
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.conflict" }
+    },
+    {
+      "name": "refuse malformed request_id on files.live_open",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "not-a-ulid",
+        "entry_id": "01J0000000000000000000F001"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.invalid_request" }
+    },
+    {
+      "name": "refuse unsupported envelope version",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 2,
+        "request_id": "01J0000000000000000000R017",
+        "entry_id": "01J0000000000000000000F001"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.unsupported_version" }
+    },
+    {
+      "name": "refuse reused request_id with different digest",
+      "state": {
+        "domain": "alpha",
+        "open_count": 0,
+        "actors": { "person-a": { "kind": "person", "role": "editor" } },
+        "entries": {}
+      },
+      "caller": { "actor_id": "person-a", "client_id": "dev-a" },
+      "action": {
+        "kind": "files.live_open",
+        "version": 1,
+        "request_id": "01J0000000000000000000R001",
+        "reused_digest_mismatch": true,
+        "entry_id": "01J0000000000000000000F002"
+      },
+      "expect": { "outcome": "rejected", "code": "files_live.idempotency_mismatch" }
+    }
+  ]
+}

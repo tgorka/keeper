@@ -80,6 +80,23 @@ pub struct HotkeyVm {
     pub conflict: Option<String>,
 }
 
+/// The device's pinned companion conversation (CV/AD-5, story 2.3): either a
+/// thread on this device's companion server (`environment_id: None` or equal to
+/// the local server's environment) or a thread on an environment it links.
+/// The label is the setting's own — never hardcoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PinnedConversationVm {
+    /// The name shown for the pinned conversation (the setting's own).
+    pub label: String,
+    /// The companion conversation (thread) id.
+    pub thread_id: String,
+    /// The companion environment id holding `thread_id`, or `None` for the
+    /// local companion server.
+    pub environment_id: Option<String>,
+}
+
 /// The background-update plan (Epic 11 follow-on): whether keeper installs its
 /// own updates unasked, and the cadence it does that on.
 ///
@@ -213,9 +230,6 @@ pub struct CapabilitiesVm {
     pub recording: bool,
     /// Notes (Phase 5, FR-122) can run here: true on every tier.
     pub notes: bool,
-    /// Sessions (Phase 7, FR-223) can run here: desktop, or a held drive with
-    /// a sessions zone on reduced tiers.
-    pub sessions: bool,
     /// The window's title bar is a transparent overlay over the webview, so the
     /// native window controls float over page content (Story 34.2, AD-34-2):
     /// `true` only on desktop macOS, the only platform where `tauri.conf.json`'s

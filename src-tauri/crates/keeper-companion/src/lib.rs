@@ -40,8 +40,10 @@ pub mod notices;
 pub mod organize;
 pub mod run;
 pub mod saved;
+pub mod send;
 pub mod settings;
 pub mod status;
+pub mod transcript;
 pub mod window;
 
 #[cfg(feature = "module")]
@@ -76,6 +78,10 @@ pub enum Fault {
     AskFirst,
     /// The server holds no such conversation (`NOT_FOUND`).
     UnknownThread,
+    /// The local companion server has not paired with the linked environment (`UNAVAILABLE`).
+    LinkNotPaired,
+    /// The linked environment's machine did not answer (asleep or offline; `UNAVAILABLE`).
+    PeerUnreachable,
     /// An input the operation cannot take (`INVALID_ARGUMENT`): the field
     /// and what is wrong with it.
     Invalid { field: &'static str, detail: String },
@@ -91,6 +97,8 @@ impl Fault {
             Self::Refused(_) => keeper_companion_api::SERVER_REFUSED,
             Self::AskFirst => keeper_companion_api::ASK_FIRST,
             Self::UnknownThread => keeper_companion_api::UNKNOWN_THREAD,
+            Self::LinkNotPaired => keeper_companion_api::LINK_NOT_PAIRED,
+            Self::PeerUnreachable => keeper_companion_api::PEER_UNREACHABLE,
             Self::Invalid { field, .. } => field,
         }
     }
@@ -106,6 +114,7 @@ pub struct Companion {
     health: Health,
     index: index::Slot,
     history: history::Slot,
+    transcripts: transcript::Slot,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -123,6 +132,7 @@ impl Companion {
             health: Health::default(),
             index: index::Slot::default(),
             history: history::Slot::default(),
+            transcripts: transcript::Slot::default(),
         })
     }
 
@@ -169,6 +179,12 @@ impl Companion {
     #[must_use]
     pub fn history(&self) -> &history::Slot {
         &self.history
+    }
+
+    /// Active per-thread transcript streams.
+    #[must_use]
+    pub fn transcripts(&self) -> &transcript::Slot {
+        &self.transcripts
     }
 
     /// History's memory across restarts. It reads this device's store on the

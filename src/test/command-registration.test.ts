@@ -44,10 +44,11 @@ const CLIENT = source("lib/ipc/client.ts");
 const MESSENGER = readdirSync(resolve(import.meta.dirname, "../lib/ipc/messenger"))
   .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
   .map((name) => source(`lib/ipc/messenger/${name}`));
-const SHELL_LIB = readFileSync(
-  resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/lib.rs"),
-  "utf8",
-);
+const COMMANDS_DIR = resolve(import.meta.dirname, "../../src-tauri/crates/keeper/src/commands");
+const COMMAND_MODULES = readdirSync(COMMANDS_DIR)
+  .filter((name) => name.endsWith(".rs") && name !== "mod.rs" && !name.endsWith("_tests.rs"))
+  .sort()
+  .map((name) => readFileSync(resolve(COMMANDS_DIR, name), "utf8"));
 
 /**
  * The command names the frontend asks for, read from the only files allowed to
@@ -67,43 +68,32 @@ const invoked = [
 ].sort();
 
 /**
- * The names registered on a given target.
+ * The names registered on a given target across `src-tauri/crates/keeper/src/commands/*.rs`.
  *
- * **Scoped per target, and that is the whole point of this function.** The
- * shell registers commands in three places: the shared `generate_handler!`
- * literal inside `macro_rules! keeper_with_commands`, a `#[cfg(desktop)]` call
- * site that splices in the desktop-only commands, and a `#[cfg(not(desktop))]`
- * call site that splices in `Unsupported` iOS twins so the handler list is the
- * same shape on every target (AD-27, AD-33).
+ * **Scoped per target, and that is the whole point of this function.** Each
+ * domain module declares `shared: [...]` (registered on every target) and,
+ * where platforms differ, `desktop: [...]` and `mobile: [...]` (`Unsupported`
+ * twins on mobile so the handler list is the same shape on every target, AD-27/AD-33).
  *
- * A scan that reads the whole file and keeps only the `name` half of
- * `path::name` cannot tell those apart, because the desktop entry is
- * `notes_ipc::foo` and its twin is `ipc::foo` — same captured name. Story 48.4
- * proved that empirically: deleting a command's DESKTOP registration left this
- * suite green, because the iOS twin satisfied the check. The guard was
- * answering "is this command registered somewhere" when the question it exists
- * to ask is "is it registered on the target that implements it".
- *
- * So each call site is read separately and the shared literal is added to both.
+ * Reading `shared` + the target-specific section keeps desktop and mobile
+ * distinct so deleting a desktop registration cannot be masked by a mobile twin.
  */
 function registeredOn(target: "desktop" | "mobile"): Set<string> {
-  const cfg = target === "desktop" ? "#[cfg(desktop)]" : "#[cfg(not(desktop))]";
-  const at = SHELL_LIB.indexOf(`${cfg}\n    let builder = keeper_with_commands!(`);
-  if (at < 0) {
-    throw new Error(`no ${cfg} keeper_with_commands! call site — the shell's shape changed`);
+  const sections = ["shared", target];
+  const names = new Set<string>();
+  for (const sourceText of COMMAND_MODULES) {
+    const code = sourceText.replace(/\/\/[^\n]*/g, "");
+    for (const section of sections) {
+      const re = new RegExp(`\\b${section}\\s*:\\s*\\[([^\\]]*)\\]`, "g");
+      for (const match of code.matchAll(re)) {
+        const body = match[1] ?? "";
+        for (const entry of body.matchAll(/\b(?:crate::)?[a-z0-9_]+::([a-z0-9_]+)\b/g)) {
+          if (entry[1]) names.add(entry[1]);
+        }
+      }
+    }
   }
-  const open = SHELL_LIB.indexOf("(", SHELL_LIB.indexOf("keeper_with_commands!", at));
-  const close = SHELL_LIB.indexOf("\n    );", open);
-  const spliced = SHELL_LIB.slice(open, close);
-  // The shared literal: everything the macro body registers on every target.
-  const body = SHELL_LIB.indexOf("tauri::generate_handler![");
-  const shared = SHELL_LIB.slice(body, SHELL_LIB.indexOf("\n            ]", body));
-  // A module path may hold a digit (`a2ui_store::…`), as a command name may.
-  return new Set(
-    [...`${shared}\n${spliced}`.matchAll(/(?:^|\s)[a-z0-9_]+::([a-z0-9_]+)\s*(?:,|\n)/g)].map(
-      ([, name]) => name,
-    ),
-  );
+  return names;
 }
 
 const registered = registeredOn("desktop");

@@ -22,7 +22,11 @@
 //! - who may take a version's name away ([`VERSIONS`], D-76): [`admits_names`];
 //! - what a page of OKF 0.3 says beside version 4's names (version 5, D-67):
 //!   [`SUPERSEDED_BY`], [`STALE_AFTER`] and [`RESOURCE`], whose text the
-//!   grammar of a `$locator` admits ([`admits_resource`]).
+//!   grammar of a `$locator` admits ([`admits_resource`]);
+//! - structured file and node metadata beside version 5's names (version 6):
+//!   [`MIME`], [`CREATED_AT`], [`MODIFIED_AT`], [`SIZE`], [`AUTHOR`] and
+//!   [`META`] ([`admits_mime`], [`admits_timestamp`], [`admits_size`],
+//!   [`admits_author`], [`admits_meta`]).
 //!
 //! `syncular/okf-profile.vectors.json` pins every rule here; keeper-hq's
 //! server tests read the same two files. The profile writes nothing: a domain
@@ -42,7 +46,7 @@ use crate::{file_ref, locator, tag, Refusal};
 /// The profile file, as keeper's contract pins it.
 pub const PROFILE_JSON: &str = include_str!("../../../../syncular/okf-profile.json");
 /// The profile's version, recorded on a domain's root as `okf:profile_version`.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// The profile's own namespace.
 pub const NAMESPACE: &str = "okf";
 /// The most bytes a profile name holds, inside KG1's 256.
@@ -96,6 +100,18 @@ pub const SUPERSEDED_BY: &str = "okf:superseded_by";
 pub const STALE_AFTER: &str = "okf:stale_after";
 /// The address of what a page describes.
 pub const RESOURCE: &str = "okf:resource";
+/// On a `Resource`, the canonical lowercase RFC 6838 media type (`type/subtype`).
+pub const MIME: &str = "keeper:mime";
+/// On any node, when its subject was created (strict RFC 3339).
+pub const CREATED_AT: &str = "keeper:created_at";
+/// On any node, when its subject was last modified (strict RFC 3339).
+pub const MODIFIED_AT: &str = "keeper:modified_at";
+/// On a `Resource`, the size of its file in bytes.
+pub const SIZE: &str = "keeper:size";
+/// On any node, the author or creator of its subject.
+pub const AUTHOR: &str = "keeper:author";
+/// On a `Resource` or `Collection`, structured extracted or inferred metadata.
+pub const META: &str = "keeper:meta";
 /// [`PRIORITY`]'s range, both ends included.
 pub const PRIORITY_MIN: i64 = 0;
 /// See [`PRIORITY_MIN`].
@@ -112,6 +128,18 @@ pub const MAX_VERSION_NAME_CHARS: usize = 60;
 pub const CONVERSATION: &str = "conversation";
 /// The most levels (`topic/subtopic`) of a [`TAG`].
 pub const MAX_TAG_LEVELS: usize = 2;
+/// The most bytes of a [`MIME`] media type.
+pub const MAX_MIME_BYTES: usize = 128;
+/// The most bytes of a [`CREATED_AT`] or [`MODIFIED_AT`] RFC 3339 timestamp.
+pub const MAX_TIMESTAMP_BYTES: usize = 64;
+/// [`SIZE`]'s lower bound.
+pub const SIZE_MIN: u64 = 0;
+/// [`SIZE`]'s upper bound (KG1 safe integer ceiling `2^53 - 1`).
+pub const SIZE_MAX: u64 = 9_007_199_254_740_991;
+/// The most UTF-8 bytes of an [`AUTHOR`] string.
+pub const MAX_AUTHOR_BYTES: usize = 512;
+/// The most canonical JSON bytes of a [`META`] object.
+pub const MAX_META_BYTES: usize = 16_384;
 
 const BASE: u32 = 37;
 
@@ -135,6 +163,12 @@ pub struct Profile {
     pub written: Written,
     pub resource: Resource,
     pub versions: Versions,
+    pub mime: Mime,
+    pub created_at: Timestamp,
+    pub modified_at: Timestamp,
+    pub size: Size,
+    pub author: Author,
+    pub meta: Meta,
     pub names: Vec<ProfileName>,
     pub model_text: ModelText,
 }
@@ -256,6 +290,47 @@ pub struct Versions {
     pub max_name_chars: usize,
 }
 
+/// `keeper:mime`'s bound: a canonical lowercase RFC 6838 `type/subtype`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mime {
+    pub property: String,
+    pub max_bytes: usize,
+}
+
+/// `keeper:created_at` and `keeper:modified_at`: strict RFC 3339 timestamps.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Timestamp {
+    pub property: String,
+    pub max_bytes: usize,
+}
+
+/// `keeper:size`'s range in bytes.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Size {
+    pub property: String,
+    pub min: u64,
+    pub max: u64,
+}
+
+/// `keeper:author`'s bound.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Author {
+    pub property: String,
+    pub max_bytes: usize,
+}
+
+/// `keeper:meta`'s bound in canonical JSON bytes.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Meta {
+    pub property: String,
+    pub max_bytes: usize,
+}
+
 /// What a name defines, as `$definition.of` states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -362,6 +437,11 @@ impl Profile {
                 SOURCE_KIND => admits_source_kind(value),
                 WRITTEN => admits_written(value),
                 VERSIONS => admits_versions(value),
+                MIME => admits_mime(value),
+                CREATED_AT | MODIFIED_AT => admits_timestamp(value),
+                SIZE => admits_size(value),
+                AUTHOR => admits_author(value),
+                META => admits_meta(value),
                 _ => true,
             };
             if !(kind_ok && value_ok) {
@@ -575,6 +655,160 @@ pub fn admits_tag(value: &Value) -> bool {
     value.as_str().is_some_and(|text| {
         tag::normalise(text).as_deref() == Some(text) && text.split('/').count() <= MAX_TAG_LEVELS
     })
+}
+
+fn is_mime_part(part: &str) -> bool {
+    let mut bytes = part.bytes();
+    let first = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    first
+        && bytes.all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                )
+        })
+}
+
+/// `keeper:mime`: a canonical lowercase RFC 6838 `type/subtype` without
+/// parameters, of at most [`MAX_MIME_BYTES`] bytes.
+#[must_use]
+pub fn admits_mime(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        text.len() <= MAX_MIME_BYTES
+            && text
+                .split_once('/')
+                .is_some_and(|(kind, subtype)| is_mime_part(kind) && is_mime_part(subtype))
+    })
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
+}
+
+/// `keeper:created_at` and `keeper:modified_at`: a strict canonical RFC 3339
+/// date-time string (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`), uppercase
+/// `T` and `Z`, valid calendar date, up to 9 fractional digits, of at most
+/// [`MAX_TIMESTAMP_BYTES`] bytes.
+#[must_use]
+pub fn admits_timestamp(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 || bytes.len() > MAX_TIMESTAMP_BYTES {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(&bytes[0..4]),
+        parse_digits(&bytes[5..7]),
+        parse_digits(&bytes[8..10]),
+        parse_digits(&bytes[11..13]),
+        parse_digits(&bytes[14..16]),
+        parse_digits(&bytes[17..19]),
+    ) else {
+        return false;
+    };
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let digits = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=9).contains(&digits) {
+            return false;
+        }
+        rest = &after_dot[digits..];
+    }
+    if rest == b"Z" {
+        return true;
+    }
+    if rest.len() != 6 || !matches!(rest[0], b'+' | b'-') || rest[3] != b':' {
+        return false;
+    }
+    let (Some(off_h), Some(off_m)) = (parse_digits(&rest[1..3]), parse_digits(&rest[4..6])) else {
+        return false;
+    };
+    off_h <= 23 && off_m <= 59
+}
+
+/// `keeper:size`: a non-negative safe integer in [`SIZE_MIN`]..=[`SIZE_MAX`].
+#[must_use]
+pub fn admits_size(value: &Value) -> bool {
+    if let Some(u) = value.as_u64() {
+        (SIZE_MIN..=SIZE_MAX).contains(&u)
+    } else if let Some(i) = value.as_i64() {
+        i >= 0 && (SIZE_MIN..=SIZE_MAX).contains(&(i as u64))
+    } else if let Some(f) = value.as_f64() {
+        f.is_finite() && f.fract() == 0.0 && (SIZE_MIN as f64..=SIZE_MAX as f64).contains(&f)
+    } else {
+        false
+    }
+}
+
+/// `keeper:author`: a non-empty trimmed UTF-8 string of at most
+/// [`MAX_AUTHOR_BYTES`] bytes with no control, BOM (`U+FEFF`), or
+/// line/paragraph separator (`U+2028`/`U+2029`) characters.
+#[must_use]
+pub fn admits_author(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| {
+        !text.is_empty()
+            && text.len() <= MAX_AUTHOR_BYTES
+            && text.trim() == text
+            && !text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{FEFF}' | '\u{2028}' | '\u{2029}'))
+    })
+}
+
+/// `keeper:meta`: a KG1-valid JSON object (never a top-level `$ref` wrapper,
+/// which would claim an owned content row) of at most [`MAX_META_BYTES`]
+/// canonical bytes.
+#[must_use]
+pub fn admits_meta(value: &Value) -> bool {
+    value.is_object()
+        && crate::value::typed_ref(value).is_ok_and(|r| r.is_none())
+        && crate::value::check_properties(&json!({ META: value })).is_ok()
+        && crate::value::canonical(value).is_ok_and(|bytes| bytes.len() <= MAX_META_BYTES)
 }
 
 // ---------------------------------------------------------------------------

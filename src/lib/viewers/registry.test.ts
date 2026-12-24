@@ -65,6 +65,30 @@ describe("resolveViewer — a registered kind resolves to its viewer", () => {
     expect(entry.viewer).toBe(viewer);
   });
 
+  it.each([
+    ["flake.nix", "plain"],
+    ["diagram.svg", "xml"],
+    ["App.vue", "html"],
+    ["main.tf", "plain"],
+    ["Program.cs", "csharp"],
+    ["changes.diff", "diff"],
+    ["fix.patch", "diff"],
+    ["script.pl", "perl"],
+    ["deploy.ps1", "powershell"],
+    ["Main.hs", "haskell"],
+    ["Dockerfile", "dockerfile"],
+    ["deploy/Dockerfile", "dockerfile"],
+    ["Dockerfile.prod", "dockerfile"],
+    ["app.dockerfile", "dockerfile"],
+  ] as const)("%s resolves as source with language %s (C1-REQ-06)", (name, language) => {
+    const entry = resolveViewer(file(name, "file"));
+    expect(entry.viewer).toBe("text");
+    expect(entry.format).toBe("source");
+    expect(entry.rendered).toBeNull();
+    expect(entry.language).toBe(language);
+    expect(entry.writable).toBe(true);
+  });
+
   it("takes the kind's answer even when the extension says otherwise", () => {
     // The one rule that makes this not a second classifier: Rust decided this
     // is an image, so the registry does not look at `.md` at all. A `.heic`
