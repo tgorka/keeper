@@ -14,6 +14,7 @@ import { filesReadonlyBytes, filesReadonlyGet, filesReadonlyText } from "@/lib/i
 import {
   loadPdfCanvasViewer,
   type PdfCanvasViewerComponent,
+  PLAIN_TEXT_ENTRY,
   readOnlyFileUrl,
   resolveViewer,
   UnknownViewer,
@@ -76,9 +77,11 @@ export function VersionBody({ domain, entryId, name, kind, version }: VersionBod
       // Nothing is brought to this device for what is not drawn here.
       if (!shows) return { kind: "refused", sentence: VERSION_NOT_HERE };
       await filesReadonlyGet(domain, entryId, revision);
-      if (viewer !== "text" && viewer !== "document") return { kind: "viewer" };
+      if (viewer !== "text" && viewer !== "unknown" && viewer !== "document") {
+        return { kind: "viewer" };
+      }
       try {
-        if (viewer === "text") {
+        if (viewer === "text" || viewer === "unknown") {
           const { text } = await filesReadonlyText(domain, entryId, contentId);
           return { kind: "text", text };
         }
@@ -136,14 +139,15 @@ export function VersionBody({ domain, entryId, name, kind, version }: VersionBod
       );
     case "refused":
       return <UnknownViewer file={file} entry={entry} reason={shown.sentence} />;
-    case "text":
+    case "text": {
+      const textEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
       return (
         <RawRenderedView
           fileName={name}
           loadedFrom={{ profileOrVaultId: null, relativePath: file.assetUrl ?? "" }}
-          format={entry.format}
-          rendered={entry.rendered}
-          language={entry.language}
+          format={textEntry.format}
+          rendered={textEntry.rendered}
+          language={textEntry.language}
           content={shown.text}
           sizeLabel={file.sizeLabel ?? undefined}
           readOnly
@@ -151,6 +155,7 @@ export function VersionBody({ domain, entryId, name, kind, version }: VersionBod
           editor={TextEditorSurface}
         />
       );
+    }
     case "pdf":
       return (
         <Suspense fallback={coming}>
