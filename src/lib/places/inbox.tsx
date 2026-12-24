@@ -43,10 +43,12 @@ import {
   workOn,
 } from "@/lib/drive-inbox";
 import { logFailure } from "@/lib/failure";
+import { onInboxChanged } from "@/lib/inbox-signal";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { AGAIN_MS } from "./drive-folders";
 import { driveName } from "./drive-name";
+import { type IntakeState, intakeFace, readyInboxes, useInboxIntake } from "./inbox-intake";
 import { INBOX_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
@@ -111,8 +113,9 @@ function itemRow(
   filing: FilingState | undefined,
 ): PlaceRow {
   const acts: PlaceAct[] = [];
-  const astray = filing !== undefined && item.astray === true;
-  if (filing !== undefined) {
+  const hasEntry = item.entryId !== "";
+  const astray = hasEntry && filing !== undefined && item.astray === true;
+  if (hasEntry && filing !== undefined) {
     if (astray) {
       acts.push({
         id: "follow",
@@ -136,7 +139,7 @@ function itemRow(
       });
     }
   }
-  if (!astray && item.list !== "progress" && inbox.lists.progress !== undefined) {
+  if (hasEntry && !astray && item.list !== "progress" && inbox.lists.progress !== undefined) {
     acts.push({
       id: "work",
       label: "Work on it",
@@ -146,15 +149,16 @@ function itemRow(
   }
   const folder = item.path.slice(0, Math.max(0, item.path.lastIndexOf("/")));
   const { domain, server, drive, entryId, nodeId } = item;
+  const rowKey = entryId !== "" ? entryId : `node:${nodeId ?? item.title}`;
   return {
-    id: `item:${server} ${domain} ${entryId}`,
+    id: `item:${server} ${domain} ${rowKey}`,
     title: item.title,
     detail: astray
       ? "The map has it somewhere else"
       : item.target === null
         ? "No place yet"
         : `For ${item.target.title}`,
-    icon: item.folder ? "folder" : "file",
+    icon: item.source !== undefined ? "bookmark" : item.folder ? "folder" : "file",
     drive: { domain, server },
     atMs: item.atMs,
     inset: true,
@@ -308,7 +312,12 @@ function noteOf(drives: readonly InboxRead[]): string | null {
   );
 }
 
-export function inboxVm(drives: readonly InboxRead[], work: Work, filing?: FilingState): PlaceVm {
+export function inboxVm(
+  drives: readonly InboxRead[],
+  work: Work,
+  filing?: FilingState,
+  intake?: IntakeState,
+): PlaceVm {
   const waiting = drives.flatMap(({ held }) =>
     (held?.items ?? []).map((item) => ({ item, inbox: held?.inbox as Inbox })),
   );
@@ -329,6 +338,21 @@ export function inboxVm(drives: readonly InboxRead[], work: Work, filing?: Filin
     drives.flatMap(({ held }) => held?.left ?? []),
   );
   const read = drives.some(({ held }) => held !== null);
+  const filingAsks = filing?.ask != null;
+  const intakeAsks = !filingAsks && intake?.ask != null;
+  const baseFace: PlaceFace = {
+    acts: intake?.acts ?? [],
+    total: waiting.length,
+    empty: read ? "Nothing waits in the inbox." : "The inbox was not read yet.",
+    links: [],
+    note: noteOf(drives),
+    rows: [...done, ...(waiting.length === 0 ? [] : rows)],
+  };
+  const face: PlaceFace = filingAsks
+    ? { ...baseFace, ...asking(filing.ask as FilingAsk, filing.do), empty: "", rows: [] }
+    : intakeAsks && intake?.ask != null
+      ? { ...baseFace, ...intakeFace(intake.ask, readyInboxes(drives), intake.do) }
+      : baseFace;
   return {
     ...INBOX_SIGN,
     folders: stonesOf(
@@ -336,15 +360,7 @@ export function inboxVm(drives: readonly InboxRead[], work: Work, filing?: Filin
       [],
     ),
     reading: readingOf(drives, (list) => of(list).length),
-    face: {
-      acts: [],
-      total: waiting.length,
-      empty: read ? "Nothing waits in the inbox." : "The inbox was not read yet.",
-      links: [],
-      note: noteOf(drives),
-      ...(filing?.ask == null ? {} : { ...asking(filing.ask, filing.do), empty: "" }),
-      rows: filing?.ask != null ? [] : [...done, ...(waiting.length === 0 ? [] : rows)],
-    },
+    face,
     ties: [],
   };
 }
@@ -444,8 +460,19 @@ function useInboxes(at: readonly NodeAt[]): { drives: InboxRead[]; readAgain(at:
       watches.push(watch);
       void read(one, 0);
     }
+    const stopNotified = onInboxChanged((changed) => {
+      for (const one of at) {
+        if (
+          changed === undefined ||
+          (changed.domain === one.domain && changed.server === one.server)
+        ) {
+          readIn(one, 0);
+        }
+      }
+    });
     return () => {
       live = false;
+      stopNotified();
       for (const timer of timers.values()) clearTimeout(timer);
       for (const watch of watches) watch.stop();
     };
@@ -594,7 +621,8 @@ export function InboxPlace({ at }: Pick<NodeSlotProps, "at">) {
     [at, readAgain],
   );
   const filing = useFiling(at, readAgain);
-  const vm = useMemo(() => inboxVm(drives, work, filing), [drives, work, filing]);
+  const intake = useInboxIntake(drives, readAgain);
+  const vm = useMemo(() => inboxVm(drives, work, filing, intake), [drives, work, filing, intake]);
   useEffect(() => publishPlace(INBOX_SIGN.id, vm), [vm]);
   useEffect(() => () => publishPlace(INBOX_SIGN.id, null), []);
   return null;

@@ -4181,7 +4181,6 @@ dependencies = [
  "futures-core",
  "gstreamer",
  "gtk",
- "javascriptcore-rs",
  "keeper-a2ui",
  "keeper-a2ui-api",
  "keeper-accounts",
@@ -4189,6 +4188,7 @@ dependencies = [
  "keeper-agent",
  "keeper-app-api",
  "keeper-companion-api",
+ "keeper-companion-host",
  "keeper-core",
  "keeper-core-adapter",
  "keeper-daemon",
@@ -4219,7 +4219,6 @@ dependencies = [
  "keeper-wire-api",
  "keyring",
  "libc",
- "muda",
  "objc2",
  "objc2-app-kit",
  "objc2-authentication-services",
@@ -4233,7 +4232,6 @@ dependencies = [
  "ort",
  "percent-encoding",
  "reqwest",
- "rfd",
  "rustix",
  "security-framework 3.7.0",
  "serde",
@@ -4261,8 +4259,6 @@ dependencies = [
  "ts-rs",
  "ulid 1.2.1",
  "url",
- "webkit2gtk",
- "wry",
  "zbus",
 ]
 
@@ -4439,6 +4435,7 @@ dependencies = [
  "tempfile",
  "tiktoken-rs",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "tungstenite",
@@ -4479,6 +4476,37 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-companion-host"
+version = "0.14.4"
+dependencies = [
+ "block2",
+ "dirs 6.0.0",
+ "gtk",
+ "javascriptcore-rs",
+ "keeper-companion-api",
+ "keeper-daemon",
+ "keeper-ports",
+ "keeper-runtime-api",
+ "keeper-testkit",
+ "muda",
+ "objc2",
+ "objc2-foundation",
+ "objc2-web-kit",
+ "rfd",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tao",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "ulid 1.2.1",
+ "url",
+ "webkit2gtk",
+ "wry",
 ]
 
 [[package]]

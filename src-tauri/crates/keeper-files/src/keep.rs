@@ -314,7 +314,7 @@ impl Files {
         let labelled = self.labelled_entries()?;
         let rules = self.pin_rule_set(drive)?;
         let pins = self.local.pins(drive)?;
-        let device_only = crate::writeback::DeviceOnly::of(&self.local.roles(drive)?);
+        let device_only = self.device_only(drive)?;
         for row in self.local.rows(drive)? {
             if let Some(tmp) = row.fetch_tmp.as_deref() {
                 // A download a cut interrupted resumes while its entry is

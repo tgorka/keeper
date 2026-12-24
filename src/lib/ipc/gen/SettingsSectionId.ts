@@ -3,4 +3,4 @@
 /**
  * Identifier of a settings section contributed by the app module.
  */
-export type SettingsSectionId = "account" | "device-name" | "encryption" | "setup" | "notifications" | "background" | "default-agent" | "agents-server" | "local-api" | "companion" | "agent-instances" | "always-allowed" | "old-agent-rooms" | "voice" | "sessions" | "capture" | "notes-search" | "search" | "model-providers" | "sync" | "connections" | "jobs" | "recording" | "transcription" | "shortcuts" | "privacy" | "storage" | "diagnostics" | "about" | "config-sources";
+export type SettingsSectionId = "account" | "device-name" | "encryption" | "setup" | "notifications" | "background" | "default-agent" | "agents-server" | "local-api" | "companion" | "agent-instances" | "always-allowed" | "old-agent-rooms" | "voice" | "capture" | "notes-search" | "search" | "model-providers" | "sync" | "connections" | "jobs" | "recording" | "transcription" | "shortcuts" | "privacy" | "storage" | "diagnostics" | "about" | "config-sources";

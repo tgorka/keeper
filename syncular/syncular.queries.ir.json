@@ -858,6 +858,247 @@
       }
     },
     {
+      "name": "filesLiveRow",
+      "file": "files-live.syql",
+      "sourceSql": "select id, domain, live_key, drive_key, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, checkpoint_at_ms, updated_at_ms, author_actor, author_client\n  from files_live\n  where files_live.live_key = :liveKey\n  order by id",
+      "sql": "select id, domain, live_key, drive_key, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, checkpoint_at_ms, updated_at_ms, author_actor, author_client\n  from files_live\n  where files_live.live_key = :liveKey\n  order by id",
+      "positionalSql": "select id, domain, live_key, drive_key, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, checkpoint_at_ms, updated_at_ms, author_actor, author_client from files_live where files_live.live_key = ? order by id",
+      "relations": [
+        {
+          "table": "files_live",
+          "start": 175,
+          "end": 185
+        }
+      ],
+      "params": [
+        {
+          "name": "liveKey",
+          "langName": "liveKey",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "id"
+          }
+        },
+        {
+          "name": "domain",
+          "langName": "domain",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "domain"
+          }
+        },
+        {
+          "name": "live_key",
+          "langName": "live_key",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "live_key"
+          }
+        },
+        {
+          "name": "drive_key",
+          "langName": "drive_key",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "drive_key"
+          }
+        },
+        {
+          "name": "base_revision",
+          "langName": "base_revision",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "base_revision"
+          }
+        },
+        {
+          "name": "base_content_id",
+          "langName": "base_content_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "base_content_id"
+          }
+        },
+        {
+          "name": "crdt",
+          "langName": "crdt",
+          "type": "crdt",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "crdt"
+          }
+        },
+        {
+          "name": "opened_by_actor",
+          "langName": "opened_by_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "opened_by_actor"
+          }
+        },
+        {
+          "name": "opened_at_ms",
+          "langName": "opened_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "opened_at_ms"
+          }
+        },
+        {
+          "name": "checkpoint_at_ms",
+          "langName": "checkpoint_at_ms",
+          "type": "integer",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "checkpoint_at_ms"
+          }
+        },
+        {
+          "name": "updated_at_ms",
+          "langName": "updated_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "updated_at_ms"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "files_live",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "files_live"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "files_live",
+            "scopes": [
+              {
+                "variable": "files_live",
+                "pattern": "files_live:{files_live}",
+                "params": [
+                  "liveKey"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "files_live",
+            "variable": "files_live",
+            "units": [
+              "liveKey"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "liveKey",
+            "langName": "liveKey",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, domain, live_key, drive_key, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, checkpoint_at_ms, updated_at_ms, author_actor, author_client\n  from files_live\n  where files_live.live_key = :liveKey\n  order by id",
+              "positionalSql": "select id, domain, live_key, drive_key, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, checkpoint_at_ms, updated_at_ms, author_actor, author_client from files_live where files_live.live_key = ? order by id",
+              "relations": [
+                {
+                  "table": "files_live",
+                  "start": 175,
+                  "end": 185
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "liveKey",
+                  "type": "string",
+                  "input": "liveKey"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
       "name": "memberSessions",
       "file": "member-sessions.syql",
       "sourceSql": "select sessions.id, sessions.title, sessions.status, sessions.agent_actor, sessions.parent_session, sessions.archived, sessions.heard_until, sessions.created_at_ms, sessions.last_activity_ms, session_members.role, session_members.reads_trace, session_members.read_until\n  from session_members join sessions on sessions.id = session_members.session_id\n  where session_members.actor_id = :actorId\n  order by sessions.last_activity_ms desc, sessions.id desc",
@@ -1811,6 +2052,914 @@
                   "name": "pageKey",
                   "type": "string",
                   "input": "pageKey"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "memberRooms",
+      "file": "rooms.syql",
+      "sourceSql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until\n  from room_members join rooms on rooms.id = room_members.room_id\n  where room_members.actor_id = :actorId\n  order by rooms.last_activity_ms desc, rooms.id desc",
+      "sql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until\n  from room_members join rooms on rooms.id = room_members.room_id\n  where room_members.actor_id = :actorId\n  order by rooms.last_activity_ms desc, rooms.id desc",
+      "positionalSql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until from room_members join rooms on rooms.id = room_members.room_id where room_members.actor_id = ? order by rooms.last_activity_ms desc, rooms.id desc",
+      "relations": [
+        {
+          "table": "room_members",
+          "start": 193,
+          "end": 205
+        },
+        {
+          "table": "rooms",
+          "start": 211,
+          "end": 216
+        }
+      ],
+      "params": [
+        {
+          "name": "actorId",
+          "langName": "actorId",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "id"
+          }
+        },
+        {
+          "name": "title",
+          "langName": "title",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "title"
+          }
+        },
+        {
+          "name": "entry_id",
+          "langName": "entry_id",
+          "type": "string",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "entry_id"
+          }
+        },
+        {
+          "name": "invite",
+          "langName": "invite",
+          "type": "json",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "invite"
+          }
+        },
+        {
+          "name": "archived",
+          "langName": "archived",
+          "type": "boolean",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "archived"
+          }
+        },
+        {
+          "name": "created_by_actor",
+          "langName": "created_by_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "created_by_actor"
+          }
+        },
+        {
+          "name": "created_at_ms",
+          "langName": "created_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "created_at_ms"
+          }
+        },
+        {
+          "name": "last_activity_ms",
+          "langName": "last_activity_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "last_activity_ms"
+          }
+        },
+        {
+          "name": "role",
+          "langName": "role",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "role"
+          }
+        },
+        {
+          "name": "read_until",
+          "langName": "read_until",
+          "type": "integer",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "read_until"
+          }
+        }
+      ],
+      "tables": [
+        "room_members",
+        "rooms"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "room_members",
+            "scopes": [
+              {
+                "variable": "room_member",
+                "pattern": "room_member:{room_member}",
+                "params": [
+                  "actorId"
+                ]
+              }
+            ]
+          },
+          {
+            "table": "rooms",
+            "scopes": []
+          }
+        ],
+        "coverage": []
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "actorId",
+            "langName": "actorId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until\n  from room_members join rooms on rooms.id = room_members.room_id\n  where room_members.actor_id = :actorId\n  order by rooms.last_activity_ms desc, rooms.id desc",
+              "positionalSql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until from room_members join rooms on rooms.id = room_members.room_id where room_members.actor_id = ? order by rooms.last_activity_ms desc, rooms.id desc",
+              "relations": [
+                {
+                  "table": "room_members",
+                  "start": 193,
+                  "end": 205
+                },
+                {
+                  "table": "rooms",
+                  "start": 211,
+                  "end": 216
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "actorId",
+                  "type": "string",
+                  "input": "actorId"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "fileRooms",
+      "file": "rooms.syql",
+      "sourceSql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until\n  from room_members join rooms on rooms.id = room_members.room_id\n  where room_members.actor_id = :actorId\n    and rooms.entry_id = :entryId\n  order by rooms.last_activity_ms desc, rooms.id desc",
+      "sql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until\n  from room_members join rooms on rooms.id = room_members.room_id\n  where room_members.actor_id = :actorId\n    and rooms.entry_id = :entryId\n  order by rooms.last_activity_ms desc, rooms.id desc",
+      "positionalSql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until from room_members join rooms on rooms.id = room_members.room_id where room_members.actor_id = ? and rooms.entry_id = ? order by rooms.last_activity_ms desc, rooms.id desc",
+      "relations": [
+        {
+          "table": "room_members",
+          "start": 193,
+          "end": 205
+        },
+        {
+          "table": "rooms",
+          "start": 211,
+          "end": 216
+        }
+      ],
+      "params": [
+        {
+          "name": "actorId",
+          "langName": "actorId",
+          "type": "string"
+        },
+        {
+          "name": "entryId",
+          "langName": "entryId",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "id"
+          }
+        },
+        {
+          "name": "title",
+          "langName": "title",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "title"
+          }
+        },
+        {
+          "name": "entry_id",
+          "langName": "entry_id",
+          "type": "string",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "entry_id"
+          }
+        },
+        {
+          "name": "invite",
+          "langName": "invite",
+          "type": "json",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "invite"
+          }
+        },
+        {
+          "name": "archived",
+          "langName": "archived",
+          "type": "boolean",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "archived"
+          }
+        },
+        {
+          "name": "created_by_actor",
+          "langName": "created_by_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "created_by_actor"
+          }
+        },
+        {
+          "name": "created_at_ms",
+          "langName": "created_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "created_at_ms"
+          }
+        },
+        {
+          "name": "last_activity_ms",
+          "langName": "last_activity_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "rooms",
+            "column": "last_activity_ms"
+          }
+        },
+        {
+          "name": "role",
+          "langName": "role",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "role"
+          }
+        },
+        {
+          "name": "read_until",
+          "langName": "read_until",
+          "type": "integer",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "read_until"
+          }
+        }
+      ],
+      "tables": [
+        "room_members",
+        "rooms"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "room_members",
+            "scopes": [
+              {
+                "variable": "room_member",
+                "pattern": "room_member:{room_member}",
+                "params": [
+                  "actorId"
+                ]
+              }
+            ]
+          },
+          {
+            "table": "rooms",
+            "scopes": []
+          }
+        ],
+        "coverage": []
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "actorId",
+            "langName": "actorId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "entryId",
+            "langName": "entryId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until\n  from room_members join rooms on rooms.id = room_members.room_id\n  where room_members.actor_id = :actorId\n    and rooms.entry_id = :entryId\n  order by rooms.last_activity_ms desc, rooms.id desc",
+              "positionalSql": "select rooms.id, rooms.title, rooms.entry_id, rooms.invite, rooms.archived, rooms.created_by_actor, rooms.created_at_ms, rooms.last_activity_ms, room_members.role, room_members.read_until from room_members join rooms on rooms.id = room_members.room_id where room_members.actor_id = ? and rooms.entry_id = ? order by rooms.last_activity_ms desc, rooms.id desc",
+              "relations": [
+                {
+                  "table": "room_members",
+                  "start": 193,
+                  "end": 205
+                },
+                {
+                  "table": "rooms",
+                  "start": 211,
+                  "end": 216
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "actorId",
+                  "type": "string",
+                  "input": "actorId"
+                },
+                {
+                  "kind": "value",
+                  "name": "entryId",
+                  "type": "string",
+                  "input": "entryId"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "roomMembers",
+      "file": "rooms.syql",
+      "sourceSql": "select id, room_id, actor_id, role, added_by_actor, added_at_ms, read_until, author_actor, author_client\n  from room_members\n  where room_members.room_id = :roomId\n  order by added_at_ms, actor_id",
+      "sql": "select id, room_id, actor_id, role, added_by_actor, added_at_ms, read_until, author_actor, author_client\n  from room_members\n  where room_members.room_id = :roomId\n  order by added_at_ms, actor_id",
+      "positionalSql": "select id, room_id, actor_id, role, added_by_actor, added_at_ms, read_until, author_actor, author_client from room_members where room_members.room_id = ? order by added_at_ms, actor_id",
+      "relations": [
+        {
+          "table": "room_members",
+          "start": 110,
+          "end": 122
+        }
+      ],
+      "params": [
+        {
+          "name": "roomId",
+          "langName": "roomId",
+          "type": "string"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "id"
+          }
+        },
+        {
+          "name": "room_id",
+          "langName": "room_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "room_id"
+          }
+        },
+        {
+          "name": "actor_id",
+          "langName": "actor_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "actor_id"
+          }
+        },
+        {
+          "name": "role",
+          "langName": "role",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "role"
+          }
+        },
+        {
+          "name": "added_by_actor",
+          "langName": "added_by_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "added_by_actor"
+          }
+        },
+        {
+          "name": "added_at_ms",
+          "langName": "added_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "added_at_ms"
+          }
+        },
+        {
+          "name": "read_until",
+          "langName": "read_until",
+          "type": "integer",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "read_until"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_members",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "room_members"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "room_members",
+            "scopes": [
+              {
+                "variable": "room",
+                "pattern": "room:{room}",
+                "params": [
+                  "roomId"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "room_members",
+            "variable": "room",
+            "units": [
+              "roomId"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "roomId",
+            "langName": "roomId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, room_id, actor_id, role, added_by_actor, added_at_ms, read_until, author_actor, author_client\n  from room_members\n  where room_members.room_id = :roomId\n  order by added_at_ms, actor_id",
+              "positionalSql": "select id, room_id, actor_id, role, added_by_actor, added_at_ms, read_until, author_actor, author_client from room_members where room_members.room_id = ? order by added_at_ms, actor_id",
+              "relations": [
+                {
+                  "table": "room_members",
+                  "start": 110,
+                  "end": 122
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "roomId",
+                  "type": "string",
+                  "input": "roomId"
+                }
+              ]
+            }
+          ]
+        },
+        "identity": [
+          "id"
+        ]
+      }
+    },
+    {
+      "name": "roomPage",
+      "file": "rooms.syql",
+      "sourceSql": "select id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, created_at_ms, author_actor, author_client\n  from room_messages\n  where room_messages.page_key = :pageKey\n    and(room_messages.created_at_ms < :beforeMs or(room_messages.created_at_ms = :beforeMs and room_messages.id < :beforeId))\n  order by created_at_ms desc, id desc\n  limit case when :pageSize between 1 and 10000 then :pageSize else 10000 end",
+      "sql": "select id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, created_at_ms, author_actor, author_client\n  from room_messages\n  where room_messages.page_key = :pageKey\n    and(room_messages.created_at_ms < :beforeMs or(room_messages.created_at_ms = :beforeMs and room_messages.id < :beforeId))\n  order by created_at_ms desc, id desc\n  limit case when :pageSize between 1 and 10000 then :pageSize else 10000 end",
+      "positionalSql": "select id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, created_at_ms, author_actor, author_client from room_messages where room_messages.page_key = ?1 and(room_messages.created_at_ms < ?2 or(room_messages.created_at_ms = ?2 and room_messages.id < ?3)) order by created_at_ms desc, id desc limit case when ?4 between 1 and 10000 then ?4 else 10000 end",
+      "relations": [
+        {
+          "table": "room_messages",
+          "start": 131,
+          "end": 144
+        }
+      ],
+      "params": [
+        {
+          "name": "pageKey",
+          "langName": "pageKey",
+          "type": "string"
+        },
+        {
+          "name": "beforeMs",
+          "langName": "beforeMs",
+          "type": "integer"
+        },
+        {
+          "name": "beforeId",
+          "langName": "beforeId",
+          "type": "string"
+        },
+        {
+          "name": "pageSize",
+          "langName": "pageSize",
+          "type": "integer"
+        }
+      ],
+      "columns": [
+        {
+          "name": "id",
+          "langName": "id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "id"
+          }
+        },
+        {
+          "name": "room_id",
+          "langName": "room_id",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "room_id"
+          }
+        },
+        {
+          "name": "page_key",
+          "langName": "page_key",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "page_key"
+          }
+        },
+        {
+          "name": "author_kind",
+          "langName": "author_kind",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "author_kind"
+          }
+        },
+        {
+          "name": "to_actors",
+          "langName": "to_actors",
+          "type": "json",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "to_actors"
+          }
+        },
+        {
+          "name": "reply_to_id",
+          "langName": "reply_to_id",
+          "type": "string",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "reply_to_id"
+          }
+        },
+        {
+          "name": "body",
+          "langName": "body",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "body"
+          }
+        },
+        {
+          "name": "metadata",
+          "langName": "metadata",
+          "type": "json",
+          "nullable": true,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "metadata"
+          }
+        },
+        {
+          "name": "created_at_ms",
+          "langName": "created_at_ms",
+          "type": "integer",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "created_at_ms"
+          }
+        },
+        {
+          "name": "author_actor",
+          "langName": "author_actor",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "author_actor"
+          }
+        },
+        {
+          "name": "author_client",
+          "langName": "author_client",
+          "type": "string",
+          "nullable": false,
+          "fidelity": "exact",
+          "origin": {
+            "table": "room_messages",
+            "column": "author_client"
+          }
+        }
+      ],
+      "tables": [
+        "room_messages"
+      ],
+      "reactive": {
+        "dependencies": [
+          {
+            "table": "room_messages",
+            "scopes": [
+              {
+                "variable": "room_page",
+                "pattern": "room_page:{room_page}",
+                "params": [
+                  "pageKey"
+                ]
+              }
+            ]
+          }
+        ],
+        "coverage": [
+          {
+            "table": "room_messages",
+            "variable": "room_page",
+            "units": [
+              "pageKey"
+            ],
+            "fixedScopes": []
+          }
+        ],
+        "rowKey": [
+          "id"
+        ]
+      },
+      "syql": {
+        "revision": 1,
+        "inputs": [
+          {
+            "kind": "value",
+            "name": "pageKey",
+            "langName": "pageKey",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "beforeMs",
+            "langName": "beforeMs",
+            "type": "integer",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "beforeId",
+            "langName": "beforeId",
+            "type": "string",
+            "nullable": false,
+            "required": true
+          },
+          {
+            "kind": "value",
+            "name": "pageSize",
+            "langName": "pageSize",
+            "type": "integer",
+            "nullable": false,
+            "required": true
+          }
+        ],
+        "plan": {
+          "backend": "variants",
+          "activationControls": [],
+          "conditions": [],
+          "statements": [
+            {
+              "activationMask": 0,
+              "sql": "select id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, created_at_ms, author_actor, author_client\n  from room_messages\n  where room_messages.page_key = :pageKey\n    and(room_messages.created_at_ms < :beforeMs or(room_messages.created_at_ms = :beforeMs and room_messages.id < :beforeId))\n  order by created_at_ms desc, id desc\n  limit case when :pageSize between 1 and 10000 then :pageSize else 10000 end",
+              "positionalSql": "select id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, created_at_ms, author_actor, author_client from room_messages where room_messages.page_key = ?1 and(room_messages.created_at_ms < ?2 or(room_messages.created_at_ms = ?2 and room_messages.id < ?3)) order by created_at_ms desc, id desc limit case when ?4 between 1 and 10000 then ?4 else 10000 end",
+              "relations": [
+                {
+                  "table": "room_messages",
+                  "start": 131,
+                  "end": 144
+                }
+              ],
+              "binds": [
+                {
+                  "kind": "value",
+                  "name": "pageKey",
+                  "type": "string",
+                  "input": "pageKey"
+                },
+                {
+                  "kind": "value",
+                  "name": "beforeMs",
+                  "type": "integer",
+                  "input": "beforeMs"
+                },
+                {
+                  "kind": "value",
+                  "name": "beforeId",
+                  "type": "string",
+                  "input": "beforeId"
+                },
+                {
+                  "kind": "value",
+                  "name": "pageSize",
+                  "type": "integer",
+                  "input": "pageSize"
                 }
               ]
             }

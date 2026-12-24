@@ -31,7 +31,6 @@
 import { transcribeAFile } from "@/components/transcription/transcribe-a-file";
 import { toggleVoiceListening } from "@/components/voice/listening-toggle";
 import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
-import { logTodayInCurrentSession } from "@/hooks/use-sessions-shortcut";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
 import { ACTION_VIEW } from "@/lib/action-views";
 import { contributedActionHandlers } from "@/lib/contributions/actions";
@@ -65,7 +64,6 @@ import { primaryViewStore } from "@/lib/stores/primary-view";
 import type { RoomSelection } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
-import { sessionsListStore } from "@/lib/stores/sessions-list";
 import { timelineStore } from "@/lib/stores/timeline";
 
 /** The open-chat context an open-chat action operates on. */
@@ -163,24 +161,6 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   "notes-switch-vault": () => {
     primaryViewStore.getState().setView("notes");
     notesVaultsStore.getState().requestSwitcherOpen();
-  },
-
-  // --- Sessions verbs (Phase 7, FR-251) --- registry-gated on the sessions
-  // capability in Rust, the notes rule again. Each lands on the board; the
-  // board's own controls carry the verb from there — the palette routes, it
-  // does not re-implement.
-  "sessions-view": () => {
-    primaryViewStore.getState().setView("sessions");
-  },
-  "sessions-new": () => {
-    primaryViewStore.getState().setView("sessions");
-    sessionsListStore.getState().requestCreateOpen();
-  },
-  "sessions-log-today": async () => {
-    // Routes through the SAME function ⌘⌥L uses (UX-DR42's one-verb rule);
-    // the board opens first so a refusal has a surface to explain itself on.
-    primaryViewStore.getState().setView("sessions");
-    await logTodayInCurrentSession();
   },
 
   // --- Voice (Epic 68, AD-218) --- listening for the wake phrase: the same

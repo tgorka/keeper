@@ -104,6 +104,10 @@ pub struct JobVm {
     pub waiting: Option<String>,
     /// [`CANCEL_REQUESTED`] while a claimed job's cancel waits for its attempt.
     pub cancel: Option<String>,
+    /// The worker's current progress step, trimmed; absent when unset or blank (C5-REQ-05).
+    pub note: Option<String>,
+    /// Whether this device's person may cancel the job now (C5-REQ-05).
+    pub can_cancel: bool,
 }
 
 /// A client of the domain's directory.
@@ -217,7 +221,13 @@ pub fn waiting(job: &Job) -> Option<String> {
 
 /// One job's row as a person reads it.
 #[must_use]
-pub fn job_vm(job: &Job, claim: Option<&JobClaim>, directory: &Directory) -> JobVm {
+pub fn job_vm(
+    job: &Job,
+    claim: Option<&JobClaim>,
+    directory: &Directory,
+    viewer_actor: &str,
+    cancel_pending: bool,
+) -> JobVm {
     let result = match (&job.result_blob, &job.result) {
         (Some(blob), _) => Some(ResultRefVm {
             blob_id: Some(blob.blob_id.clone()),
@@ -231,6 +241,16 @@ pub fn job_vm(job: &Job, claim: Option<&JobClaim>, directory: &Directory) -> Job
     };
     let cancel = (job.state == JobState::Claimed && job.cancel_requested_at_ms.is_some())
         .then(|| CANCEL_REQUESTED.to_owned());
+    let note = job
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    let can_cancel = !job.state.is_terminal()
+        && job.cancel_requested_at_ms.is_none()
+        && !cancel_pending
+        && job.submitter_actor == viewer_actor;
     JobVm {
         id: job.id.clone(),
         kind: job.kind.clone(),
@@ -255,6 +275,8 @@ pub fn job_vm(job: &Job, claim: Option<&JobClaim>, directory: &Directory) -> Job
         }),
         waiting: waiting(job),
         cancel,
+        note,
+        can_cancel,
     }
 }
 

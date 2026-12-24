@@ -181,12 +181,52 @@ pub struct Jobs {
 
 /// The locks of one queue, whichever handles of this process have it open
 /// ([`locks_of`]).
-#[derive(Default)]
 struct Locks {
     /// Held around each read and write of the file, never while something is sent.
     file: Mutex<()>,
     /// Held while the queue is sent, so that no command goes out twice at a time.
     sending: Mutex<()>,
+    /// Bumped whenever the queue's commands change, so subscribers wake without polling.
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for Locks {
+    fn default() -> Self {
+        Self {
+            file: Mutex::default(),
+            sending: Mutex::default(),
+            changed: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+impl Locks {
+    fn bump(&self) {
+        self.changed.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+}
+
+/// A subscription to local queue command mutations for one domain.
+///
+/// Keeps the process-wide queue entry alive so a subscriber that drops its
+/// [`Jobs`] handle between reads continues receiving wakeups when another
+/// handle writes to the same queue file.
+pub struct QueueWatch {
+    _locks: Arc<Locks>,
+    rx: tokio::sync::watch::Receiver<u64>,
+    baseline: u64,
+}
+
+impl QueueWatch {
+    fn new(locks: Arc<Locks>) -> Self {
+        let mut rx = locks.changed.subscribe();
+        let baseline = *rx.borrow_and_update();
+        Self {
+            _locks: locks,
+            rx,
+            baseline,
+        }
+    }
 }
 
 /// The locks of the queue in `file`: several handles have a domain open at a
@@ -219,6 +259,12 @@ impl Jobs {
     #[must_use]
     pub fn domain(&self) -> &str {
         &self.source.database
+    }
+
+    /// Every command change written to this domain's local queue from now on.
+    #[must_use]
+    pub fn queue_watch(&self) -> QueueWatch {
+        QueueWatch::new(Arc::clone(&self.locks))
     }
 
     /// The units a replica of `domain` holds for its jobs at `now_ms`: the
@@ -316,7 +362,15 @@ impl Jobs {
             as_of_ms,
             jobs: listed
                 .into_iter()
-                .map(|job| vm::job_vm(job, claims.get(&job.id), &directory))
+                .map(|job| {
+                    vm::job_vm(
+                        job,
+                        claims.get(&job.id),
+                        &directory,
+                        &self.source.actor,
+                        cancel_pending(kept, job),
+                    )
+                })
                 .collect(),
             pending,
         })
@@ -327,11 +381,18 @@ impl Jobs {
         let (jobs, claims) = self.rows()?;
         let job = jobs.get(job_id).ok_or(JobsError::UnknownJob)?;
         let directory = self.directory()?;
+        let kept = self.kept().unwrap_or_default();
         fn to_value<T: serde::Serialize>(value: Option<&T>) -> Option<Value> {
             value.and_then(|value| serde_json::to_value(value).ok())
         }
         Ok(JobDetail {
-            job: vm::job_vm(job, claims.get(job_id), &directory),
+            job: vm::job_vm(
+                job,
+                claims.get(job_id),
+                &directory,
+                &self.source.actor,
+                cancel_pending(&kept, job),
+            ),
             input: job.input.clone(),
             input_blob: to_value(job.input_blob.as_ref()),
             plan_blob: to_value(job.plan_blob.as_ref()),
@@ -432,6 +493,7 @@ impl Jobs {
         let mut kept = self.kept()?;
         kept.commands.push(entry.clone());
         self.queue.save(&kept)?;
+        self.locks.bump();
         Ok(entry)
     }
 
@@ -474,6 +536,7 @@ impl Jobs {
             });
             if kept.commands.len() != before {
                 self.queue.save(&kept)?;
+                self.locks.bump();
             }
             kept.commands.retain(Entry::is_pending);
             kept.commands
@@ -523,6 +586,7 @@ impl Jobs {
                 if let Some(held) = held.find(|held| held.request_id == entry.request_id) {
                     *held = entry;
                     self.queue.save(&kept)?;
+                    self.locks.bump();
                 }
             }
             if stop {
@@ -706,6 +770,19 @@ pub fn replica_moved(before: &ReplicaState, after: &ReplicaState) -> bool {
     before.rows != after.rows || before.link != after.link || before.outbox != after.outbox
 }
 
+/// Whether a non-refused `jobs.cancel` for `job` is already waiting in the local queue.
+fn cancel_pending(kept: &Kept, job: &Job) -> bool {
+    kept.commands.iter().any(|entry| {
+        entry.descriptor == Descriptor::Cancel
+            && entry.job_id == job.id
+            && match entry.state {
+                EntryState::Queued | EntryState::Sent => true,
+                EntryState::Accepted => !entry.reflected_by(Some(job)),
+                EntryState::Refused => false,
+            }
+    })
+}
+
 /// Forward replica changes since `seen` to `tx` until either the replica's
 /// watch channel or `tx` closes.
 ///
@@ -738,6 +815,64 @@ pub async fn forward_changes(
                 let now = *changes.borrow_and_update();
                 if replica_moved(&seen, &now) {
                     seen = now;
+                    if matches!(
+                        tx.try_send(()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Forward either replica changes since `seen` or local queue changes since
+/// `queue` was created to `tx` until the replica's watch channel or `tx` closes.
+pub async fn forward_changes_with_queue(
+    mut seen: ReplicaState,
+    mut changes: tokio::sync::watch::Receiver<ReplicaState>,
+    mut queue: QueueWatch,
+    tx: tokio::sync::mpsc::Sender<()>,
+) {
+    let current = *changes.borrow_and_update();
+    let current_queue = *queue.rx.borrow_and_update();
+    if replica_moved(&seen, &current) || current_queue != queue.baseline {
+        seen = current;
+        queue.baseline = current_queue;
+        if matches!(
+            tx.try_send(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+        ) {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = tx.closed() => break,
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let now = *changes.borrow_and_update();
+                if replica_moved(&seen, &now) {
+                    seen = now;
+                    if matches!(
+                        tx.try_send(()),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(()))
+                    ) {
+                        break;
+                    }
+                }
+            }
+            changed = queue.rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let now_queue = *queue.rx.borrow_and_update();
+                if now_queue != queue.baseline {
+                    queue.baseline = now_queue;
                     if matches!(
                         tx.try_send(()),
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(()))

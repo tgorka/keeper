@@ -128,6 +128,38 @@ pub(crate) fn exit(frame: &Value) -> Result<Value, CompanionError> {
     }
 }
 
+/// Whether `frame` is a `Chunk` of request `id`.
+pub(crate) fn chunks(frame: &Value, id: &str) -> bool {
+    frame.get("_tag").and_then(Value::as_str) == Some("Chunk")
+        && frame.get("requestId").and_then(Value::as_str) == Some(id)
+}
+
+/// Inspect a `Failure` `Exit` frame for a T3 `PeerLinkThreadReadError` reason
+/// (or `PeerLinkError` reason), returning `(reason, message)` when present.
+pub(crate) fn peer_link_error(frame: &Value) -> Option<(&str, &str)> {
+    let exit = frame.get("exit")?;
+    if exit.get("_tag").and_then(Value::as_str) != Some("Failure") {
+        return None;
+    }
+    let causes: Vec<&Value> = match exit.get("cause") {
+        Some(Value::Array(causes)) => causes.iter().collect(),
+        Some(cause) => vec![cause],
+        None => Vec::new(),
+    };
+    for cause in causes {
+        if cause.get("_tag").and_then(Value::as_str) == Some("Fail") {
+            let error = cause.get("error")?;
+            let reason = error.get("reason").and_then(Value::as_str)?;
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Some((reason, message));
+        }
+    }
+    None
+}
+
 /// Whether `frame` is the `Exit` of request `id`.
 pub(crate) fn exits(frame: &Value, id: &str) -> bool {
     frame.get("_tag").and_then(Value::as_str) == Some("Exit")
@@ -158,6 +190,59 @@ impl Socket {
         let (frame, size) = self.inc.recv().await?;
         self.waiting.fetch_sub(size, Ordering::AcqRel);
         Some(frame)
+    }
+
+    /// Check whether a linked environment's thread can be reached through this
+    /// local loopback T3 server (`peerLinks.subscribeThread`): succeeds on the
+    /// first `Chunk`, or maps T3's `PeerLinkThreadReadError` to `LinkNotPaired`
+    /// / `PeerUnreachable` / `ThreadNotFound`.
+    pub async fn probe_linked_thread(
+        &mut self,
+        environment_id: &str,
+        thread_id: &str,
+        limit: Duration,
+    ) -> Result<(), CompanionError> {
+        let result = bounded(limit, async {
+            let id = self.request(
+                "peerLinks.subscribeThread",
+                json!({
+                    "environmentId": environment_id,
+                    "threadId": thread_id,
+                }),
+            )?;
+            loop {
+                let frame = self.next().await.ok_or(CompanionError::PeerUnreachable)?;
+                if chunks(&frame, &id) {
+                    return Ok(());
+                }
+                if exits(&frame, &id) {
+                    if let Some((reason, message)) = peer_link_error(&frame) {
+                        return Err(match reason {
+                            "unknown_link" | "expired" | "disabled" | "rejected" => {
+                                CompanionError::LinkNotPaired
+                            }
+                            "unreachable" => CompanionError::PeerUnreachable,
+                            "thread_not_found" => CompanionError::ThreadNotFound,
+                            "incompatible" => CompanionError::Refused(Refusal::new(message)),
+                            _ => CompanionError::PeerUnreachable,
+                        });
+                    }
+                    // A clean empty exit or unknown failure without a peer-link error.
+                    return match exit(&frame) {
+                        Ok(_) => Ok(()),
+                        Err(CompanionError::Refused(refusal)) => {
+                            Err(CompanionError::Refused(refusal))
+                        }
+                        Err(_) => Err(CompanionError::PeerUnreachable),
+                    };
+                }
+            }
+        })
+        .await;
+        match result {
+            Err(CompanionError::Unreachable) => Err(CompanionError::PeerUnreachable),
+            other => other,
+        }
     }
 
     /// One call: its `Exit`'s value. Frames of other requests are passed by,

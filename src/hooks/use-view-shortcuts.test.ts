@@ -1,7 +1,13 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import {
+  COMPANION_PLACE_ID,
+  requestedPlaceStore,
+  resetRequestedPlaceForTest,
+} from "@/lib/places/requested-place";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 
 function press(
   key: string,
@@ -24,6 +30,8 @@ function press(
 }
 
 beforeEach(() => {
+  resetRequestedPlaceForTest();
+  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
   primaryViewStore.setState({ view: "bridges" });
 });
 
@@ -82,5 +90,19 @@ describe("useViewShortcuts", () => {
     const event = press("5", { meta: true });
     expect(primaryViewStore.getState().view).toBe("bridges");
     expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("redirects legacy ⌘7 / Ctrl+7 to the Companion place on the river (C2-REQ-16)", () => {
+    renderHook(() => useViewShortcuts());
+    const event = press("7", { meta: true });
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
+    expect(event.defaultPrevented).toBe(true);
+
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: "bridges" });
+    press("7", { ctrl: true });
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
   });
 });

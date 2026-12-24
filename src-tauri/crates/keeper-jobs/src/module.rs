@@ -363,6 +363,8 @@ mod tests {
             }),
             waiting: full.then(|| "waits for a server worker".to_owned()),
             cancel: full.then(|| "Cancel requested".to_owned()),
+            note: full.then(|| "Step 2: checking links".to_owned()),
+            can_cancel: !full,
         }
     }
 

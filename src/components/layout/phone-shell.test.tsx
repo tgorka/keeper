@@ -7,9 +7,6 @@ import type {
   BridgeNetworkVm,
   InboxBatch,
   InboxRoomVm,
-  SessionDetailVm,
-  SessionRootVm,
-  SessionRowVm,
 } from "@/lib/ipc/client";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { accountStatusStore } from "@/lib/stores/account-status";
@@ -45,10 +42,6 @@ const bridgeDiscover = vi.fn(
   async (): Promise<BridgeDiscoveryVm> => ({ homeserver: "example.org", networks: [] }),
 );
 const bbctlAvailability = vi.fn();
-// The Sessions surface (98.2): the zone, its sessions and one session's board.
-const sessionsRoots = vi.fn(async (): Promise<SessionRootVm[]> => []);
-const sessionsList = vi.fn(async (): Promise<SessionRowVm[]> => []);
-const sessionsDetail = vi.fn(async (): Promise<SessionDetailVm | null> => null);
 /** A read that never answers, for the voice surfaces (AD-179: unanswered renders nothing). */
 const pending = new Promise<never>(() => {});
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
@@ -108,11 +101,6 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     // Unanswered (the mock never resolves), so no voice affordance renders (AD-179).
     voiceAvailability: vi.fn(() => pending),
     voiceWakeGet: vi.fn(() => pending),
-    // The Sessions surface (98.2), reached by the drawer enumeration below.
-    sessionsRoots: () => sessionsRoots(),
-    sessionsList: () => sessionsList(),
-    sessionsDetail: () => sessionsDetail(),
-    listenSessionsChanged: vi.fn(async () => () => {}),
   };
 });
 
@@ -151,8 +139,6 @@ import {
 import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { isChatWindowView, phoneRoutesView } from "@/lib/phone-surfaces";
 import { homeStore } from "@/lib/stores/home";
-import { resetSessionsListStoreForTest } from "@/lib/stores/sessions-list";
-import { resetSessionsRootsStoreForTest } from "@/lib/stores/sessions-roots";
 import { homeVm } from "@/test/home-vm";
 
 const account: AccountVm = {
@@ -1222,7 +1208,6 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     shareOut: false,
     recording: false,
     notes: false,
-    sessions: false,
     overlayTitleBar: false,
     transcription: false,
   };
@@ -1466,7 +1451,7 @@ describe("PhoneShell keyboard inset (Story 13.5)", () => {
 describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
   /** The tier a phone hydrates to once its folder links (Epic 66) and that folder has a
    *  sessions zone (98.2): only what the OS refuses is off. */
-  const PHONE_WITH_FOLDER = { ...DEFAULT_CAPABILITIES, sessions: true };
+  const PHONE_WITH_FOLDER = { ...DEFAULT_CAPABILITIES, notes: true };
 
   const draft: ApprovalDraftVm = {
     accountId: account.accountId,
@@ -1720,20 +1705,12 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
   });
 
   it("is the root where Chats is hidden: every surface goes back to Home, and names it", async () => {
-    capabilitiesStore.getState().applySnapshot({ ...PHONE, notes: true, sessions: true });
+    capabilitiesStore.getState().applySnapshot({ ...PHONE, notes: true });
     hideChats();
     render(<Phone />);
     expect(primaryViewStore.getState().view).toBe("home");
     expect(screen.queryByLabelText("Loading conversations")).toBeNull();
-    for (const view of [
-      "settings",
-      "approval",
-      "bridges",
-      "sync",
-      "files",
-      "notes",
-      "sessions",
-    ] as const) {
+    for (const view of ["settings", "approval", "bridges", "sync", "files", "notes"] as const) {
       act(() => primaryViewStore.getState().setView(view));
       // Level 0, beneath the surface, is Home too.
       expect(within(stackLevel(0)).getByLabelText("Home"), view).toBeInTheDocument();
@@ -1788,109 +1765,11 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
   });
 });
 
-describe("PhoneShell sessions board (98.2 #5, UX-DR145)", () => {
-  const PHONE_WITH_ZONE = { ...DEFAULT_CAPABILITIES, sessions: true };
-  const SESSION_ROOM = "!session-room:example.org";
-
-  const root: SessionRootVm = {
-    id: "p1",
-    name: "tgdrive",
-    subfolder: "60-sessions",
-    root: "/var/mobile/sync/p1/60-sessions",
-    indexed: true,
-    activeCount: 1,
-    unreadCount: 0,
-  };
-  const row: SessionRowVm = {
-    id: "01J8SESSIONAAAAAAAAAAAAAAA",
-    path: "active/2026-10-12-budget",
-    title: "Budget review",
-    status: "active",
-    archivedYear: null,
-    workspaceMs: null,
-    recordMs: null,
-    lastLogDate: "",
-    lastLogLine: "",
-    snippet: "",
-    tags: [],
-    pinned: false,
-    unread: false,
-    origin: "local",
-    headRev: "rev",
-    conflict: false,
-    lineage: false,
-  };
-  function detail(room: string | null): SessionDetailVm {
-    return {
-      id: row.id,
-      path: row.path,
-      title: row.title,
-      status: "active",
-      archivedYear: null,
-      pinned: false,
-      tags: [],
-      properties: [],
-      continues: [],
-      continuedBy: [],
-      summary: "",
-      log: [],
-      shape: "flat",
-      tasks: [
-        {
-          id: "path:cards/approve-the-budget.md",
-          relPath: "cards/approve-the-budget.md",
-          title: "Approve the budget line",
-          status: "todo",
-          order: 1,
-          orderIsOwn: true,
-          tags: ["task"],
-          unstableIdentity: true,
-          agent: {
-            run: { value: "blocked", readable: true },
-            assignee: { value: "tola-grey", readable: true },
-            host: null,
-            requestedBy: null,
-            schedule: null,
-            lastRun: null,
-            workflow: null,
-            scheduledBy: null,
-            integrity: null,
-            runningOn: null,
-            waiting: null,
-          },
-        },
-      ],
-      room,
-    };
-  }
-
-  beforeEach(() => {
-    resetSessionsRootsStoreForTest();
-    resetSessionsListStoreForTest();
-    sessionsRoots.mockResolvedValue([root]);
-    sessionsList.mockResolvedValue([row]);
-  });
-
-  it("a session that names an agent's old room offers no way into it (108.2)", async () => {
-    sessionsDetail.mockResolvedValue(detail(SESSION_ROOM));
-    capabilitiesStore.getState().applySnapshot(PHONE_WITH_ZONE);
-    render(<Phone />);
-    act(() => {
-      primaryViewStore.getState().setView("sessions");
-    });
-    fireEvent.click(await screen.findByRole("button", { name: new RegExp(row.title) }));
-
-    expect(await screen.findByText("Approve the budget line")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /session's room/i })).toBeNull();
-    expect(roomsStore.getState().selected).toBeNull();
-  });
-});
-
 // ── The Android tablet (Epic 98, story 98.3 #5, UX-DR146) ─────────────────────
 describe("PhoneShell on an Android tablet", () => {
   // Android's answer: every `cfg!(desktop)` flag false, the folder flags on;
   // whether the device is a tablet is Rust's fact (`PlatformVm.tablet`).
-  const ANDROID = { ...DEFAULT_CAPABILITIES, notes: true, sessions: true };
+  const ANDROID = { ...DEFAULT_CAPABILITIES, notes: true };
   const onDevice = (tablet: boolean) => {
     capabilitiesStore.getState().applySnapshot(ANDROID);
     platformStore.getState().applySnapshot({ urlForm: "localhost", tablet, disclosure: null });

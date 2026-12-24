@@ -18,6 +18,7 @@ export const PLACE_ORDER = [
   "inbox",
   "messages",
   "companion",
+  "pinned-companion",
   "people",
   "settings",
   "notifications",
@@ -65,6 +66,10 @@ export interface NodeCreate {
   why: string | null;
   /** What it asks before it makes one; that has the stone to itself. `null` while nothing is asked. */
   asks: Pick<PlaceFace, "lead" | "fields" | "choices" | "acts" | "cancel"> | null;
+  /** Drives this module's nodes offer for bar command completion (`module::action::<drive>`). */
+  drives?: readonly string[];
+  /** Open the prepared form for a bar command, optionally pre-selecting `drive`. */
+  open?(drive?: string | null): string | null;
 }
 
 /** By module. */

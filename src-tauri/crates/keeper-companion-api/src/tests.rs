@@ -19,6 +19,9 @@ fn every_operation_has_its_effect() {
         (DISCONNECT, Effect::Decide),
         (KEEP, Effect::Decide),
         (SAVE, Effect::Decide),
+        (TRANSCRIPT, Effect::Secret),
+        (SEND, Effect::Decide),
+        (STOP, Effect::Decide),
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
@@ -42,11 +45,15 @@ fn every_operation_has_its_effect() {
     assert_eq!(ids.len(), OPERATIONS.len(), "no id twice");
 }
 
-/// E01-REQ-02: the detached Atlas reaches the five CO/AD-4 marks "yes", never
-/// the window's address or the credential and consent operations.
+/// E01-REQ-02, C2-REQ-09: the detached Atlas reaches the per-conversation
+/// operations CO/AD-4 and CV/AD-3 allow, never the window's address or the
+/// credential and consent operations.
 #[test]
 fn the_atlas_list_is_the_five_marked_operations() {
-    assert_eq!(DETACHED_ATLAS, &[STATUS, THREADS, NEXT, ORGANIZE, SAVE]);
+    assert_eq!(
+        DETACHED_ATLAS,
+        &[STATUS, THREADS, NEXT, ORGANIZE, SAVE, TRANSCRIPT, SEND, STOP]
+    );
     for id in [WINDOW, WINDOW_SIGN_IN, SETTINGS, CONNECT, DISCONNECT, KEEP] {
         assert!(!DETACHED_ATLAS.contains(&id), "{id}");
     }
@@ -154,4 +161,16 @@ fn a_windows_answers_print_nothing() {
     for printed in [format!("{place:?}"), format!("{sign_in:?}")] {
         assert!(!printed.contains("SENTINEL"), "{printed}");
     }
+    let send = SendInput {
+        thread_id: "t1".to_owned(),
+        text: "SENTINEL-MESSAGE-BODY".to_owned(),
+        command_id: "cmd-1".to_owned(),
+        message_id: None,
+    };
+    let send_printed = format!("{send:?}");
+    assert!(
+        !send_printed.contains("SENTINEL-MESSAGE-BODY"),
+        "{send_printed}"
+    );
+    assert!(send_printed.contains("cmd-1"), "{send_printed}");
 }

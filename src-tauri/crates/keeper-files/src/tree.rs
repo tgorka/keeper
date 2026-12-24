@@ -88,6 +88,14 @@ const ENTRY_FIELDS: [&str; 17] = [
 #[derive(Default)]
 pub(crate) struct Folders(HashMap<String, FolderPlace>);
 
+impl Folders {
+    /// The drive and the path of the folder `id`, where it was read already.
+    pub(crate) fn of(&self, id: &str) -> Option<(String, String)> {
+        let place = self.0.get(id)?;
+        Some((place.drive.clone(), place.path.to_str()?.to_owned()))
+    }
+}
+
 #[derive(Clone)]
 struct FolderPlace {
     drive: String,

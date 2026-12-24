@@ -31,9 +31,10 @@ import { RIVER_MENU } from "./pressed";
 import RiverView from "./river-view";
 import { SPIKE } from "./spike-later";
 import { useAmbience } from "./use-ambience";
+import { MOVING_WATER } from "./water-later";
 
-// Both come later (`spike-later.test.tsx`, `pressed.test.tsx`): here they are there with the map.
-beforeAll(() => Promise.all([SPIKE.load(), RIVER_MENU.load()]));
+// They come later (`spike-later.test.tsx`, `pressed.test.tsx`): here they are there with the map.
+beforeAll(() => Promise.all([SPIKE.load(), MOVING_WATER.load(), RIVER_MENU.load()]));
 
 function rig(): RiverTransport {
   const transport = riverTransport();

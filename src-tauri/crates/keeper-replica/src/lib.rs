@@ -85,6 +85,9 @@ pub mod journal;
 #[cfg(test)]
 mod parity_tests;
 
+#[cfg(test)]
+mod rooms_live_tests;
+
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }

@@ -59,6 +59,7 @@ mod failure_notice;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
+mod window_launch;
 // The `keeper-file://` asset scheme (Story 45.7): it serves files out of a
 // `keeper-files` drive's folder (119.4), on every target.
 mod file_protocol;
@@ -127,9 +128,9 @@ mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
 // reason `note_protocol` is: it serves the recordings a desktop records into,
 // embedded in notes a desktop syncs.
+mod promote_ipc;
 #[cfg(desktop)]
 mod recording_protocol;
-mod sessions_ipc;
 mod sessions_root;
 mod settings_publish_ipc;
 // Share out (Story 66.3, AD-200): the phone's reveal. The containment half
@@ -270,6 +271,7 @@ mod journey_window;
 mod companion_ipc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
+mod pinned_companion;
 // The messenger beside the companion (D-53): its window, a room's threads, a
 // group's people, a person's rooms and a session's links, on every target; the
 // window's own command answers that there is none where there cannot be.
@@ -296,7 +298,7 @@ mod keeper_windows;
 // The window itself: this program in a process of its own, which `main` asks
 // about before anything of keeper's or Tauri's exists.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub mod companion_process;
+pub use keeper_companion_host::companion_process;
 // Which window may invoke which of keeper's commands (journey E02 S4): one
 // check in front of the one handler registration.
 mod window_gate;
@@ -620,7 +622,9 @@ pub fn run_with(mode: Mode) {
             {
                 deep_link.handle_cli_arguments(argv.iter());
             }
-            tray::show_main_window(app);
+            if !pinned_companion::has_pinned_link(argv.iter().map(String::as_str)) {
+                tray::show_main_window(app);
+            }
         })),
         Err(error) => {
             tracing::warn!(%error, "desktop: no usable session-bus address; a second launch starts a second keeper");
@@ -781,7 +785,10 @@ pub fn run_with(mode: Mode) {
             // The files success edge: pins and release under each drive's
             // mode, inside keeper-files (119.1).
             #[cfg(desktop)]
-            files_ipc::spawn_round_driver();
+            files_ipc::spawn_round_driver({
+                let app = app.handle().clone();
+                move || files_ipc::held_differ(&app)
+            });
             // Write-back: a pinned folder is real files; what a person saves,
             // moves or deletes there reaches the drive (119.2).
             #[cfg(desktop)]
@@ -978,6 +985,11 @@ pub fn run_with(mode: Mode) {
             #[cfg(target_os = "linux")]
             desktop_facts::adapt_main_window(app.handle());
 
+            // Start full screen on desktops unless `ui.start_fullscreen` is off
+            // (epic-open-and-read, story 1.3, C1-REQ-08).
+            #[cfg(desktop)]
+            window_launch::apply_start_fullscreen(app.handle());
+
             // Register the OS-global summon/hide hotkey (Story 9.4): the persisted-or-
             // default accelerator, whose press handler toggles the main window on focus
             // and emits `keeper://global-hotkey-activated`. Best-effort — a registration
@@ -1012,6 +1024,13 @@ pub fn run_with(mode: Mode) {
             // the window. Best-effort like the three above.
             #[cfg(desktop)]
             hotkey::install_voice(app.handle());
+
+            // Register the optional OS-global pinned-conversation hotkey
+            // (Story 2.3, C2-REQ-07): independent binding under `hotkey.pinned`,
+            // unset by default, skipped on Wayland where compositor bindings
+            // invoke `keeper keeper://companion/pinned` instead.
+            #[cfg(desktop)]
+            hotkey::install_pinned(app.handle());
 
             // Create the voice pill hidden (Story 64.4, AD-185), on the same
             // gate the voice hotkey reads: a port that answers `unsupported`
@@ -1323,6 +1342,15 @@ pub fn run_with(mode: Mode) {
                 // target, `UNSUPPORTED` where keeper hosts no companion; it
                 // answers a `bool`, never an address.
                 companion_ipc::companion_open,
+                // Story 2.3: pinned companion conversation and its global shortcut.
+                pinned_companion::companion_pinned_get,
+                pinned_companion::companion_pinned_set,
+                pinned_companion::companion_pinned_link_set,
+                pinned_companion::companion_pinned_clear,
+                pinned_companion::companion_open_pinned,
+                pinned_companion::pinned_hotkey_get,
+                pinned_companion::pinned_hotkey_set,
+                pinned_companion::pinned_hotkey_clear,
                 // D-53: the messenger beside the companion.
                 addresses_ipc::rooms_at,
                 addresses_ipc::room_uris,
@@ -1773,12 +1801,19 @@ pub fn run_with(mode: Mode) {
                 ipc::ios_sync_disclosure_shown_set,
                 ipc::first_run_setup_skipped_get,
                 ipc::first_run_setup_skipped_set,
+                window_launch::ui_start_view_get,
+                window_launch::ui_start_view_set,
+                window_launch::ui_start_fullscreen_get,
+                window_launch::ui_start_fullscreen_set,
+                window_launch::ui_open_files_in_window_get,
+                window_launch::ui_open_files_in_window_set,
+                window_launch::window_fullscreen_get,
+                window_launch::window_fullscreen_set,
+                window_launch::window_unsaved_files_set,
                 ipc::launch_at_login_get,
                 ipc::launch_at_login_set,
                 ipc::menu_bar_presence_get,
                 ipc::menu_bar_presence_set,
-                ipc::sessions_spaces_folded_get,
-                ipc::sessions_spaces_folded_set,
                 ipc::debug_mode_get,
                 ipc::debug_mode_set,
                 ipc::auto_update_get,
@@ -1843,54 +1878,11 @@ pub fn run_with(mode: Mode) {
                 // `WriteScope::route` decides read and write.
                 files_entry_ipc::sync_read_frontmatter,
                 files_entry_ipc::sync_write_frontmatter,
-                sessions_ipc::sessions_roots,
-                sessions_ipc::sessions_list,
-                sessions_ipc::sessions_rescan,
-                sessions_ipc::sessions_detail,
-                sessions_ipc::sessions_tree,
-                sessions_ipc::sessions_refs,
-                sessions_ipc::sessions_patterns,
-                sessions_ipc::sessions_create,
-                sessions_ipc::sessions_log_today,
-                sessions_ipc::sessions_migrate_preview,
-                sessions_ipc::sessions_migrate,
-                sessions_ipc::sessions_record_migrate,
-                sessions_ipc::sessions_set_pinned,
-                sessions_ipc::sessions_archive,
-                sessions_ipc::sessions_promote_panel,
-                sessions_ipc::sessions_promote,
-                sessions_ipc::sessions_promote_to,
-                sessions_ipc::sessions_knowledge_read,
-                sessions_ipc::sessions_knowledge_review,
-                sessions_ipc::sessions_delete,
-                sessions_ipc::sessions_unarchive,
-                sessions_ipc::sessions_spaces,
-                sessions_ipc::sessions_space_files,
-                sessions_ipc::sessions_space_save,
-                // The repair beside `save`, not beside the reads: it IS a save (Story
-                // 53.4), delegating to the one above it.
-                sessions_ipc::sessions_space_narrow,
-                sessions_ipc::sessions_space_delete,
-                sessions_ipc::sessions_spaces_restore,
-                sessions_ipc::sessions_template_install,
-                sessions_ipc::sessions_template_entries,
-                sessions_ipc::sessions_template_rename,
-                sessions_ipc::sessions_template_file_new,
-                sessions_ipc::sessions_template_dir_new,
-                sessions_ipc::sessions_template_rename_entry,
-                sessions_ipc::sessions_template_delete_entry,
-                sessions_ipc::sessions_file_new,
-                sessions_ipc::sessions_dir_new,
-                sessions_ipc::sessions_file_new_kind,
-                sessions_ipc::sessions_file_delete,
-                sessions_ipc::sessions_file_rename,
-                sessions_ipc::sessions_file_path,
-                sessions_ipc::sessions_task_move,
-                sessions_ipc::sessions_task_allow_schedule,
-                sessions_ipc::sessions_ref_candidates,
-                sessions_ipc::sessions_ref_add,
-                sessions_ipc::sessions_search,
-                sessions_ipc::sessions_search_cancel,
+                promote_ipc::sessions_promote_panel,
+                promote_ipc::sessions_promote,
+                promote_ipc::sessions_promote_to,
+                promote_ipc::sessions_knowledge_read,
+                promote_ipc::sessions_knowledge_review,
                 notes_ipc::notes_vaults,
                 notes_ipc::notes_vault_active,
                 notes_ipc::notes_vault_set_active,
@@ -2064,6 +2056,7 @@ pub fn run_with(mode: Mode) {
         if window.label() == "main" {
             match event {
                 WindowEvent::Destroyed => {
+                    window_launch::clear_unsaved_files();
                     let _ = window
                         .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                         .study_stop();
@@ -2179,39 +2172,41 @@ pub fn run_with(mode: Mode) {
             }
             let state = app_handle.state::<ipc::AppState>();
             #[cfg(desktop)]
-            if ipc::recording_snapshot(&state).state.is_live() {
-                if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
-                    api.prevent_exit();
-                    if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
-                        // A confirm sheet is already up — never stack a second.
+            {
+                let recording_live = ipc::recording_snapshot(&state).state.is_live();
+                if let Some(message) = window_launch::quit_confirm_message(recording_live) {
+                    if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
+                        api.prevent_exit();
+                        if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
+                            // A confirm sheet is already up — never stack a second.
+                            return;
+                        }
+                        // The confirm attaches to the main window as a sheet — raise
+                        // the window first so a quit from the tray (window hidden)
+                        // shows a visible dialog, never an invisible stuck quit.
+                        tray::show_main_window(app_handle);
+                        let handle = app_handle.clone();
+                        app_handle
+                            .dialog()
+                            .message(message)
+                            .title("Quit keeper?")
+                            .buttons(MessageDialogButtons::OkCancel)
+                            .show(move |confirmed| {
+                                QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
+                                if confirmed {
+                                    QUIT_CONFIRMED.store(true, Ordering::Relaxed);
+                                    handle.exit(0);
+                                }
+                            });
                         return;
                     }
-                    // The confirm attaches to the main window as a sheet — raise
-                    // the window first so a quit from the tray (window hidden)
-                    // shows a visible dialog, never an invisible stuck quit.
-                    tray::show_main_window(app_handle);
-                    let handle = app_handle.clone();
-                    app_handle
-                        .dialog()
-                        .message(
-                            "Recording in progress — quit will stop and finalize \
-                                 the current segment",
-                        )
-                        .title("Quit keeper?")
-                        .buttons(MessageDialogButtons::OkCancel)
-                        .show(move |confirmed| {
-                            QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
-                            if confirmed {
-                                QUIT_CONFIRMED.store(true, Ordering::Relaxed);
-                                handle.exit(0);
-                            }
-                        });
-                    return;
+                    if recording_live {
+                        // Confirmed quit: graceful stop → await finalize under the
+                        // kill-timeout → abort the driver (sidecar force-killed via
+                        // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
+                        ipc::finalize_recording_for_quit(&state);
+                    }
                 }
-                // Confirmed quit: graceful stop → await finalize under the
-                // kill-timeout → abort the driver (sidecar force-killed via
-                // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
-                ipc::finalize_recording_for_quit(&state);
             }
             // The A2UI surfaces' rows still inside a coalescing window reach
             // the sync target's replica outbox, bounded; its run loop stops

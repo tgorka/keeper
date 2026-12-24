@@ -22,12 +22,10 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { HighlightedBody } from "@/components/search/search-result-list";
 import { InputGroup, InputGroupInput } from "@/components/ui/input-group";
 import { useNotesSearch } from "@/hooks/use-notes-search";
-import { useSessionsSearch } from "@/hooks/use-sessions-search";
 import { goToView } from "@/lib/go-to-view";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import type { SearchSource } from "@/lib/stores/search";
-import { useSessionsRootsStore } from "@/lib/stores/sessions-roots";
 import { cn } from "@/lib/utils";
 
 /** Testid prefix for one result row, suffixed with its flat index. */
@@ -73,7 +71,6 @@ export function DocumentSearchPanel({
 }: DocumentSearchPanelProps) {
   const [query, setQuery] = useState("");
   const vaultId = useNotesVaultsStore((s) => s.activeVaultId);
-  const rootId = useSessionsRootsStore((s) => s.activeRootId);
 
   // Clear on open, the `SearchPanel` rule: results are never held in a store and
   // must not survive a close. Switching *source* deliberately does not clear —
@@ -84,11 +81,7 @@ export function DocumentSearchPanel({
     }
   }, [active]);
 
-  // Only the selected source scans. Passing `null` for the other one is what
-  // keeps this to one walk: the hooks treat a null id as "nothing to search"
-  // and never call, so the inactive source costs a render, not a folder read.
   const notes = useNotesSearch(source === "notes" && active ? vaultId : null, query);
-  const sessions = useSessionsSearch(source === "sessions" && active ? rootId : null, query);
 
   const activateNote = useCallback(
     (noteId: string) => {
@@ -101,47 +94,21 @@ export function DocumentSearchPanel({
     [vaultId, onClose],
   );
 
-  const activateFile = useCallback(
-    (subpath: string) => {
-      if (rootId === null || !goToView("sessions")) {
-        return;
-      }
-      // `subpath` is profile-relative and composed in Rust (AD-65) — the same
-      // string every session file row opens with, so a hit and a row reach the
-      // one editor by the one path.
-      panelsStore
-        .getState()
-        .setActiveTarget({ kind: "file", profileId: rootId, relativePath: subpath });
-      onClose();
-    },
-    [rootId, onClose],
-  );
-
-  const rows = useMemo<Row[]>(() => {
-    if (source === "notes") {
-      return notes.hits.map((hit) => ({
+  const rows = useMemo<Row[]>(
+    () =>
+      notes.hits.map((hit) => ({
         key: `${hit.id}:${hit.line}`,
         heading: hit.title,
         line: hit.line,
         snippet: hit.snippet,
         open: () => activateNote(hit.id),
-      }));
-    }
-    return sessions.hits.map((hit) => ({
-      key: `${hit.subpath}:${hit.line}`,
-      // The session first because that is the question a flat pool makes hard:
-      // twelve sessions each hold an `about.md`, and the path alone answers
-      // "which file" while leaving "which session" unanswered.
-      heading: `${hit.sessionTitle} · ${hit.file}`,
-      line: hit.line,
-      snippet: hit.snippet,
-      open: () => activateFile(hit.subpath),
-    }));
-  }, [source, notes.hits, sessions.hits, activateNote, activateFile]);
+      })),
+    [notes.hits, activateNote],
+  );
 
-  const running = source === "notes" ? notes.running : sessions.running;
-  const error = source === "notes" ? notes.error : sessions.error;
-  const scopeId = source === "notes" ? vaultId : rootId;
+  const running = notes.running;
+  const error = notes.error;
+  const scopeId = vaultId;
 
   // Never an empty box (UX-DR44): each state says which one it is, and the
   // "nothing to search" case names the missing thing rather than showing an
@@ -150,9 +117,7 @@ export function DocumentSearchPanel({
   if (scopeId === null) {
     body = (
       <p className="p-3 text-muted-foreground text-sm">
-        {source === "notes"
-          ? "No vault is open — open one to search your notes."
-          : "No sessions zone is open — open one to search your sessions."}
+        No vault is open — open one to search your notes.
       </p>
     );
   } else if (error !== null) {
@@ -189,11 +154,7 @@ export function DocumentSearchPanel({
   } else if (running) {
     body = <p className="p-3 text-muted-foreground text-sm">Searching…</p>;
   } else if (query.trim() !== "") {
-    body = (
-      <p className="p-3 text-muted-foreground text-sm">
-        {source === "notes" ? "No matches in this vault." : "No matches in this zone."}
-      </p>
-    );
+    body = <p className="p-3 text-muted-foreground text-sm">No matches in this vault.</p>;
   }
 
   return (
@@ -201,7 +162,7 @@ export function DocumentSearchPanel({
       <InputGroup>
         <InputGroupInput
           autoFocus
-          placeholder={source === "notes" ? "Search notes" : "Search sessions"}
+          placeholder="Search notes"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           aria-label="Search query"

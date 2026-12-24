@@ -23,8 +23,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const syncReadFrontmatter = vi.fn<(id: string, subpath: string) => Promise<string>>();
 const syncWriteFrontmatter =
   vi.fn<(id: string, subpath: string, expected: string, block: string) => Promise<string>>();
-const sessionsFileRename =
-  vi.fn<(id: string, subpath: string, expected: string, block: string) => Promise<string>>();
 const notesSave = vi.fn();
 const recordingNoteTargets = vi.fn<(sessionId: string) => Promise<null>>();
 const revealPath = vi.fn();
@@ -36,8 +34,6 @@ vi.mock("@/lib/ipc/client", () => ({
   syncReadFrontmatter: (id: string, subpath: string) => syncReadFrontmatter(id, subpath),
   syncWriteFrontmatter: (id: string, subpath: string, expected: string, block: string) =>
     syncWriteFrontmatter(id, subpath, expected, block),
-  sessionsFileRename: (id: string, subpath: string, expected: string, block: string) =>
-    sessionsFileRename(id, subpath, expected, block),
   notesSave: (...args: unknown[]) => notesSave(...args),
   recordingNoteTargets: (sessionId: string) => recordingNoteTargets(sessionId),
   revealPath: (path: string) => revealPath(path),
@@ -63,10 +59,6 @@ const ABOUT_BLOCK = "---\ntags:\n  - about\n---\n";
 
 const PROFILE = "tgdrive";
 const REL = "60-sessions/active/weekly/README.md";
-
-/** A log in the same session: a file whose filename DOES follow its title, so a
- *  retitle of it is the case the record's is not. */
-const LOG = "60-sessions/active/weekly/2026-08-16-1812-kick-off.md";
 
 function mount(
   onWritten = vi.fn(),
@@ -97,7 +89,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   syncReadFrontmatter.mockResolvedValue(NO_BLOCK);
   syncWriteFrontmatter.mockResolvedValue(ABOUT_BLOCK);
-  sessionsFileRename.mockResolvedValue("60-sessions/active/weekly/README.md");
   recordingNoteTargets.mockResolvedValue(null);
   tagsVocabulary.mockResolvedValue({ entries: [] });
   capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES });
@@ -321,196 +312,31 @@ describe("a file written with CRLF endings", () => {
   });
 });
 
-/**
- * A title change renames the file (Story 51.6, FR-295; matrix rows 1 and 6).
- *
- * **What this side decides, and it is the whole of it: which command.** Whether
- * the name follows, what it becomes, and what refuses are all
- * `keeper_core::sessions::files`'s, asserted over real strings there. What can
- * only go wrong here is routing a retitle to `sync_write_frontmatter`, which
- * would splice the title and leave the filename — the defect the owner reported.
- */
-describe("a session file's title, changed in the panel", () => {
+describe("a file's title, changed in the panel (after story 2.5)", () => {
   const TITLED = "---\ntitle: untitled\n---\n";
 
-  /** Change the `title` row's field and commit it, which is a blur or an Enter. */
   async function retitle(next: string): Promise<void> {
     const field = await screen.findByRole("textbox", { name: "title" });
     fireEvent.change(field, { target: { value: next } });
     fireEvent.blur(field);
   }
 
-  it("goes to the rename verb, not to the block writer", async () => {
+  it("writes the title through the frontmatter block writer without renaming the file", async () => {
     syncReadFrontmatter.mockResolvedValue(TITLED);
-    mount();
+    syncWriteFrontmatter.mockResolvedValue("---\ntitle: Kick Off\n---\n");
+    const onWritten = mount();
     await screen.findByRole("region", { name: PROPERTIES_LABEL });
 
     await retitle("Kick Off");
 
     await waitFor(() =>
-      expect(sessionsFileRename).toHaveBeenCalledWith(
+      expect(syncWriteFrontmatter).toHaveBeenCalledWith(
         PROFILE,
         REL,
         TITLED,
         "---\ntitle: Kick Off\n---\n",
       ),
     );
-    // Never both: two commands over one block would be two journal rows, and the
-    // second would be guarding against the first.
-    expect(syncWriteFrontmatter).not.toHaveBeenCalled();
-  });
-
-  it("leaves every other key on the block writer", async () => {
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    mount();
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await addTag("about");
-
-    await waitFor(() => expect(syncWriteFrontmatter).toHaveBeenCalledTimes(1));
-    expect(sessionsFileRename).not.toHaveBeenCalled();
-  });
-
-  /**
-   * The two refusals the story exists to make honest, in Rust's own words: a
-   * collision names the file it would have overwritten, and a title that folds to
-   * nothing says the title was not written either — which is the sentence that
-   * stops a reader assuming half of it landed.
-   */
-  it("prints the refusal verbatim, including the one that says the title did not land", async () => {
-    const refusal =
-      '"###" has nothing in it a filename can be named after — it needs letters or digits. keeper will not invent a name, and it has not written the title either: a file renamed halfway is worse than one not renamed at all.';
-    sessionsFileRename.mockRejectedValue({ message: refusal });
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    mount();
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await retitle("###");
-
-    expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
-  });
-
-  /**
-   * A subpath no string surgery on this side could have produced: a different
-   * directory, and a filename that is not the title that was typed. So an
-   * assertion that finds it can only have got it from the command's answer,
-   * which is the whole of what AD-65 asks this side to prove.
-   */
-  const MOVED = "60-sessions/archive/2026-02/kick-off-notes.md";
-
-  it("tells its host WHERE the file moved to, in the subpath Rust answered with", async () => {
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(MOVED);
-    const onRenamed = vi.fn<(next: string) => void>();
-    const onWritten = mount(vi.fn(), onRenamed);
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await retitle("Kick Off");
-
-    await waitFor(() => expect(onRenamed).toHaveBeenCalledWith(MOVED));
-    // And NOT the news alone: `onWritten` means "read the address you have
-    // again", and after a rename that address is the one the rename emptied —
-    // which is what put "is no longer in tgdrive" over a file that had only been
-    // renamed. A host told where it went must not also be told to look where it
-    // no longer is.
-    expect(onWritten).not.toHaveBeenCalled();
-    // And it does not re-read the address it holds either: that address is the
-    // one the rename emptied, so a second read of it is the refusal this hook
-    // exists to avoid.
-    expect(syncReadFrontmatter).toHaveBeenCalledTimes(1);
-  });
-
-  it("still just says the file changed to a host that cannot re-address itself", async () => {
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(MOVED);
-    const onWritten = mount();
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await retitle("Kick Off");
-
-    // Exactly today's behaviour for the note embed and every other host that
-    // holds no panel target, so adding the second hook changed no caller.
     await waitFor(() => expect(onWritten).toHaveBeenCalledTimes(1));
-  });
-
-  /**
-   * The rename that moves nothing, which is where this feature could have cost
-   * somebody their retitle.
-   *
-   * `sessions_file_rename` answers with the file's new subpath — and for two
-   * ordinary files that subpath is the one it was given. The session record and
-   * the other two names the shape reader keys on keep their filename
-   * (`files::renames`, `sessions/files.rs:419-426`) and the title is written
-   * anyway; so does any title whose slug is unchanged
-   * (`files::rename_target`, `:571-573`). `onRenamed` with a path its host already
-   * holds re-points nothing — `retargetPanels` finds nothing to move and
-   * `setActiveTarget` early-returned on the same target — so the buffer beside
-   * this panel would still be holding the block the rename replaced, and the next
-   * Save would put it back. The retitle would vanish, and the reader would have
-   * watched the form accept it.
-   *
-   * So the news goes to `onWritten`, which is exactly "re-read the address you
-   * have" — and here that address is right.
-   */
-  it("tells its host to re-read when the record's rename kept its filename", async () => {
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    // What Rust answers for `README.md`: the path it was given.
-    sessionsFileRename.mockResolvedValue(REL);
-    const onRenamed = vi.fn<(next: string) => void>();
-    const onWritten = mount(vi.fn(), onRenamed);
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await retitle("Kick Off");
-
-    await waitFor(() => expect(onWritten).toHaveBeenCalledTimes(1));
-    // Not the re-address: there is nowhere to re-address to, and calling it would
-    // be this panel telling its host the file moved to where it already is while
-    // leaving its buffer stale.
-    expect(onRenamed).not.toHaveBeenCalled();
-  });
-
-  it("tells its host to re-read when the retitle changed no filename", async () => {
-    // The other half, on a file whose name DOES follow its title: `Kick off` and
-    // `Kick Off` slug to the same stem, so Rust writes the title and moves
-    // nothing. Nothing about this file is special — which is what makes it the
-    // case a fixture of records could never have found.
-    syncReadFrontmatter.mockResolvedValue(TITLED);
-    sessionsFileRename.mockResolvedValue(LOG);
-    const onRenamed = vi.fn<(next: string) => void>();
-    const onWritten = mount(vi.fn(), onRenamed, LOG);
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await retitle("Kick off");
-
-    await waitFor(() => expect(onWritten).toHaveBeenCalledTimes(1));
-    expect(onRenamed).not.toHaveBeenCalled();
-  });
-
-  it("re-reads its own block after a rename that moved nothing, so the next edit is not stale", async () => {
-    // The panel's own half of the same defect. The title WAS written, so the
-    // block this form is holding is not the block on disk any more — and every
-    // other property is spliced out of the block it is holding. Without the
-    // re-read the next edit would guard the write with a block that no longer
-    // exists and Rust would refuse it as a clobber, for a change the reader made
-    // through this very panel.
-    const RETITLED = "---\ntitle: Kick Off\n---\n";
-    syncReadFrontmatter.mockResolvedValueOnce(TITLED).mockResolvedValue(RETITLED);
-    sessionsFileRename.mockResolvedValue(REL);
-    mount(vi.fn(), vi.fn());
-    await screen.findByRole("region", { name: PROPERTIES_LABEL });
-
-    await retitle("Kick Off");
-    await waitFor(() => expect(syncReadFrontmatter).toHaveBeenCalledTimes(2));
-    await addTag("about");
-
-    // The guard is the block as it now stands, not the one the retitle replaced.
-    await waitFor(() =>
-      expect(syncWriteFrontmatter).toHaveBeenCalledWith(
-        PROFILE,
-        REL,
-        RETITLED,
-        expect.stringContaining("- about"),
-      ),
-    );
   });
 });

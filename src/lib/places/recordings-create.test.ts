@@ -402,4 +402,31 @@ describe("the fill recordings.create", () => {
     await act(async () => answer(SETUP));
     expect(recordingsHere.getState().setup).toBeNull();
   });
+
+  it("opens the prepared form with a named drive chosen without starting (C3-REQ-03)", async () => {
+    await mount();
+    expect(said().drives).toEqual(["alpha", "beta"]);
+    let refusal: string | null | undefined;
+    await act(async () => {
+      refusal = said().open?.("beta");
+    });
+    expect(refusal).toBeNull();
+    expect(said().asks?.lead).toBe("It goes into beta › media › recordings.");
+    expect(said().asks?.choices?.find(({ id }) => id === "drive")?.value).toBe("files-beta");
+    // Enter opens the prepared form; the person starts it.
+    expect(device.recordingAudioStart).not.toHaveBeenCalled();
+
+    let missing: string | null | undefined;
+    await act(async () => {
+      missing = said().open?.("gamma");
+    });
+    expect(missing).toContain("gamma");
+  });
+
+  it("only offers drives whose nodes are present for Tab completion (INV-1, CV/AD-6)", async () => {
+    recordingsHere.setState({ drives: [drive("alpha"), drive("beta")] });
+    render(createElement(RecordingsCreate, { at: [node("alpha")] }));
+    await act(async () => readRecordingSetup());
+    expect(said().drives).toEqual(["alpha"]);
+  });
 });

@@ -257,7 +257,6 @@ pub(crate) mod tests {
                     feature("notes", "off", false, true, "organisation"),
                     feature("graph", "off", false, false, "you"),
                     feature("river", "off", false, false, "device"),
-                    feature("sessions", "latest", true, false, "default"),
                     feature("settings", "latest", true, false, "default"),
                     feature("admin", "off", false, false, "default"),
                     feature("messages", "off", false, false, "default"),

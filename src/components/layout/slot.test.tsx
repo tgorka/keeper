@@ -55,6 +55,7 @@ const FIXTURE: ShellRegistryVm = {
       ],
     },
   ],
+  commands: [],
 };
 
 const FILLS: SlotFills<{ label: string }> = {

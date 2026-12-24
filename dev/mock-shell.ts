@@ -134,6 +134,7 @@ import type {
   OrgAccountVm,
   PaginationStatusBatch,
   PanelIntentVm,
+  PinnedConversationVm,
   PlatformVm,
   PromoteState,
   ProviderProbeVm,
@@ -1467,7 +1468,6 @@ const ANSWERS: Record<string, unknown> = {
         // Share-out is iOS's alone (`cfg!(target_os = "ios")`).
         shareOut: MOCK_PLATFORM === "phone",
         notes: true,
-        sessions: true,
       } satisfies CapabilitiesVm)
     : ({
         trayIcon: true,
@@ -1484,7 +1484,6 @@ const ANSWERS: Record<string, unknown> = {
         recording: !MOCK_LINUX,
         transcription: !MOCK_LINUX,
         notes: true,
-        sessions: true,
         overlayTitleBar: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
   /**
@@ -3497,6 +3496,8 @@ function mockChatCommandPreview(
  * therefore always boots in.
  */
 let firstRunSetupSkipped = false;
+/** How keeper starts, as the person set it; the browser's own full screen is left alone. */
+const startUp = { view: "journey", fullscreen: true, filesInWindow: false, shownFullscreen: true };
 
 /** Session ids removed in this page's life: the Recordings pane stops listing them. */
 const removedRecordings = new Set<string>();
@@ -9450,6 +9451,7 @@ function mockUploadPlan(folder: string, sources: string[]): UploadPlanVm {
       refusal,
     })),
     files: sent.length,
+    folders: 0,
     bytes,
     collisions,
     refused: items.length - sent.length,
@@ -9594,6 +9596,7 @@ async function mockUploadRun(payload: Record<string, unknown>): Promise<UploadRu
   const line = parts.length === 0 ? "Nothing was uploaded." : `${parts.join(", ")}.`;
   return {
     outcomes,
+    folders: [],
     sent: count("sent"),
     waiting: count("waiting"),
     unconfirmed: count("unconfirmed"),
@@ -9810,6 +9813,8 @@ function jobsFixture(): JobsVm {
     failure: null,
     waiting: null,
     cancel: null,
+    note: null,
+    canCancel: false,
   };
   return {
     domains: [
@@ -10016,6 +10021,96 @@ const WIRE_SERVER = "https://agents.example.org";
 const companion = companionFake(
   new URLSearchParams(window.location.search).get("companion") ?? "off",
 );
+/**
+ * Story 2.3 pinned companion conversation for the mock shell: populated by default
+ * so the sidebar button, map stone, Companion row, Settings › Companion and
+ * Settings › Shortcuts can be inspected immediately (`?pinned=none|linked|unpaired|asleep`).
+ */
+const pinnedParam = new URLSearchParams(window.location.search).get("pinned") ?? "default";
+let mockPinnedConversation: PinnedConversationVm | null =
+  pinnedParam === "none"
+    ? null
+    : pinnedParam === "linked" || pinnedParam === "unpaired" || pinnedParam === "asleep"
+      ? {
+          label: "Harbor guide",
+          threadId: "t-berths",
+          environmentId: "env-peer",
+        }
+      : {
+          label: "Harbor guide",
+          threadId: "t-berths",
+          environmentId: "env-fixture",
+        };
+let mockPinnedHotkey = "";
+
+function parseMockT3ThreadLink(raw: string): { environmentId: string; threadId: string } | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  let segments: string[] = [];
+  if (trimmed.startsWith("/")) {
+    const path = trimmed.split(/[?#]/, 1)[0] ?? "";
+    segments = path.split("/").filter(Boolean);
+  } else {
+    try {
+      const url = new URL(trimmed);
+      if (
+        !["http:", "https:"].includes(url.protocol) &&
+        !/^t3code(?:-[a-z]+)?:$/.test(url.protocol)
+      ) {
+        return null;
+      }
+      if (/^t3code(?:-[a-z]+)?:$/.test(url.protocol) && url.host) {
+        segments.push(url.host);
+      }
+      segments.push(...url.pathname.split("/").filter(Boolean));
+    } catch {
+      return null;
+    }
+  }
+  const reserved = new Set(["new", "pair", "linked", "threads", "api", "guest", "settings"]);
+  if (segments.length === 4 && segments[0] === "linked") {
+    return {
+      environmentId: decodeURIComponent(segments[2]),
+      threadId: decodeURIComponent(segments[3]),
+    };
+  }
+  if (segments.length === 3 && segments[0] === "threads") {
+    return {
+      environmentId: decodeURIComponent(segments[1]),
+      threadId: decodeURIComponent(segments[2]),
+    };
+  }
+  if (segments.length === 2 && !reserved.has(segments[0])) {
+    return {
+      environmentId: decodeURIComponent(segments[0]),
+      threadId: decodeURIComponent(segments[1]),
+    };
+  }
+  return null;
+}
+
+function checkMockLinkedRefusal(environmentId: string | null | undefined) {
+  if (!environmentId || environmentId === "env-fixture") return null;
+  if (pinnedParam === "unpaired") {
+    return {
+      code: "UNAVAILABLE",
+      reason: "link_not_paired",
+      message:
+        "Your local T3 Code has not paired with that linked environment yet; pair it in T3 Code's Settings → Connections and try again.",
+      retryable: false,
+    };
+  }
+  if (pinnedParam === "asleep") {
+    return {
+      code: "UNAVAILABLE",
+      reason: "peer_unreachable",
+      message:
+        "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
+      retryable: true,
+    };
+  }
+  return null;
+}
 const wireSettings: WireSettingsVm = {
   enabled: wireParam !== "off",
   writes: new URLSearchParams(window.location.search).get("writes") ?? "refuse",
@@ -10679,17 +10774,107 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     window.close();
     return null;
   },
-  // CO/AD-4 (story companion E01 S1): the browser rig has no companion window; it says it opened.
+  // CO/AD-4, CV/AD-9 (stories 1.4, 2.1): the browser rig has no companion window; accept
+  // `{ threadId?, environmentId?, prompt? }`, enforce the 8,000-byte prompt cap, and show the unsent draft.
   companion_open: (payload) => {
-    if (payload.threadId != null && payload.prompt != null) {
+    const prompt = typeof payload.prompt === "string" ? payload.prompt : undefined;
+    if (prompt !== undefined && new TextEncoder().encode(prompt).byteLength > 8_000) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
-        reason: "threadId",
-        message: "open the companion at a conversation or with a new one's text, not both",
+        reason: "prompt",
+        message: "longer than a conversation's text may be here",
         retryable: false,
       });
     }
+    const refusal = checkMockLinkedRefusal(
+      typeof payload.environmentId === "string" ? payload.environmentId : null,
+    );
+    if (refusal !== null) return Promise.reject(refusal);
     console.info("[mock-shell] the companion window opens at", payload);
+    const record = {
+      threadId: typeof payload.threadId === "string" ? payload.threadId : undefined,
+      prompt,
+    };
+    const holder = window as Window & { __keeperMockCompanionOpens?: (typeof record)[] };
+    holder.__keeperMockCompanionOpens = [...(holder.__keeperMockCompanionOpens ?? []), record];
+    if (prompt !== undefined && typeof document !== "undefined") {
+      const existing = document.getElementById("keeper-mock-companion-draft");
+      existing?.remove();
+      const box = document.createElement("aside");
+      box.id = "keeper-mock-companion-draft";
+      box.setAttribute("aria-label", "Mock companion draft");
+      box.style.cssText =
+        "position:fixed;right:16px;bottom:16px;z-index:9999;max-width:440px;max-height:45vh;overflow:auto;padding:12px 14px;border:1px solid var(--border,#444);border-radius:10px;background:var(--card,#18181b);color:var(--foreground,#f4f4f5);box-shadow:0 12px 32px rgba(0,0,0,0.45);font:12px/1.45 ui-sans-serif,system-ui,sans-serif;";
+      const head = document.createElement("div");
+      head.style.cssText =
+        "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-weight:600;";
+      const title = document.createElement("span");
+      title.textContent = record.threadId
+        ? `Companion draft (thread ${record.threadId}, unsent)`
+        : "Companion draft (new chat, unsent)";
+      const close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "Dismiss";
+      close.style.cssText =
+        "padding:2px 8px;border:1px solid var(--border,#555);border-radius:6px;background:var(--secondary,#27272a);color:inherit;cursor:pointer;font-size:11px;";
+      close.onclick = () => box.remove();
+      head.append(title, close);
+      const pre = document.createElement("pre");
+      pre.style.cssText =
+        "margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:11.5px/1.4 ui-monospace,monospace;";
+      pre.textContent = prompt;
+      box.append(head, pre);
+      document.body.append(box);
+    }
+    return true;
+  },
+  companion_pinned_get: () => mockPinnedConversation,
+  companion_pinned_set: (payload) => {
+    const label = String(payload.label ?? "").trim() || "Pinned conversation";
+    const threadId = String(payload.threadId ?? "").trim();
+    const environmentId =
+      typeof payload.environmentId === "string" && payload.environmentId.trim() !== ""
+        ? payload.environmentId.trim()
+        : null;
+    mockPinnedConversation = { label, threadId, environmentId };
+    return mockPinnedConversation;
+  },
+  companion_pinned_link_set: (payload) => {
+    const parsed = parseMockT3ThreadLink(String(payload.link ?? ""));
+    if (parsed === null) {
+      return Promise.reject({
+        code: "internal",
+        message:
+          "That does not look like a T3 thread link. Copy a conversation link from T3 Code (for example http://127.0.0.1:3773/<environment>/<thread> or /linked/<via>/<environment>/<thread>).",
+      });
+    }
+    const label =
+      typeof payload.label === "string" && payload.label.trim() !== ""
+        ? payload.label.trim()
+        : (mockPinnedConversation?.label ?? "Pinned conversation");
+    mockPinnedConversation = { label, ...parsed };
+    return mockPinnedConversation;
+  },
+  companion_pinned_clear: () => {
+    mockPinnedConversation = null;
+    return null;
+  },
+  companion_open_pinned: (payload) => {
+    if (mockPinnedConversation === null) {
+      return Promise.reject({
+        code: "NOT_FOUND",
+        reason: "not_pinned",
+        message:
+          "No conversation is pinned yet. Pin one from a conversation's menu on the map, or paste a T3 thread link in Settings → Companion.",
+        retryable: false,
+      });
+    }
+    const refusal = checkMockLinkedRefusal(mockPinnedConversation.environmentId);
+    if (refusal !== null) return Promise.reject(refusal);
+    console.info("[mock-shell] opening pinned companion conversation", {
+      ...mockPinnedConversation,
+      prompt: payload.prompt,
+    });
     return true;
   },
   files_readonly_text: (payload) => {
@@ -10755,7 +10940,6 @@ function mockHome(): HomeVm {
       feature("notes", "Notes"),
       feature("graph", "Graph"),
       feature("river", "River"),
-      feature("sessions", "Sessions"),
       feature("settings", "Settings"),
       feature("admin", "Admin"),
       feature("messages", "Messages"),
@@ -11110,6 +11294,39 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     active: false,
     conflict: null,
   }),
+  pinned_hotkey_get: (): HotkeyVm => ({
+    accelerator: mockPinnedHotkey,
+    isDefault: mockPinnedHotkey === "",
+    active: !MOCK_LINUX && mockPinnedHotkey !== "",
+    conflict: MOCK_LINUX
+      ? "Global shortcuts are not available on this Wayland desktop: keeper's shortcut would register and never fire. Bind a key to `keeper keeper://companion/pinned` in your Hyprland config instead."
+      : null,
+  }),
+  pinned_hotkey_set: (payload): HotkeyVm | Promise<HotkeyVm> => {
+    if (MOCK_LINUX) {
+      return Promise.reject({
+        code: "unsupported",
+        message:
+          "Global shortcuts are not available on this Wayland desktop: keeper's shortcut would register and never fire. Bind a key to `keeper keeper://companion/pinned` in your Hyprland config instead.",
+      });
+    }
+    mockPinnedHotkey = String(payload.accelerator ?? "");
+    return {
+      accelerator: mockPinnedHotkey,
+      isDefault: false,
+      active: true,
+      conflict: null,
+    };
+  },
+  pinned_hotkey_clear: (): HotkeyVm => {
+    mockPinnedHotkey = "";
+    return {
+      accelerator: "",
+      isDefault: true,
+      active: false,
+      conflict: null,
+    };
+  },
   providers_list: () => MODEL_PROVIDERS,
   provider_models: (payload) => PROVIDER_MODELS[String(payload.providerId ?? "")] ?? [],
   // The probe answers `online`, because a harness that could not reach its own
@@ -11133,6 +11350,27 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // read answers it. Persistence across launches is the Rust `settings` table's
   // job and cannot be looked at here.
   first_run_setup_skipped_get: () => firstRunSetupSkipped,
+  // The start and the file windows (`window_launch.rs`): the defaults of a new install.
+  ui_start_view_get: () => startUp.view,
+  ui_start_view_set: (args) => {
+    startUp.view = String(args.view);
+    return null;
+  },
+  ui_start_fullscreen_get: () => startUp.fullscreen,
+  ui_start_fullscreen_set: (args) => {
+    startUp.fullscreen = args.enabled === true;
+    return null;
+  },
+  ui_open_files_in_window_get: () => startUp.filesInWindow,
+  ui_open_files_in_window_set: (args) => {
+    startUp.filesInWindow = args.inWindow === true;
+    return null;
+  },
+  window_fullscreen_get: () => startUp.shownFullscreen,
+  window_fullscreen_set: (args) => {
+    startUp.shownFullscreen = args.fullscreen === true;
+    return startUp.shownFullscreen;
+  },
   first_run_setup_skipped_set: (payload) => {
     firstRunSetupSkipped = payload.skipped === true;
     return null;

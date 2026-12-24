@@ -50,7 +50,6 @@
           "recordings": null,
           "files": ":page",
           "notes": null,
-          "sessions": null,
           "settings": ":page"
         }
       },
@@ -103,12 +102,11 @@
           "recordings": null,
           "files": "Files:page",
           "notes": null,
-          "sessions": null,
           "settings": "Settings:page"
         }
       }
     },
-    "recording=0,notes=0,sessions=0": {
+    "recording=0,notes=0": {
       "folded": {
         "rows": [
           {
@@ -158,7 +156,6 @@
           "recordings": null,
           "files": ":page",
           "notes": null,
-          "sessions": null,
           "settings": ":page"
         }
       },
@@ -211,12 +208,11 @@
           "recordings": null,
           "files": "Files:page",
           "notes": null,
-          "sessions": null,
           "settings": "Settings:page"
         }
       }
     },
-    "recording=1,notes=0,sessions=0": {
+    "recording=1,notes=0": {
       "folded": {
         "rows": [
           {
@@ -274,7 +270,6 @@
           "recordings": ":page",
           "files": ":page",
           "notes": null,
-          "sessions": null,
           "settings": ":page"
         }
       },
@@ -335,12 +330,11 @@
           "recordings": "Recordings:page",
           "files": "Files:page",
           "notes": null,
-          "sessions": null,
           "settings": "Settings:page"
         }
       }
     },
-    "recording=0,notes=1,sessions=0": {
+    "recording=0,notes=1": {
       "folded": {
         "rows": [
           {
@@ -394,7 +388,6 @@
           "recordings": null,
           "files": ":page",
           "notes": ":page",
-          "sessions": null,
           "settings": ":page"
         }
       },
@@ -451,12 +444,11 @@
           "recordings": null,
           "files": "Files:page",
           "notes": "Notes:page",
-          "sessions": null,
           "settings": "Settings:page"
         }
       }
     },
-    "recording=1,notes=1,sessions=0": {
+    "recording=1,notes=1": {
       "folded": {
         "rows": [
           {
@@ -518,7 +510,6 @@
           "recordings": ":page",
           "files": ":page",
           "notes": ":page",
-          "sessions": null,
           "settings": ":page"
         }
       },
@@ -583,526 +574,13 @@
           "recordings": "Recordings:page",
           "files": "Files:page",
           "notes": "Notes:page",
-          "sessions": null,
-          "settings": "Settings:page"
-        }
-      }
-    },
-    "recording=0,notes=0,sessions=1": {
-      "folded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": ""
-          },
-          {
-            "label": "Archive",
-            "text": ""
-          },
-          {
-            "label": "Agents",
-            "text": ""
-          },
-          {
-            "label": "Approvals",
-            "text": ""
-          },
-          {
-            "label": "Bridges",
-            "text": ""
-          },
-          {
-            "label": "Sync",
-            "text": ""
-          },
-          {
-            "label": "Files",
-            "text": ""
-          },
-          {
-            "label": "Graph",
-            "text": ""
-          },
-          {
-            "label": "Sessions",
-            "text": ""
-          },
-          {
-            "label": "Settings",
-            "text": ""
-          }
-        ],
-        "current": {
-          "inbox": ":page",
-          "archive": ":page",
-          "agents": ":page",
-          "approval": ":page",
-          "bridges": ":page",
-          "recording": null,
-          "recordings": null,
-          "files": ":page",
-          "notes": null,
-          "sessions": ":page",
-          "settings": ":page"
-        }
-      },
-      "unfolded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": "Chats"
-          },
-          {
-            "label": "Archive",
-            "text": "Archive"
-          },
-          {
-            "label": "Agents",
-            "text": "Agents"
-          },
-          {
-            "label": "Approvals",
-            "text": "Approvals"
-          },
-          {
-            "label": "Bridges",
-            "text": "Bridges"
-          },
-          {
-            "label": "Sync",
-            "text": "Sync"
-          },
-          {
-            "label": "Files",
-            "text": "Files"
-          },
-          {
-            "label": "Graph",
-            "text": "Graph"
-          },
-          {
-            "label": "Sessions",
-            "text": "Sessions"
-          },
-          {
-            "label": "Settings",
-            "text": "Settings"
-          }
-        ],
-        "current": {
-          "inbox": "Chats:page",
-          "archive": "Archive:page",
-          "agents": "Agents:page",
-          "approval": "Approvals:page",
-          "bridges": "Bridges:page",
-          "recording": null,
-          "recordings": null,
-          "files": "Files:page",
-          "notes": null,
-          "sessions": "Sessions:page",
-          "settings": "Settings:page"
-        }
-      }
-    },
-    "recording=1,notes=0,sessions=1": {
-      "folded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": ""
-          },
-          {
-            "label": "Archive",
-            "text": ""
-          },
-          {
-            "label": "Agents",
-            "text": ""
-          },
-          {
-            "label": "Approvals",
-            "text": ""
-          },
-          {
-            "label": "Bridges",
-            "text": ""
-          },
-          {
-            "label": "Recording",
-            "text": ""
-          },
-          {
-            "label": "Recordings",
-            "text": ""
-          },
-          {
-            "label": "Sync",
-            "text": ""
-          },
-          {
-            "label": "Files",
-            "text": ""
-          },
-          {
-            "label": "Graph",
-            "text": ""
-          },
-          {
-            "label": "Sessions",
-            "text": ""
-          },
-          {
-            "label": "Settings",
-            "text": ""
-          }
-        ],
-        "current": {
-          "inbox": ":page",
-          "archive": ":page",
-          "agents": ":page",
-          "approval": ":page",
-          "bridges": ":page",
-          "recording": ":page",
-          "recordings": ":page",
-          "files": ":page",
-          "notes": null,
-          "sessions": ":page",
-          "settings": ":page"
-        }
-      },
-      "unfolded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": "Chats"
-          },
-          {
-            "label": "Archive",
-            "text": "Archive"
-          },
-          {
-            "label": "Agents",
-            "text": "Agents"
-          },
-          {
-            "label": "Approvals",
-            "text": "Approvals"
-          },
-          {
-            "label": "Bridges",
-            "text": "Bridges"
-          },
-          {
-            "label": "Recording",
-            "text": "Recording"
-          },
-          {
-            "label": "Recordings",
-            "text": "Recordings"
-          },
-          {
-            "label": "Sync",
-            "text": "Sync"
-          },
-          {
-            "label": "Files",
-            "text": "Files"
-          },
-          {
-            "label": "Graph",
-            "text": "Graph"
-          },
-          {
-            "label": "Sessions",
-            "text": "Sessions"
-          },
-          {
-            "label": "Settings",
-            "text": "Settings"
-          }
-        ],
-        "current": {
-          "inbox": "Chats:page",
-          "archive": "Archive:page",
-          "agents": "Agents:page",
-          "approval": "Approvals:page",
-          "bridges": "Bridges:page",
-          "recording": "Recording:page",
-          "recordings": "Recordings:page",
-          "files": "Files:page",
-          "notes": null,
-          "sessions": "Sessions:page",
-          "settings": "Settings:page"
-        }
-      }
-    },
-    "recording=0,notes=1,sessions=1": {
-      "folded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": ""
-          },
-          {
-            "label": "Archive",
-            "text": ""
-          },
-          {
-            "label": "Agents",
-            "text": ""
-          },
-          {
-            "label": "Approvals",
-            "text": ""
-          },
-          {
-            "label": "Bridges",
-            "text": ""
-          },
-          {
-            "label": "Sync",
-            "text": ""
-          },
-          {
-            "label": "Files",
-            "text": ""
-          },
-          {
-            "label": "Notes",
-            "text": ""
-          },
-          {
-            "label": "Graph",
-            "text": ""
-          },
-          {
-            "label": "Sessions",
-            "text": ""
-          },
-          {
-            "label": "Settings",
-            "text": ""
-          }
-        ],
-        "current": {
-          "inbox": ":page",
-          "archive": ":page",
-          "agents": ":page",
-          "approval": ":page",
-          "bridges": ":page",
-          "recording": null,
-          "recordings": null,
-          "files": ":page",
-          "notes": ":page",
-          "sessions": ":page",
-          "settings": ":page"
-        }
-      },
-      "unfolded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": "Chats"
-          },
-          {
-            "label": "Archive",
-            "text": "Archive"
-          },
-          {
-            "label": "Agents",
-            "text": "Agents"
-          },
-          {
-            "label": "Approvals",
-            "text": "Approvals"
-          },
-          {
-            "label": "Bridges",
-            "text": "Bridges"
-          },
-          {
-            "label": "Sync",
-            "text": "Sync"
-          },
-          {
-            "label": "Files",
-            "text": "Files"
-          },
-          {
-            "label": "Notes",
-            "text": "Notes"
-          },
-          {
-            "label": "Graph",
-            "text": "Graph"
-          },
-          {
-            "label": "Sessions",
-            "text": "Sessions"
-          },
-          {
-            "label": "Settings",
-            "text": "Settings"
-          }
-        ],
-        "current": {
-          "inbox": "Chats:page",
-          "archive": "Archive:page",
-          "agents": "Agents:page",
-          "approval": "Approvals:page",
-          "bridges": "Bridges:page",
-          "recording": null,
-          "recordings": null,
-          "files": "Files:page",
-          "notes": "Notes:page",
-          "sessions": "Sessions:page",
-          "settings": "Settings:page"
-        }
-      }
-    },
-    "recording=1,notes=1,sessions=1": {
-      "folded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": ""
-          },
-          {
-            "label": "Archive",
-            "text": ""
-          },
-          {
-            "label": "Agents",
-            "text": ""
-          },
-          {
-            "label": "Approvals",
-            "text": ""
-          },
-          {
-            "label": "Bridges",
-            "text": ""
-          },
-          {
-            "label": "Recording",
-            "text": ""
-          },
-          {
-            "label": "Recordings",
-            "text": ""
-          },
-          {
-            "label": "Sync",
-            "text": ""
-          },
-          {
-            "label": "Files",
-            "text": ""
-          },
-          {
-            "label": "Notes",
-            "text": ""
-          },
-          {
-            "label": "Graph",
-            "text": ""
-          },
-          {
-            "label": "Sessions",
-            "text": ""
-          },
-          {
-            "label": "Settings",
-            "text": ""
-          }
-        ],
-        "current": {
-          "inbox": ":page",
-          "archive": ":page",
-          "agents": ":page",
-          "approval": ":page",
-          "bridges": ":page",
-          "recording": ":page",
-          "recordings": ":page",
-          "files": ":page",
-          "notes": ":page",
-          "sessions": ":page",
-          "settings": ":page"
-        }
-      },
-      "unfolded": {
-        "rows": [
-          {
-            "label": "Chats",
-            "text": "Chats"
-          },
-          {
-            "label": "Archive",
-            "text": "Archive"
-          },
-          {
-            "label": "Agents",
-            "text": "Agents"
-          },
-          {
-            "label": "Approvals",
-            "text": "Approvals"
-          },
-          {
-            "label": "Bridges",
-            "text": "Bridges"
-          },
-          {
-            "label": "Recording",
-            "text": "Recording"
-          },
-          {
-            "label": "Recordings",
-            "text": "Recordings"
-          },
-          {
-            "label": "Sync",
-            "text": "Sync"
-          },
-          {
-            "label": "Files",
-            "text": "Files"
-          },
-          {
-            "label": "Notes",
-            "text": "Notes"
-          },
-          {
-            "label": "Graph",
-            "text": "Graph"
-          },
-          {
-            "label": "Sessions",
-            "text": "Sessions"
-          },
-          {
-            "label": "Settings",
-            "text": "Settings"
-          }
-        ],
-        "current": {
-          "inbox": "Chats:page",
-          "archive": "Archive:page",
-          "agents": "Agents:page",
-          "approval": "Approvals:page",
-          "bridges": "Bridges:page",
-          "recording": "Recording:page",
-          "recordings": "Recordings:page",
-          "files": "Files:page",
-          "notes": "Notes:page",
-          "sessions": "Sessions:page",
           "settings": "Settings:page"
         }
       }
     }
   },
   "drawer": {
-    "notes=0,sessions=0,shareOut=0": {
+    "notes=0,shareOut=0": {
       "rows": [
         {
           "label": "Chats",
@@ -1147,11 +625,10 @@
         "recordings": null,
         "files": "Files:page",
         "notes": null,
-        "sessions": null,
         "settings": "Settings:page"
       }
     },
-    "notes=1,sessions=0,shareOut=0": {
+    "notes=1,shareOut=0": {
       "rows": [
         {
           "label": "Chats",
@@ -1200,121 +677,10 @@
         "recordings": null,
         "files": "Files:page",
         "notes": "Notes:page",
-        "sessions": null,
         "settings": "Settings:page"
       }
     },
-    "notes=0,sessions=1,shareOut=0": {
-      "rows": [
-        {
-          "label": "Chats",
-          "text": "Chats"
-        },
-        {
-          "label": "Archive",
-          "text": "Archive"
-        },
-        {
-          "label": "Agents",
-          "text": "Agents"
-        },
-        {
-          "label": "Approvals",
-          "text": "Approvals"
-        },
-        {
-          "label": "Bridges",
-          "text": "Bridges"
-        },
-        {
-          "label": "Sync",
-          "text": "Sync"
-        },
-        {
-          "label": "Files",
-          "text": "Files"
-        },
-        {
-          "label": "Sessions",
-          "text": "Sessions"
-        },
-        {
-          "label": "Settings",
-          "text": "Settings"
-        }
-      ],
-      "current": {
-        "inbox": "Chats:page",
-        "archive": "Archive:page",
-        "agents": "Agents:page",
-        "approval": "Approvals:page",
-        "bridges": "Bridges:page",
-        "recording": null,
-        "recordings": null,
-        "files": "Files:page",
-        "notes": null,
-        "sessions": "Sessions:page",
-        "settings": "Settings:page"
-      }
-    },
-    "notes=1,sessions=1,shareOut=0": {
-      "rows": [
-        {
-          "label": "Chats",
-          "text": "Chats"
-        },
-        {
-          "label": "Archive",
-          "text": "Archive"
-        },
-        {
-          "label": "Agents",
-          "text": "Agents"
-        },
-        {
-          "label": "Approvals",
-          "text": "Approvals"
-        },
-        {
-          "label": "Bridges",
-          "text": "Bridges"
-        },
-        {
-          "label": "Sync",
-          "text": "Sync"
-        },
-        {
-          "label": "Files",
-          "text": "Files"
-        },
-        {
-          "label": "Notes",
-          "text": "Notes"
-        },
-        {
-          "label": "Sessions",
-          "text": "Sessions"
-        },
-        {
-          "label": "Settings",
-          "text": "Settings"
-        }
-      ],
-      "current": {
-        "inbox": "Chats:page",
-        "archive": "Archive:page",
-        "agents": "Agents:page",
-        "approval": "Approvals:page",
-        "bridges": "Bridges:page",
-        "recording": null,
-        "recordings": null,
-        "files": "Files:page",
-        "notes": "Notes:page",
-        "sessions": "Sessions:page",
-        "settings": "Settings:page"
-      }
-    },
-    "notes=0,sessions=0,shareOut=1": {
+    "notes=0,shareOut=1": {
       "rows": [
         {
           "label": "Chats",
@@ -1359,11 +725,10 @@
         "recordings": null,
         "files": "Files:page",
         "notes": null,
-        "sessions": null,
         "settings": "Settings:page"
       }
     },
-    "notes=1,sessions=0,shareOut=1": {
+    "notes=1,shareOut=1": {
       "rows": [
         {
           "label": "Chats",
@@ -1412,117 +777,6 @@
         "recordings": null,
         "files": "Files:page",
         "notes": "Notes:page",
-        "sessions": null,
-        "settings": "Settings:page"
-      }
-    },
-    "notes=0,sessions=1,shareOut=1": {
-      "rows": [
-        {
-          "label": "Chats",
-          "text": "Chats"
-        },
-        {
-          "label": "Archive",
-          "text": "Archive"
-        },
-        {
-          "label": "Agents",
-          "text": "Agents"
-        },
-        {
-          "label": "Approvals",
-          "text": "Approvals"
-        },
-        {
-          "label": "Bridges",
-          "text": "Bridges"
-        },
-        {
-          "label": "Sync",
-          "text": "Sync"
-        },
-        {
-          "label": "Files",
-          "text": "Files"
-        },
-        {
-          "label": "Sessions",
-          "text": "Sessions"
-        },
-        {
-          "label": "Settings",
-          "text": "Settings"
-        }
-      ],
-      "current": {
-        "inbox": "Chats:page",
-        "archive": "Archive:page",
-        "agents": "Agents:page",
-        "approval": "Approvals:page",
-        "bridges": "Bridges:page",
-        "recording": null,
-        "recordings": null,
-        "files": "Files:page",
-        "notes": null,
-        "sessions": "Sessions:page",
-        "settings": "Settings:page"
-      }
-    },
-    "notes=1,sessions=1,shareOut=1": {
-      "rows": [
-        {
-          "label": "Chats",
-          "text": "Chats"
-        },
-        {
-          "label": "Archive",
-          "text": "Archive"
-        },
-        {
-          "label": "Agents",
-          "text": "Agents"
-        },
-        {
-          "label": "Approvals",
-          "text": "Approvals"
-        },
-        {
-          "label": "Bridges",
-          "text": "Bridges"
-        },
-        {
-          "label": "Sync",
-          "text": "Sync"
-        },
-        {
-          "label": "Files",
-          "text": "Files"
-        },
-        {
-          "label": "Notes",
-          "text": "Notes"
-        },
-        {
-          "label": "Sessions",
-          "text": "Sessions"
-        },
-        {
-          "label": "Settings",
-          "text": "Settings"
-        }
-      ],
-      "current": {
-        "inbox": "Chats:page",
-        "archive": "Archive:page",
-        "agents": "Agents:page",
-        "approval": "Approvals:page",
-        "bridges": "Bridges:page",
-        "recording": null,
-        "recordings": null,
-        "files": "Files:page",
-        "notes": "Notes:page",
-        "sessions": "Sessions:page",
         "settings": "Settings:page"
       }
     }
@@ -1589,20 +843,12 @@
         ],
         "strip": false
       },
-      "sessions": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
       "settings": {
         "panes": ["section\"Settings\""],
         "strip": false
       }
     },
-    "recording=0,notes=0,sessions=0": {
+    "recording=0,notes=0": {
       "inbox": {
         "panes": [
           "div\"Chat list\"",
@@ -1663,20 +909,12 @@
         ],
         "strip": false
       },
-      "sessions": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
       "settings": {
         "panes": ["section\"Settings\""],
         "strip": false
       }
     },
-    "recording=1,notes=0,sessions=0": {
+    "recording=1,notes=0": {
       "inbox": {
         "panes": [
           "div\"Chat list\"",
@@ -1729,20 +967,12 @@
         ],
         "strip": false
       },
-      "sessions": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
       "settings": {
         "panes": ["section\"Settings\""],
         "strip": false
       }
     },
-    "recording=0,notes=1,sessions=0": {
+    "recording=0,notes=1": {
       "inbox": {
         "panes": [
           "div\"Chat list\"",
@@ -1799,20 +1029,12 @@
         "panes": ["div > nav\"Notes rail\""],
         "strip": true
       },
-      "sessions": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
       "settings": {
         "panes": ["section\"Settings\""],
         "strip": false
       }
     },
-    "recording=1,notes=1,sessions=0": {
+    "recording=1,notes=1": {
       "inbox": {
         "panes": [
           "div\"Chat list\"",
@@ -1859,270 +1081,6 @@
       },
       "notes": {
         "panes": ["div > nav\"Notes rail\""],
-        "strip": true
-      },
-      "sessions": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "settings": {
-        "panes": ["section\"Settings\""],
-        "strip": false
-      }
-    },
-    "recording=0,notes=0,sessions=1": {
-      "inbox": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "archive": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "agents": {
-        "panes": ["section\"Agents\""],
-        "strip": false
-      },
-      "approval": {
-        "panes": ["section\"Approvals\""],
-        "strip": false
-      },
-      "bridges": {
-        "panes": ["section\"Bridges\""],
-        "strip": false
-      },
-      "recording": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "recordings": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "files": {
-        "panes": [
-          "section\"Files\"",
-          "div[role=separator]\"Resize files\"",
-          "section\"Open panels\""
-        ],
-        "strip": true
-      },
-      "notes": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "sessions": {
-        "panes": ["section\"Sessions\"", "section\"Open panels\""],
-        "strip": true
-      },
-      "settings": {
-        "panes": ["section\"Settings\""],
-        "strip": false
-      }
-    },
-    "recording=1,notes=0,sessions=1": {
-      "inbox": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "archive": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "agents": {
-        "panes": ["section\"Agents\""],
-        "strip": false
-      },
-      "approval": {
-        "panes": ["section\"Approvals\""],
-        "strip": false
-      },
-      "bridges": {
-        "panes": ["section\"Bridges\""],
-        "strip": false
-      },
-      "recording": {
-        "panes": ["section\"Recording\""],
-        "strip": false
-      },
-      "recordings": {
-        "panes": ["section\"Recordings\""],
-        "strip": false
-      },
-      "files": {
-        "panes": [
-          "section\"Files\"",
-          "div[role=separator]\"Resize files\"",
-          "section\"Open panels\""
-        ],
-        "strip": true
-      },
-      "notes": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "sessions": {
-        "panes": ["section\"Sessions\"", "section\"Open panels\""],
-        "strip": true
-      },
-      "settings": {
-        "panes": ["section\"Settings\""],
-        "strip": false
-      }
-    },
-    "recording=0,notes=1,sessions=1": {
-      "inbox": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "archive": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "agents": {
-        "panes": ["section\"Agents\""],
-        "strip": false
-      },
-      "approval": {
-        "panes": ["section\"Approvals\""],
-        "strip": false
-      },
-      "bridges": {
-        "panes": ["section\"Bridges\""],
-        "strip": false
-      },
-      "recording": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "recordings": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "files": {
-        "panes": [
-          "section\"Files\"",
-          "div[role=separator]\"Resize files\"",
-          "section\"Open panels\""
-        ],
-        "strip": true
-      },
-      "notes": {
-        "panes": ["div > nav\"Notes rail\""],
-        "strip": true
-      },
-      "sessions": {
-        "panes": ["section\"Sessions\"", "section\"Open panels\""],
-        "strip": true
-      },
-      "settings": {
-        "panes": ["section\"Settings\""],
-        "strip": false
-      }
-    },
-    "recording=1,notes=1,sessions=1": {
-      "inbox": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "archive": {
-        "panes": [
-          "div\"Chat list\"",
-          "div[role=separator]\"Resize chat list\"",
-          "main > button\"Toggle detail panel\""
-        ],
-        "strip": false
-      },
-      "agents": {
-        "panes": ["section\"Agents\""],
-        "strip": false
-      },
-      "approval": {
-        "panes": ["section\"Approvals\""],
-        "strip": false
-      },
-      "bridges": {
-        "panes": ["section\"Bridges\""],
-        "strip": false
-      },
-      "recording": {
-        "panes": ["section\"Recording\""],
-        "strip": false
-      },
-      "recordings": {
-        "panes": ["section\"Recordings\""],
-        "strip": false
-      },
-      "files": {
-        "panes": [
-          "section\"Files\"",
-          "div[role=separator]\"Resize files\"",
-          "section\"Open panels\""
-        ],
-        "strip": true
-      },
-      "notes": {
-        "panes": ["div > nav\"Notes rail\""],
-        "strip": true
-      },
-      "sessions": {
-        "panes": ["section\"Sessions\"", "section\"Open panels\""],
         "strip": true
       },
       "settings": {
@@ -2169,8 +1127,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2252,8 +1209,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2337,8 +1293,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2420,8 +1375,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2506,8 +1460,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2599,8 +1552,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2694,8 +1646,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2787,8 +1738,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2883,8 +1833,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -2986,8 +1935,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3091,8 +2039,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3176,8 +2123,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3264,8 +2210,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3359,8 +2304,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3456,8 +2400,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3551,8 +2494,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3649,8 +2591,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3754,8 +2695,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3858,8 +2798,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -3949,8 +2888,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4043,8 +2981,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4144,8 +3081,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4246,8 +3182,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4339,8 +3274,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4435,8 +3369,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4538,8 +3471,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4644,8 +3576,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4737,8 +3668,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4833,8 +3763,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -4936,8 +3865,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -5040,8 +3968,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -5135,8 +4062,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -5233,8 +4159,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -5338,8 +4263,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -5440,8 +4364,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },
@@ -5522,8 +4445,7 @@
               "agent-instances",
               "always-allowed",
               "old-agent-rooms",
-              "voice",
-              "sessions"
+              "voice"
             ],
             "notes": []
           },

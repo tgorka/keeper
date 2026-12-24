@@ -1759,6 +1759,7 @@ fn companion_server() -> FakeCompanionServer {
             id: "p1".to_owned(),
             title: TITLE.to_owned(),
             workspace_root: Some(format!("/work/{TITLE}")),
+            pinned_at_ms: None,
             archived: false,
         }],
         threads: vec![ThreadRecord {
@@ -1794,6 +1795,19 @@ async fn the_companion_answers_its_status_alone_through_every_door() {
         .unwrap_err();
     assert_eq!(unknown.code, Code::NotFound);
     for d in [Door::Cli, Door::Mcp, Door::Web] {
+        // C2-REQ-09 / CV/AD-3: send, stop and transcript are NOT_FOUND through every door.
+        for id in [
+            keeper_companion_api::SEND,
+            keeper_companion_api::STOP,
+            keeper_companion_api::TRANSCRIPT,
+        ] {
+            assert!(
+                keeper_companion_api::OPERATIONS
+                    .iter()
+                    .any(|spec| spec.id == id),
+                "{id} is in the companion catalogue"
+            );
+        }
         for spec in keeper_companion_api::OPERATIONS {
             let before = server.commands();
             let answer = wire.call(spec.id, json!({}), door(d)).await;

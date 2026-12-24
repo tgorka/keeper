@@ -17,6 +17,7 @@
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  AppWindow,
   ArrowLeft,
   Check,
   Copy,
@@ -25,6 +26,7 @@ import {
   FolderOpen,
   History,
   Loader2,
+  MessageSquarePlus,
   Pencil,
   RefreshCw,
   Save,
@@ -50,6 +52,7 @@ import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
+  companionOpen,
   connectionKeep,
   type EditedFile,
   filesDelete,
@@ -61,12 +64,18 @@ import {
   journeyHoldClose,
   type ReadOnlyGetVm,
 } from "@/lib/ipc/client";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
+import type {
+  PassageComment,
+  PassageSelection,
+  PutCommentsInChat,
+} from "@/lib/viewers/comment-types";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
-import { extensionOf, resolveViewer } from "@/lib/viewers/registry";
+import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
 import { Breadcrumb } from "./breadcrumb";
@@ -78,11 +87,7 @@ import {
 } from "./context-menu";
 import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
 import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
-import {
-  JourneyActionDialog,
-  type JourneyActionOutcome,
-  type JourneyActionRequest,
-} from "./journey-action-dialog";
+import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
@@ -103,6 +108,9 @@ export const CHOOSE_AFTER_SAVE = "Save your changes first, or reload the file to
 /** A version came back while the person went on writing: their text stays, and is not saved. */
 export const RESTORED_UNDER_EDIT =
   "An older version was restored while you were writing. Here is your text, not the file's: save it to make it the newest version, or reload the file.";
+/** Over unsaved text that came back to a file someone else changed meanwhile (INV-3). */
+export const CHANGED_MEANWHILE =
+  "This file changed while you were away. Here is your unsaved text, not the file's: save again to replace the file, or reload to see the newer version.";
 
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
@@ -116,6 +124,13 @@ const FORMAT_EXTENSIONS: Record<string, string> = {
   "text/html": "html",
   pdf: "pdf",
   "application/pdf": "pdf",
+  docx: "docx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  pptx: "pptx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  xlsx: "xlsx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "image/svg+xml": "svg",
   toml: "toml",
   "application/toml": "toml",
   json: "json",
@@ -161,12 +176,45 @@ const FORMAT_EXTENSIONS: Record<string, string> = {
   "audio/x-m4a": "m4a",
 };
 
+/** Whether `name`'s own extension already maps to `known` under {@link FORMAT_EXTENSIONS}. */
+function hasKnownExtension(name: string, known: string): boolean {
+  const own = extensionOf(name);
+  if (own === null) return false;
+  return own === known || FORMAT_EXTENSIONS[own] === known;
+}
+
 /**
- * The file name the registry resolves a row on. The locator's format (or Rust entry media_type /
- * real filename) decides first (`markdown` → `.md`, `html` → `.html`, `pdf` → `.pdf`, `image/png`
- * → `.png`, …): it is the drive's word for what the bytes are, where a title is only a person's
- * name for them. Without a known format, the entry's real filename or title's own extension, else
- * `.txt`.
+ * The file name the viewer resolves on: derived ONLY from the file's own name (`meta.name`), the
+ * locator's format, and the media type — NEVER from the node's title (C1-REQ-07).
+ *
+ * When the drive supplies an explicit format or media type that disagrees with the filename's
+ * extension (e.g. `format: "markdown"` over `evil.html`), the drive's format still wins (security
+ * review L8).
+ */
+export function leafViewerName(
+  format: string | null | undefined,
+  meta?: Pick<ReadOnlyGetVm, "name" | "media_type"> | null,
+): string {
+  const knownFromFormat = FORMAT_EXTENSIONS[(format ?? "").trim().toLowerCase()];
+  const knownFromMime = FORMAT_EXTENSIONS[(meta?.media_type ?? "").trim().toLowerCase()];
+  const known = knownFromFormat ?? knownFromMime;
+  const ownName = meta?.name !== undefined ? meta.name.trim() : "";
+  if (ownName !== "") {
+    if (known !== undefined && !hasKnownExtension(ownName, known)) {
+      return `${ownName}.${known}`;
+    }
+    return ownName;
+  }
+  if (known !== undefined) {
+    return `file.${known}`;
+  }
+  return "";
+}
+
+/**
+ * The display file name for a leaf viewer header. Prefers the entry's real filename (`meta.name`)
+ * when available; falls back to `title` (suffixed with the known format extension when present)
+ * only when the backend supplied no filename metadata.
  */
 export function leafFileName(
   title: string,
@@ -176,18 +224,17 @@ export function leafFileName(
   const knownFromFormat = FORMAT_EXTENSIONS[(format ?? "").trim().toLowerCase()];
   const knownFromMime = FORMAT_EXTENSIONS[(meta?.media_type ?? "").trim().toLowerCase()];
   const known = knownFromFormat ?? knownFromMime;
-  const preferredBase =
-    meta?.name !== undefined && meta.name.trim() !== "" ? meta.name.trim() : title;
-  const own = extensionOf(title);
-  const metaOwn = extensionOf(preferredBase);
-  if (known !== undefined) {
-    if (own === known) return title;
-    if (metaOwn === known) return preferredBase;
-    return `${title}.${known}`;
+  const ownName = meta?.name !== undefined ? meta.name.trim() : "";
+  if (ownName !== "") {
+    if (known !== undefined && !hasKnownExtension(ownName, known)) {
+      return `${ownName}.${known}`;
+    }
+    return ownName;
   }
-  if (own !== null) return title;
-  if (metaOwn !== null) return preferredBase;
-  return `${title}.txt`;
+  if (known !== undefined) {
+    return hasKnownExtension(title, known) ? title : `${title}.${known}`;
+  }
+  return title;
 }
 
 /** Format a byte size compactly for display in the viewer header. */
@@ -280,6 +327,11 @@ function sentenceOf(error: unknown): string {
 }
 
 let cachedPdfCanvasViewer: PdfCanvasViewerComponent | null = null;
+type CommentsPanelComponent =
+  typeof import("@/components/viewers/comments/comments-panel").CommentsPanel;
+let cachedCommentsPanel: CommentsPanelComponent | null = null;
+type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyActionDialog;
+let cachedActionDialog: ActionDialogComponent | null = null;
 const logLeafFailure = logFailure("journey.leafViewer");
 
 async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
@@ -308,50 +360,45 @@ async function read(
   if (entryId === null || entryId === "") return { kind: "no-file" };
 
   const locatorFormat = answer.locator?.format ?? null;
-  const preliminaryName = leafFileName(node.title, locatorFormat);
-  const preliminaryKind = leafViewerKind(preliminaryName, locatorFormat);
-  const preliminaryFile = leafViewerFile(domain.domain, entryId, preliminaryName, preliminaryKind);
-  const preliminaryEntry = resolveViewer(preliminaryFile);
-
-  // When the node title already carries an explicit extension keeper does not render (e.g. `.zip`,
-  // `.docx`) and no renderable locator format overrides it, skip bringing bytes to this device.
-  const hasExplicitExtension = extensionOf(node.title) !== null;
-  if (!readsBody(preliminaryEntry) && (hasExplicitExtension || locatorFormat !== null)) {
-    return preliminaryEntry.viewer === "unknown"
-      ? {
-          kind: "asset",
-          entryId,
-          file: preliminaryFile,
-          entry: preliminaryEntry,
-          Component: (await import("@/lib/viewers")).viewerComponentFor(preliminaryFile).Component,
-        }
-      : {
-          kind: "refused",
-          entryId,
-          file: preliminaryFile,
-          entry: preliminaryEntry,
-          sentence: NOT_HERE_SENTENCE,
-        };
+  // When the drive's locator format itself names a format keeper cannot draw from cache (e.g.
+  // `docx`, `pptx`, `xlsx`), skip bringing bytes to this device. Never decide from `node.title`:
+  // a title like `Release 0.14.2` is not a file extension (C1-REQ-07).
+  if (locatorFormat !== null) {
+    const preliminaryViewerName = leafViewerName(locatorFormat);
+    const preliminaryKind = leafViewerKind(preliminaryViewerName, locatorFormat);
+    const preliminaryEntry = resolveViewer({
+      name: preliminaryViewerName,
+      kind: preliminaryKind,
+    });
+    if (!readsBody(preliminaryEntry)) {
+      const preliminaryName = leafFileName(node.title, locatorFormat);
+      const preliminaryFile = leafViewerFile(
+        domain.domain,
+        entryId,
+        preliminaryName,
+        preliminaryKind,
+      );
+      return {
+        kind: "refused",
+        entryId,
+        file: preliminaryFile,
+        entry: preliminaryEntry,
+        sentence: NOT_HERE_SENTENCE,
+      };
+    }
   }
 
   onPhase("downloading");
   const meta = await filesReadonlyGet(domain.domain, entryId);
+  const viewerName = leafViewerName(locatorFormat, meta);
   const name = leafFileName(node.title, locatorFormat, meta);
-  const kind = leafViewerKind(name, locatorFormat, meta?.media_type);
+  const kind = leafViewerKind(viewerName, locatorFormat, meta?.media_type);
   const sizeLabel = formatBytes(meta?.size_bytes);
   const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel);
-  const entry = resolveViewer(file);
+  const entry = resolveViewer({ name: viewerName, kind });
 
   if (!readsBody(entry)) {
-    return entry.viewer === "unknown"
-      ? {
-          kind: "asset",
-          entryId,
-          file,
-          entry,
-          Component: (await import("@/lib/viewers")).viewerComponentFor(file).Component,
-        }
-      : { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
+    return { kind: "refused", entryId, file, entry, sentence: NOT_HERE_SENTENCE };
   }
 
   if (entry.viewer === "document" && entry.format === "pdf") {
@@ -369,20 +416,21 @@ async function read(
       }
       // If binary IPC is unavailable (e.g., stubbed unit test) or PDF exceeds cap, fall back.
     }
-    const { viewerComponentFor } = await import("@/lib/viewers");
-    const resolved = viewerComponentFor(file);
-    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
+    const { resolveViewerComponent } = await import("@/lib/viewers");
+    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
   }
 
-  if (entry.viewer !== "text") {
-    const { viewerComponentFor } = await import("@/lib/viewers");
-    const resolved = viewerComponentFor(file);
-    return { kind: "asset", entryId, file, entry: resolved.entry, Component: resolved.Component };
+  if (entry.viewer !== "text" && entry.viewer !== "unknown") {
+    const { resolveViewerComponent } = await import("@/lib/viewers");
+    return { kind: "asset", entryId, file, entry, Component: resolveViewerComponent(entry) };
   }
 
   try {
     const { text } = await filesReadonlyText(domain.domain, entryId);
-    return { kind: "text", entryId, openedId: entryId, file, entry, text };
+    // An unregistered extension or extensionless file whose bytes are valid UTF-8 opens as
+    // editable plain text (C1-REQ-05); non-UTF-8 or >2 MiB falls into `refused` below.
+    const resolvedEntry = entry.viewer === "unknown" ? PLAIN_TEXT_ENTRY : entry;
+    return { kind: "text", entryId, openedId: entryId, file, entry: resolvedEntry, text };
   } catch (error: unknown) {
     if (isCoreError(error) && NOT_SHOWN.has(error.reason)) {
       return { kind: "refused", entryId, file, entry, sentence: error.message };
@@ -412,10 +460,30 @@ export interface LeafViewerProps {
    * modal backdrop or "Back to river" footer.
    */
   standalone?: boolean;
+  /**
+   * When true, fills the in-app `FileWorkspace` covering the map (epic-open-and-read, story 1.3)
+   * without a modal backdrop or 52rem dialog cap, while keeping Escape, Close and Back to river.
+   */
+  embedded?: boolean;
+  /**
+   * Optional action to pop this file out into a separate OS window (C1-REQ-12); shown in the
+   * header and viewer context menu when the host supports separate file windows.
+   */
+  onOpenInWindow?(): void;
   /** Optional callback fired whenever the resolved filename changes (updates standalone window title). */
   onResolvedName?(name: string): void;
   /** Optional callback fired after this file is renamed or deleted from inside the viewer. */
   onMutated?(outcome: JourneyActionOutcome): void;
+  /**
+   * Optional thread id passed to `companion_open { threadId, prompt }` when putting passage
+   * comments into the chat (story 1.4, CV/AD-9).
+   */
+  commentThreadId?: string;
+  /**
+   * Optional handler that receives the finished comments draft (at most 8,000 characters) instead
+   * of opening the companion window (story 1.5 feeds the docked chat composer here).
+   */
+  onPutCommentsInChat?: PutCommentsInChat;
 }
 
 /** What a link the file holds does when clicked: the webview itself never navigates. */
@@ -507,6 +575,7 @@ function Body({
   onChange,
   onSave,
   onRetry,
+  onPassageSelect,
 }: {
   shown: Shown;
   title: string;
@@ -514,6 +583,7 @@ function Body({
   onChange(next: string): void;
   onSave(next: string): Promise<void>;
   onRetry(): void;
+  onPassageSelect(selection: PassageSelection | null): void;
 }) {
   switch (shown.kind) {
     case "loading":
@@ -564,6 +634,7 @@ function Body({
             onSave={savable ? onSave : undefined}
             preview={{ vaultId: null }}
             editor={TextEditorSurface}
+            onPassageSelect={onPassageSelect}
           />
         </div>
       );
@@ -587,6 +658,7 @@ const LEAF_FILES_SHELL: JourneyFilesShell = {
 
 type PendingNav =
   | { kind: "close" }
+  | { kind: "window" }
   | { kind: "reload" }
   | { kind: "jump"; node: GraphRiverNodeVm; depth: number }
   | { kind: "link"; link: string };
@@ -600,8 +672,12 @@ export function LeafViewer({
   onKeeperLink,
   openExternal = openUrl,
   standalone = false,
+  embedded = false,
+  onOpenInWindow,
   onResolvedName,
   onMutated,
+  commentThreadId,
+  onPutCommentsInChat,
 }: LeafViewerProps) {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
@@ -619,13 +695,29 @@ export function LeafViewer({
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
+  const [passageSelection, setPassageSelection] = useState<PassageSelection | null>(null);
+  const [comments, setComments] = useState<readonly PassageComment[]>([]);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const [commentComposing, setCommentComposing] = useState(false);
+  const [CommentsPanelView, setCommentsPanelView] = useState<CommentsPanelComponent | null>(
+    () => cachedCommentsPanel,
+  );
+  const [ActionDialogView, setActionDialogView] = useState<ActionDialogComponent | null>(
+    () => cachedActionDialog,
+  );
   /** A choice between its two texts was on its way when that was told last. */
   const waited = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const embeddedRef = useRef<HTMLElement>(null);
   const discardBarRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
   const loadGenRef = useRef(0);
   const dirtyRef = useRef(false);
+  const draftRef = useRef("");
+  const baseTextRef = useRef("");
+  const overChangedRef = useRef(false);
+  const openedEntryRef = useRef<string | null>(null);
+  const nameRef = useRef(node.title);
   const nodeRef = useRef(node);
   nodeRef.current = node;
   /** The node a file recreated by a save stands for now, in place of `node`. */
@@ -648,10 +740,41 @@ export function LeafViewer({
     setDisplayNameOverride(null);
     setVersionsOpen(false);
     setBothOpen(false);
+    setPassageSelection(null);
+    setComments([]);
+    setCommentsOpen(false);
+    setCommentComposing(false);
     waited.current = false;
     openedRef.current = null;
     restoredOverRef.current = null;
   }, [node.id]);
+
+  // Load the comments UI chunk only on first use (leaf-viewer chunk budget).
+  useEffect(() => {
+    if (!commentsOpen || cachedCommentsPanel !== null) return;
+    let live = true;
+    import("@/components/viewers/comments/comments-panel").then((mod) => {
+      cachedCommentsPanel = mod.CommentsPanel;
+      if (live) setCommentsPanelView(() => mod.CommentsPanel);
+    }, logLeafFailure);
+    return () => {
+      live = false;
+    };
+  }, [commentsOpen]);
+
+  // Load the rename/delete/variant action dialog only when first opened (keeps leaf-viewer &
+  // standalone-file-window well under the 30 KB chunk budget).
+  useEffect(() => {
+    if (actionDialog === null || cachedActionDialog !== null) return;
+    let live = true;
+    import("./journey-action-dialog").then((mod) => {
+      cachedActionDialog = mod.JourneyActionDialog;
+      if (live) setActionDialogView(() => mod.JourneyActionDialog);
+    }, logLeafFailure);
+    return () => {
+      live = false;
+    };
+  }, [actionDialog]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: keyed on scalar identity + `attempt` so parent re-renders never wipe an active draft.
   useEffect(() => {
@@ -672,8 +795,30 @@ export function LeafViewer({
         const before = restoredOverRef.current;
         restoredOverRef.current = null;
         if (next.kind === "text") {
-          setDraft(next.text);
-          setSavedText(next.text);
+          openedEntryRef.current = next.entryId;
+          const keptComments = leafDraftsStore.getState().getComments(domain.domain, next.entryId);
+          setComments(keptComments);
+          if (keptComments.length > 0) setCommentsOpen(true);
+          const kept = standalone
+            ? null
+            : leafDraftsStore.getState().getDraft(domain.domain, next.entryId);
+          if (kept !== null && kept.draft !== next.text) {
+            baseTextRef.current = kept.baseText;
+            overChangedRef.current = kept.baseText !== next.text;
+            draftRef.current = kept.draft;
+            setDraft(kept.draft);
+            setSavedText(next.text);
+            if (overChangedRef.current) setSaveError(CHANGED_MEANWHILE);
+          } else {
+            if (kept !== null) {
+              leafDraftsStore.getState().clearDraft(domain.domain, next.entryId);
+            }
+            baseTextRef.current = next.text;
+            overChangedRef.current = false;
+            draftRef.current = next.text;
+            setDraft(next.text);
+            setSavedText(next.text);
+          }
           if (before !== null) {
             const at = { server: domain.server, domain: domain.domain };
             describeAnew(client, at, { nodeId: nodeId(), before }, next.text).then((notice) => {
@@ -681,6 +826,14 @@ export function LeafViewer({
             }, logLeafFailure);
           }
         } else {
+          openedEntryRef.current = "entryId" in next ? next.entryId : null;
+          setComments([]);
+          setCommentsOpen(false);
+          setCommentComposing(false);
+          setPassageSelection(null);
+          baseTextRef.current = "";
+          overChangedRef.current = false;
+          draftRef.current = "";
           setDraft("");
           setSavedText("");
         }
@@ -697,8 +850,8 @@ export function LeafViewer({
   }, [client, domain.server, domain.domain, node.id, attempt, nodeId]);
 
   useEffect(() => {
-    if (!standalone) containerRef.current?.focus();
-  }, [standalone]);
+    if (!standalone) (embedded ? embeddedRef.current : containerRef.current)?.focus();
+  }, [standalone, embedded]);
 
   const savable =
     shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
@@ -750,6 +903,7 @@ export function LeafViewer({
       ? shown.file.name
       : node.title;
   const name = displayNameOverride ?? baseName;
+  nameRef.current = name;
 
   useEffect(() => {
     onResolvedName?.(name);
@@ -758,6 +912,11 @@ export function LeafViewer({
   const save = useCallback(
     async (nextText: string): Promise<boolean> => {
       if (shown.kind !== "text" || !savable || savingRef.current) return false;
+      if (overChangedRef.current) {
+        overChangedRef.current = false;
+        setSaveError(CHANGED_MEANWHILE);
+        return false;
+      }
       const gen = loadGenRef.current;
       savingRef.current = true;
       setSaving(true);
@@ -771,6 +930,11 @@ export function LeafViewer({
         if (loadGenRef.current !== gen) return false;
         if (res.recreated && res.entryId !== shown.entryId) {
           if (res.nodeId) recreatedRef.current = { of: nodeRef.current.id, id: res.nodeId };
+          leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+          leafDraftsStore
+            .getState()
+            .moveComments(domain.domain, shown.entryId, res.entryId, nodeId());
+          openedEntryRef.current = res.entryId;
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }
         if (res.conflictCopy) {
@@ -780,7 +944,23 @@ export function LeafViewer({
         }
         setSaves((n) => n + 1);
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
+        baseTextRef.current = nextText;
+        overChangedRef.current = false;
         setSavedText(nextText);
+        if (!standalone) {
+          if (draftRef.current === nextText) {
+            leafDraftsStore.getState().clearDraft(domain.domain, res.entryId);
+          } else {
+            leafDraftsStore.getState().setDraft({
+              domain: domain.domain,
+              entryId: res.entryId,
+              nodeId: nodeId(),
+              name: nameRef.current,
+              draft: draftRef.current,
+              baseText: nextText,
+            });
+          }
+        }
         setSaveMessage(res.sentence);
         if (res.notice !== undefined) setSaveError(res.notice);
         // The one place here a document is published: the person's Save wrote the file. A
@@ -797,15 +977,25 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved, nodeId],
+    [client, domain, shown, savable, savedText, edited, saved, nodeId, standalone],
   );
 
   const runNav = useCallback(
     (nav: PendingNav) => {
+      if (
+        !standalone &&
+        openedEntryRef.current !== null &&
+        (dirtyRef.current || nav.kind === "reload")
+      ) {
+        leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
+      }
+      overChangedRef.current = false;
       dirtyRef.current = false;
       setPendingNav(null);
       if (nav.kind === "close") {
         onClose();
+      } else if (nav.kind === "window") {
+        onOpenInWindow?.();
       } else if (nav.kind === "reload") {
         setAttempt((n) => n + 1);
       } else if (nav.kind === "jump") {
@@ -815,7 +1005,7 @@ export function LeafViewer({
         onKeeperLink?.(nav.link);
       }
     },
-    [onClose, onJump, onKeeperLink, standalone],
+    [domain.domain, onClose, onJump, onKeeperLink, onOpenInWindow, standalone],
   );
 
   const guardNav = useCallback(
@@ -841,8 +1031,53 @@ export function LeafViewer({
     }
   };
 
+  const updateComments = useCallback(
+    (updater: (prev: readonly PassageComment[]) => readonly PassageComment[]) => {
+      setComments((prev) => {
+        const next = updater(prev);
+        if (openedEntryRef.current !== null) {
+          leafDraftsStore.getState().setComments({
+            domain: domain.domain,
+            entryId: openedEntryRef.current,
+            nodeId: nodeId(),
+            items: next,
+          });
+        }
+        return next;
+      });
+    },
+    [domain.domain, nodeId],
+  );
+
+  const putCommentsInChat = useCallback<PutCommentsInChat>(
+    async (draftText) => {
+      if (onPutCommentsInChat !== undefined) return await onPutCommentsInChat(draftText);
+      return await companionOpen(
+        commentThreadId !== undefined
+          ? { threadId: commentThreadId, prompt: draftText }
+          : { prompt: draftText },
+      );
+    },
+    [onPutCommentsInChat, commentThreadId],
+  );
+
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
+    if (
+      shown.kind === "text" &&
+      event.altKey &&
+      event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      // macOS types another letter with Option held, so the key itself counts too.
+      (event.code === "KeyC" || event.key.toLowerCase() === "c")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      setCommentsOpen(true);
+      setCommentComposing(true);
+      return;
+    }
     if (
       savable &&
       (event.ctrlKey || event.metaKey) &&
@@ -866,6 +1101,13 @@ export function LeafViewer({
       event.preventDefault();
       event.stopPropagation();
       setBothOpen(false);
+      return;
+    }
+    if (commentsOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      setCommentComposing(false);
+      setCommentsOpen(false);
       return;
     }
     if (standalone) return;
@@ -935,6 +1177,20 @@ export function LeafViewer({
         onSelect: () => void save(draft),
       });
     }
+    if (shown.kind === "text") {
+      entries.push({
+        kind: "item",
+        id: "comment-selection",
+        label: "Comment on selection",
+        icon: <MessageSquarePlus className="size-3.5" />,
+        shortcut: "Alt Shift C",
+        disabled: passageSelection === null,
+        onSelect: () => {
+          setCommentsOpen(true);
+          setCommentComposing(true);
+        },
+      });
+    }
     entries.push({
       kind: "item",
       id: "reload",
@@ -951,6 +1207,15 @@ export function LeafViewer({
       disabled: !canManageFile,
       onSelect: toggleVersions,
     });
+    if (onOpenInWindow !== undefined) {
+      entries.push({
+        kind: "item",
+        id: "open-window",
+        label: "Open in a window",
+        icon: <AppWindow className="size-3.5" />,
+        onSelect: () => guardNav({ kind: "window" }),
+      });
+    }
     if (parent !== null) {
       entries.push({
         kind: "item",
@@ -1044,6 +1309,33 @@ export function LeafViewer({
               {saving ? "Saving…" : "Save"}
             </button>
           )}
+          {shown.kind === "text" && (
+            <>
+              <button
+                type="button"
+                className="journey-viewer-button"
+                aria-label="Comment on selection"
+                aria-keyshortcuts="Alt+Shift+C"
+                disabled={passageSelection === null}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setCommentsOpen(true);
+                  setCommentComposing(true);
+                }}
+              >
+                <MessageSquarePlus className="size-3.5" aria-hidden />
+                Comment
+              </button>
+              <button
+                type="button"
+                className="journey-viewer-button"
+                aria-expanded={commentsOpen}
+                onClick={() => setCommentsOpen((open) => !open)}
+              >
+                Comments{comments.length > 0 ? ` (${comments.length})` : ""}
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="journey-viewer-button"
@@ -1074,6 +1366,17 @@ export function LeafViewer({
             <Trash2 className="size-3.5" aria-hidden />
             Delete
           </button>
+          {onOpenInWindow !== undefined && !standalone && (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              aria-label="Open in a window"
+              onClick={() => guardNav({ kind: "window" })}
+            >
+              <AppWindow className="size-3.5" aria-hidden />
+              Open in window
+            </button>
+          )}
           {standalone ? (
             <button
               type="button"
@@ -1240,21 +1543,59 @@ export function LeafViewer({
               : null
           }
         >
-          <div className="journey-viewer-body" data-testid="journey-viewer-body">
-            <Body
-              shown={shown}
-              title={name}
-              draft={draft}
-              onChange={(next) => {
-                setDraft(next);
-                setSaveMessage(null);
-                setSaveError(null);
-              }}
-              onSave={async (next) => {
-                await save(next);
-              }}
-              onRetry={() => setAttempt((n) => n + 1)}
-            />
+          <div className="journey-viewer-split">
+            <div className="journey-viewer-body" data-testid="journey-viewer-body">
+              <Body
+                shown={shown}
+                title={name}
+                draft={draft}
+                onChange={(next) => {
+                  draftRef.current = next;
+                  setDraft(next);
+                  setSaveMessage(null);
+                  setSaveError(overChangedRef.current ? CHANGED_MEANWHILE : null);
+                  if (!standalone && shown.kind === "text") {
+                    if (next !== savedText) {
+                      leafDraftsStore.getState().setDraft({
+                        domain: domain.domain,
+                        entryId: shown.entryId,
+                        nodeId: nodeId(),
+                        name: nameRef.current,
+                        draft: next,
+                        baseText: baseTextRef.current,
+                      });
+                    } else if (!overChangedRef.current) {
+                      leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+                    }
+                  }
+                }}
+                onSave={async (next) => {
+                  await save(next);
+                }}
+                onRetry={() => setAttempt((n) => n + 1)}
+                onPassageSelect={setPassageSelection}
+              />
+            </div>
+            {commentsOpen && shown.kind === "text" && CommentsPanelView !== null && (
+              <CommentsPanelView
+                fileLink={node.link}
+                fileName={name}
+                selection={passageSelection}
+                composing={commentComposing}
+                onComposingChange={setCommentComposing}
+                comments={comments}
+                onAddComment={(item) => updateComments((prev) => [...prev, item])}
+                onRemoveComment={(id) =>
+                  updateComments((prev) => prev.filter((item) => item.id !== id))
+                }
+                onClearComments={() => updateComments(() => [])}
+                onPutInChat={putCommentsInChat}
+                onClose={() => {
+                  setCommentComposing(false);
+                  setCommentsOpen(false);
+                }}
+              />
+            )}
           </div>
         </WithVersions>
       </div>
@@ -1271,41 +1612,54 @@ export function LeafViewer({
         </footer>
       )}
       <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
-      <JourneyActionDialog
-        request={actionDialog}
-        client={client}
-        domain={domain}
-        // The organise commands are the app window's alone (`window_gate.rs`).
-        filesShell={standalone ? undefined : LEAF_FILES_SHELL}
-        onClose={() => setActionDialog(null)}
-        onComplete={(outcome) => {
-          onMutated?.(outcome);
-          if (outcome.kind === "renamed") {
-            const prevExt = extensionOf(name);
-            const nextExt = extensionOf(outcome.name);
-            if (!outcome.proposed) {
-              setDisplayNameOverride(outcome.name);
-              setSaveMessage(`Renamed to “${outcome.name}”.`);
-              if (prevExt !== nextExt && !dirty) {
-                setAttempt((n) => n + 1);
+      {actionDialog !== null && ActionDialogView !== null && (
+        <ActionDialogView
+          request={actionDialog}
+          client={client}
+          domain={domain}
+          // The organise commands are the app window's alone (`window_gate.rs`).
+          filesShell={standalone ? undefined : LEAF_FILES_SHELL}
+          onClose={() => setActionDialog(null)}
+          onComplete={(outcome) => {
+            onMutated?.(outcome);
+            if (outcome.kind === "renamed") {
+              const prevExt = extensionOf(name);
+              const nextExt = extensionOf(outcome.name);
+              if (!outcome.proposed) {
+                setDisplayNameOverride(outcome.name);
+                if (!standalone && openedEntryRef.current !== null) {
+                  leafDraftsStore
+                    .getState()
+                    .renameDraft(domain.domain, openedEntryRef.current, outcome.name);
+                  leafDraftsStore.getState().renameOpenLeaf(domain.domain, nodeId(), outcome.name);
+                }
+                setSaveMessage(`Renamed to “${outcome.name}”.`);
+                if (prevExt !== nextExt && !dirty) {
+                  setAttempt((n) => n + 1);
+                }
+              } else {
+                setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
               }
-            } else {
-              setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
+            } else if (outcome.kind === "created") {
+              // Why it is on the drive and no variant, the dialog says itself.
+              const { name: made, notice } = outcome.item;
+              if (notice === undefined) setSaveMessage(`Made the variant “${made}”.`);
+            } else if (outcome.kind === "deleted") {
+              if (outcome.proposed) {
+                setSaveMessage("Delete saved as a proposal awaiting review.");
+              } else {
+                if (!standalone && openedEntryRef.current !== null) {
+                  leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
+                  leafDraftsStore.getState().clearComments(domain.domain, openedEntryRef.current);
+                  leafDraftsStore.getState().setOpenLeaf(null);
+                }
+                dirtyRef.current = false;
+                onClose();
+              }
             }
-          } else if (outcome.kind === "created") {
-            // Why it is on the drive and no variant, the dialog says itself.
-            const { name: made, notice } = outcome.item;
-            if (notice === undefined) setSaveMessage(`Made the variant “${made}”.`);
-          } else if (outcome.kind === "deleted") {
-            if (outcome.proposed) {
-              setSaveMessage("Delete saved as a proposal awaiting review.");
-            } else {
-              dirtyRef.current = false;
-              onClose();
-            }
-          }
-        }}
-      />
+          }}
+        />
+      )}
     </>
   );
 
@@ -1316,6 +1670,22 @@ export function LeafViewer({
         className="journey-viewer journey-viewer-standalone"
         data-testid="journey-viewer"
         data-standalone="true"
+        onKeyDown={onKeyDown}
+        onContextMenu={onViewerContextMenu}
+      >
+        {content}
+      </section>
+    );
+  }
+  if (embedded) {
+    return (
+      <section
+        ref={embeddedRef}
+        aria-label={name}
+        tabIndex={-1}
+        className="journey-viewer journey-viewer-embedded"
+        data-testid="journey-viewer"
+        data-embedded="true"
         onKeyDown={onKeyDown}
         onContextMenu={onViewerContextMenu}
       >

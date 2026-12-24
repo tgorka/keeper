@@ -1,11 +1,12 @@
-import { render, screen, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   JOBS_NONE,
   JOBS_READ_FAILED,
   JOBS_TITLE,
   JobsSection,
 } from "@/components/settings/jobs-section";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import { type JobsVm, type JobVm, jobsSubscribe, jobsUnsubscribe } from "@/lib/ipc/client";
 
 vi.mock("@/lib/ipc/client", () => ({
@@ -42,12 +43,18 @@ function job(extra: Partial<JobVm> = {}): JobVm {
     failure: null,
     waiting: null,
     cancel: null,
+    note: null,
+    canCancel: false,
     ...extra,
   };
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+afterEach(() => {
+  resetCoreClientForTest();
 });
 
 describe("JobsSection", () => {
@@ -224,5 +231,167 @@ describe("JobsSection", () => {
     unmount();
 
     expect(jobsUnsubscribe).toHaveBeenCalledWith("sub-1");
+  });
+
+  it("shows the current step and renders unknown/new kinds sensibly (C5-REQ-05)", async () => {
+    shows({
+      domains: [
+        {
+          domain: "alpha",
+          freshness: "current",
+          asOfMs: null,
+          jobs: [
+            job({
+              id: "01WF",
+              kind: "workflow.run",
+              state: "claimed",
+              endedAtMs: null,
+              note: "Step 2: awaiting review",
+              result: { blobId: null, bytes: 240 },
+              canCancel: true,
+            }),
+          ],
+          pending: [],
+        },
+      ],
+    });
+
+    render(<JobsSection open />);
+
+    expect(await screen.findByText("workflow.run")).toBeTruthy();
+    expect(screen.getByText("Running")).toBeTruthy();
+    expect(screen.getByText("Step: Step 2: awaiting review")).toBeTruthy();
+    expect(screen.getByText("Result: inline (240 bytes)")).toBeTruthy();
+  });
+
+  it("offers Cancel only when canCancel is true and calls jobs.cancel (C5-REQ-05)", async () => {
+    const call = vi.fn(async () => ({
+      domain: "alpha",
+      descriptor: "jobs.cancel",
+      request_id: "r1",
+      job_id: "01MINE",
+      outcome: "accepted",
+      sentence: "Accepted: the job shows here after the next sync.",
+    }));
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+
+    shows({
+      domains: [
+        {
+          domain: "alpha",
+          freshness: "current",
+          asOfMs: null,
+          jobs: [
+            job({
+              id: "01MINE",
+              kind: "workflow.run",
+              state: "claimed",
+              endedAtMs: null,
+              result: null,
+              canCancel: true,
+            }),
+            job({
+              id: "01OTHER",
+              kind: "workflow.run",
+              state: "claimed",
+              endedAtMs: null,
+              result: null,
+              canCancel: false,
+            }),
+          ],
+          pending: [],
+        },
+      ],
+    });
+
+    render(<JobsSection open />);
+
+    const list = await screen.findByRole("list", { name: "Jobs in alpha" });
+    const items = within(list).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(within(items[0]).getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(within(items[1]).queryByRole("button", { name: "Cancel" })).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(within(items[0]).getByRole("button", { name: "Cancel" }));
+    });
+    expect(call).toHaveBeenCalledWith("jobs.cancel", { job_id: "01MINE" });
+  });
+
+  it("shows the refusal sentence when jobs.cancel is refused (C5-REQ-05)", async () => {
+    const call = vi.fn(async () => ({
+      domain: "alpha",
+      descriptor: "jobs.cancel",
+      request_id: "r2",
+      job_id: "01MINE",
+      outcome: "refused",
+      code: "forbidden",
+      sentence: "Only the submitter may cancel this job.",
+    }));
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+
+    shows({
+      domains: [
+        {
+          domain: "alpha",
+          freshness: "current",
+          asOfMs: null,
+          jobs: [
+            job({
+              id: "01MINE",
+              state: "queued",
+              endedAtMs: null,
+              result: null,
+              canCancel: true,
+            }),
+          ],
+          pending: [],
+        },
+      ],
+    });
+
+    render(<JobsSection open />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("Only the submitter may cancel this job.");
+  });
+
+  it("shows an error alert when jobs.cancel rejects with a CoreError", async () => {
+    const call = vi.fn(async () => {
+      throw {
+        code: "INVALID_ARGUMENT",
+        reason: "terminal",
+        message: "This job has already ended.",
+        retryable: false,
+      };
+    });
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+
+    shows({
+      domains: [
+        {
+          domain: "alpha",
+          freshness: "current",
+          asOfMs: null,
+          jobs: [
+            job({
+              id: "01MINE",
+              state: "claimed",
+              endedAtMs: null,
+              result: null,
+              canCancel: true,
+            }),
+          ],
+          pending: [],
+        },
+      ],
+    });
+
+    render(<JobsSection open />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("This job has already ended.");
   });
 });

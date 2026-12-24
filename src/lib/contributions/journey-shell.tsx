@@ -5,9 +5,9 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { lazy, type ReactNode, Suspense } from "react";
+import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
-import type { JourneyShell } from "@/components/graph-journey/shell-port";
+import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
@@ -20,15 +20,21 @@ import {
   filesReadonlyRoots,
   filesReadonlyText,
   filesRename,
+  filesUploadCancel,
+  filesUploadPlan,
+  filesUploadRun,
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
   sourceAskAgain,
   sourceOpen,
+  uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
-import { publishedPlaces, showPlaces } from "@/lib/places/published";
+import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
+import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -60,6 +66,32 @@ async function pickFolder(): Promise<string | null> {
   const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({ directory: true, multiple: false, title: "Export into this folder" });
   return typeof picked === "string" ? picked : null;
+}
+
+/** The system's own chooser, for files or folders to upload by path; `null` when none chosen. */
+async function pickSources(folders: boolean): Promise<string[] | null> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ multiple: true, directory: folders });
+  if (picked === null) return null;
+  const list = Array.isArray(picked) ? picked : [picked];
+  return list.length === 0 ? null : list;
+}
+
+/** Subscribe to OS file/folder drag-and-drop events on the current desktop webview. */
+async function onFileDrop(listener: (event: WindowFileDropEvent) => void): Promise<() => void> {
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "leave") {
+      listener({ type: "leave" });
+      return;
+    }
+    listener({
+      type: payload.type,
+      paths: "paths" in payload ? payload.paths : [],
+      position: payload.position,
+    });
+  });
 }
 
 /**
@@ -107,6 +139,11 @@ export const desktopJourneyShell: JourneyShell = {
     rename: filesRename,
     deletePlan: filesDeletePlan,
     delete: filesDelete,
+    uploadPlan: filesUploadPlan,
+    uploadRun: filesUploadRun,
+    uploadCancel: filesUploadCancel,
+    pickSources,
+    onFileDrop,
   },
   leftOut: { read: searchLeftOut, change: searchLeaveOut },
   pickFolder,
@@ -117,6 +154,22 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
+  commands: {
+    openCompanion: companionOpen,
+    pinnedCompanion: ensurePinnedCompanion,
+    moduleDrives: (module) => {
+      const create = createsStore.getState()[module];
+      return create?.drives ?? null;
+    },
+    prepareCreate: (module, drive) => {
+      const create = createsStore.getState()[module];
+      if (create == null) return `No creation form is available for ${module}.`;
+      if (create.open) return create.open(drive);
+      if (create.act.off !== null && create.act.off !== undefined) return create.act.off;
+      const result = create.act.run();
+      return typeof result === "string" ? result : null;
+    },
+  },
 };
 
 /**
@@ -132,6 +185,7 @@ const detachedJourneyShell: JourneyShell = {
   openLink: undefined,
   pictures: { read: readFile },
   nodeOpen: undefined,
+  commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
 };
 
 /**
@@ -140,6 +194,17 @@ const detachedJourneyShell: JourneyShell = {
  * window gate keeps to the app window (JP/AD-3).
  */
 export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
+  useEffect(() => {
+    let live = true;
+    void uiOpenFilesInWindowGet()
+      .then((value) => {
+        if (live) openFilesPrefStore.getState().setOpenInWindow(value);
+      })
+      .catch(logFailure("journey.openFilesPref"));
+    return () => {
+      live = false;
+    };
+  }, []);
   return (
     <>
       <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />

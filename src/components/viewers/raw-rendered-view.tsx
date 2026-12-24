@@ -52,6 +52,7 @@
  * properties FORM above them is HOLDING — the form's own bytes, never a second
  * parse of the buffer — without changing one byte of what a save writes.
  */
+import type { EditorView } from "@codemirror/view";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CsvTableOptions } from "@/components/notes/editor/csv-table";
 import { renderCsvTableInto } from "@/components/notes/editor/csv-table";
@@ -63,7 +64,14 @@ import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { withoutTextSubstitution } from "@/lib/text-entry";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
-import { buildHtmlView, spliceText, TEXT_RUN_ATTR } from "./html-view";
+import type { PassageSelection } from "@/lib/viewers/comment-types";
+import {
+  buildHtmlView,
+  NOT_EDITABLE_HERE,
+  spliceRun,
+  TEXT_RUN_ATTR,
+  type TextRun,
+} from "./html-view";
 import type { JsonParseError, JsonRow, JsonStructure } from "./json-structure";
 import { parseJsonlStructure, parseJsonStructure } from "./json-structure";
 import type { MarkdownEditing, MarkdownPreview, MarkdownPreviewOptions } from "./markdown-preview";
@@ -105,6 +113,8 @@ export interface RawEditorProps {
    * (story 51.1), and a panel replaces its target in place.
    */
   loadedFrom?: FileOrigin;
+  /** Optional selection listener for passage comments (story 1.4). */
+  onSelection?: (view: EditorView) => void;
 }
 
 /** What 44.16's CSV commands understand. A **notes vault** id and a target
@@ -213,6 +223,19 @@ export interface RawRenderedViewProps {
   /** Where the remembered view lives. Defaults to `document.cookie`; a test
    *  passing its own string is testing the memory rather than the jar. */
   cookie?: { read: () => string; write: (assignment: string) => void };
+  /**
+   * Called when the reader selects a passage in the rendered HTML page (its shadow root), Source,
+   * or Markdown preview (story 1.4, CV/AD-9). Absent means zero comment-selection work runs.
+   */
+  onPassageSelect?: (selection: PassageSelection | null) => void;
+}
+
+let selectionModulePromise: Promise<typeof import("./comments/selection")> | null = null;
+function loadSelectionModule(): Promise<typeof import("./comments/selection")> {
+  if (selectionModulePromise === null) {
+    selectionModulePromise = import("./comments/selection");
+  }
+  return selectionModulePromise;
 }
 
 /** What each view is called on its tab. The rendered one says what it IS —
@@ -304,40 +327,33 @@ function Notice({ children }: { children: React.ReactNode }): React.ReactElement
  */
 function HtmlPane({
   content,
+  loadedFrom,
   readOnly,
   onChange,
   onRefusal,
+  onPassageSelect,
 }: {
   content: string;
+  loadedFrom: FileOrigin;
   readOnly: boolean;
   onChange: ((next: string) => void) | undefined;
   onRefusal: (reason: string) => void;
+  onPassageSelect: ((selection: PassageSelection | null) => void) | undefined;
 }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  // Read imperatively: see the doc above. A dependency on `content` would
-  // remount the view on every keystroke.
-  const latest = useRef({ content, onChange, onRefusal });
-  latest.current = { content, onChange, onRefusal };
-  // The source the view was built from, which is what a splice is checked
-  // against — not the buffer, which the reader's own typing has already moved.
-  const builtFrom = useRef(content);
+  // Read imperatively so typing does not remount the shadow DOM under the caret.
+  const latest = useRef({ content, readOnly, onChange, onRefusal, onPassageSelect });
+  latest.current = { content, readOnly, onChange, onRefusal, onPassageSelect };
+  // The exact source the currently mounted shadow DOM and `runsRef` represent.
+  const builtFromRef = useRef<string | null>(null);
+  const runsRef = useRef<TextRun[]>([]);
+  // Edits emitted by this pane whose prop echo has not yet arrived, so we never
+  // treat our own keystroke echo as an outside file change.
+  const emittedRef = useRef<string[]>([]);
+  const [aligned, setAligned] = useState(true);
 
-  useEffect(() => {
-    const host = hostRef.current;
-    if (host === null) {
-      return;
-    }
-    builtFrom.current = latest.current.content;
-    const view = buildHtmlView(latest.current.content);
-    // A shadow root, and it is what makes keeping the document's own CSS safe.
-    // Rules inside one do not reach the tree around it and rules outside do not
-    // reach in, so a file that says `div { position: fixed }` styles itself and
-    // not this application. Without it the choice was between a document that
-    // looks like itself and an application that survives opening one.
-    //
-    // Attached once and reused: `attachShadow` throws on a second call, and this
-    // effect re-runs on every edit.
-    const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
+  const renderInto = useCallback((root: ShadowRoot, source: string, isReadOnly: boolean): void => {
+    const view = buildHtmlView(source);
     const sheets = view.styles.map((css) => {
       const element = document.createElement("style");
       // `textContent`, like everything else here. The rules were filtered for
@@ -346,8 +362,12 @@ function HtmlPane({
       return element;
     });
     root.replaceChildren(...sheets, view.node);
-    if (readOnly) {
-      return () => root.replaceChildren();
+    builtFromRef.current = source;
+    runsRef.current = view.runs;
+    emittedRef.current = [];
+    setAligned(view.aligned);
+    if (isReadOnly) {
+      return;
     }
     for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
       // A run of pure whitespace is a text node between two blocks — the
@@ -369,45 +389,132 @@ function HtmlPane({
       span.setAttribute("contenteditable", "plaintext-only");
       withoutTextSubstitution(span);
     }
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `loadedFrom`'s two halves rebuild the view when the open file changes.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (host === null) {
+      return;
+    }
+    // A shadow root, and it is what makes keeping the document's own CSS safe.
+    // Rules inside one do not reach the tree around it and rules outside do not
+    // reach in, so a file that says `div { position: fixed }` styles itself and
+    // not this application. Attached once and reused: `attachShadow` throws on
+    // a second call.
+    const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
+    renderInto(root, latest.current.content, readOnly);
+    let disposed = false;
+    let hadSelection = false;
+    const syncSelection = (fromShadowEvent: boolean): void => {
+      const report = latest.current.onPassageSelect;
+      if (report === undefined) return;
+      void loadSelectionModule().then((mod) => {
+        if (disposed) return;
+        const next = mod.readHtmlShadowSelection(root);
+        if (next !== null) {
+          hadSelection = true;
+          report(next);
+        } else if (hadSelection && fromShadowEvent) {
+          hadSelection = false;
+          report(null);
+        }
+      });
+    };
+    const onShadowSelect = (): void => syncSelection(true);
+    const onDocSelection = (): void => {
+      if (latest.current.onPassageSelect === undefined) return;
+      const active = document.activeElement;
+      if (active === host || root.contains(active)) {
+        syncSelection(true);
+      }
+    };
+    root.addEventListener("mouseup", onShadowSelect);
+    root.addEventListener("keyup", onShadowSelect);
+    document.addEventListener("selectionchange", onDocSelection);
+
     const onInput = (event: Event): void => {
       const span = (event.target as HTMLElement | null)?.closest<HTMLElement>(`[${TEXT_RUN_ATTR}]`);
-      const run = view.runs[Number(span?.getAttribute(TEXT_RUN_ATTR))];
-      if (span === null || span === undefined || run === undefined) {
+      const indexAttr = span?.getAttribute(TEXT_RUN_ATTR);
+      const current = builtFromRef.current;
+      if (
+        span === null ||
+        span === undefined ||
+        indexAttr === null ||
+        indexAttr === undefined ||
+        current === null
+      ) {
         return;
       }
-      const spliced = spliceText(builtFrom.current, run, span.textContent ?? "");
+      const spliced = spliceRun(
+        current,
+        runsRef.current,
+        Number(indexAttr),
+        span.textContent ?? "",
+      );
       if (!spliced.ok) {
         latest.current.onRefusal(spliced.reason);
         return;
       }
-      // The new file becomes what the next edit is checked against, so a second
-      // edit in another paragraph splices into the document as it now is.
-      builtFrom.current = spliced.text;
-      latest.current.onChange?.(spliced.text);
+      // Advance both the base buffer and every later run's offsets so repeated
+      // typing in this span or any later span writes each letter once (C1-REQ-02).
+      builtFromRef.current = spliced.text;
+      runsRef.current = spliced.runs;
+      if (latest.current.onChange !== undefined) {
+        emittedRef.current.push(spliced.text);
+        latest.current.onChange(spliced.text);
+      }
     };
     // On the shadow root, not on the host. An `input` event crosses the shadow
     // boundary, but crossing it RETARGETS `event.target` to the host — so a
     // listener out there would look for the edited span, find an element with
     // no run attribute on it, and drop every keystroke without a word. Inside
     // the root the target is the span that was typed into.
-    root.addEventListener("input", onInput);
+    if (!readOnly) {
+      root.addEventListener("input", onInput);
+    }
     return () => {
-      root.removeEventListener("input", onInput);
+      disposed = true;
+      root.removeEventListener("mouseup", onShadowSelect);
+      root.removeEventListener("keyup", onShadowSelect);
+      document.removeEventListener("selectionchange", onDocSelection);
+      if (!readOnly) {
+        root.removeEventListener("input", onInput);
+      }
+      builtFromRef.current = null;
+      runsRef.current = [];
+      emittedRef.current = [];
       root.replaceChildren();
     };
-    // `content` is deliberately absent from the dependencies: rebuilding on
-    // every keystroke would move the caret to the top of the document on every
-    // character, so the buffer is read imperatively through `latest` instead.
-    // (No suppression needed — the rule is not on here, and a suppression that
-    // suppresses nothing is a comment pretending to be a guarantee.)
-  }, [readOnly]);
+  }, [readOnly, loadedFrom.profileOrVaultId, loadedFrom.relativePath, renderInto]);
+
+  // Refresh the rendered page and drop stale ranges when the file changes outside
+  // this pane (C1-REQ-04), without rebuilding on echoes of our own typing.
+  useEffect(() => {
+    const root = hostRef.current?.shadowRoot ?? null;
+    if (root === null) {
+      return;
+    }
+    const echoedAt = emittedRef.current.indexOf(content);
+    if (echoedAt !== -1) {
+      emittedRef.current.splice(0, echoedAt + 1);
+      return;
+    }
+    if (content === builtFromRef.current) {
+      return;
+    }
+    renderInto(root, content, latest.current.readOnly);
+  }, [content, renderInto]);
 
   return (
-    <div
-      ref={hostRef}
-      data-testid={HTML_PANE_TESTID}
-      className="keeper-html-page h-full min-h-0 overflow-auto px-3 py-2 text-sm"
-    />
+    <div className="flex h-full min-h-0 flex-col">
+      {aligned || readOnly ? null : <Notice>{NOT_EDITABLE_HERE}</Notice>}
+      <div
+        ref={hostRef}
+        data-testid={HTML_PANE_TESTID}
+        className="keeper-html-page min-h-0 flex-1 overflow-auto px-3 py-2 text-sm"
+      />
+    </div>
   );
 }
 
@@ -605,6 +712,8 @@ function MarkdownPane({
   options,
   editing,
   onOutcome,
+  onPassageSelect,
+  lineOffset,
 }: {
   /** Display and aria only. Which file this is is {@link loadedFrom}. */
   fileName: string;
@@ -620,6 +729,8 @@ function MarkdownPane({
    */
   editing: Omit<MarkdownEditing, "label"> | null;
   onOutcome: (failure: string | null) => void;
+  onPassageSelect: ((selection: PassageSelection | null) => void) | undefined;
+  lineOffset: number;
 }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<MarkdownPreview | null>(null);
@@ -631,8 +742,8 @@ function MarkdownPane({
   // every rebuild, so a toolbar drawn from `editable` alone is clickable over no
   // editor for the whole of both windows, and every press in them is swallowed.
   const [mounted, setMounted] = useState(false);
-  const latest = useRef({ text, options, editing, onOutcome });
-  latest.current = { text, options, editing, onOutcome };
+  const latest = useRef({ text, options, editing, onOutcome, onPassageSelect, lineOffset });
+  latest.current = { text, options, editing, onOutcome, onPassageSelect, lineOffset };
   const editable = editing !== null;
   const shape = previewShape(options);
 
@@ -674,10 +785,38 @@ function MarkdownPane({
       return;
     }
     let disposed = false;
+    let hadSelection = false;
+    const reportFromView = (editorView: EditorView | null, allowClear: boolean): void => {
+      const report = latest.current.onPassageSelect;
+      if (report === undefined || editorView === null) return;
+      void loadSelectionModule().then((mod) => {
+        if (disposed) return;
+        const next = mod.readCodeMirrorSelection(editorView, "markdown", latest.current.lineOffset);
+        if (next !== null) {
+          hadSelection = true;
+          report(next);
+        } else if (hadSelection && allowClear) {
+          hadSelection = false;
+          report(null);
+        }
+      });
+    };
+    const onHostSelect = (): void => reportFromView(mountRef.current?.view ?? null, true);
+    host.addEventListener("mouseup", onHostSelect);
+    host.addEventListener("keyup", onHostSelect);
     void (async () => {
       const pane = await mountMarkdownPreview(host, latest.current.text, {
         vaultId: null,
         ...latest.current.options,
+        onSelection: (editorView) => {
+          if (latest.current.onPassageSelect === undefined) return;
+          if (!editorView.state.selection.main.empty) {
+            reportFromView(editorView, false);
+          } else if (hadSelection && editorView.hasFocus) {
+            hadSelection = false;
+            latest.current.onPassageSelect(null);
+          }
+        },
         // Indirected through the ref because the view outlives every render: a
         // handler captured here would report this pane's edits to the first
         // render's host forever.
@@ -707,6 +846,8 @@ function MarkdownPane({
     })();
     return () => {
       disposed = true;
+      host.removeEventListener("mouseup", onHostSelect);
+      host.removeEventListener("keyup", onHostSelect);
       mountRef.current?.destroy();
       mountRef.current = null;
       host.replaceChildren();
@@ -774,6 +915,7 @@ export function RawRenderedView({
   editor: Editor,
   csvOptions,
   cookie = DOCUMENT_COOKIE,
+  onPassageSelect,
 }: RawRenderedViewProps): React.ReactElement {
   // Story 51.5's third mode, and both halves of the question are here. WHETHER
   // this file may be written is `noteMode` — the frame's verdict, which reads
@@ -921,7 +1063,27 @@ export function RawRenderedView({
   const choose = (next: ViewMode): void => {
     setChosen(next);
     cookie.write(viewModeCookie(cookie.read(), format, next));
+    onPassageSelect?.(null);
   };
+
+  const hiddenLineOffset = useMemo(
+    () => (hiddenBlock === "" ? 0 : hiddenBlock.split("\n").length - 1),
+    [hiddenBlock],
+  );
+
+  const onSourceSelection = useCallback(
+    (editorView: EditorView) => {
+      if (onPassageSelect === undefined) return;
+      if (editorView.state.selection.main.empty) {
+        if (editorView.hasFocus) onPassageSelect(null);
+        return;
+      }
+      void loadSelectionModule().then((mod) => {
+        onPassageSelect(mod.readCodeMirrorSelection(editorView, "source"));
+      });
+    },
+    [onPassageSelect],
+  );
 
   const onOutcome = useCallback(
     // The text the PANE was given, which is the buffer minus anything hidden from
@@ -1003,6 +1165,7 @@ export function RawRenderedView({
             onChange={onChange}
             onSave={onSave}
             writingTools={writingTools}
+            onSelection={onPassageSelect !== undefined ? onSourceSelection : undefined}
           />
         ) : rendered === "markdown" ? (
           <MarkdownPane
@@ -1010,6 +1173,8 @@ export function RawRenderedView({
             loadedFrom={loadedFrom}
             text={shown}
             options={preview}
+            onPassageSelect={onPassageSelect}
+            lineOffset={hiddenLineOffset}
             // One buffer and one Save, which is the whole of how Note mode adds
             // no write path: an edit here is the same `onChange` the Source tab
             // reports and `Mod-s` is the same `onSave` it calls.
@@ -1034,6 +1199,7 @@ export function RawRenderedView({
         ) : rendered === "html" ? (
           <HtmlPane
             content={content}
+            loadedFrom={loadedFrom}
             readOnly={readOnly === true}
             onChange={onChange}
             // The banner Story 45.4 already built for a preview that refused:
@@ -1041,6 +1207,7 @@ export function RawRenderedView({
             // act on bytes, with a sentence — and it clears when the buffer
             // changes, which is exactly when the refusal stops being true.
             onRefusal={onOutcome}
+            onPassageSelect={onPassageSelect}
           />
         ) : structure !== null ? (
           <StructurePane structure={structure} />

@@ -1,8 +1,9 @@
 //! The companion window's native opener (CO/AD-4, CO/AD-8): `companion_open
-//! {threadId? | prompt?}` opens the companion window at a conversation, or at
-//! a new one with its text filled in, and answers only whether it opened. Its
-//! answer is a `bool`, or the refusal's sentence: no address, no code and no
-//! origin ever reaches a webview (`window_gate::never_a_webviews`).
+//! {threadId?, prompt?}` opens the companion window at a conversation, at a
+//! new one with its text filled in, or at a conversation with a draft text,
+//! and answers only whether it opened. Its answer is a `bool`, or the
+//! refusal's sentence: no address, no code and no origin ever reaches a
+//! webview (`window_gate::never_a_webviews`).
 //!
 //! keeper's main window and the detached Atlas may invoke it. What they may
 //! not see travels here alone: where the window goes, which issues
@@ -20,13 +21,14 @@ use crate::core_ipc::CoreError;
 pub async fn companion_open(
     webview: tauri::Webview,
     thread_id: Option<String>,
+    environment_id: Option<String>,
     prompt: Option<String>,
 ) -> Result<bool, CoreError> {
     crate::core_ipc::admit(webview.label())?;
     // Where keeper hosts no companion: said before the input is looked at.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (&thread_id, &prompt);
+        let _ = (&thread_id, &environment_id, &prompt);
         return Err(CoreError {
             code: "UNSUPPORTED".to_owned(),
             reason: "desktop_only".to_owned(),
@@ -37,9 +39,21 @@ pub async fn companion_open(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use tauri::Manager as _;
-        let place = linked::place(thread_id, prompt).await?;
-        crate::companion_window::open(webview.app_handle(), place).await
+        open_target(webview.app_handle(), thread_id, environment_id, prompt).await
     }
+}
+
+/// Open the companion window at a local or linked target from keeper's own
+/// process (used by `companion_open` and `pinned_companion`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) async fn open_target(
+    app: &tauri::AppHandle,
+    thread_id: Option<String>,
+    environment_id: Option<String>,
+    prompt: Option<String>,
+) -> Result<bool, CoreError> {
+    let place = linked::place(thread_id, environment_id, prompt).await?;
+    crate::companion_window::open(app, place).await
 }
 
 /// `operation` was dispatched for a page through `core_call`, and was `done`
@@ -50,7 +64,7 @@ pub async fn companion_open(
 /// mode keeper runs the window is this process's.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) async fn tried(
-    host: &impl crate::companion_window::Host,
+    host: &impl crate::companion_window::IntoHost,
     operation: &str,
     done: bool,
 ) -> Result<(), CoreError> {
@@ -75,17 +89,20 @@ pub(crate) use linked::loopback;
 // The window asks for them when its page stands on the server's sign-in page
 // (`companion_window::pairing`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) use linked::{sign_in, SignIn};
+pub(crate) use keeper_companion_host::companion_window::pairing::SignIn;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use linked::sign_in;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod linked {
     use keeper_companion_api::{
         CompanionNoInput, CompanionSettingsVm, WindowInput, WindowPlaceVm, WindowSignInInput,
-        WindowSignInVm, ASK_FIRST, SETTINGS, WINDOW, WINDOW_SIGN_IN,
+        ASK_FIRST, SETTINGS, WINDOW, WINDOW_SIGN_IN,
     };
     use serde::Serialize;
     use serde_json::Value;
 
+    use super::SignIn;
     use crate::core_ipc::{native_call, person_call, CoreError};
 
     /// How long the list of destinations waits for the companion's answer.
@@ -99,21 +116,19 @@ mod linked {
     /// Where the window goes: an address no command answers.
     pub(super) async fn place(
         thread_id: Option<String>,
+        environment_id: Option<String>,
         prompt: Option<String>,
     ) -> Result<WindowPlaceVm, CoreError> {
-        native_call(WINDOW, sent(WindowInput { thread_id, prompt }))
-            .await?
-            .read()
-    }
-
-    /// What asking to sign the window in came to.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(crate) enum SignIn {
-        /// Load this address, once.
-        At(WindowSignInVm),
-        /// The session was taken back or lost: ask the person in keeper's own
-        /// dialog, then ask again `confirmed`.
-        AskFirst,
+        native_call(
+            WINDOW,
+            sent(WindowInput {
+                thread_id,
+                environment_id,
+                prompt,
+            }),
+        )
+        .await?
+        .read()
     }
 
     /// A one-time code for the window whose page stands on the server's

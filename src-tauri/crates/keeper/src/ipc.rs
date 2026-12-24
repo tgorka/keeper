@@ -1809,7 +1809,6 @@ pub(crate) fn capabilities_of(_state: &AppState) -> CapabilitiesVm {
         // needs the app to supply its own drag region and traffic-light clearance.
         overlay_title_bar: cfg!(all(desktop, target_os = "macos")),
         notes: notes_available(_state),
-        sessions: sessions_capability_of(cfg!(desktop), crate::sessions_root::any()),
         // On-device transcription (AD-349): the engine's own availability
         // probe — Apple silicon and macOS ≥ 15 on the Mac, `Unsupported`
         // everywhere else. The models are a separate state.
@@ -1888,18 +1887,6 @@ pub fn platform_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 pub(crate) fn notes_available(_state: &AppState) -> bool {
     true
 }
-
-/// The sessions board's gate (98.2 #6, AD-27): desktop, or a sessions zone here.
-fn sessions_capability_of(desktop: bool, zone_here: bool) -> bool {
-    desktop || zone_here
-}
-
-/// Said when a capability that can change while keeper runs has changed —
-/// today the phone's `sessions`, when its first zone lands or its last goes
-/// (98.2). The webview asks `capabilities` again; the payload is empty. Only
-/// a phone says it: the Mac's capabilities do not change while keeper runs.
-#[cfg(not(desktop))]
-pub const CAPABILITIES_CHANGED_EVENT: &str = "keeper://capabilities-changed";
 
 /// The same answer for a caller that holds an app handle rather than the state —
 /// the tray, which decides at menu-build time whether the notes section exists at
@@ -11993,57 +11980,6 @@ pub fn menu_bar_presence_set(enabled: bool) -> Result<(), IpcError> {
     )))
 }
 
-/// Read the default fold state of a session's spaces (Story 49.3, FR-276). Reads the
-/// persisted `sessions.spaces_folded` setting (default off — spaces arrive unfolded).
-/// The DEFAULT only: a space somebody folded by hand is remembered in the frontend's
-/// `keeper_session_spaces_fold` cookie and never travels through here. Errors funnel
-/// through [`to_ipc_error`].
-#[cfg(desktop)]
-#[tauri::command]
-pub fn sessions_spaces_folded_get(state: State<'_, AppState>) -> Result<bool, IpcError> {
-    state
-        .accounts
-        .sessions_spaces_folded_get(&state.platform)
-        .map_err(to_ipc_error)
-}
-
-/// Mobile stub for [`sessions_spaces_folded_get`]: the Sessions surface is desktop-only
-/// (`sessions_ipc`'s twins all refuse there), so no space is ever rendered on iOS and
-/// `false` — nothing arrives folded — is the honest answer, whatever a desktop wrote.
-#[cfg(not(desktop))]
-#[tauri::command]
-pub fn sessions_spaces_folded_get() -> Result<bool, IpcError> {
-    Ok(false)
-}
-
-/// Set the default fold state of a session's spaces (Story 49.3, FR-276). Persists into
-/// the `settings` k/v table under `sessions.spaces_folded`. Nothing else moves: spaces
-/// the person folded or unfolded by hand keep their recorded answer, and only the ones
-/// with nothing recorded follow the new value. Errors funnel through [`to_ipc_error`].
-#[cfg(desktop)]
-#[tauri::command]
-pub fn sessions_spaces_folded_set(
-    state: State<'_, AppState>,
-    folded: bool,
-) -> Result<(), IpcError> {
-    state
-        .accounts
-        .sessions_spaces_folded_set(&state.platform, folded)
-        .map_err(to_ipc_error)
-}
-
-/// Mobile stub for [`sessions_spaces_folded_set`]: an honest `Unsupported`
-/// (`retriable: false`) with nothing persisted — the default for a desktop-only surface
-/// must not be changed from a phone that cannot show it.
-#[cfg(not(desktop))]
-#[tauri::command]
-pub fn sessions_spaces_folded_set(folded: bool) -> Result<(), IpcError> {
-    let _ = folded;
-    Err(to_ipc_error(CoreError::Unsupported(
-        "a session's spaces are a desktop-only surface".to_owned(),
-    )))
-}
-
 /// Read the per-Chat notification mode for `(accountId, roomId)` (Story 10.2). Resolves
 /// the account's live `Client` and reads the synced Matrix push-rule mode. A room-not-
 /// found / inactive account funnels through [`to_ipc_error`] to `TimelineUnavailable`.
@@ -12761,22 +12697,6 @@ mod tests {
     #[test]
     fn build_commit_names_the_build() {
         assert!(!build_commit().is_empty());
-    }
-
-    #[test]
-    fn sessions_capability_requires_desktop_or_zone() {
-        assert!(
-            sessions_capability_of(false, true),
-            "a phone with a sessions zone has the board"
-        );
-        assert!(
-            !sessions_capability_of(false, false),
-            "a phone with none has no board"
-        );
-        assert!(
-            sessions_capability_of(true, false),
-            "the Mac's board needs no zone to be offered"
-        );
     }
 
     #[test]

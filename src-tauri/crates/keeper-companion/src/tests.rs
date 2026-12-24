@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use keeper_companion_api::{
     CompanionReason, HistoryState, KeepInput, KeepScope, NextInput, OrganizeChange, OrganizeInput,
-    SaveInput, Shelf, ThreadsInput, WindowInput, WindowSignInInput,
+    SaveInput, SendInput, Shelf, StopInput, ThreadsInput, TranscriptInput, WindowInput,
+    WindowSignInInput,
 };
 use keeper_ports::companion::{
     Change, CompanionError, CompanionServer as _, Consent, ConsentScope, DriveFacts, GrantState,
-    History as _, ProjectRecord, Reader, Refusal, ServerFacts, Snapshot, ThreadRecord,
-    WindowSession, Written,
+    History as _, Pending, PendingApproval, ProjectRecord, Reader, Refusal, Role, RunPhase,
+    ServerFacts, Snapshot, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot, ToolCallRecord,
+    ToolCallStatus, WindowSession, Written,
 };
 use keeper_testkit::companion::{
     Command, FakeCompanionServer, RecordedHome, Script, ENVIRONMENT, HOLDS_UNTIL_MS, WINDOW_CODE,
@@ -19,8 +21,8 @@ use keeper_testkit::companion::{
 use crate::bench::{settle, soon, Bench};
 use crate::health::Stopped;
 use crate::{
-    connect, history, index, organize, settings, status, window, Companion, Connection, Fault,
-    Listing, Notice, Notices,
+    connect, history, index, organize, send, settings, status, transcript, window, Companion,
+    Connection, Fault, Listing, Notice, Notices,
 };
 
 /// Every operation other than `status` and `settings`, each answered. A yes
@@ -50,6 +52,20 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
     let save = SaveInput {
         thread_id: "t1".to_owned(),
     };
+    let read_transcript = TranscriptInput {
+        thread_id: "t1".to_owned(),
+        after_sequence: None,
+    };
+    let send_msg = SendInput {
+        thread_id: "t1".to_owned(),
+        text: "hello".to_owned(),
+        command_id: "cmd-1".to_owned(),
+        message_id: None,
+    };
+    let stop_run = StopInput {
+        thread_id: "t1".to_owned(),
+        command_id: Some("cmd-stop-1".to_owned()),
+    };
     let place = WindowInput::default();
     let sign_in = WindowSignInInput { confirmed: true };
     vec![
@@ -66,6 +82,14 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         ("disconnect", connect::disconnect(companion).await.map(drop)),
         ("keep", history::keep(companion, keep).await.map(drop)),
         ("save", history::save(companion, save).await.map(drop)),
+        (
+            "transcript",
+            transcript::transcript(companion, read_transcript)
+                .await
+                .map(drop),
+        ),
+        ("send", send::send(companion, send_msg).await.map(drop)),
+        ("stop", send::stop(companion, stop_run).await.map(drop)),
         ("window", window::window(companion, place).await.map(drop)),
         (
             "window_sign_in",
@@ -454,15 +478,23 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     let bench = Bench::new(Script::connected());
     let to = |thread_id: Option<&str>, prompt: Option<&str>| WindowInput {
         thread_id: thread_id.map(str::to_owned),
+        environment_id: None,
         prompt: prompt.map(str::to_owned),
     };
     for (input, ends) in [
         (to(None, None), "/"),
         (to(Some("t1"), None), "/thread/t1"),
+        (to(Some("t1"), Some("")), "/thread/t1"),
+        (to(Some("t1"), Some("  \t ")), "/thread/t1"),
+        (
+            to(Some("t1"), Some("write it")),
+            "/thread/t1?prompt=write it",
+        ),
         // As long as T3's own server takes one, in characters.
         (to(Some(&"é".repeat(512)), None), "é"),
         (to(None, Some("write it")), "/new?prompt=write it"),
-        (to(None, Some("")), "/new?prompt="),
+        (to(None, Some("")), "/"),
+        (to(None, Some("   ")), "/"),
     ] {
         let place = window::window(&bench.companion, input)
             .await
@@ -473,11 +505,15 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     }
     assert!(bench.fake.commands().is_empty());
     for (input, field) in [
-        (to(Some("t1"), Some("x")), "threadId"),
         (to(Some(" "), None), "threadId"),
+        (to(Some(" "), Some("x")), "threadId"),
         (to(Some(&"x".repeat(513)), None), "threadId"),
         (
             to(None, Some(&"x".repeat(window::PROMPT_MAX + 1))),
+            "prompt",
+        ),
+        (
+            to(Some("t1"), Some(&"x".repeat(window::PROMPT_MAX + 1))),
             "prompt",
         ),
     ] {
@@ -510,6 +546,94 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
         Err(Fault::Unavailable(CompanionReason::NotConnected))
     );
     assert_eq!(bench.fake.commands().len(), 4);
+}
+
+/// CV/AD-5, C2-REQ-06, C2-REQ-08: linked environment threads pass through
+/// `/linked/<via>/<environment>/<thread>?connect=true` on loopback, validate
+/// `environmentId`, and surface unpaired-link and asleep-machine refusals.
+#[tokio::test]
+async fn a_linked_conversation_validates_and_maps_refusals() {
+    let bench = Bench::new(Script::connected());
+    let place = window::window(
+        &bench.companion,
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("env-peer".to_owned()),
+            prompt: Some("check logs".to_owned()),
+        },
+    )
+    .await
+    .expect("linked place");
+    assert!(
+        place
+            .url
+            .ends_with("/linked/env-fake/env-peer/t-remote?connect=true&prompt=check logs"),
+        "{}",
+        place.url
+    );
+
+    // Invalid environmentId or environmentId without threadId is refused.
+    for input in [
+        WindowInput {
+            thread_id: None,
+            environment_id: Some("env-peer".to_owned()),
+            prompt: None,
+        },
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("..".to_owned()),
+            prompt: None,
+        },
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("env/slash".to_owned()),
+            prompt: None,
+        },
+    ] {
+        match window::window(&bench.companion, input).await {
+            Err(Fault::Invalid { field, .. }) => assert_eq!(field, "environmentId"),
+            other => panic!("expected invalid environmentId, got {other:?}"),
+        }
+    }
+
+    // Unpaired link and asleep machine refusals map to distinct Faults and OpErrors.
+    bench.fake.script(|script| {
+        script
+            .linked_errors
+            .insert("env-unpaired".to_owned(), CompanionError::LinkNotPaired);
+        script
+            .linked_errors
+            .insert("env-asleep".to_owned(), CompanionError::PeerUnreachable);
+    });
+    let unpaired = window::window(
+        &bench.companion,
+        WindowInput {
+            thread_id: Some("t-1".to_owned()),
+            environment_id: Some("env-unpaired".to_owned()),
+            prompt: None,
+        },
+    )
+    .await
+    .expect_err("unpaired link");
+    assert_eq!(unpaired, Fault::LinkNotPaired);
+    let err = crate::module::op_error(unpaired);
+    assert_eq!(err.reason, keeper_companion_api::LINK_NOT_PAIRED);
+    assert!(err.detail.contains("Settings"), "{}", err.detail);
+
+    let asleep = window::window(
+        &bench.companion,
+        WindowInput {
+            thread_id: Some("t-1".to_owned()),
+            environment_id: Some("env-asleep".to_owned()),
+            prompt: None,
+        },
+    )
+    .await
+    .expect_err("asleep machine");
+    assert_eq!(asleep, Fault::PeerUnreachable);
+    let err = crate::module::op_error(asleep);
+    assert_eq!(err.reason, keeper_companion_api::PEER_UNREACHABLE);
+    assert!(err.detail.contains("asleep"), "{}", err.detail);
 }
 
 /// CO/AD-8: a window is its connection's first until one was signed in, and
@@ -553,6 +677,7 @@ async fn settings_shows_what_was_found_chosen_and_who_reads() {
         id: id.to_owned(),
         title: title.to_owned(),
         workspace_root: Some(format!("/somewhere/deep/{id}")),
+        pinned_at_ms: None,
         archived,
     };
     bench.companion.listing(|listing| {
@@ -757,6 +882,7 @@ async fn a_chosen_project_keeps_its_name_while_the_server_is_away() {
         id: id.to_owned(),
         title: title.to_owned(),
         workspace_root: None,
+        pinned_at_ms: None,
         archived: false,
     };
     let bench = Bench::new(Script {
@@ -1021,6 +1147,7 @@ fn the_listing_follows_the_server_and_never_goes_back() {
         id: "p9".to_owned(),
         title: "Only in the archive".to_owned(),
         workspace_root: None,
+        pinned_at_ms: None,
         archived: true,
     }]);
     assert!(listing.project("p9").is_some());
@@ -1065,4 +1192,632 @@ async fn a_slow_listener_is_told_to_look_again() {
     tokio::pin!(waiting);
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     assert_eq!(notices.moved(), waiting.await);
+}
+
+/// C2-REQ-10, C2-REQ-12: `companion.send` carries one command id (reused on
+/// retry), validates inputs, and `companion.stop` dispatches a stop command.
+#[tokio::test]
+async fn send_and_stop_validate_and_carry_one_command_id() {
+    let bench = Bench::new(Script {
+        threads: vec![ThreadRecord {
+            id: "t1".to_owned(),
+            project_id: "p1".to_owned(),
+            title: "Chat".to_owned(),
+            ..ThreadRecord::default()
+        }],
+        ..Script::connected()
+    });
+
+    for (input, field) in [
+        (
+            SendInput {
+                thread_id: " ".to_owned(),
+                text: "hi".to_owned(),
+                command_id: "cmd-1".to_owned(),
+                message_id: None,
+            },
+            "threadId",
+        ),
+        (
+            SendInput {
+                thread_id: "t1".to_owned(),
+                text: "   ".to_owned(),
+                command_id: "cmd-1".to_owned(),
+                message_id: None,
+            },
+            "text",
+        ),
+        (
+            SendInput {
+                thread_id: "t1".to_owned(),
+                text: "hi".to_owned(),
+                command_id: " ".to_owned(),
+                message_id: None,
+            },
+            "commandId",
+        ),
+        (
+            SendInput {
+                thread_id: "t1".to_owned(),
+                text: "x".repeat(send::SEND_TEXT_MAX + 1),
+                command_id: "cmd-1".to_owned(),
+                message_id: None,
+            },
+            "text",
+        ),
+    ] {
+        match send::send(&bench.companion, input).await {
+            Err(Fault::Invalid { field: at, .. }) => assert_eq!(at, field),
+            other => panic!("expected invalid {field}, got {other:?}"),
+        }
+    }
+
+    let first = send::send(
+        &bench.companion,
+        SendInput {
+            thread_id: "t1".to_owned(),
+            text: "Hello agent".to_owned(),
+            command_id: "cmd-fixed".to_owned(),
+            message_id: Some("msg-fixed".to_owned()),
+        },
+    )
+    .await
+    .expect("sent");
+    assert_eq!(first.command_id, "cmd-fixed");
+    assert_eq!(first.message_id, "msg-fixed");
+
+    // Retrying with the exact same commandId returns the original sequence.
+    let retry = send::send(
+        &bench.companion,
+        SendInput {
+            thread_id: "t1".to_owned(),
+            text: "Hello agent".to_owned(),
+            command_id: "cmd-fixed".to_owned(),
+            message_id: Some("msg-fixed".to_owned()),
+        },
+    )
+    .await
+    .expect("idempotent retry");
+    assert_eq!(retry.sequence, first.sequence);
+
+    let stopped = send::stop(
+        &bench.companion,
+        StopInput {
+            thread_id: "t1".to_owned(),
+            command_id: Some("cmd-stop".to_owned()),
+        },
+    )
+    .await
+    .expect("stopped");
+    assert!(stopped.sequence > first.sequence);
+    assert!(bench.fake.commands().contains(&Command::Stop {
+        thread_id: "t1".to_owned(),
+        command_id: "cmd-stop".to_owned(),
+    }));
+}
+
+/// C2-REQ-11, C2-REQ-12: `companion.transcript` returns a redacted snapshot on
+/// opening, streams live text deltas and pending approvals via long poll, and
+/// stops immediately when the device switch turns off.
+#[tokio::test]
+async fn transcript_streams_redacted_snapshot_and_live_deltas() {
+    let mut script = Script::connected();
+    script.thread_snapshots.insert(
+        "t1".to_owned(),
+        ThreadSnapshot {
+            thread_id: "t1".to_owned(),
+            title: "Plan".to_owned(),
+            sequence: 10,
+            run_id: Some("run-1".to_owned()),
+            run_phase: RunPhase::Running,
+            last_error: None,
+            pending: None,
+            items: vec![
+                ThreadItem::Message {
+                    id: "u1".to_owned(),
+                    role: Role::Person,
+                    text: "Check status".to_owned(),
+                    streaming: false,
+                    at_ms: 100,
+                    inherited: false,
+                    attachments: Vec::new(),
+                },
+                ThreadItem::ToolCall(ToolCallRecord {
+                    id: "tc1".to_owned(),
+                    name: "command_execution".to_owned(),
+                    title: Some("git status".to_owned()),
+                    status: ToolCallStatus::Completed,
+                    at_ms: 101,
+                }),
+            ],
+        },
+    );
+    let bench = Bench::new(script);
+
+    let mut cur = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t1".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("opening snapshot");
+    assert!(cur.reset);
+    assert_eq!(cur.title, "[Plan]", "redactor ran on title");
+    assert!(cur.sequence >= 10);
+    assert_eq!(cur.items.len(), 2);
+    if !cur.live {
+        cur = soon(transcript::transcript(
+            &bench.companion,
+            TranscriptInput {
+                thread_id: "t1".to_owned(),
+                after_sequence: Some(cur.sequence),
+            },
+        ))
+        .await
+        .expect("live transition");
+    }
+    assert!(cur.live);
+
+    // Start a long-poll waiting for deltas past the current sequence.
+    let companion = Arc::clone(&bench.companion);
+    let after_open = cur.sequence;
+    let polling = tokio::spawn(async move {
+        transcript::transcript(
+            &companion,
+            TranscriptInput {
+                thread_id: "t1".to_owned(),
+                after_sequence: Some(after_open),
+            },
+        )
+        .await
+    });
+    settle().await;
+
+    bench.fake.thread_delta(
+        "t1",
+        ThreadDelta::TextDelta {
+            message_id: "a1".to_owned(),
+            offset: 0,
+            chunk: "Streaming reply".to_owned(),
+            done: false,
+        },
+    );
+    bench.fake.thread_delta(
+        "t1",
+        ThreadDelta::PendingApproval(Some(PendingApproval {
+            request_id: "req-1".to_owned(),
+            kind: Pending::Approval,
+            label: Some("command".to_owned()),
+            prompt: Some("rm -rf /tmp/x".to_owned()),
+            at_ms: 200,
+        })),
+    );
+
+    let next = soon(polling).await.expect("join").expect("incremental");
+    assert!(!next.reset);
+    assert!(next.sequence > after_open);
+    assert!(!next.events.is_empty());
+
+    // Turning the switch off cancels any waiting long-poll and drops streams.
+    let companion = Arc::clone(&bench.companion);
+    let after = next.sequence;
+    let waiting_poll = tokio::spawn(async move {
+        transcript::transcript(
+            &companion,
+            TranscriptInput {
+                thread_id: "t1".to_owned(),
+                after_sequence: Some(after),
+            },
+        )
+        .await
+    });
+    settle().await;
+    bench.switch.turn(false);
+    assert_eq!(
+        soon(waiting_poll).await.expect("join"),
+        Err(Fault::Unavailable(CompanionReason::Off))
+    );
+    transcript::stopped(&bench.companion);
+}
+
+/// Review #1: T3 `offset` counts UTF-16 code units (JS string length).
+/// Polish text and emoji across several chunks, repeated chunks, past-end
+/// offsets and offsets inside a surrogate pair must never lose text before them.
+#[tokio::test]
+async fn transcript_counts_utf16_offsets_for_polish_and_emoji_chunks() {
+    use crate::bench::Planted;
+    use keeper_companion_api::{TranscriptDeltaVm, TranscriptItemVm};
+
+    let mut script = Script::connected();
+    script.thread_snapshots.insert(
+        "t-utf16".to_owned(),
+        ThreadSnapshot {
+            thread_id: "t-utf16".to_owned(),
+            title: "Polish".to_owned(),
+            sequence: 1,
+            run_id: Some("r1".to_owned()),
+            run_phase: RunPhase::Running,
+            last_error: None,
+            pending: None,
+            items: Vec::new(),
+        },
+    );
+    let bench = Bench::redacting(script, Arc::new(Planted(Vec::new())));
+
+    let opening = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-utf16".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("opening");
+
+    // "zaż" = 3 UTF-16 units (4 UTF-8 bytes), "ółć" = 3 UTF-16 units (6 UTF-8 bytes),
+    // " 😀" = 3 UTF-16 units (1 + 2 surrogate pair), " gęślą 🚀!" = 10 UTF-16 units.
+    bench.fake.thread_delta(
+        "t-utf16",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 0,
+            chunk: "zaż".to_owned(),
+            done: false,
+        },
+    );
+    bench.fake.thread_delta(
+        "t-utf16",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 3,
+            chunk: "ółć".to_owned(),
+            done: false,
+        },
+    );
+    // Repeated chunk at UTF-16 offset 3 must not truncate or duplicate.
+    bench.fake.thread_delta(
+        "t-utf16",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 3,
+            chunk: "ółć".to_owned(),
+            done: false,
+        },
+    );
+    bench.fake.thread_delta(
+        "t-utf16",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 6,
+            chunk: " 😀".to_owned(),
+            done: false,
+        },
+    );
+    // Offset inside the surrogate pair of '😀' (starts at 7, len 2 -> 8 is mid-pair):
+    // must keep "zażółć 😀" intact.
+    bench.fake.thread_delta(
+        "t-utf16",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 8,
+            chunk: " gęślą".to_owned(),
+            done: false,
+        },
+    );
+    // Offset past the end must append without dropping anything before it.
+    bench.fake.thread_delta(
+        "t-utf16",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 999,
+            chunk: " jaźń 🚀!".to_owned(),
+            done: true,
+        },
+    );
+    settle().await;
+
+    let next = soon(transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-utf16".to_owned(),
+            after_sequence: Some(opening.sequence),
+        },
+    ))
+    .await
+    .expect("incremental");
+
+    // Incremental response must carry one message_updated with the full assembled Polish + emoji text.
+    let updated: Vec<&str> = next
+        .events
+        .iter()
+        .filter_map(|e| match &e.delta {
+            TranscriptDeltaVm::MessageUpdated { id, text, .. } if id == "m1" => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updated, vec!["zażółć 😀 gęślą jaźń 🚀!"]);
+
+    // Opening snapshot on a fresh read must hold the same text.
+    let reread = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-utf16".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("reread");
+    assert!(matches!(
+        reread.items.first(),
+        Some(TranscriptItemVm::Message { text, .. }) if text == "zażółć 😀 gęślą jaźń 🚀!"
+    ));
+}
+
+/// Review #2: a secret split over two chunks is redacted over the whole message
+/// and emitted as one `message_updated` at its last change's place in the events.
+#[tokio::test]
+async fn transcript_redacts_secret_split_across_two_chunks() {
+    use crate::bench::Planted;
+    use keeper_companion_api::TranscriptDeltaVm;
+
+    let mut script = Script::connected();
+    script.thread_snapshots.insert(
+        "t-secret".to_owned(),
+        ThreadSnapshot {
+            thread_id: "t-secret".to_owned(),
+            title: "Secrets".to_owned(),
+            sequence: 1,
+            run_id: Some("r1".to_owned()),
+            run_phase: RunPhase::Running,
+            last_error: None,
+            pending: None,
+            items: Vec::new(),
+        },
+    );
+    let secret = "sk-split-secret-4242";
+    let bench = Bench::redacting(script, Arc::new(Planted(vec![secret.to_owned()])));
+
+    let opening = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-secret".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("opening");
+
+    // Split the secret across two chunks with a tool update in between.
+    bench.fake.thread_delta(
+        "t-secret",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: 0,
+            chunk: "Use token sk-split-".to_owned(),
+            done: false,
+        },
+    );
+    bench.fake.thread_delta(
+        "t-secret",
+        ThreadDelta::ToolCallUpdated(ToolCallRecord {
+            id: "tc-1".to_owned(),
+            name: "read".to_owned(),
+            title: Some("notes.md".to_owned()),
+            status: ToolCallStatus::Completed,
+            at_ms: 5,
+        }),
+    );
+    bench.fake.thread_delta(
+        "t-secret",
+        ThreadDelta::TextDelta {
+            message_id: "m1".to_owned(),
+            offset: "Use token sk-split-".encode_utf16().count(),
+            chunk: "secret-4242 now.".to_owned(),
+            done: true,
+        },
+    );
+    settle().await;
+
+    let next = soon(transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-secret".to_owned(),
+            after_sequence: Some(opening.sequence),
+        },
+    ))
+    .await
+    .expect("incremental");
+
+    // Tool update stays at its sequence, followed by ONE message_updated at m1's last change.
+    assert_eq!(next.events.len(), 2);
+    assert!(matches!(
+        &next.events[0].delta,
+        TranscriptDeltaVm::ToolCallUpdated { .. }
+    ));
+    match &next.events[1].delta {
+        TranscriptDeltaVm::MessageUpdated {
+            id,
+            text,
+            streaming,
+            ..
+        } => {
+            assert_eq!(id, "m1");
+            assert!(!streaming);
+            assert_eq!(text, "Use token [REDACTED secret-like] now.");
+            assert!(!text.contains(secret));
+        }
+        other => panic!("expected redacted MessageUpdated, got {other:?}"),
+    }
+}
+
+/// Review #3: when a stream ends on its own after being unpolled and a later
+/// poll with `afterSequence` starts a new stream, it must return a full
+/// snapshot with `reset: true` even when the server's sequence is lower than
+/// the caller's old `afterSequence`.
+#[tokio::test]
+async fn transcript_new_stream_after_idle_end_resets_even_with_lower_server_sequence() {
+    use keeper_companion_api::TranscriptItemVm;
+
+    let mut script = Script::connected();
+    script.thread_snapshots.insert(
+        "t-idle".to_owned(),
+        ThreadSnapshot {
+            thread_id: "t-idle".to_owned(),
+            title: "Before sleep".to_owned(),
+            sequence: 50,
+            run_id: None,
+            run_phase: RunPhase::Idle,
+            last_error: None,
+            pending: None,
+            items: Vec::new(),
+        },
+    );
+    let bench = Bench::new(script);
+    bench
+        .companion
+        .transcripts()
+        .set_idle_timeout(Duration::from_millis(30));
+
+    let opening = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-idle".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("opening");
+    assert!(opening.sequence >= 50);
+
+    // Wait for the stream to end by itself after being unpolled.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Server restarts/reconnects with a lower sequence (10 < old 50) and updated snapshot.
+    bench.fake.script(|s| {
+        s.thread_snapshots.insert(
+            "t-idle".to_owned(),
+            ThreadSnapshot {
+                thread_id: "t-idle".to_owned(),
+                title: "After sleep".to_owned(),
+                sequence: 10,
+                run_id: None,
+                run_phase: RunPhase::Completed,
+                last_error: None,
+                pending: None,
+                items: vec![ThreadItem::Message {
+                    id: "m-fresh".to_owned(),
+                    role: Role::Model,
+                    text: "Fresh state".to_owned(),
+                    streaming: false,
+                    at_ms: 90,
+                    inherited: false,
+                    attachments: Vec::new(),
+                }],
+            },
+        );
+    });
+
+    let resynced = soon(transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-idle".to_owned(),
+            after_sequence: Some(opening.sequence),
+        },
+    ))
+    .await
+    .expect("resynced snapshot");
+
+    assert!(resynced.reset, "new stream must force reset: true");
+    assert_eq!(resynced.title, "[After sleep]");
+    assert!(matches!(
+        resynced.items.first(),
+        Some(TranscriptItemVm::Message { id, text, .. }) if id == "m-fresh" && text == "[Fresh state]"
+    ));
+}
+
+/// Review #4: a change in `live` must immediately wake an already-waiting poll
+/// AND immediately answer a poll that starts right after the change.
+#[tokio::test]
+async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
+    use keeper_ports::companion::ThreadWatchEvent;
+
+    let mut script = Script::connected();
+    script.thread_snapshots.insert(
+        "t-live".to_owned(),
+        ThreadSnapshot {
+            thread_id: "t-live".to_owned(),
+            title: "Healthy".to_owned(),
+            sequence: 10,
+            run_id: None,
+            run_phase: RunPhase::Idle,
+            last_error: None,
+            pending: None,
+            items: Vec::new(),
+        },
+    );
+    let bench = Bench::new(script);
+
+    let mut cur = transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-live".to_owned(),
+            after_sequence: None,
+        },
+    )
+    .await
+    .expect("opening");
+    if !cur.live {
+        // Opening raced ahead of Live: the very next poll must immediately deliver live: true.
+        cur = soon(transcript::transcript(
+            &bench.companion,
+            TranscriptInput {
+                thread_id: "t-live".to_owned(),
+                after_sequence: Some(cur.sequence),
+            },
+        ))
+        .await
+        .expect("immediate live");
+    }
+    assert!(cur.live, "healthy stream must reach live: true right away");
+
+    // 1. Poll ALREADY waiting when `live` flips true -> false must wake immediately.
+    let companion = Arc::clone(&bench.companion);
+    let after_live = cur.sequence;
+    let waiting = tokio::spawn(async move {
+        transcript::transcript(
+            &companion,
+            TranscriptInput {
+                thread_id: "t-live".to_owned(),
+                after_sequence: Some(after_live),
+            },
+        )
+        .await
+    });
+    settle().await;
+    bench.fake.thread_event(
+        "t-live",
+        ThreadWatchEvent::Lost(CompanionError::Unreachable),
+    );
+    let lost = soon(waiting).await.expect("join").expect("lost answer");
+    assert!(!lost.live);
+    assert!(lost.sequence > after_live);
+
+    // 2. `live` flips false -> true BEFORE the next poll starts: poll must return immediately.
+    bench
+        .fake
+        .thread_event("t-live", ThreadWatchEvent::Live { sequence: 10 });
+    settle().await;
+    let back = soon(transcript::transcript(
+        &bench.companion,
+        TranscriptInput {
+            thread_id: "t-live".to_owned(),
+            after_sequence: Some(lost.sequence),
+        },
+    ))
+    .await
+    .expect("immediate live after change");
+    assert!(back.live);
+    assert!(back.sequence > lost.sequence);
 }

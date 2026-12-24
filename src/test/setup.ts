@@ -3,6 +3,7 @@ import { configure } from "@testing-library/react";
 import { beforeEach, vi } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
 import { homeStore } from "@/lib/stores/hidden-views";
+import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 
@@ -11,6 +12,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 // component rendered alone sees the registry the real composition answers. The
 // home is settled with none, as on a device in no organisation.
 beforeEach(() => {
+  resetLeafDraftsForTest();
   homeStore.setState({ home: null, settled: true });
   shellRegistryStore.setState({
     registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,

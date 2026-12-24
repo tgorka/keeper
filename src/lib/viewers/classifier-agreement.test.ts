@@ -78,14 +78,20 @@ describe("the Rust classifier's tables were actually read", () => {
 });
 
 describe("the registry cannot become a second classifier", () => {
-  it("claims no extension that keeper-core already classifies as media", () => {
+  it("claims no media extension from keeper-core except svg (XML source under kind file, C1-REQ-06)", () => {
+    // Rust's `recordings_fts.rs` classifies `.svg` as `image` for recordings and
+    // note embeds (`<img src>` with `nosniff`), while drive files classify `.svg`
+    // as `kind: "file"` (`leaf-kind.ts`) so it opens as highlighted XML source.
+    // `resolveViewer` still checks `kind !== "file"` first, so `kind: "image"` is
+    // unaffected. Named explicitly here rather than weakened so any other media
+    // extension added to `FILE_FORMATS` still fails immediately.
     const media = new Set([
       ...RUST_TABLES.VIDEO_EXTENSIONS.members,
       ...RUST_TABLES.IMAGE_EXTENSIONS.members,
       ...RUST_TABLES.AUDIO_EXTENSIONS.members,
     ]);
     const overlap = [...FILE_FORMATS.keys()].filter((extension) => media.has(extension));
-    expect(overlap).toEqual([]);
+    expect(overlap).toEqual(["svg"]);
   });
 
   it("compares the two vocabularies in the same case", () => {

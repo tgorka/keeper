@@ -27,7 +27,7 @@ import {
   settingsPublish,
 } from "@/lib/ipc/client";
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
-import { readOnlyFileUrl, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
+import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
 import {
   leafEntryId,
@@ -49,6 +49,7 @@ import {
   LeafViewer,
   leafFileName,
   leafViewerKind,
+  leafViewerName,
   linkAction,
   NO_FILE_SENTENCE,
   NOT_HERE_SENTENCE,
@@ -155,25 +156,30 @@ afterEach(() => {
 });
 
 describe("which viewer (E02-REQ-33)", () => {
-  it("names the file by its locator's format first, else its title's extension", () => {
+  it("names the file by its real name and locator format, never letting a title override them", () => {
     expect(leafFileName("Harbor walk", "markdown")).toBe("Harbor walk.md");
     expect(leafFileName("Winter light", "html")).toBe("Winter light.html");
     expect(leafFileName("Pilot station", "pdf")).toBe("Pilot station.pdf");
     expect(leafFileName("Jetty repairs", "toml")).toBe("Jetty repairs.toml");
-    expect(leafFileName("Notes", "csv-ish")).toBe("Notes.txt");
-    // The drive's format wins over a person's title (security review L8).
+    expect(leafFileName("Notes", "csv-ish")).toBe("Notes");
+    // The drive's format wins over a person's title or misleading extension (security review L8).
     expect(leafFileName("config.yaml", "markdown")).toBe("config.yaml.md");
     expect(leafFileName("page.html", "html")).toBe("page.html");
     expect(leafFileName("evil.html", "markdown")).toBe("evil.html.md");
-    expect(leafFileName("config.yaml", null)).toBe("config.yaml");
+    expect(leafFileName("Release 0.14.2", null, { name: "notes.rs", media_type: null })).toBe(
+      "notes.rs",
+    );
+    expect(
+      leafFileName("Release 0.14.2", "markdown", { name: "evil.html", media_type: null }),
+    ).toBe("evil.html.md");
   });
 
-  it("brings nothing to the device for a format it cannot show", async () => {
+  it("brings nothing to the device for a locator format it cannot show", async () => {
     const client = {
       async call(operation: string, input: unknown) {
         if (operation !== "graph.view_node") throw new Error(operation);
         const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
-        return { ...answer, locator: { ...answer.locator, entry_id: "e-zip", format: null } };
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-docx", format: "docx" } };
       },
       watch: () => ({ started: Promise.resolve(), stop() {} }),
       describe: () => Promise.reject(new Error("unused")),
@@ -182,7 +188,7 @@ describe("which viewer (E02-REQ-33)", () => {
     render(
       <LeafViewer
         domain={RIVER_DOMAIN}
-        node={{ ...rowNode("f-2026-0"), title: "archive.zip" }}
+        node={{ ...rowNode("f-2026-0"), title: "Quarterly report" }}
         path={year().path}
         onClose={() => {}}
         onJump={() => {}}
@@ -512,6 +518,178 @@ describe("which viewer (E02-REQ-33)", () => {
     expect(within(dialog()).queryByRole("tablist")).toBeNull();
     expect(within(dialog()).queryByTestId(UNKNOWN_VIEWER_TESTID)).toBeNull();
   });
+
+  it("opens a node titled 'Release 0.14.2' over notes.rs as Rust, never deciding from the title (C1-REQ-07)", async () => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-rs", format: null } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "notes.rs",
+      media_type: null,
+      size_bytes: 24,
+      fetched: false,
+    });
+    vi.mocked(filesReadonlyText).mockResolvedValueOnce({
+      text: "fn main() {}\n",
+      truncated: false,
+    });
+
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "Release 0.14.2" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() => expect(filesReadonlyGet).toHaveBeenCalledWith(RIVER_DOMAIN.domain, "e-rs"));
+    await waitFor(() =>
+      expect(filesReadonlyText).toHaveBeenCalledWith(RIVER_DOMAIN.domain, "e-rs"),
+    );
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    expect(within(dialog()).getByText("notes.rs")).toBeInTheDocument();
+    expect(within(dialog()).queryByTestId(UNKNOWN_VIEWER_TESTID)).toBeNull();
+    expect(within(dialog()).queryByRole("tablist")).toBeNull();
+    expect(leafFileName("Release 0.14.2", null, { name: "notes.rs", media_type: null })).toBe(
+      "notes.rs",
+    );
+    expect(
+      resolveViewer({
+        name: leafViewerName(null, { name: "notes.rs", media_type: null }),
+        kind: "file",
+      }).language,
+    ).toBe("rust");
+    // CodeMirror loads the Rust grammar and colours the `fn` keyword.
+    await waitFor(() => expect(document.querySelector(".cm-content .cm-line span")).not.toBeNull());
+  });
+
+  it("ignores a misleading extension in the node title when the file itself is plain text (C1-REQ-07)", async () => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-txt", format: null } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "notes.txt",
+      media_type: null,
+      size_bytes: 12,
+      fetched: false,
+    });
+    vi.mocked(filesReadonlyText).mockResolvedValueOnce({
+      text: "<p>literal</p>",
+      truncated: false,
+    });
+
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "evil.html" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    expect(within(dialog()).queryByRole("tablist")).toBeNull();
+    expect(within(dialog()).getByText("notes.txt")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Makefile", "all:\n\techo hi\n"],
+    ["notes.custom", "hello utf-8 text\n"],
+    [".gitignore", "target/\n"],
+  ])("opens %s as editable text when its bytes are UTF-8 (C1-REQ-05)", async (fileName, body) => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-utf8", format: null } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: fileName,
+      media_type: null,
+      size_bytes: body.length,
+      fetched: false,
+    });
+    vi.mocked(filesReadonlyText).mockResolvedValueOnce({
+      text: body,
+      truncated: false,
+    });
+
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "Build 1.0" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(filesReadonlyText).toHaveBeenCalledWith(RIVER_DOMAIN.domain, "e-utf8"),
+    );
+    await waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    expect(within(dialog()).getByText(fileName)).toBeInTheDocument();
+    expect(within(dialog()).queryByTestId(UNKNOWN_VIEWER_TESTID)).toBeNull();
+  });
+
+  it("falls back to the unknown viewer when an unregistered file's bytes are not UTF-8 (C1-REQ-05)", async () => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") throw new Error(operation);
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-bin", format: null } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "archive.zip",
+      media_type: "application/zip",
+      size_bytes: 512,
+      fetched: false,
+    });
+    vi.mocked(filesReadonlyText).mockRejectedValueOnce({
+      code: "INVALID_ARGUMENT",
+      reason: "not_text",
+      message: "This file is not text keeper can show here.",
+      retryable: false,
+    });
+
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={{ ...rowNode("f-2026-0"), title: "Release 0.14.2" }}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    expect(await screen.findByTestId(UNKNOWN_VIEWER_TESTID)).toBeInTheDocument();
+    expect(screen.getByText("This file is not text keeper can show here.")).toBeInTheDocument();
+  });
 });
 
 describe("what a leaf cannot show (E02-REQ-33)", () => {
@@ -706,7 +884,7 @@ describe("what the viewer offers when it cannot show a file", () => {
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
-  it("brings nothing to the device for a transcript, and says why", async () => {
+  it("refuses a transcript identified by its file name without reading its text, and says why", async () => {
     const client = {
       async call(operation: string, input: unknown) {
         if (operation !== "graph.view_node") throw new Error(operation);
@@ -717,17 +895,22 @@ describe("what the viewer offers when it cannot show a file", () => {
       describe: () => Promise.reject(new Error("unused")),
     };
     resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValueOnce({
+      name: "standup.transcript.json",
+      media_type: null,
+      size_bytes: 120,
+      fetched: false,
+    });
     render(
       <LeafViewer
         domain={RIVER_DOMAIN}
-        node={{ ...rowNode("f-2026-0"), title: "standup.transcript.json" }}
+        node={{ ...rowNode("f-2026-0"), title: "Standup 1.2" }}
         path={year().path}
         onClose={() => {}}
         onJump={() => {}}
       />,
     );
     expect(await screen.findByText(NOT_HERE_SENTENCE)).toBeInTheDocument();
-    expect(filesReadonlyGet).not.toHaveBeenCalled();
     expect(filesReadonlyText).not.toHaveBeenCalled();
   });
 

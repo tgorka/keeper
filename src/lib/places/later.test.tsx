@@ -110,6 +110,22 @@ describe("a feed that comes after the map", () => {
     expect(place()?.title).toBe("Loaded");
     expect(load).toHaveBeenCalledTimes(1);
   });
+
+  it("shares an in-flight load across unmount and remount rather than calling load twice", async () => {
+    const { load, Late, come } = late();
+    const first = render(<Late />);
+    act(() => showPlaces([]));
+    await settle();
+    expect(load).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    render(<Late />);
+    await settle();
+    expect(load).toHaveBeenCalledTimes(1);
+    come();
+    await settle();
+    expect(place()?.title).toBe("Loaded");
+  });
 });
 
 describe("a new action that comes after the map", () => {

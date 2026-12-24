@@ -55,17 +55,41 @@ import type { PrimaryView } from "@/lib/ipc/gen/PrimaryView";
  */
 export type { PrimaryView };
 
+/**
+ * The graph module's River view id (`keeper_graph_api::JOURNEY_VIEW`). Contributed outside
+ * `keeper-app-api`'s static enum once domains bind, and opened at launch on desktops unless
+ * `ui.start_view` chooses otherwise (epic-open-and-read, C1-REQ-08).
+ */
+export const RIVER_VIEW = "journey" as PrimaryView;
+
 export interface PrimaryViewState {
-  /** The active primary view; defaults to the Unified Inbox. */
+  /** The active primary view; initial fallback before the launch rule lands on the River. */
   view: PrimaryView;
   /** Switch the active primary view. */
   setView: (view: PrimaryView) => void;
 }
 
+let legacySessionsRedirect: (() => void) | null = null;
+
+/** Register the C2-REQ-16 handler that routes a legacy `"sessions"` view to Companion on the river. */
+export function registerLegacySessionsRedirect(handler: () => void): void {
+  legacySessionsRedirect = handler;
+}
+
 /** The vanilla store instance, created once at module load and shared app-wide. */
 export const primaryViewStore = createStore<PrimaryViewState>()((set) => ({
   view: "inbox",
-  setView: (view) => set({ view }),
+  setView: (view) => {
+    if ((view as string) === "sessions") {
+      if (legacySessionsRedirect !== null) {
+        legacySessionsRedirect();
+      } else {
+        set({ view: RIVER_VIEW });
+      }
+      return;
+    }
+    set({ view });
+  },
 }));
 
 /** Subscribe to the active primary view. */

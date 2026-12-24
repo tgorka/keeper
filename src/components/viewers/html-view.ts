@@ -438,45 +438,284 @@ function urlParserForm(value: string): string {
   return out.slice(start, end);
 }
 
+/** Void elements that live in `<head>` and carry no closing tag. */
+const HEAD_ONLY_VOID = new Set(["base", "basefont", "bgsound", "link", "meta"]);
+
+/** Elements skipped with raw/RCDATA scanning to their closing tag. */
+const RAW_TEXT_TAGS = new Set([
+  "script",
+  "style",
+  "iframe",
+  "noembed",
+  "noframes",
+  "xmp",
+  "title",
+  "noscript",
+]);
+
+/** Elements skipped whole that may nest inside themselves. */
+const NESTABLE_DROPPED_TAGS = new Set(["template", "object", "svg"]);
+
+/** Void elements in {@link DROPPED_WHOLE} that have no closing tag. */
+const VOID_DROPPED_TAGS = new Set(["embed"]);
+
+/** Find the closing `>` of a tag starting at `open`, skipping quoted attribute values. */
+function findTagEnd(source: string, open: number): number {
+  let quote: '"' | "'" | null = null;
+  let afterEquals = false;
+  for (let i = open + 1; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === ">") {
+      return i;
+    }
+    if (afterEquals) {
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        afterEquals = false;
+      } else if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r" && ch !== "\f") {
+        afterEquals = false;
+      }
+    } else if (ch === "=") {
+      afterEquals = true;
+    }
+  }
+  return -1;
+}
+
+/** First non-ASCII-whitespace index in `[from, to)`, or `-1` if all whitespace. */
+function firstNonAsciiWhitespace(source: string, from: number, to: number): number {
+  for (let i = from; i < to; i += 1) {
+    const ch = source[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r" && ch !== "\f") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Advance past the body and closing tag of a skipped element starting after `tagEnd`. */
+function skipElementContent(
+  source: string,
+  tagName: string,
+  tagEnd: number,
+  rawTag: string,
+): number {
+  if (VOID_DROPPED_TAGS.has(tagName)) {
+    return tagEnd + 1;
+  }
+  if (RAW_TEXT_TAGS.has(tagName)) {
+    const lower = source.toLowerCase();
+    const needle = `</${tagName}`;
+    let searchFrom = tagEnd + 1;
+    while (searchFrom < source.length) {
+      const closing = lower.indexOf(needle, searchFrom);
+      if (closing === -1) {
+        return source.length;
+      }
+      const afterName = source[closing + needle.length];
+      if (
+        afterName === ">" ||
+        afterName === "/" ||
+        afterName === " " ||
+        afterName === "\t" ||
+        afterName === "\n" ||
+        afterName === "\r" ||
+        afterName === "\f"
+      ) {
+        const closeEnd = source.indexOf(">", closing + needle.length);
+        return closeEnd === -1 ? source.length : closeEnd + 1;
+      }
+      searchFrom = closing + needle.length;
+    }
+    return source.length;
+  }
+  if (NESTABLE_DROPPED_TAGS.has(tagName)) {
+    // Only foreign-content `<svg .../>` is self-closing in HTML5; `<template/>`
+    // and `<object/>` still open an element.
+    if (tagName === "svg" && /\/>\s*$/.test(rawTag)) {
+      return tagEnd + 1;
+    }
+    let depth = 1;
+    let at = tagEnd + 1;
+    while (at < source.length && depth > 0) {
+      const next = source.indexOf("<", at);
+      if (next === -1) {
+        return source.length;
+      }
+      if (source.startsWith("<!--", next)) {
+        const close = source.indexOf("-->", next + 4);
+        at = close === -1 ? source.length : close + 3;
+        continue;
+      }
+      const end = findTagEnd(source, next);
+      if (end === -1) {
+        return source.length;
+      }
+      const nestedTag = source.slice(next, end + 1);
+      const match = /^<(\/)?\s*([a-zA-Z][^\s/>]*)/.exec(nestedTag);
+      if (match !== null && match[2].toLowerCase() === tagName) {
+        if (match[1] === "/") {
+          depth -= 1;
+        } else if (!(tagName === "svg" && /\/>\s*$/.test(nestedTag))) {
+          depth += 1;
+        }
+      }
+      at = end + 1;
+    }
+    return at;
+  }
+  return tagEnd + 1;
+}
+
+/** Index of the next tag opener (`<` followed by a letter, `/`, `!` or `?`), or `-1`. */
+function nextTagStart(source: string, from: number): number {
+  let search = from;
+  while (search < source.length) {
+    const open = source.indexOf("<", search);
+    if (open === -1) {
+      return -1;
+    }
+    const next = source[open + 1];
+    if (
+      next !== undefined &&
+      ((next >= "a" && next <= "z") ||
+        (next >= "A" && next <= "Z") ||
+        next === "/" ||
+        next === "!" ||
+        next === "?")
+    ) {
+      return open;
+    }
+    search = open + 1;
+  }
+  return -1;
+}
+
 /**
- * Every run of text in `source`, in document order, with its offsets.
+ * Every run of text in `source`'s body, in document order, with its offsets.
  *
  * Deliberately a scanner and not a parser: what is needed is where the text
  * IS, and the browser has already been asked what the document MEANS. It skips
- * exactly what the parser skips — comments, doctypes, and the content of the
- * elements in {@link DROPPED_WHOLE} that hold raw text — so the two agree about
- * how many runs there are.
+ * everything `DOMParser` keeps out of `parsed.body` — doctypes, `<head>` and
+ * head-only elements before body content, comments, `<svg>`, and the content of
+ * the elements in {@link DROPPED_WHOLE} — so the two agree about how many body
+ * runs there are (C1-REQ-01).
  */
 export function scanTextRuns(source: string): TextRun[] {
   const runs: TextRun[] = [];
   let at = 0;
+  let inHead = false;
+  let inBody = false;
+
   while (at < source.length) {
-    const open = source.indexOf("<", at);
+    const open = nextTagStart(source, at);
+    const textEnd = open === -1 ? source.length : open;
+    if (textEnd > at) {
+      if (inBody) {
+        pushRun(runs, source, at, textEnd);
+      } else if (!inHead) {
+        // Before `<body>`, HTML5 ignores leading ASCII whitespace and enters
+        // body on the first non-whitespace character.
+        const firstNonSpace = firstNonAsciiWhitespace(source, at, textEnd);
+        if (firstNonSpace !== -1) {
+          inBody = true;
+          pushRun(runs, source, firstNonSpace, textEnd);
+        }
+      }
+    }
     if (open === -1) {
-      pushRun(runs, source, at, source.length);
       break;
     }
-    pushRun(runs, source, at, open);
 
     if (source.startsWith("<!--", open)) {
       const close = source.indexOf("-->", open + 4);
       at = close === -1 ? source.length : close + 3;
       continue;
     }
-    const tagEnd = source.indexOf(">", open);
+    if (source.startsWith("<!", open) || source.startsWith("<?", open)) {
+      const close = source.indexOf(">", open + 2);
+      at = close === -1 ? source.length : close + 1;
+      continue;
+    }
+
+    const tagEnd = findTagEnd(source, open);
     if (tagEnd === -1) {
       // An unterminated tag: everything after it is markup nobody can read as
       // text, so there is no run in it.
       break;
     }
-    const name = /^<\/?\s*([a-zA-Z][^\s/>]*)/.exec(source.slice(open, tagEnd + 1))?.[1];
-    const lowered = name?.toLowerCase();
-    if (lowered !== undefined && DROPPED_WHOLE.has(lowered) && source[open + 1] !== "/") {
-      // Raw-text content: the parser gives it no text node in the rendered
-      // document, so the scanner must not give it a run either, or every run
-      // after it would be off by one.
-      const closing = source.toLowerCase().indexOf(`</${lowered}`, tagEnd);
-      at = closing === -1 ? source.length : closing;
+    const rawTag = source.slice(open, tagEnd + 1);
+    const match = /^<(\/)?\s*([a-zA-Z][^\s/>]*)/.exec(rawTag);
+    if (match === null) {
+      at = tagEnd + 1;
+      continue;
+    }
+    const isClosing = match[1] === "/";
+    const lowered = match[2].toLowerCase();
+
+    if (lowered === "html") {
+      at = tagEnd + 1;
+      continue;
+    }
+    if (lowered === "head") {
+      if (!inBody) {
+        inHead = !isClosing;
+      }
+      at = tagEnd + 1;
+      continue;
+    }
+    if (lowered === "body") {
+      if (!isClosing) {
+        inHead = false;
+        inBody = true;
+        at = tagEnd + 1;
+        continue;
+      }
+      // Everything before `</body>` has already been scanned; stopping here
+      // keeps trailing whitespace between `</body>` and `</html>` (which HTML5
+      // folds into the body's trailing text node) from creating an extra run.
+      break;
+    }
+
+    if (!inBody) {
+      if (HEAD_ONLY_VOID.has(lowered)) {
+        at = tagEnd + 1;
+        continue;
+      }
+      if (
+        lowered === "title" ||
+        lowered === "style" ||
+        lowered === "script" ||
+        lowered === "template" ||
+        lowered === "noscript" ||
+        lowered === "noframes"
+      ) {
+        at = isClosing ? tagEnd + 1 : skipElementContent(source, lowered, tagEnd, rawTag);
+        continue;
+      }
+      if (inHead) {
+        if (isClosing) {
+          at = tagEnd + 1;
+          continue;
+        }
+        inHead = false;
+        inBody = true;
+      } else if (!isClosing) {
+        inBody = true;
+      } else {
+        at = tagEnd + 1;
+        continue;
+      }
+    }
+
+    if (!isClosing && (DROPPED_WHOLE.has(lowered) || lowered === "svg")) {
+      at = skipElementContent(source, lowered, tagEnd, rawTag);
       continue;
     }
     at = tagEnd + 1;
@@ -494,23 +733,102 @@ function pushRun(runs: TextRun[], source: string, from: number, to: number): voi
 export interface BuiltHtml {
   /** The fragment to mount. Built, never parsed from a string. */
   readonly node: DocumentFragment;
-  /** One entry per editable text node, in the order they were created. */
+  /** One entry per editable text node, in the order they were created. Empty when not {@link aligned}. */
   readonly runs: TextRun[];
+  /** Whether every text node was proven to stand where its run says. Where it is not, nothing is
+   *  editable: an edit would land in another place of the file. */
+  readonly aligned: boolean;
   /** The document's own stylesheets, with every request filtered out of them.
    *  Mounted by the caller into the same shadow root as {@link node}, which is
    *  what keeps them off the application around it. */
   readonly styles: readonly string[];
 }
 
+/** The text nodes {@link buildHtmlView} draws, in its order. */
+function drawnTexts(from: Node, into: string[] = []): string[] {
+  for (const child of Array.from(from.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      into.push(child.textContent ?? "");
+    } else if (child instanceof Element) {
+      const tag = child.tagName.toLowerCase();
+      if (tag !== "style" && tag !== "svg" && !DROPPED_WHOLE.has(tag)) {
+        drawnTexts(child, into);
+      }
+    }
+  }
+  return into;
+}
+
+const BLANK = /^[ \t\n\r\f]*$/;
+
+/** What the parser reads in each run: line ends as `\n`, character references resolved. */
+function decodeRuns(runs: readonly TextRun[]): string[] {
+  const texts = runs.map((run) => run.raw.replace(/\r\n?/g, "\n"));
+  const coded = texts.flatMap((text, index) => (text.includes("&") ? [index] : []));
+  if (coded.length === 0) {
+    return texts;
+  }
+  // One parse for all of them. The parser drops one newline right after `<textarea>`, so each is
+  // given one to drop; a run holds no tag, so nothing in it can end its element.
+  const page = coded.map((index) => `<textarea>\n${texts[index]}</textarea>`).join("");
+  const read = new DOMParser().parseFromString(page, "text/html").querySelectorAll("textarea");
+  coded.forEach((index, at) => {
+    texts[index] = read[at]?.textContent ?? "";
+  });
+  return texts;
+}
+
+/**
+ * Whether the scanner's runs are the parser's text nodes, one for one and in order.
+ *
+ * The scanner knows where text is and not how a browser repairs markup: a stray end tag joins two
+ * runs into one node, and text loose in a table moves in front of it. So the parser is asked: every
+ * run is replaced by a mark of its own, the marked copy is parsed, and the marks must come back in
+ * order, each alone in its node. Marks also tell two equal texts apart, which comparing texts cannot.
+ */
+function runsAligned(source: string, runs: readonly TextRun[], body: HTMLElement): boolean {
+  let marked = "";
+  let at = 0;
+  const expected = runs.map((run, index) => {
+    // Blank text stays as it is: a parser treats it differently from any other.
+    const mark = BLANK.test(run.raw) ? run.raw : `\uE000${index}\uE001`;
+    marked += source.slice(at, run.from) + mark;
+    at = run.to;
+    return mark;
+  });
+  marked += source.slice(at);
+  const marks = drawnTexts(new DOMParser().parseFromString(marked, "text/html").body);
+  const texts = drawnTexts(body);
+  // Text after the last run (behind `</body>`) has no run and is not editable.
+  if (marks.length !== texts.length || marks.length < runs.length) {
+    return false;
+  }
+  const decoded = decodeRuns(runs);
+  return runs.every((run, index) => {
+    if (BLANK.test(run.raw)) {
+      // Never offered for editing, and the last one also takes up the blanks behind `</body>`.
+      return BLANK.test(marks[index]) && BLANK.test(texts[index]);
+    }
+    const read = decoded[index];
+    // The parser drops one newline right after `<pre>`.
+    return (
+      marks[index] === expected[index] &&
+      (texts[index] === read || (read.startsWith("\n") && texts[index] === read.slice(1)))
+    );
+  });
+}
+
 /**
  * Parse `source` and build a safe view of it.
  *
- * The returned `runs` are aligned with the text nodes carrying
- * {@link TEXT_RUN_ATTR}, by construction: both are appended in the same walk.
+ * The returned `runs` are those of the text nodes carrying {@link TEXT_RUN_ATTR}. They are matched
+ * by order, and {@link runsAligned} proves the match before any of them is offered.
  */
 export function buildHtmlView(source: string): BuiltHtml {
   const parsed = new DOMParser().parseFromString(source, "text/html");
-  const scanned = scanTextRuns(source);
+  const found = scanTextRuns(source);
+  const aligned = runsAligned(source, found, parsed.body);
+  const scanned = aligned ? found : [];
   const fragment = document.createDocumentFragment();
   const runs: TextRun[] = [];
   const styles: string[] = [];
@@ -631,7 +949,7 @@ export function buildHtmlView(source: string): BuiltHtml {
     styles.push(safeCss(sheet.textContent ?? ""));
   }
   walk(parsed.body, fragment);
-  return { node: fragment, runs, styles };
+  return { node: fragment, runs, aligned, styles };
 }
 
 /** Marks a span the reader may type into, and indexes it into `runs`. */
@@ -647,10 +965,24 @@ export const SPLICE_REFUSAL =
   "keeper could not apply that edit: the file changed underneath this view. " +
   "Switch to Source, which is always the file's own bytes.";
 
+/** Escape plain text typed in the rendered page before splicing into HTML source (C1-REQ-03). */
+export function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Said above a page whose text cannot be tied to its place in the file. */
+export const NOT_EDITABLE_HERE =
+  "This page can only be read here: its markup has mistakes that a browser repairs, so keeper " +
+  "cannot tell where an edit belongs. Edit it in Source.";
+
 export type SpliceResult = { ok: true; text: string } | { ok: false; reason: string };
 
+export type SpliceRunResult =
+  | { ok: true; text: string; runs: TextRun[] }
+  | { ok: false; reason: string };
+
 /**
- * Replace one run's bytes in `source`, or refuse.
+ * Replace one run's bytes in `source`, escaping `<`, `>` and `&`, or refuse.
  *
  * The check is the whole point. The mapping from a rendered node to a source
  * range is by order, and order is a property of two things agreeing — so before
@@ -665,5 +997,39 @@ export function spliceText(source: string, run: TextRun, replacement: string): S
   if (source.slice(run.from, run.to) !== run.raw) {
     return { ok: false, reason: SPLICE_REFUSAL };
   }
-  return { ok: true, text: source.slice(0, run.from) + replacement + source.slice(run.to) };
+  const encoded = escapeHtmlText(replacement);
+  return { ok: true, text: source.slice(0, run.from) + encoded + source.slice(run.to) };
+}
+
+/**
+ * Splice one run at `index` and advance every later run's offsets by the new
+ * length delta, so subsequent edits in this run or any later run land at the
+ * exact right bytes (C1-REQ-02, C1-REQ-03).
+ */
+export function spliceRun(
+  source: string,
+  runs: readonly TextRun[],
+  index: number,
+  replacement: string,
+): SpliceRunResult {
+  const run = runs[index];
+  if (run === undefined) {
+    return { ok: false, reason: SPLICE_REFUSAL };
+  }
+  const spliced = spliceText(source, run, replacement);
+  if (!spliced.ok) {
+    return spliced;
+  }
+  const encoded = escapeHtmlText(replacement);
+  const delta = encoded.length - (run.to - run.from);
+  const nextRuns = runs.map((entry, i) => {
+    if (i < index) {
+      return entry;
+    }
+    if (i === index) {
+      return { raw: encoded, from: entry.from, to: entry.from + encoded.length };
+    }
+    return { raw: entry.raw, from: entry.from + delta, to: entry.to + delta };
+  });
+  return { ok: true, text: spliced.text, runs: nextRuns };
 }
