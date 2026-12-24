@@ -58,6 +58,10 @@ keeper-hq-client = { path = "../keeper-hq-client" }
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-jobs-api = { path = "../keeper-jobs-api" }
+# `rooms bridge` (epic-rooms story 6.4, CV/AD-11): rooms contract and T3 protocol 2 client.
+keeper-rooms-api = { path = "../keeper-rooms-api" }
+keeper-t3 = { path = "../keeper-t3" }
+uuid = { version = "1", features = ["v4"] }
 clap = { workspace = true, features = ["string"] }
 # The app's data directory, which a thin client dials (story 123.5).
 dirs = { workspace = true }
@@ -125,8 +129,6 @@ keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-messages-api = { path = "../keeper-messages-api" }
 # The calendar module's catalogue (D-62), as the messages module's.
 keeper-calendar-api = { path = "../keeper-calendar-api" }
-# The rooms module's catalogue (CV/AD-10, story 6.3), as the sessions module's.
-keeper-rooms-api = { path = "../keeper-rooms-api" }
 # E02 (A2UI/AD-12): the process tests list the real a2ui module over one real
 # store behind a real socket, as the shell does. Dev-only: keeper-cli's
 # normal tree holds no A2UI crate (`bun run check:cli-a2ui-free`).

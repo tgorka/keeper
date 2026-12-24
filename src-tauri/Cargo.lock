@@ -4421,6 +4421,7 @@ dependencies = [
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-settings-api",
+ "keeper-t3",
  "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
@@ -4441,6 +4442,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "ulid 1.2.1",
+ "uuid",
 ]
 
 [[package]]
