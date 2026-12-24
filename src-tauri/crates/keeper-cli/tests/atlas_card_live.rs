@@ -18,8 +18,10 @@ use keeper_replica::SyncularReplica;
 use serde_json::{json, Value};
 
 mod mcp_common;
-use mcp_common::reaped::Reaped;
+mod reaped;
+mod standin;
 use mcp_common::*;
+use reaped::Reaped;
 
 /// The sandbox's home, or why this must not run: it opens a window and writes
 /// where keeper keeps a person's data.
