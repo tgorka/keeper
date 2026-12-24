@@ -392,6 +392,12 @@ args!(ReleaseModeArgs {
 args!(EntryGet {
     domain: String,
     entry_id: String,
+    revision: Option<String>,
+});
+args!(EntryBody {
+    domain: String,
+    entry_id: String,
+    content_id: Option<String>,
 });
 args!(RenameEntry {
     domain: String,
@@ -1095,13 +1101,19 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             blocking_with(host, move |hq| Ok(recordings_in_drives(&hq))).await
         }
         "files_readonly_get" => {
-            let EntryGet { domain, entry_id } = read_args(args)?;
+            let EntryGet {
+                domain,
+                entry_id,
+                revision,
+            } = read_args(args)?;
             with_files(host, domain, move |files| {
-                let fetched = files.get(&Target::Entry(entry_id), &mut |_| {})?;
+                let (fetched, version) =
+                    files.get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})?;
+                let size = version.map_or(fetched.entry.entry.size, |version| version.size);
                 Ok(serde_json::json!({
                     "name": fetched.entry.entry.name,
                     "media_type": fetched.entry.entry.media_type,
-                    "size_bytes": fetched.entry.entry.size,
+                    "size_bytes": size,
                     "fetched": fetched.fetched,
                 }))
             })
@@ -1316,12 +1328,16 @@ async fn drive_reads(
         // `files_readonly_text`): the path keeperd's cache holds it at,
         // after the entry's download grant (`open_served`).
         "files_cached_file" => {
-            let EntryGet { domain, entry_id } = read_args(args)?;
+            let EntryBody {
+                domain,
+                entry_id,
+                content_id,
+            } = read_args(args)?;
             blocking_with(host, move |hq| {
                 let files = ports::open_files_with(&hq, &domain, true, false)
                     .map_err(|error| refusal("unreadable", error, false))?;
                 files
-                    .cached_file(&domain, &entry_id)
+                    .cached_body(&domain, &entry_id, content_id.as_deref())
                     .map(|cached| keeper_daemon_api::window::VouchedFileVm {
                         file: cached.file,
                         media_type: cached.media_type,

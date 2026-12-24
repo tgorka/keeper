@@ -285,9 +285,27 @@ pub struct ReadOnlyGetVm {
     pub fetched: bool,
 }
 
+/// An entry as keeperd's calls name it. An older version's member is there only
+/// when one is meant: a keeperd that knows none refuses it by its name.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn entry_args(
+    domain: &str,
+    entry_id: &str,
+    member: &str,
+    version: Option<&str>,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({"domain": domain, "entry_id": entry_id});
+    if let Some(version) = version {
+        args[member] = version.into();
+    }
+    args
+}
+
 /// Bring one file of a read-only root into the device cache: the cached
 /// body when it is valid, else fetched, continuing from the bytes already
-/// on disk. `keeper-hq-file://` then serves it.
+/// on disk. `keeper-hq-file://` then serves it. With `revision` it is that
+/// version of the file (`files.versions` names them), which the readers below
+/// and the URL name by its content id.
 /// keeper's app window and a journey window only (`core_ipc::is_core_window`:
 /// the leaf viewer); print, voice and quick capture are refused unrun.
 #[tauri::command]
@@ -295,6 +313,7 @@ pub async fn files_readonly_get(
     webview: tauri::Webview,
     domain: String,
     entry_id: String,
+    revision: Option<String>,
 ) -> Result<Relayed<ReadOnlyGetVm>, IpcError> {
     if !crate::core_ipc::is_core_window(webview.label()) {
         return Err(IpcError {
@@ -306,18 +325,18 @@ pub async fn files_readonly_get(
     }
     relayed!(
         "files_readonly_get",
-        serde_json::json!({"domain": domain, "entry_id": entry_id})
+        entry_args(&domain, &entry_id, "revision", revision.as_deref())
     );
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, true)?;
-        let fetched = files
-            .get(&Target::Entry(entry_id), &mut |_| {})
+        let (fetched, version) = files
+            .get_at(&Target::Entry(entry_id), revision.as_deref(), &mut |_| {})
             .map_err(|error| error.to_string())?;
         Ok::<_, String>(Relayed::Here(ReadOnlyGetVm {
+            size_bytes: version.map_or(fetched.entry.entry.size, |version| version.size),
             name: fetched.entry.entry.name,
             media_type: fetched.entry.entry.media_type,
-            size_bytes: fetched.entry.entry.size,
             fetched: fetched.fetched,
         }))
     })
@@ -356,13 +375,14 @@ pub async fn files_readonly_bytes(
     webview: tauri::Webview,
     domain: String,
     entry_id: String,
+    content_id: Option<String>,
 ) -> Result<tauri::ipc::Response, CoreError> {
     crate::core_ipc::admit(webview.label())?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         let read = tauri::async_runtime::spawn_blocking(move || {
-            let cached =
-                keeperds_cached_file(&domain, &entry_id).map_err(|error| refusal_of(&error))?;
+            let cached = keeperds_cached_file(&domain, &entry_id, content_id.as_deref())
+                .map_err(|error| refusal_of(&error))?;
             read_bytes(&cached.file, BINARY_MAX_BYTES)
         })
         .await
@@ -375,7 +395,7 @@ pub async fn files_readonly_bytes(
     let read = tauri::async_runtime::spawn_blocking(move || {
         let files = open_served(&hq, &domain).map_err(|_| TextRefusal::Unreadable)?;
         let cached = files
-            .cached_file(&domain, &entry_id)
+            .cached_body(&domain, &entry_id, content_id.as_deref())
             .map_err(|error| refusal_of(&error))?;
         read_bytes(&cached.file, BINARY_MAX_BYTES)
     })
@@ -456,11 +476,16 @@ impl From<TextRefusal> for CoreError {
 /// A read-only root's cached body as keeperd's cache holds it (daemon
 /// mode, 0.14.1 S1): its path and media type, or keeperd's refusal as a
 /// files refusal of the same kind (gone for good, or worth asking again).
+/// `content_id` is an older version's.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn keeperds_cached_file(domain: &str, entry_id: &str) -> Result<CachedFile, FilesError> {
+pub(crate) fn keeperds_cached_file(
+    domain: &str,
+    entry_id: &str,
+    content_id: Option<&str>,
+) -> Result<CachedFile, FilesError> {
     let answer = crate::relay::answer_blocking(
         "files_cached_file",
-        serde_json::json!({"domain": domain, "entry_id": entry_id}),
+        entry_args(domain, entry_id, "content_id", content_id),
     )
     .map_err(|error| FilesError::Offline(error.message))?;
     match answer {
@@ -522,6 +547,7 @@ pub async fn files_readonly_text(
     webview: tauri::Webview,
     domain: String,
     entry_id: String,
+    content_id: Option<String>,
 ) -> Result<ReadOnlyTextVm, CoreError> {
     crate::core_ipc::admit(webview.label())?;
     // Daemon mode (0.14.1 S1): keeperd's cache holds the body; its path is
@@ -529,8 +555,8 @@ pub async fn files_readonly_text(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         let read = tauri::async_runtime::spawn_blocking(move || {
-            let cached =
-                keeperds_cached_file(&domain, &entry_id).map_err(|error| refusal_of(&error))?;
+            let cached = keeperds_cached_file(&domain, &entry_id, content_id.as_deref())
+                .map_err(|error| refusal_of(&error))?;
             read_text(&cached.file, TEXT_MAX_BYTES)
         })
         .await
@@ -543,7 +569,7 @@ pub async fn files_readonly_text(
     let read = tauri::async_runtime::spawn_blocking(move || {
         let files = open_served(&hq, &domain).map_err(|_| TextRefusal::Unreadable)?;
         let cached = files
-            .cached_file(&domain, &entry_id)
+            .cached_body(&domain, &entry_id, content_id.as_deref())
             .map_err(|error| refusal_of(&error))?;
         read_text(&cached.file, TEXT_MAX_BYTES)
     })

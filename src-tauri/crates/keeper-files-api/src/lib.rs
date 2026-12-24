@@ -7,6 +7,8 @@
 //! - [`rows`]: the synced rows — entries, events, operations, the head.
 //! - [`reversal`]: `files.preview_reversal`'s answer (story 116.3).
 //! - [`history`]: `files.history`'s params and pages (story 116.3).
+//! - [`versions`]: a file's versions as keeper shows them, read from it, and
+//!   what differs between two.
 //! - [`review`]: proposals, decisions, reviews and their reads (story 116.6).
 //! - [`agent_write`]: an agent's own drive write (story 120.2): the
 //!   qualified approval, its outcome, the three reads and the label's drive part.
@@ -59,6 +61,7 @@ pub mod review;
 pub mod roles;
 pub mod rows;
 pub mod rules;
+pub mod versions;
 pub mod view;
 pub mod wire;
 

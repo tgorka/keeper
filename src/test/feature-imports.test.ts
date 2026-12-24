@@ -89,6 +89,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/text-viewer": "the plain text renderer",
   "viewers/use-text-file": "the one read-and-save loop for a text file",
   "viewers/view-mode": "the read/edit mode every viewer shares",
+  "viewers/with-versions":
+    "a file beside the one list of its versions (D-81): the map, the Files view and a drive's note show the same",
 };
 
 /** One crossing edge: where it is written, and the module it reaches. */

@@ -504,6 +504,7 @@ mod tests {
                     ProposalForm::None,
                     none
                 ),
+                ("files.compare", Effect::Read, ProposalForm::None, none),
                 (
                     "files.context_check",
                     Effect::Read,
@@ -567,8 +568,10 @@ mod tests {
                     ProposalForm::Via("files.propose"),
                     put_forbid
                 ),
+                ("files.restore", Effect::Write, ProposalForm::None, none),
                 ("files.reverse", Effect::Decide, ProposalForm::None, none),
                 ("files.unreviewed", Effect::Read, ProposalForm::None, none),
+                ("files.versions", Effect::Read, ProposalForm::None, none),
             ]
         );
         for id in ["files.propose", "files.hand_in"] {
@@ -581,7 +584,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 67);
+        assert_eq!(ids.len(), 70);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

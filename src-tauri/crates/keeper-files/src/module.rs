@@ -14,17 +14,19 @@ mod hand_in;
 mod live_view;
 mod memory;
 mod review;
+mod versions;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use keeper_app_api::{ATTACH_TO_NOTE_FILL, FILES_SELECTION_ACTIONS_SLOT};
 use keeper_files_api::catalogue::{
-    drive_root_refused, AcknowledgeInput, ContextCheckAnswer, ContextCheckInput, ContextReadAnswer,
-    ContextReadInput, DecideInput, DeleteInput, DomainTarget, DrivesInput, EventInput,
-    FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput, MkdirInput, MoveInput,
-    ProposalInput, ProposalsInput, ProposeInput, PutInput, UnreviewedInput, MODULE, OPERATIONS,
-    PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
+    drive_root_refused, AcknowledgeInput, CompareInput, ContextCheckAnswer, ContextCheckInput,
+    ContextReadAnswer, ContextReadInput, DecideInput, DeleteInput, DomainTarget, DrivesInput,
+    EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput, MkdirInput,
+    MoveInput, ProposalInput, ProposalsInput, ProposeInput, PutInput, RestoreInput,
+    UnreviewedInput, VersionsInput, MODULE, OPERATIONS, PUT_INLINE_MAX_BYTES,
+    WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
@@ -472,7 +474,8 @@ pub fn ls(files: &Files, input: &LsInput) -> Result<Value, OpError> {
     }))
 }
 
-/// `files.get`: the file into the cache, and a copy to `out`.
+/// `files.get`: the file, or one of its versions, into the cache, and a copy
+/// to `out`.
 ///
 /// # Errors
 /// A usage error, or the file cannot be fetched or copied.
@@ -482,19 +485,25 @@ pub fn get(files: &Files, input: &GetInput) -> Result<Value, OpError> {
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
-    let fetched = files.get(&at, &mut |_| {}).map_err(|e| op_error(&e))?;
+    let (fetched, version) = files
+        .get_at(&at, input.revision.as_deref(), &mut |_| {})
+        .map_err(|e| op_error(&e))?;
     if let Some(out) = &input.out {
         std::fs::copy(&fetched.file, out)
             .map_err(|e| OpError::new(ErrorCode::Internal, "storage", e.to_string()))?;
     }
-    Ok(json!({
+    let mut answer = json!({
         "entry": fetched.entry,
         "file": fetched.file,
         "out": input.out,
         "fetched": fetched.fetched,
         "bytes_fetched": fetched.bytes_fetched,
         "grants": fetched.grants,
-    }))
+    });
+    if let Some(version) = version {
+        answer["version"] = json!(version);
+    }
+    Ok(answer)
 }
 
 /// A put's inline bytes (`content`), decoded: base64, at most
@@ -692,6 +701,9 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.delete" => review::delete_entry(files, &read(input)?),
         "files.mkdir" => mkdir(files, &read(input)?),
         "files.history" => review::history(files, &read(input)?),
+        "files.versions" => versions::versions(files, &read(input)?),
+        "files.compare" => versions::compare(files, &read(input)?),
+        "files.restore" => versions::restore(files, &read(input)?),
         "files.proposals" => review::proposals(files, &read(input)?),
         "files.proposal" => review::proposal(files, &read(input)?),
         "files.unreviewed" => review::unreviewed(files, &read(input)?),
@@ -980,6 +992,21 @@ impl Module for FilesModule {
         bind!(read, Read, "files.ls", LsInput, ls);
         bind!(read, Read, "files.get", GetInput, get);
         bind!(read, Read, "files.history", HistoryInput, review::history);
+        bind!(
+            read,
+            Read,
+            "files.versions",
+            VersionsInput,
+            versions::versions
+        );
+        bind!(read, Read, "files.compare", CompareInput, versions::compare);
+        bind!(
+            write,
+            Write,
+            "files.restore",
+            RestoreInput,
+            versions::restore
+        );
         bind!(
             read,
             Read,

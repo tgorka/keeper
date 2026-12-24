@@ -236,8 +236,8 @@ async fn the_window_reads_keeperds_drives_in_daemon_mode() {
     // A read-only root's body keeperd does not hold: refused, gone for good.
     let (gone, uncached) = blocking(|| {
         (
-            crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "no-such-entry"),
-            crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "file1"),
+            crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "no-such-entry", None),
+            crate::files_readonly_ipc::keeperds_cached_file("tgdrive", "file1", None),
         )
     })
     .await;

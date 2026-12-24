@@ -1,8 +1,8 @@
 //! The `keeper-hq-file://` custom URI-scheme protocol handler (story 118.4):
 //! the only way a file of a read-only root reaches the webview. A viewer's
 //! URL (`keeper_files::readonly::parse_file_url`) names a domain and an
-//! entry; the handler serves that entry's body from the device cache
-//! `files_readonly_get` filled, and answers as the `keeper-hq-blob://`
+//! entry, or an older content of it; the handler serves that body from the
+//! device cache `files_readonly_get` filled, and answers as the `keeper-hq-blob://`
 //! handler does — 200, 206 for a `Range`, 416 for one that cannot be met,
 //! 404 for anything it will not serve.
 //!
@@ -17,7 +17,7 @@
 //! |---|---|
 //! | is this URL well formed, which domain and entry | `keeper_files::readonly::parse_file_url` |
 //! | does this device hold the domain | `Hq::domain_link` |
-//! | is the entry a live file of this domain, is its body in the cache at its size, may this caller read it now | `Files::cached_file` (no re-digest, no byte from the store, no subscription; `files_readonly_get` checked the digest when it filled the cache; the entry's download grant is asked through `files_readonly_ipc::open_served`'s transfer, and only an unreachable server lets the cache answer) |
+//! | is the entry a live file of this domain, is its body in the cache at its size, may this caller read it now | `Files::cached_body` (no re-digest, no byte from the store, no subscription; `files_readonly_get` checked the digest when it filled the cache; the entry's download grant is asked through `files_readonly_ipc::open_served`'s transfer, and only an unreachable server lets the cache answer) |
 //! | the response: body or `Range`, `served_mime`, `nosniff`, one 404 | [`response`] (tested below) |
 //! | which `Content-Type` it may be served as (never one that runs) | `keeper_core::hq::attachments::served_mime` |
 //! | `Range`, statuses | `crate::note_protocol::read_response` |
@@ -25,7 +25,7 @@
 //! Every refusal is one 404; why is in the log, never the entry id.
 
 use keeper_core::hq::attachments::served_mime;
-use keeper_files::readonly::{parse_file_url, CachedFile};
+use keeper_files::readonly::{parse_file_url, CachedFile, FileUrl};
 use keeper_files::FilesError;
 use tauri::http::{header, Request, Response};
 use tauri::{AppHandle, Runtime, UriSchemeResponder};
@@ -44,7 +44,12 @@ pub fn handle<R: Runtime>(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let Some((domain, entry_id)) = parse_file_url(&uri) else {
+    let Some(FileUrl {
+        domain,
+        entry_id,
+        content_id,
+    }) = parse_file_url(&uri)
+    else {
         responder.respond(media_protocol::not_found());
         return;
     };
@@ -53,7 +58,11 @@ pub fn handle<R: Runtime>(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         tauri::async_runtime::spawn_blocking(move || {
-            let served = crate::files_readonly_ipc::keeperds_cached_file(&domain, &entry_id);
+            let served = crate::files_readonly_ipc::keeperds_cached_file(
+                &domain,
+                &entry_id,
+                content_id.as_deref(),
+            );
             responder.respond(response(served, range));
         });
         return;
@@ -67,12 +76,12 @@ pub fn handle<R: Runtime>(
     tauri::async_runtime::spawn_blocking(move || {
         let served = crate::files_readonly_ipc::open_served(&hq, &domain)
             .map_err(FilesError::NotFound)
-            .and_then(|files| files.cached_file(&domain, &entry_id));
+            .and_then(|files| files.cached_body(&domain, &entry_id, content_id.as_deref()));
         responder.respond(response(served, range));
     });
 }
 
-/// The answer to one `keeper-hq-file://` request, from what `Files::cached_file` said: the cached body (or the asked `Range` of it) as `served_mime` of its media type, or one 404 for every refusal — why is logged, never the entry id.
+/// The answer to one `keeper-hq-file://` request, from what `Files::cached_body` said: the cached body (or the asked `Range` of it) as `served_mime` of its media type, or one 404 for every refusal — why is logged, never the entry id.
 pub(crate) fn response(
     served: Result<CachedFile, FilesError>,
     range: Option<String>,

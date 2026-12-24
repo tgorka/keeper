@@ -11,7 +11,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { FILE_ASSET_SCHEME, fileAssetUrl } from "./file-asset-url";
+import { FILE_ASSET_SCHEME, fileAssetUrl, readOnlyFileUrl } from "./file-asset-url";
 
 /**
  * Read from the Rust tree rather than copied into `src/`, and that direction is
@@ -102,6 +102,14 @@ describe("fileAssetUrl", () => {
     // a host that is not escaped is a host that can carry a `/`, and one `/`
     // in the host makes the first path segment part of the id.
     expect(fileAssetUrl("a/b", "clip.mov")).toBe(`${FILE_ASSET_SCHEME}://a%2Fb/clip.mov`);
+  });
+
+  it("names an older version of a drive's file by its content", () => {
+    const hex = "0123456789abcdef".repeat(4);
+    expect(readOnlyFileUrl("tgdrive", "e1", undefined, `sha256:${hex}`)).toBe(
+      `keeper-hq-file://file/tgdrive/e1/${hex}`,
+    );
+    expect(readOnlyFileUrl("tgdrive", "e1")).toBe("keeper-hq-file://file/tgdrive/e1");
   });
 
   it("names the same scheme the Rust handler registers", () => {

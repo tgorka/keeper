@@ -82,6 +82,29 @@ fn held_drive(id: &str) -> Result<HeldDrive, IpcError> {
         .ok_or_else(|| open_failure(format!("This device holds no drive {id}.")))
 }
 
+/// The drive of a domain that a profile or notes vault id is here, as the
+/// `files.*` operations name it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct DriveOfVm {
+    pub domain: String,
+    pub drive: String,
+}
+
+/// Which drive `profile_id` is; `null` for a folder that is none. A path under
+/// that profile is the same path in the drive.
+#[tauri::command]
+pub async fn files_drive_of(profile_id: String) -> Option<DriveOfVm> {
+    tokio::task::spawn_blocking(move || crate::files_drives::by_id(&profile_id))
+        .await
+        .ok()
+        .flatten()
+        .map(|held| DriveOfVm {
+            domain: held.domain,
+            drive: held.drive,
+        })
+}
+
 /// `held` for a save: refused, with the shadow reason, unless its domain's
 /// discovery entry says `files_writes: open` now. The Files pane hands no
 /// fenced drive an edit id; this holds even if one reaches here another way.

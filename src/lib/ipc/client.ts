@@ -30,6 +30,7 @@ import type { DictionaryTermVm } from "./gen/DictionaryTermVm";
 import type { DockBadgeMode } from "./gen/DockBadgeMode";
 import type { DocumentVm } from "./gen/DocumentVm";
 import type { DomainsVm } from "./gen/DomainsVm";
+import type { DriveOfVm } from "./gen/DriveOfVm";
 import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
@@ -557,6 +558,7 @@ export type { DomainsState } from "./gen/DomainsState";
 export type { DomainsVm } from "./gen/DomainsVm";
 export type { DomainVm } from "./gen/DomainVm";
 export type { DraftMirrorBatch } from "./gen/DraftMirrorBatch";
+export type { DriveOfVm } from "./gen/DriveOfVm";
 export type { EditVersionVm } from "./gen/EditVersionVm";
 export type { Effect } from "./gen/Effect";
 export type { Effort } from "./gen/Effort";
@@ -4930,13 +4932,22 @@ export async function filesReadonlyList(
  * Bring one file of a read-only root into the device cache, continuing from
  * the bytes already on disk; `keeper-hq-file://` serves it afterwards.
  * Answers entry metadata (name, media type, size, whether remote bytes were fetched).
+ * With `revision` it is that version of the file, which the readers below then name by its content id.
  */
 export async function filesReadonlyGet(
   domain: string,
   entryId: string,
+  revision?: string,
 ): Promise<ReadOnlyGetVm | undefined> {
-  return await invoke<ReadOnlyGetVm | undefined>("files_readonly_get", { domain, entryId });
+  return await invoke<ReadOnlyGetVm | undefined>(
+    "files_readonly_get",
+    revision === undefined ? { domain, entryId } : { domain, entryId, revision },
+  );
 }
+
+/** An entry as the readers of the cache name it: what it holds now, or an older content. */
+const cachedEntry = (domain: string, entryId: string, contentId?: string) =>
+  contentId === undefined ? { domain, entryId } : { domain, entryId, contentId };
 
 /**
  * The text of one file of a read-only root, from the device cache {@link filesReadonlyGet} filled
@@ -4944,16 +4955,35 @@ export async function filesReadonlyGet(
  * Rejects with the Core API's {@link CoreError}: `not_cached` (retry after a get), `too_large` (over
  * 2 MiB) or `not_text` (not UTF-8), each with a sentence.
  */
-export async function filesReadonlyText(domain: string, entryId: string): Promise<ReadOnlyTextVm> {
-  return await invoke<ReadOnlyTextVm>("files_readonly_text", { domain, entryId });
+export async function filesReadonlyText(
+  domain: string,
+  entryId: string,
+  contentId?: string,
+): Promise<ReadOnlyTextVm> {
+  return await invoke<ReadOnlyTextVm>(
+    "files_readonly_text",
+    cachedEntry(domain, entryId, contentId),
+  );
 }
 
 /**
  * The raw bytes of one cached file of a read-only root (0.14.2 E04-REQ-03: standalone PDF viewer
  * on Linux WebKitGTK and macOS). Capped at 50 MiB, admitted to keeper's app and journey windows.
  */
-export async function filesReadonlyBytes(domain: string, entryId: string): Promise<ArrayBuffer> {
-  return await invoke<ArrayBuffer>("files_readonly_bytes", { domain, entryId });
+export async function filesReadonlyBytes(
+  domain: string,
+  entryId: string,
+  contentId?: string,
+): Promise<ArrayBuffer> {
+  return await invoke<ArrayBuffer>("files_readonly_bytes", cachedEntry(domain, entryId, contentId));
+}
+
+/**
+ * Which drive of a domain a profile or notes vault id is; `null` for a folder that is none. A path
+ * under that profile is the same path in the drive.
+ */
+export async function filesDriveOf(profileId: string): Promise<DriveOfVm | null> {
+  return await invoke<DriveOfVm | null>("files_drive_of", { profileId });
 }
 
 /** Choose an absolute folder on this device for a drive (119.1). */

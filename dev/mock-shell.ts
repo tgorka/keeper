@@ -240,6 +240,7 @@ import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
+import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
 
 /** Roughly now, so relative timestamps read as "3 min ago" rather than 1970. */
 const NOW = Date.now();
@@ -10385,6 +10386,9 @@ const RIVER_OPERATIONS = [
   "files.get",
   "files.put",
   "files.move",
+  "files.versions",
+  "files.compare",
+  "files.restore",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
@@ -10394,6 +10398,8 @@ const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
 const riverFake = riverTransport({
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
+    const versions = versionsCall(operation, input);
+    if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
     if (target?.domain === failingDrive && (run || operation === "graph.search")) {
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
@@ -10443,6 +10449,7 @@ else if (modulesParam) {
   studyRiver(beta === null ? {} : { beta: Number(beta) });
 } else if (riverParam === "sources") sourceRiver();
 else growSearch();
+if (versionsParam !== null) servePictures();
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the
@@ -10611,7 +10618,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
   },
   files_readonly_text: (payload) => {
     if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
-    const text = riverLeafText(String(payload.entryId ?? ""));
+    const entryId = String(payload.entryId ?? "");
+    const contentId = payload.contentId == null ? undefined : String(payload.contentId);
+    const text = versionBody(entryId, contentId) ?? riverLeafText(entryId);
     if (text === null) {
       return Promise.reject({
         code: "INVALID_ARGUMENT",
@@ -11984,6 +11993,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_readonly_get: ({ entryId }) =>
     isOfRecording(String(entryId)) ? fetchOfRecording(String(entryId)) : null,
   files_readonly_bytes: () => bytesOfRecording(),
+  // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
+  files_drive_of: () =>
+    versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },
   files_set_folder: (payload): null => {
     if (payload.domain === MOCK_OPEN.domain) {
       MOCK_OPEN_FOLDER.folder = String(payload.folder ?? "");

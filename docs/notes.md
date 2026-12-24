@@ -458,7 +458,8 @@ What you get for free:
   bar appears in the editor showing what arrived — never a modal, never a lost buffer.
 - **An unread mark**, on the row and on the tray glyph, until you have looked.
 - **History and blame**, projected from the sync engine's commit trailers: which device, which
-  origin, when.
+  origin, when. A note of a drive shows its versions instead, the list every file of a drive has
+  ([river.md](river.md), *A file shows its versions*): read one, compare two, restore one.
 - **A conflict is a row in the list**, not litter you have to find on disk.
 
 ## Cadence

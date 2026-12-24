@@ -40,6 +40,8 @@ import {
   linkAction,
   NO_FILE_SENTENCE,
   NOT_HERE_SENTENCE,
+  RESTORE_AFTER_SAVE,
+  RESTORED_UNDER_EDIT,
   UNREADABLE_SENTENCE,
 } from "./leaf-viewer";
 
@@ -724,5 +726,158 @@ describe("what the viewer offers when it cannot show a file", () => {
       kind: "keeper",
       link: "keeper://d/tgdrive/node/n1",
     });
+  });
+});
+
+/** graph-modules E09 S1. */
+describe("the versions of the file", () => {
+  const versions = [3, 2, 1].map((n) => ({
+    revision: String(n),
+    event_id: `ev-${n}`,
+    at_ms: Date.UTC(2026, 0, n, 12),
+    by: "ana",
+    origin: "human",
+    change: n === 1 ? "created" : "changed",
+    size: 24_000 + n,
+    content_id: `sha256:${String(n).padStart(64, "0")}`,
+  }));
+  const calls: { operation: string; input: unknown }[] = [];
+
+  /** The fixture drive, whose every file has `versions`, and `format` where one is given. */
+  function withVersions(format?: string) {
+    calls.length = 0;
+    const client = {
+      async call(operation: string, input: unknown) {
+        calls.push({ operation, input });
+        switch (operation) {
+          case "graph.view_node": {
+            const answer = riverViewNode(input as ViewNode);
+            return format === undefined
+              ? answer
+              : { ...answer, locator: { ...answer.locator, format } };
+          }
+          case "files.versions":
+            return {
+              entry: { id: (input as { entry: string }).entry },
+              versions,
+              next: null,
+              newest: "3",
+            };
+          case "files.restore":
+            return { outcome: "restored" };
+          default:
+            return { ok: true, kept: true };
+        }
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+  }
+  const openVersions = async () => {
+    const button = await screen.findByRole("button", { name: "Versions" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    return screen.findByRole("region", { name: "Versions" });
+  };
+
+  it("an older one of a picture is its own bytes, with nothing to save (E09-REQ-03)", async () => {
+    withVersions("image/png");
+    open("f-2026-0");
+    const list = await openVersions();
+    const rows = await within(list).findAllByRole("listitem");
+    expect(rows).toHaveLength(3);
+    fireEvent.click(within(rows[2]).getByRole("button"));
+    const entry = leafEntryId("f-2026-0");
+    const shown = await screen.findByRole("region", { name: /^The version of/ });
+    const img = await within(shown).findByTestId(MEDIA_VIEWER_ELEMENT_TESTID);
+    expect(img.getAttribute("src")).toBe(
+      readOnlyFileUrl("tgdrive", entry, undefined, versions[2].content_id),
+    );
+    expect(filesReadonlyGet).toHaveBeenLastCalledWith("tgdrive", entry, "1");
+    expect(within(dialog()).queryByRole("button", { name: /save/i })).toBeNull();
+  });
+
+  it("one put back is read again, and its node hears what it says", async () => {
+    withVersions();
+    open("f-2026-0");
+    const before = riverLeafText(leafEntryId("f-2026-0"));
+    const list = await openVersions();
+    const rows = await within(list).findAllByRole("listitem");
+    fireEvent.click(within(rows[2]).getByRole("button"));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore this version" }));
+    vi.mocked(filesReadonlyText).mockResolvedValue({ text: "# As it was\n", truncated: false });
+    fireEvent.click(screen.getByRole("button", { name: "Restore: press again" }));
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        operation: "graph.edit",
+        input: {
+          target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
+          edit: {
+            kind: "sync_document",
+            node_id: "f-2026-0",
+            before,
+            text: "# As it was\n",
+          },
+        },
+      }),
+    );
+    expect(calls).toContainEqual({
+      operation: "files.restore",
+      input: {
+        target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
+        entry: leafEntryId("f-2026-0"),
+        revision: "1",
+        over: "3",
+      },
+    });
+    // The list stood through it, and says what happened.
+    expect(within(list).getByText(/^Restored as the newest version/)).toBeInTheDocument();
+  });
+
+  /** Text the person wrote is theirs: it turns Restore off, and one under way does not take it. */
+  it("never take unsaved text away", async () => {
+    withVersions();
+    open("f-2026-0");
+    const editor = await screen.findByTestId("journey-viewer-body");
+    const source = await within(editor).findByRole("tab", { name: "Source" });
+    fireEvent.click(source);
+    const view = () => {
+      const dom = editor.querySelector<HTMLElement>(".cm-editor");
+      const found = dom === null ? null : EditorView.findFromDOM(dom);
+      if (found === null) throw new Error("no editor");
+      return found;
+    };
+    const type = (text: string) =>
+      act(() => view().dispatch({ changes: { from: 0, insert: text } }));
+    const list = await openVersions();
+    const older = async () => {
+      const rows = await within(list).findAllByRole("listitem");
+      fireEvent.click(within(rows[2]).getByRole("button"));
+    };
+    await older();
+    fireEvent.click(await screen.findByRole("button", { name: "Restore this version" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore: press again" }));
+    // Before the answer they are back in the file, writing.
+    type("Mine. ");
+    expect(await screen.findByText(RESTORED_UNDER_EDIT)).toBeInTheDocument();
+    expect(view().state.doc.toString()).toMatch(/^Mine\. /);
+    await older();
+    expect(await screen.findByRole("button", { name: "Restore this version" })).toBeDisabled();
+    expect(screen.getByText(RESTORE_AFTER_SAVE)).toBeInTheDocument();
+  });
+
+  it("are in the viewer's own menu, and Escape closes them before the viewer", async () => {
+    withVersions();
+    const onClose = vi.fn();
+    open("f-2026-0", { onClose });
+    await screen.findByRole("button", { name: "Versions" });
+    await waitFor(() => expect(filesReadonlyText).toHaveBeenCalled());
+    fireEvent.contextMenu(screen.getByText("keeper"), { clientX: 5, clientY: 5 });
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Versions" }));
+    const list = await screen.findByRole("region", { name: "Versions" });
+    fireEvent.keyDown(list, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Versions" })).toBeNull());
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

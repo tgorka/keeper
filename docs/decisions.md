@@ -3819,6 +3819,61 @@ files module, `files.hand_in`, and settles what no server table has room for.
   shows that it needs them.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E04 S5.
 
+## D-81 — Every file shows its versions, and one is put back by naming it
+
+graph-modules E09 S1: the server keeps every version of a file (116.1), and only a note showed them. Now a file on the
+map, in the Files view and a note of a drive show one list, `src/components/viewers/file-versions.tsx`.
+
+- **A row is a content the file held**, as the contract counts versions (D-76): from the operation that gave it to the one
+  that gave others. A move, a deletion and a change of the mode alone are no row. Rust reads them from `files.history`, which
+  stays as it is. That query answers the oldest first, so the whole history of the file is walked for a page; it is
+  read by an index, a hundred events at a time.
+- **A version is named by the revision that gave it.** Any revision the content stood at leads to it, as a name of 9.3
+  does.
+- **A row says what kind of change it was:** created, changed, a change taken back, or restored. *Restored* is a content the
+  file held before, whoever put it there: the history has no other word for it, and it is true either way. What was
+  proposed is its proposer's, with who approved it.
+- **Three operations beside `files.get`'s `revision`:** `files.versions`, `files.compare` and `files.restore`. The page of a
+  history, whose a change is and which lines differ are Rust's to say, and a program on the wire asks the same.
+- **A restore names the content and sends no byte.** It is the contract's `files.put`, over the revision the file has now,
+  naming a content the server holds. So a video of 2 GB is put back as fast as a line, and the limit of what the map may
+  send is none here. One whose content was removed is refused with `content_absent`.
+- **It never waits in the queue.** Whoever restores looks at the list. Sent an hour later it would come over what they never
+  saw. Without the server there is no restore, and there was no list either.
+- **What it was asked over is part of the question.** The window names the newest version it shows; if the file has another,
+  nothing is written, not even a copy, and the list is read again. A file that was only moved or renamed since is
+  restored where it lies.
+- **Bytes that only this device has go first.** A put that waits, or a file in the drive's folder that is none of its versions,
+  stops a restore. Else the edit would come back a moment later as a conflict copy. Text that was not saved yet turns
+  Restore off on the map; in Files it stays, and is shown over the restored file as what it is.
+- **The copy in the drive's folder follows at once up to 16 MiB,** for what is open there is read again. A larger file comes with
+  the next round, as from any device, and a restore does not wait for it.
+- **A restore takes the mark of a person's own text away** (D-59, D-64). An old version may be anybody's bytes, an upload of
+  that very person among them, and no event says which. So a note in `inbox` that was restored is outside content to agents
+  from then on, and nothing gives the mark back (D-74). An open point for the owner, if it should be softer.
+- **An older version opens in the viewer the file has now**, read only. The readers of this device's cache name it by its
+  content id, and the server is asked for the grant of just that content each time, so the history is not read for every
+  range of a video. Nothing here can say whose content an id is, so without the server an older one is not served, while
+  the file's own goes on. The mark of what is labelled, the phone's budget and a full cache count as for the file.
+- **Lines are compared without their ends**, by the library, the algorithm and the three lines around a change that a note's
+  own history used. How the lines end is said beside them: a file that went from one kind of line end to another would
+  else be changed in every line. At most 2 MiB a text, what the text viewer shows, and 5,000 lines of an answer. Of anything
+  else both versions' facts stand in two columns, and nothing is fetched to say so.
+- **On the map the node hears of it.** After a document was restored, its node takes what the text says of itself, as after a
+  save. Files and Notes leave that to the drive's next import, as their saves do.
+- **The list stands beside the file and never over it.** What it cannot say leaves the file open. It loads with the press,
+  and the map's opening code did not grow.
+- **A node's own window reads versions and restores**, for it may save the same files: `files.restore` is admitted
+  where `files.put` is.
+- **Where the comparison lives:** the story named `keeper-core`, which the files module may not depend on. It is in that
+  module, `keeper-files/src/module/versions.rs`.
+- **Room for what comes:** a name stands beside the time of a row (9.3), `content removed` in place of its second line (9.5).
+- **Not here:** a vault outside the drives keeps the history it had; a file opened in a panel beside a note or a session has no
+  list yet; an old version of a document that keeper draws only from a folder (Word, slides) is told by its facts.
+- **Refused:** `files.reverse` for a restore, which takes back one change and is refused as soon as another followed; a field
+  of `files.put` for it, which every caller of a put would have to know about; a restore that sends the bytes again.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative, story E09 S1.
+
 ## D-82 — What keeper does stands on its nodes, and on each only what is that drive's
 
 graph-modules E05 S1: Activity, Sync, Jobs, Notifications and this device are fills of the modules of those names (D-65), and

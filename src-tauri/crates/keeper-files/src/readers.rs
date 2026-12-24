@@ -37,7 +37,7 @@ use keeper_files_api::roles::{
     default_pin_rules, DeviceDrive, DeviceUse, DriveRoles, FilesRef, RoleRefused,
     VAULT_NOT_PINNED_SENTENCE,
 };
-use keeper_files_api::rows::{Kind, Lifecycle, Operation, OriginClass};
+use keeper_files_api::rows::{Event, Kind, Lifecycle, Op, Operation, OriginClass};
 use keeper_ports::transfer::DownloadReference;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -559,11 +559,48 @@ impl Files {
         limit: usize,
     ) -> Result<Vec<Revision>, FilesError> {
         let entry = self.resolve_path(drive, path)?;
+        let mut out = Vec::new();
+        self.each_change(&entry.id, &mut |event, op| {
+            if !matches!(
+                op.operation,
+                Operation::Create | Operation::Replace | Operation::Move
+            ) {
+                return;
+            }
+            let size = op
+                .after_value
+                .as_ref()
+                .and_then(|value| value.get("size"))
+                .and_then(serde_json::Value::as_u64);
+            out.push(Revision {
+                entry_id: entry.id.clone(),
+                event_id: event.id.clone(),
+                seq: event.seq.clone(),
+                actor_id: event.actor_id.clone(),
+                origin: event.origin_class,
+                operation: op.operation,
+                revision: op.after_revision.clone(),
+                content_id: op.after_content_id.clone(),
+                size,
+                at_ms: event.event_time_ms.unwrap_or(event.recorded_at_ms),
+            });
+        })?;
+        out.reverse();
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Every operation on entry `entry_id` with its event, the oldest first:
+    /// all of 116.3's history of it, page by page.
+    pub(crate) fn each_change(
+        &self,
+        entry_id: &str,
+        each: &mut dyn FnMut(&Event, &Op),
+    ) -> Result<(), FilesError> {
         let filter = HistoryFilter {
-            entity_id: Some(entry.id.clone()),
+            entity_id: Some(entry_id.to_owned()),
             ..HistoryFilter::default()
         };
-        let mut out = Vec::new();
         let mut after = "0".to_owned();
         loop {
             let page = self.history(&HistoryParams {
@@ -572,45 +609,16 @@ impl Files {
                 limit: LIMIT_MAX,
                 filter: filter.clone(),
             })?;
-            let count = page.events.len();
-            for item in page.events {
-                for op in item.ops.iter().filter(|op| op.entity_id == entry.id) {
-                    if !matches!(
-                        op.operation,
-                        Operation::Create | Operation::Replace | Operation::Move
-                    ) {
-                        continue;
-                    }
-                    let size = op
-                        .after_value
-                        .as_ref()
-                        .and_then(|value| value.get("size"))
-                        .and_then(serde_json::Value::as_u64);
-                    out.push(Revision {
-                        entry_id: entry.id.clone(),
-                        event_id: item.event.id.clone(),
-                        seq: item.event.seq.clone(),
-                        actor_id: item.event.actor_id.clone(),
-                        origin: item.event.origin_class,
-                        operation: op.operation,
-                        revision: op.after_revision.clone(),
-                        content_id: op.after_content_id.clone(),
-                        size,
-                        at_ms: item
-                            .event
-                            .event_time_ms
-                            .unwrap_or(item.event.recorded_at_ms),
-                    });
+            for item in &page.events {
+                for op in item.ops.iter().filter(|op| op.entity_id == entry_id) {
+                    each(&item.event, op);
                 }
             }
-            if count < LIMIT_MAX as usize || page.scanned_through == after {
-                break;
+            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+                return Ok(());
             }
             after = page.scanned_through;
         }
-        out.reverse();
-        out.truncate(limit);
-        Ok(out)
     }
 
     /// The bytes `revision` gave its file, from the cache or fetched into it

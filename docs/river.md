@@ -117,6 +117,15 @@ back to the row, in the list as it was. For another player, `Reveal` on the row 
 
 A recording can be paused on Linux. On a Mac it cannot be yet.
 
+**A file shows its versions.** `Versions` at the head of an opened file, or in its menu, lists each content the file had, the
+newest first, fifty at a time: when, whose, what kind of change and how large. Moving or renaming a file makes no version.
+Press one to read it, in the viewer the file has and read only; tick two to see which lines were added and removed, and
+whether the line ends changed. Of a picture, a video or a text over 2 MiB, both versions' facts stand side by side.
+`Restore this version` puts an older one back as the newest and keeps all others, so a restore can itself be taken back.
+It is off while the file has unsaved text; in Files that text stays and is shown over the restored file. If the file changed since you opened the list, nothing is restored, and the new
+version stands first. The versions are on the server: without it keeper says so and the file stays open. The Files view and
+a note of a drive show the same list (D-81).
+
 ## For whoever adds a feature to it
 
 A feature is **data**, never a component on the map. To add one:

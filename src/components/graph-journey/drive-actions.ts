@@ -396,6 +396,22 @@ export async function resolveNodeDriveTarget(
   return { view, driveTarget: null };
 }
 
+/**
+ * What the document of `nodeId` says of itself, onto its node, after its text became another: `null`
+ * once the map holds it, else why not.
+ */
+export async function describeAnew(
+  client: CoreClient,
+  domain: DomainVm,
+  { nodeId, before }: SavedDocument,
+  text: string,
+): Promise<string | null> {
+  const target = { server: domain.server, domain: domain.domain };
+  const edit: GraphEditVm = { kind: "sync_document", node_id: nodeId, before, text };
+  const refused = await graphStep(client, target, edit);
+  return refused === null ? null : `The map could not take its new details: ${refused}`;
+}
+
 /** Save UTF-8 text into an existing drive file entry, then its details onto its node. */
 export async function saveFileText(
   client: CoreClient,
@@ -463,23 +479,13 @@ export async function saveFileText(
           : "Saved.";
   const savedEntryId = stringField(answer, "entry_id") ?? entryId;
   // What the document now says of itself; a proposal says nothing until it is accepted.
-  const refused =
+  const notice =
     document === undefined || outcome === "proposed"
       ? null
-      : await graphStep(client, target, {
-          kind: "sync_document",
-          node_id: document.nodeId,
-          before: document.before,
-          text,
-        });
-  return refused === null
+      : await describeAnew(client, domain, document, text);
+  return notice === null
     ? { outcome, sentence, entryId: savedEntryId }
-    : {
-        outcome,
-        sentence,
-        entryId: savedEntryId,
-        notice: `The map could not take its new details: ${refused}`,
-      };
+    : { outcome, sentence, entryId: savedEntryId, notice };
 }
 
 /**

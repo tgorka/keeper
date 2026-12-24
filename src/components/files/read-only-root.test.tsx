@@ -7,10 +7,12 @@ import {
   READ_ONLY_CLOSE_LABEL,
   READ_ONLY_ROW_TESTID,
   READ_ONLY_UP_LABEL,
+  READ_ONLY_VERSIONS_LABEL,
   ReadOnlyRootBrowser,
   ReadOnlyRootsSection,
   readOnlyAsOfText,
 } from "@/components/files/read-only-root";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { GraphDomainsVm } from "@/lib/ipc/gen/GraphDomainsVm";
@@ -145,7 +147,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     ...actual,
     filesReadonlyRoots: () => filesReadonlyRoots(),
     filesReadonlyList: (d: string, r: string, p: string) => filesReadonlyList(d, r, p),
-    filesReadonlyGet: (d: string, e: string) => filesReadonlyGet(d, e),
+    filesReadonlyGet: (...asked: [string, string]) => filesReadonlyGet(...asked),
     filesPin: (d: string, r: string, p: string) => filesPin(d, r, p),
     graphDomains: () => graphDomains(),
   };
@@ -322,6 +324,98 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
       expect(screen.queryByTestId("files-read-only-viewer")).toBeNull();
     });
     expect(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeTruthy();
+  });
+
+  /** graph-modules E09 S1: the list every file of a drive has, without Restore in a read-only copy. */
+  it("shows the versions of the file it opened", async () => {
+    const version = {
+      event_id: "ev",
+      by: "ana",
+      origin: "human",
+      size: 2_048,
+      at_ms: AS_OF_MS,
+    };
+    const call = vi.fn(async (operation: string) =>
+      operation === "app.domains"
+        ? { domains: [{ domain: "tgdrive", server: "https://hq.example" }] }
+        : {
+            entry: { id: "e-beach" },
+            versions: [
+              { ...version, revision: "2", change: "changed", content_id: "sha256:2" },
+              { ...version, revision: "1", change: "created", content_id: "sha256:1" },
+            ],
+            next: null,
+            newest: "2",
+          },
+    );
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`));
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`));
+    fireEvent.click(await screen.findByRole("button", { name: READ_ONLY_VERSIONS_LABEL }));
+    const list = await screen.findByRole("region", { name: "Versions" });
+    const rows = await within(list).findAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    fireEvent.click(within(rows[1]).getByRole("button"));
+    const shown = await screen.findByRole("region", { name: /^The version of/ });
+    await waitFor(() =>
+      expect(shown.querySelector("img")?.getAttribute("src")).toBe(
+        "keeper-hq-file://file/tgdrive/e-beach/1",
+      ),
+    );
+    expect(filesReadonlyGet).toHaveBeenLastCalledWith("tgdrive", "e-beach", "1");
+    expect(screen.queryByRole("button", { name: "Restore this version" })).toBeNull();
+    resetCoreClientForTest();
+  });
+
+  it("reads the file again after a version of it was put back", async () => {
+    const version = { by: "ana", origin: "human", size: 2_048, at_ms: AS_OF_MS };
+    const call = vi.fn(async (operation: string) => {
+      if (operation === "app.domains") {
+        return { domains: [{ domain: "tgdrive", server: "https://hq.example" }] };
+      }
+      if (operation === "files.restore") return { outcome: "restored" };
+      const versions = [
+        { ...version, event_id: "b", revision: "2", change: "changed", content_id: "sha256:2" },
+        { ...version, event_id: "a", revision: "1", change: "created", content_id: "sha256:1" },
+      ];
+      return { entry: { id: "e-beach" }, versions, next: null, newest: "2" };
+    });
+    resetCoreClientForTest({ call } as unknown as CoreClient);
+    const write = { writable: true, reason: null };
+    const listed = filesReadonlyList.getMockImplementation();
+    filesReadonlyList.mockImplementation(async (...asked) => {
+      const listing = await listed?.(...asked);
+      if (listing === undefined) throw new Error("no listing");
+      return { ...listing, write };
+    });
+    const current = root({ asOfMs: AS_OF_MS, state: "current", sentence: null });
+    render(<ReadOnlyRootBrowser root={{ ...current, write }} />);
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`));
+    fireEvent.click(await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`));
+    fireEvent.click(await screen.findByRole("button", { name: READ_ONLY_VERSIONS_LABEL }));
+    const list = await screen.findByRole("region", { name: "Versions" });
+    const rows = await within(list).findAllByRole("listitem");
+    fireEvent.click(within(rows[1]).getByRole("button"));
+    fireEvent.click(await screen.findByRole("button", { name: "Restore this version" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore: press again" }));
+    // Its bytes come first, then another address, which no memory of the webview answers.
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("files-read-only-viewer").querySelector("img")?.getAttribute("src"),
+      ).toBe("keeper-hq-file://file/tgdrive/e-beach?v=1"),
+    );
+    expect(filesReadonlyGet).toHaveBeenLastCalledWith("tgdrive", "e-beach");
+    expect(call).toHaveBeenCalledWith("files.restore", {
+      target: { domain: "tgdrive", server: "https://hq.example" },
+      entry: "e-beach",
+      revision: "1",
+      over: "2",
+    });
+    expect(within(list).getByText(/^Restored as the newest version/)).toBeInTheDocument();
+    resetCoreClientForTest();
   });
 
   it("a failed fetch shows its sentence and opens nothing", async () => {
