@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { logFailure } from "@/lib/failure";
 import { agentSessionDefault, type StartView, uiStartViewGet } from "@/lib/ipc/client";
+import { COMPANION_PLACE_ID, requestRiverPlace } from "@/lib/places/requested-place";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import {
   capabilitiesStore,
@@ -68,9 +69,12 @@ export function useLaunchIntoAgents(): void {
     let over = false;
     let offRegistry: (() => void) | null = null;
 
-    const applyView = (view: StartView) => {
+    const applyView = (view: StartView | "sessions") => {
       if (cancelled || moved.current) return;
-      if (view === "journey") {
+      if (view === "journey" || view === "sessions") {
+        if (view === "sessions") {
+          requestRiverPlace(COMPANION_PLACE_ID);
+        }
         // River launch is desktop-only (C1-REQ-08).
         over = true;
         if (phone || hiddenViews().includes(RIVER_VIEW)) return;

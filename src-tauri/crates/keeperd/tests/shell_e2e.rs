@@ -581,8 +581,8 @@ async fn the_agents_window_answers_from_keeperd_over_the_pair() {
 // ---------------------------------------------------------------------------
 
 /// The tabs [`the_window_answers_every_tab_as_embedded_mode`] reads.
-const TABS: [&str; 8] = [
-    "notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings",
+const TABS: [&str; 7] = [
+    "notes", "capture", "files", "graph", "agents", "jobs", "settings",
 ];
 
 /// The expectations the static gate and this e2e share

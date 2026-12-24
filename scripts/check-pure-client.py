@@ -971,7 +971,7 @@ def reaches_on(crate, inert):
 
 # ------------------------------------------------------------------ main
 
-E2E_KEYS = ("notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings", "log")
+E2E_KEYS = ("notes", "capture", "files", "graph", "agents", "jobs", "settings", "log")
 
 
 def load(path=None):

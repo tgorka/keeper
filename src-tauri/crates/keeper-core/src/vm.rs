@@ -230,9 +230,6 @@ pub struct CapabilitiesVm {
     pub recording: bool,
     /// Notes (Phase 5, FR-122) can run here: true on every tier.
     pub notes: bool,
-    /// Sessions (Phase 7, FR-223) can run here: desktop, or a held drive with
-    /// a sessions zone on reduced tiers.
-    pub sessions: bool,
     /// The window's title bar is a transparent overlay over the webview, so the
     /// native window controls float over page content (Story 34.2, AD-34-2):
     /// `true` only on desktop macOS, the only platform where `tauri.conf.json`'s

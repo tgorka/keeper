@@ -101,11 +101,7 @@ export function SearchOverlay() {
         {messages ? (
           <SearchPanel active={isOpen} scope={scope} chatLock={chatLock} onClose={close} />
         ) : (
-          <DocumentSearchPanel
-            source={source === "sessions" ? "sessions" : "notes"}
-            active={isOpen}
-            onClose={close}
-          />
+          <DocumentSearchPanel source="notes" active={isOpen} onClose={close} />
         )}
       </DialogContent>
     </Dialog>

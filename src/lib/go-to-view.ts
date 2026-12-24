@@ -29,7 +29,6 @@ export const VIEW_NAME: Record<PrimaryView, string> = {
   files: "Files",
   notes: "Notes",
   graph: "Graph",
-  sessions: "Sessions",
   settings: "Settings",
 };
 
