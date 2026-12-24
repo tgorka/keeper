@@ -55,6 +55,12 @@ pub const DISCONNECT: &str = "companion.disconnect";
 pub const KEEP: &str = "companion.keep";
 /// Write one conversation to its session now.
 pub const SAVE: &str = "companion.save";
+/// Read or follow one conversation's transcript and live updates.
+pub const TRANSCRIPT: &str = "companion.transcript";
+/// Send one user message to a conversation, carrying an idempotent command id.
+pub const SEND: &str = "companion.send";
+/// Stop the active run of one conversation.
+pub const STOP: &str = "companion.stop";
 /// What Settings shows: what was found, the projects known, what the person
 /// chose to keep, and the drives with their readers.
 pub const SETTINGS: &str = "companion.settings";
@@ -66,8 +72,10 @@ pub const WINDOW: &str = "companion.window";
 pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
-/// name (CO/AD-4): every other `companion.*` is refused to it.
-pub const DETACHED_ATLAS: &[&str] = &[STATUS, THREADS, NEXT, ORGANIZE, SAVE];
+/// name (CO/AD-4, CV/AD-3): every other `companion.*` is refused to it.
+pub const DETACHED_ATLAS: &[&str] = &[
+    STATUS, THREADS, NEXT, ORGANIZE, SAVE, TRANSCRIPT, SEND, STOP,
+];
 
 /// The operations no webview may dispatch, keeper's main window included:
 /// their answers stay in keeper's own process (CO/AD-4, CO/AD-8).
@@ -496,6 +504,233 @@ pub struct SavedVm {
     pub saved: String,
 }
 
+/// `companion.send`'s input (CV/AD-3, C2-REQ-09, C2-REQ-10): one user message
+/// carrying a caller-chosen idempotency `commandId` so a retry after a dropped
+/// connection sends at most once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SendInput {
+    pub thread_id: String,
+    pub text: String,
+    /// Idempotency id for this send (UUID); retries reuse the same value.
+    pub command_id: String,
+    /// Optional message id; defaults to `commandId` when omitted.
+    #[serde(default)]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+}
+
+impl std::fmt::Debug for SendInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The message body is the person's text and prints nowhere.
+        f.debug_struct("SendInput")
+            .field("thread_id", &self.thread_id)
+            .field("command_id", &self.command_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.send`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SentVm {
+    pub command_id: String,
+    pub message_id: String,
+    #[ts(type = "number")]
+    pub sequence: u64,
+}
+
+/// `companion.stop`'s input (C2-REQ-12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct StopInput {
+    pub thread_id: String,
+    /// Optional idempotency id; keeper chooses one when omitted.
+    #[serde(default)]
+    #[ts(optional)]
+    pub command_id: Option<String>,
+}
+
+/// `companion.stop`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct StoppedVm {
+    #[ts(type = "number")]
+    pub sequence: u64,
+}
+
+/// `companion.transcript`'s input (CV/AD-3, CV/AD-4, C2-REQ-09).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TranscriptInput {
+    pub thread_id: String,
+    /// When omitted, returns the full current transcript snapshot. When set,
+    /// waits for live protocol updates past this sequence (long poll).
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub after_sequence: Option<u64>,
+}
+
+/// The phase of a conversation's latest run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RunPhaseVm {
+    #[default]
+    Idle,
+    Running,
+    Waiting,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// Who wrote a message in a conversation transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TranscriptRoleVm {
+    User,
+    Assistant,
+}
+
+/// The state of a single tool call inside a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ToolCallStatusVm {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// One tool call made by the model, folded to a line in the chat view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ToolCallVm {
+    pub id: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub status: ToolCallStatusVm,
+    #[ts(type = "number")]
+    pub at_ms: u64,
+}
+
+/// A pending approval or question waiting for the person in T3's own window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PendingApprovalVm {
+    pub request_id: String,
+    pub kind: ThreadNeeds,
+    pub label: Option<String>,
+    pub prompt: Option<String>,
+    #[ts(type = "number")]
+    pub at_ms: u64,
+}
+
+/// One item in a conversation snapshot. Every text has passed the redactor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum TranscriptItemVm {
+    #[serde(rename_all = "camelCase")]
+    Message {
+        id: String,
+        role: TranscriptRoleVm,
+        text: String,
+        streaming: bool,
+        #[ts(type = "number")]
+        at_ms: u64,
+        inherited: bool,
+        attachments: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolCall { tool: ToolCallVm },
+    #[serde(rename_all = "camelCase")]
+    PendingApproval { pending: PendingApprovalVm },
+    #[serde(rename_all = "camelCase")]
+    Error {
+        id: String,
+        message: String,
+        #[ts(type = "number")]
+        at_ms: u64,
+    },
+}
+
+/// One incremental update on a live conversation. Every text has passed the redactor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum TranscriptDeltaVm {
+    #[serde(rename_all = "camelCase")]
+    RunState {
+        run_id: String,
+        phase: RunPhaseVm,
+        error: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    MessageUpdated {
+        id: String,
+        role: TranscriptRoleVm,
+        text: String,
+        streaming: bool,
+        #[ts(type = "number")]
+        at_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolCallUpdated { tool: ToolCallVm },
+    #[serde(rename_all = "camelCase")]
+    PendingApproval { pending: Option<PendingApprovalVm> },
+    #[serde(rename_all = "camelCase")]
+    Error {
+        id: String,
+        message: String,
+        #[ts(type = "number")]
+        at_ms: u64,
+    },
+}
+
+/// One sequenced live event returned by `companion.transcript`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TranscriptEventVm {
+    #[ts(type = "number")]
+    pub sequence: u64,
+    pub delta: TranscriptDeltaVm,
+}
+
+/// `companion.transcript`'s answer: either a full snapshot (`reset: true`) or
+/// incremental protocol events since `afterSequence` (`reset: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionTranscriptVm {
+    pub thread_id: String,
+    pub title: String,
+    #[ts(type = "number")]
+    pub sequence: u64,
+    pub run_id: Option<String>,
+    pub run_phase: RunPhaseVm,
+    pub last_error: Option<String>,
+    pub pending: Option<PendingApprovalVm>,
+    /// True when `items` replaces prior state (initial load or after a resync).
+    pub reset: bool,
+    /// Whether keeper follows the thread live on the companion server.
+    pub live: bool,
+    pub items: Vec<TranscriptItemVm>,
+    pub events: Vec<TranscriptEventVm>,
+}
+
 /// `companion.settings`' answer (E01-REQ-16), for keeper's main window
 /// alone. Every text that came from the server has passed the redactor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -780,6 +1015,35 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<SaveInput>,
         schema::<SavedVm>,
         &["companion", "save"],
+    ),
+    op(
+        TRANSCRIPT,
+        Kind::Query,
+        Effect::Secret,
+        "one conversation's transcript snapshot or incremental live updates, for keeper's own \
+         windows alone",
+        schema::<TranscriptInput>,
+        schema::<CompanionTranscriptVm>,
+        &["companion", "transcript"],
+    ),
+    op(
+        SEND,
+        Kind::Command,
+        Effect::Decide,
+        "send one user message to a conversation with an idempotent command id, for keeper's own \
+         windows alone",
+        schema::<SendInput>,
+        schema::<SentVm>,
+        &["companion", "send"],
+    ),
+    op(
+        STOP,
+        Kind::Command,
+        Effect::Decide,
+        "stop the active run of one conversation, for keeper's own windows alone",
+        schema::<StopInput>,
+        schema::<StoppedVm>,
+        &["companion", "stop"],
     ),
     op(
         SETTINGS,

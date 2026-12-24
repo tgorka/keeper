@@ -40,8 +40,10 @@ pub mod notices;
 pub mod organize;
 pub mod run;
 pub mod saved;
+pub mod send;
 pub mod settings;
 pub mod status;
+pub mod transcript;
 pub mod window;
 
 #[cfg(feature = "module")]
@@ -112,6 +114,7 @@ pub struct Companion {
     health: Health,
     index: index::Slot,
     history: history::Slot,
+    transcripts: transcript::Slot,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,6 +132,7 @@ impl Companion {
             health: Health::default(),
             index: index::Slot::default(),
             history: history::Slot::default(),
+            transcripts: transcript::Slot::default(),
         })
     }
 
@@ -175,6 +179,12 @@ impl Companion {
     #[must_use]
     pub fn history(&self) -> &history::Slot {
         &self.history
+    }
+
+    /// Active per-thread transcript streams.
+    #[must_use]
+    pub fn transcripts(&self) -> &transcript::Slot {
+        &self.transcripts
     }
 
     /// History's memory across restarts. It reads this device's store on the
