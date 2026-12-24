@@ -527,12 +527,12 @@ export const FileRoomsAside = forwardRef<FileRoomsAsideHandle, FileRoomsAsidePro
                   <span className="flex items-center gap-1.5">
                     <span className="truncate font-medium text-foreground">{room.title}</span>
                     {room.unread && !room.archived && (
-                      <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 font-medium text-[10px] text-primary">
+                      <span className="shrink-0 rounded-full bg-primary/15 px-1.5 py-0.5 font-medium text-meta text-primary">
                         Unread
                       </span>
                     )}
                     {room.archived && (
-                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-meta text-muted-foreground">
                         Archived
                       </span>
                     )}

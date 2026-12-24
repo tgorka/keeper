@@ -648,7 +648,7 @@ export function OpenFileWorkspace({
               <Lock className="size-3 shrink-0" aria-hidden />
               <span className="truncate">Private chat</span>
             </span>
-            <span className="truncate text-[10px] text-muted-foreground">
+            <span className="truncate text-meta text-muted-foreground">
               {privateSwitchAudience}
             </span>
           </button>
@@ -670,9 +670,7 @@ export function OpenFileWorkspace({
               <Users className="size-3 shrink-0" aria-hidden />
               <span className="truncate">File rooms</span>
             </span>
-            <span className="truncate text-[10px] text-muted-foreground">
-              {roomsSwitchAudience}
-            </span>
+            <span className="truncate text-meta text-muted-foreground">{roomsSwitchAudience}</span>
           </button>
         </div>
 
