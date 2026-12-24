@@ -26,9 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "14aca3b4225e668a046ee1f94367f2e692841bcf46b0d79ddb12b990259951a8";
-export const CATALOGUE_DIGEST = "80db781e7c2acbb2cc40c840e5d8b5071e5975033252c5eec911e927f13ba837";
-export const CATALOGUE_DIGEST = "92cd534c7886131d2bfbd57ab2e682badc11984e211ce94175a67fd9d39882f0";
+export const CATALOGUE_DIGEST = "3cc60a2a404bf1a549243bb8ec78728cec07937ba79c53a4eb760222623fdd89";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -5499,9 +5497,9 @@ export type VersionVm = {
  * `files.versions`' answer: the newest first, each a content the file held.
  * `next` is what `before` is on the next page; `newest` is the version the
  * file holds now, on every page. `can_name`: this drive knows names of
- * versions, which `graph.edit_version` gives.
- * file holds now, on every page. `outside`, with the first page: the texts
- * from outside that stand or stood beside the file and that it never held.
+ * versions, which `graph.edit_version` gives. `outside`, with the first page:
+ * the texts from outside that stand or stood beside the file and that it never
+ * held.
  */
 export type VersionsAnswer = {
   at: AtAnswer;

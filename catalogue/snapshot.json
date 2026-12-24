@@ -11380,7 +11380,7 @@
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`files.versions`' answer: the newest first, each a content the file held.\n`next` is what `before` is on the next page; `newest` is the version the\nfile holds now, on every page. `can_name`: this drive knows names of\nversions, which `graph.edit_version` gives.",
+        "description": "`files.versions`' answer: the newest first, each a content the file held.\n`next` is what `before` is on the next page; `newest` is the version the\nfile holds now, on every page. `can_name`: this drive knows names of\nversions, which `graph.edit_version` gives. `outside`, with the first page:\nthe texts from outside that stand or stood beside the file and that it never\nheld.",
         "properties": {
           "at": {
             "$ref": "#/$defs/AtAnswer"
