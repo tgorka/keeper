@@ -25,6 +25,7 @@ function registry(views: RegistryViewVm[], panelKinds: string[] = []): ShellRegi
     categories: [],
     panelKinds: panelKinds.map((id) => ({ id, module: id, fallbackName: null, component: id })),
     slots: [],
+    commands: [],
   };
 }
 

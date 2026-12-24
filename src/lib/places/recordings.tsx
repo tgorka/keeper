@@ -47,6 +47,7 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type DriveFolder, findRecordingsFolders, useDriveFolders } from "./drive-folders";
 import { type DriveHere, driveName } from "./drive-name";
+import { RECORDINGS_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
@@ -61,7 +62,7 @@ import { useSeen, useViewsHere } from "./views-here";
 
 export { sentence };
 
-const ID = "recordings";
+const ID = RECORDINGS_SIGN.id;
 
 /** How often keeper is asked whether a recording runs while none does, as the hidden banner asks. */
 export const IDLE_POLL_MS = 5_000;
@@ -397,10 +398,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
 
   const into = live ? destinationOf(state) : null;
   const place = {
-    id: ID,
-    title: "Recordings",
-    icon: "mic" as const,
-    cloth: "red" as const,
+    ...RECORDINGS_SIGN,
     folders: stonesOf(state.at ?? [], state.folders),
   };
   const links = live

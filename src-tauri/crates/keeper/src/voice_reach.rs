@@ -175,6 +175,11 @@ fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool,
         tracing::debug!("deep-link: received keeper://voice URL");
         return;
     }
+    if crate::pinned_companion::has_pinned_link(urls.iter().map(|url| url.as_str())) {
+        tracing::debug!("deep-link: received keeper://companion/pinned URL");
+        crate::pinned_companion::open_from_shortcut(app.clone());
+        return;
+    }
     for url in urls {
         match route(url) {
             Route::Pairing => {

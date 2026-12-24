@@ -1,8 +1,9 @@
 //! App-module UI contribution identifiers and static contribution catalogue.
 
 use keeper_runtime_api::{
-    CapabilityFlag, Condition, Contributions, DocumentArea, PanelKindDecl, Requirement,
-    SettingsCategoryDecl, SettingsSectionContribution, SlotDecl, SlotFill, ViewContribution,
+    CapabilityFlag, CommandArgument, CommandContribution, Condition, Contributions, DocumentArea,
+    PanelKindDecl, Requirement, SettingsCategoryDecl, SettingsSectionContribution, SlotDecl,
+    SlotFill, ViewContribution,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -36,15 +37,13 @@ pub enum PrimaryView {
     Notes,
     /// Knowledge graph view: nodes, their connections and structure.
     Graph,
-    /// Agent sessions view.
-    Sessions,
     /// Application settings view.
     Settings,
 }
 
 impl PrimaryView {
     /// All primary views in declaration order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::Home,
         Self::Inbox,
         Self::Archive,
@@ -57,7 +56,6 @@ impl PrimaryView {
         Self::Files,
         Self::Notes,
         Self::Graph,
-        Self::Sessions,
         Self::Settings,
     ];
 
@@ -77,7 +75,6 @@ impl PrimaryView {
             Self::Files => "files",
             Self::Notes => "notes",
             Self::Graph => "graph",
-            Self::Sessions => "sessions",
             Self::Settings => "settings",
         }
     }
@@ -116,8 +113,6 @@ pub enum SettingsSectionId {
     OldAgentRooms,
     /// Voice settings section.
     Voice,
-    /// Sessions settings section.
-    Sessions,
     /// Capture settings section.
     Capture,
     /// Notes search settings section.
@@ -152,7 +147,7 @@ pub enum SettingsSectionId {
 
 impl SettingsSectionId {
     /// All settings sections in declaration order.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 29] = [
         Self::Account,
         Self::DeviceName,
         Self::Encryption,
@@ -167,7 +162,6 @@ impl SettingsSectionId {
         Self::AlwaysAllowed,
         Self::OldAgentRooms,
         Self::Voice,
-        Self::Sessions,
         Self::Capture,
         Self::NotesSearch,
         Self::Search,
@@ -203,7 +197,6 @@ impl SettingsSectionId {
             Self::AlwaysAllowed => "always-allowed",
             Self::OldAgentRooms => "old-agent-rooms",
             Self::Voice => "voice",
-            Self::Sessions => "sessions",
             Self::Capture => "capture",
             Self::NotesSearch => "notes-search",
             Self::Search => "search",
@@ -456,7 +449,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         // The graph module's River view (E02-REQ-48): not one of the app's
         // `PrimaryView`s, placed after Graph when the graph module is present.
         "journey",
-        PrimaryView::Sessions.id(),
         PrimaryView::Settings.id(),
     ],
     category_order: &[
@@ -581,15 +573,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             web: false,
         },
         ViewContribution {
-            id: PrimaryView::Sessions.id(),
-            title: "Sessions",
-            icon: "flask-conical",
-            component: Some(PrimaryView::Sessions.id()),
-            document_area: DocumentArea::Beside,
-            condition: Condition::on(CapabilityFlag::Sessions),
-            web: false,
-        },
-        ViewContribution {
             id: PrimaryView::Settings.id(),
             title: "Settings",
             icon: "settings",
@@ -630,7 +613,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
                 SettingsSectionId::AlwaysAllowed.id(),
                 SettingsSectionId::OldAgentRooms.id(),
                 SettingsSectionId::Voice.id(),
-                SettingsSectionId::Sessions.id(),
             ],
         },
         SettingsCategoryDecl {
@@ -768,12 +750,6 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             id: SettingsSectionId::Voice.id(),
             category: SettingsCategoryId::Agents.id(),
             component: SettingsSectionId::Voice.id(),
-            condition: Condition::ALWAYS,
-        },
-        SettingsSectionContribution {
-            id: SettingsSectionId::Sessions.id(),
-            category: SettingsCategoryId::Agents.id(),
-            component: SettingsSectionId::Sessions.id(),
             condition: Condition::ALWAYS,
         },
         SettingsSectionContribution {
@@ -1108,6 +1084,20 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
     ],
+    commands: &[
+        CommandContribution {
+            module: "recordings",
+            action: "new",
+            aliases: &["recording", "/recording"],
+            argument: CommandArgument::Drive,
+        },
+        CommandContribution {
+            module: "app",
+            action: "nixi",
+            aliases: &["/nixi"],
+            argument: CommandArgument::Text,
+        },
+    ],
 };
 
 #[cfg(test)]
@@ -1171,15 +1161,15 @@ mod tests {
 
     #[test]
     fn contribution_counts_match_expected_totals() {
-        assert_eq!(PrimaryView::ALL.len(), 14);
-        // The app's fourteen and the graph module's River view.
-        assert_eq!(CONTRIBUTIONS.view_order.len(), 15);
-        assert_eq!(CONTRIBUTIONS.views.len(), 14);
+        assert_eq!(PrimaryView::ALL.len(), 13);
+        // The app's thirteen and the graph module's River view.
+        assert_eq!(CONTRIBUTIONS.view_order.len(), 14);
+        assert_eq!(CONTRIBUTIONS.views.len(), 13);
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);
-        assert_eq!(SettingsSectionId::ALL.len(), 30);
-        assert_eq!(CONTRIBUTIONS.sections.len(), 30);
+        assert_eq!(SettingsSectionId::ALL.len(), 29);
+        assert_eq!(CONTRIBUTIONS.sections.len(), 29);
         assert_eq!(PanelKind::ALL.len(), 3);
         assert_eq!(CONTRIBUTIONS.panel_kinds.len(), 3);
         // Files' header slot is the files module's since 123.7; a node has four.
@@ -1189,6 +1179,7 @@ mod tests {
         // texts; what keeper does: seven views, four settings, and how a log opens; and old versions: two
         // views, a page, a setting.
         assert_eq!(CONTRIBUTIONS.fills.len(), 26);
+        assert_eq!(CONTRIBUTIONS.commands.len(), 2);
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

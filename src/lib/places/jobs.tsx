@@ -8,10 +8,16 @@
  * told as it was last heard of, with since when, and never as one where nothing runs.
  */
 import { useEffect, useMemo, useState } from "react";
-import type { PlaceReading, PlaceRow, PlaceVm } from "@/components/graph-journey/places/contract";
+import type {
+  PlaceAct,
+  PlaceReading,
+  PlaceRow,
+  PlaceVm,
+} from "@/components/graph-journey/places/contract";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { countLabel } from "@/lib/count-label";
-import type { JobsVm } from "@/lib/ipc/client";
+import type { JobsVm, JobVm } from "@/lib/ipc/client";
+import { cancelJob } from "@/lib/jobs-cancel";
 import { ago } from "./ago";
 import { JOBS_SIGN } from "./later";
 import { leadTo } from "./leads";
@@ -45,16 +51,39 @@ const openSettings = () => {
 
 const jobs = (count: number) => countLabel(count, { one: "job", many: "jobs" });
 
+function stepText({ note }: JobVm): string | null {
+  const text = note?.trim() ?? "";
+  return text === "" ? null : text;
+}
+
 function runningWords({ job, current }: ListedJob): string {
-  if (!current) return "Was running when its domain was last in reach";
+  const step = stepText(job);
+  if (!current) {
+    return step === null
+      ? "Was running when its domain was last in reach"
+      : `${step} · was running when its domain was last in reach`;
+  }
   if (job.cancel !== null) return job.cancel;
   const where = job.ranOn?.name == null ? "" : ` on ${job.ranOn.name}`;
-  return `Running${where}${job.attempts > 1 ? `, attempt ${job.attempts} of ${job.maxAttempts}` : ""}`;
+  const attempt = job.attempts > 1 ? `attempt ${job.attempts} of ${job.maxAttempts}` : null;
+  if (step !== null) {
+    const extra = [job.ranOn?.name == null ? null : `on ${job.ranOn.name}`, attempt]
+      .filter((part): part is string => part !== null)
+      .join(", ");
+    return extra === "" ? step : `${step} · ${extra}`;
+  }
+  return `Running${where}${attempt === null ? "" : `, ${attempt}`}`;
 }
 
 function waitingWords({ job, current }: ListedJob): string {
-  if (!current) return "Waited when its domain was last in reach";
-  return job.waiting ?? "Waiting";
+  const step = stepText(job);
+  if (!current) {
+    return step === null
+      ? "Waited when its domain was last in reach"
+      : `${step} · waited when its domain was last in reach`;
+  }
+  const wait = job.waiting ?? "Waiting";
+  return step === null ? wait : `${step} · ${wait}`;
 }
 
 function endedWords({ job }: ListedJob): string {
@@ -63,15 +92,34 @@ function endedWords({ job }: ListedJob): string {
   return why === null ? ended : `${ended}: ${why}`;
 }
 
-const row = ({ domain, job, atMs }: ListedJob, said: Pick<PlaceRow, "detail" | "tone">) => ({
-  id: `job:${job.id}`,
-  title: jobName(job.kind),
-  icon: "job" as const,
-  drive: { domain },
-  atMs,
-  target: TO_SETTINGS,
-  ...said,
-});
+function cancelActs(job: JobVm): PlaceAct[] | undefined {
+  if (!job.canCancel) return undefined;
+  return [
+    {
+      id: "cancel",
+      label: "Cancel",
+      icon: "stop",
+      run: () => cancelJob(job.id),
+    },
+  ];
+}
+
+const row = (
+  { domain, job, atMs }: ListedJob,
+  said: Pick<PlaceRow, "detail" | "tone">,
+): PlaceRow => {
+  const acts = cancelActs(job);
+  return {
+    id: `job:${job.id}`,
+    title: jobName(job.kind),
+    icon: "job" as const,
+    drive: { domain },
+    atMs,
+    target: TO_SETTINGS,
+    ...(acts === undefined ? {} : { acts }),
+    ...said,
+  };
+};
 
 /** A drive whose jobs are not known as they are now, and since when; `null`: they never were. */
 interface Lost {

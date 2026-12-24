@@ -336,6 +336,32 @@ describe("pinning (E06-REQ-03, 04)", () => {
     expect(screen.queryByRole("button", { name: /^Replace/ })).toBeNull();
   });
 
+  it("asks it also of who presses Pin the moment it is drawn", async () => {
+    rig();
+    await opened({
+      doc: {
+        ...docFixture(0),
+        pins: [...docFixture(0).pins.slice(0, 4), { kind: "place", id: "sync" }],
+      },
+    });
+    // Before the effects of that drawing have run: a mutation is heard first.
+    const pressed = new Promise<void>((resolve) => {
+      const watch = new MutationObserver(() => {
+        const pin = screen.queryByRole("button", { name: /^Pin harbor/ });
+        if (pin === null) return;
+        watch.disconnect();
+        pin.click();
+        resolve();
+      });
+      watch.observe(document.body, { childList: true, subtree: true, attributes: true });
+    });
+    fireEvent.change(document.querySelector(".journey-search-input") as HTMLElement, {
+      target: { value: "harbor" },
+    });
+    await waitFor(() => pressed);
+    expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
+  });
+
   it("says a pinned folder is not here when it is gone, and keeps its flag", async () => {
     rig({
       answer: (operation, input) => {

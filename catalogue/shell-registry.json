@@ -170,19 +170,6 @@
       "web": true
     },
     {
-      "id": "sessions",
-      "module": "app",
-      "title": "Sessions",
-      "icon": "flask-conical",
-      "component": "sessions",
-      "documentArea": "beside",
-      "condition": {
-        "capability": "sessions",
-        "tier": null
-      },
-      "web": false
-    },
-    {
       "id": "settings",
       "module": "app",
       "title": "Settings",
@@ -337,15 +324,6 @@
           "id": "voice",
           "module": "app",
           "component": "voice",
-          "condition": {
-            "capability": null,
-            "tier": null
-          }
-        },
-        {
-          "id": "sessions",
-          "module": "app",
-          "component": "sessions",
           "condition": {
             "capability": null,
             "tier": null
@@ -844,6 +822,37 @@
           }
         }
       ]
+    }
+  ],
+  "commands": [
+    {
+      "declaredBy": "app",
+      "module": "app",
+      "action": "nixi",
+      "aliases": [
+        "/nixi"
+      ],
+      "argument": "text"
+    },
+    {
+      "declaredBy": "graph",
+      "module": "graph",
+      "action": "cypher",
+      "aliases": [
+        "cypher",
+        "/cypher"
+      ],
+      "argument": "none"
+    },
+    {
+      "declaredBy": "app",
+      "module": "recordings",
+      "action": "new",
+      "aliases": [
+        "recording",
+        "/recording"
+      ],
+      "argument": "drive"
     }
   ]
 }

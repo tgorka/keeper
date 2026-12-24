@@ -1337,6 +1337,77 @@ pub fn set_first_run_setup_skipped(data_dir: &Path, skipped: bool) -> Result<(),
     )
 }
 
+/// The `settings` key holding which primary view keeper starts on when the
+/// person has not moved yet (epic-open-and-read, C1-REQ-08, C1-REQ-10).
+/// Absent ⇒ `"journey"` (the river).
+const UI_START_VIEW_KEY: &str = "ui.start_view";
+
+/// The valid stored spellings for [`UI_START_VIEW_KEY`], matching `keys.rs`.
+const START_VIEW_CHOICES: &[&str] = &["journey", "inbox", "home", "agents"];
+
+/// Read which view keeper starts on (C1-REQ-08). A legacy `"sessions"` row is
+/// returned verbatim so the launch hook redirects it to the Companion place on
+/// the river (C2-REQ-16); absent or any other unrecognised value ⇒ `"journey"`.
+pub fn get_start_view(data_dir: &Path) -> Result<String, CoreError> {
+    match get_setting(data_dir, UI_START_VIEW_KEY)?.as_deref() {
+        Some(value) if START_VIEW_CHOICES.contains(&value) || value == "sessions" => {
+            Ok(value.to_owned())
+        }
+        _ => Ok("journey".to_owned()),
+    }
+}
+
+/// Persist which view keeper starts on (`journey`, `inbox`, `home`, or
+/// `agents`). Refuses any other spelling rather than writing a row the getter
+/// would silently ignore.
+pub fn set_start_view(data_dir: &Path, view: &str) -> Result<(), CoreError> {
+    if !START_VIEW_CHOICES.contains(&view) {
+        return Err(CoreError::Internal(format!(
+            "ui.start_view expects one of journey, inbox, home, agents; got \"{view}\""
+        )));
+    }
+    set_setting(data_dir, UI_START_VIEW_KEY, view)
+}
+
+/// The `settings` key holding whether keeper starts full screen on desktops
+/// (epic-open-and-read, C1-REQ-08). Stored as `"1"`/`"0"`; absent ⇒ full screen.
+const UI_START_FULLSCREEN_KEY: &str = "ui.start_fullscreen";
+
+/// Read whether keeper starts full screen on desktops (C1-REQ-08). Absent or
+/// anything other than `"0"` ⇒ `true`.
+pub fn get_start_fullscreen(data_dir: &Path) -> Result<bool, CoreError> {
+    Ok(get_setting(data_dir, UI_START_FULLSCREEN_KEY)?.as_deref() != Some("0"))
+}
+
+/// Persist whether keeper starts full screen on desktops (`"1"`/`"0"`).
+pub fn set_start_fullscreen(data_dir: &Path, enabled: bool) -> Result<(), CoreError> {
+    set_setting(
+        data_dir,
+        UI_START_FULLSCREEN_KEY,
+        if enabled { "1" } else { "0" },
+    )
+}
+
+/// The `settings` key holding whether opening a file from the river map or a
+/// search opens a separate window by default (epic-open-and-read, C1-REQ-12).
+/// Stored as `"1"`/`"0"`; absent ⇒ inside keeper over the map (`false`).
+const UI_OPEN_FILES_IN_WINDOW_KEY: &str = "ui.open_files_in_window";
+
+/// Read whether opening a file from the map or search defaults to a separate
+/// window (C1-REQ-12). `"1"` ⇒ `true`; `"0"` or absent ⇒ `false`.
+pub fn get_open_files_in_window(data_dir: &Path) -> Result<bool, CoreError> {
+    Ok(get_setting(data_dir, UI_OPEN_FILES_IN_WINDOW_KEY)?.as_deref() == Some("1"))
+}
+
+/// Persist whether opening a file defaults to a separate window (`"1"`/`"0"`).
+pub fn set_open_files_in_window(data_dir: &Path, in_window: bool) -> Result<(), CoreError> {
+    set_setting(
+        data_dir,
+        UI_OPEN_FILES_IN_WINDOW_KEY,
+        if in_window { "1" } else { "0" },
+    )
+}
+
 /// The `settings` key holding the recovered-session acknowledgement seen-set
 /// (Story 20.3, FR-73). A JSON array of opaque session **keys** — every
 /// crash-recovered session the user has already been shown-and-dismissed. The
@@ -1459,38 +1530,6 @@ pub fn set_menu_bar_presence(data_dir: &Path, enabled: bool) -> Result<(), CoreE
         data_dir,
         SYSTEM_MENU_BAR_PRESENCE_KEY,
         if enabled { "1" } else { "0" },
-    )
-}
-
-/// The `settings` key holding the default fold state of a session's spaces
-/// (Story 49.3, FR-276). Stored as `"1"`/`"0"`; absent = unfolded (a space
-/// arrives open unless somebody has said otherwise).
-const SESSIONS_SPACES_FOLDED_KEY: &str = "sessions.spaces_folded";
-
-/// Read the default fold state of a session's spaces (Story 49.3, FR-276).
-/// Absent / anything-but-`"1"` ⇒ `false` (spaces arrive unfolded). Stored in the
-/// `settings` k/v table under `sessions.spaces_folded`.
-///
-/// **The default only** — never a space's own fold. A fold somebody set by hand
-/// is chrome they arranged, and it lives in the frontend's cookie
-/// (`src/lib/stores/session-spaces-fold.ts`): one entry per space per session is
-/// not a preference, and putting it here would grow the settings table without
-/// bound and round-trip a chevron through IPC.
-pub fn get_sessions_spaces_folded(data_dir: &Path) -> Result<bool, CoreError> {
-    Ok(get_setting(data_dir, SESSIONS_SPACES_FOLDED_KEY)?.as_deref() == Some("1"))
-}
-
-/// Write the default fold state of a session's spaces (Story 49.3, FR-276).
-/// Persists `"1"`/`"0"` into the `settings` k/v table under
-/// `sessions.spaces_folded` — the same literal the key is registered with
-/// (`Shape::Flag01` in [`keeper_settings_api::keys`]), because a getter that compares
-/// against text the config layer never writes makes the setting do the opposite
-/// of what a `keeper.toml` said.
-pub fn set_sessions_spaces_folded(data_dir: &Path, folded: bool) -> Result<(), CoreError> {
-    set_setting(
-        data_dir,
-        SESSIONS_SPACES_FOLDED_KEY,
-        if folded { "1" } else { "0" },
     )
 }
 
@@ -2258,6 +2297,247 @@ pub fn get_voice_hotkey(data_dir: &Path) -> Result<String, CoreError> {
 /// OS *before* calling this; core only stores it.
 pub fn set_voice_hotkey(data_dir: &Path, accelerator: &str) -> Result<(), CoreError> {
     set_setting(data_dir, HOTKEY_VOICE_KEY, accelerator)
+}
+
+/// The `settings` key holding the optional OS-global shortcut that opens the
+/// pinned companion conversation (Story 2.3, C2-REQ-07). Unset by default
+/// (empty string); `keeper-core` never parses accelerators.
+const HOTKEY_PINNED_KEY: &str = "hotkey.pinned";
+
+/// Read the OS-global pinned-conversation hotkey accelerator (Story 2.3).
+/// Absent ⇒ empty string (unset).
+pub fn get_pinned_hotkey(data_dir: &Path) -> Result<String, CoreError> {
+    Ok(get_setting(data_dir, HOTKEY_PINNED_KEY)?.unwrap_or_default())
+}
+
+/// Write the OS-global pinned-conversation hotkey accelerator (Story 2.3).
+pub fn set_pinned_hotkey(data_dir: &Path, accelerator: &str) -> Result<(), CoreError> {
+    set_setting(data_dir, HOTKEY_PINNED_KEY, accelerator)
+}
+
+/// The `settings` key holding this device's pinned companion conversation
+/// (Story 2.3, CV/AD-5, C2-REQ-06): JSON of [`crate::vm::PinnedConversationVm`],
+/// or empty when nothing is pinned.
+const COMPANION_PINNED_KEY: &str = "companion.pinned";
+
+/// Fallback name when a person leaves the pinned conversation's name blank.
+pub const DEFAULT_PINNED_LABEL: &str = "Pinned conversation";
+/// Most characters allowed in a pinned conversation's display name.
+const PINNED_LABEL_MAX: usize = 120;
+/// Most characters allowed in a T3 thread id.
+const PINNED_THREAD_ID_MAX: usize = 512;
+/// Most characters allowed in a T3 environment id.
+const PINNED_ENV_ID_MAX: usize = 128;
+
+fn valid_pinned_env_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= PINNED_ENV_ID_MAX
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn valid_pinned_thread_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.chars().count() <= PINNED_THREAD_ID_MAX
+        && !id.chars().any(char::is_control)
+}
+
+/// Validate and normalize a pinned conversation before storing it.
+pub fn normalize_pinned_conversation(
+    label: &str,
+    thread_id: &str,
+    environment_id: Option<&str>,
+) -> Result<crate::vm::PinnedConversationVm, CoreError> {
+    let thread_id = thread_id.trim();
+    if !valid_pinned_thread_id(thread_id) {
+        return Err(CoreError::Internal(
+            "That is not a valid conversation id.".to_owned(),
+        ));
+    }
+    let environment_id = match environment_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(env) if valid_pinned_env_id(env) => Some(env.to_owned()),
+        Some(_) => {
+            return Err(CoreError::Internal(
+                "That is not a valid environment id.".to_owned(),
+            ));
+        }
+        None => None,
+    };
+    let clean_label: String = label
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(PINNED_LABEL_MAX)
+        .collect();
+    let label = if clean_label.is_empty() {
+        DEFAULT_PINNED_LABEL.to_owned()
+    } else {
+        clean_label
+    };
+    Ok(crate::vm::PinnedConversationVm {
+        label,
+        thread_id: thread_id.to_owned(),
+        environment_id,
+    })
+}
+
+/// Percent-decode one URL path segment into UTF-8 text.
+fn decode_segment(raw: &str) -> Result<String, CoreError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(CoreError::Internal(
+                    "The thread link has an incomplete percent-escape.".to_owned(),
+                ));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                CoreError::Internal("The thread link has an invalid percent-escape.".to_owned())
+            })?;
+            let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                CoreError::Internal("The thread link has an invalid percent-escape.".to_owned())
+            })?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| CoreError::Internal("The thread link is not valid UTF-8.".to_owned()))
+}
+
+/// Parse a T3 Code thread link pasted into Settings (Story 2.3, C2-REQ-06,
+/// CO/AD-2): extracts `(environment_id, thread_id)` and discards any host,
+/// port, origin, query or fragment so keeper always opens it on the local
+/// loopback T3 server.
+///
+/// Accepts:
+/// - `http(s)://<host>/linked/<via>/<environment>/<thread>[?...]`
+/// - `http(s)://<host>/threads/<environment>/<thread>[?...]`
+/// - `http(s)://<host>/<environment>/<thread>[?...]`
+/// - `t3code://threads/<environment>/<thread>[?...]` (and `t3code-<variant>://…`)
+/// - `t3code://linked/<via>/<environment>/<thread>[?...]`
+/// - bare paths `/linked/<via>/<environment>/<thread>`, `/threads/<environment>/<thread>`, `/<environment>/<thread>`
+pub fn parse_t3_thread_link(raw: &str) -> Result<(String, String), CoreError> {
+    let bad = || {
+        CoreError::Internal(
+            "That does not look like a T3 thread link. Copy a conversation link from T3 Code \
+             (for example http://127.0.0.1:3773/<environment>/<thread> or \
+             /linked/<via>/<environment>/<thread>)."
+                .to_owned(),
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad());
+    }
+    let segments: Vec<String> = if trimmed.starts_with('/') {
+        let path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .map(decode_segment)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let parsed = url::Url::parse(trimmed).map_err(|_| bad())?;
+        let scheme = parsed.scheme();
+        let is_http = matches!(scheme, "http" | "https");
+        let is_t3_app = scheme == "t3code"
+            || (scheme.starts_with("t3code-")
+                && scheme["t3code-".len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase()));
+        if !is_http && !is_t3_app {
+            return Err(bad());
+        }
+        let mut parts = Vec::new();
+        if is_t3_app {
+            if let Some(host) = parsed.host_str() {
+                parts.push(host.to_owned());
+            }
+        }
+        if let Some(iter) = parsed.path_segments() {
+            for seg in iter.filter(|s| !s.is_empty()) {
+                parts.push(decode_segment(seg)?);
+            }
+        }
+        parts
+    };
+
+    let reserved = [
+        "new", "pair", "linked", "threads", "api", "guest", "settings",
+    ];
+    let (env, thread) = match segments.as_slice() {
+        [first, via, env, thread] if first == "linked" => {
+            if !valid_pinned_env_id(via) {
+                return Err(bad());
+            }
+            (env.as_str(), thread.as_str())
+        }
+        [first, env, thread] if first == "threads" => (env.as_str(), thread.as_str()),
+        [env, thread] if !reserved.contains(&env.as_str()) => (env.as_str(), thread.as_str()),
+        _ => return Err(bad()),
+    };
+    if !valid_pinned_env_id(env) || !valid_pinned_thread_id(thread) {
+        return Err(bad());
+    }
+    Ok((env.to_owned(), thread.to_owned()))
+}
+
+/// Read the device's pinned companion conversation (`companion.pinned`).
+/// Absent, empty or corrupt JSON reads as `None`.
+pub fn get_pinned_conversation(
+    data_dir: &Path,
+) -> Result<Option<crate::vm::PinnedConversationVm>, CoreError> {
+    let Some(raw) = get_setting(data_dir, COMPANION_PINNED_KEY)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: crate::vm::PinnedConversationVm = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "settings: ignoring malformed companion.pinned JSON");
+            return Ok(None);
+        }
+    };
+    normalize_pinned_conversation(
+        &parsed.label,
+        &parsed.thread_id,
+        parsed.environment_id.as_deref(),
+    )
+    .map(Some)
+    .or(Ok(None))
+}
+
+/// Write the device's pinned companion conversation (`companion.pinned`).
+pub fn set_pinned_conversation(
+    data_dir: &Path,
+    pinned: &crate::vm::PinnedConversationVm,
+) -> Result<crate::vm::PinnedConversationVm, CoreError> {
+    let normalized = normalize_pinned_conversation(
+        &pinned.label,
+        &pinned.thread_id,
+        pinned.environment_id.as_deref(),
+    )?;
+    let encoded = serde_json::to_string(&normalized).map_err(|error| {
+        CoreError::Internal(format!("could not encode pinned conversation: {error}"))
+    })?;
+    set_setting(data_dir, COMPANION_PINNED_KEY, &encoded)?;
+    Ok(normalized)
+}
+
+/// Clear the device's pinned companion conversation (`companion.pinned`).
+pub fn clear_pinned_conversation(data_dir: &Path) -> Result<(), CoreError> {
+    set_setting(data_dir, COMPANION_PINNED_KEY, "")
 }
 
 /// The `settings` key holding the id of the vault the notes surface is currently
@@ -7527,26 +7807,57 @@ mod tests {
     }
 
     #[test]
-    fn sessions_spaces_folded_defaults_off_and_round_trips() {
+    fn start_view_defaults_to_journey_and_round_trips() {
         let dir = temp_dir();
-        // Absent ⇒ unfolded (a space arrives open unless somebody said otherwise).
-        assert!(!get_sessions_spaces_folded(&dir).expect("read default"));
-        set_sessions_spaces_folded(&dir, true).expect("fold by default");
-        assert!(get_sessions_spaces_folded(&dir).expect("read back folded"));
-        set_sessions_spaces_folded(&dir, false).expect("unfold by default");
-        assert!(!get_sessions_spaces_folded(&dir).expect("read back unfolded"));
-        // The stored text, not just the round trip: the getter compares against
-        // `"1"`, and the key is registered `Shape::Flag01`, so a writer that put
-        // `"true"` here would round-trip through itself and still invert every
-        // `keeper.toml` that sets the key (config/mod.rs:394-399).
-        set_sessions_spaces_folded(&dir, true).expect("fold by default again");
+        assert_eq!(get_start_view(&dir).expect("read default"), "journey");
+        for view in ["inbox", "home", "agents", "journey"] {
+            set_start_view(&dir, view).expect("persist valid view");
+            assert_eq!(get_start_view(&dir).expect("read back"), view);
+        }
+        assert!(set_start_view(&dir, "unknown").is_err());
+        assert!(set_start_view(&dir, "sessions").is_err());
+        // Legacy sessions board row is preserved on read so startup redirects to Companion on the river.
+        set_setting(&dir, "ui.start_view", "sessions").expect("seed legacy sessions");
+        assert_eq!(get_start_view(&dir).expect("legacy sessions"), "sessions");
+        // Stray row falls back to journey.
+        set_setting(&dir, "ui.start_view", "stray").expect("seed stray");
+        assert_eq!(get_start_view(&dir).expect("stray fallback"), "journey");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_fullscreen_defaults_on_and_round_trips() {
+        let dir = temp_dir();
+        assert!(get_start_fullscreen(&dir).expect("read default"));
+        set_start_fullscreen(&dir, false).expect("disable");
+        assert!(!get_start_fullscreen(&dir).expect("read back off"));
         assert_eq!(
-            get_setting(&dir, "sessions.spaces_folded").expect("read raw"),
+            get_setting(&dir, "ui.start_fullscreen").expect("raw off"),
+            Some("0".to_owned())
+        );
+        set_start_fullscreen(&dir, true).expect("enable");
+        assert!(get_start_fullscreen(&dir).expect("read back on"));
+        assert_eq!(
+            get_setting(&dir, "ui.start_fullscreen").expect("raw on"),
             Some("1".to_owned())
         );
-        set_sessions_spaces_folded(&dir, false).expect("unfold by default again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_files_in_window_defaults_off_and_round_trips() {
+        let dir = temp_dir();
+        assert!(!get_open_files_in_window(&dir).expect("read default"));
+        set_open_files_in_window(&dir, true).expect("enable");
+        assert!(get_open_files_in_window(&dir).expect("read back on"));
         assert_eq!(
-            get_setting(&dir, "sessions.spaces_folded").expect("read raw"),
+            get_setting(&dir, "ui.open_files_in_window").expect("raw on"),
+            Some("1".to_owned())
+        );
+        set_open_files_in_window(&dir, false).expect("disable");
+        assert!(!get_open_files_in_window(&dir).expect("read back off"));
+        assert_eq!(
+            get_setting(&dir, "ui.open_files_in_window").expect("raw off"),
             Some("0".to_owned())
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -7882,6 +8193,107 @@ mod tests {
         );
         // A key config.json sets and no layer mentions still decides.
         assert_eq!(get_recording_fps(&dir).expect("fps from json"), 15);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_t3_thread_link_accepts_local_linked_and_app_links_and_drops_host() {
+        for (raw, expected_env, expected_thread) in [
+            ("http://127.0.0.1:3773/env-local/t-1", "env-local", "t-1"),
+            (
+                "https://example.invalid/threads/env-1/t-2?prompt=ignored#top",
+                "env-1",
+                "t-2",
+            ),
+            (
+                "http://127.0.0.1:3773/linked/env-via/env-peer/t-3?connect=true",
+                "env-peer",
+                "t-3",
+            ),
+            (
+                "t3code://threads/env-2/mcp%3Alaunch%3Aabc",
+                "env-2",
+                "mcp:launch:abc",
+            ),
+            (
+                "t3code-dev://linked/env-via/env-peer/t-4",
+                "env-peer",
+                "t-4",
+            ),
+            (
+                "/linked/env-via/env-peer/t-5?connect=true",
+                "env-peer",
+                "t-5",
+            ),
+            ("/env-local/t-6", "env-local", "t-6"),
+        ] {
+            let (env, thread) = parse_t3_thread_link(raw).expect(raw);
+            assert_eq!(env, expected_env, "{raw}");
+            assert_eq!(thread, expected_thread, "{raw}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "http://127.0.0.1:3773/",
+            "http://127.0.0.1:3773/new?prompt=hi",
+            "http://127.0.0.1:3773/pair#token=abc",
+            "http://127.0.0.1:3773/env-local",
+            "http://127.0.0.1:3773/../t-1",
+            "http://127.0.0.1:3773/env/..",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(
+                parse_t3_thread_link(invalid).is_err(),
+                "must reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_conversation_and_hotkey_round_trip_and_clear() {
+        let dir = temp_dir();
+        assert_eq!(get_pinned_conversation(&dir).expect("empty"), None);
+        assert_eq!(get_pinned_hotkey(&dir).expect("empty hotkey"), "");
+
+        let saved = set_pinned_conversation(
+            &dir,
+            &crate::vm::PinnedConversationVm {
+                label: "  Harbor guide  ".to_owned(),
+                thread_id: "t-42".to_owned(),
+                environment_id: Some("env-peer".to_owned()),
+            },
+        )
+        .expect("save");
+        assert_eq!(saved.label, "Harbor guide");
+        assert_eq!(saved.thread_id, "t-42");
+        assert_eq!(saved.environment_id.as_deref(), Some("env-peer"));
+        assert_eq!(get_pinned_conversation(&dir).expect("read"), Some(saved));
+
+        // Blank label falls back to the neutral default, never a hardcoded name.
+        let fallback = set_pinned_conversation(
+            &dir,
+            &crate::vm::PinnedConversationVm {
+                label: "   ".to_owned(),
+                thread_id: "t-local".to_owned(),
+                environment_id: None,
+            },
+        )
+        .expect("fallback label");
+        assert_eq!(fallback.label, DEFAULT_PINNED_LABEL);
+
+        clear_pinned_conversation(&dir).expect("clear");
+        assert_eq!(get_pinned_conversation(&dir).expect("cleared"), None);
+
+        set_pinned_hotkey(&dir, "Control+Alt+P").expect("set hotkey");
+        assert_eq!(
+            get_pinned_hotkey(&dir).expect("read hotkey"),
+            "Control+Alt+P"
+        );
+        set_pinned_hotkey(&dir, "").expect("clear hotkey");
+        assert_eq!(get_pinned_hotkey(&dir).expect("cleared hotkey"), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

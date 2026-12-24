@@ -41,6 +41,8 @@ fn job(id: &str, state: JobState, ended_at_ms: Option<u64>) -> JobVm {
         }),
         waiting: Some(SECRET.to_owned()),
         cancel: None,
+        note: Some(SECRET.to_owned()),
+        can_cancel: true,
     }
 }
 
@@ -221,5 +223,31 @@ fn a_domain_whose_jobs_are_not_here_has_no_zero() {
     for (server, domain) in [(SERVER, "quayside"), ("https://other.example", "harbour")] {
         let why = part.reads.now(server, domain).expect_err("not followed");
         assert!(!why.contains(domain), "{why}");
+    }
+}
+
+/// C5-REQ-06: the progress step's text never enters the graph's levels.
+#[test]
+fn step_note_stays_out_of_graph_levels() {
+    let mut running = job("01RUN", JobState::Claimed, None);
+    running.kind = "workflow.run".to_owned();
+    running.note = Some("Drafting reply for step 2".to_owned());
+    let mut queued = job("01WAIT", JobState::Queued, None);
+    queued.note = Some("Previous step text".to_owned());
+    let mut failed = job("01FAIL", JobState::Failed, Some(NOW - HOUR));
+    failed.note = Some("Failed step text".to_owned());
+
+    let out = told(&view(
+        JobsFreshness::Current,
+        Some(NOW),
+        vec![running, queued, failed],
+    ));
+    let whole = format!("{out:?}");
+    for step in [
+        "Drafting reply for step 2",
+        "Previous step text",
+        "Failed step text",
+    ] {
+        assert!(!whole.contains(step), "note leaked into LiveSaid: {whole}");
     }
 }

@@ -42,9 +42,6 @@ const MIN_CHAT_QUERY_LEN: usize = 2;
 /// iOS, which is the exact bug FR-122 forbids.
 const NOTES_CATEGORY: &str = "Notes";
 
-/// The sessions verbs' category (Phase 7, FR-251), gated whole like Notes.
-const SESSIONS_CATEGORY: &str = "Sessions";
-
 /// The tasks verbs' category (Epic 57, FR-351/FR-352, AD-137), gated whole like
 /// Notes and Sessions and on the same fact: `sync && desktop`. iOS is not a task
 /// host at all (`lifecycle.rs` pauses everything on backgrounding), and a build
@@ -744,33 +741,6 @@ pub fn palette_actions() -> Vec<PaletteActionVm> {
             None,
             false,
         ),
-        // --- Sessions (Phase 7, FR-251): gated by category exactly as Notes
-        // is, on the sessions capability — the same construction over the same
-        // sync substrate, so the same absence rule (FR-223).
-        action(
-            "sessions-view",
-            "Sessions",
-            SESSIONS_CATEGORY,
-            &["session", "work", "llm", "agent", "board"],
-            Some("⌘7"),
-            false,
-        ),
-        action(
-            "sessions-new",
-            "New Session",
-            SESSIONS_CATEGORY,
-            &["session", "start", "create", "work"],
-            None,
-            false,
-        ),
-        action(
-            "sessions-log-today",
-            "Log Today in Session",
-            SESSIONS_CATEGORY,
-            &["session", "log", "entry", "journal", "today"],
-            Some("⌘⌥L"),
-            false,
-        ),
         // --- Tasks (Epic 57, FR-351/FR-352, AD-137): gated by category like
         // Notes and Sessions, on the same `sync && desktop` fact.
         //
@@ -1009,12 +979,7 @@ const CATEGORY_ORDER: &[&str] = &[
     // category vanishes with its flag off, so this position only matters on a
     // desktop build that has folder sync.
     NOTES_CATEGORY,
-    // The capability-gated sessions verbs (Phase 7), directly after Notes —
-    // the sibling surface over the same sync substrate (FR-251).
-    SESSIONS_CATEGORY,
-    // The capability-gated tasks view (Epic 57, FR-351/FR-352), directly after
-    // Sessions: the third surface over that same sync substrate, and the third
-    // category this one flag opens or closes whole.
+    // The capability-gated tasks view (Epic 57, FR-351/FR-352).
     TASKS_CATEGORY,
     // The voice verb (Epic 68, AD-218), after Tasks and before Chat; present
     // only where a voice port answers (`VOICE_ACTION_IDS`).
@@ -1069,10 +1034,7 @@ pub fn registry_sections(
         .into_iter()
         .filter(|action| recording || !action.requires_recording)
         .filter(|action| {
-            notes
-                || (action.category != NOTES_CATEGORY
-                    && action.category != SESSIONS_CATEGORY
-                    && action.category != TASKS_CATEGORY)
+            notes || (action.category != NOTES_CATEGORY && action.category != TASKS_CATEGORY)
         })
         .filter(|action| voice || !VOICE_ACTION_IDS.contains(&action.id.as_str()))
         .filter(|action| transcription || !TRANSCRIPTION_ACTION_IDS.contains(&action.id.as_str()))
@@ -1895,9 +1857,6 @@ mod tests {
             "notes-open",
             "notes-search",
             "notes-switch-vault",
-            "sessions-view",
-            "sessions-new",
-            "sessions-log-today",
             "tasks-view",
             "new-chat",
             "open-search",
@@ -1908,9 +1867,15 @@ mod tests {
         ];
         expected.sort_unstable();
         let actions = query_actions("", false, false, true, false, false, &[]);
-        let mut actual: Vec<&str> = actions.iter().map(|action| action.id.as_str()).collect();
-        actual.sort_unstable();
-        assert_eq!(actual, expected, "navigation must not evict a default verb");
+        let ids: Vec<&str> = actions.iter().map(|action| action.id.as_str()).collect();
+        let mut head: Vec<&str> = ids[..expected.len()].to_vec();
+        head.sort_unstable();
+        assert_eq!(head, expected, "navigation must not evict a default verb");
+        assert_eq!(
+            &ids[expected.len()..],
+            &["notes-back", "notes-forward"],
+            "panel history ranks strictly after existing default verbs"
+        );
         for (needle, id) in [("back", "notes-back"), ("forward", "notes-forward")] {
             assert!(
                 query_actions(needle, false, false, true, false, false, &[])

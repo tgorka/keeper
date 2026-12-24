@@ -89,11 +89,33 @@ export const UNKNOWN_ENTRY: ViewerEntry = row({
   writable: false,
 });
 
+/**
+ * The row for plain text — also used when a file with an unregistered extension
+ * or none turns out to hold valid UTF-8 text (C1-REQ-05).
+ */
+export const PLAIN_TEXT_ENTRY: ViewerEntry = row({
+  viewer: "text",
+  format: "plain",
+  label: "Plain text",
+  icon: "file-text",
+  language: "plain",
+  writable: true,
+});
+
 const TRANSCRIPT_ENTRY = row({
   viewer: "transcript",
   format: "transcript",
   label: "Transcript",
   icon: "file-text",
+  writable: true,
+});
+
+const DOCKERFILE_ENTRY = row({
+  viewer: "text",
+  format: "source",
+  label: "Dockerfile",
+  icon: "file-code",
+  language: "dockerfile",
   writable: true,
 });
 
@@ -246,12 +268,10 @@ const FILE_FORMAT_ROWS: readonly FileFormatRow[] = [
     rendered: "structure",
     language: "json",
   }),
-  textRow(["txt", "text", "log"], {
-    format: "plain",
-    label: "Plain text",
-    icon: "file-text",
-    language: "plain",
-  }),
+  {
+    extensions: ["txt", "text", "log"],
+    entry: PLAIN_TEXT_ENTRY,
+  },
   sourceRow(["toml"], "toml", "TOML"),
   sourceRow(["yaml", "yml"], "yaml", "YAML"),
   sourceRow(["ini", "cfg", "conf"], "ini", "Config"),
@@ -275,9 +295,22 @@ const FILE_FORMAT_ROWS: readonly FileFormatRow[] = [
   }),
   sourceRow(["css", "scss", "less"], "css", "Stylesheet"),
   sourceRow(["xml", "plist"], "xml", "XML"),
+  sourceRow(["svg"], "xml", "SVG"),
+  sourceRow(["vue"], "html", "Vue source"),
+  sourceRow(["nix"], "plain", "Nix"),
+  sourceRow(["tf", "tfvars"], "plain", "Terraform"),
   sourceRow(["java"], "java", "Java source"),
   sourceRow(["c", "h"], "c", "C source"),
   sourceRow(["cpp", "cc", "hpp", "hh"], "cpp", "C++ source"),
+  sourceRow(["cs"], "csharp", "C# source"),
+  sourceRow(["diff", "patch"], "diff", "Diff"),
+  sourceRow(["pl", "pm"], "perl", "Perl source"),
+  sourceRow(["ps1", "psm1", "psd1"], "powershell", "PowerShell script"),
+  sourceRow(["hs"], "haskell", "Haskell source"),
+  {
+    extensions: ["dockerfile"],
+    entry: DOCKERFILE_ENTRY,
+  },
   sourceRow(["rb"], "ruby", "Ruby source"),
   sourceRow(["php"], "php", "PHP source"),
   sourceRow(["lua"], "lua", "Lua source"),
@@ -372,8 +405,14 @@ export function resolveViewer(file: ViewerSubject): ViewerEntry {
     // fallback keeps this total in the one case the type system cannot see.
     return KIND_ENTRIES[file.kind] ?? UNKNOWN_ENTRY;
   }
-  const name = file.name.toLowerCase();
-  if (name === "transcript.json" || name.endsWith(".transcript.json")) return TRANSCRIPT_ENTRY;
+  const lastSlash = file.name.lastIndexOf("/");
+  const baseName = (lastSlash === -1 ? file.name : file.name.slice(lastSlash + 1)).toLowerCase();
+  if (baseName === "transcript.json" || baseName.endsWith(".transcript.json")) {
+    return TRANSCRIPT_ENTRY;
+  }
+  if (baseName === "dockerfile" || baseName.startsWith("dockerfile.")) {
+    return DOCKERFILE_ENTRY;
+  }
   const extension = extensionOf(file.name);
   if (extension === null) {
     return UNKNOWN_ENTRY;

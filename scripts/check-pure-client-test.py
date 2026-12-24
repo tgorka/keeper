@@ -563,13 +563,7 @@ fn run_with() {
 }
 ''',
             "commands/mod.rs": '''
-mod alpha;
-pub(crate) fn dispatch(invoke: Invoke) -> bool {
-    if alpha::owns(invoke.message.command()) {
-        return alpha::dispatch(invoke);
-    }
-    false
-}
+command_domains!(alpha);
 ''',
             "commands/alpha.rs": '''
 command_domain! {
@@ -615,6 +609,14 @@ pub async fn mobile_only_twin() {}
         except ValueError as error:
             if "cannot find" not in str(error):
                 failures.append(f"modular missing handler: wrong error: {error}")
+        # A commands/*.rs module without shared:/desktop: sections fails closed per file.
+        (modular / "commands/alpha.rs").write_text("// empty\n")
+        try:
+            gate.reaches(inert=[], src=modular)
+            failures.append("modular empty domain: the reading should refuse")
+        except ValueError as error:
+            if "no shared: or desktop: command list" not in str(error):
+                failures.append(f"modular empty domain: wrong error: {error}")
     finally:
         shutil.rmtree(modular, ignore_errors=True)
 

@@ -227,9 +227,10 @@ describe("each window's allowlist", () => {
  * unresolved — or are followed; and each walk reads the tree as it is now.
  */
 describe("what the walk cannot see, it says", () => {
-  const DIR = "src/__window_commands_fixture";
+  // Beside the sources, not among them: other tests read all of `src/` while this one writes.
+  const DIR = "node_modules/.cache/window-commands-fixture";
 
-  /** Write `files` (name → source) into a throwaway folder under `src/`, run `body`, remove it. */
+  /** Write `files` (name → source) into a throwaway folder, run `body`, remove it. */
   function withFixture(files: Record<string, string>, body: () => void) {
     const dir = resolve(ROOT, DIR);
     mkdirSync(dir, { recursive: true });

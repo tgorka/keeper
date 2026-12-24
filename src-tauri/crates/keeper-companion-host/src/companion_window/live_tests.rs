@@ -29,8 +29,8 @@ use keeper_daemon::test_support::core_beside;
 use keeper_daemon::Core;
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, CompanionError, CompanionServer, Cursor, Grant, GrantState,
-    Organize, Page, ServerFacts, Snapshot, Transcript, WatchEvent, WindowCode, WindowPlace,
-    WindowSession, WindowTarget,
+    Organize, Page, ServerFacts, Snapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
+    WindowPlace, WindowSession, WindowTarget,
 };
 use keeper_testkit::companion::{Command as Asked, FakeCompanionServer, Script, WINDOW_CODE};
 use serde_json::{json, Value};
@@ -982,6 +982,26 @@ impl CompanionServer for Real {
         change: Organize,
     ) -> BoxFuture<'_, Result<(), CompanionError>> {
         self.fake.organize(thread_id, change)
+    }
+    fn watch_thread(&self, thread_id: &str) -> BoxStream<'static, ThreadWatchEvent> {
+        self.fake.watch_thread(thread_id)
+    }
+    fn send_message(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+        self.fake
+            .send_message(thread_id, command_id, message_id, text)
+    }
+    fn stop_thread(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+    ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+        self.fake.stop_thread(thread_id, command_id)
     }
     fn window_place(
         &self,

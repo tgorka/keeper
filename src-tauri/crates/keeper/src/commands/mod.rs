@@ -8,10 +8,15 @@
 //!   `tauri::generate_handler!`), and
 //! - `COMMANDS: &[&str]` under `#[cfg(test)]` for zero-overlap and parity tests.
 //!
+//! `command_domain!` assumes commands use their Rust function identifier as the
+//! IPC command name (no `#[tauri::command(rename = "...")]`).
+//!
 //! `lib.rs` registers `window_gate::gated(commands::dispatch)` once, keeping
 //! `window_gate` in front of every command while letting each feature domain
 //! add or remove commands in its own file.
 
+/// Generates `owns`, `dispatch`, and (in tests) `COMMANDS` from a single list
+/// of `module::command` paths. Assumes no `#[tauri::command(rename = "...")]`.
 macro_rules! command_domain {
     (
         shared: [ $($s_mod:ident :: $s_cmd:ident),* $(,)? ] $(,)?
@@ -81,15 +86,38 @@ macro_rules! command_domain {
     };
 }
 
-mod account;
-mod files;
-mod hq;
-mod matrix;
-mod media;
-mod notes;
-mod sessions;
-mod voice;
-mod windows;
+/// Declares every domain module, wires `dispatch`, and builds the test-only
+/// `DOMAINS` table from a single list so a domain can never be declared in one
+/// place and omitted from another.
+macro_rules! command_domains {
+    ($($domain:ident),+ $(,)?) => {
+        $(mod $domain;)+
+
+        /// Top-level Tauri command dispatcher combining every domain dispatcher.
+        ///
+        /// Each domain checks `owns(cmd)` before taking ownership of `invoke` so an
+        /// unknown command is never consumed before its owning domain sees it.
+        pub(crate) fn dispatch(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
+            $(
+                if $domain::owns(invoke.message.command()) {
+                    return $domain::dispatch(invoke);
+                }
+            )+
+            false
+        }
+
+        #[cfg(test)]
+        pub(crate) const DOMAINS: &[DomainEntry] = &[
+            $((stringify!($domain), $domain::COMMANDS, $domain::owns),)+
+        ];
+    };
+}
+
+/// Every domain's active command list and ownership predicate on this target.
+#[cfg(test)]
+type DomainEntry = (&'static str, &'static [&'static str], fn(&str) -> bool);
+
+command_domains!(account, files, hq, matrix, media, notes, sessions, voice, windows,);
 
 /// Supplies the concrete `Invoke<Wry>` signature so `tauri::generate_handler!`'s
 /// closure infers `R = tauri::Wry` without needing to pass the `tauri::Builder`.
@@ -100,58 +128,6 @@ where
 {
     handler(invoke)
 }
-
-/// Top-level Tauri command dispatcher combining every domain dispatcher.
-///
-/// Each domain checks `owns(cmd)` before taking ownership of `invoke` so an
-/// unknown command is never consumed before its owning domain sees it.
-pub(crate) fn dispatch(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
-    if account::owns(invoke.message.command()) {
-        return account::dispatch(invoke);
-    }
-    if files::owns(invoke.message.command()) {
-        return files::dispatch(invoke);
-    }
-    if hq::owns(invoke.message.command()) {
-        return hq::dispatch(invoke);
-    }
-    if matrix::owns(invoke.message.command()) {
-        return matrix::dispatch(invoke);
-    }
-    if media::owns(invoke.message.command()) {
-        return media::dispatch(invoke);
-    }
-    if notes::owns(invoke.message.command()) {
-        return notes::dispatch(invoke);
-    }
-    if sessions::owns(invoke.message.command()) {
-        return sessions::dispatch(invoke);
-    }
-    if voice::owns(invoke.message.command()) {
-        return voice::dispatch(invoke);
-    }
-    if windows::owns(invoke.message.command()) {
-        return windows::dispatch(invoke);
-    }
-    false
-}
-
-/// Every domain's active command list and ownership predicate on this target.
-#[cfg(test)]
-type DomainEntry = (&'static str, &'static [&'static str], fn(&str) -> bool);
-
-#[cfg(test)]
-pub(crate) const DOMAINS: &[DomainEntry] = &[
-    ("account", account::COMMANDS, account::owns),
-    ("files", files::COMMANDS, files::owns),
-    ("hq", hq::COMMANDS, hq::owns),
-    ("matrix", matrix::COMMANDS, matrix::owns),
-    ("media", media::COMMANDS, media::owns),
-    ("notes", notes::COMMANDS, notes::owns),
-    ("sessions", sessions::COMMANDS, sessions::owns),
-    ("voice", voice::COMMANDS, voice::owns),
-    ("windows", windows::COMMANDS, windows::owns),
-];
 
 /// Every command registered on this target, sorted and deduplicated.
 #[cfg(test)]
@@ -227,7 +203,7 @@ mod tests {
         wired.sort();
         assert_eq!(
             files, wired,
-            "every file in src/commands/ must be wired into commands::DOMAINS and dispatch()"
+            "every file in src/commands/ must be wired into command_domains!"
         );
     }
 }

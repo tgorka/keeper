@@ -416,6 +416,9 @@ class Crate:
         declared = {"lib"}
         for code in self.code.values():
             declared.update(re.findall(r"\bmod\s+([a-z_]\w*)\s*;", code))
+            for m in re.finditer(r"\bcommand_domains!\s*\(", code):
+                end = match_close(code, m.end() - 1)
+                declared.update(re.findall(r"\b([a-z_]\w*)\b", code[m.end():end - 1]))
         for module in set(self.code) - declared:
             del self.code[module]
             for key in [k for k, f in self.fns.items() if f.module == module]:
@@ -844,10 +847,14 @@ def registered(crate):
             code = crate.code.get(path.stem)
             if code is None:
                 continue
+            file_sections = []
             for section in ("shared", "desktop"):
                 for m in re.finditer(rf"\b{section}\s*:\s*\[", code):
                     end = match_close(code, m.end() - 1)
-                    sources.append(code[m.end():end - 1])
+                    file_sections.append(code[m.end():end - 1])
+            if not file_sections:
+                raise ValueError(f"{crate.target}: {path.name} has no shared: or desktop: command list")
+            sources.extend(file_sections)
         pattern = re.compile(r"\b(?:crate::)?([a-z_][a-z0-9_]*)::([a-z_][a-z0-9_]*)\b")
     else:
         lib = crate.code["lib"]
@@ -991,7 +998,7 @@ def reaches_on(crate, inert):
 
 # ------------------------------------------------------------------ main
 
-E2E_KEYS = ("notes", "capture", "files", "sessions", "graph", "agents", "jobs", "settings", "log")
+E2E_KEYS = ("notes", "capture", "files", "graph", "agents", "jobs", "settings", "log")
 
 
 def load(path=None):
@@ -1025,7 +1032,7 @@ def main(argv=None):
         print(f"check:pure-client: {error}", file=sys.stderr)
         return 1
     if commands < MIN_COMMANDS:
-        print(f"check:pure-client: read only {commands} commands from lib.rs", file=sys.stderr)
+        print(f"check:pure-client: read only {commands} commands from src/commands/", file=sys.stderr)
         return 1
     owner = {}
     for story, keys in stories.items():

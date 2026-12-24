@@ -84,6 +84,7 @@ pub fn project_vm(
         key: project_key(environment, &project.id),
         title: companion.clean(&project.title),
         folder,
+        pinned_at_ms: project.pinned_at_ms,
     }
 }
 

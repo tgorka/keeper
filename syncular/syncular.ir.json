@@ -1,6 +1,6 @@
 {
   "irVersion": 1,
-  "schemaVersion": 19,
+  "schemaVersion": 20,
   "schemaVersions": [
     {
       "version": 1,
@@ -114,6 +114,12 @@
       "version": 19,
       "migrations": [
         "0019_a2ui"
+      ]
+    },
+    {
+      "version": 20,
+      "migrations": [
+        "0020_rooms_and_live_files"
       ]
     }
   ],
@@ -4884,6 +4890,351 @@
         }
       ],
       "extensions": {}
+    },
+    {
+      "name": "rooms",
+      "generation": "36c57822ef4dbe741bf973d8acf4158a",
+      "primaryKey": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "title",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "entry_id",
+          "type": "string",
+          "nullable": true
+        },
+        {
+          "name": "invite",
+          "type": "json",
+          "nullable": false
+        },
+        {
+          "name": "archived",
+          "type": "boolean",
+          "nullable": false
+        },
+        {
+          "name": "created_by_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "created_by_client",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "created_at_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "last_activity_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "author_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "author_client",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "scopes": [
+        {
+          "pattern": "room:{room}",
+          "variable": "room",
+          "column": "id"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "rooms_entry_id",
+          "columns": [
+            "entry_id"
+          ],
+          "unique": false
+        }
+      ],
+      "extensions": {}
+    },
+    {
+      "name": "room_members",
+      "generation": "b027e80bc61aecdc48b88cb241a2c32a",
+      "primaryKey": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "room_id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "actor_id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "role",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "added_by_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "added_at_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "read_until",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "author_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "author_client",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "scopes": [
+        {
+          "pattern": "room:{room}",
+          "variable": "room",
+          "column": "room_id"
+        },
+        {
+          "pattern": "room_member:{room_member}",
+          "variable": "room_member",
+          "column": "actor_id"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "room_members_room_id",
+          "columns": [
+            "room_id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "room_members_actor_id",
+          "columns": [
+            "actor_id"
+          ],
+          "unique": false
+        }
+      ],
+      "extensions": {}
+    },
+    {
+      "name": "room_messages",
+      "generation": "b77a15a0e339c52ed05ab6acc71ae164",
+      "primaryKey": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "room_id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "page_key",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "author_kind",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "to_actors",
+          "type": "json",
+          "nullable": false
+        },
+        {
+          "name": "reply_to_id",
+          "type": "string",
+          "nullable": true
+        },
+        {
+          "name": "body",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "metadata",
+          "type": "json",
+          "nullable": true
+        },
+        {
+          "name": "created_at_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "author_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "author_client",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "scopes": [
+        {
+          "pattern": "room_page:{room_page}",
+          "variable": "room_page",
+          "column": "page_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "room_messages_page",
+          "columns": [
+            "page_key",
+            "created_at_ms",
+            "id"
+          ],
+          "unique": false
+        },
+        {
+          "name": "room_messages_room_id",
+          "columns": [
+            "room_id"
+          ],
+          "unique": false
+        }
+      ],
+      "extensions": {}
+    },
+    {
+      "name": "files_live",
+      "generation": "b821d33b2879abd09a3a9cf9f038eafb",
+      "primaryKey": "id",
+      "columns": [
+        {
+          "name": "id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "domain",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "live_key",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "drive_key",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "base_revision",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "base_content_id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "crdt",
+          "type": "crdt",
+          "nullable": false,
+          "crdtType": "yjs-doc"
+        },
+        {
+          "name": "opened_by_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "opened_at_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "checkpoint_at_ms",
+          "type": "integer",
+          "nullable": true
+        },
+        {
+          "name": "updated_at_ms",
+          "type": "integer",
+          "nullable": false
+        },
+        {
+          "name": "author_actor",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "author_client",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "scopes": [
+        {
+          "pattern": "files_live:{files_live}",
+          "variable": "files_live",
+          "column": "live_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "files_live_live_key",
+          "columns": [
+            "live_key"
+          ],
+          "unique": true
+        },
+        {
+          "name": "files_live_drive_key",
+          "columns": [
+            "drive_key"
+          ],
+          "unique": false
+        }
+      ],
+      "extensions": {}
     }
   ],
   "subscriptions": [
@@ -5195,6 +5546,54 @@
           "value": {
             "kind": "parameter",
             "name": "actorId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "room",
+      "scopes": [
+        {
+          "variable": "room",
+          "value": {
+            "kind": "parameter",
+            "name": "roomId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "roomMemberships",
+      "scopes": [
+        {
+          "variable": "room_member",
+          "value": {
+            "kind": "parameter",
+            "name": "actorId"
+          }
+        }
+      ]
+    },
+    {
+      "name": "roomPage",
+      "scopes": [
+        {
+          "variable": "room_page",
+          "value": {
+            "kind": "parameter",
+            "name": "pageKey"
+          }
+        }
+      ]
+    },
+    {
+      "name": "filesLive",
+      "scopes": [
+        {
+          "variable": "files_live",
+          "value": {
+            "kind": "parameter",
+            "name": "liveKey"
           }
         }
       ]

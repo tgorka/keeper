@@ -370,6 +370,9 @@ fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
             "companion.next",
             "companion.organize",
             "companion.save",
+            "companion.transcript",
+            "companion.send",
+            "companion.stop",
         ]
     );
     for id in keeper_companion_api::DETACHED_ATLAS {

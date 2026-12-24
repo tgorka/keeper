@@ -245,7 +245,10 @@ fn the_contract_holds_the_four_tables_and_no_draft() {
         .expect("the IR"),
     )
     .expect("JSON");
-    assert_eq!(ir["schemaVersion"], 19);
+    assert!(
+        ir["schemaVersion"].as_i64().unwrap_or_default() >= 19,
+        "A2UI tables arrive at schema 19"
+    );
     let tables = ir["tables"].as_array().expect("tables");
     for table in tables {
         for column in table["columns"].as_array().expect("columns") {

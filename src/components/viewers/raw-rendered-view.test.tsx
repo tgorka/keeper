@@ -1757,4 +1757,142 @@ describe("HTML gets a page, and its text can be retyped (Story 55.5)", () => {
     expect(pane?.querySelector("img")).toBeNull();
     expect(pane?.textContent).toContain("https://t/p.png");
   });
+
+  it("lands ten sequential edits in a full HTML document with head, title, entities and special characters (C1-REQ-01..03)", async () => {
+    const FULL = [
+      "<!DOCTYPE html>",
+      '<html lang="en">',
+      "<head>",
+      '  <meta charset="utf-8">',
+      "  <title>Harbor &amp; Tide</title>",
+      "  <style>.lead { color: red; }</style>",
+      "</head>",
+      "<body>",
+      '  <h1 class="lead">Alpha</h1>',
+      "  <p>Tom &amp; Jerry</p>",
+      "  <p>Beta</p>",
+      "  <p>Untouched &mdash; stays exact</p>",
+      "</body>",
+      "</html>",
+    ].join("\n");
+
+    const { container } = page(FULL);
+    await settle();
+
+    const spanByText = (text: string): HTMLElement => {
+      const found = Array.from(
+        shadow(container).querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`),
+      ).find((span) => span.textContent === text);
+      if (found === undefined) {
+        throw new Error(`expected editable span "${text}"`);
+      }
+      return found;
+    };
+
+    const heading = spanByText("Alpha");
+    const entities = spanByText("Tom & Jerry");
+    const beta = spanByText("Beta");
+
+    // 10 sequential edits: repeated letter-by-letter typing in one span,
+    // editing an entity-bearing span, escaping <, > and &, and editing a later span.
+    const edits: Array<[HTMLElement, string]> = [
+      [heading, "Alpha1"],
+      [heading, "Alpha12"],
+      [heading, "Alpha123"],
+      [entities, "Tom & Jerry!"],
+      [entities, "Tom & Jerry < 2"],
+      [entities, "Tom & Jerry < 2 > 1"],
+      [beta, "Gamma"],
+      [beta, "Gamma & Delta"],
+      [heading, "Heading"],
+      [beta, "Done"],
+    ];
+
+    for (const [span, next] of edits) {
+      span.textContent = next;
+      fireEvent.input(span);
+      // Typing in the Page view must not remount the shadow DOM under the caret.
+      expect(span.isConnected).toBe(true);
+    }
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+    expect(screen.getByLabelText("Source of page.html")).toHaveValue(
+      [
+        "<!DOCTYPE html>",
+        '<html lang="en">',
+        "<head>",
+        '  <meta charset="utf-8">',
+        "  <title>Harbor &amp; Tide</title>",
+        "  <style>.lead { color: red; }</style>",
+        "</head>",
+        "<body>",
+        '  <h1 class="lead">Heading</h1>',
+        "  <p>Tom &amp; Jerry &lt; 2 &gt; 1</p>",
+        "  <p>Done</p>",
+        "  <p>Untouched &mdash; stays exact</p>",
+        "</body>",
+        "</html>",
+      ].join("\n"),
+    );
+  });
+
+  it("refreshes the rendered page and drops stale ranges when the file changes outside (C1-REQ-04)", async () => {
+    const INITIAL =
+      "<!DOCTYPE html><html><head><title>Old</title></head><body><p>First</p></body></html>";
+    const UPDATED =
+      "<!DOCTYPE html><html><head><title>Newer longer title</title></head><body><h1>Fresh</h1><p>Second</p></body></html>";
+
+    const changes: string[] = [];
+    const { container, rerender } = render(
+      <RawRenderedView
+        fileName="page.html"
+        loadedFrom={{ profileOrVaultId: "p1", relativePath: "page.html" }}
+        format="html"
+        rendered="html"
+        language="html"
+        content={INITIAL}
+        onChange={(next) => changes.push(next)}
+        editor={TestEditor}
+        cookie={jar()}
+      />,
+    );
+    await settle();
+
+    expect(shadow(container).textContent).toContain("First");
+
+    // External update arrives while the Page view is open.
+    rerender(
+      <RawRenderedView
+        fileName="page.html"
+        loadedFrom={{ profileOrVaultId: "p1", relativePath: "page.html" }}
+        format="html"
+        rendered="html"
+        language="html"
+        content={UPDATED}
+        onChange={(next) => changes.push(next)}
+        editor={TestEditor}
+        cookie={jar()}
+      />,
+    );
+    await settle();
+
+    const root = shadow(container);
+    expect(root.textContent).not.toContain("First");
+    expect(root.querySelector("h1")?.textContent).toBe("Fresh");
+
+    const second = Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`)).find(
+      (span) => span.textContent === "Second",
+    );
+    expect(second).toBeDefined();
+    if (second !== undefined) {
+      second.textContent = "Edited after refresh";
+      fireEvent.input(second);
+    }
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(changes).toEqual([
+      "<!DOCTYPE html><html><head><title>Newer longer title</title></head><body><h1>Fresh</h1><p>Edited after refresh</p></body></html>",
+    ]);
+  });
 });

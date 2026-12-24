@@ -59,6 +59,7 @@ mod failure_notice;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
+mod window_launch;
 // The `keeper-file://` asset scheme (Story 45.7): it serves files out of a
 // `keeper-files` drive's folder (119.4), on every target.
 mod file_protocol;
@@ -127,9 +128,9 @@ mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
 // reason `note_protocol` is: it serves the recordings a desktop records into,
 // embedded in notes a desktop syncs.
+mod promote_ipc;
 #[cfg(desktop)]
 mod recording_protocol;
-mod sessions_ipc;
 mod sessions_root;
 mod settings_publish_ipc;
 // Share out (Story 66.3, AD-200): the phone's reveal. The containment half
@@ -269,6 +270,7 @@ mod journey_window;
 mod companion_ipc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
+mod pinned_companion;
 // The messenger beside the companion (D-53): its window, a room's threads, a
 // group's people, a person's rooms and a session's links, on every target; the
 // window's own command answers that there is none where there cannot be.
@@ -621,7 +623,9 @@ pub fn run_with(mode: Mode) {
             {
                 deep_link.handle_cli_arguments(argv.iter());
             }
-            tray::show_main_window(app);
+            if !pinned_companion::has_pinned_link(argv.iter().map(String::as_str)) {
+                tray::show_main_window(app);
+            }
         })),
         Err(error) => {
             tracing::warn!(%error, "desktop: no usable session-bus address; a second launch starts a second keeper");
@@ -982,6 +986,11 @@ pub fn run_with(mode: Mode) {
             #[cfg(target_os = "linux")]
             desktop_facts::adapt_main_window(app.handle());
 
+            // Start full screen on desktops unless `ui.start_fullscreen` is off
+            // (epic-open-and-read, story 1.3, C1-REQ-08).
+            #[cfg(desktop)]
+            window_launch::apply_start_fullscreen(app.handle());
+
             // Register the OS-global summon/hide hotkey (Story 9.4): the persisted-or-
             // default accelerator, whose press handler toggles the main window on focus
             // and emits `keeper://global-hotkey-activated`. Best-effort — a registration
@@ -1016,6 +1025,13 @@ pub fn run_with(mode: Mode) {
             // the window. Best-effort like the three above.
             #[cfg(desktop)]
             hotkey::install_voice(app.handle());
+
+            // Register the optional OS-global pinned-conversation hotkey
+            // (Story 2.3, C2-REQ-07): independent binding under `hotkey.pinned`,
+            // unset by default, skipped on Wayland where compositor bindings
+            // invoke `keeper keeper://companion/pinned` instead.
+            #[cfg(desktop)]
+            hotkey::install_pinned(app.handle());
 
             // Create the voice pill hidden (Story 64.4, AD-185), on the same
             // gate the voice hotkey reads: a port that answers `unsupported`
@@ -1305,6 +1321,7 @@ pub fn run_with(mode: Mode) {
         if window.label() == "main" {
             match event {
                 WindowEvent::Destroyed => {
+                    window_launch::clear_unsaved_files();
                     let _ = window
                         .state::<std::sync::Arc<keeper_core::telemetry::Telemetry>>()
                         .study_stop();
@@ -1420,39 +1437,41 @@ pub fn run_with(mode: Mode) {
             }
             let state = app_handle.state::<ipc::AppState>();
             #[cfg(desktop)]
-            if ipc::recording_snapshot(&state).state.is_live() {
-                if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
-                    api.prevent_exit();
-                    if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
-                        // A confirm sheet is already up — never stack a second.
+            {
+                let recording_live = ipc::recording_snapshot(&state).state.is_live();
+                if let Some(message) = window_launch::quit_confirm_message(recording_live) {
+                    if !QUIT_CONFIRMED.load(Ordering::Relaxed) {
+                        api.prevent_exit();
+                        if QUIT_CONFIRM_IN_FLIGHT.swap(true, Ordering::Relaxed) {
+                            // A confirm sheet is already up — never stack a second.
+                            return;
+                        }
+                        // The confirm attaches to the main window as a sheet — raise
+                        // the window first so a quit from the tray (window hidden)
+                        // shows a visible dialog, never an invisible stuck quit.
+                        tray::show_main_window(app_handle);
+                        let handle = app_handle.clone();
+                        app_handle
+                            .dialog()
+                            .message(message)
+                            .title("Quit keeper?")
+                            .buttons(MessageDialogButtons::OkCancel)
+                            .show(move |confirmed| {
+                                QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
+                                if confirmed {
+                                    QUIT_CONFIRMED.store(true, Ordering::Relaxed);
+                                    handle.exit(0);
+                                }
+                            });
                         return;
                     }
-                    // The confirm attaches to the main window as a sheet — raise
-                    // the window first so a quit from the tray (window hidden)
-                    // shows a visible dialog, never an invisible stuck quit.
-                    tray::show_main_window(app_handle);
-                    let handle = app_handle.clone();
-                    app_handle
-                        .dialog()
-                        .message(
-                            "Recording in progress — quit will stop and finalize \
-                                 the current segment",
-                        )
-                        .title("Quit keeper?")
-                        .buttons(MessageDialogButtons::OkCancel)
-                        .show(move |confirmed| {
-                            QUIT_CONFIRM_IN_FLIGHT.store(false, Ordering::Relaxed);
-                            if confirmed {
-                                QUIT_CONFIRMED.store(true, Ordering::Relaxed);
-                                handle.exit(0);
-                            }
-                        });
-                    return;
+                    if recording_live {
+                        // Confirmed quit: graceful stop → await finalize under the
+                        // kill-timeout → abort the driver (sidecar force-killed via
+                        // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
+                        ipc::finalize_recording_for_quit(&state);
+                    }
                 }
-                // Confirmed quit: graceful stop → await finalize under the
-                // kill-timeout → abort the driver (sidecar force-killed via
-                // `kill_on_drop`) if it hangs. Bounded — quit is never stuck.
-                ipc::finalize_recording_for_quit(&state);
             }
             // The A2UI surfaces' rows still inside a coalescing window reach
             // the sync target's replica outbox, bounded; its run loop stops

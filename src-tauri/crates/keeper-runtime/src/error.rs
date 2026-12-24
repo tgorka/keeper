@@ -127,6 +127,18 @@ pub enum StartError {
         fill: String,
         slot: String,
     },
+    /// A command declaration is ill-formed (C3-REQ-01).
+    BadCommand {
+        module: String,
+        command: String,
+        reason: String,
+    },
+    /// A command names a module that is unknown or not owned by the declarer (C3-REQ-01).
+    UnknownCommandModule {
+        module: String,
+        target: String,
+        action: String,
+    },
 }
 
 impl StartError {
@@ -158,6 +170,8 @@ impl StartError {
             Self::BadSlotId { .. } => "bad_slot_id",
             Self::UnlistedSlotHost { .. } => "unlisted_slot_host",
             Self::UndeclaredSlot { .. } => "undeclared_slot",
+            Self::BadCommand { .. } => "bad_command",
+            Self::UnknownCommandModule { .. } => "unknown_command_module",
         }
     }
 }
@@ -262,6 +276,22 @@ impl fmt::Display for StartError {
             Self::UndeclaredSlot { module, fill, slot } => write!(
                 f,
                 "module '{module}' fills slot '{slot}' with '{fill}', which its host does not declare"
+            ),
+            Self::BadCommand {
+                module,
+                command,
+                reason,
+            } => write!(
+                f,
+                "module '{module}' declares invalid command '{command}': {reason}"
+            ),
+            Self::UnknownCommandModule {
+                module,
+                target,
+                action,
+            } => write!(
+                f,
+                "module '{module}' declares command '{target}::{action}' for unknown module '{target}'"
             ),
         }
     }

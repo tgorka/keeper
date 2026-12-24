@@ -89,7 +89,6 @@ const PRIMARY_VIEWS: readonly PrimaryView[] = [
   "recordings",
   "files",
   "notes",
-  "sessions",
   "settings",
 ];
 
@@ -115,10 +114,10 @@ function keyOf(combo: Partial<Record<keyof CapabilitiesVm, boolean>>): string {
     .join(",");
 }
 
-/** The four flags the sidebar's rows read. */
-const ROW_FLAGS = ["recording", "notes", "sessions"] as const;
+/** The flags the sidebar's rows read. */
+const ROW_FLAGS = ["recording", "notes"] as const;
 /** The tier-neutral flags (`capabilities.ts`), the phone's only shapes. */
-const PHONE_FLAGS = ["notes", "sessions", "shareOut"] as const;
+const PHONE_FLAGS = ["notes", "shareOut"] as const;
 /** The four flags `SettingsBody` reads beside the tier. */
 const SETTINGS_FLAGS = ["globalHotkey", "recording", "launchAtLogin", "transcription"] as const;
 
@@ -360,8 +359,8 @@ describe("the shell equals the one recorded at the base (124.2-AC1)", () => {
 });
 
 describe("the same elements survive the same switches (124.2-AC2)", () => {
-  it("keeps one panel strip, and one editor, across Files, Sessions and Tasks", () => {
-    hydrate(desktop({ notes: true, sessions: true }));
+  it("keeps the panel strip mounted on Files", () => {
+    hydrate(desktop({ notes: true }));
     notesVaultsStore.getState().setVaults([{ id: "v1" } as NoteVaultVm]);
     act(() => {
       panelsStore.getState().setActiveTarget({ kind: "note", vaultId: "v1", noteId: "n1" });
@@ -370,17 +369,13 @@ describe("the same elements survive the same switches (124.2-AC2)", () => {
     render(<AppShell />);
     const strip = screen.getByLabelText(PANEL_STRIP_LABEL);
     expect(screen.getByTestId("note-editor-stub")).toBeInTheDocument();
-    // However often the first frame settled it, the editor is mounted now;
-    // from here on a switch of view must not mount it again.
     const mounted = editor.mounts;
     expect(mounted).toBeGreaterThan(0);
 
-    for (const view of ["sessions", "files"] as const) {
-      act(() => primaryViewStore.getState().setView(view));
-      expect(screen.getByLabelText(PANEL_STRIP_LABEL)).toBe(strip);
-      expect(screen.getByTestId("note-editor-stub")).toBeInTheDocument();
-      expect(editor.mounts).toBe(mounted);
-    }
+    act(() => primaryViewStore.getState().setView("files"));
+    expect(screen.getByLabelText(PANEL_STRIP_LABEL)).toBe(strip);
+    expect(screen.getByTestId("note-editor-stub")).toBeInTheDocument();
+    expect(editor.mounts).toBe(mounted);
   });
 
   it("keeps the chat list from Chats to Archive", () => {

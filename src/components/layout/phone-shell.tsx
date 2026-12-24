@@ -98,8 +98,6 @@ import { SETTINGS_PHONE_BACK_TO_LIST, SettingsPane } from "@/components/layout/s
 import { OFFLINE_PILL_TEXT } from "@/components/layout/sidebar-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
 import { NotesPhoneList, NotesPhoneNote } from "@/components/notes/notes-phone-pane";
-import { SESSIONS_PANE_TITLE } from "@/components/sessions/sessions-pane";
-import { SessionsPhoneBoard, SessionsPhoneList } from "@/components/sessions/sessions-phone-pane";
 import { SETTINGS_BACK_LABEL } from "@/components/settings/settings-categories";
 import { DrivesSyncPane } from "@/components/sync/drives-sync-panel";
 import { useKeyboardInset } from "@/hooks/use-keyboard-inset";
@@ -383,25 +381,6 @@ export function PhoneShell() {
   // The Notes list pushes its note from an effect that fires on the active
   // panel target changing, so the callback identity has to hold still.
   const pushNotes = useCallback(() => setPushedSurface("notes"), []);
-  // The session the Sessions surface's second level shows (98.2). Kept after
-  // the level pops, so the exit slide keeps drawing the board that is leaving;
-  // replaced by the next row a person opens. `page` is the column the person
-  // rests on: a card's room covers — and unmounts — the board, and backing out
-  // of the room must land on the page it left from, not on the first.
-  const [phoneSession, setPhoneSession] = useState<{
-    rootId: string;
-    sessionId: string;
-    page: number;
-  } | null>(null);
-  const pushSession = useCallback((target: { rootId: string; sessionId: string }) => {
-    setPhoneSession({ ...target, page: 0 });
-    setPushedSurface("sessions");
-  }, []);
-  const rememberSessionPage = useCallback((page: number) => {
-    setPhoneSession((shown) =>
-      shown === null || shown.page === page ? shown : { ...shown, page },
-    );
-  }, []);
 
   // DW-109 (phone-scoped): a selection change never lands on Detail — close it
   // whenever `selected` changes so a room (re)selected with Detail open resolves
@@ -1030,15 +1009,7 @@ export function PhoneShell() {
         className={split ? ROOM_PANE_SPLIT : "absolute inset-0 z-10"}
       >
         {level === 1 && edgeSwipeZone}
-        {/* A card of the sessions board opens its room with the view left on
-            Sessions, so popping the room lands on the board and the back button
-            says so (98.2). Other surfaces under a room: DW-1280. */}
-        <PhoneHeader
-          level={1}
-          onBack={onBack}
-          backRef={back1Ref}
-          surfaceTitle={surface === "sessions" ? SESSIONS_PANE_TITLE : undefined}
-        />
+        <PhoneHeader level={1} onBack={onBack} backRef={back1Ref} />
         <div className="flex min-h-0 min-w-0 flex-1">
           <ConversationPane
             detailOpen={detailOpen}
@@ -1087,8 +1058,6 @@ export function PhoneShell() {
         {level === 1 && edgeSwipeZone}
         {shownSurface === "notes" ? (
           <NotesPhoneList onBack={onBack} backRef={surfaceBack1Ref} onOpen={pushNotes} />
-        ) : shownSurface === "sessions" ? (
-          <SessionsPhoneList onBack={onBack} backRef={surfaceBack1Ref} onOpen={pushSession} />
         ) : shownSurface !== null ? (
           <>
             <PhoneBackBar
@@ -1141,22 +1110,7 @@ export function PhoneShell() {
             level keeps drawing the pane that is leaving. */}
         {shownPushed === "notes" ? (
           <NotesPhoneNote onBack={onBack} backRef={surfaceBack2Ref} />
-        ) : (
-          shownPushed === "sessions" &&
-          phoneSession !== null && (
-            <SessionsPhoneBoard
-              // Another session is another board: its page starts where the
-              // shell says, not where a still-exiting one was left.
-              key={`${phoneSession.rootId}/${phoneSession.sessionId}`}
-              rootId={phoneSession.rootId}
-              sessionId={phoneSession.sessionId}
-              onBack={onBack}
-              backRef={surfaceBack2Ref}
-              initialPage={phoneSession.page}
-              onPageChange={rememberSessionPage}
-            />
-          )
-        )}
+        ) : null}
       </StackLevel>
       {/* The always-mounted leading nav drawer (Story 13.3); a portalled Sheet,
           so it renders outside the stack's transform layers. */}

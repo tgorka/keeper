@@ -98,6 +98,10 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/view-mode": "the read/edit mode every viewer shares",
   "viewers/with-versions":
     "a file beside the one list of its versions (D-81): the map, the Files view and a drive's note show the same",
+  "viewers/comments/comments-panel":
+    "the reusable passage-comments list and draft formatter (CV/AD-9, epic-open-and-read story 1.4/1.5), lazily loaded beside the leaf viewer",
+  "workspace/file-workspace":
+    "the full-frame file workspace with a docked right-hand chat slot (CV/AD-8, epic-open-and-read story 1.3/1.5), hosted over the river map",
 };
 
 /** One crossing edge: where it is written, and the module it reaches. */
@@ -254,7 +258,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(42);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(44);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

@@ -9,8 +9,6 @@ const searchArchive = vi.fn();
 vi.mock("@/lib/ipc/client", () => ({
   searchArchive: (filter: unknown) => searchArchive(filter),
   notesSearch: () => Promise.resolve(undefined),
-  sessionsSearch: () => Promise.resolve("scan-1"),
-  sessionsSearchCancel: () => Promise.resolve(undefined),
 }));
 
 import { SearchOverlay } from "@/components/search/search-overlay";
@@ -20,7 +18,6 @@ import { networksStore } from "@/lib/stores/networks";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { roomsStore } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
-import { sessionsRootsStore } from "@/lib/stores/sessions-roots";
 import { homeVm } from "@/test/home-vm";
 
 function room(p: Pick<InboxRoomVm, "accountId" | "roomId"> & Partial<InboxRoomVm>): InboxRoomVm {
@@ -69,7 +66,6 @@ beforeEach(() => {
   accountsStore.setState({ accounts: [] });
   networksStore.setState({ networks: [] });
   notesVaultsStore.setState({ activeVaultId: null });
-  sessionsRootsStore.setState({ activeRootId: null });
 });
 
 afterEach(() => {
@@ -263,14 +259,11 @@ describe("SearchOverlay", () => {
     });
 
     it("opens on the source the store was given", () => {
-      sessionsRootsStore.setState({ activeRootId: "r1" });
-      searchStore.setState({ isOpen: true, scope: "global", source: "sessions" });
+      notesVaultsStore.setState({ activeVaultId: "v1" });
+      searchStore.setState({ isOpen: true, scope: "global", source: "notes" });
       render(<SearchOverlay />);
-      expect(screen.getByPlaceholderText("Search sessions")).toBeInTheDocument();
-      expect(screen.getByRole("tab", { name: "Sessions" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      );
+      expect(screen.getByPlaceholderText("Search notes")).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Notes" })).toHaveAttribute("aria-selected", "true");
     });
 
     it("shows no switcher in chat scope — the lock is the point of that surface", () => {
@@ -287,7 +280,7 @@ describe("SearchOverlay", () => {
 });
 
 it("offers no source of a hidden view, and opens on one that is shown (E01-REQ-04)", () => {
-  homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive", "sessions"] }));
+  homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] }));
   searchStore.setState({ isOpen: true, scope: "global", source: "messages" });
   render(<SearchOverlay />);
   expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Notes"]);

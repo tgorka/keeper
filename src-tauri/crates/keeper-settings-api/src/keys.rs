@@ -647,6 +647,17 @@ pub const KEYS: &[KeySpec] = &[
         summary: "The OS-global voice accelerator that starts a turn; empty means unset.",
         example: "\"Control+Alt+V\"",
     },
+    KeySpec {
+        key: "hotkey.pinned",
+        family: false,
+        scope: Scope::MachineLocal,
+        travel: TravelClass::ThisDevice,
+        settable: Settable::MachineFileOnly(HOTKEY_WHY),
+        shape: Shape::Accelerator,
+        default: "",
+        summary: "The OS-global accelerator that opens the pinned companion conversation; empty means unset.",
+        example: "\"Control+Alt+P\"",
+    },
     // ---- incognito -------------------------------------------------------
     KeySpec {
         key: "incognito.global",
@@ -990,6 +1001,8 @@ pub const KEYS: &[KeySpec] = &[
         example: "",
     },
     // ---- sessions --------------------------------------------------------
+    // Nothing reads it since the board went; keepers installed before still sync it, and a
+    // server refuses a key its contract does not name.
     KeySpec {
         key: "sessions.spaces_folded",
         family: false,
@@ -998,7 +1011,7 @@ pub const KEYS: &[KeySpec] = &[
         settable: Settable::AnyLayer,
         shape: Shape::Flag01,
         default: "0",
-        summary: "Whether a session's spaces arrive folded; a space folded or unfolded by hand keeps that answer.",
+        summary: "Retired with the sessions board and read by nothing; kept for older keepers.",
         example: "true",
     },
     // ---- sources ---------------------------------------------------------
@@ -1246,6 +1259,17 @@ pub const KEYS: &[KeySpec] = &[
         example: "",
     },
     KeySpec {
+        key: "ui.open_files_in_window",
+        family: false,
+        scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
+        settable: Settable::AnyLayer,
+        shape: Shape::Flag01,
+        default: "0",
+        summary: "Whether opening a file from the river map or a search opens a separate window by default instead of showing it inside keeper over the map (epic-open-and-read, C1-REQ-12).",
+        example: "true",
+    },
+    KeySpec {
         key: "ui.recovered_sessions_acknowledged",
         family: false,
         scope: Scope::SessionState,
@@ -1258,6 +1282,28 @@ pub const KEYS: &[KeySpec] = &[
         default: "[]",
         summary: "Recovered recording sessions the person has acknowledged.",
         example: "",
+    },
+    KeySpec {
+        key: "ui.start_fullscreen",
+        family: false,
+        scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
+        settable: Settable::AnyLayer,
+        shape: Shape::Flag01,
+        default: "1",
+        summary: "Whether keeper starts full screen on desktops (epic-open-and-read, C1-REQ-08). Absent means full screen.",
+        example: "false",
+    },
+    KeySpec {
+        key: "ui.start_view",
+        family: false,
+        scope: Scope::UserGlobal,
+        travel: TravelClass::EveryDevice,
+        settable: Settable::AnyLayer,
+        shape: Shape::Choice(&["journey", "inbox", "home", "agents"]),
+        default: "journey",
+        summary: "Which primary view keeper starts on when the person has not moved yet on desktops (epic-open-and-read, C1-REQ-08, C1-REQ-10). Absent means the river (`journey`).",
+        example: "\"inbox\"",
     },
     KeySpec {
         key: "ui.voice_old_target_notice",
@@ -1383,6 +1429,21 @@ pub const KEYS: &[KeySpec] = &[
         shape: Shape::Flag01,
         default: "0",
         summary: "Whether keeper speaks to your own coding-agent server on this device (the companion), over loopback only. While it is off keeper reads nothing of the companion's and opens no connection.",
+        example: "",
+    },
+    // CV/AD-5 (story 2.3): the pinned companion conversation on this device
+    // (local thread or a thread of an environment T3 links).
+    KeySpec {
+        key: "companion.pinned",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "the pinned companion conversation is chosen on this device in Settings or from the map; no file can set it",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "The pinned companion conversation on this device (its display name, thread id, and optional linked environment id); empty means none.",
         example: "",
     },
     // D-91 (graph-modules E05 S3): the person's switch for sharing what this
@@ -1929,6 +1990,7 @@ mod tests {
             "hotkey.recording",
             "hotkey.capture",
             "hotkey.voice",
+            "hotkey.pinned",
             "recording.destination_dir",
             "recording.destination_profile_id",
             "sync.git_path",

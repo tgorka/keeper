@@ -272,7 +272,6 @@ fn flag_of(capabilities: &CapabilitiesVm, flag: CapabilityFlag) -> bool {
         CapabilityFlag::ShareOut => capabilities.share_out,
         CapabilityFlag::Recording => capabilities.recording,
         CapabilityFlag::Notes => capabilities.notes,
-        CapabilityFlag::Sessions => capabilities.sessions,
         CapabilityFlag::OverlayTitleBar => capabilities.overlay_title_bar,
         CapabilityFlag::Transcription => capabilities.transcription,
     }
@@ -369,6 +368,9 @@ mod tests {
             .categories
             .retain(|category| listed(&category.module));
         registry
+            .commands
+            .retain(|command| listed(&command.declared_by));
+        registry
     }
 
     /// E01-REQ-02: `app.version` answers the build id the shell's `build.rs`
@@ -419,7 +421,6 @@ mod tests {
             share_out: false,
             recording: false,
             notes,
-            sessions: false,
             overlay_title_bar: false,
             transcription: false,
         }

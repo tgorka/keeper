@@ -188,7 +188,7 @@ that are on this device or that keeper fetches for the search.
 The search of your [notes](notes.md#finding-text) goes by the same list. What reads the drive itself and
 no index goes by none: the search of everything (`⌘⇧F`), which reads the files, a filter in a stone's own
 list, and the map's search for the moment in which its index opens, or where there is none, by names,
-descriptions and properties. Nor do the searches of recordings, of chats and of sessions.
+descriptions and properties. Nor do the searches of recordings and of chats.
 
 The list is `drive/search.toml` in the drive's shared configuration, which the organisation's own drive
 holds for everybody else's:
@@ -276,6 +276,23 @@ meanings, 84 MB without; [source code](#source-code) comes to that.
 It is a cache: nothing is lost with it. To drop it, quit keeper (and stop `keeperd`, where that keeps
 your drives), delete the `.search` file with its `.search-wal` and `.search-shm`, and start again.
 keeper builds a new one. One that is damaged, or was made by another version, is rebuilt by itself.
+
+
+## Commands in the bar
+
+The bar also takes commands. Tab completes one step at a time; Enter opens what the command prepares,
+and nothing is recorded, sent or changed before you say so there.
+
+| Type | Enter opens |
+| --- | --- |
+| `recordings::new` or `/recording` | a new recording |
+| `recordings::new::<drive>` or `/recording <drive>` | a new recording that goes to that drive |
+| `graph::cypher` or `/cypher` | the query editor |
+| `/nixi <text>` | a conversation with the text as a draft, never sent by itself |
+
+A command is `/name`, or a module's name with `::` after it. Everything else is searched for, also the
+plain word `recording`, code such as `std::vec` and a path such as `/etc/hosts`. A command keeper does not
+know says so and is not searched for.
 
 ## Asking the graph
 

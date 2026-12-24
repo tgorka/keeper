@@ -1,5 +1,5 @@
 // Every tab's first reads (epic-daemon-pure-client S5): the commands the
-// Notes, capture, Files, Sessions, Graph/River, Agents, Jobs and Settings
+// Notes, capture, Files, Graph/River, Agents, Jobs and Settings
 // surfaces issue when they open, through the same IPC the page uses. Each tab
 // is said as `tab=<name> sha=<digest> json=<excerpt>`, so the test compares
 // embedded mode with daemon mode on the same data directory. With `E2E.pair`
@@ -94,14 +94,6 @@
       readonly: await answer("files_readonly_roots"),
       drives: await core("files.drives", { target }),
     }),
-    sessions: async () => {
-      const roots = await answer("sessions_roots");
-      const lists = [];
-      for (const root of roots.ok ?? []) {
-        lists.push(await answer("sessions_list", { rootId: root.id }));
-      }
-      return { roots, lists };
-    },
     graph: async () => ({
       domains: await answer("graph_domains"),
       status: await core("graph.status", { target }),

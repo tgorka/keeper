@@ -130,9 +130,22 @@ describe("what no module opens (E03-REQ-18)", () => {
     fireEvent.keyDown(row, { key: "Enter" });
   };
 
-  it("opens in a file's own window, and no module is asked", async () => {
-    const { nodeOpen, shell } = await openMap({}, FILES);
+  it("opens inside keeper by default and in a file's own window on Ctrl+Enter, and no module is asked", async () => {
+    const LeafViewer: JourneyShell["LeafViewer"] = ({ onClose }) => (
+      <button type="button" onClick={onClose}>
+        Close
+      </button>
+    );
+    const { nodeOpen, shell } = await openMap({ LeafViewer }, FILES);
     await press();
+    expect(await screen.findByTestId("file-workspace")).toBeInTheDocument();
+    expect(shell.openWindow).not.toHaveBeenCalled();
+    expect(nodeOpen).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+    const row = screen.getByRole("link", { name: /^card\.toml/ });
+    fireEvent.keyDown(row, { key: "Enter", ctrlKey: true });
     await waitFor(() => expect(shell.openWindow).toHaveBeenCalledOnce());
     expect(vi.mocked(shell.openWindow).mock.calls[0][2]).toBe("file");
     expect(nodeOpen).not.toHaveBeenCalled();

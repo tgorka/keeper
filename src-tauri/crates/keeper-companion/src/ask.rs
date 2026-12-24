@@ -75,6 +75,8 @@ impl Companion {
         match error {
             CompanionError::Refused(refusal) => Fault::Refused(self.clean(refusal.sentence())),
             CompanionError::ThreadNotFound => Fault::UnknownThread,
+            CompanionError::LinkNotPaired => Fault::LinkNotPaired,
+            CompanionError::PeerUnreachable => Fault::PeerUnreachable,
             other => Fault::Unavailable(reason_of(&other)),
         }
     }

@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use keeper_companion_api::{Shelf, ThreadNeeds, ThreadProjectVm, ThreadRowVm, ThreadState};
+use keeper_companion_api::{
+    Shelf, ThreadGroupVm, ThreadNeeds, ThreadProjectVm, ThreadRowVm, ThreadState,
+};
 use keeper_ports::companion::{Pending, ProjectRecord, ThreadRecord};
 
 use crate::settings::{project_key, project_vm};
@@ -45,13 +47,13 @@ pub fn shelf_of(state: ThreadState) -> Shelf {
     }
 }
 
-/// Where a row of the active shelf goes: needs you, then pinned, then
-/// working, then the rest.
+/// Where a row of the active shelf goes: pinned first (CO/AD-7), then needs
+/// you, then working, then the rest.
 #[must_use]
 pub fn rank(row: &ThreadRecord, state: ThreadState) -> u8 {
-    if state == ThreadState::NeedsYou {
+    if row.pinned_at_ms.is_some() {
         0
-    } else if row.pinned_at_ms.is_some() {
+    } else if state == ThreadState::NeedsYou {
         1
     } else if state == ThreadState::Working {
         2
@@ -96,19 +98,30 @@ pub fn row_vm(
             key: project_key(environment, &row.project_id),
             title: String::new(),
             folder: None,
+            pinned_at_ms: None,
         },
         |project| project_vm(companion, environment, project),
     );
     let error = (state == ThreadState::Failed)
         .then(|| row.last_error.as_deref().map(|text| companion.clean(text)))
         .flatten();
+    let pinned = row.pinned_at_ms.is_some();
+    let pin_order_key = pinned.then(|| row.pin_order_key.clone()).flatten();
+    let group = row.group.as_ref().map(|group| ThreadGroupVm {
+        id: group.id.clone(),
+        name: companion.clean(&group.name),
+    });
+    let tags = row.tags.iter().map(|tag| companion.clean(tag)).collect();
     ThreadRowVm {
         id: row.id.clone(),
         title: companion.clean(&row.title),
         project,
         state,
         needs,
-        pinned: row.pinned_at_ms.is_some(),
+        pinned,
+        pin_order_key,
+        group,
+        tags,
         updated_at_ms: row.updated_at_ms,
         snoozed_until_ms: row.snoozed_until_ms.filter(|until| *until > now_ms),
         working: row.active,
