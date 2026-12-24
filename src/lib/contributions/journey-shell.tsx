@@ -29,6 +29,7 @@ import {
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
+  sessionsPromoteTarget,
   sourceAskAgain,
   sourceOpen,
   uiOpenFilesInWindowGet,
@@ -36,6 +37,7 @@ import {
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
@@ -180,6 +182,16 @@ export const desktopJourneyShell: JourneyShell = {
       return typeof result === "string" ? result : null;
     },
   },
+  promote: {
+    target: sessionsPromoteTarget,
+    panel: async () => (await import("@/components/sessions/promote-panel")).PromotePanel,
+  },
+  conversation: {
+    localEnvironment: companionLocalEnvironment,
+    canChat: () => companionStore.getState().status?.connected === true,
+    openInT3: ({ threadId, environmentId }) => companionOpen({ threadId, environmentId }),
+    chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
+  },
 };
 
 /**
@@ -196,6 +208,7 @@ const detachedJourneyShell: JourneyShell = {
   openLink: undefined,
   pictures: { read: readFile },
   nodeOpen: undefined,
+  promote: undefined,
   commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
 };
 

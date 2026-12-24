@@ -248,10 +248,148 @@ pub fn row_of(root_id: &str, session_id: &str) -> Option<SessionRowVm> {
         .cloned()
 }
 
+/// One row by zone-relative session folder path (e.g. `active/2026-08-12-foo`
+/// or `archive/2026/2026-03-01-bar`). If the root has not finished its first
+/// scan yet, or the row is not in the cached snapshot, rescans the zone once
+/// on the caller's thread so a newly arrived session is found immediately.
+#[cfg(desktop)]
+pub fn ensure_row_by_path(root_id: &str, rel_path: &str) -> Option<SessionRowVm> {
+    let zone = {
+        let guard = registry();
+        let slot = guard.get(root_id)?;
+        if let Some(found) = slot
+            .rows
+            .as_ref()
+            .and_then(|rows| rows.iter().find(|row| row.path == rel_path).cloned())
+        {
+            return Some(found);
+        }
+        slot.root.root.clone()
+    };
+    let rows = Arc::new(scan_zone(&zone));
+    let found = rows.iter().find(|row| row.path == rel_path).cloned();
+    if let Some(slot) = registry().get_mut(root_id) {
+        slot.rows = Some(rows);
+    }
+    found
+}
+
+/// Extract the zone-relative session folder path (`active/<name>` or
+/// `archive/<year>/<name>`) when `drive_relative_path` is a session folder
+/// (`allow_inside = false`) or lies inside one (`allow_inside = true`, e.g. a
+/// saved conversation under `conversations/`). Returns `None` for zone roots,
+/// `_template`, dotted entries, or paths outside a session folder.
+pub(crate) fn session_rel_in_zone(
+    zone_subpath: &str,
+    drive_relative_path: &str,
+    allow_inside: bool,
+) -> Option<String> {
+    let zone = zone_subpath.trim_matches('/');
+    let path = drive_relative_path.trim_matches('/');
+    let inside = if zone.is_empty() {
+        path
+    } else {
+        path.strip_prefix(zone)?.strip_prefix('/')?
+    };
+    let mut parts = inside.split('/');
+    let first = parts.next()?;
+    if first == "active" {
+        let name = parts.next()?;
+        if !valid_session_name(name) || (!allow_inside && parts.next().is_some()) {
+            return None;
+        }
+        return Some(format!("active/{name}"));
+    }
+    if first == "archive" {
+        let year = parts.next()?;
+        if year.is_empty() || !year.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let name = parts.next()?;
+        if !valid_session_name(name) || (!allow_inside && parts.next().is_some()) {
+            return None;
+        }
+        return Some(format!("archive/{year}/{name}"));
+    }
+    None
+}
+
+fn valid_session_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.starts_with('_') && name != ".."
+}
+
 /// Ask one root to rescan now.
 pub fn rescan(root_id: &str) -> bool {
     registry()
         .get(root_id)
         .map(|slot| slot.work.send(()).is_ok())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_rel_in_zone;
+
+    #[test]
+    fn resolves_session_folder_and_saved_conversation_inside_it() {
+        assert_eq!(
+            session_rel_in_zone("60-sessions", "60-sessions/active/2026-08-12-keeper", false),
+            Some("active/2026-08-12-keeper".to_owned())
+        );
+        // Subfolders inside a session do not match as a session folder itself.
+        assert_eq!(
+            session_rel_in_zone(
+                "60-sessions",
+                "60-sessions/active/2026-08-12-keeper/conversations",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            session_rel_in_zone(
+                "60-sessions",
+                "60-sessions/active/2026-08-12-keeper/conversations/2026-12-24-fix.md",
+                true
+            ),
+            Some("active/2026-08-12-keeper".to_owned())
+        );
+        assert_eq!(
+            session_rel_in_zone(
+                "60-sessions",
+                "60-sessions/archive/2026/2026-03-01-taxes",
+                false
+            ),
+            Some("archive/2026/2026-03-01-taxes".to_owned())
+        );
+        assert_eq!(
+            session_rel_in_zone(
+                "60-sessions",
+                "60-sessions/archive/2026/2026-03-01-taxes/conversations/note.md",
+                true
+            ),
+            Some("archive/2026/2026-03-01-taxes".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_non_session_paths_templates_and_other_zones() {
+        for path in [
+            "60-sessions",
+            "60-sessions/active",
+            "60-sessions/archive",
+            "60-sessions/archive/2026",
+            "60-sessions/archive/not-a-year/2026-03-01-taxes",
+            "60-sessions/_template/default",
+            "60-sessions/active/.hidden",
+            "60-sessions/active/_draft",
+            "10-notes/active/2026-08-12-note.md",
+            "60-sessions-other/active/2026-08-12-keeper",
+        ] {
+            assert_eq!(
+                session_rel_in_zone("60-sessions", path, true),
+                None,
+                "{path}"
+            );
+        }
+    }
 }

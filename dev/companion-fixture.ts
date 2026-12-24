@@ -599,6 +599,7 @@ export function companionFake(scene: string, now = Date.now()) {
     if (shelf === "archived") archiveRead = true;
     return {
       revision,
+      environmentId: "env-fixture",
       counts: {
         active: count("active"),
         settled: count("settled"),

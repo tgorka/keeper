@@ -399,6 +399,12 @@ pub struct ThreadsPageVm {
     /// The index's revision this page was read at.
     #[ts(type = "number")]
     pub revision: u64,
+    /// The companion server's environment id: lets keeper tell a saved
+    /// conversation of this machine's T3 from another machine's even when this
+    /// shelf is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     pub counts: ShelfCountsVm,
     pub rows: Vec<ThreadRowVm>,
     /// The cursor of the next page; `null` on the last.

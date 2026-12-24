@@ -951,8 +951,81 @@ describe("the Companion feed", () => {
     await press("Move the opening dates", "unsettle");
     act(() => place()?.face.choices?.[0].choose("active"));
     expect(rowOf("Move the opening dates")).toBeDefined();
-    await press("Signs for the north pier", "file");
-    expect(openKeeperLink).toHaveBeenCalledWith(expect.stringMatching(/^keeper:\/\/d\/harbor\//));
+    // Without the `harbor` drive on this device, the kept row says plainly that its drive is away.
+    expect(rowOf("Signs for the north pier")?.acts?.find(({ id }) => id === "node")?.off).toBe(
+      "The drive harbor is not on this device.",
+    );
+  });
+
+  it("leads a kept conversation row to its saved file's node on the map", async () => {
+    const companion = companionFake("on", Date.now());
+    resetCoreClientForTest({
+      call: (operation: string, input: unknown) => {
+        if (operation === "app.domains") {
+          return Promise.resolve({ domains: [{ server: "https://hq.example", domain: "harbor" }] });
+        }
+        if (operation === "graph.cypher") {
+          const cypher = input as { query?: string; check?: boolean };
+          if (cypher.check) {
+            return Promise.resolve({
+              ok: true,
+              domain: "harbor",
+              revision: "r1",
+              columns: [],
+              rows: [],
+              truncated: false,
+              problem: null,
+            });
+          }
+          if (cypher.query?.includes("t3_thread")) {
+            return Promise.resolve({
+              ok: true,
+              domain: "harbor",
+              revision: "r1",
+              columns: [],
+              rows: [
+                [
+                  { value: "n-signs" },
+                  { value: "Signs for the north pier" },
+                  { value: "env-fixture" },
+                  { value: "harbor" },
+                  { value: "t-signs" },
+                  { value: 1 },
+                  { value: "files:harbor/e-signs" },
+                ],
+              ],
+              truncated: false,
+              problem: null,
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            domain: "harbor",
+            revision: "r1",
+            columns: [],
+            rows: [],
+            truncated: false,
+            problem: null,
+          });
+        }
+        return companion.call(operation, input);
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+    } as unknown as CoreClient);
+    vi.mocked(wireSettingsGet).mockResolvedValue({
+      companion: true,
+      lockHolder: null,
+    } as Awaited<ReturnType<typeof wireSettingsGet>>);
+    render(<CompanionPlace />);
+    act(() => showPlaces(["companion"]));
+    await later();
+    const keptRow = place()?.face.rows.find((one) => one.title === "Signs for the north pier");
+    const nodeAct = keptRow?.acts?.find((one) => one.id === "node");
+    expect(nodeAct?.target).toEqual({ to: "node", link: "keeper://d/harbor/node/n-signs" });
+    await act(async () => {
+      await nodeAct?.run();
+    });
+    expect(openKeeperLink).toHaveBeenCalledWith("keeper://d/harbor/node/n-signs");
   });
 
   it("leads to its own section where saving stopped", async () => {

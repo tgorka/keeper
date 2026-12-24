@@ -4450,6 +4450,13 @@
           "counts": {
             "$ref": "#/$defs/ShelfCountsVm"
           },
+          "environmentId": {
+            "description": "The companion server's environment id: lets keeper tell a saved\nconversation of this machine's T3 from another machine's even when this\nshelf is empty.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "live": {
             "description": "Whether the index follows the server live, or shows what it last saw.",
             "type": "boolean"
@@ -5682,6 +5689,13 @@
           },
           "counts": {
             "$ref": "#/$defs/ShelfCountsVm"
+          },
+          "environmentId": {
+            "description": "The companion server's environment id: lets keeper tell a saved\nconversation of this machine's T3 from another machine's even when this\nshelf is empty.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "live": {
             "description": "Whether the index follows the server live, or shows what it last saw.",

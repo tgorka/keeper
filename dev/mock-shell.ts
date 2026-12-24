@@ -10553,6 +10553,123 @@ const riverFake = riverTransport({
     const versions = versionsCall(operation, input) ?? oldVersionsCall(operation, input);
     if (versions !== undefined) return versions;
     const run = operation === "graph.cypher" && asked.check !== true;
+    if (operation === "graph.cypher" && target?.domain === RIVER_DOMAIN.domain) {
+      const query =
+        typeof (asked as { query?: unknown }).query === "string"
+          ? (asked as { query: string }).query
+          : "";
+      if (query.includes("okf:extra") && query.includes("t3_thread")) {
+        const textCell = (value: string) => ({
+          kind: "text",
+          text: value,
+          value,
+          nodes: [],
+          relations: [],
+        });
+        const numCell = (value: number) => ({
+          kind: "number",
+          text: String(value),
+          value,
+          nodes: [],
+          relations: [],
+        });
+        return {
+          ok: true,
+          domain: RIVER_DOMAIN.domain,
+          revision: "mock-saved-1",
+          columns: [
+            "file.id",
+            "file.title",
+            "t3_environment",
+            "t3_project",
+            "t3_thread",
+            "part",
+            "locator",
+          ],
+          rows: [
+            [
+              textCell("f-saved-signs"),
+              textCell("Signs for the north pier"),
+              textCell("env-fixture"),
+              textCell("harbor"),
+              textCell("t-signs"),
+              numCell(1),
+              textCell("files:tgdrive/e-saved-signs"),
+            ],
+            [
+              textCell("f-saved-remote"),
+              textCell("Remote deployment audit"),
+              textCell("env-remote-peer"),
+              textCell("harbor"),
+              textCell("t-remote-1"),
+              numCell(1),
+              textCell("files:tgdrive/e-saved-remote"),
+            ],
+          ],
+          truncated: false,
+          problem: null,
+        };
+      }
+      if (query.includes("okf:directory") && query.includes("file.id = $id")) {
+        const params =
+          typeof (asked as { params?: unknown }).params === "string"
+            ? (JSON.parse((asked as { params: string }).params) as { id?: string })
+            : {};
+        if (params.id === "f-saved-signs" || params.id === "f-saved-remote") {
+          const dir = "files:tgdrive/e-session-conversations";
+          return {
+            ok: true,
+            domain: RIVER_DOMAIN.domain,
+            revision: "mock-saved-1",
+            columns: ["folder.`okf:directory`"],
+            rows: [[{ kind: "text", text: dir, value: dir, nodes: [], relations: [] }]],
+            truncated: false,
+            problem: null,
+          };
+        }
+      }
+    }
+    if (operation === "files.ls" && target?.domain === RIVER_DOMAIN.domain) {
+      const entry = (asked as { entry?: string }).entry;
+      if (entry === "e-session-active") {
+        return {
+          folder: {
+            id: "e-session-active",
+            drive: "tgdrive",
+            path: PROMOTE_SESSION_IN_DRIVE,
+            name: "2026-08-12-keeper-sessions",
+            kind: "folder",
+            revision: "1",
+            node: { id: "n-session-active", title: "2026-08-12-keeper-sessions" },
+          },
+          entries: [],
+        };
+      }
+      if (entry === "e-session-conversations") {
+        return {
+          folder: {
+            id: "e-session-conversations",
+            drive: "tgdrive",
+            path: `${PROMOTE_SESSION_IN_DRIVE}/conversations`,
+            name: "conversations",
+            kind: "folder",
+            revision: "1",
+            node: { id: "n-session-conversations", title: "conversations" },
+          },
+          entries: [
+            {
+              id: "e-saved-signs",
+              drive: "tgdrive",
+              path: `${PROMOTE_SESSION_IN_DRIVE}/conversations/signs.md`,
+              name: "signs.md",
+              kind: "file",
+              revision: "1",
+              node: { id: "f-saved-signs", title: "Signs for the north pier" },
+            },
+          ],
+        };
+      }
+    }
     if (target?.domain === failingDrive && (run || operation === "graph.search")) {
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
     }
@@ -10611,6 +10728,55 @@ else if (modulesParam) {
   studyRiver(beta === null ? {} : { beta: Number(beta) });
 } else if (riverParam === "sources") sourceRiver();
 else growSearch();
+// Story 2.6: a session folder holding a kept local conversation (`t-signs`) and a saved
+// conversation from another machine's T3 (`t-remote-1`); unkept conversations (`t-dates`,
+// `t-berths`) have no node on the map.
+if (riverParam !== "none" && riverParam !== "topics") {
+  growRiver.folder("n-session-active", "2026-08-12-keeper-sessions", RIVER_IDS.sessions, {
+    properties: { "okf:directory": "files:tgdrive/e-session-active" },
+  });
+  growRiver.folder("n-session-conversations", "conversations", "n-session-active", {
+    properties: { "okf:directory": "files:tgdrive/e-session-conversations" },
+  });
+  growRiver.file(
+    "n-session-conversations",
+    "f-saved-signs",
+    "Signs for the north pier",
+    "2026-12-22",
+    {
+      tags: ["ref", "conversation"],
+      description: "Kept conversation from T3 Code on this device.",
+      properties: {
+        "okf:extra": {
+          type: "Chat Log",
+          t3_environment: "env-fixture",
+          t3_project: "harbor",
+          t3_thread: "t-signs",
+          part: 1,
+        },
+      },
+    },
+  );
+  growRiver.file(
+    "n-session-conversations",
+    "f-saved-remote",
+    "Remote deployment audit",
+    "2026-12-23",
+    {
+      tags: ["ref", "conversation"],
+      description: "Kept conversation from another machine's T3.",
+      properties: {
+        "okf:extra": {
+          type: "Chat Log",
+          t3_environment: "env-remote-peer",
+          t3_project: "harbor",
+          t3_thread: "t-remote-1",
+          part: 1,
+        },
+      },
+    },
+  );
+}
 if (versionsParam !== null) servePictures();
 // `?private=3`: Notes holds so many private pages, for its export.
 holdPrivate(
@@ -11688,6 +11854,23 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // the folder-shaped row would render as something it is not.
   sessions_detail: (payload) =>
     payload.sessionId === FOLDER_DETAIL.id ? FOLDER_DETAIL : ANSWERS.sessions_detail,
+  sessions_promote_target: (payload) => {
+    const path = String(payload.path ?? "");
+    const allowInside = payload.allowInside === true;
+    const matches =
+      path === PROMOTE_SESSION_IN_DRIVE ||
+      (allowInside && path.startsWith(`${PROMOTE_SESSION_IN_DRIVE}/`));
+    if (matches) {
+      return {
+        rootId: "p1",
+        sessionId: PROMOTE_SESSION,
+        title: "2026-08-12-keeper-sessions",
+        sessionPath: "active/2026-08-12-keeper-sessions",
+        unavailable: null,
+      };
+    }
+    return null;
+  },
   sessions_promote_panel: (payload) =>
     promotePanel(promoteFixture(payload), payload.intent as PanelIntentVm | undefined),
   sessions_promote: promoteIntoFixture,

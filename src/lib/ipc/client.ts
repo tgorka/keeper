@@ -7001,6 +7001,34 @@ export async function listenSessionsChanged(
   });
 }
 
+/** Where the promotion panel opens for a node on the map (story 2.6). */
+export interface PromoteTargetVm {
+  rootId: string | null;
+  sessionId: string | null;
+  title: string;
+  sessionPath: string;
+  unavailable: string | null;
+}
+
+/**
+ * Resolve a drive path on the map (a session folder or a saved conversation
+ * inside one) to its promotion target; returns `null` when the path is not in
+ * a session folder. Main window only.
+ */
+export async function sessionsPromoteTarget(
+  domain: string,
+  drive: string,
+  path: string,
+  allowInside = false,
+): Promise<PromoteTargetVm | null> {
+  return invoke<PromoteTargetVm | null>("sessions_promote_target", {
+    domain,
+    drive,
+    path,
+    allowInside,
+  });
+}
+
 /**
  * One session's promote panel (FR-243, FR-244, UX-DR90, UX-DR137): every row
  * of its README's `## Promote` table with its state, the workspace files no
