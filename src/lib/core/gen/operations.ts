@@ -26,8 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "6bbb43f131d71268c8cf323dbf653c291a27357edec9d9bf23c2f1f5b285cf35";
-export const CATALOGUE_DIGEST = "bdaf892ab8f086b93386567dfbb70346fd2aa07c3a5f3262dc0d438ebd293231";
+export const CATALOGUE_DIGEST = "1138f3aa486bd78307f9a9b80de729e45d711819c9cbfdd0f694a1938870b906";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2824,6 +2823,91 @@ export type GraphWatchOutput = {
   revision: string;
 };
 
+/**
+ * What a hand-in is tied to once its file is there: nodes, by id.
+ */
+export type HandIn = {
+  /**
+   * The entry the file gets.
+   */
+  entry_id: string;
+  /**
+   * The collection it is meant for.
+   */
+  place?: string | null;
+  /**
+   * The nodes it was made from.
+   */
+  sources?: Array<string>;
+};
+
+/**
+ * `files.hand_in`' answer: the proposal, the name and the place on the
+ * drive its file gets once it is approved, and whether that name is not
+ * the one asked for.
+ */
+export type HandInAnswer = {
+  at: AtAnswer;
+  drive: string;
+  flush_error?: unknown;
+  flushed: Array<unknown>;
+  /**
+   * What is tied to it after the approval, by id.
+   */
+  hand_in: HandIn;
+  name: string;
+  operations: unknown;
+  outcome: string;
+  path: string;
+  proposal_digest: unknown;
+  proposal_id: unknown;
+  proposal_revision: unknown;
+  renamed: boolean;
+  request_id: unknown;
+  round?: unknown;
+  round_error?: unknown;
+};
+
+/**
+ * `files.hand_in`' input (D-80): what a program made for the person, as one
+ * proposal. Approved in keeper, it is a new file in `inbox/review`, tied to
+ * the place it is meant for and to what it was made from.
+ */
+export type HandInInput = {
+  /**
+   * The file's bytes, base64, at most 768 KiB once decoded.
+   */
+  content: string;
+  /**
+   * The drive's name, where the domain has several and no place says which.
+   */
+  drive?: string | null;
+  /**
+   * The proposal's expiry, in milliseconds since the Unix epoch: set by
+   * keeper.
+   */
+  expires_at_ms?: number | null;
+  /**
+   * The file's name, with its extension. Where the name is taken, a
+   * numbered one is proposed, and the answer says which.
+   */
+  name: string;
+  /**
+   * Where it is meant to go: a link to a folder or another collection of
+   * the domain, `keeper://d/<domain>/node/<id>`.
+   */
+  place?: string | null;
+  /**
+   * The device's own person, who decides it: set by keeper.
+   */
+  reviewers?: Array<string>;
+  /**
+   * What it was made from: links to at most eight nodes of the domain.
+   */
+  sources?: Array<string>;
+  target: FilesDomainTarget;
+};
+
 export type HealthState = "serving" | "degraded" | "stopped";
 
 export type HealthVm = {
@@ -3062,6 +3146,11 @@ export type LedgerEntry = {
    * A gate made it a proposal under `apply`.
    */
   gated: boolean;
+  /**
+   * What a result handed in is tied to after the approval (D-80), as the
+   * files module said it: the entry its file gets, its place, its sources.
+   */
+  hand_in?: unknown;
   /**
    * When the wire made it, in ms since the epoch.
    */
@@ -5205,6 +5294,12 @@ export interface CoreOperations {
     effect: "read";
     input: GetInput;
     output: GetAnswer;
+  };
+  "files.hand_in": {
+    kind: "command";
+    effect: "write";
+    input: HandInInput;
+    output: HandInAnswer;
   };
   "files.history": {
     kind: "query";

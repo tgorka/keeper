@@ -56,7 +56,7 @@ pub use ui_vm::{
     GraphValueKind,
 };
 pub use wire_vm::{
-    WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
+    WireDecisionVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
     WireProposalVm, WireProposalsVm, WireReachVm, WireSettingsVm, WireValueVm, WireVaultVm,
 };
 

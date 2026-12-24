@@ -190,6 +190,9 @@ struct Inner {
     /// Set where this composition serves keeper's own window
     /// ([`GraphModule::editing`]).
     editor: std::sync::OnceLock<DomainKinds>,
+    /// Where the socket's proposals are recorded, when this composition ties
+    /// what was handed in ([`GraphModule::tying`]).
+    hand_ins: std::sync::OnceLock<PathBuf>,
 }
 
 /// The facade the graph's handlers are given: one method per verb, each
@@ -219,7 +222,11 @@ impl Sender {
     /// One look at the queues; `false` once the composition is gone.
     pub(crate) async fn round(&self) -> bool {
         match self.inner.upgrade() {
-            Some(inner) => GraphFacade { inner }.send_waiting().await,
+            Some(inner) => {
+                let facade = GraphFacade { inner };
+                facade.send_waiting().await;
+                facade.tie_hand_ins().await;
+            }
             None => return false,
         }
         true
@@ -303,6 +310,7 @@ impl GraphModule {
                     search,
                     texts,
                     editor: std::sync::OnceLock::new(),
+                    hand_ins: std::sync::OnceLock::new(),
                 }),
             }),
         }
@@ -315,6 +323,15 @@ impl GraphModule {
     #[must_use]
     pub fn editing(self, kinds: DomainKinds) -> Self {
         let _ = self.facade.inner.editor.set(kinds);
+        self
+    }
+
+    /// This composition with the socket's record of proposals under `data_dir`:
+    /// its [`Sender`] also ties each result an agent handed in, once its person
+    /// approved it here and its file is on the drive (D-80).
+    #[must_use]
+    pub fn tying(self, data_dir: PathBuf) -> Self {
+        let _ = self.facade.inner.hand_ins.set(data_dir);
         self
     }
 
@@ -513,7 +530,23 @@ pub(crate) enum Asked {
     Edit(api::GraphEditVm),
     /// The calendar's (D-69).
     Tie(Tie),
+    /// What an agent handed in and its person approved (D-80).
+    HandIn(keeper_files_api::hand_in::HandIn),
 }
+
+/// What one look at a hand-in the person approved came to (D-80).
+enum HandedIn {
+    /// Nothing is left to do of it.
+    Ended,
+    /// Its change is kept in the queue, by this id, and not answered yet.
+    Sent(String),
+    /// Something it needs is not here yet.
+    Waits,
+}
+
+/// How long after its week is over a hand-in that is still undecided is looked
+/// at: the decision may have been made while this device was away.
+const UNDECIDED_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The entry an edit files or takes back; a tie does neither.
 fn filing(asked: &Asked) -> Option<&str> {
@@ -870,6 +903,132 @@ impl GraphFacade {
                 Ok(_) => source.replica.sync_now(),
                 Err(error) => tracing::info!(domain = %binding.database, reason = %error.reason,
                     "graph: waiting edits not sent this round"),
+            }
+        }
+    }
+
+    /// Tie what programs handed in and the person approved here (D-80), as the
+    /// person's own edit: they saw place and sources when they approved. It waits
+    /// for the link, so that it is planned over what the server has, for the
+    /// decision and for the file, and is looked at again until one of them ends it.
+    async fn tie_hand_ins(&self) {
+        let Some(data_dir) = self.inner.hand_ins.get() else {
+            return;
+        };
+        for approved in crate::hand_in::approved(data_dir) {
+            let record = &approved.record;
+            let target = api::Target {
+                server: record.server.clone(),
+                domain: record.domain.clone(),
+            };
+            let Ok((_, source)) = self.bound(&target) else {
+                continue;
+            };
+            if source.replica.state().link != LinkState::Connected {
+                continue;
+            }
+            let noted = match self.look_at_hand_in(&target, &source, &approved).await {
+                HandedIn::Ended => crate::hand_in::note_done(data_dir, record),
+                HandedIn::Sent(request_id) => {
+                    crate::hand_in::note_sent(data_dir, record, &request_id)
+                }
+                HandedIn::Waits => Ok(()),
+            };
+            if let Err(error) = noted {
+                tracing::warn!(%error, "what became of a result handed in was not noted");
+            }
+        }
+    }
+
+    /// One look at the hand-in `approved`, and its tie where it can be made now.
+    async fn look_at_hand_in(
+        &self,
+        target: &api::Target,
+        source: &Source,
+        approved: &crate::hand_in::Approved,
+    ) -> HandedIn {
+        let record = approved.record.clone();
+        let Some(asked) = record.hand_in.clone() else {
+            return HandedIn::Ended;
+        };
+        if let Some(request_id) = &approved.sent {
+            match self.sent_hand_in(target, request_id) {
+                None => {}
+                Some(ended) => return ended,
+            }
+        }
+        let (looking, entry) = (source.clone(), asked.entry_id.clone());
+        let given_up = record
+            .expires_at_ms
+            .and_then(|at| i64::try_from(at.saturating_add(UNDECIDED_FOR_MS)).ok())
+            .is_some_and(|at| now_ms() > at);
+        let looked = tokio::task::spawn_blocking(move || {
+            let status = crate::wire_host::record_status(&looking, &record);
+            let graph = crate::ui::Graph::new(looking.replica.as_ref(), &looking.database);
+            (status, graph.is_live(&entry))
+        });
+        match looked.await {
+            Ok((Some(status), live)) if status == "approved" => match live {
+                Some(true) => {}
+                // Deleted since.
+                Some(false) => return HandedIn::Ended,
+                None => return HandedIn::Waits,
+            },
+            // The approval never reached the server, and does so no more.
+            Ok((Some(status), _)) if status != "open" || given_up => return HandedIn::Ended,
+            _ => return HandedIn::Waits,
+        }
+        let asked = Asked::HandIn(asked);
+        let once = self.edit_once(true, target, &asked, false, None);
+        match once.await {
+            Ok(Edited::Kept {
+                answer, settled, ..
+            }) => match answer.request_id {
+                // Nobody has answered yet, and it may be refused still.
+                Some(request_id) if answer.kept && !settled => HandedIn::Sent(request_id),
+                _ => HandedIn::Ended,
+            },
+            Ok(Edited::Refused {
+                sentence,
+                by_server: true,
+                overtaken: false,
+            }) => {
+                // What the server refuses for good it refuses again: the file
+                // stays in review as one without a place.
+                tracing::info!(domain = %target.domain, %sentence, "a result handed in was not tied");
+                HandedIn::Ended
+            }
+            Ok(Edited::Refused { .. }) => HandedIn::Waits,
+            Err(error) => {
+                tracing::debug!(domain = %target.domain, reason = %error.reason,
+                    "a result handed in is not tied yet");
+                HandedIn::Waits
+            }
+        }
+    }
+
+    /// What became of the change `request_id` kept for a hand-in before; `None` when
+    /// it is planned again. One that was overtaken is let go of: nobody but keeper made
+    /// it, so nobody is asked to make it again.
+    fn sent_hand_in(&self, target: &api::Target, request_id: &str) -> Option<HandedIn> {
+        let Ok(Opened { lifecycle, .. }) = self.open(target) else {
+            return Some(HandedIn::Waits);
+        };
+        let Ok(intents) = lifecycle.with_queue(|q| q.intents()) else {
+            return Some(HandedIn::Waits);
+        };
+        let state = intents
+            .into_iter()
+            .find(|intent| intent.request_id == request_id)?
+            .state;
+        match state {
+            // Its rows are on their way; it is let go of once they are here.
+            State::Accepted => Some(HandedIn::Waits),
+            State::Withdrawn => None,
+            state if !state.is_terminal() => Some(HandedIn::Waits),
+            state => {
+                let _ = lifecycle.with_queue(|q| q.acknowledge(request_id));
+                (state != State::Conflict).then_some(HandedIn::Ended)
             }
         }
     }
@@ -1739,6 +1898,7 @@ impl GraphFacade {
             let planned = match &edit {
                 Asked::Edit(edit) => crate::ui::plan(&graph, &overlay, edit, &|_| None, &mut mint),
                 Asked::Tie(tie) => crate::ui::plan_tie(&graph, &overlay, tie, &mut mint),
+                Asked::HandIn(asked) => crate::ui::plan_hand_in(&graph, &overlay, asked, &mut mint),
             };
             (planned, planning.replica.state().link)
         })
@@ -1763,6 +1923,11 @@ impl GraphFacade {
         };
         if !local && !planned.replaces.is_empty() {
             return refused(WAITING_HERE);
+        }
+        // The tie of a hand-in takes no edit of the person's along: refused, it
+        // would be gone with it, and nobody is there to be told.
+        if matches!(asked, Asked::HandIn(_)) && !planned.replaces.is_empty() {
+            return refused(crate::ui::SENDING);
         }
         if !editing {
             let (looking, ops) = (source.clone(), planned.change.ops().to_vec());

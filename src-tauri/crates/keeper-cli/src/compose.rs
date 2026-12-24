@@ -305,8 +305,8 @@ mod tests {
 
     /// AC1: through the dispatcher, `app.modules` lists `app`, `link`,
     /// `graph`, `accounts`, `jobs` and `files` ready; the catalogue holds the
-    /// 1 `link`, 6 `app`, 33 `graph`, 1 `accounts`, 4 `jobs` and 20 `files`
-    /// operations (65) with every field; the eight `decide` operations are `decide`; the snapshot carries
+    /// 1 `link`, 6 `app`, 33 `graph`, 1 `accounts`, 4 `jobs` and 21 `files`
+    /// operations (66) with every field; the eight `decide` operations are `decide`; the snapshot carries
     /// the epic's wire rules.
     #[test]
     fn the_dispatcher_answers_the_catalogue() {
@@ -410,19 +410,20 @@ mod tests {
                 ("jobs.submit", Effect::Write),
             ]
         );
-        // 123.7-AC2 (files): ten reads, five writes, one secret and four decisions,
+        // 123.7-AC2 (files): ten reads, six writes, one secret and four decisions,
         // each addressing a domain at `/target`. `files.put`, `files.move`
         // and `files.delete` are proposed through `files.propose` (`Itself`,
         // addressed to the device's person for a week); a wire caller may
         // not name `files.get`'s copy, nor a device path or a proposal's
-        // reviewers and expiry.
+        // reviewers and expiry. `files.hand_in` is itself a proposal (D-80), and
+        // only `files.put` has a gate: over a file in `inbox` it is one too.
         use keeper_runtime_api::{Fixed, ProposalForm};
         type Row<'a> = (&'a str, Effect, ProposalForm, &'a [&'a str]);
         let mut files: Vec<Row<'_>> = catalogue
             .iter()
             .filter(|s| s.module() == "files")
             .map(|s| {
-                assert!(s.wire_gate.is_none(), "{}", s.id);
+                assert_eq!(s.wire_gate.is_some(), s.id == "files.put", "{}", s.id);
                 (s.id, s.effect, s.proposal, s.wire_forbid)
             })
             .collect();
@@ -475,6 +476,12 @@ mod tests {
                 ),
                 ("files.drives", Effect::Read, ProposalForm::None, none),
                 ("files.get", Effect::Read, ProposalForm::None, &["/out"][..]),
+                (
+                    "files.hand_in",
+                    Effect::Write,
+                    ProposalForm::Itself,
+                    &["/reviewers", "/expires_at_ms"]
+                ),
                 ("files.history", Effect::Read, ProposalForm::None, none),
                 ("files.ls", Effect::Read, ProposalForm::None, none),
                 (
@@ -520,18 +527,17 @@ mod tests {
                 ("files.unreviewed", Effect::Read, ProposalForm::None, none),
             ]
         );
-        let propose = catalogue
-            .iter()
-            .find(|s| s.id == "files.propose")
-            .expect("files.propose");
-        assert_eq!(
-            propose.wire_fix,
-            [
-                ("/reviewers", Fixed::DeviceActor),
-                ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
-            ]
-        );
-        assert_eq!(ids.len(), 65);
+        for id in ["files.propose", "files.hand_in"] {
+            let itself = catalogue.iter().find(|s| s.id == id).expect(id);
+            assert_eq!(
+                itself.wire_fix,
+                [
+                    ("/reviewers", Fixed::DeviceActor),
+                    ("/expires_at_ms", Fixed::ExpiresIn(604_800_000)),
+                ]
+            );
+        }
+        assert_eq!(ids.len(), 66);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

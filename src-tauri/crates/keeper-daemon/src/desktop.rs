@@ -459,7 +459,9 @@ fn bind(
         Some(search),
         Some(files.texts()),
     );
-    let graph = graph.editing(domain_kinds(data_dir));
+    let graph = graph
+        .editing(domain_kinds(data_dir))
+        .tying(data_dir.to_path_buf());
     // Its ties are the graph module's changes (D-69).
     let calendar = crate::calendar::module(shell, hq.as_ref(), &server, &sources, &graph.facade());
     // Story 123.7: the accounts module reads the view keeper-core keeps under

@@ -102,6 +102,26 @@ describe("what the inbox says", () => {
     ]);
   });
 
+  it("shows a result handed in with its place, and one approved elsewhere without (E04-REQ-18)", () => {
+    const vm = inboxVm(
+      [
+        read(MINE, [
+          item(MINE, "review", "Here.md", 3, { target: notes }),
+          item(MINE, "review", "Elsewhere.md", 2),
+          // Not even its node is there before the import has come by.
+          item(MINE, "review", "Just now.md", 1, { nodeId: null }),
+        ]),
+      ],
+      nothing,
+    );
+    const [, , , ...review] = vm.face.rows;
+    expect(review.map(({ title, detail }) => [title, detail])).toEqual([
+      ["Here", "For Notes"],
+      ["Elsewhere", "No place yet"],
+      ["Just now", "No place yet"],
+    ]);
+  });
+
   it("lists the drive that answers and names the one that was not reached", () => {
     const vm = inboxVm([read(MINE, [item(MINE, "new", "Idea.md", 1)]), lost(TEAM)], nothing);
     expect(titles(vm.face.rows)).toEqual(["New", "Idea", "In progress", "To review"]);

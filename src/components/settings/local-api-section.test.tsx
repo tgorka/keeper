@@ -9,11 +9,15 @@ import {
   WIRE_EMBEDDED_FALLBACK,
   WIRE_FILE_KIND,
   WIRE_GATED,
+  WIRE_GATED_FILE,
   WIRE_GROUPS_SENTENCE,
   WIRE_GROUPS_TITLE,
+  WIRE_HAND_IN,
+  WIRE_HAND_IN_KIND,
   WIRE_LIMITS,
   WIRE_LOCK_HELD,
   WIRE_LOCK_PENDING,
+  WIRE_NO_PLACE,
   WIRE_NO_PROPOSED_REVISION,
   WIRE_PANELS_LOCAL,
   WIRE_PROPOSALS_EMPTY,
@@ -704,6 +708,75 @@ describe("LocalApiSection", () => {
       expect(mockWireProposalDecide).toHaveBeenCalledWith("pf", "1", "approve");
     });
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows what a result handed in is tied to, and approves it as one (D-80)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    const handed = (proposalId: string, overrides: Partial<WireProposalVm>) =>
+      makeProposal({
+        module: "files",
+        proposalId,
+        operations: [
+          makeOperation({
+            kind: "create",
+            names: [
+              { id: "01ARZ3NDEKTSV4RRFFQ69G5FC1", title: "Ferry report.md" },
+              { id: "01ARZ3NDEKTSV4RRFFQ69G5FC2", title: "review" },
+            ],
+          }),
+        ],
+        counts: [{ kind: "create", count: 1 }],
+        ...overrides,
+      });
+    emit({
+      entries: [
+        handed("p-tied", {
+          handIn: {
+            place: { id: "n1", title: "Trips" },
+            sources: [
+              { id: "n2", title: "Ferry times" },
+              { id: "n3", title: "Budget" },
+            ],
+          },
+        }),
+        handed("p-gone", {
+          approvable: false,
+          handIn: { place: null, sources: [{ id: "n4", title: null }] },
+        }),
+      ],
+    });
+
+    const tied = screen.getByRole("article", { name: "File proposal p-tied" });
+    expect(within(tied).getByText(WIRE_HAND_IN_KIND)).toBeTruthy();
+    expect(within(tied).queryByText(WIRE_FILE_KIND)).toBeNull();
+    expect(within(tied).getByText(WIRE_HAND_IN)).toBeTruthy();
+    const said = (card: HTMLElement) =>
+      within(card)
+        .getAllByRole("definition")
+        .map((name) => name.textContent);
+    expect(said(tied)).toEqual(["Trips", "Ferry times", "Budget"]);
+    expect(within(tied).getByText("Meant for")).toBeTruthy();
+    expect(within(tied).getByText("Made from")).toBeTruthy();
+
+    // One without a place says so, and what it names that is gone is not approved.
+    const gone = screen.getByRole("article", { name: "File proposal p-gone" });
+    expect(within(gone).getByText(WIRE_NO_PLACE)).toBeTruthy();
+    expect(said(gone)).toEqual([`n4 (${WIRE_UNRESOLVED})`]);
+    expect(isDisabled(within(gone).getByRole("button", { name: "Approve" }))).toBe(true);
+
+    fireEvent.click(within(tied).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(mockWireProposalDecide).toHaveBeenCalledWith("p-tied", "1", "approve");
+    });
+    expect(mockWireProposalDecide).toHaveBeenCalledTimes(1);
+  });
+
+  it("says why a file put under apply was kept as a proposal (D-80)", async () => {
+    await renderEnabledAndWaitForSubscription();
+    emit({ entries: [makeProposal({ module: "files", proposalId: "pf", gated: true })] });
+    const file = screen.getByRole("article", { name: "File proposal pf" });
+    expect(within(file).getByText(WIRE_GATED_FILE)).toBeTruthy();
+    expect(within(file).queryByText(WIRE_GATED)).toBeNull();
   });
 
   it("shows a proposed delete as it was proposed, and says when the file changed since (123.7)", async () => {

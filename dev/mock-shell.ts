@@ -10119,6 +10119,38 @@ let wireProposals: WireProposalsVm = {
             ],
             counts: [{ kind: "create", count: 1 }],
           }),
+          // A result an agent handed in (D-80): the file, and what approving it ties it to.
+          wireEntry("01J0000000000000000000000A", {
+            module: "files",
+            door: "mcp",
+            operations: [
+              {
+                kind: "create",
+                names: [
+                  { id: "01J0000000000000000000000G", title: "Ferry report.md" },
+                  { id: "01J0000000000000000000000H", title: "review" },
+                ],
+                values: [
+                  {
+                    field: "name",
+                    old: null,
+                    new: JSON.stringify("Ferry report.md"),
+                    generated: false,
+                  },
+                  { field: "size", old: null, new: "4210", generated: false },
+                ],
+                changedSinceProposed: false,
+              },
+            ],
+            counts: [{ kind: "create", count: 1 }],
+            handIn: {
+              place: { id: "01J0000000000000000000000J", title: "Trips" },
+              sources: [
+                { id: "01J0000000000000000000000K", title: "Ferry times" },
+                { id: "01J0000000000000000000000M", title: "Budget 2027" },
+              ],
+            },
+          }),
           // A file delete proposed through the socket (123.7), as
           // `wire_list` renders it: the revision the proposal recorded and,
           // while the file is still at it, that revision's content; the

@@ -7115,6 +7115,238 @@
     },
     {
       "cli": {
+        "positional": [
+          "/name"
+        ],
+        "words": [
+          "files",
+          "hand-in"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.hand_in",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.hand_in`' input (D-80): what a program made for the person, as one\nproposal. Approved in keeper, it is a new file in `inbox/review`, tied to\nthe place it is meant for and to what it was made from.",
+        "properties": {
+          "content": {
+            "description": "The file's bytes, base64, at most 768 KiB once decoded.",
+            "type": "string"
+          },
+          "drive": {
+            "description": "The drive's name, where the domain has several and no place says which.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at_ms": {
+            "description": "The proposal's expiry, in milliseconds since the Unix epoch: set by\nkeeper.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The file's name, with its extension. Where the name is taken, a\nnumbered one is proposed, and the answer says which.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where it is meant to go: a link to a folder or another collection of\nthe domain, `keeper://d/<domain>/node/<id>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewers": {
+            "description": "The device's own person, who decides it: set by keeper.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "reviewer"
+          },
+          "sources": {
+            "description": "What it was made from: links to at most eight nodes of the domain.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array",
+            "x-cli-flag": "source"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "name",
+          "content"
+        ],
+        "title": "HandInInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "HandIn": {
+            "additionalProperties": false,
+            "description": "What a hand-in is tied to once its file is there: nodes, by id.",
+            "properties": {
+              "entry_id": {
+                "description": "The entry the file gets.",
+                "type": "string"
+              },
+              "place": {
+                "description": "The collection it is meant for.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sources": {
+                "description": "The nodes it was made from.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "entry_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.hand_in`' answer: the proposal, the name and the place on the\ndrive its file gets once it is approved, and whether that name is not\nthe one asked for.",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "drive": {
+            "type": "string"
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "hand_in": {
+            "$ref": "#/$defs/HandIn",
+            "description": "What is tied to it after the approval, by id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": true,
+          "outcome": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "proposal_digest": true,
+          "proposal_id": true,
+          "proposal_revision": true,
+          "renamed": {
+            "type": "boolean"
+          },
+          "request_id": true,
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome",
+          "request_id",
+          "proposal_id",
+          "proposal_revision",
+          "proposal_digest",
+          "operations",
+          "drive",
+          "path",
+          "name",
+          "renamed",
+          "hand_in"
+        ],
+        "title": "HandInAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "itself",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "hand in a finished result as one proposal: a new file in the inbox's review folder, with the place it is meant for and what it was made from",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [
+        {
+          "fixed": "device_actor",
+          "pointer": "/reviewers"
+        },
+        {
+          "fixed": {
+            "expires_in_ms": 604800000
+          },
+          "pointer": "/expires_at_ms"
+        }
+      ],
+      "wire_forbid": [
+        "/reviewers",
+        "/expires_at_ms"
+      ],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "files",
@@ -9245,7 +9477,8 @@
       "summary": "put a file in a drive, from a local file or inline: uploaded, then committed (queued while offline), or proposed",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/files.put.to_proposal.json": "e9cc5557a8fd987b2f42c7f0f22edb61764efd4355223b6854b700163efc919d"
+        "catalogue/vectors/files.put.to_proposal.json": "e9cc5557a8fd987b2f42c7f0f22edb61764efd4355223b6854b700163efc919d",
+        "catalogue/vectors/files.put.wire_gate.json": "2c2f119552910c02b846579e92dfbc242f21f4b4ac935cd4efca3f6b6c1e3576"
       },
       "wire_fix": [],
       "wire_forbid": [
@@ -9256,7 +9489,7 @@
         "/expires_at_ms",
         "/change_set"
       ],
-      "wire_gate": false,
+      "wire_gate": true,
       "wire_refuse": false
     },
     {
@@ -23021,6 +23254,9 @@
               "gated": {
                 "description": "A gate made it a proposal under `apply`.",
                 "type": "boolean"
+              },
+              "hand_in": {
+                "description": "What a result handed in is tied to after the approval (D-80), as the\nfiles module said it: the entry its file gets, its place, its sources."
               },
               "made_at_ms": {
                 "description": "When the wire made it, in ms since the epoch.",

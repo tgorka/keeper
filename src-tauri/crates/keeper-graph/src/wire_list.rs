@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
-    WireDecisionVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
+    WireDecisionVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
     WireProposalVm, WireProposalsVm, WireValueVm,
 };
 use keeper_ports::Source;
@@ -220,6 +220,7 @@ pub fn wire_proposals_from(
                 operations,
                 counts,
                 digest,
+                hand_in: None,
                 approvable,
             }
         } else {
@@ -250,6 +251,7 @@ fn unread(module: &str, entry: WireProposalRecord) -> WireProposalVm {
         operations: Vec::new(),
         counts: Vec::new(),
         digest: String::new(),
+        hand_in: None,
         approvable: false,
     }
 }
@@ -272,6 +274,25 @@ fn entry_name(source: &Source, id: &str) -> Option<String> {
         .get("name")
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// An active node as a hand-in names it, titled as the replica knows it.
+fn node_name(source: &Source, id: &str) -> WireNameVm {
+    let rows = source.replica.query(
+        "SELECT title FROM kg_nodes WHERE graph = ?1 AND id = ?2 AND lifecycle = 'active'",
+        &[
+            Value::String(source.database.clone()),
+            Value::String(id.to_owned()),
+        ],
+    );
+    let title = |rows: Vec<Map<String, Value>>| {
+        let title = rows.first()?.get("title")?.as_str()?;
+        Some(title.to_owned())
+    };
+    WireNameVm {
+        id: id.to_owned(),
+        title: rows.ok().and_then(title),
+    }
 }
 
 /// One entry's row as the replica knows it.
@@ -473,6 +494,23 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
         increment_count(&mut counts, &rendered.kind);
         operations.push(rendered);
     }
+    let hand_in = entry.hand_in.as_ref().map(|hand_in| WireHandInVm {
+        place: hand_in.place.as_deref().map(|id| node_name(source, id)),
+        sources: hand_in
+            .sources
+            .iter()
+            .map(|id| node_name(source, id))
+            .collect(),
+    });
+    // What the person approves is what is rendered (DR-12): a tie to something
+    // that has no name here any more is not theirs to approve.
+    complete &= hand_in.as_ref().is_none_or(|hand_in| {
+        hand_in
+            .place
+            .iter()
+            .chain(&hand_in.sources)
+            .all(|name| name.title.is_some())
+    });
     let digest = row
         .get("digest")
         .and_then(Value::as_str)
@@ -494,6 +532,7 @@ fn file_vm(entry: WireProposalRecord, source: &Source, now_ms: u64) -> WirePropo
         operations,
         counts,
         digest,
+        hand_in,
     }
 }
 
@@ -552,14 +591,20 @@ pub fn decide_input(entry: &WireProposalVm, approve: bool) -> Result<Value, &'st
 }
 
 /// keeper-hq's answer to a file decision (`files.decide` through keeper's
-/// own dispatcher), as the list shows it: `accepted` is done; a decision
+/// own dispatcher), as the list shows it: `accepted` is done, and so is the
+/// `proposed` a recorded rejection answers; a decision
 /// keeper-hq rejected (`proposal_stale`, …) or a refusal is refused; one
 /// sent with no receipt yet may still land; anything else never reached
 /// keeper-hq.
 #[must_use]
 pub fn file_decision_vm(answer: &Reply) -> WireDecisionVm {
     let (ok, sentence) = match answer {
-        Ok(document) if document.get("outcome").and_then(Value::as_str) == Some("accepted") => {
+        Ok(document)
+            if matches!(
+                document.get("outcome").and_then(Value::as_str),
+                Some("accepted" | "proposed")
+            ) =>
+        {
             (true, None)
         }
         Err(error) if error.reason == "unanswered" => (true, Some(DECISION_PENDING)),

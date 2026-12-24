@@ -1049,6 +1049,59 @@ async fn a_proposal_is_decided_through_its_modules_decide() {
     drop(headless.stop().await);
 }
 
+/// D-80: what a result handed in is tied to is in the ledger's answer, so Settings can
+/// show it; and the person's approval of it is noted before the decision goes, so that a
+/// stop of keeper after it loses nothing. A rejection, and a file nobody handed in, leave
+/// no note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_of_a_hand_in_is_noted_before_it_is_sent() {
+    let (dir, headless) = start(&[]);
+    let record = |id: &str, more: Value| {
+        let mut record = json!({"proposal_id": id, "revision": "1", "digest": "d",
+                                "server": SERVER, "domain": DOMAIN, "at_ms": 1,
+                                "expires_at_ms": null, "door": "mcp", "bytes": 10, "gated": false,
+                                "module": "files"});
+        let all = record.as_object_mut().unwrap();
+        all.extend(more.as_object().cloned().unwrap());
+        record.to_string()
+    };
+    let handed = json!({"entry_id": "e1", "place": "n1", "sources": ["n2", "n3"]});
+    let lines = [
+        record("plain", json!({})),
+        record("kept", json!({"hand_in": handed})),
+        record("refused", json!({"hand_in": handed})),
+    ];
+    let path = keeper_graph::wire_host::record_path(dir.path());
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    let local = headless.local();
+    let ledger = local.call("wire.proposals", json!({})).await.unwrap();
+    assert_eq!(ledger["entries"][1]["hand_in"], handed, "{ledger}");
+    assert_eq!(ledger["entries"][0].get("hand_in"), None);
+
+    for (id, approve) in [("plain", true), ("refused", false), ("kept", true)] {
+        // No `Hq` here: the decision itself reaches no server.
+        let decided = local
+            .call(
+                "wire.proposal_decide",
+                json!({"proposal_id": id, "revision": "1", "digest": "d", "approve": approve}),
+            )
+            .await;
+        assert!(decided.is_err(), "{decided:?}");
+    }
+    let after = std::fs::read_to_string(&path).unwrap();
+    let noted: Vec<Value> = after
+        .lines()
+        .skip(lines.len())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let approved = json!({"hand_in": "approved", "proposal_id": "kept", "revision": "1"});
+    assert_eq!(noted, [approved]);
+    // The note is no proposal.
+    let ledger = local.call("wire.proposals", json!({})).await.unwrap();
+    assert_eq!(ledger["entries"].as_array().unwrap().len(), lines.len());
+    drop(headless.stop().await);
+}
+
 /// The keeperd matrix (E02-REQ-12, E02-REQ-21, INV-3): every `decide` and
 /// `secret` operation of the real composition, `wire.*` among them, is the
 /// bytes of an unknown id on both doors, shell attached or not; and every

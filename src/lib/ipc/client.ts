@@ -848,6 +848,7 @@ export type { WebSearchLevel } from "./gen/WebSearchLevel";
 export type { WidgetKind } from "./gen/WidgetKind";
 export type { WidgetRow } from "./gen/WidgetRow";
 export type { WireDecisionVm } from "./gen/WireDecisionVm";
+export type { WireHandInVm } from "./gen/WireHandInVm";
 export type { WireKindCountVm } from "./gen/WireKindCountVm";
 export type { WireNameVm } from "./gen/WireNameVm";
 export type { WireOperationVm } from "./gen/WireOperationVm";

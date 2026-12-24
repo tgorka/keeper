@@ -9,6 +9,8 @@ import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { logFailure } from "@/lib/failure";
 import type {
+  WireHandInVm,
+  WireNameVm,
   WireOperationVm,
   WireProposalVm,
   WireReachVm,
@@ -110,8 +112,16 @@ export const WIRE_PROPOSALS_EMPTY = "No proposal is waiting.";
 export const WIRE_UNRESOLVED = "unresolved";
 export const WIRE_GATED =
   "Sent under apply and kept as a proposal: it changes the graph's guidance or vocabulary, or names something this device does not hold.";
+/** The same of a file: only what replaces one in the inbox is kept as a proposal (D-80). */
+export const WIRE_GATED_FILE =
+  "Sent under apply and kept as a proposal: it replaces a file that waits in the inbox.";
 /** The badge of a file put through the socket and kept as a proposal (123.7). */
 export const WIRE_FILE_KIND = "file";
+/** The badge of a result a program handed in, and what approving it does (D-80). */
+export const WIRE_HAND_IN_KIND = "result";
+export const WIRE_HAND_IN =
+  "A program hands in this result. Approved, it is a new file in the inbox, under To review.";
+export const WIRE_NO_PLACE = "It names no place: you choose one when you file it.";
 /** A proposed file change whose file changed after it was proposed (123.7). */
 export const WIRE_CHANGED_SINCE_PROPOSED =
   "This file changed after it was proposed; what is shown is what was proposed, and approving it would be refused.";
@@ -236,6 +246,36 @@ function OperationItem({ operation }: { operation: WireOperationVm }) {
   );
 }
 
+function HandInNames({ label, names }: { label: string; names: ReadonlyArray<WireNameVm> }) {
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+      <dt className="text-muted-foreground">{label}</dt>
+      {names.map((name) => (
+        <dd key={name.id}>
+          <QuotedData text={name.title ?? name.id} />
+          {name.title === null ? ` (${WIRE_UNRESOLVED})` : null}
+        </dd>
+      ))}
+    </div>
+  );
+}
+
+/** What the file of a hand-in is tied to: the person approves it with the file. */
+function HandIn({ handIn }: { handIn: WireHandInVm }) {
+  return (
+    <div className="space-y-1 text-sm">
+      <p>{WIRE_HAND_IN}</p>
+      {handIn.place === null ? <p className="text-muted-foreground">{WIRE_NO_PLACE}</p> : null}
+      <dl className="space-y-1">
+        {handIn.place === null ? null : <HandInNames label="Meant for" names={[handIn.place]} />}
+        {handIn.sources.length === 0 ? null : (
+          <HandInNames label="Made from" names={handIn.sources} />
+        )}
+      </dl>
+    </div>
+  );
+}
+
 function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
   const [deciding, setDeciding] = useState<"approve" | "reject" | null>(null);
   const [decisionError, setDecisionError] = useState<string | null>(null);
@@ -279,7 +319,9 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
           {proposal.domain} — {proposal.server}
         </span>
         {isFile ? (
-          <span className="rounded bg-muted px-1.5 py-0.5 text-xs">{WIRE_FILE_KIND}</span>
+          <span className="rounded bg-muted px-1.5 py-0.5 text-xs">
+            {proposal.handIn === undefined ? WIRE_FILE_KIND : WIRE_HAND_IN_KIND}
+          </span>
         ) : null}
         <span className="text-xs text-muted-foreground">via {proposal.door}</span>
         <span className="text-xs text-muted-foreground">
@@ -292,7 +334,10 @@ function ProposalCard({ proposal }: { proposal: WireProposalVm }) {
           states the time {new Date(proposal.eventTimeMs).toLocaleString()}
         </p>
       ) : null}
-      {proposal.gated ? <p className="text-xs text-held">{WIRE_GATED}</p> : null}
+      {proposal.gated ? (
+        <p className="text-xs text-held">{isFile ? WIRE_GATED_FILE : WIRE_GATED}</p>
+      ) : null}
+      {proposal.handIn === undefined ? null : <HandIn handIn={proposal.handIn} />}
       {proposal.counts.length > 0 ? (
         <ul className="flex flex-wrap gap-2 text-xs text-muted-foreground">
           {proposal.counts.map((entry) => (

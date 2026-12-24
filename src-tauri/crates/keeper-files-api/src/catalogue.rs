@@ -11,7 +11,9 @@
 //! like `files.put`: the contract's one-operation commands, or, proposed,
 //! one `files.propose` of that operation. `files.mkdir` (owner, 2026-12-15)
 //! makes one empty folder, as the pane's New folder does; it has no proposal
-//! form, so a wire caller under `propose` is refused it.
+//! form, so a wire caller under `propose` is refused it. `files.hand_in`
+//! (D-80) is an agent's result as one proposal, whatever the write mode: a new
+//! file in `inbox/review`, the place it is meant for and what it was made from.
 //!
 //! Behind the `catalogue` feature, off by default: keeper-hq pins this crate
 //! and builds none of it (`scripts/check-catalogue-coverage.py`).
@@ -23,13 +25,14 @@
 //! `keeper-files`' tests hold to the module's answers, field for field.
 
 use keeper_runtime_api::{
-    CliHint, Effect, ErrorCode, Fixed, Kind, OpError, OperationSpec, PageSpec, ProposalForm,
-    Schema, Scope,
+    CliHint, Effect, ErrorCode, Facts, FileAt, Fixed, Gate, Kind, OpError, OperationSpec, PageSpec,
+    ProposalForm, Schema, Scope,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::hand_in::HandIn;
 use crate::{live_view, memory};
 
 /// The module's id.
@@ -46,6 +49,9 @@ pub const PUT_INLINE_MAX_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
 /// fills them for the week it stays open and graph proposals keep room. A
 /// larger file is put by the person, or from the wire under `apply`.
 pub const WIRE_PROPOSAL_INLINE_MAX_BYTES: usize = 768 * 1024;
+
+/// The most links to what it was made from one hand-in carries.
+pub const HAND_IN_SOURCES_MAX: usize = 8;
 
 /// `(server, domain)`: the one domain a caller asks about (SR-7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -344,6 +350,26 @@ answer!(
     }
 );
 
+answer!(
+    /// `files.hand_in`' answer: the proposal, the name and the place on the
+    /// drive its file gets once it is approved, and whether that name is not
+    /// the one asked for.
+    HandInAnswer {
+        outcome: String,
+        request_id: Value,
+        proposal_id: Value,
+        proposal_revision: Value,
+        proposal_digest: Value,
+        operations: Value,
+        drive: String,
+        path: String,
+        name: String,
+        renamed: bool,
+        /// What is tied to it after the approval, by id.
+        hand_in: HandIn,
+    }
+);
+
 /// `files.put`'s answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -399,6 +425,39 @@ pub struct ProposeInput {
     /// A change-set ULID grouping related changes or proposals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_set: Option<String>,
+}
+
+/// `files.hand_in`' input (D-80): what a program made for the person, as one
+/// proposal. Approved in keeper, it is a new file in `inbox/review`, tied to
+/// the place it is meant for and to what it was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandInInput {
+    pub target: DomainTarget,
+    /// The file's name, with its extension. Where the name is taken, a
+    /// numbered one is proposed, and the answer says which.
+    pub name: String,
+    /// The file's bytes, base64, at most 768 KiB once decoded.
+    pub content: String,
+    /// Where it is meant to go: a link to a folder or another collection of
+    /// the domain, `keeper://d/<domain>/node/<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// What it was made from: links to at most eight nodes of the domain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 8), extend("x-cli-flag" = "source"))]
+    pub sources: Vec<String>,
+    /// The drive's name, where the domain has several and no place says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// The device's own person, who decides it: set by keeper.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-cli-flag" = "reviewer"))]
+    pub reviewers: Vec<String>,
+    /// The proposal's expiry, in milliseconds since the Unix epoch: set by
+    /// keeper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if
@@ -718,6 +777,28 @@ pub fn put_to_proposal(input: &Value) -> Result<Value, OpError> {
     })
 }
 
+/// `files.put`'s `wire_gate` (D-80): a program that replaces a file in a
+/// drive's `inbox` proposes it in every write mode, because what waits there
+/// may be the person's own text. A file this device cannot look up counts as
+/// one there.
+#[must_use]
+pub fn put_gate(input: &Value, facts: &dyn Facts) -> Gate {
+    let text = |key: &str| input.get(key).and_then(Value::as_str);
+    let file = match (text("entry"), text("drive")) {
+        (Some(entry), _) => FileAt::Entry(entry),
+        (None, Some(drive)) => FileAt::Path {
+            drive,
+            path: text("path").unwrap_or_default(),
+        },
+        // It names no file: the put itself says so.
+        (None, None) => return Gate::Pass,
+    };
+    match facts.waits_in_inbox(file) {
+        Some(false) => Gate::Pass,
+        Some(true) | None => Gate::ProposeOnly("inbox".to_owned()),
+    }
+}
+
 /// `files.move`' proposal form: the same move, proposed through
 /// `files.propose`; the dispatcher then sets its reviewers and expiry.
 ///
@@ -862,6 +943,9 @@ pub const WIRE_PROPOSAL_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The committed vectors `put_to_proposal` is run over (CR-5).
 pub const PUT_TO_PROPOSAL_VECTORS: &str = "catalogue/vectors/files.put.to_proposal.json";
+
+/// The committed vectors `put_gate` is run over (CR-5).
+pub const PUT_WIRE_GATE_VECTORS: &str = "catalogue/vectors/files.put.wire_gate.json";
 
 /// The committed vectors `move_to_proposal` is run over (CR-5).
 pub const MOVE_TO_PROPOSAL_VECTORS: &str = "catalogue/vectors/files.move.to_proposal.json";
@@ -1109,7 +1193,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
     OperationSpec {
         proposal: ProposalForm::Via("files.propose"),
         to_proposal: Some(put_to_proposal),
-        vectors: &[PUT_TO_PROPOSAL_VECTORS],
+        wire_gate: Some(put_gate),
+        vectors: &[PUT_TO_PROPOSAL_VECTORS, PUT_WIRE_GATE_VECTORS],
         ..op(
             "files.put",
             (Kind::Command, Effect::Write),
@@ -1160,6 +1245,25 @@ pub static OPERATIONS: &[OperationSpec] = &[
                 "/expires_at_ms",
                 "/change_set",
             ],
+        )
+    },
+    OperationSpec {
+        proposal: ProposalForm::Itself,
+        wire_fix: &[
+            ("/reviewers", Fixed::DeviceActor),
+            ("/expires_at_ms", Fixed::ExpiresIn(WIRE_PROPOSAL_TTL_MS)),
+        ],
+        ..op(
+            "files.hand_in",
+            (Kind::Command, Effect::Write),
+            "hand in a finished result as one proposal: a new file in the inbox's review \
+             folder, with the place it is meant for and what it was made from",
+            (schema::<HandInInput>, schema::<HandInAnswer>),
+            CliHint {
+                words: &["files", "hand-in"],
+                positional: &["/name"],
+            },
+            &["/reviewers", "/expires_at_ms"],
         )
     },
     OperationSpec {

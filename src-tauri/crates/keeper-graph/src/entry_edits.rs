@@ -30,14 +30,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use keeper_files_api::drive_file::{in_a_zone, is_untrusted, DEFAULT_UNTRUSTED, INBOX_ZONES};
+use keeper_files_api::drive_file::{in_a_zone, is_an_inbox, is_untrusted, DEFAULT_UNTRUSTED};
+use keeper_files_api::hand_in::HandIn;
 use keeper_files_api::names::fold;
 use keeper_graph_api::{EntryText, GraphFiledVm, GraphSaidVm};
+use keeper_runtime_api::FileAt;
 use serde_json::{json, Map, Value};
 
 use super::{
-    collection_node, connectable, current, editable, quoted, text, update, Current, EdgeRow, Graph,
-    NodeRow, Overlay, CONTAINS, EXTRA, PROFILE_NODES,
+    collection_node, connectable, current, editable, find, quoted, text, update, Current, EdgeRow,
+    Graph, NodeRow, Overlay, CONTAINS, EXTRA, PROFILE_NODES, SENDING,
 };
 use crate::annotation::resource_node;
 use crate::protocol::change::{ChangeOp, NodeFields};
@@ -77,7 +79,9 @@ pub struct DocumentLink {
 }
 
 /// The relations a document's own text gives.
-pub(super) const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", "sources", SUPERSEDED_BY];
+pub(super) const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", SOURCES, SUPERSEDED_BY];
+/// The relation to what something was made from.
+const SOURCES: &str = "sources";
 
 /// What a document is read against.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -104,6 +108,8 @@ const WORDS_LEFT: &str = "Its text could not be read here, so words of it may st
 const PLACE_GONE: &str = "The place it was meant for is not there any more.";
 const NOT_HERE_YET: &str =
     "This item is not in this device's copy of the drive yet: try again in a moment.";
+const HIDDEN: &str = "It is on the drive; hidden items are not shown on the map.";
+const TOO_DEEP: &str = "This item lies too deep on the drive to place on the map.";
 /// The longest chain of folders walked: two operations each, inside
 /// [`MAX_EDIT`].
 const MAX_DEPTH: usize = 50;
@@ -213,6 +219,72 @@ impl Graph<'_> {
     /// Whether the manifest's row of entry `id` is on this device.
     pub(crate) fn has_entry(&self, id: &str) -> bool {
         matches!(self.entry(id), Ok(Some(_)))
+    }
+
+    /// Whether entry `id` is live on the drive; `None` while this device has no
+    /// row of it.
+    pub(crate) fn is_live(&self, id: &str) -> Option<bool> {
+        self.entry(id).ok()?.map(|entry| entry.live)
+    }
+
+    /// Whether `file` is a live file in its drive's inbox, by this device's rows;
+    /// `None` where they cannot be read.
+    pub(crate) fn waits_in_inbox(&self, file: FileAt<'_>) -> Option<bool> {
+        let id = match file {
+            FileAt::Entry(id) => Some(id.to_owned()),
+            FileAt::Path { drive, path } => self.file_at(drive, path).ok()?,
+        };
+        let entry = match id {
+            Some(id) => self.entry(&id).ok()?,
+            None => None,
+        };
+        let Some(mut at) = entry.filter(|entry| entry.live && !entry.dir) else {
+            return Some(false);
+        };
+        // The folder at the drive's top that it lies in, as deep as a drive goes.
+        for step in 0..=keeper_files_api::MAX_DEPTH {
+            let above = self.entry(&at.parent?).ok()??;
+            if above.parent.is_none() {
+                return Some(step > 0 && is_an_inbox(&at.name));
+            }
+            at = above;
+        }
+        None
+    }
+
+    /// The live entry at `path` in the drive named `drive`, each name by its
+    /// fold as the files module finds it.
+    fn file_at(&self, drive: &str, path: &str) -> Result<Option<String>, String> {
+        let query = |sql: &str, params: &[Value]| -> Result<Vec<(String, String)>, String> {
+            let rows = self.query(sql, params).map_err(|e| e.sentence())?;
+            let named = |row| Some((text(row, "id")?, text(row, "name").unwrap_or_default()));
+            Ok(rows.iter().filter_map(named).collect())
+        };
+        let roots = query(
+            "SELECT id, name FROM files_entries WHERE domain = ?1 AND id = parent_id \
+             AND lifecycle = 'live' ORDER BY name",
+            &[json!(self.domain)],
+        )?;
+        let root = roots
+            .iter()
+            .find(|(_, name)| name == drive)
+            .or_else(|| roots.iter().find(|(_, name)| fold(name) == fold(drive)));
+        let Some((root, _)) = root else {
+            return Ok(None);
+        };
+        let mut at = root.clone();
+        for name in path.split('/') {
+            let found = query(
+                "SELECT id, name FROM files_entries WHERE domain = ?1 AND parent_id = ?2 \
+                 AND name_fold = ?3 AND lifecycle = 'live' AND id <> ?2 ORDER BY id LIMIT 1",
+                &[json!(self.domain), json!(at), json!(fold(name))],
+            )?;
+            match found.into_iter().next() {
+                Some((id, _)) => at = id,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
     }
 
     /// Whether the entry collection `node` stands for is live in this
@@ -411,7 +483,7 @@ impl Graph<'_> {
         let mut at = Some(id.to_owned());
         while let Some(id) = at.take() {
             if out.len() >= MAX_DEPTH {
-                return Err("This item lies too deep on the drive to place on the map.".to_owned());
+                return Err(TOO_DEEP.to_owned());
             }
             let Some(entry) = self.entry(&id)? else {
                 return Err(NOT_HERE_YET.to_owned());
@@ -577,11 +649,8 @@ fn outside(path: &str) -> bool {
 
 /// Whether `path` lies in the inbox, under either of its names.
 fn in_the_inbox(path: &str) -> bool {
-    path.split_once('/').is_some_and(|(top, _)| {
-        INBOX_ZONES
-            .iter()
-            .any(|zone| zone.strip_suffix("/**") == Some(fold(top).as_str()))
-    })
+    path.split_once('/')
+        .is_some_and(|(top, _)| is_an_inbox(top))
 }
 
 fn markdown(name: &str) -> bool {
@@ -804,7 +873,7 @@ pub(super) fn add(
         .iter()
         .any(|e| e.name.starts_with('.'))
     {
-        return Err("It is on the drive; hidden items are not shown on the map.".to_owned());
+        return Err(HIDDEN.to_owned());
     }
     let summary = format!("Add {}", quoted(&entry.name));
     if let Some(node) = graph.bound(overlay, asked.entry)? {
@@ -920,6 +989,99 @@ pub(super) fn add(
         summary,
         written,
     })
+}
+
+/// The node of a result an agent handed in, once its file is on the drive, tied
+/// to the place it is meant for and to what it was made from (D-80). It says
+/// nothing of its text and takes no mark, as an upload's. What is not there any
+/// more by now is left out, and so is the place once the file left the inbox.
+/// [`UNCHANGED`] only when the map holds all of it: while an edit that waits here
+/// holds a part, it is [`SENDING`].
+pub(super) fn handed_in(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    asked: &HandIn,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<(Option<String>, Vec<ChangeOp>, String), String> {
+    let usable = |id: &str| -> Result<Option<NodeRow>, String> {
+        let node = find(graph, overlay, id).map_err(|e| e.sentence())?;
+        Ok(node.filter(|node| {
+            node.active() && node.merged_into.is_none() && !overlay.archiving(&node.id)
+        }))
+    };
+    let lineage = match graph.lineage(&asked.entry_id) {
+        // Its person moved it to where the map shows nothing: there is no node.
+        Err(sentence) if sentence == TOO_DEEP => return Err(UNCHANGED.to_owned()),
+        lineage => lineage?,
+    };
+    let here = in_the_inbox(&path_of(&lineage));
+    let place = match &asked.place {
+        Some(id) if here && graph.declares(TARGET) => {
+            usable(id)?.filter(|node| node.kind == "Collection")
+        }
+        _ => None,
+    };
+    let adding = Adding {
+        entry: &asked.entry_id,
+        text: None,
+        target: place.as_ref().map(|place| place.id.as_str()),
+        written: false,
+    };
+    let (made, mut ops, summary) = match add(graph, overlay, &adding, mint) {
+        Ok(added) => (added.node, added.ops, added.summary),
+        Err(sentence) if sentence == UNCHANGED => {
+            (None, Vec::new(), "Tie what was handed in".to_owned())
+        }
+        Err(sentence) if sentence == HIDDEN => return Err(UNCHANGED.to_owned()),
+        Err(sentence) => return Err(sentence),
+    };
+    let holds = |node: &str, to: &str, relation: &str| {
+        graph
+            .edge_between(node, to, relation)
+            .map_err(|e| e.sentence())
+    };
+    let mut waits = false;
+    let (node, lifecycle) = match &made {
+        Some(id) => (id.clone(), None),
+        None => {
+            let bound = graph.bound(overlay, &asked.entry_id)?;
+            let bound = bound.ok_or_else(|| super::NO_NODE.to_owned())?;
+            waits |= bound.pending;
+            if let (Some(place), true) = (&place, ops.is_empty()) {
+                waits |= !holds(&bound.id, &place.id, TARGET)?;
+            }
+            let now = current(graph, overlay, &bound.id)?;
+            (bound.id, Some(now.lifecycle_revision))
+        }
+    };
+    let waiting = overlay.created_edges();
+    for source in &asked.sources {
+        let Some(source) = usable(source)?.filter(|source| source.id != node) else {
+            continue;
+        };
+        let same =
+            |edge: &EdgeRow| edge.from == node && edge.to == source.id && edge.relation == SOURCES;
+        if holds(&node, &source.id, SOURCES)? {
+            continue;
+        }
+        if waiting.iter().any(same) {
+            waits = true;
+            continue;
+        }
+        ops.push(ChangeOp::CreateEdge {
+            id: mint(),
+            from_id: node.clone(),
+            to_id: source.id.clone(),
+            edge_type: SOURCES.to_owned(),
+            properties: Map::new(),
+            from_lifecycle_revision: lifecycle.clone(),
+            to_lifecycle_revision: Some(current(graph, overlay, &source.id)?.lifecycle_revision),
+        });
+    }
+    if ops.is_empty() {
+        return Err(if waits { SENDING } else { UNCHANGED }.to_owned());
+    }
+    Ok((made, ops, summary))
 }
 
 /// `node_id` held by the collection of the folder its entry lies in now, and
