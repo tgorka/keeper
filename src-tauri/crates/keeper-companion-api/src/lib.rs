@@ -89,6 +89,12 @@ pub const ASK_FIRST: &str = "ask_first";
 pub const SERVER_REFUSED: &str = "companion_refused";
 /// The reason of a conversation the companion server does not hold.
 pub const UNKNOWN_THREAD: &str = "unknown_thread";
+/// The reason when the local companion server has not paired with the linked
+/// environment holding a conversation (CV/AD-5, C2-REQ-08).
+pub const LINK_NOT_PAIRED: &str = "link_not_paired";
+/// The reason when a linked environment's machine did not answer (asleep or
+/// offline; CV/AD-5, C2-REQ-08).
+pub const PEER_UNREACHABLE: &str = "peer_unreachable";
 
 /// The person's device switch (CO/AD-2): no file and no home document sets
 /// it, and while it is off keeper reads nothing of the companion's.
@@ -830,6 +836,12 @@ pub struct WindowInput {
     #[serde(default)]
     #[ts(optional)]
     pub thread_id: Option<String>,
+    /// The environment holding `threadId`, when it is not this device's own
+    /// companion server (CV/AD-5): opened on the same loopback origin at
+    /// `/linked/<via>/<environment>/<thread>?connect=true`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub environment_id: Option<String>,
     /// Draft text filled in and never sent; without `threadId`, empty opens a
     /// new conversation with no text.
     #[serde(default)]

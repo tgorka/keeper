@@ -86,15 +86,29 @@ mod tests {
         for (to, verdict) in [
             ("http://127.0.0.1:3773/", Verdict::Stay),
             ("http://127.0.0.1:3773/thread/t1?x=1#y", Verdict::Stay),
+            (
+                "http://127.0.0.1:3773/linked/env-local/env-remote/t1?connect=true",
+                Verdict::Stay,
+            ),
+            (
+                "http://127.0.0.1:3773/linked/env-local/env-remote/t1?connect=true&prompt=hello",
+                Verdict::Stay,
+            ),
+            ("http://127.0.0.1:3773/env-remote/t1", Verdict::Stay),
             ("http://127.0.0.1:3773/pair#token=abc", Verdict::Stay),
             ("about:blank", Verdict::Stay),
             ("about:srcdoc", Verdict::Stay),
             ("blob:http://127.0.0.1:3773/0b3c", Verdict::Stay),
             ("blob:http://example.com/0b3c", Verdict::Refuse),
             ("http://127.0.0.1:3774/", Verdict::Leaves),
+            (
+                "http://192.168.1.5:3773/linked/env-local/env-remote/t1?connect=true",
+                Verdict::Leaves,
+            ),
             ("https://127.0.0.1:3773/", Verdict::Leaves),
             ("http://localhost:3773/", Verdict::Leaves),
             ("https://example.com/a", Verdict::Leaves),
+            ("t3code://threads/env-remote/t1", Verdict::Refuse),
             ("keeper://view/journey", Verdict::Refuse),
             ("dev.tgorka.keeper://setup", Verdict::Refuse),
             ("file:///etc/passwd", Verdict::Refuse),
@@ -124,6 +138,24 @@ mod tests {
             (Some("/thread/t1#m"), "/thread/t1", false, Way::There),
             (Some("/thread/t1"), "/thread/t1", true, Way::Anew),
             (Some("/new"), "/new?prompt=a", false, Way::Load),
+            (
+                Some("/"),
+                "/linked/env-local/env-remote/t1?connect=true",
+                false,
+                Way::Load,
+            ),
+            (
+                Some("/linked/env-local/env-remote/t1?connect=true"),
+                "/linked/env-local/env-remote/t1?connect=true",
+                false,
+                Way::There,
+            ),
+            (
+                Some("/linked/env-local/env-remote/t1?connect=true"),
+                "/linked/env-local/env-remote/t1?connect=true&prompt=hi",
+                false,
+                Way::Load,
+            ),
         ] {
             assert_eq!(
                 super::way(now.map(at).as_ref(), &at(to), broken),

@@ -6229,6 +6229,14 @@
         "additionalProperties": false,
         "description": "Where the companion window goes: a conversation, a new conversation with\n`prompt` filled in as a draft, or a conversation with `prompt` filled in as\na draft. Neither shows the window as it is, or the server's first page.",
         "properties": {
+          "environmentId": {
+            "default": null,
+            "description": "The environment holding `threadId`, when it is not this device's own\ncompanion server (CV/AD-5): opened on the same loopback origin at\n`/linked/<via>/<environment>/<thread>?connect=true`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "prompt": {
             "default": null,
             "description": "Draft text filled in and never sent; without `threadId`, empty opens a\nnew conversation with no text.",

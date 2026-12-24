@@ -9,6 +9,7 @@ import {
   FoldStripName,
 } from "@/components/layout/fold-strip";
 import { NetworksGroup } from "@/components/layout/networks-group";
+import { PinnedCompanionButton } from "@/components/layout/pinned-companion-button";
 import { SpacesGroup } from "@/components/layout/spaces-group";
 import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
@@ -449,6 +450,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
           region. The account row is always mounted while signed in; the pill
           shows only while disconnected. */}
       <div className="mt-auto flex shrink-0 flex-col">
+        {!phone && <PinnedCompanionButton collapsed={collapsed} />}
         {!phone &&
           fullscreen &&
           (collapsed ? (

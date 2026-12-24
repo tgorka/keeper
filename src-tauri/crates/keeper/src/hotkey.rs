@@ -65,6 +65,43 @@ pub fn session_refusal() -> Option<String> {
     }
 }
 
+/// The soft warning Settings shows beside the pinned-conversation shortcut:
+/// on Linux/Wayland, explains how to bind `keeper keeper://companion/pinned`
+/// in the compositor instead of a dead X11 grab.
+pub fn pinned_known_conflict(accelerator: &str) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        pinned_session_refusal()
+            .or_else(|| keeper_core::platform::desktop::linux_hotkey_conflict(accelerator))
+    } else {
+        mac_conflict(accelerator)
+    }
+}
+
+/// Why this session cannot hold the pinned-conversation OS-global shortcut,
+/// naming the Wayland compositor command.
+pub fn pinned_session_refusal() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::desktop_facts::session()
+            .pinned_global_shortcut()
+            .err()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// [`pinned_session_refusal`] as the IPC refusal a reassignment answers with.
+pub fn refuse_pinned_in_this_session() -> Result<(), keeper_core::vm::IpcError> {
+    match pinned_session_refusal() {
+        None => Ok(()),
+        Some(sentence) => Err(crate::ipc::to_ipc_error(
+            keeper_core::error::CoreError::Unsupported(sentence),
+        )),
+    }
+}
+
 /// [`session_refusal`] as the IPC refusal a reassignment answers with.
 pub fn refuse_in_this_session() -> Result<(), keeper_core::vm::IpcError> {
     match session_refusal() {
@@ -401,6 +438,81 @@ pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// The pinned-conversation global-shortcut press handler (Story 2.3, C2-REQ-07):
+/// opens the pinned companion conversation from Rust without touching the main
+/// window. Named (not an inline closure) so startup [`install_pinned`] and
+/// `pinned_hotkey_set` share one definition.
+pub(crate) fn on_pinned_shortcut_event(
+    app: &AppHandle,
+    _shortcut: &Shortcut,
+    event: ShortcutEvent,
+) {
+    if event.state == ShortcutState::Pressed {
+        crate::pinned_companion::open_from_shortcut(app.clone());
+    }
+}
+
+/// The pure register-or-nothing decision for the pinned-conversation hotkey:
+/// empty means unset (register nothing), otherwise must parse.
+pub(crate) fn pinned_shortcut(accelerator: &str) -> Option<Shortcut> {
+    if accelerator.is_empty() {
+        return None;
+    }
+    parse(accelerator)
+}
+
+/// Register the persisted pinned-conversation accelerator at startup (Story
+/// 2.3, C2-REQ-07). Reads `hotkey.pinned` (absent/empty ⇒ unset: register
+/// nothing). Skipped on Wayland via [`pinned_session_refusal`]. Best-effort.
+pub fn install_pinned(app: &AppHandle) {
+    if let Some(reason) = pinned_session_refusal() {
+        tracing::info!(%reason, "hotkey: pinned conversation shortcut not registered in this session");
+        return;
+    }
+    let data_dir = match app.state::<crate::ipc::AppState>().platform.data_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::warn!(%error, "hotkey: could not resolve data dir; pinned hotkey inactive");
+            return;
+        }
+    };
+    let accelerator = match keeper_core::registry::get_pinned_hotkey(&data_dir) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "hotkey: could not read stored pinned accelerator; pinned hotkey inactive"
+            );
+            return;
+        }
+    };
+    let Some(shortcut) = pinned_shortcut(&accelerator) else {
+        if accelerator.is_empty() {
+            tracing::debug!("hotkey: pinned hotkey unset; registering nothing");
+        } else {
+            tracing::warn!(
+                accelerator,
+                "hotkey: stored pinned accelerator is malformed; pinned hotkey inactive"
+            );
+        }
+        return;
+    };
+    match app
+        .global_shortcut()
+        .on_shortcut(shortcut, on_pinned_shortcut_event)
+    {
+        Ok(()) => {
+            tracing::info!(
+                accelerator,
+                "hotkey: registered global pinned conversation shortcut"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(%error, accelerator, "hotkey: OS refused to register pinned shortcut");
+        }
+    }
+}
+
 /// Register the persisted-or-default accelerator with the OS at startup (Story 9.4).
 ///
 /// Reads the stored accelerator (absent ⇒ [`DEFAULT_HOTKEY`]), parses it, and attaches
@@ -563,6 +675,17 @@ mod tests {
         assert!(voice_shortcut("Super+Shift+Space").is_some());
         assert!(voice_shortcut("Foo+").is_none());
         assert!(voice_shortcut("NotAKey").is_none());
+    }
+
+    #[test]
+    fn pinned_shortcut_unset_registers_nothing_and_valid_parses() {
+        assert!(
+            pinned_shortcut("").is_none(),
+            "unset (empty) must register nothing"
+        );
+        assert!(pinned_shortcut("Control+Alt+P").is_some());
+        assert!(pinned_shortcut("Foo+").is_none());
+        assert!(pinned_shortcut("NotAKey").is_none());
     }
 
     #[test]

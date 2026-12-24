@@ -12,7 +12,7 @@ import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { SourcesPort } from "@/lib/sources/port";
-import type { OpenCompanion } from "./commands/nixi";
+import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
@@ -69,6 +69,8 @@ export interface NodeOpenProps {
  */
 export interface JourneyCommandsShell {
   openCompanion?: OpenCompanion;
+  /** Read the device's pinned companion conversation, if any (Story 2.3). */
+  pinnedCompanion?: ReadPinnedCompanion;
   /** Drives the module's nodes offer for `module::action::<drive>` completion; `null` while loading. */
   moduleDrives?(module: string): readonly string[] | null;
   /** Open the module's prepared create form with optional `drive`; returns refusal text or `null`. */

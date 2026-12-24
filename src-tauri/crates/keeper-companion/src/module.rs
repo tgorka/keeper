@@ -9,8 +9,9 @@ use std::sync::Arc;
 use keeper_companion_api::{
     CompanionNoInput, KeepInput, NextInput, OrganizeInput, SaveInput, SendInput, StopInput,
     ThreadsInput, TranscriptInput, WindowInput, WindowSignInInput, ASK_FIRST, CONNECT, DISCONNECT,
-    KEEP, MODULE, NEXT, OPERATIONS, ORGANIZE, SAVE, SEND, SERVER_REFUSED, SETTINGS, STATUS, STOP,
-    THREADS, TRANSCRIPT, UNKNOWN_THREAD, WINDOW, WINDOW_SIGN_IN,
+    KEEP, LINK_NOT_PAIRED, MODULE, NEXT, OPERATIONS, ORGANIZE, PEER_UNREACHABLE, SAVE, SEND,
+    SERVER_REFUSED, SETTINGS, STATUS, STOP, THREADS, TRANSCRIPT, UNKNOWN_THREAD, WINDOW,
+    WINDOW_SIGN_IN,
 };
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
@@ -52,6 +53,16 @@ pub fn op_error(fault: Fault) -> OpError {
             ErrorCode::NotFound,
             UNKNOWN_THREAD,
             "The companion server holds no such conversation.",
+        ),
+        Fault::LinkNotPaired => OpError::new(
+            ErrorCode::Unavailable,
+            LINK_NOT_PAIRED,
+            "Your local T3 Code has not paired with that linked environment yet; pair it in T3 Code's Settings → Connections and try again.",
+        ),
+        Fault::PeerUnreachable => OpError::new(
+            ErrorCode::Unavailable,
+            PEER_UNREACHABLE,
+            "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
         ),
         Fault::Invalid { field, detail } => OpError::invalid_argument(field, detail),
     }

@@ -478,6 +478,7 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
     let bench = Bench::new(Script::connected());
     let to = |thread_id: Option<&str>, prompt: Option<&str>| WindowInput {
         thread_id: thread_id.map(str::to_owned),
+        environment_id: None,
         prompt: prompt.map(str::to_owned),
     };
     for (input, ends) in [
@@ -545,6 +546,94 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
         Err(Fault::Unavailable(CompanionReason::NotConnected))
     );
     assert_eq!(bench.fake.commands().len(), 4);
+}
+
+/// CV/AD-5, C2-REQ-06, C2-REQ-08: linked environment threads pass through
+/// `/linked/<via>/<environment>/<thread>?connect=true` on loopback, validate
+/// `environmentId`, and surface unpaired-link and asleep-machine refusals.
+#[tokio::test]
+async fn a_linked_conversation_validates_and_maps_refusals() {
+    let bench = Bench::new(Script::connected());
+    let place = window::window(
+        &bench.companion,
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("env-peer".to_owned()),
+            prompt: Some("check logs".to_owned()),
+        },
+    )
+    .await
+    .expect("linked place");
+    assert!(
+        place
+            .url
+            .ends_with("/linked/env-fake/env-peer/t-remote?connect=true&prompt=check logs"),
+        "{}",
+        place.url
+    );
+
+    // Invalid environmentId or environmentId without threadId is refused.
+    for input in [
+        WindowInput {
+            thread_id: None,
+            environment_id: Some("env-peer".to_owned()),
+            prompt: None,
+        },
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("..".to_owned()),
+            prompt: None,
+        },
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("env/slash".to_owned()),
+            prompt: None,
+        },
+    ] {
+        match window::window(&bench.companion, input).await {
+            Err(Fault::Invalid { field, .. }) => assert_eq!(field, "environmentId"),
+            other => panic!("expected invalid environmentId, got {other:?}"),
+        }
+    }
+
+    // Unpaired link and asleep machine refusals map to distinct Faults and OpErrors.
+    bench.fake.script(|script| {
+        script
+            .linked_errors
+            .insert("env-unpaired".to_owned(), CompanionError::LinkNotPaired);
+        script
+            .linked_errors
+            .insert("env-asleep".to_owned(), CompanionError::PeerUnreachable);
+    });
+    let unpaired = window::window(
+        &bench.companion,
+        WindowInput {
+            thread_id: Some("t-1".to_owned()),
+            environment_id: Some("env-unpaired".to_owned()),
+            prompt: None,
+        },
+    )
+    .await
+    .expect_err("unpaired link");
+    assert_eq!(unpaired, Fault::LinkNotPaired);
+    let err = crate::module::op_error(unpaired);
+    assert_eq!(err.reason, keeper_companion_api::LINK_NOT_PAIRED);
+    assert!(err.detail.contains("Settings"), "{}", err.detail);
+
+    let asleep = window::window(
+        &bench.companion,
+        WindowInput {
+            thread_id: Some("t-1".to_owned()),
+            environment_id: Some("env-asleep".to_owned()),
+            prompt: None,
+        },
+    )
+    .await
+    .expect_err("asleep machine");
+    assert_eq!(asleep, Fault::PeerUnreachable);
+    let err = crate::module::op_error(asleep);
+    assert_eq!(err.reason, keeper_companion_api::PEER_UNREACHABLE);
+    assert!(err.detail.contains("asleep"), "{}", err.detail);
 }
 
 /// CO/AD-8: a window is its connection's first until one was signed in, and

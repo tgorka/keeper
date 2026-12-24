@@ -880,6 +880,213 @@ async fn window_places_follow_t3_v0_1_17_link_parser_rules() {
     }
 }
 
+/// C2-REQ-06 / C2-REQ-08 / CV/AD-5 / CO/AD-2: a pinned thread on a linked
+/// environment opens at `/linked/<via>/<environment>/<thread>?connect=true` on
+/// the same loopback origin, verifies pairing via `peerLinks.names` and
+/// reachability via `peerLinks.subscribeThread`, and refuses clearly when the
+/// link is not paired or the other machine is asleep.
+#[tokio::test]
+async fn linked_window_place_builds_loopback_url_and_reports_unpaired_or_asleep() {
+    let (scene, provider) = connected().await;
+    let origin = format!("http://127.0.0.1:{}", scene.server.port);
+
+    // Same environment as local T3: opens as a direct local thread without peer checks.
+    let local = provider
+        .window_place(WindowTarget::LinkedThread {
+            environment_id: ENVIRONMENT.to_owned(),
+            id: "t-local".to_owned(),
+            prompt: Some("draft".to_owned()),
+        })
+        .await
+        .expect("local env thread");
+    assert_eq!(
+        local.url,
+        format!("{origin}/{ENVIRONMENT}/t-local?prompt=draft")
+    );
+    assert_eq!(local.origin, origin);
+
+    // Paired & awake linked environment: returns `/linked/<via>/<env>/<thread>?connect=true`
+    // (with `&prompt=` when given) on the SAME loopback origin.
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Chunk",
+                        "requestId": id,
+                        "values": [{ "kind": "snapshot" }]
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    let linked = provider
+        .window_place(WindowTarget::LinkedThread {
+            environment_id: "env-peer-1".to_owned(),
+            id: "t-remote-1".to_owned(),
+            prompt: None,
+        })
+        .await
+        .expect("linked place");
+    assert_eq!(linked.origin, origin);
+    assert_eq!(
+        linked.url,
+        format!("{origin}/linked/{ENVIRONMENT}/env-peer-1/t-remote-1?connect=true")
+    );
+
+    let linked_draft = provider
+        .window_place(WindowTarget::LinkedThread {
+            environment_id: "env-peer-1".to_owned(),
+            id: "t-remote-1".to_owned(),
+            prompt: Some("check & report".to_owned()),
+        })
+        .await
+        .expect("linked place with draft");
+    let parsed = url::Url::parse(&linked_draft.url).expect("valid url");
+    let segments: Vec<&str> = parsed.path_segments().expect("segments").collect();
+    assert_eq!(
+        segments,
+        ["linked", ENVIRONMENT, "env-peer-1", "t-remote-1"]
+    );
+    let pairs: Vec<(String, String)> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        pairs,
+        [
+            ("connect".to_owned(), "true".to_owned()),
+            ("prompt".to_owned(), "check & report".to_owned()),
+        ]
+    );
+
+    // Unpaired link: `peerLinks.names` does not list `env-unpaired`.
+    assert_eq!(
+        provider
+            .window_place(WindowTarget::LinkedThread {
+                environment_id: "env-unpaired".to_owned(),
+                id: "t-remote-1".to_owned(),
+                prompt: None,
+            })
+            .await,
+        Err(CompanionError::LinkNotPaired)
+    );
+
+    // Paired link, but peer machine is asleep / unreachable.
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Failure",
+                            "cause": {
+                                "_tag": "Fail",
+                                "error": {
+                                    "_tag": "PeerLinkThreadReadError",
+                                    "reason": "unreachable",
+                                    "label": "Peer",
+                                    "message": "Peer did not answer."
+                                }
+                            }
+                        }
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(
+        provider
+            .window_place(WindowTarget::LinkedThread {
+                environment_id: "env-peer-1".to_owned(),
+                id: "t-remote-1".to_owned(),
+                prompt: None,
+            })
+            .await,
+        Err(CompanionError::PeerUnreachable)
+    );
+
+    // Paired link whose remote token was rejected/expired maps to LinkNotPaired.
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Failure",
+                            "cause": {
+                                "_tag": "Fail",
+                                "error": {
+                                    "_tag": "PeerLinkThreadReadError",
+                                    "reason": "rejected",
+                                    "label": "Peer",
+                                    "message": "Peer refused the read."
+                                }
+                            }
+                        }
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(
+        provider
+            .window_place(WindowTarget::LinkedThread {
+                environment_id: "env-peer-1".to_owned(),
+                id: "t-remote-1".to_owned(),
+                prompt: None,
+            })
+            .await,
+        Err(CompanionError::LinkNotPaired)
+    );
+}
+
 #[tokio::test]
 async fn the_window_sign_in_and_end_work() {
     let (scene, provider) = connected().await;

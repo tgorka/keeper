@@ -269,23 +269,72 @@ describe("commandCompletions: Tab completes module, action and drive (C3-REQ-02)
   });
 });
 
-describe("openNixi: uses prompt-only companion_open and never sends (C3-REQ-04, INV-2)", () => {
-  it("passes trimmed draft as prompt-only", async () => {
+describe("openNixi: opens pinned conversation with draft or new conversation when unpinned (C3-REQ-04, C2-REQ-07, INV-2)", () => {
+  it("passes trimmed draft as prompt-only when nothing is pinned", async () => {
     const open = vi.fn().mockResolvedValue(true);
     expect(await openNixi("  check the logs  ", open)).toBeNull();
     expect(open).toHaveBeenCalledExactlyOnceWith({ prompt: "check the logs" });
   });
 
-  it("opens companion home without empty prompt when draft is empty", async () => {
+  it("opens companion home without empty prompt when draft is empty and nothing is pinned", async () => {
     const open = vi.fn().mockResolvedValue(true);
     expect(await openNixi("   ", open)).toBeNull();
     expect(open).toHaveBeenCalledExactlyOnceWith({});
   });
 
+  it("opens the pinned local conversation with draft filled in and never sent", async () => {
+    const open = vi.fn().mockResolvedValue(true);
+    const readPinned = () => ({ label: "Harbor guide", threadId: "t-berths", environmentId: null });
+    expect(await openNixi("  check the logs  ", open, readPinned)).toBeNull();
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      threadId: "t-berths",
+      prompt: "check the logs",
+    });
+  });
+
+  it("opens a pinned linked environment conversation with environmentId and draft", async () => {
+    const open = vi.fn().mockResolvedValue(true);
+    const readPinned = async () => ({
+      label: "Remote desk",
+      threadId: "t-remote",
+      environmentId: "env-peer",
+    });
+    expect(await openNixi("status?", open, readPinned)).toBeNull();
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      threadId: "t-remote",
+      environmentId: "env-peer",
+      prompt: "status?",
+    });
+
+    open.mockClear();
+    expect(await openNixi("   ", open, readPinned)).toBeNull();
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      threadId: "t-remote",
+      environmentId: "env-peer",
+    });
+  });
+
   it("returns refusal text when companion does not open or rejects", async () => {
-    expect(await openNixi("hi", vi.fn().mockResolvedValue(false))).toMatch(/could not open Nixi/i);
+    expect(await openNixi("hi", vi.fn().mockResolvedValue(false))).toMatch(/could not open/i);
+    expect(
+      await openNixi("hi", vi.fn().mockResolvedValue(false), () => ({
+        label: "Harbor guide",
+        threadId: "t-1",
+        environmentId: null,
+      })),
+    ).toContain("Harbor guide");
     expect(await openNixi("hi", vi.fn().mockRejectedValue({ message: "Companion is off." }))).toBe(
       "Companion is off.",
     );
+    expect(
+      await openNixi(
+        "hi",
+        vi.fn().mockRejectedValue({
+          message:
+            "The other machine did not answer — it may be asleep or offline. Wake it up and try again.",
+        }),
+        () => ({ label: "Remote desk", threadId: "t-remote", environmentId: "env-peer" }),
+      ),
+    ).toContain("asleep");
   });
 });

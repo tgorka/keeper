@@ -197,14 +197,28 @@ async fn native_is_answered(server: &FakeCompanionServer) {
         (Some("t1"), Some("write"), "/thread/t1?prompt=write"),
         (None, Some("write"), "/new?prompt=write"),
     ] {
-        let place = place(thread.map(str::to_owned), prompt.map(str::to_owned))
+        let place = place(thread.map(str::to_owned), None, prompt.map(str::to_owned))
             .await
             .expect("a place");
         assert!(place.url.ends_with(ends), "{}", place.url);
         assert!(place.fresh, "no window was signed in yet");
     }
     assert_eq!(server.commands(), before, "no code, no command");
-    let invalid = place(Some(" ".to_owned()), Some("write".to_owned()))
+    let linked_place = place(
+        Some("t1".to_owned()),
+        Some("env-peer".to_owned()),
+        Some("draft".to_owned()),
+    )
+    .await
+    .expect("linked place");
+    assert!(
+        linked_place
+            .url
+            .ends_with("/linked/env-fake/env-peer/t1?connect=true&prompt=draft"),
+        "{}",
+        linked_place.url
+    );
+    let invalid = place(Some(" ".to_owned()), None, Some("write".to_owned()))
         .await
         .expect_err("blank threadId");
     assert_eq!(invalid.code, "INVALID_ARGUMENT");
@@ -215,11 +229,11 @@ async fn native_is_answered(server: &FakeCompanionServer) {
     assert!(code.url.contains(WINDOW_CODE));
     assert_eq!(sign_in(false).await.ok(), Some(SignIn::AskFirst));
     assert!(matches!(sign_in(true).await, Ok(SignIn::At(_))));
-    assert!(!place(None, None).await.expect("a place").fresh);
+    assert!(!place(None, None, None).await.expect("a place").fresh);
     assert_eq!(loopback().await.as_deref(), Some("http://127.0.0.1:1"));
 
     server.script(|script| script.facts = Err(CompanionError::NotRunning));
-    let down = place(None, None).await.expect_err("not running");
+    let down = place(None, None, None).await.expect_err("not running");
     assert_eq!(down.reason, "not_running", "said, and no empty window");
     assert_eq!(loopback().await, None);
 }
@@ -262,7 +276,7 @@ async fn disconnecting_forgets_the_window(process: &Process, server: &FakeCompan
         if reason.is_none() {
             // Whatever is left on this device: a keeper started later is told
             // that its window is a first one.
-            assert!(place(None, None).await.expect("a place").fresh);
+            assert!(place(None, None, None).await.expect("a place").fresh);
         }
         let commands = server.commands();
         assert_eq!(

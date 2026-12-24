@@ -60,6 +60,9 @@ import {
   notificationPermissionState,
   notifyGetPreviewEnabled,
   notifySetPreviewEnabled,
+  pinnedHotkeyClear,
+  pinnedHotkeyGet,
+  pinnedHotkeySet,
   recordingHotkeyClear,
   recordingHotkeyGet,
   recordingHotkeySet,
@@ -77,6 +80,7 @@ import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stor
 import { useEncryptionStatus } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
+import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { DESKTOP_FACTS } from "@/lib/stores/platform";
 import { ensureRecordingSettingsHydrated } from "@/lib/stores/recording-settings";
 import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -1186,6 +1190,7 @@ export function ShortcutsSection({ open }: { open: boolean }) {
         />
       )}
       <VoiceShortcutRow open={open} />
+      <PinnedShortcutRow open={open} />
     </div>
   );
 }
@@ -1241,6 +1246,43 @@ function VoiceShortcutRow({ open }: { open: boolean }) {
         notRegistered={VOICE_HOTKEY_PERMISSION_SENTENCE}
       />
       <p className="text-muted-foreground text-xs">{VOICE_SHORTCUT_NOTE}</p>
+    </>
+  );
+}
+
+const PINNED_HOTKEY_PERMISSION_SENTENCE =
+  DESKTOP_FACTS?.shortcutNotRegistered ??
+  "The pinned conversation shortcut isn't registered with macOS right now. Another app may already own this shortcut, or keeper may need permission — check System Settings → Privacy & Security (Accessibility) and Keyboard shortcuts, then reassign it below.";
+
+/**
+ * The pinned-conversation global shortcut row in Settings → Shortcuts
+ * (Story 2.3, C2-REQ-07): copies `hotkey.voice`'s UnsetShortcutRow contract,
+ * names the pinned conversation by its own label when set, and explains on
+ * Wayland how to bind `keeper keeper://companion/pinned` in the compositor.
+ */
+function PinnedShortcutRow({ open }: { open: boolean }) {
+  const pinned = usePinnedCompanion((s) => s.pinned);
+  useEffect(() => {
+    if (open) void hydratePinnedCompanion();
+  }, [open]);
+  const label = pinned !== null ? `Open ${pinned.label}` : "Open pinned conversation";
+  const note =
+    DESKTOP_FACTS?.chord === "linux"
+      ? "Opens your pinned conversation from any app. On Wayland, bind a key in your compositor to `keeper keeper://companion/pinned` instead."
+      : "Opens your pinned conversation from any app, with keeper hidden or not. The keeper://companion/pinned link does the same.";
+  return (
+    <>
+      <UnsetShortcutRow
+        open={open}
+        label={label}
+        noun="pinned conversation"
+        settingKey="hotkey.pinned"
+        read={pinnedHotkeyGet}
+        set={pinnedHotkeySet}
+        clear={pinnedHotkeyClear}
+        notRegistered={PINNED_HOTKEY_PERMISSION_SENTENCE}
+      />
+      <p className="text-muted-foreground text-xs">{note}</p>
     </>
   );
 }

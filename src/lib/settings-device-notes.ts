@@ -50,7 +50,7 @@ export const DEVICE_ONLY_TITLE = "Kept only on this device";
 
 export const SHORTCUTS_NOTE: DeviceNote = {
   text: "Shortcuts: a shortcut is registered with this machine's window server, and two machines cannot agree on one that is free on both.",
-  keys: ["hotkey.global", "hotkey.recording", "hotkey.capture", "hotkey.voice"],
+  keys: ["hotkey.global", "hotkey.recording", "hotkey.capture", "hotkey.voice", "hotkey.pinned"],
 };
 
 export const RECORDING_FOLDER_NOTE: DeviceNote = {

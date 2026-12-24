@@ -270,6 +270,7 @@ mod journey_window;
 mod companion_ipc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companion_window;
+mod pinned_companion;
 // The messenger beside the companion (D-53): its window, a room's threads, a
 // group's people, a person's rooms and a session's links, on every target; the
 // window's own command answers that there is none where there cannot be.
@@ -620,7 +621,9 @@ pub fn run_with(mode: Mode) {
             {
                 deep_link.handle_cli_arguments(argv.iter());
             }
-            tray::show_main_window(app);
+            if !pinned_companion::has_pinned_link(argv.iter().map(String::as_str)) {
+                tray::show_main_window(app);
+            }
         })),
         Err(error) => {
             tracing::warn!(%error, "desktop: no usable session-bus address; a second launch starts a second keeper");
@@ -1021,6 +1024,13 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             hotkey::install_voice(app.handle());
 
+            // Register the optional OS-global pinned-conversation hotkey
+            // (Story 2.3, C2-REQ-07): independent binding under `hotkey.pinned`,
+            // unset by default, skipped on Wayland where compositor bindings
+            // invoke `keeper keeper://companion/pinned` instead.
+            #[cfg(desktop)]
+            hotkey::install_pinned(app.handle());
+
             // Create the voice pill hidden (Story 64.4, AD-185), on the same
             // gate the voice hotkey reads: a port that answers `unsupported`
             // never has the window (AD-27, AD-179). Prewarmed like the
@@ -1331,6 +1341,15 @@ pub fn run_with(mode: Mode) {
                 // target, `UNSUPPORTED` where keeper hosts no companion; it
                 // answers a `bool`, never an address.
                 companion_ipc::companion_open,
+                // Story 2.3: pinned companion conversation and its global shortcut.
+                pinned_companion::companion_pinned_get,
+                pinned_companion::companion_pinned_set,
+                pinned_companion::companion_pinned_link_set,
+                pinned_companion::companion_pinned_clear,
+                pinned_companion::companion_open_pinned,
+                pinned_companion::pinned_hotkey_get,
+                pinned_companion::pinned_hotkey_set,
+                pinned_companion::pinned_hotkey_clear,
                 // D-53: the messenger beside the companion.
                 addresses_ipc::rooms_at,
                 addresses_ipc::room_uris,

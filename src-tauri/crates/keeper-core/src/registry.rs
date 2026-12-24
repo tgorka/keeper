@@ -2329,6 +2329,247 @@ pub fn set_voice_hotkey(data_dir: &Path, accelerator: &str) -> Result<(), CoreEr
     set_setting(data_dir, HOTKEY_VOICE_KEY, accelerator)
 }
 
+/// The `settings` key holding the optional OS-global shortcut that opens the
+/// pinned companion conversation (Story 2.3, C2-REQ-07). Unset by default
+/// (empty string); `keeper-core` never parses accelerators.
+const HOTKEY_PINNED_KEY: &str = "hotkey.pinned";
+
+/// Read the OS-global pinned-conversation hotkey accelerator (Story 2.3).
+/// Absent ⇒ empty string (unset).
+pub fn get_pinned_hotkey(data_dir: &Path) -> Result<String, CoreError> {
+    Ok(get_setting(data_dir, HOTKEY_PINNED_KEY)?.unwrap_or_default())
+}
+
+/// Write the OS-global pinned-conversation hotkey accelerator (Story 2.3).
+pub fn set_pinned_hotkey(data_dir: &Path, accelerator: &str) -> Result<(), CoreError> {
+    set_setting(data_dir, HOTKEY_PINNED_KEY, accelerator)
+}
+
+/// The `settings` key holding this device's pinned companion conversation
+/// (Story 2.3, CV/AD-5, C2-REQ-06): JSON of [`crate::vm::PinnedConversationVm`],
+/// or empty when nothing is pinned.
+const COMPANION_PINNED_KEY: &str = "companion.pinned";
+
+/// Fallback name when a person leaves the pinned conversation's name blank.
+pub const DEFAULT_PINNED_LABEL: &str = "Pinned conversation";
+/// Most characters allowed in a pinned conversation's display name.
+const PINNED_LABEL_MAX: usize = 120;
+/// Most characters allowed in a T3 thread id.
+const PINNED_THREAD_ID_MAX: usize = 512;
+/// Most characters allowed in a T3 environment id.
+const PINNED_ENV_ID_MAX: usize = 128;
+
+fn valid_pinned_env_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= PINNED_ENV_ID_MAX
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn valid_pinned_thread_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.chars().count() <= PINNED_THREAD_ID_MAX
+        && !id.chars().any(char::is_control)
+}
+
+/// Validate and normalize a pinned conversation before storing it.
+pub fn normalize_pinned_conversation(
+    label: &str,
+    thread_id: &str,
+    environment_id: Option<&str>,
+) -> Result<crate::vm::PinnedConversationVm, CoreError> {
+    let thread_id = thread_id.trim();
+    if !valid_pinned_thread_id(thread_id) {
+        return Err(CoreError::Internal(
+            "That is not a valid conversation id.".to_owned(),
+        ));
+    }
+    let environment_id = match environment_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(env) if valid_pinned_env_id(env) => Some(env.to_owned()),
+        Some(_) => {
+            return Err(CoreError::Internal(
+                "That is not a valid environment id.".to_owned(),
+            ));
+        }
+        None => None,
+    };
+    let clean_label: String = label
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(PINNED_LABEL_MAX)
+        .collect();
+    let label = if clean_label.is_empty() {
+        DEFAULT_PINNED_LABEL.to_owned()
+    } else {
+        clean_label
+    };
+    Ok(crate::vm::PinnedConversationVm {
+        label,
+        thread_id: thread_id.to_owned(),
+        environment_id,
+    })
+}
+
+/// Percent-decode one URL path segment into UTF-8 text.
+fn decode_segment(raw: &str) -> Result<String, CoreError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(CoreError::Internal(
+                    "The thread link has an incomplete percent-escape.".to_owned(),
+                ));
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| {
+                CoreError::Internal("The thread link has an invalid percent-escape.".to_owned())
+            })?;
+            let byte = u8::from_str_radix(hex, 16).map_err(|_| {
+                CoreError::Internal("The thread link has an invalid percent-escape.".to_owned())
+            })?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| CoreError::Internal("The thread link is not valid UTF-8.".to_owned()))
+}
+
+/// Parse a T3 Code thread link pasted into Settings (Story 2.3, C2-REQ-06,
+/// CO/AD-2): extracts `(environment_id, thread_id)` and discards any host,
+/// port, origin, query or fragment so keeper always opens it on the local
+/// loopback T3 server.
+///
+/// Accepts:
+/// - `http(s)://<host>/linked/<via>/<environment>/<thread>[?...]`
+/// - `http(s)://<host>/threads/<environment>/<thread>[?...]`
+/// - `http(s)://<host>/<environment>/<thread>[?...]`
+/// - `t3code://threads/<environment>/<thread>[?...]` (and `t3code-<variant>://…`)
+/// - `t3code://linked/<via>/<environment>/<thread>[?...]`
+/// - bare paths `/linked/<via>/<environment>/<thread>`, `/threads/<environment>/<thread>`, `/<environment>/<thread>`
+pub fn parse_t3_thread_link(raw: &str) -> Result<(String, String), CoreError> {
+    let bad = || {
+        CoreError::Internal(
+            "That does not look like a T3 thread link. Copy a conversation link from T3 Code \
+             (for example http://127.0.0.1:3773/<environment>/<thread> or \
+             /linked/<via>/<environment>/<thread>)."
+                .to_owned(),
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad());
+    }
+    let segments: Vec<String> = if trimmed.starts_with('/') {
+        let path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .map(decode_segment)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let parsed = url::Url::parse(trimmed).map_err(|_| bad())?;
+        let scheme = parsed.scheme();
+        let is_http = matches!(scheme, "http" | "https");
+        let is_t3_app = scheme == "t3code"
+            || (scheme.starts_with("t3code-")
+                && scheme["t3code-".len()..]
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase()));
+        if !is_http && !is_t3_app {
+            return Err(bad());
+        }
+        let mut parts = Vec::new();
+        if is_t3_app {
+            if let Some(host) = parsed.host_str() {
+                parts.push(host.to_owned());
+            }
+        }
+        if let Some(iter) = parsed.path_segments() {
+            for seg in iter.filter(|s| !s.is_empty()) {
+                parts.push(decode_segment(seg)?);
+            }
+        }
+        parts
+    };
+
+    let reserved = [
+        "new", "pair", "linked", "threads", "api", "guest", "settings",
+    ];
+    let (env, thread) = match segments.as_slice() {
+        [first, via, env, thread] if first == "linked" => {
+            if !valid_pinned_env_id(via) {
+                return Err(bad());
+            }
+            (env.as_str(), thread.as_str())
+        }
+        [first, env, thread] if first == "threads" => (env.as_str(), thread.as_str()),
+        [env, thread] if !reserved.contains(&env.as_str()) => (env.as_str(), thread.as_str()),
+        _ => return Err(bad()),
+    };
+    if !valid_pinned_env_id(env) || !valid_pinned_thread_id(thread) {
+        return Err(bad());
+    }
+    Ok((env.to_owned(), thread.to_owned()))
+}
+
+/// Read the device's pinned companion conversation (`companion.pinned`).
+/// Absent, empty or corrupt JSON reads as `None`.
+pub fn get_pinned_conversation(
+    data_dir: &Path,
+) -> Result<Option<crate::vm::PinnedConversationVm>, CoreError> {
+    let Some(raw) = get_setting(data_dir, COMPANION_PINNED_KEY)? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: crate::vm::PinnedConversationVm = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(%error, "settings: ignoring malformed companion.pinned JSON");
+            return Ok(None);
+        }
+    };
+    normalize_pinned_conversation(
+        &parsed.label,
+        &parsed.thread_id,
+        parsed.environment_id.as_deref(),
+    )
+    .map(Some)
+    .or(Ok(None))
+}
+
+/// Write the device's pinned companion conversation (`companion.pinned`).
+pub fn set_pinned_conversation(
+    data_dir: &Path,
+    pinned: &crate::vm::PinnedConversationVm,
+) -> Result<crate::vm::PinnedConversationVm, CoreError> {
+    let normalized = normalize_pinned_conversation(
+        &pinned.label,
+        &pinned.thread_id,
+        pinned.environment_id.as_deref(),
+    )?;
+    let encoded = serde_json::to_string(&normalized).map_err(|error| {
+        CoreError::Internal(format!("could not encode pinned conversation: {error}"))
+    })?;
+    set_setting(data_dir, COMPANION_PINNED_KEY, &encoded)?;
+    Ok(normalized)
+}
+
+/// Clear the device's pinned companion conversation (`companion.pinned`).
+pub fn clear_pinned_conversation(data_dir: &Path) -> Result<(), CoreError> {
+    set_setting(data_dir, COMPANION_PINNED_KEY, "")
+}
+
 /// The `settings` key holding the id of the vault the notes surface is currently
 /// showing (Phase 5, FR-95). Every notes-flagged profile is resident at once, so
 /// this is a *selection*, not a mount point: switching vaults is a filter change
@@ -8004,6 +8245,107 @@ mod tests {
         );
         // A key config.json sets and no layer mentions still decides.
         assert_eq!(get_recording_fps(&dir).expect("fps from json"), 15);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_t3_thread_link_accepts_local_linked_and_app_links_and_drops_host() {
+        for (raw, expected_env, expected_thread) in [
+            ("http://127.0.0.1:3773/env-local/t-1", "env-local", "t-1"),
+            (
+                "https://example.invalid/threads/env-1/t-2?prompt=ignored#top",
+                "env-1",
+                "t-2",
+            ),
+            (
+                "http://127.0.0.1:3773/linked/env-via/env-peer/t-3?connect=true",
+                "env-peer",
+                "t-3",
+            ),
+            (
+                "t3code://threads/env-2/mcp%3Alaunch%3Aabc",
+                "env-2",
+                "mcp:launch:abc",
+            ),
+            (
+                "t3code-dev://linked/env-via/env-peer/t-4",
+                "env-peer",
+                "t-4",
+            ),
+            (
+                "/linked/env-via/env-peer/t-5?connect=true",
+                "env-peer",
+                "t-5",
+            ),
+            ("/env-local/t-6", "env-local", "t-6"),
+        ] {
+            let (env, thread) = parse_t3_thread_link(raw).expect(raw);
+            assert_eq!(env, expected_env, "{raw}");
+            assert_eq!(thread, expected_thread, "{raw}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "http://127.0.0.1:3773/",
+            "http://127.0.0.1:3773/new?prompt=hi",
+            "http://127.0.0.1:3773/pair#token=abc",
+            "http://127.0.0.1:3773/env-local",
+            "http://127.0.0.1:3773/../t-1",
+            "http://127.0.0.1:3773/env/..",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(
+                parse_t3_thread_link(invalid).is_err(),
+                "must reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_conversation_and_hotkey_round_trip_and_clear() {
+        let dir = temp_dir();
+        assert_eq!(get_pinned_conversation(&dir).expect("empty"), None);
+        assert_eq!(get_pinned_hotkey(&dir).expect("empty hotkey"), "");
+
+        let saved = set_pinned_conversation(
+            &dir,
+            &crate::vm::PinnedConversationVm {
+                label: "  Harbor guide  ".to_owned(),
+                thread_id: "t-42".to_owned(),
+                environment_id: Some("env-peer".to_owned()),
+            },
+        )
+        .expect("save");
+        assert_eq!(saved.label, "Harbor guide");
+        assert_eq!(saved.thread_id, "t-42");
+        assert_eq!(saved.environment_id.as_deref(), Some("env-peer"));
+        assert_eq!(get_pinned_conversation(&dir).expect("read"), Some(saved));
+
+        // Blank label falls back to the neutral default, never a hardcoded name.
+        let fallback = set_pinned_conversation(
+            &dir,
+            &crate::vm::PinnedConversationVm {
+                label: "   ".to_owned(),
+                thread_id: "t-local".to_owned(),
+                environment_id: None,
+            },
+        )
+        .expect("fallback label");
+        assert_eq!(fallback.label, DEFAULT_PINNED_LABEL);
+
+        clear_pinned_conversation(&dir).expect("clear");
+        assert_eq!(get_pinned_conversation(&dir).expect("cleared"), None);
+
+        set_pinned_hotkey(&dir, "Control+Alt+P").expect("set hotkey");
+        assert_eq!(
+            get_pinned_hotkey(&dir).expect("read hotkey"),
+            "Control+Alt+P"
+        );
+        set_pinned_hotkey(&dir, "").expect("clear hotkey");
+        assert_eq!(get_pinned_hotkey(&dir).expect("cleared hotkey"), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
