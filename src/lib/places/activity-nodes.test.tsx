@@ -28,6 +28,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesReadonlyList: vi.fn(async () => ({ entries: [] })),
   filesReadonlyRoots: vi.fn(async () => []),
   recordingStatus: vi.fn(async () => ({ state: "idle", outputPath: null })),
+  proposedTextFolders: vi.fn(async () => ({ folders: [], elsewhere: 0, unread: [] })),
   deviceFacts: vi.fn(),
   hqStatusSubscribe: vi.fn(),
   hqStatusUnsubscribe: vi.fn(async () => undefined),
