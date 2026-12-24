@@ -1,10 +1,12 @@
 /**
- * CodeMirror 6 live collaborative extension (story 6.6, C6-REQ-14):
+ * CodeMirror 6 live collaborative extension (story 6.6, C6-REQ-14, review Findings 1–3):
  * - Remote peer carets with directory names (`aria-hidden="true"` so screen readers stay quiet)
  *   and translucent selection highlights, high-contrast in both light & dark themes.
- * - Incremental UTF-16 splice reporting (`from`, `to`, `insert`) matching Yjs `OffsetKind::Utf16`.
- * - IME / dead-key composition guard (`view.composing`): defers incoming remote text patches until
- *   `compositionend` so IME, dead keys, and Polish diacritics are never broken mid-composition.
+ * - Reports exact CodeMirror `ChangeSet`s into `CollabDocState` (no stale raw offsets).
+ * - Applies incoming mapped remote `ChangeSet`s directly with `remoteApplyAnnotation`.
+ * - IME / dead-key composition guard (`view.composing`): defers incoming remote `ChangeSet`s
+ *   until `compositionend`, then OT-maps deferred remote changes against the finished composition
+ *   so BOTH the composed text AND remote edits converge cleanly without losing a single letter.
  * - Per-client Undo / Redo (`Mod-z`, `Mod-Shift-z`, `Mod-y`) delegated to Rust's `yrs::UndoManager`.
  * - Immediate flush + unfocused presence on blur.
  *
@@ -13,6 +15,7 @@
 import "./live-cursors.css";
 import {
   Annotation,
+  ChangeSet,
   type Extension,
   Prec,
   type Range,
@@ -48,17 +51,14 @@ class RemoteCaretWidget extends WidgetType {
     caret.setAttribute("aria-hidden", "true");
     caret.dataset.testid = "live-remote-caret";
     caret.dataset.actorId = this.actorId;
-    caret.style.setProperty("--live-peer-caret-light", color.caretLight);
-    caret.style.setProperty("--live-peer-caret-dark", color.caretDark);
+    caret.style.setProperty("--live-peer-caret", color.caret);
 
     const label = document.createElement("span");
     label.className = "live-cursor-label";
     label.setAttribute("aria-hidden", "true");
     label.dataset.testid = "live-remote-label";
-    label.style.setProperty("--live-peer-bg-light", color.bgLight);
-    label.style.setProperty("--live-peer-fg-light", color.fgLight);
-    label.style.setProperty("--live-peer-bg-dark", color.bgDark);
-    label.style.setProperty("--live-peer-fg-dark", color.fgDark);
+    label.style.setProperty("--live-peer-bg", color.bg);
+    label.style.setProperty("--live-peer-fg", color.fg);
     label.textContent = this.displayName;
     caret.appendChild(label);
     return caret;
@@ -86,7 +86,7 @@ function buildPeerDecorations(peers: readonly LivePeerCursor[], docLength: numbe
           attributes: {
             "data-testid": "live-remote-selection",
             "data-actor-id": peer.actorId,
-            style: `--live-peer-sel-light: ${color.selectionLight}; --live-peer-sel-dark: ${color.selectionDark};`,
+            style: `--live-peer-sel: ${color.selection};`,
           },
         }).range(from, to),
       );
@@ -130,8 +130,12 @@ const remotePeersField = StateField.define<{
 export interface LiveCodeMirrorController {
   readonly extension: Extension;
   setPeers(view: EditorView, peers: readonly LivePeerCursor[]): void;
+  /** Applies an exact mapped remote `ChangeSet`, deferring & OT-mapping if IME is composing. */
+  applyRemoteChange(view: EditorView, change: ChangeSet): void;
   /** Applies incoming remote text safely, deferring while IME composition is active. */
   applyRemoteText(view: EditorView, next: string): void;
+  /** Attaches the view to `bridge.subscribeRemoteChange` if provided; returns an unsubscribe fn. */
+  attachView(view: EditorView): () => void;
 }
 
 /**
@@ -140,23 +144,16 @@ export interface LiveCodeMirrorController {
 export function createLiveCodeMirrorController(
   getBridge: () => LiveEditorBridge | null,
 ): LiveCodeMirrorController {
+  let deferredRemoteChange: ChangeSet | null = null;
   let deferredRemoteText: string | null = null;
-  let pendingCompositionSplices: LiveSplice[] = [];
+  let pendingCompositionChange: ChangeSet | null = null;
 
-  const applyRemoteText = (view: EditorView, next: string): void => {
-    if (view.state.doc.toString() === next) {
-      deferredRemoteText = null;
+  const dispatchRemoteChange = (view: EditorView, change: ChangeSet): void => {
+    if (change.empty) return;
+    if (change.length !== view.state.doc.length) {
+      // Defensive guard: only dispatch when length matches the current view doc.
       return;
     }
-    if (view.composing) {
-      // Never break an in-flight IME or dead-key composition; apply as soon as it ends.
-      deferredRemoteText = next;
-      return;
-    }
-    deferredRemoteText = null;
-    const prev = view.state.doc.toString();
-    const change = minimalTextChange(prev, next);
-    if (change === null) return;
     const scroller = view.scrollDOM;
     const scrollTop = scroller.scrollTop;
     const scrollLeft = scroller.scrollLeft;
@@ -166,6 +163,34 @@ export function createLiveCodeMirrorController(
     });
     scroller.scrollTop = scrollTop;
     scroller.scrollLeft = scrollLeft;
+  };
+
+  const applyRemoteChange = (view: EditorView, change: ChangeSet): void => {
+    if (change.empty) return;
+    if (view.composing) {
+      // Queue remote ChangeSets while IME/dead-key composition is active.
+      deferredRemoteChange =
+        deferredRemoteChange === null ? change : deferredRemoteChange.compose(change);
+      return;
+    }
+    deferredRemoteText = null;
+    dispatchRemoteChange(view, change);
+  };
+
+  const applyRemoteText = (view: EditorView, next: string): void => {
+    if (view.state.doc.toString() === next) {
+      deferredRemoteText = null;
+      return;
+    }
+    if (view.composing) {
+      deferredRemoteText = next;
+      return;
+    }
+    deferredRemoteText = null;
+    const prev = view.state.doc.toString();
+    const change = minimalTextChange(prev, next);
+    if (change === null) return;
+    dispatchRemoteChange(view, ChangeSet.of(change, prev.length));
   };
 
   const extension: Extension = [
@@ -209,21 +234,13 @@ export function createLiveCodeMirrorController(
       if (bridge === null) return;
       const isRemote = update.transactions.some((tr) => tr.annotation(remoteApplyAnnotation));
       if (update.docChanged && !isRemote && bridge.canWrite) {
-        const splices: LiveSplice[] = [];
-        let offsetShift = 0;
-        update.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-          const text = inserted.toString();
-          const from = fromA + offsetShift;
-          const to = toA + offsetShift;
-          splices.push({ from, to, insert: text });
-          offsetShift += text.length - (toA - fromA);
-        });
-        if (splices.length > 0) {
-          if (update.view.composing) {
-            pendingCompositionSplices.push(...splices);
-          } else {
-            bridge.onEdit(splices);
-          }
+        if (update.view.composing) {
+          pendingCompositionChange =
+            pendingCompositionChange === null
+              ? update.changes
+              : pendingCompositionChange.compose(update.changes);
+        } else {
+          bridge.onEditChange(update.changes);
         }
       }
       if (update.selectionSet || update.focusChanged) {
@@ -238,15 +255,31 @@ export function createLiveCodeMirrorController(
     EditorView.domEventHandlers({
       compositionend: (_event, view) => {
         const bridge = getBridge();
-        if (bridge?.canWrite && pendingCompositionSplices.length > 0) {
-          const batch = pendingCompositionSplices;
-          pendingCompositionSplices = [];
-          bridge.onEdit(batch);
-        }
-        if (deferredRemoteText !== null) {
-          const next = deferredRemoteText;
-          deferredRemoteText = null;
-          queueMicrotask(() => applyRemoteText(view, next));
+        const localComp = pendingCompositionChange;
+        pendingCompositionChange = null;
+        const remoteQueued = deferredRemoteChange;
+        deferredRemoteChange = null;
+        const textQueued = deferredRemoteText;
+        deferredRemoteText = null;
+
+        if (localComp !== null && remoteQueued !== null) {
+          // Exact OT convergence: CollabDocState already applied `remoteQueued` to D0;
+          // EditorView already applied `localComp` to D0.
+          const localForCollab = localComp.map(remoteQueued, true);
+          const remoteForView = remoteQueued.map(localComp, false);
+          if (bridge?.canWrite && !localForCollab.empty) {
+            bridge.onEditChange(localForCollab);
+          }
+          queueMicrotask(() => dispatchRemoteChange(view, remoteForView));
+        } else {
+          if (localComp !== null && bridge?.canWrite && !localComp.empty) {
+            bridge.onEditChange(localComp);
+          }
+          if (remoteQueued !== null) {
+            queueMicrotask(() => dispatchRemoteChange(view, remoteQueued));
+          } else if (textQueued !== null) {
+            queueMicrotask(() => applyRemoteText(view, textQueued));
+          }
         }
         return false;
       },
@@ -263,9 +296,17 @@ export function createLiveCodeMirrorController(
 
   return {
     extension,
-    setPeers: (view, peers) => {
+    setPeers(view, peers) {
       view.dispatch({ effects: setRemotePeersEffect.of(peers) });
     },
+    applyRemoteChange,
     applyRemoteText,
+    attachView(view) {
+      const bridge = getBridge();
+      if (bridge?.subscribeRemoteChange === undefined) return () => {};
+      return bridge.subscribeRemoteChange((change) => {
+        applyRemoteChange(view, change);
+      });
+    },
   };
 }

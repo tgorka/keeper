@@ -987,6 +987,10 @@ export function LeafViewer({
       draftRef.current !== baseTextRef.current
         ? { base_text: baseTextRef.current, draft_text: draftRef.current }
         : null;
+    // Snapshot the exact text the viewer holds at join start so letters typed while
+    // `files.live_join` is in flight are OT-mapped over the server's text instead of overwritten
+    // (review Finding 3).
+    const joinTypedBase = draftRef.current;
 
     void (async () => {
       let raw: RawLiveJoinAnswer;
@@ -1006,10 +1010,11 @@ export function LeafViewer({
         return;
       }
 
-      // Lazy-load the live bar & session chunks ONLY now that the server answered with a live
-      // state (live, read_only, too_large, offline, etc.).
-      const [sessionMod, barMod] = await Promise.all([
+      // Lazy-load the live bar, session & collab chunks ONLY now that the server answered with a
+      // live state (live, read_only, too_large, offline, etc.).
+      const [sessionMod, collabMod, barMod] = await Promise.all([
         import("@/components/viewers/live/live-session"),
+        import("@/components/viewers/live/collab-state"),
         cachedLiveStatusBar === null ? import("@/components/viewers/live/live-bar") : null,
       ]);
       if (cancelled) return;
@@ -1018,23 +1023,47 @@ export function LeafViewer({
         setLiveStatusBarView(() => barMod.LiveStatusBar);
       }
 
-      const attached = sessionMod.LiveFileSession.attach(client, target, textEntryId, raw, {
-        onState: (next) => {
-          if (cancelled) return;
-          setLiveState(next);
-          if (next.active) {
+      const attached = sessionMod.LiveFileSession.attach(
+        client,
+        target,
+        textEntryId,
+        raw,
+        {
+          onState: (next) => {
+            if (cancelled) return;
+            setLiveState(next);
+            if (next.active) {
+              setDiskConflict(null);
+            }
+          },
+          onRemoteChange: (change, nextText) => {
+            if (cancelled) return;
+            const prevText = draftRef.current;
+            draftRef.current = nextText;
+            setDraft(nextText);
             setDiskConflict(null);
-          }
+            // Keep passage comment line anchors aligned across remote edits (Finding 1).
+            setComments((prev) => {
+              const next = collabMod.remapPassageComments(prev, prevText, change);
+              if (next !== prev && openedEntryRef.current !== null) {
+                leafDraftsStore.getState().setComments({
+                  domain: domain.domain,
+                  entryId: openedEntryRef.current,
+                  nodeId: nodeId(),
+                  items: next,
+                });
+              }
+              return next;
+            });
+          },
         },
-        onRemoteText: (nextText) => {
-          if (cancelled) return;
-          draftRef.current = nextText;
-          setDraft(nextText);
-          setDiskConflict(null);
+        {
+          typedBaseText: joinTypedBase,
+          currentViewText: draftRef.current,
         },
-      });
+      );
       if (cancelled) {
-        void attached.session?.leave(true);
+        void attached.session?.leave(true, savedTextRef.current);
         return;
       }
       liveSessionRef.current = attached.session;
@@ -1046,6 +1075,10 @@ export function LeafViewer({
           savedTextRef.current = attached.text;
           baseTextRef.current = attached.text;
           setSavedText(attached.text);
+        } else if (raw.text !== null && raw.text !== undefined && !raw.dirty) {
+          savedTextRef.current = raw.text;
+          baseTextRef.current = raw.text;
+          setSavedText(raw.text);
         }
         overChangedRef.current = false;
         setDiskConflict(null);
@@ -1053,43 +1086,97 @@ export function LeafViewer({
       }
     })();
 
+    // Flush any 250 ms coalesced edits & preserve unsaved draft if the tab/window closes
+    // (review Finding 4).
+    const persistAndFlush = () => {
+      const s = liveSessionRef.current;
+      const localText = s !== null ? s.viewText() : draftRef.current;
+      if (s !== null) {
+        void s.flushNow();
+      }
+      if (!standalone && localText !== savedTextRef.current) {
+        leafDraftsStore.getState().setDraft({
+          domain: domain.domain,
+          entryId: textEntryId,
+          nodeId: nodeId(),
+          name: nameRef.current,
+          draft: localText,
+          baseText: savedTextRef.current,
+        });
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") persistAndFlush();
+    };
+    window.addEventListener("beforeunload", persistAndFlush);
+    window.addEventListener("pagehide", persistAndFlush);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("beforeunload", persistAndFlush);
+      window.removeEventListener("pagehide", persistAndFlush);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       const activeSession = liveSessionRef.current;
       liveSessionRef.current = null;
+      const fallbackText = draftRef.current;
+      const fallbackSaved = savedTextRef.current;
       if (activeSession !== null) {
-        void activeSession.leave(true).then((res) => {
-          if (res?.dirty && !standalone) {
+        const persistDraft = (text: string, savedBase: string) => {
+          if (!standalone && text !== savedBase) {
             leafDraftsStore.getState().setDraft({
               domain: domain.domain,
               entryId: textEntryId,
               nodeId: nodeId(),
               name: nameRef.current,
-              draft: res.text,
-              baseText: res.savedText,
+              draft: text,
+              baseText: savedBase,
             });
           }
-        });
+        };
+        void activeSession
+          .leave(true, fallbackSaved)
+          .then((res) => {
+            if (res.dirty) {
+              persistDraft(res.text, res.savedText);
+            } else if (fallbackText !== fallbackSaved && liveStateRef.current?.roleLost) {
+              // Role was removed mid-edit: keep local edits typed after role loss as a draft!
+              persistDraft(fallbackText, fallbackSaved);
+            }
+          })
+          .catch(() => {
+            // `leave()` failed: ALWAYS keep unsaved text as a draft (Finding 4).
+            persistDraft(fallbackText, fallbackSaved);
+          });
       }
     };
   }, [client, domain.server, domain.domain, textEntryId, standalone, nodeId]);
 
   const liveActive = liveState?.active === true;
-  const liveReadOnly = liveActive && liveState.role !== "editor";
+  // Readers watch live read-only; editors whose role was removed (roleLost) MAY keep editing
+  // their unsaved text as a local draft with clear notice (Finding 5).
+  const liveReadOnly = liveActive && liveState.role === "reader";
+  const liveRoleLost = liveActive && liveState.roleLost;
   const liveBridge = useMemo<LiveEditorBridge | null>(() => {
-    if (!liveActive || liveSessionRef.current === null) return null;
+    if (!liveActive || liveSessionRef.current === null || liveRoleLost) return null;
     // Re-snapshot bridge whenever `liveState` (peers/role/closed) updates.
     void liveState;
     return liveSessionRef.current.bridge();
-  }, [liveActive, liveState]);
+  }, [liveActive, liveState, liveRoleLost]);
 
   const savable =
+    shown.kind === "text" &&
+    !liveReadOnly &&
+    !liveRoleLost &&
+    shown.entry.writable &&
+    !isOversizeForEditing(shown.text);
+  const editableLocally =
     shown.kind === "text" &&
     !liveReadOnly &&
     shown.entry.writable &&
     !isOversizeForEditing(shown.text);
   const dirty =
-    savable && (liveActive ? liveState.dirty || draft !== savedText : draft !== savedText);
+    editableLocally && (liveActive ? liveState.dirty || draft !== savedText : draft !== savedText);
   dirtyRef.current = dirty;
   // A settings document is a whole TOML file; Rust says whether this one is. Saving is offered
   // while one may still be published, though nothing changed.
@@ -1115,8 +1202,17 @@ export function LeafViewer({
   useEffect(() => {
     if (!standalone || !dirty || !("__TAURI_INTERNALS__" in window)) return;
     journeyHoldClose(() => {
-      if (dirtyRef.current) setPendingNav({ kind: "close" });
-      else onClose();
+      const s = liveSessionRef.current;
+      if (s !== null) {
+        void s.flushNow().finally(() => {
+          if (dirtyRef.current) setPendingNav({ kind: "close" });
+          else onClose();
+        });
+      } else if (dirtyRef.current) {
+        setPendingNav({ kind: "close" });
+      } else {
+        onClose();
+      }
     }).catch(logLeafFailure);
     return () => {
       journeyHoldClose(null).catch(logLeafFailure);
@@ -1160,13 +1256,25 @@ export function LeafViewer({
           setSaves((n) => n + 1);
           baseTextRef.current = res.text;
           savedTextRef.current = res.text;
-          draftRef.current = res.text;
+          // Preserve any letters typed while `checkpoint()` was in flight (Finding 3)!
+          draftRef.current = res.viewText;
           overChangedRef.current = false;
           setDiskConflict(null);
           setSavedText(res.text);
-          setDraft(res.text);
+          setDraft(res.viewText);
           if (!standalone) {
-            leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+            if (res.viewText === res.text) {
+              leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+            } else {
+              leafDraftsStore.getState().setDraft({
+                domain: domain.domain,
+                entryId: shown.entryId,
+                nodeId: nodeId(),
+                name: nameRef.current,
+                draft: res.viewText,
+                baseText: res.text,
+              });
+            }
           }
           setSaveMessage(res.mergedOutside ? "Saved and merged outside changes." : "Saved.");
           if (edited !== null) await saved(edited, res.text);

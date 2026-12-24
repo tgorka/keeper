@@ -5,6 +5,7 @@
  *
  * Erased completely at build time so non-live viewers pay zero bytes.
  */
+import type { ChangeSet } from "@codemirror/state";
 
 export type LiveJoinStatus =
   | "live"
@@ -34,13 +35,13 @@ export interface LiveSplice {
 
 /** Bridge handed into `TextEditorSurface` and `MarkdownPane` when a file is live. */
 export interface LiveEditorBridge {
-  /** Whether the local user can edit (false for readers / lost role). */
+  /** Whether the local user can push live edits to the core (false for readers or lost role). */
   readonly canWrite: boolean;
-  /** Other people currently present in this file. */
+  /** Other people currently present in this file (already mapped into view coordinates). */
   readonly peers: readonly LivePeerCursor[];
-  /** Report incremental UTF-16 splices produced by local typing. */
-  onEdit(splices: readonly LiveSplice[]): void;
-  /** Report local cursor/selection in UTF-16 offsets, or `null` when unfocused. */
+  /** Report a local CodeMirror `ChangeSet` (used by `CollabDocState` OT bookkeeping). */
+  onEditChange(change: ChangeSet): void;
+  /** Report local cursor/selection in view UTF-16 offsets, or `null` when unfocused. */
   onCursor(anchor: number | null, head: number | null): void;
   /** Flush pending coalesced edits immediately (blur / close / save). */
   onBlur(): void;
@@ -48,6 +49,8 @@ export interface LiveEditorBridge {
   onUndo(): void;
   /** Redo ONLY this person's own undone edits via Rust `yrs::UndoManager`. */
   onRedo(): void;
+  /** Subscribe to incoming mapped remote `ChangeSet`s from `CollabDocState`. */
+  subscribeRemoteChange?(listener: (change: ChangeSet) => void): () => void;
 }
 
 /** Snapshot of one open live file session presented to the UI. */
@@ -64,6 +67,7 @@ export interface LiveFileState {
   readonly outboxPending: number;
   readonly peers: readonly LivePeerCursor[];
   readonly refusedCode: string | null;
+  readonly refusedPending: boolean;
   readonly message: string | null;
   readonly closed: boolean;
   readonly roleLost: boolean;

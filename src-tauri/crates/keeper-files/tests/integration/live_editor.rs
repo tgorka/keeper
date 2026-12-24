@@ -2633,3 +2633,169 @@ fn no_file_letters_in_logs_or_settings_and_catalogue_fences_agents() {
     session.source().replica.close();
     session.source().replica.join();
 }
+
+// ---------------------------------------------------------------------------
+// 10. Base-version rebasing, `files_live.resync`, and atomic refusal (Findings 1 & 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn base_version_rebasing_resync_and_atomic_refusal_over_real_sqlite_replicas() {
+    let server = LiveTestServer::start("alpha");
+    let tok_a = server.add_actor("person-a", "dev-a", "person", "owner", "Anna");
+    let tok_b = server.add_actor("person-b", "dev-b", "person", "editor", "Piotr");
+    let entry_id = "01J0000000000000000000F910";
+    server.add_file(entry_id, "Hello world");
+
+    let dir_a = TempDir::new().expect("dir a");
+    let dir_b = TempDir::new().expect("dir b");
+    let src_a = server.open_sqlite_client(&dir_a, "person-a", "dev-a", &tok_a);
+    let src_b = server.open_sqlite_client(&dir_b, "person-b", "dev-b", &tok_b);
+
+    let (join_a, sess_a) = LiveSession::join(src_a, entry_id, None, Duration::ZERO, &[]);
+    let (_, sess_b) = LiveSession::join(src_b, entry_id, None, Duration::ZERO, &[]);
+    let mut a = sess_a.expect("session a");
+    let mut b = sess_b.expect("session b");
+    let initial_v = join_a.doc_version;
+
+    // 1. Peer B prepends "Peer: " and syncs onto A's replica -> A advances past `initial_v`.
+    b.edit(
+        &[LiveTextSplice {
+            from: 0,
+            to: 0,
+            insert: "Peer: ".to_owned(),
+        }],
+        true,
+    );
+    sync_both_until(&mut a, &mut b, |sa, _| sa.text() == "Peer: Hello world");
+    assert!(a.doc_version() > initial_v);
+
+    // 2. Editor A sends an edit anchored at `initial_v` ("!" at offset 11 of "Hello world").
+    //    Core MUST rebase it onto "Peer: Hello world" -> "Peer: Hello world!" (NOT offset 11!).
+    let rebased_ans = a.edit_at(
+        Some(initial_v),
+        1,
+        &[LiveTextSplice {
+            from: 11,
+            to: 11,
+            insert: "!".to_owned(),
+        }],
+        true,
+    );
+    assert!(rebased_ans.accepted);
+    assert_eq!(rebased_ans.last_applied_edit_id, 1);
+    assert_eq!(rebased_ans.text.as_deref(), Some("Peer: Hello world!"));
+    assert_eq!(a.text(), "Peer: Hello world!");
+
+    // 3. Evict older versions via bounded history cap -> stale `base_version` triggers
+    //    `files_live.resync` carrying authoritative `(doc_version, text)` and ZERO mutations!
+    a.set_version_history_cap(2);
+    for i in 0..4u64 {
+        let len = a.text().encode_utf16().count() as u32;
+        let ans = a.edit_at(
+            Some(a.doc_version()),
+            2 + i,
+            &[LiveTextSplice {
+                from: len,
+                to: len,
+                insert: ".".to_owned(),
+            }],
+            true,
+        );
+        assert!(ans.accepted);
+    }
+    let before_resync = a.text();
+    let resync_ans = a.edit_at(
+        Some(initial_v),
+        99,
+        &[LiveTextSplice {
+            from: 0,
+            to: 0,
+            insert: "X".to_owned(),
+        }],
+        true,
+    );
+    assert!(!resync_ans.accepted);
+    assert_eq!(
+        resync_ans.refused_code.as_deref(),
+        Some("files_live.resync")
+    );
+    assert_eq!(resync_ans.text.as_deref(), Some(before_resync.as_str()));
+    assert_eq!(a.text(), before_resync);
+
+    // 4. Finding 2 — Atomic refusal:
+    //    (a) Multi-splice where splice 1 is valid and splice 2 is out-of-bounds MUST NOT apply
+    //        splice 1!
+    let before_bad = a.text();
+    let bad_ans = a.edit_at(
+        Some(a.doc_version()),
+        100,
+        &[
+            LiveTextSplice {
+                from: 0,
+                to: 0,
+                insert: "PARTIAL_".to_owned(),
+            },
+            LiveTextSplice {
+                from: 99_999,
+                to: 99_999,
+                insert: "BOOM".to_owned(),
+            },
+        ],
+        true,
+    );
+    assert!(!bad_ans.accepted);
+    assert_eq!(
+        bad_ans.refused_code.as_deref(),
+        Some("files_live.invalid_request")
+    );
+    assert_eq!(
+        a.text(),
+        before_bad,
+        "splice 1 must not be partially applied"
+    );
+
+    //    (b) Accepted edit `" good"` followed in the SAME undo batch by an oversized paste
+    //        (>512 KiB): MUST refuse with `files_live.too_large` WITHOUT rolling back `" good"`!
+    let cur_len = a.text().encode_utf16().count() as u32;
+    let good_ans = a.edit_at(
+        Some(a.doc_version()),
+        101,
+        &[LiveTextSplice {
+            from: cur_len,
+            to: cur_len,
+            insert: " good".to_owned(),
+        }],
+        true,
+    );
+    assert!(good_ans.accepted);
+    let after_good = a.text();
+    assert!(after_good.ends_with(" good"));
+
+    let huge = "x".repeat(FILES_LIVE_LIMITS.max_bytes + 128);
+    let big_ans = a.edit_at(
+        Some(a.doc_version()),
+        102,
+        &[LiveTextSplice {
+            from: 0,
+            to: 0,
+            insert: huge,
+        }],
+        true,
+    );
+    assert!(!big_ans.accepted);
+    assert_eq!(
+        big_ans.refused_code.as_deref(),
+        Some("files_live.too_large")
+    );
+    assert_eq!(big_ans.text.as_deref(), Some(after_good.as_str()));
+    assert_eq!(
+        a.text(),
+        after_good,
+        "too_large refusal must NEVER undo older letters in the same undo batch"
+    );
+
+    a.source().replica.close();
+    b.source().replica.close();
+    a.source().replica.join();
+    b.source().replica.join();
+}

@@ -1262,7 +1262,7 @@ export function RawRenderedView({
   );
 
   // Shift live UTF-16 offsets when `MarkdownPane` hides a leading YAML frontmatter block so Yjs
-  // edits and peer cursors stay aligned with the full file buffer.
+  // edits, incoming remote ChangeSets, and peer cursors stay aligned with the full file buffer.
   const markdownLive = useMemo<LiveEditorBridge | null>(() => {
     if (live === null) return null;
     const offset = hiddenBlock.length;
@@ -1274,10 +1274,17 @@ export function RawRenderedView({
         anchor: p.anchor === null || p.anchor < offset ? null : p.anchor - offset,
         head: p.head === null || p.head < offset ? null : p.head - offset,
       })),
-      onEdit: (splices) =>
-        live.onEdit(
-          splices.map((s) => ({ from: s.from + offset, to: s.to + offset, insert: s.insert })),
-        ),
+      onEditChange: (change) => {
+        const specs: Array<{ from: number; to: number; insert: string }> = [];
+        change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+          specs.push({ from: fromA + offset, to: toA + offset, insert: inserted.toString() });
+        });
+        if (specs.length > 0) {
+          // Build a ChangeSet in full-document coordinates (prefix `offset` unchanged).
+          const ctor = change.constructor as typeof import("@codemirror/state").ChangeSet;
+          live.onEditChange(ctor.of(specs, change.length + offset));
+        }
+      },
       onCursor: (anchor, head) =>
         live.onCursor(
           anchor === null ? null : anchor + offset,
@@ -1286,6 +1293,30 @@ export function RawRenderedView({
       onBlur: () => live.onBlur(),
       onUndo: () => live.onUndo(),
       onRedo: () => live.onRedo(),
+      subscribeRemoteChange:
+        live.subscribeRemoteChange === undefined
+          ? undefined
+          : (listener) =>
+              live.subscribeRemoteChange?.((fullChange) => {
+                const specs: Array<{ from: number; to: number; insert: string }> = [];
+                let touchesPrefix = false;
+                fullChange.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+                  if (fromA < offset) {
+                    touchesPrefix = true;
+                  } else {
+                    specs.push({
+                      from: fromA - offset,
+                      to: toA - offset,
+                      insert: inserted.toString(),
+                    });
+                  }
+                });
+                if (!touchesPrefix && specs.length > 0 && fullChange.length >= offset) {
+                  const ctor =
+                    fullChange.constructor as typeof import("@codemirror/state").ChangeSet;
+                  listener(ctor.of(specs, fullChange.length - offset));
+                }
+              }) ?? (() => {}),
     };
   }, [live, hiddenBlock.length]);
 

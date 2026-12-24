@@ -43,7 +43,7 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "fdebd1cae1348afed4b14e8983650b7d0a84e36199e35ee693652a3e3a15597a";
+export const CATALOGUE_DIGEST = "aa3c8544f9340e6eb710d2b49dfbfc704943b373f761127068ad153df50a9487";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -3651,6 +3651,7 @@ export type LiveCheckpointAnswer = {
   checkpointed: boolean;
   dirty: boolean;
   doc_version: number;
+  last_applied_edit_id: number;
   merged_outside: boolean;
   message?: string | null;
   no_eligible_writer: boolean;
@@ -3669,20 +3670,40 @@ export type LiveCheckpointInput = {
  * `files.live_edit` answer.
  */
 export type LiveEditAnswer = {
+  accepted: boolean;
   can_redo: boolean;
   can_undo: boolean;
   dirty: boolean;
   doc_version: number;
   flushed: boolean;
+  last_applied_edit_id: number;
   message?: string | null;
   outbox_pending: number;
   refused_code?: string | null;
+  /**
+   * Present when rebased onto a newer version, refused, or `files_live.resync`; omitted on
+   * the clean fast path (`base_version == prev_doc_version`) to avoid copying large text.
+   */
+  text?: string | null;
 };
 
 /**
  * `files.live_edit` input: apply UTF-16 splices to an open live session.
  */
 export type LiveEditInput = {
+  /**
+   * The core `doc_version` that `splices`' UTF-16 offsets refer to. When older than the
+   * core's current `doc_version`, the core rebases `splices` from that version's snapshot
+   * via `compute_three_way_splices`; if evicted, it refuses with `files_live.resync` and
+   * returns its authoritative `(doc_version, text)`.
+   */
+  base_version?: number | null;
+  /**
+   * Monotonic per-session client edit identifier echoed in `LiveEditAnswer`,
+   * `LiveUndoAnswer`, `LiveCheckpointAnswer`, and `LiveFollowEvent` so out-of-order stream
+   * and RPC delivery never duplicates or drops an in-flight edit.
+   */
+  client_edit_id?: number;
   entry_id: string;
   /**
    * When true (blur, close, save), push coalesced edits immediately without waiting for the
@@ -3707,6 +3728,7 @@ export type LiveFollowEvent = {
    * `"sync"` (text/peers/status update), `"closed"` (live session ended), or `"role_lost"`.
    */
   kind: string;
+  last_applied_edit_id: number;
   link_state: string;
   message?: string | null;
   no_eligible_writer: boolean;
@@ -3854,6 +3876,7 @@ export type LiveUndoAnswer = {
   changed: boolean;
   dirty: boolean;
   doc_version: number;
+  last_applied_edit_id: number;
   message?: string | null;
   text: string;
 };

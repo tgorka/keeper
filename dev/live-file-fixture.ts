@@ -23,6 +23,7 @@ interface MockLiveSession {
   savedText: string;
   baseRevision: string;
   docVersion: number;
+  lastAppliedEditId: number;
   undoStack: string[];
   redoStack: string[];
   peers: MockLivePeer[];
@@ -52,6 +53,7 @@ function getOrCreate(
     savedText: base,
     baseRevision: "1",
     docVersion: 1,
+    lastAppliedEditId: 0,
     undoStack: [],
     redoStack: [],
     peers: [
@@ -74,8 +76,10 @@ function getOrCreate(
 
 function broadcast(session: MockLiveSession, textChanged: boolean): void {
   const ev = {
+    kind: "sync",
+    entry_id: session.entryId,
     doc_version: session.docVersion,
-    text_changed: textChanged,
+    last_applied_edit_id: session.lastAppliedEditId,
     text: textChanged ? session.text : null,
     base_revision: session.baseRevision,
     dirty: session.text !== session.savedText,
@@ -88,8 +92,6 @@ function broadcast(session: MockLiveSession, textChanged: boolean): void {
     peers: session.peers,
     refused_code: null,
     message: null,
-    closed: false,
-    role_lost: false,
   };
   for (const fn of session.listeners) {
     fn(ev);
@@ -139,6 +141,10 @@ export function liveFileCall(operation: string, rawInput: unknown): unknown {
 
   if (operation === "files.live_edit") {
     const splices = (input.splices ?? []) as Array<{ from: number; to: number; insert: string }>;
+    const editId = Number(input.client_edit_id ?? 0);
+    if (editId > session.lastAppliedEditId) {
+      session.lastAppliedEditId = editId;
+    }
     if (splices.length > 0) {
       session.undoStack.push(session.text);
       session.redoStack = [];
@@ -153,6 +159,9 @@ export function liveFileCall(operation: string, rawInput: unknown): unknown {
     }
     return {
       doc_version: session.docVersion,
+      last_applied_edit_id: session.lastAppliedEditId,
+      accepted: true,
+      text: session.text,
       dirty: session.text !== session.savedText,
       can_undo: session.undoStack.length > 0,
       can_redo: session.redoStack.length > 0,
@@ -175,9 +184,11 @@ export function liveFileCall(operation: string, rawInput: unknown): unknown {
       changed,
       text: session.text,
       doc_version: session.docVersion,
+      last_applied_edit_id: session.lastAppliedEditId,
       dirty: session.text !== session.savedText,
       can_undo: session.undoStack.length > 0,
       can_redo: session.redoStack.length > 0,
+      message: null,
     };
   }
 
@@ -193,14 +204,16 @@ export function liveFileCall(operation: string, rawInput: unknown): unknown {
       changed,
       text: session.text,
       doc_version: session.docVersion,
+      last_applied_edit_id: session.lastAppliedEditId,
       dirty: session.text !== session.savedText,
       can_undo: session.undoStack.length > 0,
       can_redo: session.redoStack.length > 0,
+      message: null,
     };
   }
 
   if (operation === "files.live_presence") {
-    return { ok: true };
+    return { published: true };
   }
 
   if (operation === "files.live_checkpoint") {
@@ -212,6 +225,7 @@ export function liveFileCall(operation: string, rawInput: unknown): unknown {
       base_revision: session.baseRevision,
       text: session.text,
       doc_version: session.docVersion,
+      last_applied_edit_id: session.lastAppliedEditId,
       dirty: false,
       no_eligible_writer: false,
       message: null,
@@ -227,7 +241,6 @@ export function liveFileCall(operation: string, rawInput: unknown): unknown {
       text: session.text,
       saved_text: session.savedText,
       dirty: session.text !== session.savedText,
-      base_revision: session.baseRevision,
       closed: true,
       message: null,
     };

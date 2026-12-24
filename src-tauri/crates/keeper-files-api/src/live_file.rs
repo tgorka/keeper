@@ -39,9 +39,14 @@ pub const TOO_LARGE_FOR_LIVE_MESSAGE: &str =
 pub const READ_ONLY_LIVE_MESSAGE: &str =
     "Read-only — you do not have permission to edit this file. Changes from others appear live.";
 
+/// Local editor <-> core protocol refusal code when the editor's `base_version` is no longer in
+/// the core's bounded version history; carries the core's authoritative `(doc_version, text)` so
+/// the editor rebases its in-flight and unsent changes and retries without losing a letter.
+pub const RESYNC_CODE: &str = "files_live.resync";
+
 /// Plain-English message when an editor's write permission is removed while editing.
 pub const ROLE_LOST_LIVE_MESSAGE: &str =
-    "You no longer have permission to edit this file. Your latest changes could not be saved.";
+    "You no longer have permission to edit this file. You can keep editing or copying your text here — it stays as a local draft and will not sync to the drive.";
 
 /// Plain-English message when everybody who could auto-save lost their role
 /// (`files_live.no_eligible_writer`).
@@ -62,7 +67,7 @@ pub const TOO_MANY_OPEN_LIVE_MESSAGE: &str =
 
 /// Plain-English message when live edits exceed the 512 KiB text or 4 MiB CRDT limit mid-edit.
 pub const EDIT_TOO_LARGE_LIVE_MESSAGE: &str =
-    "This file reached the live co-editing size limit (512 KiB). Save and reopen it to continue.";
+    "This file reached the live co-editing size limit (512 KiB). Your latest edit stays on screen as not taken — trim the text under 512 KiB or save and reopen.";
 
 /// The contract's `syncular/limits.json`, compiled into keeper so client and
 /// server bounds cannot drift.
@@ -186,6 +191,7 @@ pub fn refusal_sentence(code: &str) -> &'static str {
             "The live-editing request clashed with an earlier one; try again."
         }
         NO_ELIGIBLE_WRITER_CODE => NO_ELIGIBLE_WRITER_MESSAGE,
+        RESYNC_CODE => "Your edits are resynchronizing with newer changes from another person.",
         _ => "Live co-editing could not complete that action.",
     }
 }
@@ -306,6 +312,17 @@ mod catalogue_types {
     pub struct LiveEditInput {
         pub target: DomainTarget,
         pub entry_id: String,
+        /// The core `doc_version` that `splices`' UTF-16 offsets refer to. When older than the
+        /// core's current `doc_version`, the core rebases `splices` from that version's snapshot
+        /// via `compute_three_way_splices`; if evicted, it refuses with `files_live.resync` and
+        /// returns its authoritative `(doc_version, text)`.
+        #[serde(default)]
+        pub base_version: Option<u64>,
+        /// Monotonic per-session client edit identifier echoed in `LiveEditAnswer`,
+        /// `LiveUndoAnswer`, `LiveCheckpointAnswer`, and `LiveFollowEvent` so out-of-order stream
+        /// and RPC delivery never duplicates or drops an in-flight edit.
+        #[serde(default)]
+        pub client_edit_id: u64,
         pub splices: Vec<LiveTextSplice>,
         /// When true (blur, close, save), push coalesced edits immediately without waiting for the
         /// 250 ms coalesce window.
@@ -318,6 +335,11 @@ mod catalogue_types {
     #[serde(deny_unknown_fields)]
     pub struct LiveEditAnswer {
         pub doc_version: u64,
+        pub last_applied_edit_id: u64,
+        pub accepted: bool,
+        /// Present when rebased onto a newer version, refused, or `files_live.resync`; omitted on
+        /// the clean fast path (`base_version == prev_doc_version`) to avoid copying large text.
+        pub text: Option<String>,
         pub dirty: bool,
         pub can_undo: bool,
         pub can_redo: bool,
@@ -342,6 +364,7 @@ mod catalogue_types {
         pub changed: bool,
         pub text: String,
         pub doc_version: u64,
+        pub last_applied_edit_id: u64,
         pub dirty: bool,
         pub can_undo: bool,
         pub can_redo: bool,
@@ -365,6 +388,7 @@ mod catalogue_types {
         pub base_revision: String,
         pub text: String,
         pub doc_version: u64,
+        pub last_applied_edit_id: u64,
         pub dirty: bool,
         pub no_eligible_writer: bool,
         pub message: Option<String>,
@@ -429,6 +453,7 @@ mod catalogue_types {
         pub kind: String,
         pub entry_id: String,
         pub doc_version: u64,
+        pub last_applied_edit_id: u64,
         /// Present when the live document's materialized text changed from remote/outside merges.
         pub text: Option<String>,
         pub base_revision: String,

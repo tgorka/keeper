@@ -528,11 +528,13 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
     options.onLanguageSettled?.(options.language, false);
   }
 
+  let detachLive: (() => void) | null = null;
   if (liveController !== null && options.live !== undefined) {
     const initialBridge = options.live();
     if (initialBridge !== null) {
       liveController.setPeers(editorView, initialBridge.peers);
     }
+    detachLive = liveController.attachView(editorView);
   }
 
   return {
@@ -567,7 +569,10 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
     // are in the view, so a surface cannot render a toolbar over an editor that
     // never loaded the commands behind it.
     runFormat: writing === null ? null : (action) => writing.runFormatAction(editorView, action),
-    destroy: () => editorView.destroy(),
+    destroy: () => {
+      detachLive?.();
+      editorView.destroy();
+    },
     view: editorView,
   };
 }

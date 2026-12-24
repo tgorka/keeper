@@ -9784,6 +9784,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "merged_outside": {
             "type": "boolean"
           },
@@ -9806,6 +9811,7 @@
           "base_revision",
           "text",
           "doc_version",
+          "last_applied_edit_id",
           "dirty",
           "no_eligible_writer"
         ],
@@ -9892,6 +9898,23 @@
         "additionalProperties": false,
         "description": "`files.live_edit` input: apply UTF-16 splices to an open live session.",
         "properties": {
+          "base_version": {
+            "default": null,
+            "description": "The core `doc_version` that `splices`' UTF-16 offsets refer to. When older than the\ncore's current `doc_version`, the core rebases `splices` from that version's snapshot\nvia `compute_three_way_splices`; if evicted, it refuses with `files_live.resync` and\nreturns its authoritative `(doc_version, text)`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "client_edit_id": {
+            "default": 0,
+            "description": "Monotonic per-session client edit identifier echoed in `LiveEditAnswer`,\n`LiveUndoAnswer`, `LiveCheckpointAnswer`, and `LiveFollowEvent` so out-of-order stream\nand RPC delivery never duplicates or drops an in-flight edit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "entry_id": {
             "type": "string"
           },
@@ -9925,6 +9948,9 @@
         "additionalProperties": false,
         "description": "`files.live_edit` answer.",
         "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
           "can_redo": {
             "type": "boolean"
           },
@@ -9942,6 +9968,11 @@
           "flushed": {
             "type": "boolean"
           },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "message": {
             "type": [
               "string",
@@ -9958,10 +9989,19 @@
               "string",
               "null"
             ]
+          },
+          "text": {
+            "description": "Present when rebased onto a newer version, refused, or `files_live.resync`; omitted on\nthe clean fast path (`base_version == prev_doc_version`) to avoid copying large text.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "doc_version",
+          "last_applied_edit_id",
+          "accepted",
           "dirty",
           "can_undo",
           "can_redo",
@@ -10123,6 +10163,11 @@
             "description": "`\"sync\"` (text/peers/status update), `\"closed\"` (live session ended), or `\"role_lost\"`.",
             "type": "string"
           },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "link_state": {
             "type": "string"
           },
@@ -10167,6 +10212,7 @@
           "kind",
           "entry_id",
           "doc_version",
+          "last_applied_edit_id",
           "base_revision",
           "dirty",
           "role",
@@ -10750,6 +10796,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "message": {
             "type": [
               "string",
@@ -10764,6 +10815,7 @@
           "changed",
           "text",
           "doc_version",
+          "last_applied_edit_id",
           "dirty",
           "can_undo",
           "can_redo"
@@ -10861,6 +10913,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "message": {
             "type": [
               "string",
@@ -10875,6 +10932,7 @@
           "changed",
           "text",
           "doc_version",
+          "last_applied_edit_id",
           "dirty",
           "can_undo",
           "can_redo"

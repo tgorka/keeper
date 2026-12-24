@@ -1,23 +1,37 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { contrastRatio, PEER_PALETTE, peerColorFor } from "./live-colors";
 
-describe("live peer color palette contrast (C6-REQ-14)", () => {
-  it("keeps >= 4.5:1 WCAG AA contrast for every badge in both light and dark themes", () => {
-    for (const color of PEER_PALETTE) {
-      const lightRatio = contrastRatio(color.bgLight, color.fgLight);
-      const darkRatio = contrastRatio(color.bgDark, color.fgDark);
-      expect(lightRatio, `${color.id} light badge`).toBeGreaterThanOrEqual(4.5);
-      expect(darkRatio, `${color.id} dark badge`).toBeGreaterThanOrEqual(4.5);
+function parseThemeTokens(css: string, selector: ":root {" | ".dark {"): Record<string, string> {
+  const start = css.indexOf(selector);
+  if (start === -1) throw new Error(`missing ${selector} in src/index.css`);
+  const end = css.indexOf("\n}", start);
+  const block = css.slice(start, end);
+  const out: Record<string, string> = {};
+  for (const m of block.matchAll(/(--[\w-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) {
+    out[m[1]] = m[2];
+  }
+  return out;
+}
 
-      // Caret vs white (light canvas) and vs dark slate (#0f172a) stays clearly visible (>= 3:1).
-      expect(
-        contrastRatio(color.caretLight, "#ffffff"),
-        `${color.id} light caret`,
-      ).toBeGreaterThanOrEqual(3.0);
-      expect(
-        contrastRatio(color.caretDark, "#0f172a"),
-        `${color.id} dark caret`,
-      ).toBeGreaterThanOrEqual(3.0);
+describe("live peer color palette contrast (C6-REQ-14)", () => {
+  it("keeps >= 4.5:1 WCAG AA contrast for every peer token in both light and dark themes", () => {
+    const css = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8");
+    const light = parseThemeTokens(css, ":root {");
+    const dark = parseThemeTokens(css, ".dark {");
+
+    for (const color of PEER_PALETTE) {
+      const lightHex = light[color.token];
+      const darkHex = dark[color.token];
+      expect(lightHex, `${color.token} defined in :root`).toBeDefined();
+      expect(darkHex, `${color.token} defined in .dark`).toBeDefined();
+
+      // Badge & caret contrast against each theme's canvas (`--background`) >= 4.5:1!
+      const lightRatio = contrastRatio(lightHex, light["--background"]);
+      const darkRatio = contrastRatio(darkHex, dark["--background"]);
+      expect(lightRatio, `${color.id} light badge/caret`).toBeGreaterThanOrEqual(4.5);
+      expect(darkRatio, `${color.id} dark badge/caret`).toBeGreaterThanOrEqual(4.5);
     }
   });
 

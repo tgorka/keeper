@@ -10,7 +10,7 @@
 //! **Privacy invariant:** never logs a single character of file text, CRDT bytes, or splice
 //! payloads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use keeper_files_api::live_file::{
@@ -18,12 +18,12 @@ use keeper_files_api::live_file::{
     LiveJoinAnswer, LiveJoinStatus, LiveLeaveAnswer, LivePeerVm, LivePresenceDoc, LiveRole,
     LiveTextSplice, LiveUnsavedDraft, EDIT_TOO_LARGE_LIVE_MESSAGE, ENTRY_DELETED_LIVE_MESSAGE,
     FILES_LIVE_LIMITS, LIVE_SCOPE_VARIABLE, LIVE_TABLE, LIVE_YJS_TEXT_NAME,
-    NO_ELIGIBLE_WRITER_MESSAGE, OFFLINE_LIVE_MESSAGE, READ_ONLY_LIVE_MESSAGE,
+    NO_ELIGIBLE_WRITER_MESSAGE, OFFLINE_LIVE_MESSAGE, READ_ONLY_LIVE_MESSAGE, RESYNC_CODE,
     ROLE_LOST_LIVE_MESSAGE, SERVER_CMD_LIVE_CHECKPOINT, SERVER_CMD_LIVE_CLOSE,
     SERVER_CMD_LIVE_OPEN, SERVER_QUERY_LIVE_STATUS, TOO_LARGE_FOR_LIVE_MESSAGE,
     TOO_MANY_OPEN_LIVE_MESSAGE,
 };
-use keeper_ports::{ErrorClass, LinkState, Replica, ReplicaError, RowOp, Source, Unit, WindowBase};
+use keeper_ports::{ErrorClass, LinkState, Replica, ReplicaError, RowOp, Source, WindowBase};
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
@@ -49,6 +49,184 @@ const DEFAULT_SYNC_WAIT: Duration = Duration::from_secs(5);
 const MAX_MYERS_D: usize = 1024;
 /// Maximum hunk size for UTF-16 char-level refinement (mirrors `server/src/files/live.ts`).
 const MAX_CHAR_REFINE: usize = 4096;
+/// Maximum token count and edit distance for bounded char-level Myers diff on single-line hunks.
+const MAX_CHAR_MYERS_LEN: usize = 2048;
+const MAX_CHAR_MYERS_D: usize = 256;
+/// Default bounded number of historical doc versions retained for `base_version` rebasing before
+/// requesting `files_live.resync`.
+pub const DEFAULT_VERSION_HISTORY_CAP: usize = 64;
+
+/// Applies sequential UTF-16 `splices` to `base` with full upfront validation (bounds + surrogate
+/// boundaries), returning the resulting UTF-8 string or an error without partial side effects.
+pub fn apply_splices_to_str(base: &str, splices: &[LiveTextSplice]) -> Result<String, String> {
+    if splices.is_empty() {
+        return Ok(base.to_owned());
+    }
+    let mut u16_buf: Vec<u16> = base.encode_utf16().collect();
+    for splice in splices {
+        if splice.to < splice.from {
+            return Err("live edit splice has to < from".to_owned());
+        }
+        let from = splice.from as usize;
+        let to = splice.to as usize;
+        if to > u16_buf.len() {
+            return Err(format!(
+                "live edit range {from}..{to} past text length {}",
+                u16_buf.len()
+            ));
+        }
+        // Reject splits inside a UTF-16 surrogate pair.
+        if from > 0
+            && from < u16_buf.len()
+            && is_high_surrogate(u16_buf[from - 1])
+            && is_low_surrogate(u16_buf[from])
+        {
+            return Err("live edit splice splits UTF-16 surrogate pair at start".to_owned());
+        }
+        if to > 0
+            && to < u16_buf.len()
+            && is_high_surrogate(u16_buf[to - 1])
+            && is_low_surrogate(u16_buf[to])
+        {
+            return Err("live edit splice splits UTF-16 surrogate pair at end".to_owned());
+        }
+        let ins: Vec<u16> = splice.insert.encode_utf16().collect();
+        u16_buf.splice(from..to, ins);
+    }
+    String::from_utf16(&u16_buf).map_err(|_| "live edit produced invalid UTF-16".to_owned())
+}
+
+#[derive(Debug, Clone)]
+enum VersionStep {
+    Splices {
+        version: u64,
+        splices: Vec<LiveTextSplice>,
+    },
+    Snapshot {
+        version: u64,
+        text: String,
+    },
+}
+
+impl VersionStep {
+    fn version(&self) -> u64 {
+        match self {
+            Self::Splices { version, .. } | Self::Snapshot { version, .. } => *version,
+        }
+    }
+}
+
+/// Bounded per-session version history retaining compact splice deltas on the fast typing path
+/// (O(1) per keystroke on 400 KiB files) and full snapshots on remote/undo/checkpoint merges.
+#[derive(Debug, Clone)]
+struct VersionHistory {
+    cap: usize,
+    anchor_version: u64,
+    anchor_text: String,
+    steps: VecDeque<VersionStep>,
+}
+
+impl VersionHistory {
+    fn new(initial_version: u64, initial_text: String, cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            anchor_version: initial_version,
+            anchor_text: initial_text,
+            steps: VecDeque::new(),
+        }
+    }
+
+    fn set_cap(&mut self, cap: usize) {
+        self.cap = cap.max(1);
+        self.trim();
+    }
+
+    fn latest_version(&self) -> u64 {
+        self.steps
+            .back()
+            .map(VersionStep::version)
+            .unwrap_or(self.anchor_version)
+    }
+
+    fn push_splices(&mut self, version: u64, splices: Vec<LiveTextSplice>) {
+        if version <= self.latest_version() {
+            return;
+        }
+        self.steps
+            .push_back(VersionStep::Splices { version, splices });
+        self.trim();
+    }
+
+    fn push_snapshot(&mut self, version: u64, text: String) {
+        if version <= self.latest_version() {
+            if version == self.anchor_version && self.steps.is_empty() {
+                self.anchor_text = text;
+            }
+            return;
+        }
+        self.steps
+            .push_back(VersionStep::Snapshot { version, text });
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.steps.len() > self.cap {
+            if let Some(oldest) = self.steps.pop_front() {
+                match oldest {
+                    VersionStep::Snapshot { version, text } => {
+                        self.anchor_version = version;
+                        self.anchor_text = text;
+                    }
+                    VersionStep::Splices { version, splices } => {
+                        if let Ok(next) = apply_splices_to_str(&self.anchor_text, &splices) {
+                            self.anchor_text = next;
+                        }
+                        self.anchor_version = version;
+                    }
+                }
+            }
+        }
+    }
+
+    fn contains(&self, version: u64) -> bool {
+        if version == self.anchor_version {
+            return true;
+        }
+        self.steps.iter().any(|s| s.version() == version)
+    }
+
+    fn text_at(&self, target_version: u64) -> Option<String> {
+        if !self.contains(target_version) {
+            return None;
+        }
+        if target_version == self.anchor_version {
+            return Some(self.anchor_text.clone());
+        }
+        // Start from the nearest snapshot at or before `target_version`.
+        let mut start_idx = 0usize;
+        let mut base = self.anchor_text.clone();
+        for (idx, step) in self.steps.iter().enumerate() {
+            let v = step.version();
+            if v > target_version {
+                break;
+            }
+            if let VersionStep::Snapshot { text, .. } = step {
+                base = text.clone();
+                start_idx = idx + 1;
+            }
+        }
+        for step in self.steps.iter().skip(start_idx) {
+            let v = step.version();
+            if v > target_version {
+                break;
+            }
+            if let VersionStep::Splices { splices, .. } = step {
+                base = apply_splices_to_str(&base, splices).ok()?;
+            }
+        }
+        Some(base)
+    }
+}
 
 /// UTF-8 SHA-256 content id (`sha256:<64 hex>`), matching `files_entries.content_id`.
 #[must_use]
@@ -260,6 +438,164 @@ fn myers_diff_lines<'a>(a: &[&'a [u16]], b: &[&'a [u16]]) -> Option<Vec<LineEdit
     None
 }
 
+/// Packs UTF-16 code units into surrogate-safe scalar tokens (`u32`):
+/// BMP code unit `u` -> `u32::from(u)`; surrogate pair `(hi, lo)` -> `((hi as u32) << 16) | (lo as u32)`.
+fn pack_utf16_tokens(units: &[u16]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if is_high_surrogate(units[i]) && i + 1 < units.len() && is_low_surrogate(units[i + 1]) {
+            out.push((u32::from(units[i]) << 16) | u32::from(units[i + 1]));
+            i += 2;
+        } else {
+            out.push(u32::from(units[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+fn token_u16_len(tok: u32) -> usize {
+    if tok > 0xffff {
+        2
+    } else {
+        1
+    }
+}
+
+fn push_token_u16(buf: &mut Vec<u16>, tok: u32) {
+    if tok > 0xffff {
+        buf.push((tok >> 16) as u16);
+        buf.push((tok & 0xffff) as u16);
+    } else {
+        buf.push(tok as u16);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenEdit {
+    Equal(u32),
+    Delete(u32),
+    Insert(u32),
+}
+
+fn myers_diff_u32(a: &[u32], b: &[u32]) -> Option<Vec<TokenEdit>> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let max = (n + m).min(MAX_CHAR_MYERS_D as isize);
+    let offset = max;
+    let mut v = vec![0isize; (2 * max + 1) as usize];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+
+    for d in 0..=max {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let x = if k == -d
+                || (k != d && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
+            {
+                v[(offset + k + 1) as usize]
+            } else {
+                v[(offset + k - 1) as usize] + 1
+            };
+            let mut x = x;
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            if x >= n && y >= m {
+                let mut edits = Vec::new();
+                let mut cx = n;
+                let mut cy = m;
+                for step in (1..=d).rev() {
+                    let prev_v = &trace[step as usize];
+                    let ck = cx - cy;
+                    let prev_k = if ck == -step
+                        || (ck != step
+                            && prev_v[(offset + ck - 1) as usize]
+                                < prev_v[(offset + ck + 1) as usize])
+                    {
+                        ck + 1
+                    } else {
+                        ck - 1
+                    };
+                    let prev_x = prev_v[(offset + prev_k) as usize];
+                    let prev_y = prev_x - prev_k;
+                    while cx > prev_x && cy > prev_y {
+                        edits.push(TokenEdit::Equal(a[(cx - 1) as usize]));
+                        cx -= 1;
+                        cy -= 1;
+                    }
+                    if cx == prev_x {
+                        edits.push(TokenEdit::Insert(b[prev_y as usize]));
+                    } else {
+                        edits.push(TokenEdit::Delete(a[prev_x as usize]));
+                    }
+                    cx = prev_x;
+                    cy = prev_y;
+                }
+                while cx > 0 && cy > 0 {
+                    edits.push(TokenEdit::Equal(a[(cx - 1) as usize]));
+                    cx -= 1;
+                    cy -= 1;
+                }
+                edits.reverse();
+                return Some(edits);
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+/// Refines a single changed UTF-16 hunk (`del_buf` -> `ins_buf`) using bounded char-level Myers
+/// diff so multiple disjoint edits on the same line never collapse into one coarse replacement.
+fn refine_hunk_u16(ops: &mut Vec<TextOp>, del_buf: &[u16], ins_buf: &[u16]) {
+    if del_buf.is_empty() {
+        push_op(ops, TextOp::Insert(ins_buf.to_vec()));
+        return;
+    }
+    if ins_buf.is_empty() {
+        push_op(ops, TextOp::Delete(del_buf.len()));
+        return;
+    }
+    let p = common_prefix_u16(del_buf, ins_buf);
+    let s = common_suffix_u16(del_buf, ins_buf, p);
+    let d_mid = &del_buf[p..del_buf.len() - s];
+    let i_mid = &ins_buf[p..ins_buf.len() - s];
+    push_op(ops, TextOp::Equal(p));
+    if d_mid.is_empty() {
+        push_op(ops, TextOp::Insert(i_mid.to_vec()));
+    } else if i_mid.is_empty() {
+        push_op(ops, TextOp::Delete(d_mid.len()));
+    } else if d_mid.len() <= MAX_CHAR_MYERS_LEN && i_mid.len() <= MAX_CHAR_MYERS_LEN {
+        let a_toks = pack_utf16_tokens(d_mid);
+        let b_toks = pack_utf16_tokens(i_mid);
+        if let Some(tok_ops) = myers_diff_u32(&a_toks, &b_toks) {
+            for op in tok_ops {
+                match op {
+                    TokenEdit::Equal(t) => push_op(ops, TextOp::Equal(token_u16_len(t))),
+                    TokenEdit::Delete(t) => push_op(ops, TextOp::Delete(token_u16_len(t))),
+                    TokenEdit::Insert(t) => {
+                        let mut u = Vec::with_capacity(2);
+                        push_token_u16(&mut u, t);
+                        push_op(ops, TextOp::Insert(u));
+                    }
+                }
+            }
+        } else {
+            push_op(ops, TextOp::Delete(d_mid.len()));
+            push_op(ops, TextOp::Insert(i_mid.to_vec()));
+        }
+    } else {
+        push_op(ops, TextOp::Delete(d_mid.len()));
+        push_op(ops, TextOp::Insert(i_mid.to_vec()));
+    }
+    push_op(ops, TextOp::Equal(s));
+}
+
 fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
     if a == b {
         return if a.is_empty() {
@@ -288,8 +624,7 @@ fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
         };
         match line_diff {
             None => {
-                push_op(&mut ops, TextOp::Delete(a_mid.len()));
-                push_op(&mut ops, TextOp::Insert(b_mid.to_vec()));
+                refine_hunk_u16(&mut ops, a_mid, b_mid);
             }
             Some(line_ops) => {
                 let mut i = 0;
@@ -314,15 +649,7 @@ fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
                         && del_buf.len() <= MAX_CHAR_REFINE
                         && ins_buf.len() <= MAX_CHAR_REFINE
                     {
-                        let p = common_prefix_u16(&del_buf, &ins_buf);
-                        let s = common_suffix_u16(&del_buf, &ins_buf, p);
-                        push_op(&mut ops, TextOp::Equal(p));
-                        push_op(&mut ops, TextOp::Delete(del_buf.len() - p - s));
-                        push_op(
-                            &mut ops,
-                            TextOp::Insert(ins_buf[p..ins_buf.len() - s].to_vec()),
-                        );
-                        push_op(&mut ops, TextOp::Equal(s));
+                        refine_hunk_u16(&mut ops, &del_buf, &ins_buf);
                     } else {
                         push_op(&mut ops, TextOp::Delete(del_buf.len()));
                         push_op(&mut ops, TextOp::Insert(ins_buf));
@@ -542,27 +869,27 @@ impl LiveCrdtDoc {
             .encode_state_as_update_v1(&StateVector::default())
     }
 
-    /// Applies one or more sequential UTF-16 splices under [`LOCAL_ORIGIN`], validating bounds.
+    /// Applies one or more sequential UTF-16 splices under [`LOCAL_ORIGIN`], validating ALL
+    /// splices upfront BEFORE mutating `Y.Text` so a later invalid splice never leaves earlier
+    /// splices partially applied (review Finding 2).
     /// Returns `true` when at least one character changed.
     pub fn apply_local_splices(&mut self, splices: &[LiveTextSplice]) -> Result<bool, String> {
         if splices.is_empty() {
             return Ok(false);
         }
         let ytext = self.doc.get_or_insert_text(LIVE_YJS_TEXT_NAME);
+        // Phase 1: atomic upfront validation (bounds + surrogate-pair boundaries) BEFORE acquiring
+        // a write transaction, so a failing splice never leaves earlier splices partially applied.
+        {
+            let txn = self.doc.transact();
+            let current = ytext.get_string(&txn);
+            let _ = apply_splices_to_str(&current, splices)?;
+        }
+        // Phase 2: apply every splice in one transaction (all bounds already verified).
         let mut changed = false;
         {
             let mut txn = self.doc.transact_mut_with(LOCAL_ORIGIN);
             for splice in splices {
-                if splice.to < splice.from {
-                    return Err("live edit splice has to < from".to_owned());
-                }
-                let current_len = ytext.len(&txn);
-                if splice.to > current_len {
-                    return Err(format!(
-                        "live edit range {}..{} past text length {current_len}",
-                        splice.from, splice.to
-                    ));
-                }
                 let del_len = splice.to - splice.from;
                 if del_len > 0 {
                     ytext.remove_range(&mut txn, splice.from, del_len);
@@ -774,6 +1101,7 @@ fn is_empty_yjs_update(bytes: &[u8]) -> bool {
 #[derive(Debug, Clone)]
 pub struct LiveSyncSnapshot {
     pub doc_version: u64,
+    pub last_applied_edit_id: u64,
     pub text_changed: bool,
     pub text: String,
     pub base_revision: String,
@@ -808,6 +1136,8 @@ pub struct LiveSession {
     checkpoint_at_ms: Option<i64>,
     row_version: Option<i64>,
     doc_version: u64,
+    last_applied_edit_id: u64,
+    version_history: VersionHistory,
     pending_local_edits: bool,
     last_edit_at: Option<Instant>,
     coalesce_window: Duration,
@@ -1321,6 +1651,12 @@ impl LiveSession {
             checkpoint_at_ms: row.checkpoint_at_ms,
             row_version: row.row_version,
             doc_version: 1,
+            last_applied_edit_id: 0,
+            version_history: VersionHistory::new(
+                1,
+                server_text.clone(),
+                DEFAULT_VERSION_HISTORY_CAP,
+            ),
             pending_local_edits: false,
             last_edit_at: None,
             coalesce_window,
@@ -1420,6 +1756,16 @@ impl LiveSession {
     }
 
     #[must_use]
+    pub fn last_applied_edit_id(&self) -> u64 {
+        self.last_applied_edit_id
+    }
+
+    /// Configures the bounded version history capacity (used by tests exercising `files_live.resync`).
+    pub fn set_version_history_cap(&mut self, cap: usize) {
+        self.version_history.set_cap(cap);
+    }
+
+    #[must_use]
     pub fn push_stats(&self) -> (u64, u64) {
         (self.push_count, self.pushed_crdt_bytes)
     }
@@ -1441,9 +1787,27 @@ impl LiveSession {
             .unwrap_or(0)
     }
 
-    /// Applies local UTF-16 splices to the Yjs doc and pushes a delta immediately when `flush` is
-    /// true or when the coalesce window has elapsed.
+    /// Applies local UTF-16 splices against the current `doc_version` (convenience wrapper over
+    /// [`Self::edit_at`]).
     pub fn edit(&mut self, splices: &[LiveTextSplice], flush: bool) -> LiveEditAnswer {
+        self.edit_at(None, 0, splices, flush)
+    }
+
+    /// Applies local UTF-16 splices anchored at `base_version` with full atomic pre-validation
+    /// (review Findings 1 & 2):
+    /// - If `base_version` is `Some(bv)` and `bv` is no longer in the bounded version history,
+    ///   refuses with `files_live.resync` and returns the authoritative `(doc_version, text)`.
+    /// - If `bv < self.doc_version`, rebases `splices` from `bv`'s text onto the present document
+    ///   using [`compute_three_way_splices`] and returns `text: Some(merged_text)`.
+    /// - Validates EVERY splice and the 512 KiB UTF-8 byte bound BEFORE mutating `self.doc` so
+    ///   a refusal never partially applies splices or rolls back an earlier undo batch.
+    pub fn edit_at(
+        &mut self,
+        base_version: Option<u64>,
+        client_edit_id: u64,
+        splices: &[LiveTextSplice],
+        flush: bool,
+    ) -> LiveEditAnswer {
         if self.role != LiveRole::Editor || self.closed {
             let code = if self.role == LiveRole::Reader {
                 "files_live.not_editor"
@@ -1459,6 +1823,9 @@ impl LiveSession {
             };
             return LiveEditAnswer {
                 doc_version: self.doc_version,
+                last_applied_edit_id: self.last_applied_edit_id,
+                accepted: false,
+                text: Some(self.doc.text()),
                 dirty: self.is_dirty(),
                 can_undo: self.doc.can_undo(),
                 can_redo: self.doc.can_redo(),
@@ -1469,66 +1836,103 @@ impl LiveSession {
             };
         }
 
+        let mut rebased_reply_text: Option<String> = None;
+
         if !splices.is_empty() {
-            // Fast O(1) 512 KiB pre-check; only materialize the full string when near the limit.
-            let added_bytes: usize = splices.iter().map(|s| s.insert.len()).sum();
-            let removed_u16: usize = splices
-                .iter()
-                .map(|s| s.to.saturating_sub(s.from) as usize)
-                .sum();
-            if self.approx_utf8_len.saturating_add(added_bytes)
-                > FILES_LIVE_LIMITS.max_bytes + removed_u16 * 4
-            {
-                let current_len = self.doc.text().len();
-                self.approx_utf8_len = current_len;
-                if current_len.saturating_add(added_bytes)
-                    > FILES_LIVE_LIMITS.max_bytes + removed_u16 * 4
-                {
+            let needs_rebase = match base_version {
+                None => false,
+                Some(bv) if bv == self.doc_version => false,
+                Some(bv) => {
+                    if !self.version_history.contains(bv) {
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(self.doc.text()),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some(RESYNC_CODE.to_owned()),
+                            message: Some(refusal_sentence(RESYNC_CODE).to_owned()),
+                        };
+                    }
+                    true
+                }
+            };
+
+            if needs_rebase {
+                let bv = base_version.unwrap_or(self.doc_version);
+                let Some(base_text) = self.version_history.text_at(bv) else {
                     return LiveEditAnswer {
                         doc_version: self.doc_version,
+                        last_applied_edit_id: self.last_applied_edit_id,
+                        accepted: false,
+                        text: Some(self.doc.text()),
                         dirty: self.is_dirty(),
                         can_undo: self.doc.can_undo(),
                         can_redo: self.doc.can_redo(),
                         flushed: false,
                         outbox_pending: self.outbox_pending(),
-                        refused_code: Some("files_live.too_large".to_owned()),
-                        message: Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned()),
+                        refused_code: Some(RESYNC_CODE.to_owned()),
+                        message: Some(refusal_sentence(RESYNC_CODE).to_owned()),
                     };
-                }
-            }
-
-            if let Err(err) = self.doc.apply_local_splices(splices) {
-                tracing::warn!(
-                    domain = %self.source.database,
-                    entry_id = %self.entry_id,
-                    "live edit splice refused: {err}"
-                );
-                return LiveEditAnswer {
-                    doc_version: self.doc_version,
-                    dirty: self.is_dirty(),
-                    can_undo: self.doc.can_undo(),
-                    can_redo: self.doc.can_redo(),
-                    flushed: false,
-                    outbox_pending: self.outbox_pending(),
-                    refused_code: Some("files_live.invalid_request".to_owned()),
-                    message: Some(refusal_sentence("files_live.invalid_request").to_owned()),
                 };
-            }
-
-            self.approx_utf8_len = self
-                .approx_utf8_len
-                .saturating_add(added_bytes)
-                .saturating_sub(removed_u16);
-
-            // Exact UTF-8 size check when the upper bound could exceed 512 KiB.
-            if self.approx_utf8_len > FILES_LIVE_LIMITS.max_bytes {
-                let exact_len = self.doc.text().len();
-                self.approx_utf8_len = exact_len;
-                if exact_len > FILES_LIVE_LIMITS.max_bytes {
-                    let _ = self.doc.undo();
-                    self.approx_utf8_len = self.doc.text().len();
+                // Validate ALL splices against `base_text` atomically before any mutation.
+                let intended = match apply_splices_to_str(&base_text, splices) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        tracing::warn!(
+                            domain = %self.source.database,
+                            entry_id = %self.entry_id,
+                            "live edit splice refused on base_version {bv}: {err}"
+                        );
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(self.doc.text()),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some("files_live.invalid_request".to_owned()),
+                            message: Some(
+                                refusal_sentence("files_live.invalid_request").to_owned(),
+                            ),
+                        };
+                    }
+                };
+                let current_text = self.doc.text();
+                let rebased = compute_three_way_splices(&base_text, &intended, &current_text);
+                let post_text = match apply_splices_to_str(&current_text, &rebased) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(current_text),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some("files_live.invalid_request".to_owned()),
+                            message: Some(
+                                refusal_sentence("files_live.invalid_request").to_owned(),
+                            ),
+                        };
+                    }
+                };
+                if post_text.len() > FILES_LIVE_LIMITS.max_bytes {
                     return LiveEditAnswer {
                         doc_version: self.doc_version,
+                        last_applied_edit_id: self.last_applied_edit_id,
+                        accepted: false,
+                        text: Some(current_text),
                         dirty: self.is_dirty(),
                         can_undo: self.doc.can_undo(),
                         can_redo: self.doc.can_redo(),
@@ -1538,13 +1942,163 @@ impl LiveSession {
                         message: Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned()),
                     };
                 }
-            }
+                if !rebased.is_empty() {
+                    if let Err(err) = self.doc.apply_local_splices(&rebased) {
+                        tracing::warn!(
+                            domain = %self.source.database,
+                            entry_id = %self.entry_id,
+                            "live rebased edit refused: {err}"
+                        );
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(self.doc.text()),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some("files_live.invalid_request".to_owned()),
+                            message: Some(
+                                refusal_sentence("files_live.invalid_request").to_owned(),
+                            ),
+                        };
+                    }
+                }
+                self.approx_utf8_len = post_text.len();
+                self.doc_version = self.doc_version.saturating_add(1);
+                if client_edit_id > self.last_applied_edit_id {
+                    self.last_applied_edit_id = client_edit_id;
+                }
+                self.version_history
+                    .push_snapshot(self.doc_version, post_text.clone());
+                rebased_reply_text = Some(post_text);
+                self.pending_local_edits = true;
+                if self.last_edit_at.is_none() {
+                    self.last_edit_at = Some(Instant::now());
+                }
+            } else {
+                // Fast path (`base_version == self.doc_version` or `None`):
+                // Check size & ALL splice bounds BEFORE any mutation to `self.doc` (Finding 2).
+                let added_bytes: usize = splices.iter().map(|s| s.insert.len()).sum();
+                let removed_u16: usize = splices
+                    .iter()
+                    .map(|s| s.to.saturating_sub(s.from) as usize)
+                    .sum();
+                let near_limit =
+                    self.approx_utf8_len.saturating_add(added_bytes) > FILES_LIVE_LIMITS.max_bytes;
+                if near_limit {
+                    let current_text = self.doc.text();
+                    self.approx_utf8_len = current_text.len();
+                    let post_text = match apply_splices_to_str(&current_text, splices) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            tracing::warn!(
+                                domain = %self.source.database,
+                                entry_id = %self.entry_id,
+                                "live edit splice refused: {err}"
+                            );
+                            return LiveEditAnswer {
+                                doc_version: self.doc_version,
+                                last_applied_edit_id: self.last_applied_edit_id,
+                                accepted: false,
+                                text: Some(current_text),
+                                dirty: self.is_dirty(),
+                                can_undo: self.doc.can_undo(),
+                                can_redo: self.doc.can_redo(),
+                                flushed: false,
+                                outbox_pending: self.outbox_pending(),
+                                refused_code: Some("files_live.invalid_request".to_owned()),
+                                message: Some(
+                                    refusal_sentence("files_live.invalid_request").to_owned(),
+                                ),
+                            };
+                        }
+                    };
+                    if post_text.len() > FILES_LIVE_LIMITS.max_bytes {
+                        // Refused cleanly BEFORE touching `self.doc` — older undo batch intact!
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(current_text),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some("files_live.too_large".to_owned()),
+                            message: Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned()),
+                        };
+                    }
+                    if let Err(err) = self.doc.apply_local_splices(splices) {
+                        tracing::warn!(
+                            domain = %self.source.database,
+                            entry_id = %self.entry_id,
+                            "live edit splice refused: {err}"
+                        );
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(self.doc.text()),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some("files_live.invalid_request".to_owned()),
+                            message: Some(
+                                refusal_sentence("files_live.invalid_request").to_owned(),
+                            ),
+                        };
+                    }
+                    self.approx_utf8_len = post_text.len();
+                } else {
+                    // Below 512 KiB even in worst case: `apply_local_splices` validates ALL
+                    // splices upfront in Phase 1 before mutating anything!
+                    if let Err(err) = self.doc.apply_local_splices(splices) {
+                        tracing::warn!(
+                            domain = %self.source.database,
+                            entry_id = %self.entry_id,
+                            "live edit splice refused: {err}"
+                        );
+                        return LiveEditAnswer {
+                            doc_version: self.doc_version,
+                            last_applied_edit_id: self.last_applied_edit_id,
+                            accepted: false,
+                            text: Some(self.doc.text()),
+                            dirty: self.is_dirty(),
+                            can_undo: self.doc.can_undo(),
+                            can_redo: self.doc.can_redo(),
+                            flushed: false,
+                            outbox_pending: self.outbox_pending(),
+                            refused_code: Some("files_live.invalid_request".to_owned()),
+                            message: Some(
+                                refusal_sentence("files_live.invalid_request").to_owned(),
+                            ),
+                        };
+                    }
+                    self.approx_utf8_len = self
+                        .approx_utf8_len
+                        .saturating_add(added_bytes)
+                        .saturating_sub(removed_u16);
+                }
 
-            self.doc_version = self.doc_version.saturating_add(1);
-            self.pending_local_edits = true;
-            if self.last_edit_at.is_none() {
-                self.last_edit_at = Some(Instant::now());
+                self.doc_version = self.doc_version.saturating_add(1);
+                if client_edit_id > self.last_applied_edit_id {
+                    self.last_applied_edit_id = client_edit_id;
+                }
+                self.version_history
+                    .push_splices(self.doc_version, splices.to_vec());
+                self.pending_local_edits = true;
+                if self.last_edit_at.is_none() {
+                    self.last_edit_at = Some(Instant::now());
+                }
             }
+        } else if client_edit_id > self.last_applied_edit_id {
+            self.last_applied_edit_id = client_edit_id;
         }
 
         let due = flush
@@ -1566,6 +2120,9 @@ impl LiveSession {
 
         LiveEditAnswer {
             doc_version: self.doc_version,
+            last_applied_edit_id: self.last_applied_edit_id,
+            accepted: true,
+            text: rebased_reply_text,
             dirty,
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
@@ -1653,12 +2210,14 @@ impl LiveSession {
             return (false, self.doc.text());
         }
         let changed = self.doc.undo();
+        let text = self.doc.text();
         if changed {
             self.doc_version = self.doc_version.saturating_add(1);
+            self.version_history
+                .push_snapshot(self.doc_version, text.clone());
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
-        let text = self.doc.text();
         self.approx_utf8_len = text.len();
         (changed, text)
     }
@@ -1669,12 +2228,14 @@ impl LiveSession {
             return (false, self.doc.text());
         }
         let changed = self.doc.redo();
+        let text = self.doc.text();
         if changed {
             self.doc_version = self.doc_version.saturating_add(1);
+            self.version_history
+                .push_snapshot(self.doc_version, text.clone());
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
-        let text = self.doc.text();
         self.approx_utf8_len = text.len();
         (changed, text)
     }
@@ -1729,6 +2290,7 @@ impl LiveSession {
                     base_revision: self.base_revision.clone(),
                     text,
                     doc_version: self.doc_version,
+                    last_applied_edit_id: self.last_applied_edit_id,
                     dirty: false,
                     no_eligible_writer: false,
                     message: None,
@@ -1776,6 +2338,7 @@ impl LiveSession {
                                 base_revision: self.base_revision.clone(),
                                 text,
                                 doc_version: self.doc_version,
+                                last_applied_edit_id: self.last_applied_edit_id,
                                 dirty: false,
                                 no_eligible_writer: false,
                                 message: None,
@@ -1958,15 +2521,21 @@ impl LiveSession {
         // Pull latest `files_live` row from SQLite and merge into our Yjs doc (idempotent!).
         match read_live_row(self.source.replica.as_ref(), &self.entry_id) {
             Ok(Some(row)) => {
+                let mut remote_changed = false;
                 if let Ok(changed) = self.doc.apply_remote_update(&row.crdt) {
                     if changed {
                         text_changed = true;
+                        remote_changed = true;
                         self.doc_version = self.doc_version.saturating_add(1);
                     }
                 }
                 let outbox_empty = self.outbox_pending() == 0 && !self.pending_local_edits;
                 let current_text = self.doc.text();
                 self.approx_utf8_len = current_text.len();
+                if remote_changed {
+                    self.version_history
+                        .push_snapshot(self.doc_version, current_text.clone());
+                }
                 if outbox_empty {
                     self.last_synced_text = current_text.clone();
                 }
@@ -2031,6 +2600,7 @@ impl LiveSession {
 
         LiveSyncSnapshot {
             doc_version: self.doc_version,
+            last_applied_edit_id: self.last_applied_edit_id,
             text_changed,
             text: current_text,
             base_revision: self.base_revision.clone(),
@@ -2074,10 +2644,10 @@ impl LiveSession {
                 err.to_string()
             })?;
 
-        let _ = self
-            .source
-            .replica
-            .subscribe(Unit::of(LIVE_SCOPE_VARIABLE, &self.live_key));
+        let _ = self.source.replica.set_window(
+            &WindowBase::along(LIVE_SCOPE_VARIABLE),
+            std::slice::from_ref(&self.live_key),
+        );
         self.source.replica.sync_now();
 
         let Some(reopened) =
@@ -2135,8 +2705,11 @@ impl LiveSession {
             self.last_edit_at = None;
         }
         self.last_synced_text = reopened_text;
+        self.approx_utf8_len = merged_text.len();
         if text_changed {
             self.doc_version = self.doc_version.saturating_add(1);
+            self.version_history
+                .push_snapshot(self.doc_version, merged_text);
         }
         Ok(text_changed)
     }
@@ -2299,5 +2872,48 @@ mod tests {
         let mut doc = LiveCrdtDoc::from_seed_text(server);
         doc.apply_local_splices(&splices).expect("apply handover");
         assert_eq!(doc.text(), "line 1 (unsaved)\nline 2\nline 3 (remote)\n");
+    }
+
+    #[test]
+    fn three_way_splices_preserve_disjoint_edits_on_single_line_without_duplication() {
+        // Exact regression for Seed 6: two disjoint edits on the same line (with emoji too).
+        let ancestor = "ab😀cd";
+        let local = "Xa😀bYc";
+        let server = "aZb😀cd";
+        let splices = compute_three_way_splices(ancestor, local, server);
+        let mut doc = LiveCrdtDoc::from_seed_text(server);
+        doc.apply_local_splices(&splices)
+            .expect("apply single-line rebase");
+        let merged = doc.text();
+        assert!(merged.contains('X'), "missing X in {merged}");
+        assert!(merged.contains('Y'), "missing Y in {merged}");
+        assert!(merged.contains('Z'), "missing Z in {merged}");
+        assert_eq!(
+            merged.matches('😀').count(),
+            1,
+            "emoji duplicated in {merged}"
+        );
+        assert_eq!(merged.matches('b').count(), 1, "b duplicated in {merged}");
+    }
+
+    #[test]
+    fn apply_local_splices_is_atomic_on_second_splice_failure() {
+        let mut doc = LiveCrdtDoc::from_seed_text("hello 😀");
+        // First splice is valid, second splits the surrogate pair inside 😀!
+        let err = doc.apply_local_splices(&[
+            LiveTextSplice {
+                from: 0,
+                to: 0,
+                insert: "A".to_owned(),
+            },
+            LiveTextSplice {
+                from: 8,
+                to: 8,
+                insert: "B".to_owned(),
+            },
+        ]);
+        assert!(err.is_err());
+        // Document must remain completely untouched!
+        assert_eq!(doc.text(), "hello 😀");
     }
 }

@@ -39,6 +39,7 @@ function makeState(overrides: Partial<LiveFileState> = {}): LiveFileState {
     outboxPending: 0,
     peers: [],
     refusedCode: null,
+    refusedPending: false,
     message: null,
     closed: false,
     roleLost: false,
@@ -180,7 +181,13 @@ describe("CodeMirror live controller — remote cursors, IME/Polish, per-client 
           head: 6,
         },
       ],
-      onEdit: (s) => edits.push([...s]),
+      onEditChange: (change) => {
+        const s: LiveSplice[] = [];
+        change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+          s.push({ from: fromA, to: toA, insert: inserted.toString() });
+        });
+        edits.push(s);
+      },
       onCursor,
       onBlur,
       onUndo,
@@ -234,7 +241,13 @@ describe("CodeMirror live controller — remote cursors, IME/Polish, per-client 
     const bridge: LiveEditorBridge = {
       canWrite: true,
       peers: [],
-      onEdit: (s) => edits.push([...s]),
+      onEditChange: (change) => {
+        const s: LiveSplice[] = [];
+        change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+          s.push({ from: fromA, to: toA, insert: inserted.toString() });
+        });
+        edits.push(s);
+      },
       onCursor: () => {},
       onBlur: () => {},
       onUndo: () => {},
@@ -286,7 +299,7 @@ describe("RawRenderedView — HTML edited live as source (CV/AD-12)", () => {
           head: 4,
         },
       ],
-      onEdit: () => {},
+      onEditChange: () => {},
       onCursor: () => {},
       onBlur: () => {},
       onUndo: () => {},

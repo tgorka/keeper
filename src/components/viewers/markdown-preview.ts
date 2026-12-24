@@ -411,11 +411,13 @@ export async function mountMarkdownPreview(
 
   try {
     const mounted = new view.EditorView({ parent: host, state: editorState });
+    let detachLive: (() => void) | null = null;
     if (liveController !== null && options.live !== undefined) {
       const initialBridge = options.live();
       if (initialBridge !== null) {
         liveController.setPeers(mounted, initialBridge.peers);
       }
+      detachLive = liveController.attachView(mounted);
     }
     return {
       failure: null,
@@ -459,7 +461,10 @@ export async function mountMarkdownPreview(
               liveController.setPeers(mounted, peers);
             },
       view: mounted,
-      destroy: () => mounted.destroy(),
+      destroy: () => {
+        detachLive?.();
+        mounted.destroy();
+      },
     };
   } catch (error) {
     console.info(

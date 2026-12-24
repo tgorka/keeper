@@ -9,6 +9,7 @@
  * - Unsupported server offers nothing at all.
  * - Passage comments (1.4) and embedded conversation mode (1.5) continue working on live text.
  */
+import { EditorView } from "@codemirror/view";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CHANGED_ON_DISK, LeafViewer } from "@/components/graph-journey/leaf-viewer";
@@ -120,6 +121,9 @@ describe("LeafViewer live co-editing integration", () => {
         if (op === "files.live_edit") {
           return {
             doc_version: 2,
+            last_applied_edit_id: 1,
+            accepted: true,
+            text: null,
             dirty: true,
             can_undo: true,
             can_redo: false,
@@ -136,6 +140,7 @@ describe("LeafViewer live co-editing integration", () => {
             base_revision: "2",
             text: serverText,
             doc_version: 3,
+            last_applied_edit_id: 1,
             dirty: false,
             no_eligible_writer: false,
             message: null,
@@ -146,13 +151,12 @@ describe("LeafViewer live co-editing integration", () => {
             text: serverText,
             saved_text: serverText,
             dirty: false,
-            base_revision: "2",
             closed: true,
             message: null,
           };
         }
         if (op === "files.live_presence") {
-          return { ok: true };
+          return { published: true };
         }
         throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
       },
@@ -203,8 +207,10 @@ describe("LeafViewer live co-editing integration", () => {
     serverText = `${initialText}\n[merged by server]`;
     await act(async () => {
       emitLive?.({
+        kind: "sync",
+        entry_id: entryId,
         doc_version: 2,
-        text_changed: true,
+        last_applied_edit_id: 0,
         text: serverText,
         base_revision: "2",
         dirty: true,
@@ -225,8 +231,6 @@ describe("LeafViewer live co-editing integration", () => {
         ],
         refused_code: null,
         message: null,
-        closed: false,
-        role_lost: false,
       });
     });
 
@@ -294,6 +298,9 @@ describe("LeafViewer live co-editing integration", () => {
         if (op === "files.live_edit") {
           return {
             doc_version: 2,
+            last_applied_edit_id: 1,
+            accepted: true,
+            text: null,
             dirty: true,
             can_undo: true,
             can_redo: false,
@@ -309,12 +316,11 @@ describe("LeafViewer live co-editing integration", () => {
             text: mergedText,
             saved_text: baseText,
             dirty: true,
-            base_revision: "1",
             closed: false,
             message: null,
           };
         }
-        if (op === "files.live_presence") return { ok: true };
+        if (op === "files.live_presence") return { published: true };
         throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
       },
       watch: () => ({ started: Promise.resolve(), stop() {} }),
@@ -396,5 +402,220 @@ describe("LeafViewer live co-editing integration", () => {
     });
     expect(screen.queryByTestId("live-status-bar")).toBeNull();
     expect(screen.queryByTestId("live-status-banner")).toBeNull();
+  });
+
+  it("keeps unsaved text as a draft when leave() fails and allows local editing after role loss (Findings 4 & 5)", async () => {
+    const entryId = leafEntryId("f-2026-0");
+    const initialText = riverLeafText(entryId) ?? "# Initial\n";
+    let emitLive: ((ev: Record<string, unknown>) => void) | null = null;
+
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          return {
+            status: "live",
+            role: "editor",
+            live_key: `${RIVER_DOMAIN.domain}/${entryId}`,
+            text: initialText,
+            base_revision: "1",
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [],
+            doc_version: 1,
+            message: null,
+          };
+        }
+        if (op === "files.live_leave") {
+          // Simulate leave() RPC failing (Finding 4)!
+          throw new Error("socket closed");
+        }
+        if (op === "files.live_presence") return { published: true };
+        if (op === "files.live_edit") {
+          return {
+            doc_version: 2,
+            last_applied_edit_id: 1,
+            accepted: true,
+            text: null,
+            dirty: true,
+            can_undo: true,
+            can_redo: false,
+            flushed: true,
+            outbox_pending: 0,
+            refused_code: null,
+            message: null,
+          };
+        }
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch(op: string, _input: unknown, handlers: { onEvent: (ev: unknown) => void }) {
+        if (op === "files.live_follow") {
+          emitLive = handlers.onEvent as typeof emitLive;
+        }
+        return { started: Promise.resolve(), stop() {} };
+      },
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    const frame = year();
+    const { unmount } = render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={frame.path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(emitLive).not.toBeNull();
+    });
+
+    // Role is removed mid-edit (`kind: "role_lost"`): user sees plain-English notice explaining
+    // they can keep editing/copying as a local draft, AND Save is no longer offered to the drive.
+    const editedText = `${initialText}\n[typed before role loss]`;
+    await act(async () => {
+      emitLive?.({
+        kind: "role_lost",
+        entry_id: entryId,
+        doc_version: 2,
+        last_applied_edit_id: 0,
+        text: editedText,
+        base_revision: "1",
+        dirty: true,
+        role: "none",
+        can_undo: false,
+        can_redo: false,
+        no_eligible_writer: false,
+        link_state: "connected",
+        outbox_pending: 0,
+        peers: [],
+        refused_code: "files_live.not_editor",
+        message:
+          "You no longer have permission to edit this file. You can keep editing or copying your text here — it stays as a local draft and will not sync to the drive.",
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("local draft");
+    });
+
+    // Even when `files.live_leave` throws on unmount, unsaved text is preserved in `leafDraftsStore`!
+    unmount();
+    await waitFor(() => {
+      expect(leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, entryId)?.draft).toBe(
+        editedText,
+      );
+    });
+  });
+
+  it("preserves letters typed while files.live_join is still in flight (Finding 3)", async () => {
+    const entryId = leafEntryId("f-2026-0");
+    const initialText = riverLeafText(entryId) ?? "# Initial\n";
+    let resolveJoin: ((value: unknown) => void) | null = null;
+    const editCalls: Array<Record<string, unknown>> = [];
+
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          return new Promise((resolve) => {
+            resolveJoin = resolve;
+          });
+        }
+        if (op === "files.live_edit") {
+          editCalls.push(input as Record<string, unknown>);
+          return {
+            doc_version: 2,
+            last_applied_edit_id: (input as { client_edit_id: number }).client_edit_id,
+            accepted: true,
+            text: null,
+            dirty: true,
+            can_undo: true,
+            can_redo: false,
+            flushed: true,
+            outbox_pending: 0,
+            refused_code: null,
+            message: null,
+          };
+        }
+        if (op === "files.live_leave") {
+          return {
+            text: initialText,
+            saved_text: initialText,
+            dirty: false,
+            closed: true,
+            message: null,
+          };
+        }
+        if (op === "files.live_presence") return { published: true };
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    const frame = year();
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={frame.path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    // Wait until `files.live_join` has started (and is still pending) AND the editor is mounted.
+    await waitFor(() => {
+      expect(resolveJoin).not.toBeNull();
+    });
+    const cmEditor = document.querySelector<HTMLElement>(".cm-editor");
+    expect(cmEditor).not.toBeNull();
+
+    // User edits the document WHILE `files.live_join` is still in flight!
+    const cmView = cmEditor ? EditorView.findFromDOM(cmEditor) : null;
+    expect(cmView).not.toBeNull();
+    await act(async () => {
+      cmView?.dispatch({ changes: { from: 0, to: 0, insert: "TypedDuringJoin: " } });
+    });
+    expect(cmView?.state.doc.toString()).toContain("TypedDuringJoin: ");
+
+    // Now `files.live_join` resolves with server text that ALSO has a peer edit at the end!
+    const serverJoinText = `${initialText}\n[peer before join]`;
+    await act(async () => {
+      resolveJoin?.({
+        status: "live",
+        role: "editor",
+        live_key: `${RIVER_DOMAIN.domain}/${entryId}`,
+        text: serverJoinText,
+        base_revision: "1",
+        dirty: true,
+        can_undo: false,
+        can_redo: false,
+        no_eligible_writer: false,
+        link_state: "connected",
+        peers: [],
+        doc_version: 1,
+        message: null,
+      });
+    });
+
+    // Both the letters typed during join AND the peer's text from join MUST survive, and the
+    // typed letters must be sent to the core via `files.live_edit`!
+    await waitFor(() => {
+      expect(editCalls.length).toBeGreaterThan(0);
+      const liveEditor = document.querySelector<HTMLElement>(".cm-editor");
+      const liveView = liveEditor ? EditorView.findFromDOM(liveEditor) : null;
+      expect(liveView?.state.doc.toString()).toContain("TypedDuringJoin: ");
+      expect(liveView?.state.doc.toString()).toContain("[peer before join]");
+    });
+    expect(JSON.stringify(editCalls[0])).toContain("TypedDuringJoin: ");
   });
 });

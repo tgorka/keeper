@@ -79,6 +79,7 @@ export function LiveStatusBar({ state, onSave }: LiveStatusBarProps): React.Reac
   const isWarning =
     state.noEligibleWriter ||
     state.roleLost ||
+    state.refusedPending ||
     state.refusedCode === "files_live.entry_deleted" ||
     state.refusedCode === "files_live.too_large";
   const bannerMessage =
@@ -107,13 +108,11 @@ export function LiveStatusBar({ state, onSave }: LiveStatusBarProps): React.Reac
                   key={`${peer.actorId}:${peer.clientId}`}
                   data-testid="live-peer-chip"
                   data-actor-id={peer.actorId}
-                  className="live-peer-chip inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium text-[11px] leading-tight"
+                  className="live-peer-chip inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium text-xs leading-tight"
                   style={
                     {
-                      "--live-peer-bg-light": color.bgLight,
-                      "--live-peer-fg-light": color.fgLight,
-                      "--live-peer-bg-dark": color.bgDark,
-                      "--live-peer-fg-dark": color.fgDark,
+                      "--live-peer-bg": color.bg,
+                      "--live-peer-fg": color.fg,
                     } as React.CSSProperties
                   }
                 >

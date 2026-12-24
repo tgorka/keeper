@@ -192,6 +192,7 @@ fn follow_stream(
                     kind: kind.to_owned(),
                     entry_id: entry_id.clone(),
                     doc_version: snap.doc_version,
+                    last_applied_edit_id: snap.last_applied_edit_id,
                     text: if snap.text_changed || last_emitted.is_none() {
                         Some(snap.text.clone())
                     } else {
@@ -298,7 +299,12 @@ pub(super) fn bind(
                         let answer = session
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .edit(&input.splices, input.flush);
+                            .edit_at(
+                                input.base_version,
+                                input.client_edit_id,
+                                &input.splices,
+                                input.flush,
+                            );
                         serde_json::to_value(answer).map_err(|e| internal(&e))
                     })
                     .await
@@ -333,6 +339,7 @@ pub(super) fn bind(
                             changed,
                             text,
                             doc_version: locked.doc_version(),
+                            last_applied_edit_id: locked.last_applied_edit_id(),
                             dirty: snap.dirty,
                             can_undo: snap.can_undo,
                             can_redo: snap.can_redo,
@@ -372,6 +379,7 @@ pub(super) fn bind(
                             changed,
                             text,
                             doc_version: locked.doc_version(),
+                            last_applied_edit_id: locked.last_applied_edit_id(),
                             dirty: snap.dirty,
                             can_undo: snap.can_undo,
                             can_redo: snap.can_redo,
