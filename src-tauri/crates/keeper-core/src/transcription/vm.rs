@@ -8,7 +8,7 @@ use super::dictionary::DictionarySuggestion;
 use super::engine::TranscriptionLanguage;
 use super::model::Transcript;
 use super::plan::TrackOrigin;
-use crate::notes::media_block::{MediaPicture, MediaSound};
+use keeper_notes::media_block::{MediaPicture, MediaSound};
 
 /// Settings → Transcription.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

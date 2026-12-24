@@ -140,7 +140,7 @@ pub fn is_placeholder(rel: &str) -> bool {
 /// session rather than copied byte for byte (FR-292).
 ///
 /// Markdown, and nothing else. The vocabulary
-/// ([`crate::notes::templates::expand_body`]) is a *document* grammar: it was
+/// ([`keeper_notes::templates::expand_body`]) is a *document* grammar: it was
 /// written for prose somebody reads, and its unknown-token rule only makes
 /// sense where braces are text. A `.png` whose bytes happen to contain
 /// `{{title}}` is not a document with a placeholder in it — it is a PNG, and
@@ -160,7 +160,7 @@ pub fn expands(rel: &str) -> bool {
 /// answer feeds [`super::plan::compile_create_shaped`]'s `expanded`, so a path
 /// absent from it copies byte for byte exactly as it always did.
 ///
-/// **The vocabulary is [`crate::notes::templates::expand_body`]'s and there is
+/// **The vocabulary is [`keeper_notes::templates::expand_body`]'s and there is
 /// no second one.** A template authored in Obsidian must keep working, and a
 /// session template and a note template are both markdown somebody wrote — two
 /// grammars would mean `{{date:YYYY}}` meaning one thing in a vault and another
@@ -182,7 +182,7 @@ pub fn expands(rel: &str) -> bool {
 #[must_use]
 pub fn expansions(
     sources: &[(String, String)],
-    ctx: &crate::notes::templates::TemplateCtx,
+    ctx: &keeper_notes::templates::TemplateCtx,
 ) -> Vec<(String, String)> {
     sources
         .iter()
@@ -193,7 +193,7 @@ pub fn expansions(
             // create opens no editor. Removing the token — which is what
             // `expand_body` does — is the honest reading; leaving it in the
             // file would put keeper's own syntax into a session's prose.
-            let (rendered, _) = crate::notes::templates::expand_body(text, ctx);
+            let (rendered, _) = keeper_notes::templates::expand_body(text, ctx);
             (rendered != *text).then(|| (rel.clone(), rendered))
         })
         .collect()
@@ -900,8 +900,8 @@ mod tests {
         assert_eq!(shown, 2, "01-scope.md and pointer.md, and nothing else");
     }
 
-    fn ctx() -> crate::notes::templates::TemplateCtx {
-        crate::notes::templates::TemplateCtx {
+    fn ctx() -> keeper_notes::templates::TemplateCtx {
+        keeper_notes::templates::TemplateCtx {
             title: "Ship it".to_owned(),
             id: "01J5BBBBBBBBBBBBBBBBBBBBBB".to_owned(),
             now_local: "2026-08-17T14:35:09+02:00".to_owned(),

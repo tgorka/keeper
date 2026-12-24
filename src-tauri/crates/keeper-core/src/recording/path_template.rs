@@ -38,7 +38,7 @@
 //! This is deliberately the same vocabulary the journal template already
 //! publishes for notes (AD-65): `{yyyy}`, `{yy}`, `{mm}` and `{dd}` mean here
 //! exactly what they mean in
-//! [`crate::notes::naming::journal_path`] — its sibling, and the file to change
+//! [`keeper_notes::naming::journal_path`] — its sibling, and the file to change
 //! in step with this one. A user who has written one template has learned both,
 //! and two vocabularies that drift apart would be a bug nobody files.
 //!
@@ -116,7 +116,7 @@
 
 use std::fmt;
 
-use crate::notes::naming::{slug_stem, RESERVED_DEVICE_NAMES};
+use keeper_notes::naming::{slug_stem, RESERVED_DEVICE_NAMES};
 
 /// The template a fresh install records with: nested by year, date-first, and
 /// titled when there is a title.
@@ -1786,7 +1786,7 @@ mod tests {
         // never disagree about what a title looks like.
         assert_eq!(
             render("{yyyy}-{slug}", Some("Weekly Review — Q3!"), 1),
-            format!("2026-{}", crate::notes::naming::slug("Weekly Review — Q3!"))
+            format!("2026-{}", keeper_notes::naming::slug("Weekly Review — Q3!"))
         );
     }
 
@@ -3634,7 +3634,7 @@ mod tests {
         // filename still spell one title one way.
         assert_eq!(
             render("{yyyy}-{slug}", Some("Weekly Review — Q3!"), 1),
-            format!("2026-{}", crate::notes::naming::slug("Weekly Review — Q3!"))
+            format!("2026-{}", keeper_notes::naming::slug("Weekly Review — Q3!"))
         );
         assert_eq!(render("{yyyy}-{slug}", Some("a:b"), 1), "2026-a-b");
     }
@@ -3679,7 +3679,7 @@ mod tests {
         for token in ["{yyyy}", "{yy}", "{mm}", "{dd}"] {
             let source = format!("rec/{token}");
             let ours = render(&source, None, 1);
-            let theirs = crate::notes::naming::journal_path(&source, 2026, 8, 5);
+            let theirs = keeper_notes::naming::journal_path(&source, 2026, 8, 5);
             assert_eq!(
                 format!("{ours}.md"),
                 theirs,
@@ -3690,7 +3690,7 @@ mod tests {
         let source = "journal/{yyyy}/{yyyy}-{mm}-{dd}";
         assert_eq!(
             format!("{}.md", render(source, None, 1)),
-            crate::notes::naming::journal_path(source, 2026, 8, 5)
+            keeper_notes::naming::journal_path(source, 2026, 8, 5)
         );
     }
 

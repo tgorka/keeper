@@ -5,8 +5,8 @@
 //! README's bytes. Nothing here is stored state, so nothing here can disagree
 //! with a Finder edit for longer than one rescan (AD-110).
 
-use crate::notes::frontmatter::Frontmatter;
-use crate::notes::naming::slug;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::naming::slug;
 
 /// The zone subfolder that holds running sessions.
 pub const ACTIVE_DIR: &str = "active";
@@ -33,7 +33,7 @@ pub const README: &str = "README.md";
 /// lineage lives at `keeper.session-continues` / `keeper.session-continued-by`.
 ///
 /// Flat `session-continues` under `keeper:` rather than a second nesting
-/// level, because [`crate::notes::frontmatter`] deliberately parses exactly
+/// level, because [`keeper_notes::frontmatter`] deliberately parses exactly
 /// one level under `keeper:` and the parser does not grow for this phase —
 /// the budget AD-109 set was "a reserved-key list entry, no grammar change".
 ///
@@ -229,7 +229,7 @@ pub fn log_entries(body: &str) -> Vec<(String, String, String)> {
 /// as a [`FieldValue::Map`] — the same access shape the default-spaces reader
 /// uses for `keeper.space`.
 pub fn lineage(fm: &Frontmatter) -> Lineage {
-    use crate::notes::frontmatter::FieldValue;
+    use keeper_notes::frontmatter::FieldValue;
     let pairs = match fm.get("keeper") {
         Some(FieldValue::Map(pairs)) => pairs.as_slice(),
         _ => &[],

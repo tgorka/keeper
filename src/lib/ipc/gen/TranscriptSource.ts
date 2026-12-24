@@ -13,7 +13,7 @@ files: Array<string>,
 /**
  * Where each file sits on the transcript's timeline and which of its
  * tracks were heard as what — what turns a speaker's time span back into
- * a clip of one file's one track ([`super::assemble::best_clip`]).
+ * a clip of one file's one track (`transcription::assemble::best_clip`).
  */
 parts: Array<SourcePart>, 
 /**

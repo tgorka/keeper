@@ -19,7 +19,7 @@
  *
  * # Why this cannot drift from Rust
  *
- * `src-tauri/crates/keeper-core/src/file-size-vectors.json` is a checked-in
+ * `src-tauri/crates/keeper-notes/src/file-size-vectors.json` is a checked-in
  * table of byte counts and their exact renderings. The Rust unit test loads it
  * with `include_str!` and this module's test loads the same file from disk. A
  * change to either implementation fails on the commit that introduces it, which
@@ -38,7 +38,7 @@
 
 /**
  * The unit ladder, decimal, largest first. Mirrors `UNITS` in
- * `keeper-core/src/size.rs`; `EB` is the top rung so that `u64::MAX` renders as
+ * `keeper-notes/src/size.rs`; `EB` is the top rung so that `u64::MAX` renders as
  * "18 EB" rather than as a figure in a unit that ran out.
  */
 const UNITS: readonly (readonly [bigint, string])[] = [

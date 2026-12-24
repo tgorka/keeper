@@ -2590,7 +2590,7 @@ fn a_review_never_unseats_its_own_copy() {
         &format!("status: draft\nnotes: {}\n", "x".repeat(pad)),
     );
     let body = |text: &str| {
-        let (_, offset) = keeper_core::notes::frontmatter::Frontmatter::parse(text);
+        let (_, offset) = keeper_notes::frontmatter::Frontmatter::parse(text);
         text[offset..].to_owned()
     };
     for (target, note) in [

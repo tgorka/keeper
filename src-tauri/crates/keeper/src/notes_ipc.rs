@@ -4,7 +4,7 @@
 //! No decisions live here. Every command validates its arguments against the
 //! vault registry — which is the real containment, because Tauri's capability
 //! ACL gates core and plugin commands and not the application's own (AD-60) —
-//! and then hands the work to `notes_vault` (effects) or `keeper_core::notes`
+//! and then hands the work to `notes_vault` (effects) or `keeper_notes`
 //! (rules).
 //!
 //! Two shapes are worth knowing before reading the rest.
@@ -34,32 +34,6 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_core::archive::recordings_fts::kind_for_file_name;
-use keeper_core::notes::default_spaces;
-use keeper_core::notes::embed::{self, NoteEmbedPathVm, NoteEmbedVm};
-use keeper_core::notes::frontmatter::{FieldValue, Frontmatter};
-use keeper_core::notes::index::{IndexEntry, IndexSnapshot, TagTerms};
-use keeper_core::notes::live_editor::{self, split_note, LiveEditor, SaveBase};
-use keeper_core::notes::node_facts::MadeNote;
-use keeper_core::notes::search_index::{self, MatchWhy, SearchIndex, SEARCH_DB_FILE};
-use keeper_core::notes::template_update::{
-    self, TemplateUpdateAppliedVm, TemplateUpdateApplyReq, TemplateUpdateOfferVm,
-    TemplateUpdateResultVm,
-};
-use keeper_core::notes::vm::{EmbeddingModelVm, NoteHitVm, NoteMarksVm, NoteSearchStateVm};
-use keeper_core::notes::vm::{
-    NoteAttachSourceVm, NoteAttachTargetVm, NoteAttachmentVm, NoteBodyBatch, NoteBodyVm,
-    NoteChangeBatch, NoteConflictChoiceReq, NoteConflictVm, NoteCreateReq, NoteCreateVm, NoteCsvVm,
-    NoteDeletePlanVm, NoteDiffVm, NoteFieldsReq, NoteFlag, NoteFolderVm, NoteGalleryItemVm,
-    NoteGalleryScope, NoteGalleryVm, NoteIndexProgressVm, NoteLinkTargetVm, NoteListOp, NoteListVm,
-    NoteNodeVm, NoteQueryCheckVm, NoteQueryReq, NoteRefVm, NoteRevisionVm, NoteRowVm,
-    NoteSearchBatch, NoteSearchHitVm, NoteSearchReq, NoteSpaceReq, NoteSpaceTermsVm, NoteSpaceVm,
-    NoteTagNodeVm, NoteTagTreeVm, NoteTemplateVm, NoteVaultVm, NoteWriteVm,
-};
-use keeper_core::notes::vm::{NoteReleaseReq, NoteSpaceRefReq};
-use keeper_core::notes::{
-    attach, counts, csv, merge, naming, order, query, seed, sort, tags, templates, widget,
-    NotesError,
-};
 use keeper_core::registry;
 use keeper_core::registry::PristineNote;
 #[cfg(desktop)]
@@ -68,6 +42,32 @@ use keeper_core::vm::{
     IpcError, IpcErrorCode, RecordingNoteTargetKind, TagVocabularyEntryVm, TagVocabularyVm,
 };
 use keeper_folder::listing;
+use keeper_notes::default_spaces;
+use keeper_notes::embed::{self, NoteEmbedPathVm, NoteEmbedVm};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::index::{IndexEntry, IndexSnapshot, TagTerms};
+use keeper_notes::live_editor::{self, split_note, LiveEditor, SaveBase};
+use keeper_notes::node_facts::MadeNote;
+use keeper_notes::search_index::{self, MatchWhy, SearchIndex, SEARCH_DB_FILE};
+use keeper_notes::template_update::{
+    self, TemplateUpdateAppliedVm, TemplateUpdateApplyReq, TemplateUpdateOfferVm,
+    TemplateUpdateResultVm,
+};
+use keeper_notes::vm::{EmbeddingModelVm, NoteHitVm, NoteMarksVm, NoteSearchStateVm};
+use keeper_notes::vm::{
+    NoteAttachSourceVm, NoteAttachTargetVm, NoteAttachmentVm, NoteBodyBatch, NoteBodyVm,
+    NoteChangeBatch, NoteConflictChoiceReq, NoteConflictVm, NoteCreateReq, NoteCreateVm, NoteCsvVm,
+    NoteDeletePlanVm, NoteDiffVm, NoteFieldsReq, NoteFlag, NoteFolderVm, NoteGalleryItemVm,
+    NoteGalleryScope, NoteGalleryVm, NoteIndexProgressVm, NoteLinkTargetVm, NoteListOp, NoteListVm,
+    NoteNodeVm, NoteQueryCheckVm, NoteQueryReq, NoteRefVm, NoteRevisionVm, NoteRowVm,
+    NoteSearchBatch, NoteSearchHitVm, NoteSearchReq, NoteSpaceReq, NoteSpaceTermsVm, NoteSpaceVm,
+    NoteTagNodeVm, NoteTagTreeVm, NoteTemplateVm, NoteVaultVm, NoteWriteVm,
+};
+use keeper_notes::vm::{NoteReleaseReq, NoteSpaceRefReq};
+use keeper_notes::{
+    attach, counts, csv, merge, naming, order, query, seed, sort, tags, templates, widget,
+    NotesError,
+};
 use tauri::ipc::Channel;
 // `Emitter` and `Manager` serve the window and tray halves, which are
 // `#[cfg(desktop)]` below; on a phone the import would be unused.
@@ -934,9 +934,9 @@ async fn project_list(
         // a space the user chose a query, and it decides what that shows.
         let default_lens = default_lens(req);
         matched.retain(|entry| {
-            !keeper_core::notes::service_files::is_service_file(&entry.path, &names)
+            !keeper_notes::service_files::is_service_file(&entry.path, &names)
                 && !(default_lens
-                    && keeper_core::notes::service_files::hides_space_definition(
+                    && keeper_notes::service_files::hides_space_definition(
                         &entry.flags,
                         &req.flags,
                     ))
@@ -1051,15 +1051,15 @@ async fn project_list(
                 let (snippet, marks) = if score.ordinal == 0 {
                     (row.snippet.clone(), Vec::new())
                 } else if score.why == MatchWhy::Meaning {
-                    (keeper_core::notes::snippet::prose(&chunk, 240), Vec::new())
+                    (keeper_notes::snippet::prose(&chunk, 240), Vec::new())
                 } else {
                     // Excerpted over the chunk with each media block read as
                     // its summary, like the row: a hit near one never shows
                     // its source.
-                    let shown = keeper_core::notes::media_block::summarised_blocks(&chunk);
+                    let shown = keeper_notes::media_block::summarised_blocks(&chunk);
                     let marks = search_index::marks(&shown, &text);
                     if marks.is_empty() {
-                        (keeper_core::notes::snippet::prose(&chunk, 240), Vec::new())
+                        (keeper_notes::snippet::prose(&chunk, 240), Vec::new())
                     } else {
                         let (snippet, ranges) = search_index::excerpt(&shown, &marks, 240);
                         let marks = search_index::utf16_ranges(&snippet, &ranges);
@@ -1269,12 +1269,12 @@ fn space_definition(id: &str, name: &str, source: &str) -> SpaceDef {
     for (key, value) in pairs {
         match (key.as_str(), value) {
             ("pinned", FieldValue::Bool(pinned)) => def.pinned = *pinned,
-            ("ttl_hours", value) => match keeper_core::notes::lifetime::read_ttl_hours(value) {
+            ("ttl_hours", value) => match keeper_notes::lifetime::read_ttl_hours(value) {
                 Ok(hours) => def.ttl_hours = Some(hours),
                 Err(warning) => def.warnings.push(warning),
             },
             ("expires", value) => {
-                match keeper_core::notes::lifetime::read_expires(&value.index_string()) {
+                match keeper_notes::lifetime::read_expires(&value.index_string()) {
                     Ok(expires) => def.expires_ms = Some(expires),
                     Err(warning) => def.warnings.push(warning),
                 }
@@ -1975,7 +1975,7 @@ pub async fn notes_tag_tree(vault_id: String) -> Result<NoteTagTreeVm, IpcError>
 }
 
 /// Project one tag-tree node, recursively.
-fn tag_node_vm(node: &keeper_core::notes::tags::TagNode) -> NoteTagNodeVm {
+fn tag_node_vm(node: &keeper_notes::tags::TagNode) -> NoteTagNodeVm {
     NoteTagNodeVm {
         name: node.name.clone(),
         path: node.path.clone(),
@@ -2289,8 +2289,8 @@ pub async fn notes_gallery(
 pub async fn notes_spaces(
     vault_id: String,
     vault_ids: Vec<String>,
-) -> Result<keeper_core::notes::vm::NoteRailVm, IpcError> {
-    use keeper_core::notes::vm::{NoteRailVaultVm, NoteRailVm};
+) -> Result<keeper_notes::vm::NoteRailVm, IpcError> {
+    use keeper_notes::vm::{NoteRailVaultVm, NoteRailVm};
     let selected = if vault_ids.is_empty() {
         vec![vault_id]
     } else {
@@ -2340,17 +2340,17 @@ pub async fn notes_spaces(
         ));
     }
     Ok(NoteRailVm {
-        rows: keeper_core::notes::rail::compose_rail_multi(drives),
+        rows: keeper_notes::rail::compose_rail_multi(drives),
         vaults,
     })
 }
 
 fn compose_space_rows(spaces: Vec<NoteSpaceVm>, uncategorized: String) -> Vec<NoteSpaceVm> {
-    keeper_core::notes::rail::compose_rail(spaces, uncategorized)
+    keeper_notes::rail::compose_rail(spaces, uncategorized)
 }
 
-fn space_restore(def: &SpaceDef) -> keeper_core::notes::vm::NoteSpaceRestoreVm {
-    use keeper_core::notes::vm::NoteSpaceRestoreVm;
+fn space_restore(def: &SpaceDef) -> keeper_notes::vm::NoteSpaceRestoreVm {
+    use keeper_notes::vm::NoteSpaceRestoreVm;
     let mut restore = NoteSpaceRestoreVm {
         text: def.text.clone(),
         sort: (!def.sort.trim().is_empty()).then(|| sort::read(&def.sort).sort.canonical()),
@@ -2392,10 +2392,7 @@ fn space_vm(def: SpaceDef, updated_ms: Option<i64>) -> NoteSpaceVm {
         pinned: def.pinned,
         ttl_hours: def.ttl_hours,
         expires_ms: def.expires_ms,
-        expiry_phrase: keeper_core::notes::lifetime::expiry_phrase(
-            notes_vault::now_ms(),
-            def.expires_ms,
-        ),
+        expiry_phrase: keeper_notes::lifetime::expiry_phrase(notes_vault::now_ms(), def.expires_ms),
         text: def.text,
         parent: None,
         leaf_name: def.name.clone(),
@@ -2433,7 +2430,7 @@ fn saved_space_row(vault_id: &str, saved: NoteSpaceVm) -> Result<NoteSpaceVm, Ip
         })
         .collect();
     rows.push(saved);
-    keeper_core::notes::rail::compose_rail_multi([(
+    keeper_notes::rail::compose_rail_multi([(
         vault.id.clone(),
         vault.name.clone(),
         compose_space_rows(rows, String::new()),
@@ -2461,7 +2458,7 @@ pub async fn notes_space_touch(
     vault_id: String,
     space_id: String,
 ) -> Result<NoteSpaceVm, IpcError> {
-    use keeper_core::notes::lifetime;
+    use keeper_notes::lifetime;
     let vault = vault_of(&vault_id)?;
     let entry = space_entry_of(&vault, &space_id)?;
     let source = notes_vault::read_note(&vault, &entry.path).map_err(notes_error)?;
@@ -2494,7 +2491,7 @@ pub async fn notes_space_touch(
 pub async fn notes_space_park(
     vault_id: String,
     label: String,
-    req: keeper_core::notes::vm::NoteSpaceParkReq,
+    req: keeper_notes::vm::NoteSpaceParkReq,
 ) -> Result<NoteSpaceVm, IpcError> {
     static PARK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = PARK_LOCK.lock().await;
@@ -2510,7 +2507,7 @@ pub async fn notes_space_park(
     let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
     let mut terms = Vec::new();
     for (tag, term) in req.tag_terms {
-        let negation = if term == keeper_core::notes::index::NoteTagTerm::Exclude {
+        let negation = if term == keeper_notes::index::NoteTagTerm::Exclude {
             "-"
         } else {
             ""
@@ -2540,7 +2537,7 @@ pub async fn notes_space_park(
             template: None,
             folder: None,
             pinned: false,
-            ttl_hours: Some(keeper_core::notes::lifetime::PARKED_SEARCH_TTL_HOURS),
+            ttl_hours: Some(keeper_notes::lifetime::PARKED_SEARCH_TTL_HOURS),
             text: req.text,
         },
         true,
@@ -2900,8 +2897,8 @@ async fn save_space(
                 _ => None,
             };
             let expires = stored.unwrap_or_else(|| {
-                FieldValue::Str(keeper_core::notes::lifetime::expiry_stamp(
-                    keeper_core::notes::lifetime::expires_at(notes_vault::now_ms(), hours),
+                FieldValue::Str(keeper_notes::lifetime::expiry_stamp(
+                    keeper_notes::lifetime::expires_at(notes_vault::now_ms(), hours),
                 ))
             });
             pairs.push(("expires".to_owned(), expires));
@@ -2937,10 +2934,10 @@ async fn save_space(
     let id = crate::ids::new_ulid();
     let mut pairs = with_presentation(pairs);
     if let Some(hours) = space.ttl_hours.filter(|hours| *hours > 0) {
-        let expires = keeper_core::notes::lifetime::expires_at(notes_vault::now_ms(), hours);
+        let expires = keeper_notes::lifetime::expires_at(notes_vault::now_ms(), hours);
         pairs.push((
             "expires".to_owned(),
-            FieldValue::Str(keeper_core::notes::lifetime::expiry_stamp(expires)),
+            FieldValue::Str(keeper_notes::lifetime::expiry_stamp(expires)),
         ));
     }
     let front = Frontmatter::serialise_new(&[
@@ -3011,7 +3008,7 @@ pub async fn notes_space_terms(query: String) -> Result<NoteSpaceTermsVm, IpcErr
 /// Parse-only, for the live underline while a query is typed.
 #[tauri::command]
 pub async fn notes_space_validate(query: String) -> Result<NoteQueryCheckVm, IpcError> {
-    Ok(match keeper_core::notes::query::parse(&query) {
+    Ok(match keeper_notes::query::parse(&query) {
         Ok(_) => NoteQueryCheckVm {
             ok: true,
             message: None,
@@ -3060,7 +3057,7 @@ pub async fn notes_widget(
     let snapshot = notes_vault::snapshot(&vault_id)
         .ok_or_else(|| notes_error(NotesError::VaultUnknown(vault_id.clone())))?;
     let mut parsed =
-        keeper_core::notes::query::parse(&kind.effective_query(&argument)).map_err(|error| {
+        keeper_notes::query::parse(&kind.effective_query(&argument)).map_err(|error| {
             notes_error(NotesError::Query {
                 message: error.message,
                 token_index: error.token_index,
@@ -3430,7 +3427,7 @@ fn unwritten_row(vault_id: &str, target: &str, predicates: &[String]) -> NoteRow
         predicates: predicates.to_vec(),
         unresolved_target: target.to_owned(),
         head_rev: String::new(),
-        order: keeper_core::notes::order::NoteOrder::default(),
+        order: keeper_notes::order::NoteOrder::default(),
     }
 }
 
@@ -4258,8 +4255,8 @@ pub async fn notes_set_order(
     let entry = entry_of(&vault_id, &note_id)?;
     let source = notes_vault::read_note(&vault, &entry.path).map_err(notes_error)?;
     let updated = match order {
-        Some(order) => keeper_core::notes::order::set_order_in(&source, order),
-        None => keeper_core::notes::order::clear_order_in(&source),
+        Some(order) => keeper_notes::order::set_order_in(&source, order),
+        None => keeper_notes::order::clear_order_in(&source),
     };
     notes_vault::write_edited(&vault, &entry.path, &source, &updated).map_err(notes_error)
 }
@@ -4990,7 +4987,7 @@ pub(crate) fn forget_session(
     rel: &str,
     session_id: &str,
 ) -> Result<SessionForgotten, NotesError> {
-    use keeper_core::notes::{media_block, note_recording};
+    use keeper_notes::{media_block, note_recording};
 
     let keys = amend_block(vault, rel, |text| {
         note_recording::without_session_keys(text, session_id)
@@ -5061,7 +5058,7 @@ pub async fn notes_search(
 }
 
 /// The one content scan of a vault (story 123.8): the index's entries in
-/// order, each note read once, `keeper_core::notes::search::find`, at most
+/// order, each note read once, `keeper_notes::search::find`, at most
 /// `limit` hits. The notes view's search and the socket's `notes.search`
 /// ([`crate::module_ports`]) both run it, through the adapter's
 /// [`keeper_core_adapter::notes::scan`]. `sink` answers `false` to stop.
@@ -5330,7 +5327,7 @@ fn template_before(vault_id: &str, rel: &str) -> Option<String> {
 /// one.
 ///
 /// Nothing here writes. The whole command is reads plus
-/// [`keeper_core::notes::template_update`]'s arithmetic, which is what makes
+/// [`keeper_notes::template_update`]'s arithmetic, which is what makes
 /// "offered, never automatic" a property of the code rather than of the UI.
 #[tauri::command]
 pub async fn notes_template_update_preview(
@@ -5978,7 +5975,7 @@ fn resolve_attach_source(vault: &Vault, source: &Path) -> NoteAttachSourceVm {
 /// which is otherwise the same search: a note that already embeds one of these
 /// files must not be offered as somewhere to put it, and the surface can only
 /// know that if this says so. The rule itself —
-/// [`keeper_core::notes::attach::already_attached`] — is the same one
+/// [`keeper_notes::attach::already_attached`] — is the same one
 /// `src/lib/notes/attach.ts` applies to the open editor's buffer, pinned to it
 /// by `attach-vectors.json`.
 ///
@@ -6502,7 +6499,7 @@ pub async fn notes_csv_from_table(
 pub async fn notes_embed_read(vault_id: String, target: String) -> Result<NoteEmbedVm, IpcError> {
     let vault = vault_of(&vault_id)?;
     let (rel, path) = embed_path(&vault, &target)?;
-    let file = keeper_core::text_file::open_text_file(&path).map_err(|error| {
+    let file = keeper_notes::text_file::open_text_file(&path).map_err(|error| {
         tracing::warn!(%rel, %error, "notes: could not read an embedded file");
         notes_error(NotesError::NotFound(format!("{rel}: {error}")))
     })?;
@@ -6877,7 +6874,7 @@ async fn stream_changes(
         // deleted space, a query that no longer parses — still reaches the
         // rail, which is the edit this revision exists to deliver.
         let spaces =
-            keeper_core::notes::service_files::space_definitions_revision(index.borrow().entries());
+            keeper_notes::service_files::space_definitions_revision(index.borrow().entries());
         let rows = match current_window(platform.as_ref(), &vault).await {
             Ok(rows) => rows,
             Err(_) => {
@@ -7673,10 +7670,10 @@ fn contained_in_profile(vault: &Vault, rel_path: &str) -> Result<PathBuf, IpcErr
 /// not the markdown with its links rewritten, which would mean the exported
 /// file is no longer the note and cannot be diffed against the vault's copy.
 /// The neighbourhood is reproduced instead of the links being edited. The full
-/// argument is in `keeper_core::notes::export`'s module doc.
+/// argument is in `keeper_notes::export`'s module doc.
 ///
 /// **Three crates, one decision each.** Which files the note needs is
-/// `keeper_core::notes::export::plan` — pure, and asked through the same
+/// `keeper_notes::export::plan` — pure, and asked through the same
 /// candidate order the embed viewer resolves in, so an export carries the file
 /// the note *renders*. Whether and where they may be copied is
 /// `keeper_sync::export`. This function is the adapter that holds a vault: it
@@ -7719,7 +7716,7 @@ pub async fn notes_export(
         // inside the vault is asked of the drive or fetched: `../x` is
         // refused here, before any fetch, as `export_note` refuses it.
         let in_vault = |candidate: &str| keeper_paths::lexical_join(&vault.root, candidate).ok();
-        let plan = keeper_core::notes::export::plan(&body, ATTACHMENTS_DIR, &|candidate: &str| {
+        let plan = keeper_notes::export::plan(&body, ATTACHMENTS_DIR, &|candidate: &str| {
             crate::note_protocol::contained_read(&vault, candidate).is_some()
                 || in_vault(candidate)
                     .is_some_and(|path| crate::files_drives::in_drive_at(&path) == Some(true))
@@ -7767,7 +7764,7 @@ mod node_tests;
 
 #[cfg(test)]
 mod tests {
-    use keeper_core::notes::index::NoteTagTerm;
+    use keeper_notes::index::NoteTagTerm;
 
     /// A file dialog that returns what a test says the person chose.
     struct ChosenPicker(Option<Vec<PathBuf>>, Mutex<Vec<String>>);
@@ -7875,7 +7872,7 @@ mod tests {
             link_predicates: Default::default(),
             flags: Vec::new(),
             snippet: String::new(),
-            order: keeper_core::notes::order::NoteOrder::default(),
+            order: keeper_notes::order::NoteOrder::default(),
         }
     }
 
@@ -7911,8 +7908,7 @@ mod tests {
         )
         .expect("parked space");
         let parked = notes_vault::read_space_entry(&vault, "spaces/parked.md").expect("entry");
-        let snapshot =
-            keeper_core::notes::index::IndexBuilder::from_entries(vec![parked]).snapshot();
+        let snapshot = keeper_notes::index::IndexBuilder::from_entries(vec![parked]).snapshot();
         assert_eq!(uncategorized_query(&vault, &snapshot), "");
         std::fs::remove_dir_all(vault.local_path).ok();
     }
@@ -8068,7 +8064,7 @@ mod tests {
         // Nothing selected, and a space read from the secondary drive: that
         // drive's index can change this list, so it wakes it (AD-306).
         let mut scoped = default_query(None);
-        scoped.spaces = vec![keeper_core::notes::vm::NoteSpaceRefReq {
+        scoped.spaces = vec![keeper_notes::vm::NoteSpaceRefReq {
             vault_id: "secondary".into(),
             space_id: "space".into(),
         }];
@@ -8341,7 +8337,7 @@ mod tests {
         lock_body(&body_sub(&editor).expect("live")).report(typed.to_owned(), &opened);
 
         assert!(amend_block(&vault, rel, |text| {
-            Some(keeper_core::notes::note_recording::with_recording_tags(
+            Some(keeper_notes::note_recording::with_recording_tags(
                 text, "hesperia",
             ))
         })
@@ -8374,7 +8370,7 @@ mod tests {
         let opened = rev_of(&editor);
 
         assert!(amend_block(&vault, rel, |text| {
-            Some(keeper_core::notes::note_recording::with_recording_tags(
+            Some(keeper_notes::note_recording::with_recording_tags(
                 text, "hesperia",
             ))
         })
@@ -8404,7 +8400,7 @@ mod tests {
         std::fs::write(vault.root.join(rel), "---\ntitle: Standup\n---\nAgenda.\n").expect("note");
 
         assert!(amend_block(&vault, rel, |text| {
-            Some(keeper_core::notes::note_recording::with_recording_tags(
+            Some(keeper_notes::note_recording::with_recording_tags(
                 text, "hesperia",
             ))
         })
@@ -8461,7 +8457,7 @@ mod tests {
         });
 
         assert!(amend_block(&vault, rel, |text| {
-            Some(keeper_core::notes::note_recording::with_recording_tags(
+            Some(keeper_notes::note_recording::with_recording_tags(
                 text, "hesperia",
             ))
         })
@@ -8989,7 +8985,7 @@ mod tests {
             predicates: Vec::new(),
             unresolved_target: String::new(),
             head_rev: String::new(),
-            order: keeper_core::notes::order::NoteOrder::default(),
+            order: keeper_notes::order::NoteOrder::default(),
         }
     }
 

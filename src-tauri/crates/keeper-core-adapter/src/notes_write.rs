@@ -5,7 +5,7 @@
 //! (AD-65): never `..`, never absolute, never keeper's, Obsidian's or git's
 //! own folders.
 
-use keeper_core::notes::naming::note_filename;
+use keeper_notes::naming::note_filename;
 use keeper_notes_api::{
     CreateAnswer, CreateInput, NoteRef, RenameInput, TrashAnswer, TrashInput, MAX_BODY_BYTES,
     MAX_TAGS, MAX_TITLE_CHARS,

@@ -21,13 +21,13 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::notes::frontmatter::Frontmatter;
-use crate::notes::index::IndexEntry;
-use crate::notes::naming::{is_ulid, note_title};
-use crate::notes::order::{read_order, NoteOrder};
-use crate::notes::search::fold_cmp;
-use crate::notes::tags::note_tags;
 use crate::sessions::shape::{KindTag, Shape, TaskStatus};
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::index::IndexEntry;
+use keeper_notes::naming::{is_ulid, note_title};
+use keeper_notes::order::{read_order, NoteOrder};
+use keeper_notes::search::fold_cmp;
+use keeper_notes::tags::note_tags;
 
 /// One markdown file of the pool, already read by the shell.
 ///
@@ -65,11 +65,11 @@ pub struct PoolEntry {
     /// Frontmatter tags unioned with inline `#a/b`, normalised (one set).
     pub tags: Vec<String>,
     /// Every frontmatter key flattened to a string, exactly as the notes index
-    /// flattens one ([`crate::notes::frontmatter::FieldValue::index_string`]).
+    /// flattens one ([`keeper_notes::frontmatter::FieldValue::index_string`]).
     ///
     /// Carried so a pool file can answer `field:status=todo` — which is what
     /// the board's four columns *are* (FR-259). Projecting a `PoolEntry` into
-    /// an [`crate::notes::index::IndexEntry`] is what runs a space over the
+    /// an [`keeper_notes::index::IndexEntry`] is what runs a space over the
     /// pool, and an entry with an empty `fields` map would make every `field:`
     /// term silently false: the board would draw four empty columns over a
     /// session full of tasks and look like it was working.
@@ -116,7 +116,7 @@ impl PoolEntry {
     }
 }
 
-/// Project a pool file into what [`crate::notes::query::eval`] already takes.
+/// Project a pool file into what [`keeper_notes::query::eval`] already takes.
 ///
 /// **The one evaluator, asked a second question.** A session's spaces are the
 /// same saved queries notes have — same grammar, same chips, same editor — so
@@ -129,7 +129,7 @@ impl PoolEntry {
 /// `updated_ms` is derived from it so `date:` and a `modified` sort answer
 /// something rather than treating every file as born at the epoch. The
 /// frontmatter `created`/`updated` keys still win where present, because
-/// [`crate::notes::query::resolve_date`] reads `fields` first; this is only the
+/// [`keeper_notes::query::resolve_date`] reads `fields` first; this is only the
 /// floor beneath them.
 ///
 /// Three of [`IndexEntry`]'s fields are deliberately **not** filled:
@@ -140,7 +140,7 @@ impl PoolEntry {
 ///   plausible-looking guess would be a number some later cache could trust.
 /// - `links` is empty, so `link:`/`backlink:` select nothing in a session
 ///   space. That is the same degradation an unbound `link:` already takes in
-///   notes (see [`crate::notes::query::bind_index`]): those two predicates are
+///   notes (see [`keeper_notes::query::bind_index`]): those two predicates are
 ///   answered by a whole-index resolver, and a session pool is not an index.
 ///   Extracting outbound links here would make `link:` half-work — matching
 ///   literal paths but never a `[[Wikilink]]` — which is worse than not
@@ -361,7 +361,7 @@ pub fn read(files: &[PoolFile<'_>]) -> Vec<PoolEntry> {
 ///   markdown is read wherever it sits (FR-285): a sitting filed into `log/`
 ///   is dated by its name like every other one.
 /// - **tasks** — by `order` through [`f64::total_cmp`], then folded title.
-///   The same two terms [`crate::notes::order::cmp_order`] uses, for the same
+///   The same two terms [`keeper_notes::order::cmp_order`] uses, for the same
 ///   reason: a comparator that returned `Equal` for two distinct files would
 ///   let hash order reshuffle the board between launches.
 /// - **about, prompts, refs** — by folded filename ascending. Prompts are
@@ -490,7 +490,7 @@ pub fn log_view_with_bodies(pool: &Pool, texts: &[&str]) -> Vec<(String, String,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notes::order::{NoteOrderSource, DEFAULT_NOTE_ORDER};
+    use keeper_notes::order::{NoteOrderSource, DEFAULT_NOTE_ORDER};
 
     const ULID: &str = "01J5AAAAAAAAAAAAAAAAAAAAAA";
 
@@ -1042,10 +1042,10 @@ mod tests {
     fn selects(query: &str, rel: &str, text: &str) -> bool {
         let entry = read_one(file(rel, text));
         let projected = as_index_entry(&entry, 0);
-        let parsed = crate::notes::query::parse(query)
+        let parsed = keeper_notes::query::parse(query)
             .unwrap_or_else(|err| panic!("parse `{query}`: {}", err.message));
         let mut body = || entry.body(text).to_owned();
-        crate::notes::query::eval(&parsed, &projected, &mut body, 0)
+        keeper_notes::query::eval(&parsed, &projected, &mut body, 0)
     }
 
     /// The five zone spaces are five `tag:` queries, and each one has to select
@@ -1184,8 +1184,8 @@ mod tests {
         ));
         let projected = as_index_entry(&stated, 1_700_000_000_000_000_000);
         assert_eq!(
-            crate::notes::query::resolve_date(crate::notes::query::DateField::Modified, &projected),
-            crate::notes::query::stamp_ms("2020-01-02").expect("a readable stamp"),
+            keeper_notes::query::resolve_date(keeper_notes::query::DateField::Modified, &projected),
+            keeper_notes::query::stamp_ms("2020-01-02").expect("a readable stamp"),
             "the file's own word outranks the filesystem's"
         );
     }

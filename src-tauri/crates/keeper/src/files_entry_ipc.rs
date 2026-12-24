@@ -414,10 +414,10 @@ fn write_refused(refusal: &WriteRefusal) -> IpcError {
     }
 }
 
-/// Extract editable text from a [`keeper_core::text_file::TextFileVm`], refusing
+/// Extract editable text from a [`keeper_notes::text_file::TextFileVm`], refusing
 /// oversize or non-text files so a partial prefix is never written back.
 fn editable_source(
-    file: keeper_core::text_file::TextFileVm,
+    file: keeper_notes::text_file::TextFileVm,
     subpath: &str,
 ) -> Result<String, IpcError> {
     match file.text {
@@ -428,8 +428,8 @@ fn editable_source(
     }
 }
 
-/// Map a [`keeper_core::notes::NotesError`] from the vault writer to an [`IpcError`].
-fn notes_write_error(error: keeper_core::notes::NotesError) -> IpcError {
+/// Map a [`keeper_notes::NotesError`] from the vault writer to an [`IpcError`].
+fn notes_write_error(error: keeper_notes::NotesError) -> IpcError {
     tracing::warn!(%error, "files: a vault write failed");
     IpcError {
         code: IpcErrorCode::Internal,
@@ -531,9 +531,9 @@ pub(crate) fn read_text_in<F: DriveReplica>(
     open: impl FnOnce() -> Result<F, String>,
     held: &HeldDrive,
     subpath: &str,
-) -> Result<keeper_core::text_file::TextFileVm, IpcError> {
+) -> Result<keeper_notes::text_file::TextFileVm, IpcError> {
     let resolved = resolve_in(open, held, subpath)?;
-    keeper_core::text_file::open_text_file(&resolved)
+    keeper_notes::text_file::open_text_file(&resolved)
         .map_err(|err| open_failure(format!("could not read {subpath}: {err}")))
 }
 
@@ -543,7 +543,7 @@ pub async fn sync_read_text(
     state: tauri::State<'_, AppState>,
     id: String,
     subpath: String,
-) -> Result<keeper_core::text_file::TextFileVm, IpcError> {
+) -> Result<keeper_notes::text_file::TextFileVm, IpcError> {
     let _ = &state;
     let named = subpath.clone();
     tokio::task::spawn_blocking(move || {
@@ -824,7 +824,7 @@ fn read_frontmatter_in<F: DriveReplica>(
     scope
         .route(vault, &held.folder, subpath)
         .map_err(|refusal| write_refused(&refusal))?;
-    let file = keeper_core::text_file::open_text_file(&resolved)
+    let file = keeper_notes::text_file::open_text_file(&resolved)
         .map_err(|err| open_failure(format!("could not read {subpath}: {err}")))?;
     let source = editable_source(file, subpath)?;
     Ok(keeper_core::file_properties::block_of(&source).to_owned())
@@ -867,7 +867,7 @@ fn write_frontmatter_in<F: DriveReplica>(
     let route = scope
         .route(vault, &held.folder, subpath)
         .map_err(|refusal| write_refused(&refusal))?;
-    let file = keeper_core::text_file::open_text_file(&resolved)
+    let file = keeper_notes::text_file::open_text_file(&resolved)
         .map_err(|err| open_failure(format!("could not read {subpath}: {err}")))?;
     let source = editable_source(file, subpath)?;
     let next = keeper_core::file_properties::replace_block(&source, expect, frontmatter, subpath)

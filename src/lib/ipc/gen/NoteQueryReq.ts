@@ -31,7 +31,7 @@ hideServiceFiles: boolean,
  * chip that produces these has three states and a tag is in exactly one of
  * them: keyed by tag, "include and exclude the same tag" is a request that
  * cannot be written down rather than one
- * [`IndexEntry::matches_tags`](crate::notes::index::IndexEntry::matches_tags)
+ * [`IndexEntry::matches_tags`](crate::index::IndexEntry::matches_tags)
  * has to resolve by precedence. An off chip is an absent key — a term that
  * admits everything has no business on the wire.
  */

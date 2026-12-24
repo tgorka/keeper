@@ -14,12 +14,6 @@ use chrono::Local;
 use keeper_core::archive::recordings::relative_session_path;
 use keeper_core::archive::recordings::DurabilityProbe;
 use keeper_core::error::{CoreError, RecordingError};
-#[cfg(desktop)]
-use keeper_core::notes::frontmatter::Frontmatter;
-#[cfg(desktop)]
-use keeper_core::notes::recording_note::{self, NoteStub, SessionFacts};
-#[cfg(desktop)]
-use keeper_core::notes::NotesError;
 use keeper_core::platform::Platform;
 use keeper_core::recording::path_template::PathTemplate;
 use keeper_core::recording::{
@@ -38,6 +32,12 @@ use keeper_core::vm::{
     RecordingSessionMetaVm, RecordingSettingsVm, RecordingSourcesVm, RecordingStatusVm,
     RecordingSummaryVm, RecordingTargetVm, RecordingUiState, ScreenRecordingAccess, TccPermission,
 };
+#[cfg(desktop)]
+use keeper_notes::frontmatter::Frontmatter;
+#[cfg(desktop)]
+use keeper_notes::recording_note::{self, NoteStub, SessionFacts};
+#[cfg(desktop)]
+use keeper_notes::NotesError;
 use keeper_recorder::destination::{
     destination_profile_vms, effective_path_template, effective_recording_destination,
     read_capture_sources, read_recording_settings, resolve_destination_dir, write_capture_sources,

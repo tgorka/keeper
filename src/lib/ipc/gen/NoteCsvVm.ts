@@ -5,7 +5,7 @@ import type { NoteCsvRowVm } from "./NoteCsvRowVm";
  * A CSV attachment projected as a table (Story 44.16, FR-172).
  *
  * Cells, not bytes: the file's quoting, terminators and byte-order mark stay
- * in [`crate::notes::csv`], which is the only thing that ever writes them
+ * in [`crate::csv`], which is the only thing that ever writes them
  * back. The webview holds displayed values and the coordinates they came from,
  * so an edit is "row 4, column 2 is now this" rather than a re-serialised
  * file — the webview cannot reformat what it cannot spell.
@@ -43,7 +43,7 @@ notices: Array<string>,
  * The separator the file is actually written with, as a one-character
  * string: `","`, `";"`, `"\t"` or `"|"`.
  *
- * Detected from the bytes ([`crate::notes::csv::detect_delimiter`]), not
+ * Detected from the bytes ([`crate::csv::detect_delimiter`]), not
  * assumed: a European Excel export is semicolon-separated, and keeper drew
  * the owner's real attachment as a single column for exactly as long as
  * this was a constant comma.

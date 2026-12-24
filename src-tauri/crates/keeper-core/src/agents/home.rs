@@ -621,7 +621,7 @@ pub fn parse_agent_toml(
             folder: folder.to_owned(),
         });
     }
-    let table: Table = crate::toml_order::from_str(text)
+    let table: Table = keeper_notes::toml_order::from_str(text)
         .map_err(|error| HomeRefusal::Syntax(error.message().to_owned()))?;
     let root = Section::new("", &table, ROOT_KEYS)?;
 

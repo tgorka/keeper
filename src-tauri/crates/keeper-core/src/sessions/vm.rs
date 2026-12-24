@@ -276,7 +276,7 @@ pub struct SessionReferenceVm {
     /// The `http(s)` address of an external row, `None` for every other kind.
     pub url: Option<String>,
     /// Why a missing row is missing, naming the paths keeper looked in —
-    /// [`crate::notes::embed::not_found_notice`]'s acceptance criterion, in a
+    /// [`keeper_notes::embed::not_found_notice`]'s acceptance criterion, in a
     /// session's frame. `None` for everything that resolved.
     pub notice: Option<String>,
 }
@@ -406,7 +406,7 @@ pub struct SessionTaskVm {
     /// between two others writes one number rather than renumbering the rest.
     pub order: f64,
     /// The order is the file's own rather than a default keeper supplied —
-    /// [`crate::notes::order::NoteOrderSource::Own`].
+    /// [`keeper_notes::order::NoteOrderSource::Own`].
     pub order_is_own: bool,
     /// Tags beyond the kind, for filtering and for the card's own chips.
     pub tags: Vec<String>,
@@ -502,7 +502,7 @@ pub struct SessionRecordSkipVm {
 /// One space definition in a zone's `_spaces/`, projected for the rail and the
 /// editor (FR-261, AD-121).
 ///
-/// Deliberately field-for-field [`crate::notes::vm::NoteSpaceVm`] minus the two
+/// Deliberately field-for-field [`keeper_notes::vm::NoteSpaceVm`] minus the two
 /// things a session space does not have — a template (a session's files are made
 /// by the file verbs, not by a space) and a limit (a session holds tens of files,
 /// not thousands, so a cap would only ever hide one). Same names, same meanings,
@@ -552,7 +552,7 @@ pub struct SessionSpaceVm {
     /// How many rows this space's section RENDERS, or `None` for all of them
     /// (Story 51.3, FR-290).
     ///
-    /// Not a selection cap. [`crate::notes::vm::NoteSpaceVm`]'s `limit` narrows
+    /// Not a selection cap. [`keeper_notes::vm::NoteSpaceVm`]'s `limit` narrows
     /// what the query asks the index for; this narrows what one card draws, and
     /// the header keeps counting the whole selection so a capped section can say
     /// how much it is not showing. Capping the selection instead would make that
@@ -802,7 +802,7 @@ pub struct SessionTemplateEntryVm {
 
 /// What the editor sends to save one session space (FR-261).
 ///
-/// [`crate::notes::vm::NoteSpaceReq`]'s twin, minus `limit` and `template` for
+/// [`keeper_notes::vm::NoteSpaceReq`]'s twin, minus `limit` and `template` for
 /// [`SessionSpaceVm`]'s reasons, and with `id` meaning a path rather than a
 /// ULID: `None` creates a file whose name is derived from the name, `Some(rel)`
 /// rewrites that exact file and never moves it.
@@ -969,7 +969,7 @@ pub struct SessionSpacesRestoredVm {
 
 /// A streamed content search over one zone (FR-267).
 ///
-/// The twin of [`crate::notes::vm::NoteSearchReq`] rather than a variation on
+/// The twin of [`keeper_notes::vm::NoteSearchReq`] rather than a variation on
 /// it (AD-114): the two scans read different folders — a zone can never be a
 /// vault, since a subfolder that is both is refused at profile validation — so
 /// they are two searches, and a request that pretended otherwise would have to
