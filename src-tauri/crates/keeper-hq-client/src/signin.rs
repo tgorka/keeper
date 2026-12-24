@@ -598,10 +598,10 @@ impl Hq {
     /// sign-in of it — is cancelled first, unless its request is sent.
     pub(super) fn consider_sign_in(&self) {
         let account = self.sign_in.account();
-        let mut inner = lock(&self.inner);
-        if inner.stopped {
+        if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        let mut inner = lock(&self.inner);
         let Some(server) = inner.server.clone() else {
             return;
         };
@@ -770,8 +770,9 @@ impl Hq {
         inner.sign_in.retry = Some(waiting.abort_handle());
     }
 
-    /// Whether the attempt holding `committed` may send its request now:
-    /// its configuration is the current one, it is still the running
+    /// Whether the attempt holding `committed` may send its request now: this
+    /// process goes on, so somebody will keep the answer ([`Hq::settle`]), its
+    /// configuration is the current one, it is still the running
     /// attempt, and the account is still the one it was started for. If so,
     /// it is marked sent, under the same lock a restart cancels under.
     fn commit(&self, generation: u64, account: &AccountState, committed: &Arc<AtomicBool>) -> bool {
@@ -783,7 +784,7 @@ impl Hq {
                 .running
                 .as_ref()
                 .is_some_and(|running| Arc::ptr_eq(&running.committed, committed));
-        if !current || now != *account {
+        if !current || now != *account || self.stopped.load(Ordering::SeqCst) {
             return false;
         }
         committed.store(true, Ordering::SeqCst);
@@ -911,7 +912,10 @@ impl Hq {
             Err(error) => {
                 let why = route_sentence(server, &error);
                 return match ask {
-                    Ask::New => Attempted::Done(Outcome::Unsure(why)),
+                    Ask::New => Attempted::Done(Outcome::Unsure(format!(
+                        "{why} Whether {host} took this device is not known, so keeper asks \
+                         again only when you sign in again or restart keeper."
+                    ))),
                     // Asked again it is the same device, or one the server
                     // says it no longer knows.
                     Ask::Adopt => Attempted::Done(Outcome::Unanswered(why)),
@@ -1022,7 +1026,7 @@ impl Hq {
             let mut inner = lock(&self.inner);
             // Kept for the next start when this service has stopped
             // meanwhile: nothing opens after a stop.
-            let set = inner.server.as_ref() == Some(server) && !inner.stopped;
+            let set = inner.server.as_ref() == Some(server) && !self.stopped.load(Ordering::SeqCst);
             if set {
                 inner.refusals.clear();
             }

@@ -1034,6 +1034,42 @@ async fn who_signed_in_meanwhile_is_tried_when_the_first_is_refused() {
     assert_eq!(world.asked("/devices/enroll").len(), 2);
 }
 
+/// A process that ends while an attempt still waits for its token: the token
+/// may come, but nothing is sent with it, for nobody would keep the answer.
+/// And the end waits for no lock of the service's, which a keychain's question
+/// may hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ending_process_sends_no_enrolment() {
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let mint = world.sign_in.hold_next();
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    world.until_asked("/auth/config", 1).await;
+
+    let (taken, is_taken) = mpsc::channel();
+    let (free, freed) = mpsc::channel::<()>();
+    let asked = {
+        let hq = Arc::clone(&hq);
+        std::thread::spawn(move || {
+            let _inner = lock(&hq.inner);
+            taken.send(()).expect("told");
+            let _ = freed.recv();
+        })
+    };
+    is_taken.recv().expect("taken");
+    tokio::time::timeout(Duration::from_secs(2), hq.settle())
+        .await
+        .expect("the end waits for no lock");
+    free.send(()).expect("free");
+    asked.join().expect("ends");
+
+    mint.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.sign_in.minted.load(Ordering::SeqCst), 1, "it came");
+    assert!(world.asked("/devices/enroll").is_empty());
+}
+
 /// Nobody was signed in when the renewal came due: it waits, and somebody
 /// signing in ends the wait at once instead of after up to six hours.
 #[tokio::test]

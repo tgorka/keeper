@@ -360,8 +360,6 @@ struct Inner {
     push_told: Option<(String, String, Option<push::PushTarget>)>,
     /// Sign-in enrolment on this configuration ([`signin`]).
     sign_in: signin::SignInMemo,
-    /// [`Hq::shutdown`] ran, and no start since: nothing signs in or opens.
-    stopped: bool,
     /// This device's name as of the last restart or rename ([`Hq::device_renamed`]):
     /// a credential bound to another host is signed in again under it.
     /// `None` while the name is not known yet (iOS before setup ran).
@@ -417,6 +415,10 @@ pub struct Hq {
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
     changes: watch::Sender<u64>,
+    /// [`Hq::shutdown`] or [`Hq::settle`] ran, and no start since: nothing
+    /// signs in or opens. Not behind [`Hq::inner`], which a keychain's question
+    /// may hold for a minute: an ending process waits for no lock.
+    stopped: std::sync::atomic::AtomicBool,
     /// Held, shared, by an enrolment from its request to its answer kept
     /// ([`Hq::settle`]).
     sending: Arc<tokio::sync::RwLock<()>>,
@@ -573,6 +575,7 @@ impl Hq {
             contacts: Arc::default(),
             status,
             changes,
+            stopped: std::sync::atomic::AtomicBool::new(false),
             sending: Arc::default(),
             account_moved: watch::channel(0).0,
             live: watch::channel(0).0,
@@ -825,7 +828,7 @@ impl Hq {
     /// does — then ask the server which of them sync.
     pub async fn start(&self) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
-        lock(&self.inner).stopped = false;
+        self.stopped.store(false, Ordering::SeqCst);
         self.restart().await?;
         self.follow_windows();
         Ok(())
@@ -864,7 +867,7 @@ impl Hq {
         let retired = {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
-            inner.stopped = true;
+            self.stopped.store(true, Ordering::SeqCst);
             Self::retire_all(&mut inner)
         };
         retire(retired).await;
@@ -876,7 +879,9 @@ impl Hq {
     /// account's session has spent its token; lost, neither can be asked for
     /// again. The caller bounds it.
     pub async fn settle(&self) {
-        lock(&self.inner).stopped = true;
+        // First: an attempt that comes to its request later finds it
+        // ([`Hq::commit`]), and one that came before holds `sending`.
+        self.stopped.store(true, Ordering::SeqCst);
         drop(self.sending.write().await);
         keeper_core::org_account::session::settle().await;
     }

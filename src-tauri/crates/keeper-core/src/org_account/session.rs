@@ -534,7 +534,11 @@ pub async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
     let here = lock_here(item_key).lock_owned().await;
     let beside = match platform.data_dir() {
         Ok(data_dir) if BESIDE => lock_beside(&lock_path(&data_dir, item_key), HOLD_AT_MOST).await,
-        _ => Beside::Unlocked,
+        Ok(_) => Beside::Unlocked,
+        Err(error) => {
+            no_lock(&error);
+            Beside::Unlocked
+        }
     };
     Held {
         key: item_key.to_owned(),
@@ -590,11 +594,11 @@ fn open_lock(path: &Path) -> Option<File> {
                 .write(true)
                 .open(path)
         })
-        .inspect_err(no_lock)
+        .inspect_err(|error| no_lock(error))
         .ok()
 }
 
-fn no_lock(error: &std::io::Error) {
+fn no_lock(error: &impl std::fmt::Display) {
     tracing::warn!(%error, "account: the session's lock could not be taken; only this process is kept apart");
 }
 

@@ -4696,8 +4696,8 @@ no agents server, so nobody renewed the device's sign-in and nobody adopted the 
 - **Nothing remembered.** The window keeps what it once read from the keychain for its whole life. Not the account's items in daemon mode:
   the service may have spent what it remembers.
 - **What was sent is finished.** The provider retires the old token when it is asked, so what it answers is stored even when whoever asked is
-  gone by then: another account, or a restart. The service's stop and every way the app ends wait up to five seconds for that and for an adoption on its way, whose answer is the device's
-  new credential, and from then on nothing new is refreshed. For the app that is its very last event, for a Mac's own Quit asks for no exit first.
+  gone by then: another account, or a restart. The service's stop and the app's quit, close and restart wait up to five seconds for that and for an adoption on its way, whose answer is the device's
+  new credential, and from then on nothing more is refreshed or asked for. For the app that is its very last event, for a Mac's own Quit asks for no exit first.
 - **What decided nothing is tried again by itself**, after half a minute and then ever later, up to six hours: a service starts before the network does, and nobody
   asks it again. A keyring that does not answer counts as that, and no longer as *signed out*. While nobody answered, Settings says so and shows no code field. A *new* device whose
   answer never came is not asked for again by itself, for the server may have made one already. Somebody who signs in while another's request is on its way is tried when that one is refused.
@@ -4713,6 +4713,6 @@ no agents server, so nobody renewed the device's sign-in and nobody adopted the 
   that nobody is signed in. A keyring that is locked again between reading the session and storing the new one can leave the two with different copies. The lock
   belongs to a data directory and the keychain to the person, so two keepers with data directories of their own and one account are not kept apart. On macOS the keychain may ask
   whether the service may read what the app wrote; that was not run on a Mac. Where the lock's file cannot be made or locked, each process has its own lock alone, and the log says so. A refresh that takes the
-  provider longer than an ending process waits is lost, and so is one whose answer cannot be read. Who holds the lock for more than six minutes, by a keychain's question nobody answers, may store a session after the
-  person signed out without waiting for it. While the keyring is locked at the service's start, the agents server is not open at all, and Settings shows it as without one, the code field included.
+  provider longer than an ending process waits is lost, and so is one whose answer cannot be read. So is one under way when the app is killed, by a signal at a logout for one, or crashes, or when a phone suspends it. Who holds the lock for more than
+  six minutes, by a keychain's question nobody answers, may store its session after the person signed out without waiting for it, or over the one of somebody who signed in. While the keyring is locked at the service's start, the agents server is not open at all, and Settings shows it as without one, the code field included.
 - **Status / owner:** decided and built 2026-12-24; the owner.
