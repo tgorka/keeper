@@ -106,7 +106,7 @@ export interface Heard<T> {
 const REOPEN_MS = 30_000;
 
 /** One of the shell's subscriptions. A build without the feature has `none` of it. */
-function streamed<T>(
+export function streamed<T>(
   source: string,
   none: T,
   fallback: string,

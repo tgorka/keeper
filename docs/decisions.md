@@ -3985,3 +3985,28 @@ makes the same digest now and says stale or current by it. An older source with 
 - **Refused:** a revision of the folder that counts its members' changes, which would be a write for every sentence; asking
   the server for the digest, which the map cannot do offline; and calling a text current when a member is missing.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
+
+## D-86 — The Devices stone lists the person's devices, on their own drive alone
+
+graph-modules E05 S2: the stone of the module `devices` lists every device of the person's, as Settings does. The figures of
+this one stay as D-82 has them. How it looks: [river.md](river.md).
+
+- **The person's own drive is a personal one that names them and nobody else**, the rule by which the local socket lets an
+  agent into one. The kind alone does not say whose a drive is: a person may be a member of somebody else's. In any other
+  drive a node of this module is a plain folder: Activity has no line of devices there, also while the code of Devices
+  loads, and no settings node of it is offered. While it is not known who is in a drive its node does not count, and
+  where no node does Devices has a stone of its own.
+- **This one is first, whatever became of it.** Then the others by name, as a person counts (`phone 2` before `phone 10`),
+  and the removed ones last, each saying `Removed`. Where this one was removed itself it says so in its place.
+- **A silent device has no figure, and no zero.** Another device says `Shares no figures`. What one shares later (E05 S3) stands under
+  its row, as the figures of this one do.
+- **Why others are missing is said**: no server is set, keeper will not contact its address, this device is not connected or
+  was removed, the list is not here yet or could not be read. Without a server this one is called `This device`: the name is
+  the server's.
+- **Two streams keeper had, no new command.** Of the server's status only the phase, the name and the devices are kept, so
+  that nothing on the map moves when a message waits to be sent.
+- **A phone has the stone too** once it knows another device. It says that it does not tell what it uses.
+- **Known limit.** Until keeper has read its server's address, for a moment after it starts, the status says that none is
+  set, and so does the stone; Settings says the same then.
+- **Refused:** going by the kind of a drive alone; removing a device from the stone, which stays in Settings.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner.

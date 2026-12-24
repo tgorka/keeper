@@ -12,6 +12,7 @@ import type { PlacesChange } from "@/components/graph-journey/places/contract";
 import { KEEPER_WINDOWS_CHANGED_EVENT } from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
+import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import type { RecordingAudioDestinationVm } from "@/lib/ipc/gen/RecordingAudioDestinationVm";
@@ -90,6 +91,17 @@ function windows(): KeeperWindowVm[] {
   };
   return [main, ...opened.values()].map((one) => ({ ...one, focused: one.label === front }));
 }
+
+/** Listed with the two of `?hq=connected` until the server's directory forgets it: last on the Devices stone. */
+export const REMOVED_DEVICES: readonly HqDeviceVm[] = [
+  {
+    clientId: "ana.1c2d3e4f",
+    name: "keeper on an old laptop",
+    addedAtMs: Date.UTC(2025, 2, 3),
+    thisDevice: false,
+    revoked: true,
+  },
+];
 
 /** A machine that is a little busy, never the same twice. */
 function facts(): DeviceFactsVm {

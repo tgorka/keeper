@@ -5,20 +5,36 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   deviceFacts: vi.fn(),
   deviceNameGet: vi.fn(),
+  hqStatusSubscribe: vi.fn(),
+  hqStatusUnsubscribe: vi.fn(async () => undefined),
+  hqDomainsSubscribe: vi.fn(),
+  hqDomainsUnsubscribe: vi.fn(async () => undefined),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
-import { type DeviceNameVm, deviceFacts, deviceNameGet } from "@/lib/ipc/client";
+import {
+  type DeviceNameVm,
+  deviceFacts,
+  deviceNameGet,
+  hqDomainsSubscribe,
+  hqStatusSubscribe,
+  hqStatusUnsubscribe,
+} from "@/lib/ipc/client";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
+import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
 import { platformStore } from "@/lib/stores/platform";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { deviceFixture, domainsFixture, PEOPLE, statusFixture } from "@/test/hq-status-fixture";
+import { activityVm } from "./activity";
 import { ageWords, DevicesPlace, devicesVm } from "./devices";
 import { DevicesSettings, deviceSettings } from "./devices-settings";
+import { type MyDevices, myDevices } from "./devices-signal";
+import { DEVICES_SIGN, loadingPlace } from "./later";
 import type { NodeAt } from "./module-nodes";
 import { type NodeSettings, offerSettings, settingsStore } from "./module-settings";
 import { publishedStore, showPlaces } from "./published";
-import { DEVICE_EVERY_MS, type DeviceRead } from "./signals";
+import { DEVICE_EVERY_MS, type DeviceRead, type Heard } from "./signals";
 
 const NOW = Date.UTC(2026, 11, 22, 12);
 const MINUTE = 60_000;
@@ -37,10 +53,23 @@ const FACTS: DeviceFactsVm = {
   ],
 };
 
+const READ: DeviceRead = { facts: FACTS, failed: false, nowMs: NOW };
+const HERE = deviceFixture("laptop", { thisDevice: true });
+const heard = (devices: HqDeviceVm[], over = {}): Heard<MyDevices> => ({
+  value: myDevices(statusFixture({ devices, ...over })),
+  failed: null,
+});
+/** A server, and no device on it but this one. */
+const ALONE = heard([HERE]);
+
 const vmOf = (
-  device: DeviceRead | null = { facts: FACTS, failed: false, nowMs: NOW },
+  device: DeviceRead | null = READ,
   at: readonly NodeAt[] = [],
-) => devicesVm({ device, at }) as PlaceVm;
+  mine: Heard<MyDevices> = ALONE,
+) => devicesVm({ device, at, mine }) as PlaceVm;
+/** The devices of the list, without what stands under one. */
+const listed = (vm: PlaceVm | undefined) =>
+  vm?.face.rows.filter(({ inset }) => !inset).map(({ title, detail }) => [title, detail]);
 const detail = (vm: PlaceVm, id: string) => vm.face.rows.find((row) => row.id === id)?.detail;
 
 describe("devicesVm", () => {
@@ -54,10 +83,12 @@ describe("devicesVm", () => {
     expect(vm.reading).toMatchObject({ tone: "quiet", text: "Processor 34%" });
   });
 
-  it("is reading before the first answer, and has no rows where keeper cannot ask", () => {
+  it("is reading before the first answer, and has no figures where keeper cannot ask", () => {
     const first = vmOf({ facts: null, failed: false, nowMs: 0 });
     expect(detail(first, "device:cpu")).toBe("Reading");
-    expect(vmOf(null, AT)?.face).toMatchObject({ rows: [], note: null });
+    const phone = vmOf(null, AT);
+    expect(phone.face.rows.map(({ id }) => id)).toEqual(["device:this"]);
+    expect(phone.face.note).toBe("A phone does not tell keeper what it uses.");
     expect(vmOf(null)).toBeNull();
   });
 
@@ -109,6 +140,87 @@ describe("devicesVm", () => {
   });
 });
 
+describe("the person's devices", () => {
+  const PHONE = deviceFixture("phone 2");
+  const TABLET = deviceFixture("Tablet");
+  const OLD = deviceFixture("another laptop", { revoked: true });
+
+  it("are this one first, though it comes second, then the others by name (E05-REQ-08)", () => {
+    const vm = vmOf(READ, AT, heard([TABLET, HERE, deviceFixture("phone 10"), PHONE]));
+    expect(listed(vm)).toEqual([
+      ["laptop", "This device"],
+      ["phone 2", "Shares no figures"],
+      ["phone 10", "Shares no figures"],
+      ["Tablet", "Shares no figures"],
+    ]);
+    // What this one uses stands under it, before the next.
+    expect(vm.face.rows.map(({ inset }) => inset === true).join()).toBe(
+      "false,true,true,true,true,false,false,false",
+    );
+    expect(vm.face.note).toBe("Read 4 seconds ago.");
+  });
+
+  it("have a removed one last, which says so (E05-REQ-08)", () => {
+    const vm = vmOf(READ, AT, heard([OLD, TABLET, HERE]));
+    expect(listed(vm)).toEqual([
+      ["laptop", "This device"],
+      ["Tablet", "Shares no figures"],
+      ["another laptop", "Removed"],
+    ]);
+  });
+
+  it("have no figure where they share none, and no zero (E05-REQ-10)", () => {
+    const { rows } = vmOf(READ, AT, heard([HERE, TABLET, OLD])).face;
+    const others = rows.slice(rows.findIndex(({ title }) => title === "Tablet"));
+    expect(others).toHaveLength(2);
+    for (const row of others) {
+      expect(row.inset).toBeUndefined();
+      expect(row.detail).not.toMatch(/\d/);
+    }
+  });
+
+  it.each([
+    ["noServer", "no agents server is set"],
+    ["notPaired", "this device is not connected to your agents server"],
+    ["refused", "keeper will not contact the address of your agents server"],
+  ] as const)("are this one alone while %s, and it is said why (E05-REQ-08)", (phase, why) => {
+    const vm = vmOf(READ, AT, heard([], { phase, device: null }));
+    expect(listed(vm)).toEqual([["This device", null]]);
+    expect(detail(vm, "device:cpu")).toBe("34% in use");
+    expect(vm.face.note).toBe(`Read 4 seconds ago. Your other devices are not known: ${why}.`);
+  });
+
+  it("are as last known once this one was removed", () => {
+    const removed = { phase: "removed" as const };
+    const vm = vmOf(READ, AT, heard([TABLET, { ...HERE, revoked: true }], removed));
+    expect(listed(vm)).toEqual([
+      ["laptop", "This device, Removed"],
+      ["Tablet", "Shares no figures"],
+    ]);
+    const why = "this device was removed from your agents server";
+    expect(vm.face.note).toContain(`The others as last known: ${why}.`);
+    expect(listed(vmOf(READ, AT, heard([], removed)))).toEqual([
+      ["laptop", "This device, Removed"],
+    ]);
+  });
+
+  it("are not said to be none before the list is here, or when it did not come", () => {
+    const yet = "Read 4 seconds ago. Your other devices are not known yet.";
+    expect(vmOf(READ, AT, { value: null, failed: null }).face.note).toBe(yet);
+    expect(vmOf(READ, AT, heard([])).face.note).toBe(yet);
+    expect(listed(vmOf(READ, AT, heard([])))).toEqual([["laptop", "This device"]]);
+    const failed = "Your other devices could not be read.";
+    expect(vmOf(READ, AT, { value: null, failed }).face.note).toBe(`Read 4 seconds ago. ${failed}`);
+  });
+
+  it("are listed on a phone that knows others, also where no drive has the node", () => {
+    expect(listed(vmOf(null, [], heard([HERE, TABLET])))).toEqual([
+      ["laptop", "This device"],
+      ["Tablet", "Shares no figures"],
+    ]);
+  });
+});
+
 describe("DevicesPlace", () => {
   const place = () => publishedStore.getState().places.find(({ id }) => id === "devices");
   const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -119,6 +231,17 @@ describe("DevicesPlace", () => {
       .mockReset()
       .mockImplementation(async () => ({ ...FACTS, atMs: Date.now() }));
     platformStore.setState({ disclosure: null });
+    vi.mocked(hqStatusUnsubscribe).mockClear();
+    vi.mocked(hqStatusSubscribe)
+      .mockReset()
+      .mockImplementation(async (hear) => {
+        hear(statusFixture({ devices: [HERE] }));
+        return "status";
+      });
+    vi.mocked(hqDomainsSubscribe).mockImplementation(async (hear) => {
+      hear(domainsFixture({ alpha: "personal", beta: "group", gamma: "general" }));
+      return "domains";
+    });
     showPlaces(["devices"]);
   });
   afterEach(() => {
@@ -162,11 +285,76 @@ describe("DevicesPlace", () => {
     await later(MINUTE);
     expect(deviceFacts).not.toHaveBeenCalled();
     expect(place()?.reading.text).toBe("Not read here");
-    expect(place()?.face).toMatchObject({
-      rows: [],
-      note: null,
-      empty: "A phone does not tell keeper what it uses.",
+    expect(listed(place())).toEqual([["laptop", "This device"]]);
+    expect(place()?.face.note).toBe("A phone does not tell keeper what it uses.");
+  });
+
+  it("stands on the person's own drive alone, never on one of several people (INV-1)", async () => {
+    const at = ["alpha", "beta", "gamma"].map((domain) => ({ ...AT[0], domain, node: "dev" }));
+    render(<DevicesPlace at={at} />);
+    await later(0);
+    expect(place()?.folders).toEqual(["keeper://d/alpha/node/dev"]);
+    expect(place()?.within?.(["alpha", "beta"])).not.toBeNull();
+    expect(place()?.within?.(["beta", "gamma"])).toBeNull();
+  });
+
+  it("says nothing in a drive's activity while its code is on the way (INV-1)", () => {
+    const parts = [loadingPlace(DEVICES_SIGN)];
+    const activity = activityVm({ agents: { value: [], failed: null }, parts });
+    expect(activity.face.rows.map(({ title, detail }) => [title, detail])).toEqual([
+      ["Devices", "Loading"],
+    ]);
+    expect(activity.within?.(["beta"])?.face.rows).toEqual([]);
+  });
+
+  it("leaves a drive of the person's own as soon as somebody else is in it (INV-1)", async () => {
+    let say = (_drives: Parameters<typeof domainsFixture>[0]) => {};
+    vi.mocked(hqDomainsSubscribe).mockImplementation(async (hear) => {
+      say = (drives) => hear(domainsFixture(drives));
+      say({ alpha: ["personal", PEOPLE.unknown] });
+      return "domains";
     });
+    render(<DevicesPlace at={AT} />);
+    await later(0);
+    expect(place()?.folders).toEqual([]);
+    act(() => say({ alpha: "personal" }));
+    expect(place()?.folders).toEqual(["keeper://d/alpha/node/a-dev"]);
+    act(() => say({ alpha: ["personal", PEOPLE.both] }));
+    expect(place()?.folders).toEqual([]);
+    expect(place()?.within?.(["alpha"])).toBeNull();
+  });
+
+  it("stands on no drive's node while it is not known whose the drive is (INV-1)", async () => {
+    vi.mocked(hqDomainsSubscribe).mockRejectedValue(new Error("no answer"));
+    render(<DevicesPlace at={AT} />);
+    await later(0);
+    expect(place()?.folders).toEqual([]);
+    expect(place()?.within?.(["alpha"])).toBeNull();
+    expect(listed(place())).toEqual([["laptop", "This device"]]);
+  });
+
+  it("follows the list, over one subscription that ends with the map", async () => {
+    let say = (_devices: HqDeviceVm[]) => {};
+    vi.mocked(hqStatusSubscribe).mockImplementation(async (hear) => {
+      say = (devices) => hear(statusFixture({ devices }));
+      say([HERE]);
+      return "status";
+    });
+    const { unmount } = render(
+      <>
+        <DevicesPlace at={AT} />
+        <DevicesPlace at={AT} />
+      </>,
+    );
+    await later(0);
+    act(() => say([deviceFixture("Tablet"), HERE]));
+    expect(listed(place())).toHaveLength(2);
+    act(() => say([deviceFixture("Tablet", { revoked: true }), HERE]));
+    expect(listed(place())?.[1]).toEqual(["Tablet", "Removed"]);
+    expect(hqStatusSubscribe).toHaveBeenCalledTimes(1);
+    expect(hqStatusUnsubscribe).not.toHaveBeenCalled();
+    unmount();
+    expect(vi.mocked(hqStatusUnsubscribe).mock.calls).toEqual([["status"]]);
   });
 
   it("tells when the device stopped answering, and stops with the map", async () => {
@@ -205,9 +393,15 @@ describe("the settings of this device (E05-REQ-04)", () => {
 
   it("lead to its section, and say so when the name could not be read", async () => {
     vi.mocked(deviceNameGet).mockRejectedValue(new Error("no answer"));
+    vi.mocked(hqDomainsSubscribe).mockImplementation(async (hear) => {
+      hear(domainsFixture({ alpha: "personal", beta: "group" }));
+      return "domains";
+    });
     offerSettings(["devices"]);
     settingsStore.setState({ devices: "asked" });
-    render(<DevicesSettings settings={[{ ...AT[0], node: "a-set", title: "My devices" }]} />);
+    const mine = { ...AT[0], node: "a-set", title: "My devices" };
+    // A node of a drive of several people configures nothing of the person's devices.
+    render(<DevicesSettings settings={[mine, { ...mine, domain: "beta", title: "Gadgets" }]} />);
     const said = () => settingsStore.getState().devices as NodeSettings;
     await vi.waitFor(() => expect(said()).not.toBe("asked"));
     expect(said()).toMatchObject({
