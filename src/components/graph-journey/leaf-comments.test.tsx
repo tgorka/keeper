@@ -185,7 +185,8 @@ describe("LeafViewer passage comments (story 1.4, CV/AD-9)", () => {
       expect(screen.getByRole("button", { name: /Comment on selection/i })).toBeEnabled(),
     );
     fireEvent.keyDown(screen.getByTestId("journey-viewer"), {
-      key: "C",
+      key: "Ç",
+      code: "KeyC",
       altKey: true,
       shiftKey: true,
     });

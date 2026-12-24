@@ -44,7 +44,7 @@ export interface CommentsPanelProps {
   onClearComments(): void;
   /**
    * Takes the finished draft (<= 8,000 chars) and opens it as an unsent draft in the chat.
-   * Comments are cleared ONLY when this resolves to `true`.
+   * The comments it holds are removed ONLY when this resolves to `true`; what did not fit stays.
    */
   onPutInChat: PutCommentsInChat;
   /** Close the comments panel. */
@@ -153,14 +153,21 @@ export function CommentsPanel({
 
   const onPutClick = async () => {
     if (comments.length === 0 || submitting) return;
+    const handed = comments.slice(0, formatted.includedCount);
+    const left = formatted.omittedCount;
     setSubmitting(true);
     setErrorMessage(null);
     setStatusMessage(null);
     try {
       const opened = await onPutInChat(formatted.text);
       if (opened) {
-        onClearComments();
-        setStatusMessage("Draft opened in chat. Nothing was sent.");
+        // What did not fit, or came while the chat opened, waits here for the next draft.
+        for (const item of handed) onRemoveComment(item.id);
+        setStatusMessage(
+          left === 0
+            ? "Draft opened in chat. Nothing was sent."
+            : `Draft opened in chat. Nothing was sent. ${left} ${left === 1 ? "comment" : "comments"} did not fit and still ${left === 1 ? "waits" : "wait"} here.`,
+        );
       } else {
         setErrorMessage("The chat did not open. Your comments are still here.");
       }

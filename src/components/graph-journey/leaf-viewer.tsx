@@ -1069,7 +1069,8 @@ export function LeafViewer({
       event.shiftKey &&
       !event.ctrlKey &&
       !event.metaKey &&
-      event.key.toLowerCase() === "c"
+      // macOS types another letter with Option held, so the key itself counts too.
+      (event.code === "KeyC" || event.key.toLowerCase() === "c")
     ) {
       event.preventDefault();
       event.stopPropagation();

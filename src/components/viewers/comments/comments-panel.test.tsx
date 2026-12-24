@@ -153,4 +153,31 @@ describe("CommentsPanel (story 1.4, reusable by story 1.5)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Remove comment on p/i }));
     expect(screen.queryByText("First note.")).not.toBeInTheDocument();
   });
+
+  it("keeps the comments that did not fit into the draft for the next one", async () => {
+    const comment = (id: string, note: string): PassageComment => ({
+      id,
+      fileLink: "keeper://drive/alpha/node/f-2026-1",
+      fileName: "Winter light.html",
+      quote: "x".repeat(4_500),
+      anchor: { kind: "selector", selector: `#${id}` },
+      note,
+    });
+    const onPutInChat = vi.fn<(draft: string) => Promise<boolean>>(async () => true);
+    render(
+      <Harness
+        initialComments={[comment("one", "First note."), comment("two", "Second note.")]}
+        onPutInChat={onPutInChat}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Put in the chat" }));
+    await waitFor(() => expect(screen.queryByText("First note.")).not.toBeInTheDocument());
+    expect(screen.getByText("Second note.")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("1 comment did not fit");
+
+    fireEvent.click(screen.getByRole("button", { name: "Put in the chat" }));
+    await waitFor(() => expect(screen.queryByText("Second note.")).not.toBeInTheDocument());
+    expect(onPutInChat.mock.calls[1]?.[0]).toContain("Second note.");
+  });
 });
