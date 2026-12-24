@@ -67,9 +67,10 @@ export type JourneyActionRequest = InDrives &
     | { kind: "delete"; node: GraphRiverNodeVm }
     /** A file of its own that starts as this one is, kept beside its main file (D-90). */
     | { kind: "variant"; node: GraphRiverNodeVm }
-    // Other dialogs' (`LeaveOutDialog`, `RulesDialog`), which stand in this one's place.
+    // Other dialogs' (`LeaveOutDialog`, `RulesDialog`, `BundleDialog`), which stand in this one's place.
     | { kind: "leave-out"; node: GraphRiverNodeVm }
     | { kind: "rules"; node: GraphRiverNodeVm }
+    | { kind: "export"; node: GraphRiverNodeVm }
   );
 
 export type JourneyActionOutcome =
@@ -80,6 +81,12 @@ export type JourneyActionOutcome =
   /** A place's rules were written: the line that says so, with its way back. */
   | { kind: "ruled"; done: TopicDone };
 
+/** Another dialog's request, which stands in this one's place. */
+const isElsewhere = (
+  request: JourneyActionRequest,
+): request is Extract<JourneyActionRequest, { kind: "leave-out" | "rules" | "export" }> =>
+  request.kind === "leave-out" || request.kind === "rules" || request.kind === "export";
+
 export interface JourneyActionDialogProps {
   request: JourneyActionRequest | null;
   client: CoreClient;
@@ -88,6 +95,8 @@ export interface JourneyActionDialogProps {
   filesShell?: JourneyFilesShell;
   /** What a drive leaves out of the search: the other dialog's alone. */
   leftOut?: LeftOutPort;
+  /** Asks for a folder of this computer: the export's alone. */
+  pickFolder?(): Promise<string | null>;
   onClose(): void;
   onComplete(outcome: JourneyActionOutcome): void;
 }
@@ -146,7 +155,7 @@ export function JourneyActionDialog({
   useEffect(() => {
     const again = started.current === request;
     started.current = request;
-    if (request === null || request.kind === "leave-out" || request.kind === "rules") return;
+    if (request === null || isElsewhere(request)) return;
     if (previousFocusRef.current === null && document.activeElement instanceof HTMLElement) {
       previousFocusRef.current = document.activeElement;
     }
@@ -278,7 +287,7 @@ export function JourneyActionDialog({
     return () => window.removeEventListener("keydown", onWindowKeyDown, true);
   }, [request, restoreFocusAndClose]);
 
-  if (request === null || request.kind === "leave-out" || request.kind === "rules") return null;
+  if (request === null || isElsewhere(request)) return null;
 
   const heading =
     request.kind === "create-file"

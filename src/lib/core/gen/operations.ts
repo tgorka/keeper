@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "620ed711d2c5a00ca08e899bbfb6f5ac1168ac866dfbe85fe5df44e32700cb8b";
+export const CATALOGUE_DIGEST = "d75a5d109a2f732123740fa5122c267ecd287e4c5004a3c028d2de975b5edd0b";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -2276,6 +2276,46 @@ export type GraphEditVm = {
   kind: "move_topic";
   node_id: string;
   to: string;
+};
+
+/**
+ * `graph.export`: write a collection with everything below it into a folder of
+ * this computer. Only the person at keeper's own window asks for it.
+ */
+export type GraphExportInput = {
+  /**
+   * The folder, topic or module that leaves.
+   */
+  collection: string;
+  /**
+   * Where it goes: the whole path of a folder that is there, is empty and
+   * lies in no drive.
+   */
+  folder: string;
+  /**
+   * The `run` of an answer that was still at work: how far it is now. Left
+   * out, an export is started.
+   */
+  run?: string | null;
+  target: GraphEditTarget;
+};
+
+export type GraphExportLeftVm = {
+  name: string;
+  why: string;
+};
+
+export type GraphExportOutput = {
+  assets: number;
+  folder: string;
+  left_out: Array<GraphExportLeftVm>;
+  of: number;
+  ok: boolean;
+  pages: number;
+  private: number;
+  run?: string;
+  sentence: string;
+  ties_left: number;
 };
 
 export type GraphFindGroupVm = {
@@ -6075,6 +6115,12 @@ export interface CoreOperations {
     effect: "write";
     input: GraphApplyInput;
     output: GraphDiscardOutput;
+  };
+  "graph.export": {
+    kind: "command";
+    effect: "decide";
+    input: GraphExportInput;
+    output: GraphExportOutput;
   };
   "graph.find": {
     kind: "query";

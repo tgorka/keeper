@@ -64,6 +64,7 @@ pub mod drive_readers;
 pub mod drives;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod headless;
+mod okf_files;
 // Its tests run on Linux too: the plist and the switch over a recorded
 // launchctl. Only the switch's caller (keeper's Settings) is macOS-only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]

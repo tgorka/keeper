@@ -1088,6 +1088,7 @@ mod tests {
                 "edit",
                 "edit-version",
                 "enqueue",
+                "export",
                 "find",
                 "history",
                 "inspect",

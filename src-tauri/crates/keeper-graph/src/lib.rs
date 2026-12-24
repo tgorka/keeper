@@ -28,6 +28,10 @@
 
 pub use keeper_graph_protocol as protocol;
 
+// `export_tests` composes the module with a file of the composition root's.
+#[cfg(test)]
+extern crate self as keeper_graph;
+
 pub mod annotation;
 pub mod client;
 pub mod marks;

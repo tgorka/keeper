@@ -82,7 +82,7 @@ pub struct DocumentLink {
 /// The relations a document's own text gives.
 pub(super) const DOCUMENT_RELATIONS: [&str; 3] = ["okf:links_to", SOURCES, SUPERSEDED_BY];
 /// The relation to what something was made from.
-const SOURCES: &str = "sources";
+pub(super) const SOURCES: &str = "sources";
 
 /// What a document is read against.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -511,7 +511,7 @@ impl Graph<'_> {
     }
 
     /// The live entry at drive-relative `path` under the root `root`.
-    fn entry_at(&self, root: &str, path: &str) -> Result<Option<String>, String> {
+    pub(super) fn entry_at(&self, root: &str, path: &str) -> Result<Option<String>, String> {
         let mut at = root.to_owned();
         for name in path.split('/').filter(|name| !name.is_empty()) {
             let found = self
@@ -564,7 +564,11 @@ impl Graph<'_> {
 
     /// What the documents of the drive whose top folder is entry `root` are
     /// read against.
-    fn document_rules(&self, overlay: &Overlay, root: &str) -> Result<DocumentRules, String> {
+    pub(super) fn document_rules(
+        &self,
+        overlay: &Overlay,
+        root: &str,
+    ) -> Result<DocumentRules, String> {
         let drive = self.bound(overlay, root)?;
         let okf_version = drive
             .as_ref()
@@ -1711,12 +1715,17 @@ fn in_a_marked_folder(
     folders: &[Entry],
 ) -> Result<bool, String> {
     for folder in folders {
-        let node = graph.bound(overlay, &folder.id)?;
-        if node.is_some_and(|node| node.properties.get(INTEGRITY) == Some(&json!(UNTRUSTED))) {
+        if is_marked(graph, overlay, &folder.id)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether the node of `entry` says that it is outside content.
+pub(super) fn is_marked(graph: &Graph<'_>, overlay: &Overlay, entry: &str) -> Result<bool, String> {
+    let node = graph.bound(overlay, entry)?;
+    Ok(node.is_some_and(|node| node.properties.get(INTEGRITY) == Some(&json!(UNTRUSTED))))
 }
 
 /// The title of `item` where its text gives none: a document's as the import

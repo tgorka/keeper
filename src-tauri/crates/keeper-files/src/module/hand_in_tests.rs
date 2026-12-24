@@ -343,3 +343,29 @@ fn what_cannot_be_handed_in_is_refused() {
     let refused = crate::module::answer(&w.files, "files.hand_in", input).expect_err("refused");
     assert_eq!(refused, elsewhere());
 }
+
+/// graph-modules E06 S6: the graph is given a file whole, whatever its bytes are,
+/// or a sentence; and the folder it takes for the mark of a drive is the one
+/// keeper makes there.
+#[test]
+fn the_graph_is_given_a_file_whole_or_told_why() {
+    use crate::module::{entry_file, AWAY};
+    let w = World::new();
+    let plan = crate::Target::Path {
+        drive: "notes".to_owned(),
+        path: "A/plan.md".to_owned(),
+    };
+    let plan = w.files.resolve(&plan).expect("the plan").id;
+    let file = entry_file(&w.files, &plan).expect("its file");
+    assert_eq!(std::fs::read(file).expect("read"), b"A plan.\n");
+    let source = w.replica.source(DOMAIN);
+    let elsewhere = tempfile::tempdir().expect("state");
+    let away = Files::new(SERVER_URL, source, None, &Layout::under(elsewhere.path()));
+    let away = away.expect("the files");
+    assert_eq!(entry_file(&away, &plan), Err(AWAY.to_owned()));
+    assert!(entry_file(&w.files, "no-entry").is_err());
+    assert_eq!(
+        keeper_folder::volume::MARKER_DIR,
+        keeper_graph_api::DRIVE_MARK
+    );
+}

@@ -1,0 +1,68 @@
+/* A place leaves as a bundle, in the frame of the map's other dialogs. */
+.journey-bundle-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: 100%;
+}
+
+/* In a low window the fields scroll under the heading. */
+.journey-bundle-dialog > .journey-action-form {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.journey-bundle-folder {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.journey-bundle-folder > .journey-action-btn {
+  flex: none;
+}
+
+.journey-bundle-path {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.journey-bundle-left h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.journey-bundle-left ul {
+  max-height: 30dvh;
+  margin: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  list-style: none;
+  font-size: 13px;
+}
+
+.journey-bundle-left ul:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 2px;
+}
+
+.journey-bundle-left li {
+  overflow-wrap: anywhere;
+  color: var(--muted-foreground);
+}
+
+.journey-bundle-left li + li {
+  margin-top: 6px;
+}
+
+.journey-bundle-left strong {
+  color: var(--foreground);
+  font-weight: 500;
+}

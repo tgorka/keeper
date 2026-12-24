@@ -4,7 +4,7 @@ licence: written from documentation; no upstream code is copied
 copyright: the drive's scripts carry no licence and no notice (no LICENSE in the drive's root or in `.okf/`, no header in the scripts); the owner's statement is pending (OA-95-2), so ruling R137 option (b) applies: nothing of their code was read
 files read: `.okf/OKF-0.2-digest.md`, `.okf/config.yaml` (its comments), the `okf` command's own usage text, generated `index.md` listings in the drive; the scripts were only run — their functions' names and signatures taken from `inspect`, their answers recorded by `tests/fixtures/okf/generate.py`
 ported: the YAML subset of the config and of frontmatter (`yaml.rs`); load_config with bundles, exclude, guides, no_index and listed and the defaults of a key left out (`config.rs`); _match, is_excluded with guides winning, Config.bundle_for with the innermost bundle (`matcher.rs`); split_frontmatter, Doc.title, Doc.description, the reserved names (`doc.rs`); a reader of okf_index.render's listing grammar (`index.rs`); okf_links.resolve (`links.rs`) — each as behaviour, from the digest and the fixtures
-not ported: okf validate, okf links' graph and RDF output, okf migrate, okf_index's walk and renderer (keeper reads listings, it never writes them: D-21), the predicate and annotation readers, IRIs and CURIEs
+not ported: okf validate, okf links' graph and RDF output, okf migrate, okf_index's walk and renderer (keeper writes no listing into a drive: D-21; the one of a bundle it exports is 0.3's own, `write.rs`), the predicate and annotation readers, IRIs and CURIEs
 changed: Python to Rust, written without the source. Where the drive's fallback YAML parser and PyYAML disagree (a single-quoted `''`, a trailing ` # comment` on a plain value — `yaml.json`), this follows PyYAML, which the drive's tools use whenever it is installed; a timestamp stays a string where PyYAML builds a date; a non-string scalar in a config field is its text where Python keeps the number
 revisit: when the owner states a licence (OA-95-2) — then (a): read and port the scripts, commit the drive's config as a fixture — or when `.okf/bin/` changes: re-run `generate.py` and diff the fixtures
 
@@ -29,6 +29,7 @@ code of the project was read or copied. Its worked example of section 4.3 is a r
 - The answers of the drive's tools (the fixtures below) stay what a drive before 0.3 gets.
 - Read more kindly than the text asks: a bare text in `sources` is its entry's `resource`.
 - Not read: `usage_window`, the keys of computations (section 10), and 0.1's `# Citations`.
+- `write.rs`: a page, an `index.md` and a `log.md` by sections 3, 4, 6, 8 and 9, for the export (D-96).
 - `is_page` keeps section 3.2's rule for which files are pages; nothing here walks a drive by it.
 - YAML 1.2 is read as far as this subset goes: a flow collection over several lines, an anchor or a
   tag is still an error, and so is a nesting deeper than 64.

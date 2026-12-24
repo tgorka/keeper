@@ -48,6 +48,11 @@ export interface JourneyShell {
    * on the web: the menu then says nothing of it.
    */
   leftOut?: LeftOutPort;
+  /**
+   * Ask for a folder of this computer, for a bundle to be written into (D-96); `null` where none was
+   * chosen. Absent in a node's own window and on the web, which have no export: the menu says nothing of it.
+   */
+  pickFolder?(): Promise<string | null>;
   /** The drives' own pictures (`drive-icons.ts`), from the device's files. */
   pictures?: DrivePictures;
   /**

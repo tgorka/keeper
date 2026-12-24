@@ -1227,6 +1227,22 @@ async fn ac8_graph_decide_as_a_thin_client_is_not_found_with_the_class_sentence(
     let (code, human, _) = run(cli(&["graph", "decide", &payload, "--state", &state])).await;
     assert_eq!(code, Some(2));
     assert_eq!(human, format!("Failed: NOT_FOUND ({DECIDE_ELSEWHERE})."));
+    // graph-modules E06 S6: nor does it export a collection.
+    let out = dir.path().join("out");
+    fs::create_dir(&out).expect("a folder");
+    let folder = out.to_string_lossy().into_owned();
+    let (code, said, _) = run(cli(&[
+        "--json",
+        "graph",
+        "export",
+        "01JE0000000000000000000001",
+        &folder,
+        "--state",
+        &state,
+    ]))
+    .await;
+    assert_eq!((code, &doc(&said)["error"]), (Some(2), &json!("NOT_FOUND")));
+    assert_eq!(fs::read_dir(&out).expect("list").count(), 0);
     // A thin client refuses 113.5's arguments that name a server, an actor
     // or a client.
     let (code, out, _) = run(cli(&[

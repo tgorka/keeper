@@ -136,10 +136,25 @@ pub enum EntryText {
     Unreadable(String),
 }
 
+/// What asking for an entry's whole file came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryFile {
+    /// It stands here on this computer, for reading alone, and may be let go of
+    /// at any time.
+    Here(std::path::PathBuf),
+    /// Why it could not be had here now.
+    Unreadable(String),
+}
+
 /// Reads the text of a drive's files under the rules `files.get` keeps: the
 /// files module's, handed to the graph module by the composition root.
 pub trait EntryTexts: Send + Sync {
     /// The text of the live file `entry` of `domain` on `server`, when it is
     /// at most `most` bytes.
     fn text(&self, server: &str, domain: &str, entry: &str, most: u64) -> EntryText;
+
+    /// The bytes of the live file `entry`, whatever they are and however many.
+    fn file(&self, _server: &str, _domain: &str, _entry: &str) -> EntryFile {
+        EntryFile::Unreadable("no files are open in this program".to_owned())
+    }
 }

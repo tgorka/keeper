@@ -15,7 +15,9 @@ use keeper_graph::protocol::{tag, value};
 use keeper_graph::ui::{DocumentFacts, DocumentLink, DocumentRules};
 use keeper_ported::okf::links::{lead, place, Lead, Link};
 use keeper_ported::okf::{yaml, Doc};
-use serde_json::{json, Map, Number, Value};
+use serde_json::{json, Map, Value};
+
+use crate::okf_files::json_of;
 
 /// The frontmatter keys with a place of their own; every other goes to
 /// `okf:extra`, `resource` and `superseded_by` too where the domain's profile
@@ -144,20 +146,6 @@ fn admitted(key: &str, value: &Value, depth: usize) -> bool {
             Value::Object(map) => map.iter().all(|(k, v)| admitted(k, v, depth + 1)),
             _ => true,
         }
-}
-
-fn json_of(value: &yaml::Value) -> Value {
-    match value {
-        yaml::Value::Null => Value::Null,
-        yaml::Value::Bool(b) => Value::Bool(*b),
-        yaml::Value::Int(n) => json!(n),
-        yaml::Value::Float(n) => Number::from_f64(*n).map_or(Value::Null, Value::Number),
-        yaml::Value::Str(text) => Value::String(text.clone()),
-        yaml::Value::List(items) => Value::Array(items.iter().map(json_of).collect()),
-        yaml::Value::Map(pairs) => {
-            Value::Object(pairs.iter().map(|(k, v)| (k.clone(), json_of(v))).collect())
-        }
-    }
 }
 
 /// The link `lead` is, where it leads to a file of the drive.

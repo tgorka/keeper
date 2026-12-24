@@ -55,6 +55,13 @@ const PlaceFeeds = lazy(() => import("@/lib/places/feeds"));
 
 const logListing = logFailure("journey.driveIcons");
 
+/** The system's own chooser, for a folder; `null` where none was chosen. */
+async function pickFolder(): Promise<string | null> {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ directory: true, multiple: false, title: "Export into this folder" });
+  return typeof picked === "string" ? picked : null;
+}
+
 /**
  * The files in the folder `name` at the top of every drive, from the replicas on this device; a drive
  * that cannot be listed leaves the others theirs.
@@ -102,6 +109,7 @@ export const desktopJourneyShell: JourneyShell = {
     delete: filesDelete,
   },
   leftOut: { read: searchLeftOut, change: searchLeaveOut },
+  pickFolder,
   pictures: { read: readFile, list: filesOfTopFolder },
   openLink: openKeeperLink,
   openAddress: openUrl,
@@ -112,14 +120,15 @@ export const desktopJourneyShell: JourneyShell = {
 };
 
 /**
- * A node's detached window's: `window_gate.rs` keeps the organise commands, what the search leaves out
- * and the replica's listing to the app window, which alone has a Files view to show a file in. No
+ * A node's detached window's: `window_gate.rs` keeps the organise commands, what the search leaves out,
+ * the export and the replica's listing to the app window, which alone has a Files view to show a file in. No
  * feature stands in a detached one, so nothing of a module's is opened there either (D-77).
  */
 const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   files: undefined,
   leftOut: undefined,
+  pickFolder: undefined,
   openLink: undefined,
   pictures: { read: readFile },
   nodeOpen: undefined,

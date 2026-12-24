@@ -47,6 +47,7 @@ import {
   ListFilter,
   MapPin,
   MoreHorizontal,
+  Package,
   Pencil,
   Pin as PinIcon,
   PinOff,
@@ -174,6 +175,7 @@ import { type KeptWalk, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
+  BUNDLE_DIALOG,
   came,
   FEATURE_STONE,
   LEAVE_OUT,
@@ -1492,7 +1494,9 @@ export default function RiverView({
       ? LEAVE_OUT
       : actionDialog?.kind === "rules"
         ? RULES_DIALOG
-        : ACTION_DIALOG;
+        : actionDialog?.kind === "export"
+          ? BUNDLE_DIALOG
+          : ACTION_DIALOG;
   const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
@@ -3449,7 +3453,7 @@ export default function RiverView({
     return () => window.removeEventListener("paste", hear);
   }, []);
   const change = (
-    kind: "rename" | "delete" | "leave-out" | "rules",
+    kind: "rename" | "delete" | "leave-out" | "rules" | "export",
     node: GraphRiverNodeVm,
     places?: readonly Place[],
   ) => {
@@ -3558,6 +3562,19 @@ export default function RiverView({
     icon: <ScrollText className="size-3.5" />,
     onSelect: () => writeRules(node),
   });
+  /** A copy of the place and all below it, for others (D-96): keeper's app window alone has it. */
+  const exportEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] =>
+    shell?.pickFolder === undefined || node.kind !== "Collection"
+      ? []
+      : [
+          {
+            kind: "item",
+            id: "export",
+            label: "Export as a bundle…",
+            icon: <Package className="size-3.5" />,
+            onSelect: () => change("export", node),
+          },
+        ];
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
       ? []
@@ -3647,6 +3664,7 @@ export default function RiverView({
       { kind: "separator", id: "sep-manage" },
       ...createEntries("", stone.node),
       rulesEntry(stone.node),
+      ...exportEntry(stone.node),
       ...changeEntries("stone", stone.node),
       ...copyEntries(stone.node),
       topicEntry(stone.node),
@@ -4395,6 +4413,7 @@ export default function RiverView({
             domain={atlas.drives[0]}
             filesShell={shell?.files}
             leftOut={shell?.leftOut}
+            pickFolder={shell?.pickFolder}
             onClose={() => setActionDialog(null)}
             onComplete={(outcome) => {
               if (outcome.kind === "added") {

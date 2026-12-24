@@ -1230,6 +1230,8 @@ pub(crate) struct Recording {
     pub(crate) directories: Vec<String>,
     /// The graphs granted and pulled beside the replica's own.
     pub(crate) graphs: Vec<String>,
+    /// The drives whose files are, each `<domain>/<drive>`.
+    pub(crate) drives: Vec<String>,
     commands: Mutex<Vec<(String, Value)>>,
     queries: AtomicUsize,
 }
@@ -1244,6 +1246,7 @@ impl Recording {
             hq: None,
             directories: Vec::new(),
             graphs: Vec::new(),
+            drives: Vec::new(),
             commands: Mutex::new(Vec::new()),
             queries: AtomicUsize::new(0),
         }
@@ -1333,6 +1336,9 @@ impl Replica for Recording {
         }
         if table == "kg_nodes" {
             granted.extend(self.graphs.clone());
+        }
+        if table == "files_entries" {
+            granted.extend(self.drives.clone());
         }
         Ok(granted)
     }

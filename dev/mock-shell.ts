@@ -10416,6 +10416,7 @@ const RIVER_OPERATIONS = [
   "graph.vocabulary",
   "graph.rules",
   "graph.set_rules",
+  "graph.export",
   "graph.edit",
   "files.drives",
   "files.ls",

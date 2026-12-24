@@ -32,6 +32,8 @@ import {
 import type {
   GraphEditInput,
   GraphEditVm,
+  GraphExportInput,
+  GraphExportOutput,
   GraphFindGroupVm,
   GraphFindInput,
   GraphFindOutput,
@@ -1597,6 +1599,59 @@ function proposedAs(proposal: RiverProposal, request: string) {
     descriptor: "graph.change",
     outcome: outcomes[proposal],
     fenced: proposal === "fenced" ? true : null,
+  };
+}
+
+// ── graph.export ─────────────────────────────────────────────────────────────────────────────
+
+/** How many answers of an export say how far it is before the one that ends it. */
+const EXPORT_STEPS = 2;
+
+/**
+ * `graph.export`, by the rules of `export.rs`: a folder called `full` is not empty, one called `stops`
+ * fails half way, and any other gets its bundle after a while.
+ */
+export function exportPlace({ collection, folder, run }: GraphExportInput): GraphExportOutput {
+  const at = NODES.get(collection);
+  const none = { ok: false, folder, pages: 0, assets: 0, of: 0, private: 0, ties_left: 0 };
+  if (folder.endsWith("/full")) {
+    return {
+      ...none,
+      sentence: "The folder is not empty: it holds “notes.txt”. Choose an empty one.",
+      left_out: [],
+    };
+  }
+  const step = Number(run ?? 0);
+  const of = 12;
+  if (step < EXPORT_STEPS) {
+    const pages = step * 4;
+    const sentence = step === 0 ? "Looking at what is there…" : `${pages} of ${of} written`;
+    return { ...none, run: String(step + 1), sentence, pages, of, left_out: [] };
+  }
+  const left_out = [
+    { name: "photos/harbor.jpg", why: "Its file could not be had: the server is not reached." },
+    { name: "Old tide table", why: "Its file was deleted from the drive." },
+  ];
+  if (folder.endsWith("/stops")) {
+    return {
+      ...none,
+      sentence:
+        "The export stopped: “photos/pier.jpg” could not be written (no space left on device). 8 pages and 0 files stand in the folder, whole, without the listing that makes a bundle of them. Empty the folder before you export into it again.",
+      pages: 8,
+      of,
+      left_out,
+    };
+  }
+  return {
+    ...none,
+    ok: true,
+    sentence: `10 pages and 2 files are in the bundle. 1 of the pages is tagged private. 3 relations to something outside it were not written.${at === undefined ? " (unknown place)" : ""}`,
+    pages: 10,
+    assets: 2,
+    of,
+    private: 1,
+    ties_left: 3,
+    left_out,
   };
 }
 

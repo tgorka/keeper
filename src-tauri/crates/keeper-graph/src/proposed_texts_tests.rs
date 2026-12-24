@@ -817,6 +817,8 @@ fn a_change_is_read_once_and_what_is_not_here_is_counted() {
 
 /// The catalogue has no operation that decides a whole folder, so no door offers
 /// one: the four that decide are those it had, and none is reached from the wire.
+/// The fifth of their class decides on no text: it writes a copy of a collection
+/// into a folder of the person's (D-96).
 #[test]
 fn no_operation_of_the_catalogue_approves_a_folder() {
     let deciding: Vec<&str> = keeper_graph_api::OPERATIONS
@@ -829,6 +831,7 @@ fn no_operation_of_the_catalogue_approves_a_folder() {
         "graph.decide",
         "graph.acknowledge",
         "graph.reverse",
+        "graph.export",
     ];
     assert_eq!(deciding, known);
 }

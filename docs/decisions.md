@@ -4310,3 +4310,61 @@ writes on a stone is their own instruction, and the context door hands it over a
 - **Refused:** more kinds of rules than text; writing the text back into `AGENTS.md`; a member of its own in `graph.view_node`,
   where an agent would read rules as data beside a node's properties.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner decided that rules live on the map.
+
+## D-96 — A collection leaves as an OKF 0.3 bundle, written by the person's own window into a folder outside every drive
+
+graph-modules E06 S6 (keeper-hq's planning tree): `graph.export` writes a folder, a topic or a module with everything below it as a
+bundle of [OKF 0.3](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md). It is a copy for
+others. What is in it and where: [river.md](river.md#a-bundle).
+
+- **No program reaches it.** Its class is `decide`, which no door knows: the socket, MCP and the browser get the bytes of an
+  unknown operation. The command line runs the same module in its own process and an agent may run it, so the module answers it the
+  same (`at_the_window`), before it looks at anything. The verb stands in the catalogue and never does anything.
+- **It reads the drive and writes into the folder the person chose.** That folder has to be there, be empty and lie in no drive. A
+  drive's folder is known by the mark keeper keeps in it, on any way up from where the folder really lies, so a link into a
+  drive is no way in. It is looked at again before the first file is written, and takes one export at a time. Everything is written
+  through the folder's own descriptor: no link in it is followed, and nothing that has a name already is written over, whoever put
+  it there meanwhile. Then the export stops.
+- **Only a drive that is wholly on this device is exported**, its map and its list of files: what has not arrived could not even be
+  named. A file's bytes may still be on the server; one that cannot be had is left out and named.
+- **A name from a title is made plain first**: one step, not hidden, and without the signs a disk may refuse. It never takes the name
+  of a file of the drive. The second of a name is numbered, and the answer says so.
+- **The node's word goes first** (D-75), a description somebody took off included; what it does not say is the file's own. A
+  `private` tag in the file counts, as everywhere.
+- **The text is the file's, byte for byte, and the block is always keeper's own writing.** keeper reads blocks that are no YAML for
+  others (`description: Note: this`), and a bundle is conformant only when each block parses. A value stays the value, a number with
+  its digits; a comment in a block does not come along. A block keeper cannot read either stays at the top of the text, and the
+  answer says so.
+- **A file stands where it lies in its drive**, also where the map holds it elsewhere, for the links in the texts cannot be changed. A
+  path in the block is written anew where it would lead somewhere else, and one to something outside the bundle so that it leads
+  out of it, with no name of a folder it did not have. A link the text no longer makes is said beside it. A key of OKF in a shape
+  its reader makes nothing of is kept as `x-keeper-file-<key>`.
+- **A relation leaves as a path under `x-keeper-` and its name**, a variant with `x-keeper-variant-of` its main file (D-90). What
+  lies outside the collection was not chosen: a relation to it is counted and not named.
+- **A place's rules are a page of their place, with `type: Guidance`** (D-92). OKF 0.3 has a place for them: it registers no
+  types, and a reader takes one it does not know for a page like any other. So to somebody else's agent they are data, as they
+  should be, and to whoever reads the bundle back they are what they were.
+- **A person's check is only one the graph calls current.** Any program can write `human:` into a file. What a file says of a
+  person's check, and every check older than the last change, is kept under `x-keeper-verified`, which gives a page no trust.
+- **What a model wrote says so.** `generated` says who made the text of a page, so it names the model where that is the page's text,
+  as in a folder's overview. Where a model wrote the title or the sentence of somebody's page, `x-keeper-generated` says it: the
+  page stays its author's, and the checks of it hold.
+- **What came from outside goes along and says `x-keeper-outside: true`.** A file that is no text says it on a page beside it, which
+  is also where its tags and relations stand. Whatever lies in a folder the map marks so is outside content too. A note of the
+  person's own in an inbox is no such thing only while this device holds every step of its history (D-59).
+- **A folder's overview is a page of type `Overview`**, which also has the folder's tags and relations; its title and sentence are
+  in the listing above it.
+- **Private pages are exported**, since the person chose the place, and the answer says how many there are.
+- **The graph module asks for OKF by a port**, which the composition behind keeper's window answers, as it does for what a document
+  says (`document_facts.rs`): a module links no legacy crate (`check:module-edges`). A composition without it has no export.
+- **It answers in steps.** A call of the window ends after two minutes and an export may take longer, so each answer says how far it
+  is, and the next call asks for the same `run`. Closing the dialog does not stop it.
+- **The listing at the root is written last**, so a folder without it holds no whole bundle. One that stopped says how many pages
+  and files stand there; each of them is whole. Nothing is cleaned up.
+- **Known limits.** A link that starts at the drive's root (`/notes/a.md`) leads elsewhere in a bundle made of a part of the drive;
+  it stands in the text and stays. Names of versions, the order a person gave and the map's own settings stay behind. A drive's
+  own `index.md` and `log.md` without a node are left out and named. Topics bring what the drive's server knows of tags, not a tag
+  still waiting on this device. On macOS the folder has to be one keeper may write in.
+- **Refused:** a cleaned-up folder after a stop; a bundle written into a drive; an archive file instead of a folder; leaving out
+  what is private or from outside without being asked to.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E06 S6; the owner.
