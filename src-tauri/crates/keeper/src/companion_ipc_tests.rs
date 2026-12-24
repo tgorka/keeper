@@ -43,6 +43,7 @@ fn server() -> FakeCompanionServer {
             id: "p1".to_owned(),
             title: "Demo".to_owned(),
             workspace_root: None,
+            pinned_at_ms: None,
             archived: false,
         }],
         threads: vec![ThreadRecord {
@@ -177,7 +178,9 @@ async fn native_is_answered(server: &FakeCompanionServer) {
     let before = server.commands();
     for (thread, prompt, ends) in [
         (None, None, "/"),
+        (None, Some(""), "/"),
         (Some("t1"), None, "/thread/t1"),
+        (Some("t1"), Some("write"), "/thread/t1?prompt=write"),
         (None, Some("write"), "/new?prompt=write"),
     ] {
         let place = place(thread.map(str::to_owned), prompt.map(str::to_owned))
@@ -187,10 +190,10 @@ async fn native_is_answered(server: &FakeCompanionServer) {
         assert!(place.fresh, "no window was signed in yet");
     }
     assert_eq!(server.commands(), before, "no code, no command");
-    let both = place(Some("t1".to_owned()), Some("write".to_owned()))
+    let invalid = place(Some(" ".to_owned()), Some("write".to_owned()))
         .await
-        .expect_err("both");
-    assert_eq!(both.code, "INVALID_ARGUMENT");
+        .expect_err("blank threadId");
+    assert_eq!(invalid.code, "INVALID_ARGUMENT");
 
     let SignIn::At(code) = sign_in(false).await.expect("the first time") else {
         panic!("the first sign-in is expected");

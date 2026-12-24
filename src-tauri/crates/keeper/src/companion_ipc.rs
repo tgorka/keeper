@@ -1,8 +1,9 @@
 //! The companion window's native opener (CO/AD-4, CO/AD-8): `companion_open
-//! {threadId? | prompt?}` opens the companion window at a conversation, or at
-//! a new one with its text filled in, and answers only whether it opened. Its
-//! answer is a `bool`, or the refusal's sentence: no address, no code and no
-//! origin ever reaches a webview (`window_gate::never_a_webviews`).
+//! {threadId?, prompt?}` opens the companion window at a conversation, at a
+//! new one with its text filled in, or at a conversation with a draft text,
+//! and answers only whether it opened. Its answer is a `bool`, or the
+//! refusal's sentence: no address, no code and no origin ever reaches a
+//! webview (`window_gate::never_a_webviews`).
 //!
 //! keeper's main window and the detached Atlas may invoke it. What they may
 //! not see travels here alone: where the window goes, which issues
