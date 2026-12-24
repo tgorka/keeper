@@ -76,7 +76,10 @@ async fn the_token_appears_nowhere_but_the_wire() {
     printed.push(format!(
         "{:?}",
         provider
-            .window_place(WindowTarget::Thread(thread.clone()))
+            .window_place(WindowTarget::Thread {
+                id: thread.clone(),
+                prompt: None,
+            })
             .await
     ));
     printed.push(format!("{:?}", provider.window_code().await));

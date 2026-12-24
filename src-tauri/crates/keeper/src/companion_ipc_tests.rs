@@ -18,7 +18,8 @@ use keeper_runtime_api::{BoxFuture, BoxStream, ErrorCode, OpError, Reply};
 use keeper_testkit::companion::{Command, FakeCompanionServer, Script, WINDOW_CODE};
 use serde_json::{json, Value};
 
-use super::linked::{loopback, place, sign_in, SignIn};
+use super::linked::{loopback, place, sign_in};
+use super::SignIn;
 use crate::companion_window::data;
 use crate::companion_window::Host;
 use crate::core_ipc::{from_webview, CoreError};
@@ -43,6 +44,7 @@ fn server() -> FakeCompanionServer {
             id: "p1".to_owned(),
             title: "Demo".to_owned(),
             workspace_root: None,
+            pinned_at_ms: None,
             archived: false,
         }],
         threads: vec![ThreadRecord {
@@ -106,6 +108,13 @@ impl Process {
     }
 }
 
+impl crate::companion_window::IntoHost for Process {
+    type Host = Self;
+    fn to_host(&self) -> Self {
+        self.clone()
+    }
+}
+
 impl Host for Process {
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.path().to_owned())
@@ -116,6 +125,9 @@ impl Host for Process {
     fn browse(&self, _: &url::Url) {}
     async fn ask(&self) -> bool {
         false
+    }
+    async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+        Err(OpError::new(ErrorCode::Unavailable, "no_sign_in", "none"))
     }
     async fn forget_store(&self, _: [u8; 16]) -> Result<(), String> {
         if self.stays.load(Ordering::SeqCst) {
@@ -177,7 +189,9 @@ async fn native_is_answered(server: &FakeCompanionServer) {
     let before = server.commands();
     for (thread, prompt, ends) in [
         (None, None, "/"),
+        (None, Some(""), "/"),
         (Some("t1"), None, "/thread/t1"),
+        (Some("t1"), Some("write"), "/thread/t1?prompt=write"),
         (None, Some("write"), "/new?prompt=write"),
     ] {
         let place = place(thread.map(str::to_owned), prompt.map(str::to_owned))
@@ -187,10 +201,10 @@ async fn native_is_answered(server: &FakeCompanionServer) {
         assert!(place.fresh, "no window was signed in yet");
     }
     assert_eq!(server.commands(), before, "no code, no command");
-    let both = place(Some("t1".to_owned()), Some("write".to_owned()))
+    let invalid = place(Some(" ".to_owned()), Some("write".to_owned()))
         .await
-        .expect_err("both");
-    assert_eq!(both.code, "INVALID_ARGUMENT");
+        .expect_err("blank threadId");
+    assert_eq!(invalid.code, "INVALID_ARGUMENT");
 
     let SignIn::At(code) = sign_in(false).await.expect("the first time") else {
         panic!("the first sign-in is expected");

@@ -168,7 +168,10 @@ fn the_window_process_holds_nothing_of_keepers() {
     }
     assert!(read >= 5, "{read}");
 
-    let main = std::fs::read_to_string(src.join("main.rs")).expect("main");
+    let main = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../keeper/src/main.rs"),
+    )
+    .expect("main");
     let body = &main[main.find("fn main() {").expect("main")..];
     let first = body
         .lines()

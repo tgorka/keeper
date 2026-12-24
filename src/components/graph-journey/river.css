@@ -3381,3 +3381,9 @@
 .journey-action-btn-danger:enabled:hover {
   background: color-mix(in srgb, var(--river-flag) 28%, transparent);
 }
+
+/* Active drag-and-drop target ring (Story 4.1 inbox & stone drops). */
+[data-drop-over] {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}

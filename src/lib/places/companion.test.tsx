@@ -163,12 +163,76 @@ describe("what Companion says", () => {
       ]),
     });
     expect(place.face.rows.map(({ title, detail, tone }) => [title, detail, tone])).toEqual([
-      ["q", "Asks you a question · Harbor plan", "warn"],
-      ["p", "Needs your approval · Harbor plan", "warn"],
-      ["w", "Working with 1 helper · Harbor plan · Pinned", "live"],
-      ["f", "Failed: No route. · Harbor plan", "warn"],
-      ["s", expect.stringMatching(/^Snoozed until \D*23\D* · Harbor plan$/), undefined],
-      ["Untitled conversation", "pier", undefined],
+      ["Harbor plan", "5 conversations", undefined],
+      ["q", "Asks you a question", "warn"],
+      ["p", "Needs your approval", "warn"],
+      ["w", "Working with 1 helper · Pinned", "live"],
+      ["f", "Failed: No route.", "warn"],
+      ["s", expect.stringMatching(/^Snoozed until \D*23\D*$/), undefined],
+      ["pier", "1 conversation", undefined],
+      ["Untitled conversation", null, undefined],
+    ]);
+  });
+
+  it("groups two projects, then T3 groups, shows tags, and leaves omitted fields unchanged", () => {
+    const alpha = companionProject("alpha", "Alpha", "alpha");
+    const beta = companionProject("beta", "Beta", "beta", NOW - 1_000);
+    const release = { id: "g-release", name: "Release" };
+    const place = here({
+      active: companionPage([
+        companionThread("a-pin", {
+          title: "Alpha pin",
+          project: alpha,
+          pinned: true,
+          pinOrderKey: "a",
+          group: release,
+          tags: ["urgent", "v1"],
+        }),
+        companionThread("b-pin", {
+          title: "Beta pin",
+          project: beta,
+          pinned: true,
+          pinOrderKey: "b",
+          tags: ["#ship"],
+        }),
+        companionThread("a-free", {
+          title: "Alpha loose",
+          project: alpha,
+        }),
+        companionThread("a-rel-2", {
+          title: "Alpha second",
+          project: alpha,
+          group: release,
+          tags: ["docs"],
+        }),
+      ]),
+    });
+    expect(
+      place.face.rows.map(({ id, title, detail, inset }) => [id, title, detail, inset === true]),
+    ).toEqual([
+      // Pinned project Beta leads unpinned project Alpha.
+      ["project:env-fixture/beta", "Beta", "Pinned · 1 conversation", false],
+      ["thread:b-pin", "Beta pin", "#ship · Pinned", false],
+      ["project:env-fixture/alpha", "Alpha", "3 conversations", false],
+      // Within Alpha, group Release gathers its members at its highest-priority member.
+      ["group:env-fixture/alpha:g-release", "Release", "2 conversations", false],
+      ["thread:a-pin", "Alpha pin", "#urgent #v1 · Pinned", true],
+      ["thread:a-rel-2", "Alpha second", "#docs", true],
+      ["thread:a-free", "Alpha loose", null, false],
+    ]);
+
+    // C2-REQ-05: when T3 sends no pinnedAt, group, tags or second project, the list stays flat.
+    const legacy = here({
+      active: companionPage([
+        companionThread("only-a", { title: "First" }),
+        companionThread("only-b", { title: "Second", pinned: true }),
+      ]),
+    });
+    expect(
+      legacy.face.rows.map(({ id, title, detail, inset }) => [id, title, detail, inset === true]),
+    ).toEqual([
+      ["thread:only-a", "First", "Harbor plan", false],
+      ["thread:only-b", "Second", "Harbor plan · Pinned", false],
     ]);
   });
 
@@ -419,7 +483,14 @@ describe("what a conversation's session leads to", () => {
       active: companionPage(rows, { counts }),
       sessions: linked({ rooms: [at("matrix:roomid/pier:h", 1)] }, { unread: ["family"] }),
     });
-    expect(place.face.rows.map(({ title }) => title)).toEqual(["far", "a", "Pier", "b"]);
+    expect(place.face.rows.map(({ title }) => title)).toEqual([
+      "Harbor plan",
+      "far",
+      "Harbor plan",
+      "a",
+      "Pier",
+      "b",
+    ]);
     // What is counted is conversations.
     expect(place.face.note).toBe(
       "The first 3 of 5. keeper could not read every session of family.",
@@ -516,6 +587,42 @@ describe("Companion's stone", () => {
     const shelf = within(face).getByRole("radio", { name: "Active 2" });
     fireEvent.keyDown(shelf, { key: "ArrowRight" });
     expect(go.shelf).toHaveBeenCalledWith("settled");
+  });
+
+  it("renders two projects, T3 groups, tags and pinned order on the stone cleanly", async () => {
+    const alpha = companionProject("alpha", "Alpha", "alpha");
+    const beta = companionProject("beta", "Beta", "beta", NOW - 1_000);
+    const go = deeds();
+    stone(
+      here({
+        active: companionPage([
+          companionThread("a-1", {
+            title: "Ship Alpha",
+            project: alpha,
+            pinned: true,
+            pinOrderKey: "a",
+            group: { id: "g1", name: "Launch" },
+            tags: ["urgent"],
+          }),
+          companionThread("b-1", {
+            title: "Check Beta",
+            project: beta,
+            tags: ["ops"],
+          }),
+        ]),
+        go,
+      }),
+    );
+    const { violations } = await axe.run(screen.getByRole("list", { name: "Stones" }));
+    expect(violations.map(({ id, nodes }) => [id, nodes[0]?.html])).toEqual([]);
+    const face = screen.getByRole("group", { name: "Companion" });
+    expect(within(face).getByText("Beta")).toBeVisible();
+    expect(within(face).getByText("Alpha")).toBeVisible();
+    expect(within(face).getByText("Launch")).toBeVisible();
+    expect(within(face).getByText("#urgent · Pinned")).toBeVisible();
+    expect(within(face).getByText("#ops")).toBeVisible();
+    fireEvent.keyDown(within(face).getByRole("link", { name: /Ship Alpha/ }), { key: "Enter" });
+    expect(go.open).toHaveBeenCalledWith("a-1");
   });
 
   it("says the companion's own sentence where it refuses", async () => {
@@ -807,9 +914,10 @@ describe("the Companion feed", () => {
     connect("on");
     render(<CompanionPlace />);
     await later();
-    const [row] = place()?.face.rows ?? [];
-    if (row.target?.to === "elsewhere") row.target.run();
-    expect(companionOpen).toHaveBeenLastCalledWith({ threadId: "t-dates" });
+    const row = place()?.face.rows.find((one) => one.id.startsWith("thread:"));
+    if (row?.target?.to === "elsewhere") row.target.run();
+    // Pinned row comes first on the shelf (CO/AD-7, C2-REQ-04).
+    expect(companionOpen).toHaveBeenLastCalledWith({ threadId: "t-berths" });
     const start = place()?.face.acts.find(({ main }) => main);
     expect(await start?.run()).toBeNull();
     expect(companionOpen).toHaveBeenLastCalledWith({ prompt: "" });
@@ -817,7 +925,7 @@ describe("the Companion feed", () => {
     vi.mocked(companionOpen).mockResolvedValue(false);
     expect(await start?.run()).toBe("The companion window did not open.");
     vi.mocked(companionOpen).mockRejectedValue({ message: "The companion is not running." });
-    if (row.target?.to === "elsewhere") row.target.run();
+    if (row?.target?.to === "elsewhere") row.target.run();
     await later();
     expect(toast.error).toHaveBeenCalledWith("The companion is not running.");
   });
