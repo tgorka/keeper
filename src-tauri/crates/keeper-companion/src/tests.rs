@@ -18,11 +18,11 @@ use keeper_testkit::companion::{
     Command, FakeCompanionServer, RecordedHome, Script, ENVIRONMENT, HOLDS_UNTIL_MS, WINDOW_CODE,
 };
 
-use crate::bench::{settle, soon, Bench};
+use crate::bench::{settle, soon, Bench, Planted};
 use crate::health::Stopped;
 use crate::{
-    connect, history, index, organize, send, settings, status, transcript, window, Companion,
-    Connection, Fault, Listing, Notice, Notices,
+    connect, history, index, organize, send, settings, status, transcript, window, workflows,
+    Companion, Connection, Fault, Listing, Notice, Notices,
 };
 
 /// Every operation other than `status` and `settings`, each answered. A yes
@@ -480,6 +480,8 @@ async fn a_place_issues_no_code_and_a_code_is_asked_for_apart() {
         thread_id: thread_id.map(str::to_owned),
         environment_id: None,
         prompt: prompt.map(str::to_owned),
+        workflow_run_id: None,
+        workflow_question_id: None,
     };
     for (input, ends) in [
         (to(None, None), "/"),
@@ -560,6 +562,7 @@ async fn a_linked_conversation_validates_and_maps_refusals() {
             thread_id: Some("t-remote".to_owned()),
             environment_id: Some("env-peer".to_owned()),
             prompt: Some("check logs".to_owned()),
+            ..WindowInput::default()
         },
     )
     .await
@@ -578,16 +581,19 @@ async fn a_linked_conversation_validates_and_maps_refusals() {
             thread_id: None,
             environment_id: Some("env-peer".to_owned()),
             prompt: None,
+            ..WindowInput::default()
         },
         WindowInput {
             thread_id: Some("t-remote".to_owned()),
             environment_id: Some("..".to_owned()),
             prompt: None,
+            ..WindowInput::default()
         },
         WindowInput {
             thread_id: Some("t-remote".to_owned()),
             environment_id: Some("env/slash".to_owned()),
             prompt: None,
+            ..WindowInput::default()
         },
     ] {
         match window::window(&bench.companion, input).await {
@@ -611,6 +617,7 @@ async fn a_linked_conversation_validates_and_maps_refusals() {
             thread_id: Some("t-1".to_owned()),
             environment_id: Some("env-unpaired".to_owned()),
             prompt: None,
+            ..WindowInput::default()
         },
     )
     .await
@@ -626,6 +633,7 @@ async fn a_linked_conversation_validates_and_maps_refusals() {
             thread_id: Some("t-1".to_owned()),
             environment_id: Some("env-asleep".to_owned()),
             prompt: None,
+            ..WindowInput::default()
         },
     )
     .await
@@ -1820,4 +1828,263 @@ async fn transcript_live_change_answers_waiting_poll_and_poll_started_after() {
     .expect("immediate live after change");
     assert!(back.live);
     assert!(back.sequence > lost.sequence);
+}
+
+/// Story 5.4 (C5-REQ-10, C5-REQ-11, C5-REQ-12): `companion.workflows` redacts
+/// server text and filters unsafe links, `companion.workflow_answer` answers
+/// once per `answerId` and enforces `requireReason`, `companion.workflow_cancel`
+/// cancels a local run, `companion.workflow_start` checks JSON object & 16 KiB
+/// limit, and `companion.window` maps linked workflow targets and refusals.
+#[tokio::test]
+async fn workflows_redact_answer_once_cancel_start_and_linked_window() {
+    use keeper_companion_api::{
+        WorkflowAnswerInput, WorkflowCancelInput, WorkflowStartInput, WorkflowsInput,
+    };
+    use keeper_ports::companion::{
+        WorkflowQuestionChoiceRecord, WorkflowQuestionLinkRecord, WorkflowQuestionRecord,
+        WorkflowRunRecord, WorkflowRunStepRecord, WorkflowSummaryRecord, WorkflowsSnapshot,
+    };
+
+    let mut script = Script::connected();
+    script.workflows = WorkflowsSnapshot {
+        environment_id: "env-fake".to_owned(),
+        workflows: vec![WorkflowSummaryRecord {
+            name: "inbox-triage".to_owned(),
+            version: 1,
+            triggers: vec!["every 1h".to_owned()],
+            asks: Vec::new(),
+        }],
+        runs: vec![WorkflowRunRecord {
+            run_id: "wf-1".to_owned(),
+            workflow: "inbox-triage".to_owned(),
+            version: 1,
+            title: "Triage with SECRET-VALUE".to_owned(),
+            status: "waiting".to_owned(),
+            detail: Some("Waiting on SECRET-VALUE".to_owned()),
+            current_step: Some(WorkflowRunStepRecord {
+                name: "Ask about SECRET-VALUE".to_owned(),
+                kind: "ask".to_owned(),
+                status: "running".to_owned(),
+                started_at_ms: Some(10),
+            }),
+            started_at_ms: 1,
+            updated_at_ms: 10,
+            ..WorkflowRunRecord::default()
+        }],
+        questions: vec![WorkflowQuestionRecord {
+            run_id: "wf-1".to_owned(),
+            name: "route".to_owned(),
+            kind: None,
+            title: "Move SECRET-VALUE?".to_owned(),
+            choices: vec![
+                WorkflowQuestionChoiceRecord {
+                    value: "Approve".to_owned(),
+                    description: Some("Propose move".to_owned()),
+                    require_reason: false,
+                },
+                WorkflowQuestionChoiceRecord {
+                    value: "Hold".to_owned(),
+                    description: Some("Need reason".to_owned()),
+                    require_reason: true,
+                },
+            ],
+            body: Some("Body with SECRET-VALUE".to_owned()),
+            links: vec![
+                WorkflowQuestionLinkRecord {
+                    label: "Safe".to_owned(),
+                    url: "https://example.test/safe".to_owned(),
+                },
+                WorkflowQuestionLinkRecord {
+                    label: "Unsafe".to_owned(),
+                    url: "javascript:alert(1)".to_owned(),
+                },
+            ],
+            asked_at_ms: 10,
+            thread_id: None,
+            thread_environment_id: None,
+        }],
+        definition_problem: None,
+        unlisted_runs: 0,
+        unlisted_questions: 0,
+    };
+    script
+        .linked_errors
+        .insert("env-unpaired".to_owned(), CompanionError::LinkNotPaired);
+    script
+        .linked_errors
+        .insert("env-asleep".to_owned(), CompanionError::PeerUnreachable);
+
+    let bench = Bench::redacting(script, Arc::new(Planted(vec!["SECRET-VALUE".to_owned()])));
+
+    // 1. Opening workflows snapshot passes every text through the redactor & drops unsafe links.
+    let snap = soon(workflows::workflows(
+        &bench.companion,
+        WorkflowsInput {
+            after_revision: None,
+        },
+    ))
+    .await
+    .expect("workflows snapshot");
+    assert_eq!(snap.workflows.len(), 1);
+    assert!(!snap.runs[0].title.contains("SECRET-VALUE"));
+    assert!(snap.runs[0].title.contains("[REDACTED"));
+    assert!(!snap.questions[0].title.contains("SECRET-VALUE"));
+    assert_eq!(snap.questions[0].links.len(), 1);
+    assert_eq!(snap.questions[0].links[0].url, "https://example.test/safe");
+
+    // 2. Answering with `requireReason` choice without reason is refused before touching server.
+    let missing_reason = workflows::answer(
+        &bench.companion,
+        WorkflowAnswerInput {
+            run_id: "wf-1".to_owned(),
+            name: "route".to_owned(),
+            choice: "Hold".to_owned(),
+            reason: Some("   ".to_owned()),
+            answer_id: "ans-1".to_owned(),
+        },
+    )
+    .await
+    .expect_err("requires reason");
+    assert!(matches!(
+        missing_reason,
+        Fault::Invalid {
+            field: "reason",
+            ..
+        }
+    ));
+
+    // 3. Valid answer succeeds once; retry with same answerId does NOT hit the server a second time.
+    let first = workflows::answer(
+        &bench.companion,
+        WorkflowAnswerInput {
+            run_id: "wf-1".to_owned(),
+            name: "route".to_owned(),
+            choice: "Hold".to_owned(),
+            reason: Some("Review later".to_owned()),
+            answer_id: "ans-1".to_owned(),
+        },
+    )
+    .await
+    .expect("first answer");
+    assert!(!first.already_answered);
+
+    let cmds_after_first = bench.fake.commands().len();
+    let retry = workflows::answer(
+        &bench.companion,
+        WorkflowAnswerInput {
+            run_id: "wf-1".to_owned(),
+            name: "route".to_owned(),
+            choice: "Hold".to_owned(),
+            reason: Some("Review later".to_owned()),
+            answer_id: "ans-1".to_owned(),
+        },
+    )
+    .await
+    .expect("idempotent retry");
+    assert!(retry.already_answered);
+    assert_eq!(bench.fake.commands().len(), cmds_after_first);
+
+    // 4. Start validates JSON object and 16 KiB bound, then starts idempotently.
+    let non_obj = workflows::start(
+        &bench.companion,
+        WorkflowStartInput {
+            workflow: "inbox-triage".to_owned(),
+            idempotency_key: "k-bad".to_owned(),
+            input_json: r#"["not-an-object"]"#.to_owned(),
+        },
+    )
+    .await
+    .expect_err("non-object refused");
+    assert!(matches!(
+        non_obj,
+        Fault::Invalid {
+            field: "inputJson",
+            ..
+        }
+    ));
+
+    let too_big = workflows::start(
+        &bench.companion,
+        WorkflowStartInput {
+            workflow: "inbox-triage".to_owned(),
+            idempotency_key: "k-big".to_owned(),
+            input_json:
+                serde_json::json!({ "blob": "x".repeat(workflows::WORKFLOW_INPUT_MAX_BYTES) })
+                    .to_string(),
+        },
+    )
+    .await
+    .expect_err("oversized refused");
+    assert!(matches!(
+        too_big,
+        Fault::Invalid {
+            field: "inputJson",
+            ..
+        }
+    ));
+
+    // Neither a name nor a key can become an option of T3's command line.
+    for (workflow, key) in [("--base-dir=/elsewhere", "k-2"), ("inbox-triage", "--json")] {
+        let as_option = workflows::start(
+            &bench.companion,
+            WorkflowStartInput {
+                workflow: workflow.to_owned(),
+                idempotency_key: key.to_owned(),
+                input_json: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert!(matches!(as_option, Err(Fault::Invalid { .. })));
+    }
+
+    let started = workflows::start(
+        &bench.companion,
+        WorkflowStartInput {
+            workflow: "inbox-triage".to_owned(),
+            idempotency_key: "k-1".to_owned(),
+            input_json: r#"{"drive":"alpha"}"#.to_owned(),
+        },
+    )
+    .await
+    .expect("started");
+    assert_eq!(started.workflow, "inbox-triage");
+
+    // 5. Cancel cancels the started run.
+    let cancelled = workflows::cancel(
+        &bench.companion,
+        WorkflowCancelInput {
+            run_id: started.run_id.clone(),
+            reason: Some("Done".to_owned()),
+        },
+    )
+    .await
+    .expect("cancelled");
+    assert_eq!(cancelled.run_id, started.run_id);
+
+    // 6. Linked workflow window target surfaces LinkNotPaired and PeerUnreachable.
+    let unpaired = window::window(
+        &bench.companion,
+        WindowInput {
+            environment_id: Some("env-unpaired".to_owned()),
+            workflow_run_id: Some("wf-remote".to_owned()),
+            workflow_question_id: Some("q-1".to_owned()),
+            ..WindowInput::default()
+        },
+    )
+    .await
+    .expect_err("unpaired");
+    assert_eq!(unpaired, Fault::LinkNotPaired);
+
+    let asleep = window::window(
+        &bench.companion,
+        WindowInput {
+            environment_id: Some("env-asleep".to_owned()),
+            workflow_run_id: Some("wf-remote".to_owned()),
+            workflow_question_id: Some("q-1".to_owned()),
+            ..WindowInput::default()
+        },
+    )
+    .await
+    .expect_err("asleep");
+    assert_eq!(asleep, Fault::PeerUnreachable);
 }

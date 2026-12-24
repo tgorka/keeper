@@ -10,10 +10,12 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty, LengthLimitError, Limited};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt, Empty, Full, LengthLimitError, Limited};
+use hyper::body::{Body, Bytes};
 use hyper::client::conn::http1;
-use hyper::header::{HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, HOST};
+use hyper::header::{
+    HeaderValue, ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use keeper_ports::companion::CompanionError;
@@ -61,6 +63,31 @@ pub(crate) async fn get(
     .await
 }
 
+/// `POST url` carrying raw bytes `body` with `content_type`, on a freshly
+/// owner-checked loopback connection, following no redirects and using no
+/// proxy. Never logs `body` or the response body.
+pub(crate) async fn post_bytes(
+    inner: &Inner,
+    url: &Url,
+    token: Option<&Token>,
+    content_type: &str,
+    body: Bytes,
+    limit: Duration,
+    cap: usize,
+) -> Result<Answer, CompanionError> {
+    bounded(limit, async {
+        let to = address(url).ok_or(CompanionError::NotYours)?;
+        let connection = peer::connect(inner, to).await?;
+        exchange(
+            connection,
+            post_request(url, token, content_type, body)?,
+            cap,
+        )
+        .await
+    })
+    .await
+}
+
 /// The address `url` names: a number, never a name to look up.
 fn address(url: &Url) -> Option<SocketAddr> {
     let port = url.port_or_known_default()?;
@@ -88,13 +115,41 @@ fn request(url: &Url, token: Option<&Token>) -> Result<Request<Empty<Bytes>>, Co
         .map_err(|_| CompanionError::Protocol)
 }
 
+fn post_request(
+    url: &Url,
+    token: Option<&Token>,
+    content_type: &str,
+    body: Bytes,
+) -> Result<Request<Full<Bytes>>, CompanionError> {
+    let mut request = Request::post(&url[Position::BeforePath..Position::AfterQuery])
+        .header(HOST, &url[Position::BeforeHost..Position::AfterPort])
+        .header(ACCEPT, "application/json")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(PROTOCOL_HEADER, crate::PROTOCOL)
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, body.len());
+    if let Some(token) = token {
+        let mut value =
+            HeaderValue::from_str(&token.bearer()).map_err(|_| CompanionError::NotConnected)?;
+        value.set_sensitive(true);
+        request = request.header(AUTHORIZATION, value);
+    }
+    request
+        .body(Full::new(body))
+        .map_err(|_| CompanionError::Protocol)
+}
+
 /// `request` on `connection`, and its answer whole. No error's own text is
 /// kept.
-async fn exchange(
+async fn exchange<B>(
     connection: peer::Checked,
-    request: Request<Empty<Bytes>>,
+    request: Request<B>,
     cap: usize,
-) -> Result<Answer, CompanionError> {
+) -> Result<Answer, CompanionError>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (mut sender, driving) = http1::Builder::new()
         .max_buf_size(limits::HEAD)
         .handshake(TokioIo::new(connection.into_stream()))

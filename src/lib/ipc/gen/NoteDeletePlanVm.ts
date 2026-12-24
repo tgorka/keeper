@@ -11,7 +11,7 @@
  * reading of the removal rule, in the one place a wrong reading costs a file.
  *
  * One struct for a note and for a space, because a space **is** a note and
- * [`crate::notes::default_spaces`] is the only thing that makes one special.
+ * [`crate::default_spaces`] is the only thing that makes one special.
  * Two structs would be two dialogs, and the second one would be the one that
  * forgot to say where the bytes went.
  */

@@ -167,7 +167,7 @@ pub struct Sound {
 
 impl Sound {
     /// The microphone to open: the picked one while it is here, else the default one.
-    fn microphone(&self, picked: Option<&str>) -> Option<&Microphone> {
+    pub(crate) fn microphone(&self, picked: Option<&str>) -> Option<&Microphone> {
         picked
             .and_then(|id| self.microphones.iter().find(|one| one.id == id))
             .or_else(|| self.microphones.iter().find(|one| one.is_default))
@@ -199,7 +199,7 @@ pub trait SoundServer: Send + Sync + 'static {
 
 /// Run what asks the sound server on the blocking pool, for so long at most: a server
 /// that hangs holds the thread that asked it, and that is never one of the runtime's.
-async fn within<T: Send + 'static>(
+pub(crate) async fn within<T: Send + 'static>(
     wait: Duration,
     body: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {

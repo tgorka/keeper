@@ -11,10 +11,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use keeper_core::notes::index::IndexSnapshot;
-use keeper_core::notes::live_editor::split_note;
-use keeper_core::notes::vm::NoteCreateReq;
 use keeper_core_adapter::notes::{NoteBody, NotesVaults, VaultError};
+use keeper_notes::index::IndexSnapshot;
+use keeper_notes::live_editor::split_note;
+use keeper_notes::vm::NoteCreateReq;
 use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, NoteRef, Revision};
 
 use crate::notes_vault;

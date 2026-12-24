@@ -243,7 +243,7 @@ describe("one of a drive whose block Rust refuses (D-77)", () => {
     const model = readFileSync(
       resolve(
         import.meta.dirname,
-        "../../../src-tauri/crates/keeper-core/src/transcription/model.rs",
+        "../../../src-tauri/crates/keeper-notes/src/transcription/model.rs",
       ),
       "utf8",
     );

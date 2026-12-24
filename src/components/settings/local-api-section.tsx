@@ -30,9 +30,10 @@ import { wireReachChanged } from "@/lib/stores/wire-reach";
 
 export const WIRE_TITLE = "Local socket";
 export const WIRE_SWITCH = "Let programs on this computer use keeper";
-export const WIRE_SURFACES_SWITCH = "Let agents on this computer draw panels in keeper";
+export const WIRE_SURFACES_SWITCH =
+  "Let agents on this computer draw panels and show things in keeper";
 export const WIRE_SURFACES_SENTENCE =
-  "While the socket is on, an agent may show, change and remove its own panels here at once, with no proposal. It changes nothing else, and what you do on a panel reaches it as data, never as an approval. Switching this off refuses its next change; panels already drawn stay until you dismiss them. This device only.";
+  "While the socket is on, an agent may show, change and remove its own panels, or show a file, search or read-only query in keeper's window at once, with no proposal. It changes nothing else, learns nothing from what it shows, and what you do on a panel reaches it as data, never as an approval. Switching this off refuses its next change; panels already drawn stay until you dismiss them. This device only.";
 export const WIRE_WEB_SWITCH = "Let keeper's browser extension use keeper";
 export const WIRE_WEB_SENTENCE =
   "keeper's browser extension reads what keeper's window shows and can only propose changes; decisions stay in keeper's window.";

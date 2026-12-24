@@ -484,6 +484,107 @@ pub enum ThreadWatchEvent {
     Lost(CompanionError),
 }
 
+/// One declared question kind of a workflow definition (`WorkflowSummary.asks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowAskKindRecord {
+    pub kind: String,
+    pub label: String,
+}
+
+/// One registered workflow on the local companion server (`WorkflowSummary`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowSummaryRecord {
+    pub name: String,
+    pub version: u32,
+    pub triggers: Vec<String>,
+    pub asks: Vec<WorkflowAskKindRecord>,
+}
+
+/// The step a local workflow run is currently on (`WorkflowRunProgress.step`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRunStepRecord {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub started_at_ms: Option<u64>,
+}
+
+/// One run of a local workflow (`WorkflowRun`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowRunRecord {
+    pub run_id: String,
+    pub workflow: String,
+    pub version: u32,
+    pub title: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub result_preview: Option<String>,
+    pub pauses: u32,
+    pub retired: bool,
+    pub resumes_at_ms: Option<u64>,
+    pub parent_run_id: Option<String>,
+    pub tags: Vec<String>,
+    pub done_steps: u32,
+    pub failed_steps: u32,
+    pub current_step: Option<WorkflowRunStepRecord>,
+    pub started_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub ended_at_ms: Option<u64>,
+}
+
+/// One choice offered by a local workflow question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowQuestionChoiceRecord {
+    pub value: String,
+    pub description: Option<String>,
+    pub require_reason: bool,
+}
+
+/// One safe `http`/`https` link attached to a local workflow question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowQuestionLinkRecord {
+    pub label: String,
+    pub url: String,
+}
+
+/// One open question asked by a local workflow run (`WorkflowQuestion`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowQuestionRecord {
+    pub run_id: String,
+    pub name: String,
+    pub kind: Option<String>,
+    pub title: String,
+    pub choices: Vec<WorkflowQuestionChoiceRecord>,
+    pub body: Option<String>,
+    pub links: Vec<WorkflowQuestionLinkRecord>,
+    pub asked_at_ms: u64,
+    pub thread_id: Option<String>,
+    pub thread_environment_id: Option<String>,
+}
+
+/// The local companion server's whole workflow snapshot (`workflows.subscribe`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowsSnapshot {
+    pub environment_id: String,
+    pub workflows: Vec<WorkflowSummaryRecord>,
+    pub runs: Vec<WorkflowRunRecord>,
+    pub questions: Vec<WorkflowQuestionRecord>,
+    pub definition_problem: Option<String>,
+    pub unlisted_runs: u32,
+    pub unlisted_questions: u32,
+}
+
+/// What [`CompanionServer::watch_workflows`] sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkflowsWatchEvent {
+    /// A full snapshot of registered workflows, runs and open questions.
+    Snapshot(Box<WorkflowsSnapshot>),
+    /// Connected and following live updates.
+    Live,
+    /// Connection lost or refused; fatal errors end the stream.
+    Lost(CompanionError),
+}
+
 /// What the person does to a conversation (CO/AD-4's `organize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Organize {
@@ -548,6 +649,20 @@ pub enum WindowTarget {
         project_id: Option<String>,
         prompt: Option<String>,
     },
+    /// One workflow run (and optionally its question queue) on this device's
+    /// companion server (`/workflows?env=<local>&run=<run_id>`).
+    Workflow {
+        run_id: String,
+        question_id: Option<String>,
+    },
+    /// One workflow run on a linked environment, opened on the same loopback
+    /// origin (`/workflows?env=<environment_id>&run=<run_id>`) after checking
+    /// pairing and reachability through the local companion server (C5-REQ-11).
+    LinkedWorkflow {
+        environment_id: String,
+        run_id: String,
+        question_id: Option<String>,
+    },
 }
 
 /// An address the companion window goes to, and the origin it stays on. It
@@ -594,6 +709,71 @@ pub enum WindowSession {
     Holds { expires_at_ms: u64 },
     /// Its time has passed.
     Expired,
+}
+
+/// Local speech transcriber status on this device's companion server
+/// (`GET /api/voice/status`, CV/AD-14).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpeechStatus {
+    /// Whether the server supports local transcription on this device.
+    pub supported: bool,
+    /// Why local transcription is unsupported, when `supported` is `false`.
+    pub unsupported_reason: Option<String>,
+    /// Local transcriber state as reported by the server (`"missing-model"`,
+    /// `"ready"`, `"transcribing"`).
+    pub state: Option<String>,
+    /// Human-readable active local model name, if any.
+    pub model: Option<String>,
+    /// Active local model identifier, if any.
+    pub model_id: Option<String>,
+    /// Languages supported by the active local model, if reported.
+    pub languages: Option<Vec<String>>,
+    /// Whether the active local model supports automatic language detection.
+    pub supports_language_detection: Option<bool>,
+}
+
+/// One local transcription request: 16 kHz mono signed 16-bit little-endian
+/// PCM bytes plus an optional language hint (`"pl"`, `"en"`, `"auto"`, etc.).
+///
+/// Audio bytes are never printed by [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SpeechRequest {
+    pub pcm16: Vec<u8>,
+    pub language: Option<String>,
+}
+
+impl std::fmt::Debug for SpeechRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpeechRequest")
+            .field("pcm16_bytes", &self.pcm16.len())
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+/// Why a local speech call failed or was refused by this device's companion
+/// server (CV/AD-14, C2-REQ-19..C2-REQ-21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechFault {
+    /// Underlying companion server fault (not running, not connected, revoked,
+    /// not yours, protocol, unreachable, etc.).
+    Companion(CompanionError),
+    /// The local transcriber is busy (`speech_busy`).
+    Busy,
+    /// No local speech model is installed yet (`missing-model` or
+    /// `invalid_command` on `/api/voice/transcribe`).
+    MissingModel,
+    /// Local speech is not supported on this device (`speech_unavailable` or
+    /// `supported: false`).
+    Unsupported(Option<String>),
+    /// The server rejected the audio payload (`invalid_audio`).
+    InvalidAudio,
+}
+
+impl From<CompanionError> for SpeechFault {
+    fn from(error: CompanionError) -> Self {
+        Self::Companion(error)
+    }
 }
 
 /// The person's own companion server on this device (CO/AD-1): found, never
@@ -650,6 +830,31 @@ pub trait CompanionServer: Send + Sync {
         thread_id: &str,
         command_id: &str,
     ) -> BoxFuture<'_, Result<u64, CompanionError>>;
+    /// Follow the local companion server's workflows, runs and open questions
+    /// (`workflows.subscribe`). Dropping the stream closes its connection.
+    fn watch_workflows(&self) -> BoxStream<'static, WorkflowsWatchEvent>;
+    /// Answer an open question of a local workflow run (`workflows.answer`).
+    fn answer_workflow_question(
+        &self,
+        run_id: &str,
+        name: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Cancel a local workflow run (`workflows.cancel`).
+    fn cancel_workflow_run(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Start a local workflow run with an idempotency key and JSON object input.
+    /// Returns the created (or re-attached) `runId`.
+    fn start_workflow(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> BoxFuture<'_, Result<String, CompanionError>>;
     /// Take keeper's credential (CO/AD-5) in place of any it holds, and keep
     /// it: one the secret store does not keep, or one granted other than
     /// asked, is given back and refused. The window's session is
@@ -675,6 +880,20 @@ pub trait CompanionServer: Send + Sync {
     /// End the window's session on the server and forget it here, as
     /// [`CompanionServer::revoke`] does keeper's.
     fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>>;
+    /// Local speech transcriber status on this device's companion server
+    /// (`GET /api/voice/status`, CV/AD-14). Never calls any cloud route.
+    fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
+        Box::pin(async { Err(SpeechFault::Unsupported(None)) })
+    }
+    /// Transcribe 16 kHz mono PCM16 audio through the local transcriber on this
+    /// device's companion server (`POST /api/voice/transcribe`, CV/AD-14).
+    /// Never calls any cloud route or non-loopback address.
+    fn transcribe_local(
+        &self,
+        _request: SpeechRequest,
+    ) -> BoxFuture<'_, Result<String, SpeechFault>> {
+        Box::pin(async { Err(SpeechFault::Unsupported(None)) })
+    }
 }
 
 #[cfg(test)]
@@ -737,6 +956,18 @@ mod tests {
             assert!(!printed.contains("SENTINEL"), "{printed}");
             assert!(printed.contains("127.0.0.1:1"), "{printed}");
         }
+    }
+
+    /// Audio bytes never print in `SpeechRequest`'s `Debug`.
+    #[test]
+    fn speech_request_debug_omits_audio_bytes() {
+        let req = SpeechRequest {
+            pcm16: b"SENTINEL-AUDIO-BYTES".to_vec(),
+            language: Some("pl".to_owned()),
+        };
+        let printed = format!("{req:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+        assert!(printed.contains("pcm16_bytes: 20"), "{printed}");
     }
 
     /// Only what the person alone can mend ends a watch.

@@ -3,6 +3,7 @@ import type { JobClientVm } from "./JobClientVm";
 import type { JobFailureVm } from "./JobFailureVm";
 import type { JobResultVm } from "./JobResultVm";
 import type { JobSubmitterVm } from "./JobSubmitterVm";
+import type { WorkflowJobVm } from "./WorkflowJobVm";
 
 /**
  * One job.
@@ -38,9 +39,16 @@ waiting: string | null,
 cancel: string | null, 
 /**
  * The worker's current progress step, trimmed; absent when unset or blank (C5-REQ-05).
+ * For `workflow.run` notes shaped as `docs/jobs.md`, holds the step (and question) in words,
+ * never raw JSON.
  */
 note: string | null, 
 /**
  * Whether this device's person may cancel the job now (C5-REQ-05).
  */
-canCancel: boolean, };
+canCancel: boolean, 
+/**
+ * Structured workflow metadata when the job is a `workflow.run` or carries a
+ * `docs/jobs.md` workflow note (C5-REQ-10, C5-REQ-11).
+ */
+workflow?: WorkflowJobVm, };

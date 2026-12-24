@@ -22,9 +22,10 @@ use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
     ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, Organize,
     Page, ProjectRecord, Refusal, RunPhase, SecretError, Secrets, ServerFacts, SessionFile,
-    Snapshot, StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot,
-    ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
-    Written,
+    Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
+    ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
+    WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot,
+    WorkflowsWatchEvent, Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -67,8 +68,14 @@ pub struct Script {
     /// Each transcript's last page gives the cursor of its second again, for
     /// ever.
     pub transcripts_loop: bool,
-    /// Per-environment errors for `WindowTarget::LinkedThread` (C2-REQ-08).
+    /// Per-environment errors for `WindowTarget::LinkedThread` and `LinkedWorkflow` (C2-REQ-08, C5-REQ-11).
     pub linked_errors: BTreeMap<String, CompanionError>,
+    /// What `speech_status` answers (CV/AD-14).
+    pub speech_status: Result<SpeechStatus, SpeechFault>,
+    /// What `transcribe_local` answers (CV/AD-14).
+    pub speech_result: Result<String, SpeechFault>,
+    /// Local workflows snapshot for `watch_workflows` (C5-REQ-10, C5-REQ-11, C5-REQ-12).
+    pub workflows: WorkflowsSnapshot,
     /// When set, every call answers this error.
     pub error: Option<CompanionError>,
 }
@@ -94,6 +101,20 @@ impl Default for Script {
             thread_snapshots: BTreeMap::new(),
             transcripts_loop: false,
             linked_errors: BTreeMap::new(),
+            speech_status: Ok(SpeechStatus {
+                supported: true,
+                unsupported_reason: None,
+                state: Some("ready".to_owned()),
+                model: Some("Whisper Large V3 Turbo".to_owned()),
+                model_id: Some("handy-computer/whisper-large-v3-turbo-gguf".to_owned()),
+                languages: Some(vec!["en".to_owned(), "pl".to_owned()]),
+                supports_language_detection: Some(true),
+            }),
+            speech_result: Ok("dictated text".to_owned()),
+            workflows: WorkflowsSnapshot {
+                environment_id: ENVIRONMENT.to_owned(),
+                ..WorkflowsSnapshot::default()
+            },
             error: None,
         }
     }
@@ -129,6 +150,25 @@ pub enum Command {
         thread_id: String,
         command_id: String,
     },
+    Transcribe {
+        pcm16_len: usize,
+        language: Option<String>,
+    },
+    AnswerWorkflow {
+        run_id: String,
+        name: String,
+        choice: String,
+        reason: Option<String>,
+    },
+    CancelWorkflow {
+        run_id: String,
+        reason: Option<String>,
+    },
+    StartWorkflow {
+        workflow: String,
+        idempotency_key: String,
+        input_json: String,
+    },
     Issue,
     Revoke,
     WindowCode,
@@ -150,6 +190,13 @@ struct ThreadFeed {
     ended_at: usize,
 }
 
+/// What every open workflows watch is sent, in order.
+#[derive(Default)]
+struct WorkflowsFeed {
+    sent: Vec<WorkflowsWatchEvent>,
+    ended_at: usize,
+}
+
 struct Inner {
     script: Mutex<Script>,
     calls: Mutex<Vec<&'static str>>,
@@ -161,8 +208,11 @@ struct Inner {
     moved: watch::Sender<u64>,
     thread_feeds: Mutex<HashMap<String, ThreadFeed>>,
     thread_moved: watch::Sender<u64>,
+    workflows_feed: Mutex<WorkflowsFeed>,
+    workflows_moved: watch::Sender<u64>,
     /// Idempotency map: `command_id` -> sequence returned on first application.
     applied_commands: Mutex<HashMap<String, u64>>,
+    started_workflows: Mutex<HashMap<String, String>>,
     sequence: AtomicU64,
     watching: AtomicU64,
 }
@@ -193,7 +243,10 @@ impl FakeCompanionServer {
                 moved: watch::Sender::new(0),
                 thread_feeds: Mutex::default(),
                 thread_moved: watch::Sender::new(0),
+                workflows_feed: Mutex::default(),
+                workflows_moved: watch::Sender::new(0),
                 applied_commands: Mutex::default(),
+                started_workflows: Mutex::default(),
                 sequence: AtomicU64::new(1),
                 watching: AtomicU64::new(0),
             }),
@@ -576,6 +629,99 @@ impl futures_core::Stream for ThreadLost {
     }
 }
 
+struct WorkflowsLost(Option<WorkflowsWatchEvent>);
+
+impl futures_core::Stream for WorkflowsLost {
+    type Item = WorkflowsWatchEvent;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<WorkflowsWatchEvent>> {
+        Poll::Ready(self.0.take())
+    }
+}
+
+struct WorkflowsWatching {
+    inner: Arc<Inner>,
+    opening: VecDeque<WorkflowsWatchEvent>,
+    at: usize,
+    moved: watch::Receiver<u64>,
+    waiting: Option<Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+}
+
+impl WorkflowsWatching {
+    fn new(inner: &Arc<Inner>, snapshot: WorkflowsSnapshot) -> Self {
+        inner.watching.fetch_add(1, Ordering::SeqCst);
+        let at = lock(&inner.workflows_feed).sent.len();
+        Self {
+            inner: Arc::clone(inner),
+            opening: VecDeque::from([
+                WorkflowsWatchEvent::Snapshot(Box::new(snapshot)),
+                WorkflowsWatchEvent::Live,
+            ]),
+            at,
+            moved: inner.workflows_moved.subscribe(),
+            waiting: None,
+        }
+    }
+}
+
+impl Drop for WorkflowsWatching {
+    fn drop(&mut self) {
+        self.inner.watching.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl futures_core::Stream for WorkflowsWatching {
+    type Item = WorkflowsWatchEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<WorkflowsWatchEvent>> {
+        let this = self.get_mut();
+        if let Some(first) = this.opening.pop_front() {
+            return Poll::Ready(Some(first));
+        }
+        loop {
+            let next = {
+                let feed = lock(&this.inner.workflows_feed);
+                if this.at < feed.sent.len() {
+                    let event = feed.sent[this.at].clone();
+                    this.at += 1;
+                    Some(Some(event))
+                } else if this.at < feed.ended_at {
+                    Some(None)
+                } else {
+                    None
+                }
+            };
+            if let Some(ready) = next {
+                return Poll::Ready(ready);
+            }
+            let moved = this.moved.clone();
+            let waiting = this.waiting.get_or_insert_with(|| {
+                let mut moved = moved;
+                Box::pin(async move {
+                    let _ = moved.changed().await;
+                })
+            });
+            match waiting.as_mut().poll(cx) {
+                Poll::Ready(()) => this.waiting = None,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl FakeCompanionServer {
+    /// Push a live event to every open `watch_workflows` stream.
+    pub fn workflows_event(&self, event: WorkflowsWatchEvent) {
+        lock(&self.0.workflows_feed).sent.push(event);
+        self.0
+            .workflows_moved
+            .send_modify(|n| *n = n.saturating_add(1));
+    }
+}
+
 impl CompanionServer for FakeCompanionServer {
     fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>> {
         let answer = self.answer("probe", |script| script.facts.clone());
@@ -863,6 +1009,148 @@ impl CompanionServer for FakeCompanionServer {
         })
     }
 
+    fn watch_workflows(&self) -> BoxStream<'static, WorkflowsWatchEvent> {
+        lock(&self.0.calls).push("watch_workflows");
+        let queued = lock(&self.0.failures)
+            .get_mut("watch_workflows")
+            .and_then(VecDeque::pop_front);
+        let script = lock(&self.0.script);
+        if let Some(error) = queued.or_else(|| script.error.clone()) {
+            return Box::pin(WorkflowsLost(Some(WorkflowsWatchEvent::Lost(error))));
+        }
+        let snapshot = script.workflows.clone();
+        drop(script);
+        Box::pin(WorkflowsWatching::new(&self.0, snapshot))
+    }
+
+    fn answer_workflow_question(
+        &self,
+        run_id: &str,
+        name: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        let run_id = run_id.to_owned();
+        let name = name.to_owned();
+        let choice = choice.to_owned();
+        let reason = reason.map(str::to_owned);
+        self.command(Command::AnswerWorkflow {
+            run_id: run_id.clone(),
+            name: name.clone(),
+            choice: choice.clone(),
+            reason: reason.clone(),
+        });
+        let answer = self.answer("answer_workflow_question", move |script| {
+            script
+                .workflows
+                .questions
+                .retain(|q| !(q.run_id == run_id && q.name == name));
+            if let Some(run) = script
+                .workflows
+                .runs
+                .iter_mut()
+                .find(|r| r.run_id == run_id)
+            {
+                if run.status == "waiting" {
+                    run.status = "running".to_owned();
+                }
+            }
+            Ok(script.workflows.clone())
+        });
+        Box::pin(async move {
+            let snapshot = answer.await?;
+            self.workflows_event(WorkflowsWatchEvent::Snapshot(Box::new(snapshot)));
+            Ok(())
+        })
+    }
+
+    fn cancel_workflow_run(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+    ) -> BoxFuture<'_, Result<(), CompanionError>> {
+        let run_id = run_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        self.command(Command::CancelWorkflow {
+            run_id: run_id.clone(),
+            reason: reason.clone(),
+        });
+        let answer = self.answer("cancel_workflow_run", move |script| {
+            let Some(run) = script
+                .workflows
+                .runs
+                .iter_mut()
+                .find(|r| r.run_id == run_id)
+            else {
+                return Err(CompanionError::Refused(Refusal::new(&format!(
+                    "Workflow run {run_id} was not found."
+                ))));
+            };
+            run.status = "cancelled".to_owned();
+            run.detail = reason;
+            run.ended_at_ms = Some(run.updated_at_ms.saturating_add(1));
+            script.workflows.questions.retain(|q| q.run_id != run_id);
+            Ok(script.workflows.clone())
+        });
+        Box::pin(async move {
+            let snapshot = answer.await?;
+            self.workflows_event(WorkflowsWatchEvent::Snapshot(Box::new(snapshot)));
+            Ok(())
+        })
+    }
+
+    fn start_workflow(
+        &self,
+        workflow: &str,
+        idempotency_key: &str,
+        input_json: &str,
+    ) -> BoxFuture<'_, Result<String, CompanionError>> {
+        let workflow = workflow.to_owned();
+        let idempotency_key = idempotency_key.to_owned();
+        let input_json = input_json.to_owned();
+        self.command(Command::StartWorkflow {
+            workflow: workflow.clone(),
+            idempotency_key: idempotency_key.clone(),
+            input_json,
+        });
+        let inner = Arc::clone(&self.0);
+        let answer = self.answer("start_workflow", move |script| {
+            if let Some(existing) = lock(&inner.started_workflows).get(&idempotency_key) {
+                return Ok((existing.clone(), None));
+            }
+            let version = script
+                .workflows
+                .workflows
+                .iter()
+                .find(|w| w.name == workflow)
+                .map_or(1, |w| w.version);
+            let seq = inner.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+            let run_id = format!("wf-fake-{seq}");
+            script.workflows.runs.insert(
+                0,
+                WorkflowRunRecord {
+                    run_id: run_id.clone(),
+                    workflow: workflow.clone(),
+                    version,
+                    title: workflow,
+                    status: "running".to_owned(),
+                    started_at_ms: seq,
+                    updated_at_ms: seq,
+                    ..WorkflowRunRecord::default()
+                },
+            );
+            lock(&inner.started_workflows).insert(idempotency_key, run_id.clone());
+            Ok((run_id, Some(script.workflows.clone())))
+        });
+        Box::pin(async move {
+            let (run_id, maybe_snapshot) = answer.await?;
+            if let Some(snapshot) = maybe_snapshot {
+                self.workflows_event(WorkflowsWatchEvent::Snapshot(Box::new(snapshot)));
+            }
+            Ok(run_id)
+        })
+    }
+
     fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {
         self.command(Command::Issue);
         self.answer("issue", |script| {
@@ -939,6 +1227,35 @@ impl CompanionServer for FakeCompanionServer {
                         None => String::new(),
                     }
                 }
+                WindowTarget::Workflow {
+                    run_id,
+                    question_id,
+                } => {
+                    if question_id.is_some() {
+                        format!(
+                            "workflows?env={}&run={run_id}&view=queue",
+                            facts.environment_id
+                        )
+                    } else {
+                        format!("workflows?env={}&run={run_id}", facts.environment_id)
+                    }
+                }
+                WindowTarget::LinkedWorkflow {
+                    environment_id,
+                    run_id,
+                    question_id,
+                } => {
+                    if environment_id != facts.environment_id {
+                        if let Some(error) = script.linked_errors.get(&environment_id) {
+                            return Err(error.clone());
+                        }
+                    }
+                    if question_id.is_some() {
+                        format!("workflows?env={environment_id}&run={run_id}&view=queue")
+                    } else {
+                        format!("workflows?env={environment_id}&run={run_id}")
+                    }
+                }
             };
             Ok(WindowPlace {
                 url: format!("{origin}/{path}"),
@@ -970,6 +1287,35 @@ impl CompanionServer for FakeCompanionServer {
         self.answer("window_revoke", |script| {
             script.window = WindowSession::Never;
             Ok(())
+        })
+    }
+
+    fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
+        let answer = self.answer("speech_status", |script| Ok(script.speech_status.clone()));
+        Box::pin(async move {
+            match answer.await {
+                Ok(inner) => inner,
+                Err(error) => Err(SpeechFault::Companion(error)),
+            }
+        })
+    }
+
+    fn transcribe_local(
+        &self,
+        request: SpeechRequest,
+    ) -> BoxFuture<'_, Result<String, SpeechFault>> {
+        self.command(Command::Transcribe {
+            pcm16_len: request.pcm16.len(),
+            language: request.language,
+        });
+        let answer = self.answer("transcribe_local", |script| {
+            Ok(script.speech_result.clone())
+        });
+        Box::pin(async move {
+            match answer.await {
+                Ok(inner) => inner,
+                Err(error) => Err(SpeechFault::Companion(error)),
+            }
         })
     }
 }

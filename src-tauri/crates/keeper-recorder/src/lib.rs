@@ -4,6 +4,7 @@
 //! - the `keeper-rec` sidecar [`Recorder`](keeper_core::recording::Recorder) port
 //!   ([`sidecar`]),
 //! - the Linux GStreamer audio capture port ([`recorder_linux`]),
+//! - the microphone of a dictation on Linux ([`dictation_linux`]),
 //! - the pause/loudness control channel ([`pause`]),
 //! - the Tauri-free recording session engine: destination resolution, folder
 //!   scaffolding and retitling, recovered-session scanning, durability and
@@ -13,6 +14,8 @@
 //! and carries no direct `gstreamer` dependency.
 
 pub mod destination;
+#[cfg(target_os = "linux")]
+pub mod dictation_linux;
 pub mod durability;
 pub mod error;
 pub mod pause;

@@ -101,6 +101,14 @@ pub trait RelayHost: Send + Sync + 'static {
     ) -> BoxStream<'static, Reply>;
     /// Show and focus keeper's window, opening `link` when one is given.
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Result<(), ()>>;
+    /// Deliver one verified `window.show` event to keeper's window (CV/AD-7).
+    fn window_show(
+        &self,
+        event: keeper_daemon_api::WindowShowEvent,
+    ) -> BoxFuture<'static, Result<(), ()>> {
+        let _ = event;
+        Box::pin(std::future::ready(Err(())))
+    }
 }
 
 enum Waiter {
@@ -667,6 +675,29 @@ fn received(inner: &Arc<Inner>, host: &Arc<dyn RelayHost>, bytes: &[u8]) {
                 let answer = match opening.await {
                     Ok(()) => json!({"type": "reply", "call_id": call_id,
                                      "output": {"window": "focused"}}),
+                    Err(()) => json!({"type": "reply", "call_id": call_id,
+                                      "error": wire_of(&OpError::new(ErrorCode::Unavailable,
+                                          "window_closed", "keeper's window is not open"))}),
+                };
+                inner.send(&answer);
+            });
+        }
+        Some("window_show") => {
+            let event = frame
+                .get("event")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<keeper_daemon_api::WindowShowEvent>(v).ok());
+            let inner = Arc::clone(inner);
+            let Some(event) = event else {
+                inner.send(&json!({"type": "reply", "call_id": call_id,
+                    "error": wire_of(&OpError::invalid_argument("/event", "invalid window_show event"))}));
+                return;
+            };
+            let showing = host.window_show(event);
+            tokio::spawn(async move {
+                let answer = match showing.await {
+                    Ok(()) => json!({"type": "reply", "call_id": call_id,
+                                     "output": {"status": "shown"}}),
                     Err(()) => json!({"type": "reply", "call_id": call_id,
                                       "error": wire_of(&OpError::new(ErrorCode::Unavailable,
                                           "window_closed", "keeper's window is not open"))}),

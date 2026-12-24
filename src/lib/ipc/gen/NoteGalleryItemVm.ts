@@ -22,7 +22,7 @@ relPath: string,
  * above that root — which only the synced-folder scope can reach.
  *
  * Presence is the answer to "can this be embedded?". `keeper-note://` and
- * [`crate::notes::embed`] are both vault-root-only, so an entry from above
+ * [`crate::embed`] are both vault-root-only, so an entry from above
  * the vault can be attached as a link and can never render as an embed.
  * The value is the path to write, composed here so the webview never
  * joins a root and a subpath itself (AD-65) — which is also why this is

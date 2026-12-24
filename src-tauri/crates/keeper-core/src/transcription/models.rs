@@ -107,7 +107,7 @@ impl ModelSet {
     /// names no turn model; every name must be one plain path segment,
     /// because each becomes a directory.
     pub fn from_toml(raw: &str) -> Result<Self, ModelsTomlError> {
-        let file: ModelsFile = crate::toml_order::from_str(raw)
+        let file: ModelsFile = keeper_notes::toml_order::from_str(raw)
             .map_err(|error| ModelsTomlError(error.message().to_owned()))?;
         let defaults = Self::default();
         let set = Self {

@@ -94,6 +94,9 @@ pub const IDEMPOTENCY_ENTRIES: usize = 1_000;
 pub const IDEMPOTENCY_MS: u64 = 10 * 60_000;
 /// How often an open stream is reached again with no event (step 10).
 pub const STREAM_RECHECK_MS: u64 = 250;
+/// Minimum elapsed time for a `NOT_FOUND` answer from `window.show` (CV/AD-7),
+/// holding out-of-reach domains and missing nodes/paths to a uniform floor.
+const SHOW_NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::from_millis(15);
 /// `present` calls that reach a handler per [`BURST_WINDOW_MS`], per device,
 /// both doors together (A2UI/AD-8): `a2uiPresentMaxPerMinute` of the
 /// contract's `syncular/limits.json`, read here because the runtime depends
@@ -681,6 +684,7 @@ impl WireDispatcher {
         let module = id.split_once('.').map_or(id, |(module, _)| module);
         match (door, module) {
             (Door::Web, crate::PRESENT_MODULE) => Err(refused(reason::SURFACES_REFUSED)),
+            (Door::Web, _) if id == crate::WINDOW_SHOW_OP => Err(refused(reason::SURFACES_REFUSED)),
             (Door::Web, crate::MESSAGES_MODULE) => Err(not_found(reason::UNKNOWN_OPERATION)),
             _ => Ok(()),
         }
@@ -852,8 +856,18 @@ impl WireDispatcher {
         if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
             return Err(window_closed());
         }
+        // CV/AD-7: for `window.show`, an out-of-reach domain and a missing
+        // node/path in an in-reach domain must consume the same rate count and
+        // hold a uniform timing floor. Defer `reach` until after step 8/9's
+        // present-rate reservation and idempotency insert.
+        let defer_reach = spec.id == crate::WINDOW_SHOW_OP;
+        let show_begun = defer_reach.then(std::time::Instant::now);
         // 6. The reach.
-        let domain = self.reach(&policy, spec, &input)?;
+        let domain = if defer_reach {
+            None
+        } else {
+            self.reach(&policy, spec, &input)?
+        };
         // A group's domain is read, never changed, and no proposal is made
         // to it either (D-52).
         if spec.effect == Effect::Write && domain.as_ref().is_some_and(|d| !self.own(&policy, d)) {
@@ -962,7 +976,21 @@ impl WireDispatcher {
                 // whoever stopped waiting for it.
                 let this = self.clone();
                 let task = tokio::spawn(async move {
-                    let answer = this.run(target, sent, &made, &policy, guard).await;
+                    let answer = if defer_reach {
+                        match this.reach(&policy, spec, &sent) {
+                            Ok(_) => this.run(target, sent, &made, &policy, guard).await,
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        this.run(target, sent, &made, &policy, guard).await
+                    };
+                    if let (Some(begun), Err(err)) = (show_begun, &answer) {
+                        if err.code == ErrorCode::NotFound {
+                            if let Some(left) = SHOW_NOT_FOUND_FLOOR.checked_sub(begun.elapsed()) {
+                                tokio::time::sleep(left).await;
+                            }
+                        }
+                    }
                     let _ = tx.send(Some(answer.clone()));
                     answer
                 });

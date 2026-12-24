@@ -424,6 +424,9 @@ pub const MEDIA_SETTINGS_FILL: &str = "media.settings";
 /// its own id.
 pub const SOURCE_OPEN_FILL: &str = "source.open";
 
+/// Fill: a domain room opened over the map (`node/open/v1`, story 6.3, CV/AD-10).
+pub const ROOMS_OPEN_FILL: &str = "rooms.open";
+
 /// The modules whose slots the app module fills: `files`, the host of
 /// Files' header (story 123.7), optional so a list without it still starts.
 pub static REQUIRES: &[Requirement] = &[Requirement {
@@ -912,6 +915,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             order: &[
                 RECORDINGS_OPEN_FILL,
                 LOGS_OPEN_FILL,
+                ROOMS_OPEN_FILL,
                 SOURCE_OPEN_FILL,
                 SYNC_OPEN_FILL,
                 VERSIONS_OPEN_FILL,
@@ -1083,6 +1087,12 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             component: SYNC_OPEN_FILL,
             condition: Condition::ALWAYS,
         },
+        SlotFill {
+            id: ROOMS_OPEN_FILL,
+            slot: NODE_OPEN_SLOT,
+            component: ROOMS_OPEN_FILL,
+            condition: Condition::ALWAYS,
+        },
     ],
     commands: &[
         CommandContribution {
@@ -1176,9 +1186,9 @@ mod tests {
         assert_eq!(CONTRIBUTIONS.slots.len(), 5);
         // A file's export and attach, what Recordings, the Calendar and Inbox say on a node, a new recording,
         // the settings of recordings, how one opens, the address of what is outside keeper, and a file in two
-        // texts; what keeper does: seven views, four settings, and how a log opens; and old versions: two
-        // views, a page, a setting.
-        assert_eq!(CONTRIBUTIONS.fills.len(), 26);
+        // texts; what keeper does: seven views, four settings, and how a log opens; old versions: two
+        // views, a page, a setting; and how a room opens.
+        assert_eq!(CONTRIBUTIONS.fills.len(), 27);
         assert_eq!(CONTRIBUTIONS.commands.len(), 2);
     }
 

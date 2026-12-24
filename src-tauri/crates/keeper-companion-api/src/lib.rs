@@ -61,6 +61,19 @@ pub const TRANSCRIPT: &str = "companion.transcript";
 pub const SEND: &str = "companion.send";
 /// Stop the active run of one conversation.
 pub const STOP: &str = "companion.stop";
+/// Whether T3's local speech transcriber on this device is ready (CV/AD-14).
+pub const SPEECH_STATUS: &str = "companion.speech_status";
+/// Transcribe 16 kHz mono PCM16 audio through T3's local transcriber on this
+/// device alone, returning draft text (CV/AD-14, C2-REQ-19..C2-REQ-21).
+pub const TRANSCRIBE: &str = "companion.transcribe";
+/// Read or follow the local companion server's workflows, runs and open questions.
+pub const WORKFLOWS: &str = "companion.workflows";
+/// Answer an open question of a local workflow run, once per answer id.
+pub const WORKFLOW_ANSWER: &str = "companion.workflow_answer";
+/// Cancel a local workflow run.
+pub const WORKFLOW_CANCEL: &str = "companion.workflow_cancel";
+/// Start a local workflow run with an idempotency key and JSON object input.
+pub const WORKFLOW_START: &str = "companion.workflow_start";
 /// What Settings shows: what was found, the projects known, what the person
 /// chose to keep, and the drives with their readers.
 pub const SETTINGS: &str = "companion.settings";
@@ -72,9 +85,22 @@ pub const WINDOW: &str = "companion.window";
 pub const WINDOW_SIGN_IN: &str = "companion.window_sign_in";
 
 /// The operations the detached Atlas window (`journey-*`) may dispatch, by
-/// name (CO/AD-4, CV/AD-3): every other `companion.*` is refused to it.
+/// name (CO/AD-4, CV/AD-3, CV/AD-14): every other `companion.*` is refused to it.
 pub const DETACHED_ATLAS: &[&str] = &[
-    STATUS, THREADS, NEXT, ORGANIZE, SAVE, TRANSCRIPT, SEND, STOP,
+    STATUS,
+    THREADS,
+    NEXT,
+    ORGANIZE,
+    SAVE,
+    TRANSCRIPT,
+    SEND,
+    STOP,
+    SPEECH_STATUS,
+    TRANSCRIBE,
+    WORKFLOWS,
+    WORKFLOW_ANSWER,
+    WORKFLOW_CANCEL,
+    WORKFLOW_START,
 ];
 
 /// The operations no webview may dispatch, keeper's main window included:
@@ -95,6 +121,28 @@ pub const LINK_NOT_PAIRED: &str = "link_not_paired";
 /// The reason when a linked environment's machine did not answer (asleep or
 /// offline; CV/AD-5, C2-REQ-08).
 pub const PEER_UNREACHABLE: &str = "peer_unreachable";
+/// The reason when T3's local transcriber is busy (C2-REQ-21).
+pub const SPEECH_BUSY: &str = "speech_busy";
+/// The reason when no local speech model is installed in T3 yet (C2-REQ-21).
+pub const SPEECH_NO_MODEL: &str = "speech_no_model";
+/// The reason when T3's active local model does not support the chosen language (C2-REQ-21).
+pub const SPEECH_UNSUPPORTED_LANGUAGE: &str = "speech_unsupported_language";
+/// The reason when T3 cannot run local dictation on this device (CV/AD-14).
+pub const SPEECH_UNAVAILABLE: &str = "speech_unavailable";
+/// The reason when a dictation recording contained no speech (CV/AD-14).
+pub const SPEECH_NOTHING_HEARD: &str = "speech_nothing_heard";
+/// The reason when a dictation recording exceeds keeper's duration/size bound.
+pub const SPEECH_TOO_LONG: &str = "speech_too_long";
+
+/// Sample rate (Hz) of 16-bit mono PCM audio sent to `companion.transcribe`.
+pub const SPEECH_SAMPLE_RATE_HZ: u32 = 16_000;
+/// Maximum duration (seconds) of a single dictation recording.
+pub const SPEECH_MAX_DURATION_SECS: u32 = 60;
+/// Maximum raw PCM16 byte length (`60 s * 16,000 Hz * 2 bytes`).
+pub const SPEECH_MAX_PCM16_BYTES: usize =
+    (SPEECH_MAX_DURATION_SECS as usize) * (SPEECH_SAMPLE_RATE_HZ as usize) * 2;
+/// Maximum base64-encoded string length for [`SPEECH_MAX_PCM16_BYTES`].
+pub const SPEECH_MAX_B64_BYTES: usize = SPEECH_MAX_PCM16_BYTES.div_ceil(3) * 4;
 
 /// The person's device switch (CO/AD-2): no file and no home document sets
 /// it, and while it is off keeper reads nothing of the companion's.
@@ -569,6 +617,60 @@ pub struct StoppedVm {
     pub sequence: u64,
 }
 
+/// `companion.speech_status`'s answer (CV/AD-14): whether T3 on this device
+/// can run local dictation right now, its active model, supported languages,
+/// and any refusal sentence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionSpeechStatusVm {
+    pub ready: bool,
+    pub model: Option<String>,
+    pub languages: Vec<String>,
+    pub max_duration_secs: u32,
+    pub reason: Option<String>,
+    pub sentence: Option<String>,
+}
+
+/// `companion.transcribe`'s input (CV/AD-14, C2-REQ-19..C2-REQ-21): bounded
+/// 16 kHz mono signed 16-bit little-endian PCM audio (base64) and an optional
+/// language tag (`"pl"`, `"en"`, `"auto"`). Audio bytes never print in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct TranscribeInput {
+    pub audio_pcm16_b64: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub language: Option<String>,
+}
+
+impl std::fmt::Debug for TranscribeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscribeInput")
+            .field("audio_b64_len", &self.audio_pcm16_b64.len())
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+/// `companion.transcribe`'s answer (CV/AD-14, C2-REQ-20): the draft text from
+/// T3's local transcriber. Transcribed text never prints in `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TranscriptTextVm {
+    pub text: String,
+}
+
+impl std::fmt::Debug for TranscriptTextVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptTextVm")
+            .field("text_len", &self.text.len())
+            .finish()
+    }
+}
+
 /// `companion.transcript`'s input (CV/AD-3, CV/AD-4, C2-REQ-09).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -831,9 +933,223 @@ pub struct CompanionReaderVm {
     pub agent: bool,
 }
 
+/// `companion.workflows`'s input (C5-REQ-10, C5-REQ-11): read the current local
+/// workflows snapshot or long-poll for changes past `afterRevision`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WorkflowsInput {
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub after_revision: Option<u64>,
+}
+
+/// One declared question kind of a registered workflow.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowAskKindVm {
+    pub kind: String,
+    pub label: String,
+}
+
+/// One workflow registered on the local companion server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowSummaryVm {
+    pub name: String,
+    pub version: u32,
+    pub triggers: Vec<String>,
+    pub asks: Vec<WorkflowAskKindVm>,
+}
+
+/// The current step of a local workflow run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowRunStepVm {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    #[ts(type = "number | null")]
+    pub started_at_ms: Option<u64>,
+}
+
+/// One local workflow run. Every text has passed the redactor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowRunVm {
+    pub run_id: String,
+    pub workflow: String,
+    pub version: u32,
+    pub title: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub result_preview: Option<String>,
+    pub pauses: u32,
+    pub retired: bool,
+    #[ts(type = "number | null")]
+    pub resumes_at_ms: Option<u64>,
+    pub parent_run_id: Option<String>,
+    pub tags: Vec<String>,
+    pub done_steps: u32,
+    pub failed_steps: u32,
+    pub current_step: Option<WorkflowRunStepVm>,
+    #[ts(type = "number")]
+    pub started_at_ms: u64,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+    #[ts(type = "number | null")]
+    pub ended_at_ms: Option<u64>,
+}
+
+/// One choice offered by an open local workflow question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowQuestionChoiceVm {
+    pub value: String,
+    pub description: Option<String>,
+    pub require_reason: bool,
+}
+
+/// One safe `http`/`https` link attached to an open local workflow question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowQuestionLinkVm {
+    pub label: String,
+    pub url: String,
+}
+
+/// One open question asked by a local workflow run. Every text has passed the redactor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowQuestionVm {
+    pub run_id: String,
+    pub name: String,
+    pub kind: Option<String>,
+    pub title: String,
+    pub choices: Vec<WorkflowQuestionChoiceVm>,
+    pub body: Option<String>,
+    pub links: Vec<WorkflowQuestionLinkVm>,
+    #[ts(type = "number")]
+    pub asked_at_ms: u64,
+    pub thread_id: Option<String>,
+    pub thread_environment_id: Option<String>,
+}
+
+/// `companion.workflows`'s answer: registered workflows, recent runs and open
+/// questions on this device's companion server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompanionWorkflowsVm {
+    pub environment_id: String,
+    #[ts(type = "number")]
+    pub revision: u64,
+    pub live: bool,
+    pub workflows: Vec<WorkflowSummaryVm>,
+    pub runs: Vec<WorkflowRunVm>,
+    pub questions: Vec<WorkflowQuestionVm>,
+    pub definition_problem: Option<String>,
+    pub unlisted_runs: u32,
+    pub unlisted_questions: u32,
+}
+
+/// `companion.workflow_answer`'s input (C5-REQ-11): answer an open local workflow
+/// question once, keyed by caller-chosen `answerId`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WorkflowAnswerInput {
+    pub run_id: String,
+    pub name: String,
+    pub choice: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub reason: Option<String>,
+    /// Caller-chosen idempotency id (UUID), reused on retry so a lost connection
+    /// never answers twice.
+    pub answer_id: String,
+}
+
+impl std::fmt::Debug for WorkflowAnswerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowAnswerInput")
+            .field("run_id", &self.run_id)
+            .field("name", &self.name)
+            .field("answer_id", &self.answer_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.workflow_answer`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowAnsweredVm {
+    pub answer_id: String,
+    pub already_answered: bool,
+}
+
+/// `companion.workflow_cancel`'s input (C5-REQ-10): cancel a local workflow run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WorkflowCancelInput {
+    pub run_id: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// `companion.workflow_cancel`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowCancelledVm {
+    pub run_id: String,
+}
+
+/// `companion.workflow_start`'s input (C5-REQ-12): start a local workflow with
+/// an idempotency key and plain JSON object input (<= 16 KiB).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct WorkflowStartInput {
+    pub workflow: String,
+    pub idempotency_key: String,
+    /// Serialized JSON object (`{...}`), checked to parse as a plain JSON object
+    /// and fit within 16 KiB before T3 is invoked.
+    pub input_json: String,
+}
+
+impl std::fmt::Debug for WorkflowStartInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowStartInput")
+            .field("workflow", &self.workflow)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `companion.workflow_start`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WorkflowStartedVm {
+    pub run_id: String,
+    pub workflow: String,
+}
+
 /// Where the companion window goes: a conversation, a new conversation with
-/// `prompt` filled in as a draft, or a conversation with `prompt` filled in as
-/// a draft. Neither shows the window as it is, or the server's first page.
+/// `prompt` filled in as a draft, a conversation with `prompt` filled in as
+/// a draft, or a workflow run (local or on a linked environment). Neither shows
+/// the window as it is, or the server's first page.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -842,9 +1158,8 @@ pub struct WindowInput {
     #[serde(default)]
     #[ts(optional)]
     pub thread_id: Option<String>,
-    /// The environment holding `threadId`, when it is not this device's own
-    /// companion server (CV/AD-5): opened on the same loopback origin at
-    /// `/linked/<via>/<environment>/<thread>?connect=true`.
+    /// The environment holding `threadId` or `workflowRunId`, when it is not
+    /// this device's own companion server (CV/AD-5, C5-REQ-11).
     #[serde(default)]
     #[ts(optional)]
     pub environment_id: Option<String>,
@@ -853,6 +1168,14 @@ pub struct WindowInput {
     #[serde(default)]
     #[ts(optional)]
     pub prompt: Option<String>,
+    /// A workflow run id to open in the companion window's Workflows view.
+    #[serde(default)]
+    #[ts(optional)]
+    pub workflow_run_id: Option<String>,
+    /// Optional question id for `workflowRunId` (opens the workflow question queue).
+    #[serde(default)]
+    #[ts(optional)]
+    pub workflow_question_id: Option<String>,
 }
 
 /// `companion.window`'s answer, in keeper's own process only: the address,
@@ -1050,6 +1373,65 @@ pub static OPERATIONS: &[OperationSpec] = &[
         schema::<StopInput>,
         schema::<StoppedVm>,
         &["companion", "stop"],
+    ),
+    op(
+        SPEECH_STATUS,
+        Kind::Query,
+        Effect::Secret,
+        "whether the companion server's local speech transcriber on this device is ready, for \
+         keeper's own windows alone",
+        schema::<CompanionNoInput>,
+        schema::<CompanionSpeechStatusVm>,
+        &["companion", "speech-status"],
+    ),
+    op(
+        TRANSCRIBE,
+        Kind::Command,
+        Effect::Decide,
+        "transcribe bounded local dictation audio through the companion server's local route \
+         alone, for keeper's own windows alone",
+        schema::<TranscribeInput>,
+        schema::<TranscriptTextVm>,
+        &["companion", "transcribe"],
+    ),
+    op(
+        WORKFLOWS,
+        Kind::Query,
+        Effect::Secret,
+        "local companion workflows, recent runs and open questions, or a long poll for changes, \
+         for keeper's own windows alone",
+        schema::<WorkflowsInput>,
+        schema::<CompanionWorkflowsVm>,
+        &["companion", "workflows"],
+    ),
+    op(
+        WORKFLOW_ANSWER,
+        Kind::Command,
+        Effect::Decide,
+        "answer an open question of a local companion workflow run once per answer id, for \
+         keeper's own windows alone",
+        schema::<WorkflowAnswerInput>,
+        schema::<WorkflowAnsweredVm>,
+        &["companion", "workflow-answer"],
+    ),
+    op(
+        WORKFLOW_CANCEL,
+        Kind::Command,
+        Effect::Decide,
+        "cancel a local companion workflow run, for keeper's own windows alone",
+        schema::<WorkflowCancelInput>,
+        schema::<WorkflowCancelledVm>,
+        &["companion", "workflow-cancel"],
+    ),
+    op(
+        WORKFLOW_START,
+        Kind::Command,
+        Effect::Decide,
+        "start a local companion workflow run with an idempotency key and JSON object input, \
+         for keeper's own windows alone",
+        schema::<WorkflowStartInput>,
+        schema::<WorkflowStartedVm>,
+        &["companion", "workflow-start"],
     ),
     op(
         SETTINGS,

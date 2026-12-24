@@ -3144,9 +3144,10 @@ scoped under `room_page`).
   1. `to_actors` is a JSON array of distinct non-empty strings, length at most `roomMaxMembers`
      (64); `[]` is valid.
   2. `author_actor` is never in `to_actors` (`rooms.self_addressed`).
-  3. Every entry is a current member of the room in the commit's candidate state (existing
-     `room_members` rows plus `rooms.invite` entries of a room created in the same commit;
-     `rooms.addressee_not_member` otherwise).
+  3. Every entry is a current member of the room in the commit's candidate state, or stands in the
+     room's `rooms.invite` there (its `room_members` row is written a moment after;
+     `rooms.addressee_not_member` otherwise). The author must still be a current member
+     (`rooms.not_member` otherwise).
   4. When `author_kind = 'agent'`, **no** entry may be an agent (`actors.kind = 'agent'` or
      `room_members.role = 'agent'`; `rooms.agent_cannot_address_agent`).
   5. **Defense in depth for bridges (C6-REQ-10, C6-REQ-12):** an agent bridge delivers a message to

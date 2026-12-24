@@ -479,12 +479,7 @@ pub async fn chat_inline_preview(
             }
         }
     }
-    let notes: Vec<
-        Option<(
-            String,
-            std::sync::Arc<keeper_core::notes::index::IndexSnapshot>,
-        )>,
-    > = walked
+    let notes: Vec<Option<(String, std::sync::Arc<keeper_notes::index::IndexSnapshot>)>> = walked
         .iter()
         .map(|(id, _, _, _)| {
             let vault = crate::notes_vault::vault(id)?;

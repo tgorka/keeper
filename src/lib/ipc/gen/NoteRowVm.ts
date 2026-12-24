@@ -48,7 +48,7 @@ unread: boolean,
 conflict: boolean, 
 /**
  * Provenance as a finished phrase composed in Rust, e.g. `changed by agent`
- * or `changed on hesperia`. Empty when the note has no commit yet — the row
+ * or `changed on cedar`. Empty when the note has no commit yet — the row
  * branches on emptiness, never on null.
  */
 origin: string, 

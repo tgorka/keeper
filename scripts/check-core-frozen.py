@@ -13,10 +13,8 @@ FROZEN = set("""
 agents agents_cleanup archive asset_url bots
 capture chat config container demo device_name disclosure
 egress error failure file_asset file_properties forges git_retirement graph
-notes
 org_account palette panels platform providers
 recording registry release_check sessions sign_in_link
-size text_file toml_order
 transcription update vault_link vm voice voice_reach
 """.split())
 

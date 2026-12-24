@@ -772,3 +772,157 @@ fn worker_progress_and_release_after_cancel() {
         JobState::Cancelled
     );
 }
+
+/// Story 5.4 (C5-REQ-10, C5-REQ-11): `workflow.run` notes shaped as `docs/jobs.md`
+/// are rendered in words (step and question, never raw JSON), unsafe links are
+/// rejected, non-conforming notes remain plain text, inline results expose safe
+/// links and proposals, and `capabilities` reports declared runners.
+#[test]
+fn workflow_note_result_and_declared_capabilities_are_parsed_safely() {
+    let server = JobsServer::new("alpha");
+    let (person_src, person_replica) = server.device("ana", "c-ana", Role::Editor);
+    let (worker_src, worker_replica) = server.device("workflow-alpha", "c-wf", Role::Editor);
+    let person_dir = tempfile::tempdir().expect("person dir");
+    let worker_dir = tempfile::tempdir().expect("worker dir");
+    let person = Jobs::new(person_src, person_dir.path());
+    let worker = Jobs::new(worker_src, worker_dir.path());
+
+    // Before declaration, capabilities is empty.
+    person_replica.sync_now();
+    assert!(person.view(NOW).expect("view").capabilities.is_empty());
+
+    // Runner declares `workflow` capability -> visible on DomainJobsVm.
+    worker.declare("workflow").expect("declare");
+    person_replica.sync_now();
+    assert_eq!(
+        person.view(NOW).expect("view").capabilities,
+        vec!["workflow".to_owned()]
+    );
+
+    let mut req = request(RunsOn::Node("workflow".to_owned()));
+    req.kind = "workflow.run".to_owned();
+    req.input = Some(JobInput {
+        refs: Vec::new(),
+        params: json!({
+            "workflow": "inbox-triage",
+            "version": "1",
+            "input": { "drive": "alpha" },
+        })
+        .as_object()
+        .expect("object")
+        .clone(),
+    });
+    let sent = person.submit(req, NOW).expect("submit");
+    assert_eq!(sent.outcome, Outcome::Accepted);
+    person_replica.sync_now();
+    worker_replica.sync_now();
+
+    let taken = worker
+        .claim(&sent.job_id, 360_000, std::time::Duration::from_secs(2))
+        .expect("claim");
+    let attempt = match taken {
+        keeper_jobs::worker::Taken::Held(attempt) => attempt,
+        other => panic!("expected Held, got {other:?}"),
+    };
+    let digest = server
+        .job(&sent.job_id)
+        .expect("server job")
+        .input_digest
+        .clone();
+
+    // 1. Running note -> plain step wording, never raw JSON.
+    let running_note = r#"{"state":"running","step":"Tagging documents","run_id":"wf_01","url":"/linked/t3/remote/wf_01"}"#;
+    worker
+        .progress(&sent.job_id, &attempt, &digest, running_note)
+        .expect("progress running");
+    person_replica.sync_now();
+    let vm = person.view(NOW).expect("view");
+    let row = job(&vm, &sent.job_id);
+    assert_eq!(row.note.as_deref(), Some("Tagging documents"));
+    let wf = row.workflow.as_ref().expect("workflow metadata");
+    assert_eq!(wf.workflow_name.as_deref(), Some("inbox-triage"));
+    assert_eq!(wf.version.as_deref(), Some("1"));
+    assert_eq!(wf.run_id.as_deref(), Some("wf_01"));
+    assert_eq!(wf.state.as_deref(), Some("running"));
+    assert_eq!(wf.step.as_deref(), Some("Tagging documents"));
+    assert_eq!(wf.url.as_deref(), Some("/linked/t3/remote/wf_01"));
+    assert!(wf.question.is_none());
+
+    // 2. Waiting note with question -> step + prompt wording, never raw JSON.
+    let waiting_note = r#"{"state":"waiting","step":"Pick destination","run_id":"wf_01","url":"/linked/t3/remote/wf_01","question":{"id":"q_01","prompt":"Move invoice.pdf to Finance?","url":"/linked/t3/remote/wf_01?question=q_01"}}"#;
+    worker
+        .progress(&sent.job_id, &attempt, &digest, waiting_note)
+        .expect("progress waiting");
+    person_replica.sync_now();
+    let vm = person.view(NOW).expect("view");
+    let row = job(&vm, &sent.job_id);
+    assert_eq!(
+        row.note.as_deref(),
+        Some("Pick destination — Move invoice.pdf to Finance?")
+    );
+    let q = row
+        .workflow
+        .as_ref()
+        .and_then(|w| w.question.as_ref())
+        .expect("question");
+    assert_eq!(q.id, "q_01");
+    assert_eq!(q.prompt, "Move invoice.pdf to Finance?");
+    assert_eq!(
+        q.url.as_deref(),
+        Some("/linked/t3/remote/wf_01?question=q_01")
+    );
+
+    // 3. Non-conforming note (unsafe link / unknown key / plain text) falls back to plain text.
+    assert!(vm::parse_workflow_note(
+        r#"{"state":"running","step":"Bad","url":"javascript:alert(1)"}"#
+    )
+    .is_none());
+    assert!(vm::parse_workflow_note(
+        r#"{"state":"running","step":"Bad","question":{"id":"q","prompt":"No"}}"#
+    )
+    .is_none());
+    assert!(vm::parse_workflow_note(r#"{"state":"running","step":"Bad","extra":1}"#).is_none());
+    assert!(vm::parse_workflow_note("Plain step text").is_none());
+
+    let plain_note = "Plain non-JSON progress";
+    worker
+        .progress(&sent.job_id, &attempt, &digest, plain_note)
+        .expect("progress plain");
+    person_replica.sync_now();
+    let vm = person.view(NOW).expect("view");
+    assert_eq!(job(&vm, &sent.job_id).note.as_deref(), Some(plain_note));
+
+    // 4. Inline result exposes summary, safe links (dropping unsafe href), and proposals.
+    let result = json!({
+        "state": "completed",
+        "workflow": "inbox-triage",
+        "version": "1",
+        "run_id": "wf_01",
+        "summary": "Tagged 1 item.",
+        "links": [
+            { "label": "Workflow run", "href": "/linked/t3/remote/wf_01", "kind": "run" },
+            { "label": "Unsafe", "href": "javascript:alert(1)", "kind": "external" },
+            { "label": "Note", "href": "keeper://d/alpha/node/n1", "kind": "node" }
+        ],
+        "proposals": [
+            { "id": "p_01", "kind": "graph", "summary": "Tag invoice.pdf" }
+        ]
+    });
+    let completed = worker
+        .complete(&sent.job_id, &attempt, &result, NOW)
+        .expect("complete");
+    assert_eq!(completed.outcome, Outcome::Accepted);
+    person_replica.sync_now();
+    let vm = person.view(NOW).expect("view");
+    let wf = job(&vm, &sent.job_id)
+        .workflow
+        .as_ref()
+        .expect("completed workflow");
+    assert_eq!(wf.state.as_deref(), Some("completed"));
+    assert_eq!(wf.summary.as_deref(), Some("Tagged 1 item."));
+    assert_eq!(wf.links.len(), 2);
+    assert_eq!(wf.links[0].href, "/linked/t3/remote/wf_01");
+    assert_eq!(wf.links[1].href, "keeper://d/alpha/node/n1");
+    assert_eq!(wf.proposals.len(), 1);
+    assert_eq!(wf.proposals[0].id, "p_01");
+}

@@ -9,10 +9,10 @@ use std::sync::OnceLock;
 use keeper_companion::history;
 use keeper_companion::history::render::{self, Entry, Meta, Pos};
 use keeper_companion_api::SaveInput;
-use keeper_core::notes::outline::heading_in;
 use keeper_core::sessions::pool::{read_one, PoolEntry, PoolFile};
 use keeper_core::sessions::shape::KindTag;
 use keeper_files_api::roles::DriveRoles;
+use keeper_notes::outline::heading_in;
 use keeper_ports::companion::{
     Message, ProjectRecord, Reader, Role, Snapshot, ThreadRecord, Transcript,
 };

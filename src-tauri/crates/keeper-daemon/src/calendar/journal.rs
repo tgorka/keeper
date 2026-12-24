@@ -4,10 +4,10 @@
 
 use chrono::{Datelike as _, Local, NaiveDate};
 use keeper_calendar::journal::{Note, Place, TAG};
-use keeper_core::notes::{naming, templates};
 use keeper_files::{Change, Files, FilesError, PutOutcome, Target};
 use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::Kind;
+use keeper_notes::{naming, templates};
 use keeper_ports::Source;
 use serde_json::{json, Map, Value};
 

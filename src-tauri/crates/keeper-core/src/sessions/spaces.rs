@@ -22,7 +22,7 @@
 //!   rule rather than a list.
 //!
 //! **The directory is the ledger** — the one place this deliberately diverges
-//! from [`crate::notes::default_spaces`], which carries a JSON ledger of the
+//! from [`keeper_notes::default_spaces`], which carries a JSON ledger of the
 //! names keeper has claimed. It needs one because `spaces/` in a vault holds the
 //! *user's* spaces from day one and keeper arrives afterwards, so "absent" there
 //! is genuinely ambiguous between never-offered and thrown-away. `_spaces/` is a
@@ -39,14 +39,14 @@
 
 use std::collections::BTreeSet;
 
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
-use crate::notes::index::IndexEntry;
-use crate::notes::naming;
-use crate::notes::query;
-use crate::notes::sort;
 use crate::sessions::plan::{Plan, PlanStep};
 use crate::sessions::pool::{as_index_entry, PoolEntry};
 use crate::sessions::shape::{kind_dir, KindHasNoHome, KindTag, Shape};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::index::IndexEntry;
+use keeper_notes::naming;
+use keeper_notes::query;
+use keeper_notes::sort;
 
 /// Where a zone's space definitions live, zone-relative.
 ///
@@ -68,9 +68,9 @@ pub struct DefaultSessionSpace {
     pub key: &'static str,
     /// The name keeper gives it. Renaming it changes nothing but the name.
     pub name: &'static str,
-    /// The query, in the DSL [`crate::notes::query`] parses.
+    /// The query, in the DSL [`keeper_notes::query`] parses.
     pub query: &'static str,
-    /// The ordering, in the spelling [`crate::notes::sort::read`] reads.
+    /// The ordering, in the spelling [`keeper_notes::sort::read`] reads.
     pub sort: &'static str,
     /// The icon name, from the editor's fixed set.
     pub icon: &'static str,
@@ -107,9 +107,9 @@ pub struct DefaultSessionSpace {
 /// told, and last what it has not said anything about. It is not alphabetical,
 /// and it is not the order the deleted directories happened to sort in — a
 /// space's position is a real field now
-/// ([`crate::notes::sort::rail_order`]), so it can carry a meaning.
+/// ([`keeper_notes::sort::rail_order`]), so it can carry a meaning.
 ///
-/// **They start at 1, not 0.** [`crate::notes::sort::DEFAULT_SPACE_ORDER`] is
+/// **They start at 1, not 0.** [`keeper_notes::sort::DEFAULT_SPACE_ORDER`] is
 /// `0.0` and means *unset*: a space whose file says nothing about its position
 /// sorts as zero. Seeding About at zero would make it indistinguishable from
 /// every unpositioned space the operator later writes, and the rail would sort
@@ -221,7 +221,7 @@ pub const DEFAULT_SESSION_SPACES: [DefaultSessionSpace; 6] = [
         sort: "name asc",
         // The notes rail's Inbox glyph, for the notes rail's reason: `inbox` is
         // already what this product draws over "the honest home of the unfiled"
-        // ([`crate::notes::default_spaces`]), and a second glyph for the same
+        // ([`keeper_notes::default_spaces`]), and a second glyph for the same
         // idea would make the two rails disagree about what a file nothing has
         // claimed looks like.
         icon: "inbox",
@@ -267,7 +267,7 @@ pub struct SessionSpace {
     /// `keeper.icon`, trimmed, otherwise unread — the fixed set of glyphs is the
     /// editor's, and a name this crate does not recognise is not an error here.
     pub icon: Option<String>,
-    /// `keeper.order`, read through [`crate::notes::sort::read_order`].
+    /// `keeper.order`, read through [`keeper_notes::sort::read_order`].
     pub order: f64,
     /// `keeper.folded`, when the file says how the section opens — `None` when
     /// it says nothing (Story 51.3, FR-289).
@@ -282,7 +282,7 @@ pub struct SessionSpace {
     /// `keeper.rows`, when the file caps how many rows the section RENDERS —
     /// never how many files the query SELECTS (Story 51.3, FR-290).
     ///
-    /// Not [`crate::notes::vm::NoteSpaceVm`]'s `limit`, which narrows the
+    /// Not [`keeper_notes::vm::NoteSpaceVm`]'s `limit`, which narrows the
     /// selection itself. A session holds tens of files, so the cost a selection
     /// cap exists to avoid is not there; what a person wants capped is the
     /// height of a card in a rail, and a section that had *selected* three of
@@ -491,7 +491,7 @@ pub fn inherited(default_key: Option<&str>) -> &'static str {
 /// an absent key, [`sort::read_order`]'s rule for the same shape of hole.
 ///
 /// **`true` and `false` only**, in the three spellings
-/// [`crate::notes::frontmatter`] itself reads. YAML's `yes` is a string to this
+/// [`keeper_notes::frontmatter`] itself reads. YAML's `yes` is a string to this
 /// crate and to plenty of other readers, and a space file is a file people open
 /// in Obsidian: honouring `yes` here would make the fold work in keeper and
 /// nowhere else, which is a worse answer than a sentence saying the value was
@@ -569,7 +569,7 @@ fn read_create_dir(value: &FieldValue) -> (String, Option<String>) {
 
 /// Read a whole `_spaces/` directory, in rail order.
 ///
-/// Position then name, through [`crate::notes::sort::rail_order`]. Sessions
+/// Position then name, through [`keeper_notes::sort::rail_order`]. Sessions
 /// supply no modification date, so the notes rail's AD-237 date tie-break does
 /// not reorder session spaces.
 #[must_use]
@@ -721,7 +721,7 @@ pub fn render_note(space: &DefaultSessionSpace, id: &str, now: &str) -> String {
 
 /// One pool file as a space has to see it.
 ///
-/// The three facts [`crate::notes::query::eval`] needs and a [`PoolEntry`] does
+/// The three facts [`keeper_notes::query::eval`] needs and a [`PoolEntry`] does
 /// not carry: when the file changed (the domain has no clock and does not stat)
 /// and its bytes (`text:` reads the real body, never the projection's empty
 /// snippet).
@@ -767,7 +767,7 @@ pub struct Selection {
 /// answer most likely to be mistaken for a working one.
 ///
 /// A sort keeper cannot read never fails the run — it falls back to
-/// [`crate::notes::sort::DEFAULT_SORT`] and the space still selects what it
+/// [`keeper_notes::sort::DEFAULT_SORT`] and the space still selects what it
 /// selects, with [`SessionSpace::warnings`] already carrying the sentence.
 /// Refusing there would turn one bad word in frontmatter into an empty pane.
 #[must_use]
@@ -838,8 +838,8 @@ pub fn select(space: &SessionSpace, candidates: &[Candidate<'_>], now_ms: i64) -
 /// would a file made here have to be?" has one answer. A second term does not
 /// narrow that answer, it breaks it: a create in `tag:log date:today` would
 /// write a file the space stops listing at midnight, which is worse than no
-/// create at all. [`crate::notes::seed::inherit`] takes the other choice — it
-/// seeds the terms it can and lets [`crate::notes::seed::verdict`] say the
+/// create at all. [`keeper_notes::seed::inherit`] takes the other choice — it
+/// seeds the terms it can and lets [`keeper_notes::seed::verdict`] say the
 /// rest in a sentence — because a note create carries tags, flags and a
 /// destination and has somewhere to put a partial answer. A session file verb
 /// takes a kind and a title, and there is no remainder it could hold.

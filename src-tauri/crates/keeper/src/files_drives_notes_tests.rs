@@ -4,11 +4,11 @@
 
 use std::fs;
 
-use keeper_core::notes::frontmatter::Frontmatter;
-use keeper_core::notes::index::IndexBuilder;
-use keeper_core::notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
-use keeper_core::notes::seed::Seed;
-use keeper_core::notes::vm::NoteCreateReq;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::index::IndexBuilder;
+use keeper_notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
+use keeper_notes::seed::Seed;
+use keeper_notes::vm::NoteCreateReq;
 
 #[cfg(target_os = "linux")]
 use crate::files_drives::tests::Device;
