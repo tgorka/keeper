@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use keeper_runtime_api::{CommandArgument, Manifest, RegistryCommandVm};
+use keeper_runtime_api::{Manifest, RegistryCommandVm};
 
 use crate::contributions::HOST;
 use crate::error::StartError;
@@ -38,12 +38,10 @@ fn valid_ident(value: &str) -> bool {
     !prev_dash
 }
 
-/// Either a plain identifier (`recording`, `cypher`) or a slash conversation name (`/nixi`).
-fn valid_alias(alias: &str, argument: CommandArgument) -> Result<(), &'static str> {
+/// Either a plain identifier (`recording`, `cypher`) or a slash name (`/nixi`, `/recording`),
+/// whose argument stands after a space.
+fn valid_alias(alias: &str) -> Result<(), &'static str> {
     if let Some(name) = alias.strip_prefix('/') {
-        if argument == CommandArgument::Drive {
-            return Err("slash alias cannot take a drive argument");
-        }
         if valid_ident(name) {
             Ok(())
         } else {
@@ -95,7 +93,7 @@ pub(crate) fn check(present: &BTreeMap<&'static str, Manifest>) -> Result<(), St
                 });
             }
             for &alias in cmd.aliases {
-                if let Err(reason) = valid_alias(alias, cmd.argument) {
+                if let Err(reason) = valid_alias(alias) {
                     return Err(StartError::BadCommand {
                         module: declarer.to_owned(),
                         command: label,

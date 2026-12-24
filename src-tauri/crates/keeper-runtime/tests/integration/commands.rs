@@ -239,15 +239,6 @@ fn ill_formed_commands_refuse_at_start() {
                 argument: CommandArgument::None,
             },
         ),
-        (
-            "slash alias with drive argument",
-            CommandContribution {
-                module: "alpha",
-                action: "new",
-                aliases: &["/alpha"],
-                argument: CommandArgument::Drive,
-            },
-        ),
     ];
 
     for (label, cmd) in BAD_CASES {
@@ -350,7 +341,7 @@ fn valid_commands_project_into_shell_registry() {
         commands: &[CommandContribution {
             module: "graph",
             action: "cypher",
-            aliases: &["cypher"],
+            aliases: &["cypher", "/cypher"],
             argument: CommandArgument::None,
         }],
         ..Contributions::NONE
@@ -374,14 +365,14 @@ fn valid_commands_project_into_shell_registry() {
                 declared_by: "graph".into(),
                 module: "graph".into(),
                 action: "cypher".into(),
-                aliases: vec!["cypher".into()],
+                aliases: vec!["cypher".into(), "/cypher".into()],
                 argument: CommandArgument::None,
             },
             RegistryCommandVm {
                 declared_by: "app".into(),
                 module: "recordings".into(),
                 action: "new".into(),
-                aliases: vec!["recording".into()],
+                aliases: vec!["recording".into(), "/recording".into()],
                 argument: CommandArgument::Drive,
             },
         ]
