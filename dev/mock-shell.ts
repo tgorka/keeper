@@ -213,7 +213,14 @@ import {
   MOCK_NIX,
 } from "./mock-desktop";
 import { graphMockHandlers } from "./mock-graph";
-import { filesOfRecording, mockWindowOpened, placesMockHandlers, talkOnDisk } from "./mock-places";
+import {
+  filesOfRecording,
+  mockWindowOpened,
+  placesMockHandlers,
+  REMOVED_DEVICES,
+  talkOnDisk,
+} from "./mock-places";
+import { proposedTextsMockHandlers } from "./proposed-texts-fixture";
 import { MOCK_OWN_NAME, RECORDING_MOCK_PROFILES, recordingMockHandlers } from "./recording-fixture";
 import {
   bytesOfRecording,
@@ -4697,6 +4704,7 @@ let hqDevices: HqStatusVm["devices"] = [
     thisDevice: false,
     revoked: false,
   },
+  ...REMOVED_DEVICES,
 ];
 const HQ_NOT_PAIRED = `This device is not paired with ${HQ_HOST}. Type the code a paired device shows under Add a device.`;
 const HQ_NOT_CONNECTED = `This device is not connected to ${HQ_HOST} yet.`;
@@ -10747,6 +10755,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...graphMockHandlers(),
   ...placesMockHandlers(),
   ...leftOutMockHandlers,
+  ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,

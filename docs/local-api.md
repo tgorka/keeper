@@ -545,7 +545,9 @@ The dispatcher enforces these rules on every request arriving over the local soc
   minute.
 - Wire-made proposals are recorded locally in `<data dir>/wire/proposals.jsonl`. Settings lists
   them; a decision keeper-hq refused (`proposal_stale` included) says nothing was applied, and one
-  it has not answered yet says it may still land.
+  it has not answered yet says it may still land. The texts the server's `okf.describe` proposes stand
+  before them, by folder ([D-85](decisions.md)); they are no wire-made proposals, count against no cap
+  here, and no operation decides a folder of them.
 - A program's draft of a message is no proposal in that list: it waits in Approvals, in every mode but `refuse`.
 - Each call writes one log line recording operation, class, door, and outcome, with no input or
   output.

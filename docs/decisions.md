@@ -3948,3 +3948,104 @@ kind joins: [river.md](river.md), *What stands for something outside keeper*.
 - **Refused:** reading a page's title when it is added, which would be keeper's first request to an address of somebody's
   choosing; a link in the page instead of a button, since a browser may look up a host a link names before it is pressed.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner.
+
+## D-84 — A folder's text is held against what its members say
+
+graph-modules E02 S11: `okf.describe` writes a folder's sentence from its members (story 2.2 of keeper-hq), and a
+folder's own entry does not move when they do. So its `okf:source_content_id` is `{entry_id, members}` and names no
+revision: `members` is a digest of the members' descriptions (`syncular/README.md`, *What it was made from*). keeper
+makes the same digest now and says stale or current by it. An older source with a `revision` reads as before.
+
+- **One rule, and each reader brings the digest** (`generated::read_node`, `members_digest`). The map, `graph.level` and
+  the inspector take it from this device's rows, `graph.inspect` from the projection at the position of the node it
+  read, or from the server's walk where no worker is admitted.
+- **Not known is an answer of its own.** It is given for a source with neither shape or with both, and wherever not every
+  member is at hand:
+
+  | reader | not known when |
+  | --- | --- |
+  | this device's rows | the graph's first pull is not over, or a member's node is not here |
+  | the projection | the folder is archived, or the query passes a limit: 1,000 described members, its size or its time |
+  | the server's walk | the folder is archived, has more than 1,000 members, or has one whose words the walk withholds |
+
+  A walk cuts a description at 512 bytes, so a cut one is read whole from its node, for 32 members at most. The pages of
+  a folder with more than 200 members are not of one moment: one that is put in another order meanwhile can be missed,
+  and the text reads as stale until it is read again.
+- **The server reads a source with both shapes by its `revision`** (`sourceDoc`, story 2.2 of keeper-hq), against this rule.
+  Nothing writes such a source. `sources[]` of the vectors shows the difference; the server still has to follow.
+- **An open map follows it.** `graph.watch` names a folder when its digest changes, though no row of the folder did, and
+  when the first pull is over. A member's new title is no tick of its folder.
+- **A folder without an overview owns an empty one.** A description is marked by its summary's content alone, so the
+  server writes that content with no text. keeper shows no overview then, as it did for a blank one before.
+- **A walk's row cannot say "not known"**: its `stale` is `true` or `false`, and `false` stands for both. The row is
+  strict, and an older keeper would refuse a third value with the whole page. The contract now says so.
+- **The profile stands as it was.** The meaning of `okf:source_content_id` in `okf-profile.json` still speaks of a document
+  alone: it is part of the definitions a domain's graph holds and their digest is pinned, so a word there would be
+  a new version of the profile.
+- **Refused:** a revision of the folder that counts its members' changes, which would be a write for every sentence; asking
+  the server for the digest, which the map cannot do offline; and calling a text current when a member is missing.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner of the levels is AD-4.
+
+## D-85 — One press decides every text proposed for a folder, and each is an event of its own
+
+graph-modules E02 S3: `okf.describe` files a proposal for each file and folder, so a reviewer would press once for every
+one. The owner decided on 2026-12-23 that one act covers everything proposed in one OKF directory (AD-5).
+
+- **What belongs together** is what lies in one OKF directory, a folder directly below a module, however deep. What lies
+  in a module itself is read under the module. `graph.level` says what a directory is, and nothing here says it again.
+- **Only what a reviewer reads is taken along.** A proposal counts as one of these when it writes the title, the sentence
+  and the overview of one node, the names of a generated text, and nothing else, and when its words would keep their
+  mark as a model's. Whatever does more, or puts words where nobody sees them here, is a proposal of another kind, and
+  so is what the person or a program of theirs proposed. One that would write over another content than the overview
+  that stands there, which may be a person's note, is shown and never approved.
+- **Every word stands on the page before the press**, none folded away: whose it is, the new words beside those they
+  replace, whether a person wrote those, and that a text comes from a conversation. A press sends the digest of what was
+  read; another text in its place is not decided.
+- **A press is one `graph.decide` for each text**, so each has an event of its own and is undone by itself. They go from the
+  bottom up, because a folder's text records its members' sentences. With a member left open or refused the folder's text
+  still lands and is out of date at once; that is said before the press.
+- **Approving stays a person's, in keeper's own window.** The press is a command of the window (`texts_ipc`), and undoing one is
+  too. The catalogue has no operation for a folder, `keeperd` only reads the texts for its window, and an agent's door
+  offers what it did.
+- **What cannot land any more is not sent.** The server ends a proposal when an approval finds its node changed, so keeper
+  looks at its own rows first, and such a text stays open with the reason. One the server refuses, because the contract
+  admits no text from that source now, stays open too. What changes between the reading and the press the server still
+  ends, and keeper says so. Once the server is out of reach nothing more is sent. What became of a decision that had no
+  answer is asked for as soon as the list can be read again, so what landed can be undone.
+- **Refusing is one act as well**, and takes what cannot land. It has no way back: a refused text is not proposed again until
+  what it was made from changes, and that stands beside the button.
+- **`Undo` is offered until keeper's window closes**, as for a filing (D-74). Later it is `keeper-cli graph reverse`.
+- **It stands where proposals are decided today**, Settings › Local socket, whether the socket is on or not, since these
+  come from the server. Notifications has a row for each folder, and the folder's stone says how many wait. Both only lead there.
+- **A tie of a place may speak** (`PlaceTie.says`): then the stone it is about says it, though the place has no flag.
+- **How many wait is the server's to say**, asked once a minute while a map is open. A revision never changes, so each is read
+  once and kept in memory. What the map of this device does not have is counted, and a drive that was not read is named.
+- **Refused:** one command that decides many, which would be one event for all or a change of the contract; an approval from
+  the map, where nothing is approved (D-49); and leaving a folder's text out by itself when a member stays open.
+- **Not on a phone**, which has no such section. No limit is set on how many texts one press decides.
+- **Status / owner:** the owner decided that one act covers a directory; built 2026-12-23 for the graph-modules initiative.
+
+## D-86 — The Devices stone lists the person's devices, on their own drive alone
+
+graph-modules E05 S2: the stone of the module `devices` lists every device of the person's, as Settings does. The figures of
+this one stay as D-82 has them. How it looks: [river.md](river.md).
+
+- **The person's own drive is a personal one that names them and nobody else**, the rule by which the local socket lets an
+  agent into one. The kind alone does not say whose a drive is: a person may be a member of somebody else's. In any other
+  drive a node of this module is a plain folder: Activity has no line of devices there, also while the code of Devices
+  loads, and no settings node of it is offered. While it is not known who is in a drive its node does not count, and
+  where no node does Devices has a stone of its own.
+- **This one is first, whatever became of it.** Then the others by name, as a person counts (`phone 2` before `phone 10`),
+  and the removed ones last, each saying `Removed`. Where this one was removed itself it says so in its place.
+- **A silent device has no figure, and no zero.** Another device says `Shares no figures`. What one shares later (E05 S3) stands under
+  its row, as the figures of this one do.
+- **Why others are missing is said**: no server is set, keeper will not contact its address, this device is not connected or
+  was removed, the list is not here yet or could not be read. Without a server this one is called `This device`: the name is
+  the server's.
+- **Two streams keeper had, no new command.** Of the server's status only the phase, the name and the devices are kept, so
+  that nothing on the map moves when a message waits to be sent.
+- **A phone has the stone too** once it knows another device. It says that it does not tell what it uses.
+- **Known limit.** Until keeper has read its server's address, for a moment after it starts, the status says that none is
+  set, and so does the stone; Settings says the same then.
+- **Refused:** going by the kind of a drive alone; removing a device from the stone, which stays in Settings.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner.

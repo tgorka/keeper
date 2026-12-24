@@ -28,7 +28,12 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   filesReadonlyList: vi.fn(async () => ({ entries: [] })),
   filesReadonlyRoots: vi.fn(async () => []),
   recordingStatus: vi.fn(async () => ({ state: "idle", outputPath: null })),
+  proposedTextFolders: vi.fn(async () => ({ folders: [], elsewhere: 0, unread: [] })),
   deviceFacts: vi.fn(),
+  hqStatusSubscribe: vi.fn(),
+  hqStatusUnsubscribe: vi.fn(async () => undefined),
+  hqDomainsSubscribe: vi.fn(),
+  hqDomainsUnsubscribe: vi.fn(async () => undefined),
   frontendErrorReport: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/failure", async (original) => ({
@@ -38,9 +43,17 @@ vi.mock("@/lib/failure", async (original) => ({
 
 import RiverView from "@/components/graph-journey/river-view";
 import { resetCoreClientForTest } from "@/lib/core";
-import { deviceFacts, filesSyncOverview, type JobVm, jobsSubscribe } from "@/lib/ipc/client";
+import {
+  deviceFacts,
+  filesSyncOverview,
+  hqDomainsSubscribe,
+  hqStatusSubscribe,
+  type JobVm,
+  jobsSubscribe,
+} from "@/lib/ipc/client";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
+import { deviceFixture, domainsFixture, statusFixture } from "@/test/hq-status-fixture";
 import { flags, goHome, goTo, NO_PINS, rig, river, shellWith } from "@/test/river-map-rig";
 import { growRiver, TOPIC_DRIVES, topicRiver } from "../../../dev/river-fixture";
 import { placesPort } from "../../../dev/river-places-fixture";
@@ -150,6 +163,18 @@ beforeEach(() => {
   vi.mocked(filesSyncOverview).mockResolvedValue(
     overviewFixture(domainFixture("alpha"), domainFixture("beta")),
   );
+  vi.mocked(hqStatusSubscribe).mockImplementation(async (hear) => {
+    hear(
+      statusFixture({
+        devices: [deviceFixture("tablet"), deviceFixture("laptop", { thisDevice: true })],
+      }),
+    );
+    return "status";
+  });
+  vi.mocked(hqDomainsSubscribe).mockImplementation(async (hear) => {
+    hear(domainsFixture({ alpha: "personal", beta: "group" }));
+    return "domains";
+  });
   vi.mocked(deviceFacts).mockImplementation(async () => ({
     atMs: Date.now(),
     cpuPercent: 34,
@@ -237,6 +262,22 @@ describe("what keeper does, on the drives' nodes", () => {
     await waitFor(() => expect(stone()?.dataset.placeStone).toBe("sync"));
     expect(stone()).toHaveTextContent("beta");
     expect(stone()).toHaveTextContent("1 conflict");
+  });
+
+  it("has no devices stone in a drive of several people (E05-REQ-08, INV-1)", async () => {
+    shape("alpha", NODES);
+    shape("beta", { activity: "Doings", devices: "Gadgets" });
+    growRiver.folder("beta-cables", "Cables", "beta-devices");
+    await open();
+    await waitFor(() => expect(place("devices")?.folders).toEqual([nodeOf("devices")]));
+    // Beta alone: its node of the same module is a plain folder, and its activity has no line of devices.
+    fireEvent.click(within(river()).getByRole("button", { name: "alpha" }));
+    await walk("Doings");
+    await waitFor(() => expect(strip()?.dataset.placeStrip).toBe("activity"));
+    expect(lines(strip()).map(([title]) => title)).not.toContain("Devices");
+    await walk("Gadgets");
+    expect(strip()).toBeNull();
+    expect(river()).not.toHaveTextContent(/laptop|tablet|34%/);
   });
 
   it("lets a drive go that the person takes off the map, from the lines and from the flag's way", async () => {

@@ -102,8 +102,8 @@ pub enum GeneratedField {
 }
 
 /// A walk row's `generated` member: which of the node's texts are generated
-/// by the one rule of *How a reader tells*, and whether the document they
-/// were made from has moved since. Present only when `fields` is not empty;
+/// by the one rule of *How a reader tells*, and whether what they were made
+/// from has moved since. Present only when `fields` is not empty;
 /// `fields` is strictly ascending (`description`, `summary`, `title`), names
 /// `description` only with a description and `title` only with a title, and
 /// a `Tag` row never carries the member.
@@ -112,8 +112,8 @@ pub enum GeneratedField {
 pub struct Generated {
     /// The generated texts, strictly ascending, at least one.
     pub fields: Vec<GeneratedField>,
-    /// Whether the entry's revision is no longer the one in
-    /// `okf:source_content_id`.
+    /// Whether what `okf:source_content_id` records is known to have
+    /// changed; `false` also where that is not known.
     pub stale: bool,
     /// Whether the texts were made from a conversation
     /// (`keeper:source_kind`); absent when they were not.

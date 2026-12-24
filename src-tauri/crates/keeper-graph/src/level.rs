@@ -41,10 +41,12 @@ use keeper_ports::Source;
 use keeper_runtime_api::OpError;
 use serde_json::{json, Map, Value};
 
+use crate::folder;
 use crate::module::river_error;
 use crate::protocol::file_ref;
 use crate::protocol::generated::{
-    is_note, names_content, read_node, revision_text, source_doc, summary_ref, Reading,
+    is_from_members, is_note, names_content, read_node, revision_text, source_doc, summary_ref,
+    Reading,
 };
 use crate::protocol::walk::GeneratedField;
 use crate::river::{self, Reader, RiverError, ACTIVE};
@@ -377,6 +379,23 @@ pub(crate) fn on_stones(
     })
 }
 
+/// Whether the texts proposed below the collection `id` are decided with its
+/// own: it is an OKF directory, or a module, for what lies in one directly.
+/// A deeper folder's belong to the directory above it.
+pub(crate) fn gathers(reader: &Reader<'_>, id: &str) -> Result<bool, ReadError> {
+    let levels = Levels {
+        reader: Reader {
+            graph: reader.graph,
+            domain: reader.domain,
+        },
+        server: "",
+        texts: None,
+        live: None,
+    };
+    let node = Row::from_iter([("id".to_owned(), json!(id))]);
+    Ok(levels.place(&node)? != Place::Folder)
+}
+
 struct Levels<'a> {
     reader: Reader<'a>,
     server: &'a str,
@@ -630,14 +649,31 @@ impl Levels<'_> {
             .filter_map(|node| source_doc(node).map(|doc| doc.entry_id))
             .collect();
         let documents = self.entries(&sources)?;
+        let folders: Vec<String> = nodes
+            .iter()
+            .filter(|node| is_from_members(node))
+            .map(|node| text_of(node, "id"))
+            .collect();
+        let digests = self.digests(&folders)?;
         let reading = |node: &Row| {
             let summary = summary_ref(node).and_then(|(id, _)| contents.get(&id));
             let document = source_doc(node)
                 .and_then(|doc| documents.get(&doc.entry_id)?.get("revision"))
                 .and_then(revision_text);
-            read_node(node, summary, document.as_deref())
+            let members = digests.get(&text_of(node, "id")).and_then(Option::as_deref);
+            read_node(node, summary, document.as_deref(), members)
         };
         Ok(nodes.iter().map(reading).collect())
+    }
+
+    /// What the members of each of `folders` say now, by folder; `None` or
+    /// nothing for one not all of whose members are known here.
+    fn digests(&self, folders: &[String]) -> Result<HashMap<String, Option<String>>, ReadError> {
+        if folders.is_empty() || !self.reader.graph.whole() {
+            return Ok(HashMap::new());
+        }
+        let rows = self.rows(&folder::members("SELECT value FROM json_each(?2)"), folders)?;
+        Ok(folder::digests(folders, &rows))
     }
 
     /// The text of the content `node`'s `okf:summary` names, when the node

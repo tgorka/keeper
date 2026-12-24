@@ -8,6 +8,7 @@ import type { SettingsSectionId } from "@/lib/settings-categories";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import type { PrimaryView } from "@/lib/stores/primary-view";
+import { askForTexts } from "@/lib/stores/proposed-texts";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 export type Lead =
@@ -15,6 +16,8 @@ export type Lead =
   | { to: "place"; id: string }
   | { to: "session"; database: string; sessionId: string }
   | { to: "section"; section: SettingsSectionId }
+  /** Where the texts a model proposed for a folder are read and decided, by its node's id. */
+  | { to: "texts"; folder: string }
   | { to: "files"; domain: string; drive: string; folder: string; entryId: string }
   | { to: "view"; view: PrimaryView };
 
@@ -31,6 +34,12 @@ function open(lead: Exclude<Lead, { to: "node" } | { to: "place" }>): void {
       // The section is named first: the Settings surface reads it as it comes up.
       if (viewIsThere("settings")) {
         settingsUiStore.getState().revealSection(lead.section);
+        goToView("settings");
+      }
+      return;
+    case "texts":
+      if (viewIsThere("settings")) {
+        askForTexts(lead.folder);
         goToView("settings");
       }
       return;

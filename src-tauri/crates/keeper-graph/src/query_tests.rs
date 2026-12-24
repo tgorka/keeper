@@ -2614,6 +2614,104 @@ mod offline {
             assert_eq!(answer["generated"]["stale"], json!(true));
         }
 
+        /// D-84: a folder is held against what its members say at the
+        /// projection's own position, and no document is looked up for it.
+        /// Archived members, and those behind an archived edge, say nothing.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_described_folder_is_read_by_what_its_members_say() {
+            use crate::protocol::generated::members_digest;
+            let (folder, a, b, c) = (ulid(1), ulid(3), ulid(4), ulid(5));
+            let member = |id: &str, says: Option<&str>| ChangeOp::CreateNode {
+                id: id.to_owned(),
+                kind: "Concept".to_owned(),
+                title: id.to_owned(),
+                description: says.map(str::to_owned),
+                properties: Map::new(),
+            };
+            let says = |world: &World, id: &str, text: &str| ChangeOp::UpdateNode {
+                id: id.to_owned(),
+                expected_revision: world.rev(id),
+                set: NodeFields {
+                    title: None,
+                    description: Some(Some(text.to_owned())),
+                    description_source: None,
+                },
+                set_properties: Map::new(),
+                remove_properties: Vec::new(),
+            };
+            let mut o = Offline::seeded(|world| {
+                let members = [(b.as_str(), "Notes."), (a.as_str(), "Zażółć.")];
+                world.accept(vec![
+                    member(&a, Some("Zażółć.")),
+                    member(&b, Some("Notes.")),
+                    member(&c, None),
+                    node(
+                        &folder,
+                        "Collection",
+                        "Plans",
+                        json!({"okf:generator": "okf.describe",
+                               "okf:source_content_id": {
+                                   "entry_id": ENTRY, "members": members_digest(members)}}),
+                    ),
+                    ChangeOp::CreateContent {
+                        id: ulid(2),
+                        owner_node_id: folder.clone(),
+                        body: json!({"inline_text": ""}),
+                    },
+                ]);
+                let holds = [&a, &b, &c].into_iter().zip(10..);
+                let edges = holds
+                    .map(|(to, n)| edge(world, &ulid(n), &folder, to, "contains", json!({})))
+                    .collect();
+                world.accept(edges);
+                let mut described = says(world, &folder, "What is planned.");
+                if let ChangeOp::UpdateNode {
+                    set,
+                    set_properties,
+                    ..
+                } = &mut described
+                {
+                    set.description_source = Some(Some(ulid(2)));
+                    let summary = json!({"$ref": {
+                        "entity_type": "content", "id": ulid(2), "revision": "1"}});
+                    set_properties.insert("okf:summary".to_owned(), summary);
+                }
+                world.accept(vec![described]);
+                world.replicate(1, 3, 3, None);
+            })
+            .await;
+            online(&o);
+            let read = async |o: &Offline| {
+                let lookup: DocumentLookup = Box::new(|_| panic!("a folder has no document"));
+                let answer = inspect(o, Freshness::Current, lookup).await;
+                assert_eq!(answer["ok"], json!(true), "{answer}");
+                assert_eq!(answer["completeness"], json!("current"), "{answer}");
+                answer["generated"]["stale"].clone()
+            };
+            assert_eq!(read(&o).await, json!(false));
+            // Another sentence, the first one again, and a member that leaves.
+            let steps: [(u64, Option<&str>, bool); 3] = [
+                (4, Some("More notes."), true),
+                (5, Some("Notes."), false),
+                (6, None, true),
+            ];
+            for (seq, text, stale) in steps {
+                let world = &mut o._rig.world;
+                let op = match text {
+                    Some(text) => says(world, &b, text),
+                    None => ChangeOp::ArchiveNode {
+                        id: b.clone(),
+                        expected_revision: world.rev(&b),
+                    },
+                };
+                world.accept(vec![op]);
+                world.replicate(seq, seq, seq, None);
+                let built = o.reader.refresh(&Cancellation::default()).await;
+                assert_eq!(built.expect("built").graph_seq, seq);
+                assert_eq!(read(&o).await, json!(stale), "event {seq}");
+            }
+        }
+
         /// R1: the server's authority is revoked while the document is
         /// looked up (the lookup itself answered): the inspect is refused
         /// and the domain fenced, never the node read before.

@@ -1,9 +1,16 @@
 //! `generated_marks` in `syncular/knowledge-graph.vectors.json` holds for
 //! [`keeper_graph_protocol::generated::Marks`], and `describes` in
 //! `syncular/okf-profile.vectors.json` for
-//! [`keeper_graph_protocol::generated::admit_describe`].
+//! [`keeper_graph_protocol::generated::admit_describe`], its `memberDigests`
+//! for [`keeper_graph_protocol::generated::members_digest`] and its `sources`
+//! for [`keeper_graph_protocol::generated::read_node`].
 
-use keeper_graph_protocol::generated::{admit_describe, read_node, Described, Marks, Source};
+use std::collections::BTreeMap;
+
+use keeper_graph_protocol::generated::{
+    admit_describe, is_from_members, members_digest, read_node, source_doc, Described, Marks,
+    Source,
+};
 use keeper_graph_protocol::worker::EventFrame;
 use serde_json::{json, Map, Value};
 
@@ -96,6 +103,86 @@ fn describes_vectors_hold() {
     assert!(admitted > 0 && refused > 0, "describes of one verdict only");
 }
 
+/// E02-REQ-05: what a folder's members say is one digest, whatever the order
+/// they are given in.
+#[test]
+fn member_digests_vectors_hold() {
+    let vectors: Value = serde_json::from_str(PROFILE).expect("vector JSON");
+    let rows = vectors["memberDigests"].as_array().expect("memberDigests");
+    assert!(!rows.is_empty());
+    for row in rows {
+        let why = row["why"].as_str().expect("why");
+        let members = row["members"].as_array().expect("members");
+        let described: BTreeMap<&str, &str> = members
+            .iter()
+            .filter(|member| member["lifecycle"] == "active" && member["edge"] == "active")
+            .filter_map(|member| Some((member["id"].as_str()?, member["description"].as_str()?)))
+            .collect();
+        let pairs = || described.iter().map(|(id, text)| (*id, *text));
+        let digest = row["digest"].as_str().expect("digest");
+        assert_eq!(members_digest(pairs()), digest, "{why}");
+        assert_eq!(members_digest(pairs().rev()), digest, "{why}, backwards");
+    }
+}
+
+/// E02-REQ-05: a text is stale, current or not known by its source's shape and
+/// what it was made from now; what is not known is never called current.
+#[test]
+fn sources_vectors_hold() {
+    const NODE: &str = "01JN0000000000000000000001";
+    const CONTENT: &str = "01JN0000000000000000000011";
+    let vectors: Value = serde_json::from_str(PROFILE).expect("vector JSON");
+    let rows = vectors["sources"].as_array().expect("sources");
+    let mut told = [0; 3];
+    for row in rows {
+        let why = row["why"].as_str().expect("why");
+        let mut node = json!({
+            "id": NODE,
+            "title": "Plans",
+            "description": "What is planned.",
+            "description_source_id": CONTENT,
+            "properties": {
+                "okf:generator": "okf.describe",
+                "okf:summary": {
+                    "$ref": {"entity_type": "content", "id": CONTENT, "revision": "1"}
+                }
+            }
+        });
+        if !row["source"].is_null() {
+            node["properties"]["okf:source_content_id"] = row["source"].clone();
+        }
+        // An overview nobody wrote: its content is there and empty.
+        let summary = json!({"id": CONTENT, "owner_node_id": NODE, "revision": "1",
+                             "body": {"inline_text": ""}});
+        let now = |key: &str| row["now"][key].as_str();
+        let reading = read_node(
+            object(&node),
+            Some(object(&summary)),
+            now("revision"),
+            now("members"),
+        );
+        assert_eq!(reading.stale, row["stale"].as_bool(), "{why}");
+        told[reading.stale.map_or(2, usize::from)] += 1;
+        let walked = reading.walk_member().expect("generated");
+        assert_eq!(walked.stale, row["stale"] == true, "{why}");
+        // What a reader hands on is the source as the node has it, or none.
+        let source = serde_json::to_value(&reading.source).expect("source");
+        if reading.source.is_some() {
+            assert_eq!(source["entry_id"], row["source"]["entry_id"], "{why}");
+            assert_eq!(source["members"], row["source"]["members"], "{why}");
+        } else {
+            assert_eq!(reading.stale, None, "{why}");
+        }
+        let shapes = (
+            source_doc(object(&node)).is_some(),
+            is_from_members(object(&node)),
+        );
+        assert_ne!(shapes, (true, true), "{why}");
+        assert_eq!(reading.source.is_some(), shapes.0 || shapes.1, "{why}");
+    }
+    assert!(told.iter().all(|&n| n > 0), "sources of one verdict only");
+}
+
 /// E02-REQ-21: a reader is told that a text comes from a conversation while
 /// a text is generated and the mark stands, and only then.
 #[test]
@@ -122,7 +209,7 @@ fn a_reading_says_when_a_text_comes_from_a_conversation() {
     };
     let read = |node: &Value, revision: &str| {
         let summary = json!({"id": CONTENT, "owner_node_id": NODE, "revision": revision});
-        read_node(object(node), Some(object(&summary)), None)
+        read_node(object(node), Some(object(&summary)), None, None)
     };
     let marked = read(&node(Some("conversation"), Some(CONTENT)), "1");
     assert!(marked.any() && marked.conversation);

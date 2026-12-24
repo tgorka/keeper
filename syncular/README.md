@@ -24,7 +24,7 @@ keeper ships no server URL).
 | `a2ui.vectors.json` | the A2UI surfaces' shared vectors: operation steps accepted or refused with a code and an `a2ui_` reason, in groups C3 (ids, path segments, owner tokens), C4 (bounds at and past `limits.json`), I1 (atomic batches), I4 (`send_data_model`), A11Y (`@accessibility.label`), INV1 (the closed catalog) and I2 (`/state` and `/draft`); bounds are written as `{"limit", "plus"}` over `limits.json` keys, never as numbers, except the C4 batch-bytes and state-bytes cases, whose string counts, padding and number of patches are numbers (sizes derived from several bounds at once) that `keeper-a2ui-api`'s vectors test re-derives from `limits.json`; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-a2ui`, E01 story 2) |
 | `vocabulary.json` | the closed word sets both sides read: `efforts` (the reasoning efforts a session may name), `grantTiers` (the tiers a standing grant may cover), `roles` (the four roles a membership of a domain may carry, *Domains and the map*), `handle` (the word lists a session's handle is made of, with examples) and `personAgentKey` (examples of the person-agent key); hand-written, never generated |
 | `okf-profile.json` | the `okf` profile every domain's graph starts with (story 117.1), versioned by `version`: KG1's reserved kinds and relations it starts from, every `okf:` and `keeper:` name with its `of`, where it sits, the kinds that carry it (`kinds`, a `keeper:` property bound to some) and a one-line meaning, the name grammar (`<namespace>:<name>`, each part `[a-z][a-z0-9_]*`, at most 64 bytes; `order_key` exempt), the order key's alphabet, bound, between and number rules, `okf:importance`'s range (0–100), the values of `keeper:priority`, `keeper:module`, `keeper:status`, `keeper:tag`, `keeper:written` (*Modules and priorities*) and `keeper:source_kind` (*Generated text*), the text `okf:resource` takes (*What a page says*), the bounds of `keeper:versions`, and the names reserved for text a model writes with the rules it obeys; the profile tool applies it as `Vocabulary` nodes and records `okf:profile_version` and `okf:profile_nodes` on the domain's root `Collection`; hand-written, never generated |
-| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written, versions and resource values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*) and who may take a version's name away (`versionNames.changes[]`), the names of versions 2, 3 and 4 in order with the digest of their definitions (`version2`, `version3`, `version4`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3 or 4), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
+| `okf-profile.vectors.json` | the profile's vectors: names accepted and refused, importance values, priority, module, status, tag, source kind, written, versions and resource values, nodes and edges admitted or refused with `invalid_change` by the rules of the `keeper:` names and of `okf:resource` (`nodes[]`, `edges[]`), describe proposals admitted or refused by what they were made from (`describes[]`, *Generated text*), what the members of a folder say as a digest (`memberDigests[]`) and whether a text is stale by its source (`sources[]`, `null` where that is not known), who may set `keeper:written` (`marks.changes[]`, *Modules and priorities*) and who may take a version's name away (`versionNames.changes[]`), the names of versions 2, 3 and 4 in order with the digest of their definitions (`version2`, `version3`, `version4`: the SHA-256 of the canonical list of their `$definition`s, `schema.version` 2, 3 or 4), `okf:extra` values a node's properties admit (`extra.admitted`, a stone's `keeper.view` among them), keys between two neighbours, insertions that re-key only the neighbours, names turned into order keys at seed time and later, and folder and document titles; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol`) |
 | `okf-format.vectors.json` | how a drive's Markdown page is read (*What a page says*): pages of OKF 0.1, 0.2 and 0.3 with what each says by the version its drive declares (`pages[]`), where a path leads (`paths[]`), which version a drive declares (`versions[]`) and which texts are a time (`instants[]`); hand-written, never generated, and reproduced by every reader (keeper's in `keeper-ported`, which the import uses, and `pages[]` in `keeper-core`, which reads notes) |
 | `knowledge-graph.vectors.json` | the knowledge graph's shared vectors (*The knowledge graph*): its fixed vocabulary, canonical values and their digests, typed references, tag canonicalisation, query symbols, client scopes, request digests and event-operation digests, each accepted or refused with a stable code, and the schemes no address of a place in a program may have (`program_refused_schemes[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-graph-protocol` and keeper-core tests) |
 | `accounts.vectors.json` | the accounts contract's shared vectors (*Domains and the map*): `GET /databases` entries, the operator's admin requests and answers, and the refusal codes with their statuses; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-accounts-api`) |
@@ -1488,7 +1488,7 @@ reviewer's approval of such a proposal (or a reversal).
 | `okf:model` | model id |
 | `okf:prompt` | prompt version text |
 | `okf:generator` | `okf.describe` |
-| `okf:source_content_id` | `{entry_id, revision}` of the document read |
+| `okf:source_content_id` | what the text was made from: `{entry_id, revision}` of the document read, or `{entry_id, members}` of a folder described from its members (*What it was made from*) |
 | `okf:plan` | `<job_id>/<ordinal>`, the job's effect identity (the meaning *Jobs* already gives it) |
 | `okf:generated_title` | the proposed title's text |
 | `keeper:source_kind` | `conversation` when the text was made from a recording's own transcript; no such property otherwise (profile version 3) |
@@ -1527,6 +1527,23 @@ replaces or removes the description and the summary that came from the conversat
 show that a person rewrote a summary, since its reference stays as it was: such a summary counts as
 standing, and the proposal is refused.
 
+*What it was made from.* `okf:source_content_id` has one of two shapes, told apart by `revision` and
+`members`: a source that has neither or both is not known. A document's names the entry and the `revision`
+that was read, decimal text or a number. A folder's own entry does not move when its members do, so a
+folder's names the entry and, in place of a revision, what its members said: `members` is the sha-256, in
+hex, of one line `<node id> <sha-256 of its description in hex>\n` for each described member, by node id.
+The members are the active nodes the folder's active `contains` edges lead to, each once; one without a
+description (null) has no line, and a folder with no described member has the digest of no line at all. The hex
+is lowercase, and a description counts by the UTF-8 bytes it is stored in, not by what a walk's row shows of
+it. Every such description counts, also one no text may be made from, so a reader needs the graph's rows and
+nothing else. `keeper-graph-protocol::generated::members_digest` makes it; `memberDigests[]` and `sources[]` in
+`okf-profile.vectors.json` pin both shapes.
+
+A describe approval gives a node a description and a summary's content together, since a description is
+marked by that content alone. Where there is no overview to write, as for a folder that is told by its
+members, the node still owns the content `okf:summary` names, and its text is empty: a reader shows no
+overview then, and never an empty one.
+
 *How a reader tells:*
 
 - A node has a summary reference while `okf:generator` is `okf.describe` and `okf:summary`
@@ -1538,8 +1555,11 @@ standing, and the proposal is refused.
   that same content (`description_source_id` alone never decides).
 - A title is generated while `okf:generator` is `okf.describe` and `title` equals
   `okf:generated_title`.
-- Any of them is stale when the entry's revision is not the one in `okf:source_content_id`
-  (`{entry_id, revision}`).
+- Any of them is stale when what it was made from is not now what `okf:source_content_id` records: the
+  document's entry has another revision, or the folder's members have another digest.
+- Whether it is stale is not known while the source has neither shape, while the reader does not know the
+  entry's revision, and while it does not hold every member with its whole description. A reader that says how
+  a text stands says so then, and never that the text is current.
 - The generated texts come from a conversation while any of the three is generated and
   `keeper:source_kind` is `conversation`; once a person has rewritten them all, the mark says nothing.
   `graph.inspect` says so with the node and with its summary's content.
@@ -1551,9 +1571,9 @@ state from the events derives it: a content is marked from the first event in wh
 after-image holds `okf:generator` `okf.describe` and an `okf:summary` naming it
 (`keeper-graph-protocol::generated`, vectors `generated_marks[]`). A walking read's row carries
 `generated: {fields, stale, conversation?}` when any of the three is generated (`fields` strictly
-ascending of `description`, `summary`, `title`; `stale` when the entry's revision is not the one in
-`okf:source_content_id`; `conversation` is `true` when the texts come from a conversation, and absent
-otherwise); a node with none has no `generated` member; `walks.rows[]` and
+ascending of `description`, `summary`, `title`; `stale` is `true` when a text is known to be stale and
+`false` otherwise, so `false` does not say that it is current; `conversation` is `true` when the texts
+come from a conversation, and absent otherwise); a node with none has no `generated` member; `walks.rows[]` and
 `walks.invalid_rows[]` pin it. A hand-written note is a content (`kg_contents`) whose
 `generated_by` is null and which no reserved property and no `description_source_id` names, kept
 out of `description`.

@@ -28,6 +28,7 @@ mod notes_vm;
 mod river_vm;
 pub mod schemas;
 mod search_vm;
+mod texts_vm;
 mod ui_vm;
 mod wire_vm;
 
@@ -50,6 +51,10 @@ pub use river_vm::{
     GraphStoneViewVm, GraphViewNodeVm, RiverLimits, RIVER_LIMITS,
 };
 pub use search_vm::*;
+pub use texts_vm::{
+    ProposedFolderVm, ProposedFoldersVm, ProposedLevel, ProposedMemberVm, ProposedTextVm,
+    ProposedTextsVm, ProposedWordsVm, TextDecidedVm, TextFate, TextPickVm,
+};
 pub use ui_vm::{
     GraphCollectionItemVm, GraphCollectionsVm, GraphConnectionVm, GraphDomainVm, GraphDomainsVm,
     GraphEditResultVm, GraphEditVm, GraphFileVm, GraphFiledVm, GraphIntentVm, GraphNeighbourhoodVm,

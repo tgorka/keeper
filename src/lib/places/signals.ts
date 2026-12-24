@@ -23,6 +23,7 @@ import {
   jobsUnsubscribe,
   keeperWindows,
   listenKeeperWindowsChanged,
+  proposedTextFolders,
   recordingSessionMeta,
   recordingStatus,
   type WireProposalsVm,
@@ -33,11 +34,13 @@ import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
 import type { DrivesSyncVm } from "@/lib/ipc/gen/DrivesSyncVm";
 import type { KeeperWindowVm } from "@/lib/ipc/gen/KeeperWindowVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
+import type { ProposedFoldersVm } from "@/lib/ipc/gen/ProposedFoldersVm";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { isIpcError } from "@/lib/panel-kinds";
 import { useAgentSessionsStore, useAgentSessionsSubscription } from "@/lib/stores/agent-sessions";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
+import { platformStore } from "@/lib/stores/platform";
 import { useDrafted } from "@/lib/stores/proposed-drafts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type PLACE_ORDER, showingStore } from "./published";
@@ -106,7 +109,7 @@ export interface Heard<T> {
 const REOPEN_MS = 30_000;
 
 /** One of the shell's subscriptions. A build without the feature has `none` of it. */
-function streamed<T>(
+export function streamed<T>(
   source: string,
   none: T,
   fallback: string,
@@ -146,12 +149,12 @@ function streamed<T>(
 }
 
 /**
- * Ask every `everyMs` while a person can see one of `places` in a window that is not hidden, and at
- * once when that begins. A question still open when its turn comes is not asked twice: `late` hears
+ * Ask every `everyMs` while a person can see one of `places` (`null`: the map, whatever it shows) in a
+ * window that is not hidden, and at once when that begins. A question still open when its turn comes is not asked twice: `late` hears
  * of it instead. `ask` handles its own failure.
  */
 function polled(
-  places: readonly PlaceId[],
+  places: readonly PlaceId[] | null,
   everyMs: number,
   ask: () => Promise<void>,
   late: () => void,
@@ -174,8 +177,8 @@ function polled(
   };
   const follow = () => {
     const shown = document.visibilityState !== "hidden";
-    const seen =
-      shown && showingStore.getState().ids.some((id) => places.some((one) => one === id));
+    const on = (id: string) => places?.some((one) => one === id);
+    const seen = shown && (places === null || showingStore.getState().ids.some(on));
     if (seen && timer === null) {
       timer = setInterval(tick, everyMs);
       tick();
@@ -414,6 +417,36 @@ export const proposalsSignal = streamed<WireProposalsVm>(
   "The changes that wait for you could not be read.",
   wireProposalsSubscribe,
   wireProposalsUnsubscribe,
+);
+
+/** Which folders have texts waiting is the server's to say, for the stones of the map too. */
+export const TEXTS_EVERY_MS = 60_000;
+const NO_TEXTS: ProposedFoldersVm = { folders: [], elsewhere: 0, unread: [] };
+
+/** The folders with texts a model proposed, while a map is open (D-85). */
+export const textsSignal = shared<Heard<ProposedFoldersVm>>({ value: null, failed: null }, (say) =>
+  polled(
+    null,
+    TEXTS_EVERY_MS,
+    async () => {
+      // A phone has none of the commands that read and decide them.
+      if (platformStore.getState().disclosure !== null) {
+        say({ value: NO_TEXTS, failed: null });
+        return;
+      }
+      try {
+        say({ value: await proposedTextFolders(), failed: null });
+      } catch (raw: unknown) {
+        if (isIpcError(raw) && raw.code === "unsupported") {
+          say({ value: NO_TEXTS, failed: null });
+          return;
+        }
+        logFailure("places.texts")(raw);
+        say({ value: null, failed: syncErrorMessage(raw, "The proposed texts were not read.") });
+      }
+    },
+    () => {},
+  ),
 );
 
 /** The messages programs on this computer drafted, over the one list this window follows. */

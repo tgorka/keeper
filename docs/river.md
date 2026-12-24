@@ -19,7 +19,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what this device keeps of each drive, with whose choice that is |
-| Devices | the drives' module `devices`, else a stone of its own | what the processor does | what this device and keeper use of it, with how old that is; its name |
+| Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, a removed one last; this one's name |
 | Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
@@ -35,6 +35,10 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   few lines under its name; the arrow at their end shows all of it, of each drive the stone is in. A file shows itself in
   the viewer. A small spark before a text says that a model wrote it, and `Out of date` that what it was made from has
   changed since; point at the spark for more. What nobody described says nothing.
+- **What a model wants to say of a folder waits for you.** The folder's stone says `20 texts wait for you`, and Notifications
+  has a row for it. Both lead to Settings › Local socket, where every text of the folder and of what is in it stands
+  beside the words it would replace. One press approves those that are ticked, another refuses them; what cannot be
+  approved any more stays open with the reason, and each approved one can be undone by itself until keeper's window closes.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
   stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page
@@ -91,7 +95,9 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   it leads to the node when that says the same, else to the stone that has what the flag says.
 - **What could not be read again says so**: how old it is, or that it is not known, and never that there is nothing. Of a
   drive out of reach, Jobs says when it last heard. Nothing of all this is kept, in no drive and on no server.
-- **What this device uses** is read while you look, for this window alone.
+- **What this device uses** is read while you look, for this window alone. Your other devices are listed as your agents
+  server knows them, and share no figures; where they are missing the stone says why. None of it is ever on the node of a
+  drive of several people ([D-86](decisions.md)).
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
 - **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
@@ -265,7 +271,7 @@ The map draws it: flag, stone, strip on its folder, neighbours with named edges.
 | Which folder does it live in, if any? | `folders`: its flag leads there, and it says and does the same above the list |
 | What is true now, in three words? | `reading`; `warn` only when the person has to do something |
 | What may be done from the flag? | `reading.act`: safe and undoable. Whatever asks a question belongs on the stone |
-| What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned" |
+| What is it really connected to? | `face.links` for its neighbours, `ties` for what stands in the river now. Never "it is pinned". A tie with `says` is said on that stone too, as a way to it |
 | What does it say when it could not be read? | that, in words: never zero, never "up to date" |
 
 Rules the tests hold: `src/lib/places` imports only types from the map (keeper's first chunk holds no module of it); a
