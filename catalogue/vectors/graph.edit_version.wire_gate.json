@@ -1,0 +1,129 @@
+{
+  "about": "graph-modules E09 S3 (D-90): committed vectors of keeper-graph-api's version_gate for graph.edit_version: a program may give a version a name, never take one away, and never says what a file was made from; the snapshot carries this file's digest, so a changed case fails scripts/check-catalogue.py until its classification line is written.",
+  "cases": [
+    {
+      "id": "a-name-that-is-given-passes",
+      "input": {
+        "edit": {
+          "kind": "name",
+          "entry_id": "01JENTRY000000000000000001",
+          "revision": "3",
+          "name": "sent"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {},
+        "edges": {}
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "a-name-that-is-taken-away-is-refused",
+      "input": {
+        "edit": {
+          "kind": "name",
+          "entry_id": "01JENTRY000000000000000001",
+          "revision": "3"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {},
+        "edges": {}
+      },
+      "expect": {
+        "refuse": "keeper:versions"
+      }
+    },
+    {
+      "id": "no-name-by-null-is-refused",
+      "input": {
+        "edit": {
+          "kind": "name",
+          "entry_id": "01JENTRY000000000000000001",
+          "revision": "3",
+          "name": null
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {},
+        "edges": {}
+      },
+      "expect": {
+        "refuse": "keeper:versions"
+      }
+    },
+    {
+      "id": "a-variant-is-its-maker-s-to-say",
+      "input": {
+        "edit": {
+          "kind": "variant",
+          "entry_id": "01JENTRY000000000000000001",
+          "of": "01JF0000000000000000000001"
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {},
+        "edges": {}
+      },
+      "expect": {
+        "refuse": "edit_of_a_file"
+      }
+    },
+    {
+      "id": "what-does-not-decode-passes-to-the-handler",
+      "input": {
+        "edit": {
+          "kind": "name",
+          "entry_id": "01JENTRY000000000000000001",
+          "revision": "3",
+          "names": ["sent"]
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {},
+        "edges": {}
+      },
+      "expect": "pass"
+    },
+    {
+      "id": "an-empty-name-is-the-handler-s-to-refuse",
+      "input": {
+        "edit": {
+          "kind": "name",
+          "entry_id": "01JENTRY000000000000000001",
+          "revision": "3",
+          "name": ""
+        },
+        "target": {
+          "server": "https://hq.example",
+          "domain": "work"
+        }
+      },
+      "facts": {
+        "nodes": {},
+        "edges": {}
+      },
+      "expect": "pass"
+    }
+  ]
+}

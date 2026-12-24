@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 use keeper_runtime_api::{Facts, Gate, OpError};
 use serde_json::{json, Value};
 
-use keeper_graph_protocol::okf::WRITTEN;
+use keeper_graph_protocol::okf::{VERSIONS, WRITTEN};
 
-use crate::{GraphEditVm, GraphTargetVm};
+use crate::{GraphEditVm, GraphTargetVm, GraphVersionEditVm};
 
 /// The node kinds a wire caller changes only through a proposal.
 const GATED_KINDS: [&str; 2] = ["Guidance", "Vocabulary"];
@@ -351,5 +351,19 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
     match verdict {
         Some(reason) => Gate::ProposeOnly(reason),
         None => Gate::Pass,
+    }
+}
+
+/// The gate over `graph.edit_version` (D-90): `Refuse` one that takes a
+/// version's name away, and one that says from what a file was made, which is
+/// its maker's to say; `Pass` a name that is given. Whether it comes in the place
+/// of another is not to be seen here: the handler refuses that, as it does one
+/// that does not decode.
+pub fn version_gate(input: &Value, _: &dyn Facts) -> Gate {
+    let edit = input.get("edit").map(GraphVersionEditVm::strict);
+    match edit {
+        Some(Ok(GraphVersionEditVm::Name { name: None, .. })) => Gate::Refuse(VERSIONS.into()),
+        Some(Ok(GraphVersionEditVm::Variant { .. })) => Gate::Refuse("edit_of_a_file".into()),
+        _ => Gate::Pass,
     }
 }

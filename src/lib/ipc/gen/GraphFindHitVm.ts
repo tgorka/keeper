@@ -18,4 +18,8 @@ tagged: boolean,
 /**
  * How many active `okf:links_to` edges from active nodes end on it.
  */
-incoming: number, file_extension?: string, };
+incoming: number, 
+/**
+ * How many files are a variant of it, as a row of `graph.river` says it.
+ */
+variants?: number, file_extension?: string, };

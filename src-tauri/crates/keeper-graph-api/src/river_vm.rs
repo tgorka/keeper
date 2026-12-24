@@ -212,6 +212,12 @@ pub struct GraphRiverRowVm {
     pub module: Option<GraphRiverNodeVm>,
     /// How many active `okf:links_to` edges end on it.
     pub incoming: u32,
+    /// How many files are a variant of it (`keeper:variant_of`): those that lie
+    /// here too are no rows of their own. Absent without any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    #[ts(optional)]
+    pub variants: Option<u32>,
     /// It is the frame's selected node.
     pub selected: bool,
 }
@@ -411,6 +417,18 @@ pub struct GraphViewNodeVm {
     /// [`GraphViewNodeVm::incoming_total`] of them at most a page.
     pub incoming: Vec<GraphRiverLinkVm>,
     pub incoming_total: u32,
+    /// The files kept beside it as variants, by title, at most a hundred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<GraphRiverNodeVm>>")]
+    pub variants: Vec<GraphRiverNodeVm>,
+    /// The main file it is a variant of, while there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub variant_of: Option<GraphRiverNodeVm>,
+    /// Whether a variant of it can be made: it stands for a file, in a drive
+    /// that knows variants.
+    #[serde(default)]
+    pub can_vary: bool,
     /// A collection's view (RJ/AD-5), as its stone reads it in Journey.
     pub view: Option<GraphStoneViewVm>,
     /// Whether a person may edit it here, and why not.

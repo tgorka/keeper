@@ -68,6 +68,11 @@ pub struct GraphLevelMemberVm {
     pub state: GraphLevelState,
     /// A model wrote `text`.
     pub generated: bool,
+    /// How many files are a variant of it, as a row of `graph.river` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    #[ts(optional)]
+    pub variants: Option<u32>,
 }
 
 /// One page of `graph.level`: the text first, then the members.

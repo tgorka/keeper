@@ -410,7 +410,7 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 34, "{graph:?}");
+        assert_eq!(graph.len(), 35, "{graph:?}");
         // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
         // with no proposal form and no wire rule of its own.
         let accounts: Vec<&OperationSpec> = catalogue
@@ -512,6 +512,7 @@ mod tests {
                     none
                 ),
                 ("files.context_read", Effect::Read, ProposalForm::None, none),
+                ("files.copy", Effect::Write, ProposalForm::None, none),
                 ("files.decide", Effect::Decide, ProposalForm::None, none),
                 (
                     "files.delete",
@@ -584,7 +585,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 70);
+        assert_eq!(ids.len(), 72);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

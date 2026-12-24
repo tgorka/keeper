@@ -2049,3 +2049,235 @@ async fn archived_merged_and_foreign_nodes_stay_out_of_the_frame() {
         assert_eq!(p.reason.as_deref(), Some(reason.as_str()), "{}", p.key);
     }
 }
+
+// ── variants stand under their main file (graph-modules E09 S3, D-90) ──
+
+const OFFERS: u32 = 900;
+const OFFER: u32 = 901;
+const FOR_ACME: u32 = 902;
+const FOR_BOLT: u32 = 903;
+const TERMS: u32 = 904;
+const PRICES: u32 = 905;
+const VARIANT: &str = "keeper:variant_of";
+
+/// A folder of the root with three files, one of them with two variants, and
+/// `extra` beside it.
+fn offers(extra: impl FnOnce(&mut Seed)) -> World {
+    world_with(|s| {
+        s.member(ROOT, OFFERS, "Collection", "Offers", json!({}), None);
+        for (n, title) in [
+            (OFFER, "Offer"),
+            (FOR_ACME, "Offer Acme"),
+            (FOR_BOLT, "Offer Bolt"),
+            (TERMS, "Terms"),
+            (PRICES, "Prices"),
+        ] {
+            s.member(OFFERS, n, "Resource", title, json!({}), None);
+        }
+        s.edge(VARIANT, FOR_ACME, OFFER, json!({}));
+        s.edge(VARIANT, FOR_BOLT, OFFER, json!({}));
+        extra(s);
+    })
+}
+
+/// The rows of the offers' stone and of its whole list, each with the number of its
+/// variants; and what the stone counts, what it hides and what the list counts.
+async fn listed(w: &World) -> (Vec<(String, Option<u32>)>, (u32, u32, u32)) {
+    let frame = w
+        .frame(json!({"focus": id(OFFERS), "rows_per_stone": 8}))
+        .await;
+    let stone = stone(&frame, OFFERS);
+    let of = |node: &keeper_graph_api::GraphRiverNodeVm, variants| (node.title.clone(), variants);
+    let rows: Vec<_> = stone
+        .rows
+        .iter()
+        .map(|row| of(&row.node, row.variants))
+        .collect();
+    let input = json!({"target": target(), "collection": id(OFFERS)});
+    let found = w.d.call("graph.find", input).await.expect("a list");
+    let found: keeper_graph_api::GraphFindVm = serde_json::from_value(found).expect("its shape");
+    let hits = found.groups.iter().flat_map(|group| &group.hits);
+    let list: Vec<_> = hits.map(|hit| of(&hit.node, hit.variants)).collect();
+    assert_eq!(rows, list, "the stone and its list say the same");
+    (rows, (stone.entries, stone.hidden_nodes, found.count))
+}
+
+fn said(rows: &[(&str, Option<u32>)]) -> Vec<(String, Option<u32>)> {
+    rows.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect()
+}
+
+fn archived(kind: &str, n: u32, title: &str) -> RowOp {
+    let mut row = node(n, kind, title, json!({}));
+    if let RowOp::Upsert { values, .. } = &mut row {
+        values.insert("lifecycle".into(), json!("archived"));
+    }
+    row
+}
+
+/// E09-REQ-21: a folder of three files, one of them with two variants, has three
+/// rows of which one says so, and the stone counts rows. With the main file deleted
+/// its two variants are rows of their own.
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_and_its_variants_are_one_row() {
+    let w = offers(|_| {});
+    let (rows, counts) = listed(&w).await;
+    assert_eq!(
+        rows,
+        said(&[("Offer", Some(2)), ("Prices", None), ("Terms", None)])
+    );
+    assert_eq!(counts, (3, 0, 3));
+
+    w._replica
+        .mutate(vec![archived("Resource", OFFER, "Offer")])
+        .expect("deleted");
+    let (rows, counts) = listed(&w).await;
+    assert_eq!(
+        rows,
+        said(&[
+            ("Offer Acme", None),
+            ("Offer Bolt", None),
+            ("Prices", None),
+            ("Terms", None),
+        ])
+    );
+    assert_eq!(counts, (4, 0, 4));
+}
+
+/// A folder without a variant is listed, counted and answered as it always was: no
+/// member of an answer is new there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_without_variants_says_nothing_new() {
+    let w = world();
+    let frame = w.river(json!({"focus": id(NOTES)})).await.expect("a frame");
+    assert!(!frame.to_string().contains("variant"));
+    let input = json!({"target": target(), "collection": id(NOTES)});
+    let list = w.d.call("graph.find", input).await.expect("a list");
+    assert!(!list.to_string().contains("variant"));
+}
+
+/// Nothing leaves a list without a row that says so: a variant lies apart from its
+/// main file, its tie was taken away, two call each other their main file, or it is
+/// one of a file that is a variant itself.
+#[tokio::test(flavor = "current_thread")]
+async fn a_variant_apart_from_its_main_file_has_a_row() {
+    // The main file lies in another folder.
+    let w = offers(|s| {
+        s.member(ROOT, 910, "Collection", "Elsewhere", json!({}), None);
+        s.member(910, 911, "Resource", "Main", json!({}), None);
+        s.edge(VARIANT, TERMS, 911, json!({}));
+    });
+    let (rows, _) = listed(&w).await;
+    assert!(rows.contains(&("Terms".to_owned(), None)), "{rows:?}");
+    let frame = w
+        .frame(json!({"focus": id(910), "rows_per_stone": 8}))
+        .await;
+    assert_eq!(stone(&frame, 910).rows[0].variants, Some(1));
+
+    // A variant of a variant, tied by hand: the tie of the first one holds.
+    let w = offers(|s| s.edge(VARIANT, TERMS, FOR_ACME, json!({})));
+    let (rows, counts) = listed(&w).await;
+    assert_eq!(
+        rows,
+        said(&[("Offer", Some(2)), ("Prices", None), ("Terms", None)])
+    );
+    assert_eq!(counts, (3, 0, 3));
+
+    let w = offers(|s| {
+        s.edge(VARIANT, TERMS, PRICES, json!({}));
+        s.edge(VARIANT, PRICES, TERMS, json!({}));
+        s.edge(VARIANT, PRICES, PRICES, json!({}));
+    });
+    let (rows, _) = listed(&w).await;
+    assert_eq!(
+        rows,
+        said(&[("Offer", Some(2)), ("Prices", Some(1)), ("Terms", Some(1))])
+    );
+
+    let w = offers(|s| {
+        let mut gone = edge(950_000, VARIANT, TERMS, PRICES, json!({}));
+        if let RowOp::Upsert { values, .. } = &mut gone {
+            values.insert("lifecycle".into(), json!("archived"));
+        }
+        s.ops.push(gone);
+    });
+    assert_eq!(listed(&w).await.0.len(), 3);
+}
+
+/// What is searched, filtered or linked from is found as itself: the words of a
+/// variant's name find it, and one that is the source of a link is drawn beside its
+/// main file without a hidden row being counted short.
+#[tokio::test(flavor = "current_thread")]
+async fn a_variant_is_found_by_its_own_name() {
+    let w = offers(|s| s.edge("okf:links_to", FOR_ACME, TERMS, json!({})));
+    let find = |more: Value| {
+        let mut input = json!({"target": target(), "collection": id(OFFERS)});
+        for (key, value) in more.as_object().expect("members") {
+            input[key] = value.clone();
+        }
+        let asked = w.d.call("graph.find", input);
+        async move {
+            let page = asked.await.expect("a page");
+            let page: keeper_graph_api::GraphFindVm = serde_json::from_value(page).expect("shape");
+            let hits = page.groups.iter().flat_map(|group| &group.hits);
+            hits.map(|hit| hit.node.title.clone()).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(find(json!({"text": "acme"})).await, ["Offer Acme"]);
+    let tied = json!({"outgoing": [VARIANT]});
+    assert_eq!(find(tied).await, ["Offer Acme", "Offer Bolt"]);
+
+    let selected = json!({"focus": id(OFFERS), "selected": id(TERMS), "rows_per_stone": 2});
+    let frame = w.frame(selected).await;
+    let shown = stone(&frame, OFFERS);
+    let titles: Vec<&str> = shown.rows.iter().map(|r| r.node.title.as_str()).collect();
+    assert_eq!(titles, ["Offer", "Terms"], "no more than it was asked for");
+    assert_eq!((shown.entries, shown.hidden_nodes), (3, 1));
+    let selected = json!({"focus": id(OFFERS), "selected": id(TERMS), "rows_per_stone": 8,
+                          "mode": "title"});
+    let frame = w.frame(selected).await;
+    let shown = stone(&frame, OFFERS);
+    let titles: Vec<&str> = shown.rows.iter().map(|r| r.node.title.as_str()).collect();
+    assert_eq!(titles, ["Terms", "Offer Acme"]);
+    assert_eq!(shown.hidden_nodes, 2, "of three rows one is drawn");
+
+    // One that is looked at itself is no row of the stone.
+    let frame = w
+        .frame(json!({"focus": id(OFFERS), "selected": id(FOR_ACME), "rows_per_stone": 8}))
+        .await;
+    assert_eq!(row_titles(&frame, OFFERS), ["Offer", "Prices", "Terms"]);
+}
+
+/// The inspector names the variants of a main file and the main file of a variant,
+/// and says where one can be made: of a file, in a drive that knows variants.
+#[tokio::test(flavor = "current_thread")]
+async fn the_inspector_leads_to_the_variants_and_back() {
+    let locator = json!({"$locator": {"kind": "internal", "management": "managed",
+        "locator": format!("files:{DB}/{}", id(960)), "selector": null, "version": null,
+        "format": null}});
+    for known in [true, false] {
+        let w = offers(|s| {
+            s.member(OFFERS, 906, "Resource", "Deck", locator.clone(), None);
+            if known {
+                let means = json!({"$definition": {"defines": VARIANT, "of": "relation",
+                    "status": "active"}});
+                s.node(970, "Vocabulary", VARIANT, means);
+            }
+        });
+        let titles = |view: &Value, key: &str| -> Vec<String> {
+            let nodes = view[key].as_array().cloned().unwrap_or_default();
+            let title = |n: &Value| n["title"].as_str().expect("a title").to_owned();
+            nodes.iter().map(title).collect()
+        };
+        let main = w.view(&id(OFFER)).await.expect("the main file");
+        assert_eq!(titles(&main, "variants"), ["Offer Acme", "Offer Bolt"]);
+        assert!(main.get("variant_of").is_none());
+        let variant = w.view(&id(FOR_ACME)).await.expect("a variant");
+        assert_eq!(variant["variant_of"]["title"], "Offer");
+        assert!(variant.get("variants").is_none());
+        // No file is behind these two.
+        assert_eq!(main["can_vary"], false);
+        let deck = w.view(&id(906)).await.expect("a file");
+        assert_eq!(deck["can_vary"], known);
+        assert_eq!(w.view(&id(OFFERS)).await.expect("it")["can_vary"], false);
+    }
+}

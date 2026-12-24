@@ -1,7 +1,8 @@
 /**
  * The versions of the fixture's files (graph-modules E09 S1) for the browser rig: `files.versions`,
  * `files.compare` and `files.restore`, and the bodies `files_readonly_text` and `keeper-hq-file://`
- * serve of an older one. A file gets its history when it is first asked about; a restore adds to it.
+ * serve of an older one. A file gets its history when it is first asked about; a restore adds to it, and
+ * `graph.edit_version` gives a version a name (S3), by the rules of `version_edits.rs`.
  *
  * `?versions=away` has no server to ask, `?versions=forbidden` a person who may not read the history,
  * `?versions=changed` another device that saves right before the first restore, `?versions=unsent` a
@@ -11,6 +12,7 @@
 import type {
   CompareAnswer,
   FileVersion,
+  GraphVersionEditVm,
   GraphViewNodeOutput,
   RestoreAnswer,
   TextEnds,
@@ -153,10 +155,51 @@ interface Asked {
   path?: string;
   before?: string;
   limit?: number;
+  named?: boolean;
   from?: string;
   to?: string;
   revision?: string;
   over?: string;
+}
+
+/** A name given to a version, changed or taken away; a variant's tie is another's to answer. */
+function named(input: unknown): unknown {
+  const { edit } = input as { edit: GraphVersionEditVm };
+  if (edit.kind !== "name") return undefined;
+  const all = past(edit.entry_id);
+  const answer = (ok: boolean, sentence: string, note: string | null = null) => ({
+    ok,
+    kept: ok,
+    sentence,
+    note,
+  });
+  const name = edit.name?.trim();
+  const used = all.find((one) =>
+    one.names?.some((n) => n.name.toLowerCase() === name?.toLowerCase()),
+  );
+  if (name === "") return answer(false, "A version's name cannot be empty.");
+  if (name !== undefined && name.length > 60) {
+    return answer(
+      false,
+      `A version's name has at most 60 characters, and this one has ${name.length}.`,
+    );
+  }
+  if (name !== undefined && used !== undefined && used.revision !== edit.revision) {
+    return answer(
+      false,
+      `Another version of this file has the name “${used.names?.[0].name}” already.`,
+    );
+  }
+  const version = all.find((one) => one.revision === edit.revision);
+  if (version === undefined) return answer(false, "This version has no name.");
+  version.names = name === undefined ? undefined : [{ revision: edit.revision, name }];
+  return answer(
+    true,
+    "Saved.",
+    name === undefined
+      ? "Without its name this version may be removed, as any other old version may."
+      : null,
+  );
 }
 
 /** The answer to one of the three operations; `undefined` for any other. */
@@ -166,6 +209,7 @@ export function versionsCall(operation: string, input: unknown): unknown {
     if ((input as ViewNode).node !== PICTURE || answer.locator == null) return undefined;
     return { ...answer, locator: { ...answer.locator, format: "image/png" } };
   }
+  if (operation === "graph.edit_version") return named(input);
   if (!["files.versions", "files.compare", "files.restore"].includes(operation)) return undefined;
   if (versionsParam === "away") return refuse("UNAVAILABLE", "offline");
   if (versionsParam === "forbidden") return refuse("REFUSED", "forbidden");
@@ -177,13 +221,15 @@ export function versionsCall(operation: string, input: unknown): unknown {
   const newest = all[all.length - 1];
   if (operation === "files.versions") {
     const end = asked.before === undefined ? all.length : all.indexOf(at(asked.before));
-    const start = Math.max(0, end - (asked.limit ?? 50));
+    const some = all.slice(0, end).filter((one) => !asked.named || (one.names?.length ?? 0) > 0);
+    const page = some.slice(-(asked.limit ?? 50));
     const answer: VersionsAnswer = {
       ...answered,
       entry: { id: entry },
-      versions: all.slice(start, end).reverse().map(shown),
-      next: start === 0 ? null : all[start].revision,
+      next: page.length < some.length ? page[0].revision : null,
+      versions: page.reverse().map(shown),
       newest: newest.revision,
+      can_name: true,
     };
     return answer;
   }

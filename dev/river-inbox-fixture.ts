@@ -7,7 +7,12 @@
  *
  * It is a fixture: the contract is `keeper-files`' `module.rs` and `keeper-graph`'s `entry_edits.rs`.
  */
-import type { GraphCypherCellVm, GraphEditVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type {
+  GraphCypherCellVm,
+  GraphEditVm,
+  GraphRiverNodeVm,
+  GraphVersionEditVm,
+} from "@/lib/core/gen/operations";
 import type { GraphFiledVm } from "@/lib/ipc/gen/GraphFiledVm";
 import {
   findNodes,
@@ -74,6 +79,28 @@ export function shapeInbox(): void {
     ["new", "Notes of the call.md", 4, "mt-product"],
     ["progress", "Brand voice.md", 48, "mt-product"],
   ]);
+}
+
+/**
+ * `?river=variants`: the same drives with a folder of offers in the private one, three files of which one has
+ * two variants (graph-modules E09 S3).
+ */
+export function shapeVariants(): void {
+  shapeInbox();
+  const { domain } = RIVER_DOMAIN;
+  growRiver.folder("m-offers", "Offers", MODULE_IDS.wiki);
+  for (const [id, name] of [
+    ["o-offer", "Harbor offer.md"],
+    ["o-ana", "Harbor offer for Ana.md"],
+    ["o-ferry", "Harbor offer for the ferry line.md"],
+    ["o-prices", "Prices.md"],
+    ["o-terms", "Terms.md"],
+  ]) {
+    growRiver.file("m-offers", id, name.replace(/\.md$/, ""), undefined);
+    HELD.set(id, { name, atMs: Date.now() - HOUR, parent: "m-offers", domain });
+  }
+  growRiver.variant("o-ana", "o-offer");
+  growRiver.variant("o-ferry", "o-offer");
 }
 
 const nameOf = (id: string): string => HELD.get(id)?.name ?? riverNode(id)?.title ?? "";
@@ -239,6 +266,27 @@ export function inboxCall(operation: string, raw: unknown): unknown {
       const id = `made-${made}`;
       HELD.set(id, { name, atMs: Date.now(), parent: folderAt(folder, domain), domain });
       return { outcome: "accepted", entry_id: `e-${id}` };
+    }
+    case "files.copy": {
+      const beside = String(input.beside ?? input.entry).slice(2);
+      const parent = parentOf(beside) ?? "";
+      const name = String(input.name);
+      const same = (one: string) => nameOf(one).toLowerCase() === name.toLowerCase();
+      if (inside(parent, domain).some(same)) return { outcome: "taken" };
+      made += 1;
+      const id = `made-${made}`;
+      HELD.set(id, { name, atMs: Date.now(), parent, domain });
+      return { outcome: "copied", entry_id: `e-${id}`, path: pathOf(id, domain) };
+    }
+    case "graph.edit_version": {
+      const edit = input.edit as GraphVersionEditVm;
+      if (edit.kind !== "variant") return undefined;
+      const id = edit.entry_id.slice(2);
+      const held = HELD.get(id);
+      if (held === undefined) return undefined;
+      growRiver.file(held.parent, id, held.name.replace(/\.md$/, ""), undefined);
+      growRiver.variant(id, edit.of);
+      return { ok: true, kept: true, sentence: "Saved.", created_node: id };
     }
     case "files.move": {
       const id = String(input.entry).slice(2);

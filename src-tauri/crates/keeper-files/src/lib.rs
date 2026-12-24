@@ -29,8 +29,9 @@
 //!   history (story 116.6): a proposal's bytes go up through the upload
 //!   grant before `files.propose`, an open revision's come down through the
 //!   download grant; the proposer's own revisions are read from the replica.
-//! - [`versions`]: a file's versions (graph-modules E09): the list, the bytes
-//!   of one, one put back as the newest.
+//! - [`versions`]: a file's versions (graph-modules E09): the list with the names
+//!   a person gave, the bytes of one, one put back as the newest; and [`Files::copy`],
+//!   a new file that holds the same, which a variant starts from.
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
@@ -56,6 +57,7 @@
 mod across;
 pub mod cache;
 mod command;
+mod copy;
 pub mod editor;
 pub mod facts;
 mod fetch;
@@ -98,6 +100,7 @@ use keeper_ports::written::WrittenMarks;
 use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
 use serde_json::Value;
 
+pub use copy::Copied;
 pub use fetch::Fetched;
 pub use keep::{KeepReport, KeepRule};
 pub use put::{Dropped, PutOutcome, PutReport};

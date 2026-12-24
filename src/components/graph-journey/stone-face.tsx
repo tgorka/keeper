@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import { VIEWER_ICON } from "@/lib/viewers/icons";
 import { extensionOf, FILE_FORMATS, UNKNOWN_ENTRY } from "@/lib/viewers/registry";
 import { artSources } from "./art";
+import { variantsLine } from "./layout";
 import { rowsOf, VirtualList } from "./virtual-list";
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "avif", "bmp", "heic", "heif"]);
@@ -294,6 +295,8 @@ export interface FaceRowProps {
   /** A double click. */
   onOpen?(): void;
   onContextMenu?(event: MouseEvent<HTMLElement>): void;
+  /** The files that are variants of this one, which stand under it: their number opens them (D-90). */
+  variants?: { count: number; of: string; open(button: HTMLButtonElement): void };
   /** The arrow at the row's end. */
   action: { enter: boolean; label: string; title: string; run(): void } | null;
   children: ReactNode;
@@ -335,6 +338,20 @@ export function FaceRow(props: FaceRowProps) {
       >
         {props.children}
       </button>
+      {props.variants !== undefined && (
+        <button
+          type="button"
+          className="journey-face-variants"
+          aria-haspopup="menu"
+          aria-label={`${variantsLine(props.variants.count)} of ${props.variants.of}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            props.variants?.open(event.currentTarget);
+          }}
+        >
+          {variantsLine(props.variants.count)}
+        </button>
+      )}
       {action !== null && (
         <button
           type="button"

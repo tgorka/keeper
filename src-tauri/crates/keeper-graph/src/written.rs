@@ -31,10 +31,14 @@ use crate::lifecycle::Lifecycle;
 use crate::outcome::GraphOutcome;
 use crate::protocol::change::{self, Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref;
-use crate::protocol::okf::{sets_mark, Sender, WRITTEN};
+use crate::protocol::inverse::PlannedOp;
+use crate::protocol::locator;
+use crate::protocol::okf::{sets_mark, takes_name, Sender, VERSIONS, WRITTEN};
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
+use crate::protocol::vocabulary::EntityType;
 use crate::queue::{Binding, GraphQueue, State, Written};
+use crate::ui::version_edits::{NAMES_STAY, NAMES_UNSEEN};
 use crate::ui::{queue_file, Graph};
 
 /// Answers a domain's kind (`personal`, `group`, `general`) from the accounts
@@ -110,15 +114,19 @@ fn here(source: &Source, id: &str) -> Option<Image> {
         .cloned()
 }
 
-/// The nodes `ops` leave with a mark that was not theirs, or did not count,
-/// before: what a caller other than keeper's own window may not do
-/// ([`sets_mark`]). A node neither made here nor on this device is the
-/// server's to judge.
-pub(crate) fn would_mark(source: &Source, ops: &[ChangeOp]) -> BTreeSet<String> {
-    let mut nodes: BTreeMap<&str, (Option<Image>, Image)> = BTreeMap::new();
-    let known = |id: &str| -> Option<(Option<Image>, Image)> {
-        here(source, id).map(|image| (Some(image.clone()), image))
-    };
+/// A node as it was, none where it is made only now, and as a change leaves it.
+type Changed = (Option<Image>, Image);
+
+/// Every node `ops` make or change, as it was (none for one they make) and as they
+/// leave it, as far as the contract's rules on `keeper:written` and
+/// `keeper:versions` read one; and the changes of nodes this device does not have,
+/// of which nobody here can say what they were.
+fn images<'o>(
+    source: &Source,
+    ops: &'o [ChangeOp],
+) -> (BTreeMap<&'o str, Changed>, Vec<&'o ChangeOp>) {
+    let mut nodes: BTreeMap<&str, Changed> = BTreeMap::new();
+    let mut unknown = Vec::new();
     for op in ops {
         let id = match op {
             ChangeOp::CreateNode {
@@ -139,17 +147,11 @@ pub(crate) fn would_mark(source: &Source, ops: &[ChangeOp]) -> BTreeSet<String> 
             _ => continue,
         };
         if !nodes.contains_key(id) {
-            let Some(images) = known(id) else {
-                // Not here: a mark it is given is one all the same.
-                if let ChangeOp::UpdateNode { set_properties, .. } = op {
-                    if set_properties.contains_key(WRITTEN) {
-                        let given = json!({"properties": set_properties});
-                        nodes.insert(id, (None, given.as_object().cloned().unwrap_or_default()));
-                    }
-                }
+            let Some(image) = here(source, id) else {
+                unknown.push(op);
                 continue;
             };
-            nodes.insert(id, images);
+            nodes.insert(id, (Some(image.clone()), image));
         }
         let Some((_, after)) = nodes.get_mut(id) else {
             continue;
@@ -173,11 +175,86 @@ pub(crate) fn would_mark(source: &Source, ops: &[ChangeOp]) -> BTreeSet<String> 
             }
         }
     }
-    nodes
+    (nodes, unknown)
+}
+
+/// The nodes `ops` leave with a mark that was not theirs, or did not count,
+/// before: what a caller other than keeper's own window may not do
+/// ([`sets_mark`]). A node neither made here nor on this device is the
+/// server's to judge.
+pub(crate) fn would_mark(source: &Source, ops: &[ChangeOp]) -> BTreeSet<String> {
+    let (nodes, unknown) = images(source, ops);
+    let marked = nodes
         .into_iter()
         .filter(|(_, (before, after))| sets_mark(before.as_ref(), after))
-        .map(|(id, _)| id.to_owned())
-        .collect()
+        .map(|(id, _)| id.to_owned());
+    // Not here: a mark it is given is one all the same.
+    let given = unknown.into_iter().filter_map(|op| match op {
+        ChangeOp::UpdateNode {
+            id, set_properties, ..
+        } if set_properties.contains_key(WRITTEN) => Some(id.clone()),
+        _ => None,
+    });
+    marked.chain(given).collect()
+}
+
+/// Why nobody but the person at keeper's own window may do `ops`, as far as the
+/// names of versions go (D-90): they take one away or put another in its place
+/// ([`takes_name`]). The server takes this device for its person, so it is told
+/// apart here.
+///
+/// It is judged by the node as this device has it. A change of the names, or of
+/// the file they are of, that is written over another revision, or over a node that
+/// is not here, may end a name nobody here has heard of: that is refused as well.
+pub(crate) fn would_take_a_name(source: &Source, ops: &[ChangeOp]) -> Option<&'static str> {
+    let (nodes, _) = images(source, ops);
+    let taken = |(before, after): &Changed| takes_name(before.as_ref(), after);
+    if nodes.values().any(taken) {
+        return Some(NAMES_STAY);
+    }
+    let unseen = ops.iter().any(|op| match op {
+        ChangeOp::UpdateNode {
+            id,
+            expected_revision,
+            set_properties,
+            remove_properties,
+            ..
+        } => {
+            let touches = [VERSIONS, locator::MEMBER].iter().any(|key| {
+                set_properties.contains_key(*key) || remove_properties.iter().any(|k| k == key)
+            });
+            let made = nodes.get(id.as_str()).is_some_and(|(was, _)| was.is_none());
+            touches && !made && revision_here(source, id).as_ref() != Some(expected_revision)
+        }
+        _ => false,
+    });
+    unseen.then_some(NAMES_UNSEEN)
+}
+
+/// The revision of node `id` as this device's replica holds it.
+fn revision_here(source: &Source, id: &str) -> Option<String> {
+    let rows = source
+        .replica
+        .query(
+            "SELECT revision FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+            &[json!(source.database), json!(id)],
+        )
+        .ok()?;
+    rows.first()?
+        .get("revision")
+        .and_then(crate::protocol::generated::revision_text)
+}
+
+/// [`would_take_a_name`], of one operation of a reversal: what the server planned
+/// holds the node before it and after it.
+pub(crate) fn plans_to_take_a_name(op: &PlannedOp) -> bool {
+    let image = |value: &Option<Value>| value.as_ref().and_then(Value::as_object).cloned();
+    match (image(&op.before_value), image(&op.after_value)) {
+        (before, Some(after)) if op.entity_type == EntityType::Node => {
+            takes_name(before.as_ref(), &after)
+        }
+        _ => false,
+    }
 }
 
 /// The marked nodes `ops` make, each with the entry its file is.

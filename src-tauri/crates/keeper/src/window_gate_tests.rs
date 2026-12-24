@@ -244,12 +244,14 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
                     .contains(&spec.id)
             }
             Effect::Write => [
+                "files.copy",
                 "files.delete",
                 "files.mkdir",
                 "files.move",
                 "files.put",
                 "files.restore",
                 "graph.edit",
+                "graph.edit_version",
             ]
             .contains(&spec.id),
             _ => false,

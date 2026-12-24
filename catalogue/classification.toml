@@ -122,6 +122,13 @@ reason = "read: two versions of one file of a held domain and, for a text of at 
 sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
 
 [[classified]]
+id = "files.copy"
+change = "added"
+reviewer = "graph-modules E09 S3, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write: one new file beside another that holds what that one holds now (the contract's files.put create, naming a content the server holds; no bytes and no device path are read), as the device's actor in the domain at /target; the server judges the grant; never over a file that is there, never in the drive's temp, not while this device has changes of the file that were not sent; never queued; proposal \"none\", so a wire caller under propose is refused it, wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
 id = "files.delete"
 change = "added"
 reviewer = "w3-filesmv rung (owner 2026-12-01 \"3. yes\") and its fix rounds 1-2, Opus 5.5 implementer; the audit lane's review against the built code is owed (DR-9 a)"
@@ -323,6 +330,13 @@ change = "added"
 reviewer = "journey E01 story 2 (graph.find, graph.watch and graph.edit), Opus 5.5 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "write (RJ/AD-3, INV-3): one GraphEditVm a person asks for (set_priority writes keeper:priority 20/50/80, set_view merges okf:extra.keeper.view), planned over this device's replica and its waiting edits and kept in the domain's queue through the module's own enqueue (offline too), the never-sent edits it joins withdrawn as part of the edit; proposal {\"via\": \"graph.propose\"} through edit_to_proposal ({target, edit}, the edit decoded strictly), which graph.propose plans over the replica alone; wire gate edit_gate (CR-4 parity: Guidance, Vocabulary, guidance_scope or unknown names propose only, never refused); vectors graph.edit.to_proposal.json and graph.edit.wire_gate.json; no decide or secret path"
 sha256 = "c43b98e70a261f7a11673b465b026c457de6c9b48824debf2288fb396be78034"
+
+[[classified]]
+id = "graph.edit_version"
+change = "added"
+reviewer = "graph-modules E09 S3, Opus 5.6 implementer; the audit lane's review against the built code is owed (DR-9 a)"
+reason = "write (D-90): one GraphVersionEditVm: a name for one version of a file in keeper:versions of its node (given, changed or taken away, every other entry as it was), or a new file's node tied by keeper:variant_of to its main file; planned over this device's replica and its waiting edits and kept in the domain's queue as graph.edit keeps an edit (offline too); wire gate version_gate: a name taken away and a variant's tie are refused, and the handler refuses every caller but the person at keeper's own window a name put in the place of another (okf::takes_name, as in graph.apply, graph.enqueue, graph.propose and graph.edit); proposal \"none\", so a wire caller under propose is refused it; vectors graph.edit_version.wire_gate.json; no decide or secret path"
+sha256 = "2851ed0dd3847581828235dc71f765e903847bb2d1cf5eda146455225132d4b6"
 
 [[classified]]
 id = "graph.enqueue"

@@ -116,6 +116,8 @@ export interface RiverStoneFaceProps {
   onNewFolder?(stone: GraphRiverStoneVm): void;
   onStoneContextMenu?(event: MouseEvent<HTMLElement>, stone: GraphRiverStoneVm): void;
   onRowContextMenu?(event: MouseEvent<HTMLElement>, hit: FinderHit): void;
+  /** The variants of a row's file, under the number that was pressed. */
+  onVariants?(button: HTMLButtonElement, hit: FinderHit): void;
 }
 
 export function RiverStoneFace({
@@ -148,6 +150,7 @@ export function RiverStoneFace({
   onNewFolder,
   onStoneContextMenu,
   onRowContextMenu,
+  onVariants,
 }: RiverStoneFaceProps) {
   const { results, searching: filtering } = finder;
   const showFilterBar = filterOpen || filtering;
@@ -465,6 +468,15 @@ export function RiverStoneFace({
                   onPick={() => onPickHit(hit)}
                   onOpen={!isCollection && opens ? open : undefined}
                   onContextMenu={(event) => onRowContextMenu?.(event, hit)}
+                  variants={
+                    hit.variants === undefined || onVariants === undefined
+                      ? undefined
+                      : {
+                          count: hit.variants,
+                          of: node.title,
+                          open: (button) => onVariants(button, hit),
+                        }
+                  }
                   action={
                     isCollection
                       ? {

@@ -23,7 +23,15 @@ import type {
 import { cn } from "@/lib/utils";
 import { artSources } from "./art";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
-import { countsLine, itemCount, itemsLine, type Rect, sentenceLines, shortDate } from "./layout";
+import {
+  countsLine,
+  itemCount,
+  itemsLine,
+  type Rect,
+  sentenceLines,
+  shortDate,
+  variantsLine,
+} from "./layout";
 import { Said } from "./said";
 
 export type StonePlace = "river" | "parent" | "right" | "source";
@@ -142,6 +150,9 @@ function StoneBody({
                     <Link2 className="journey-row-icon" aria-hidden />
                   )}
                   <span className="journey-row-title">{row.node.title}</span>
+                  {row.variants !== undefined && (
+                    <span className="journey-row-variants">{variantsLine(row.variants)}</span>
+                  )}
                   <NodeDrives id={row.node.id} />
                   {date !== null && (
                     <>

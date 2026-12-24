@@ -1,9 +1,9 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — thirty-four (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — thirty-five (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
 //! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, its search's
-//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, `notes`, plus three
-//! execution-scoped context reads) — each naming
+//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, `notes`,
+//! `edit-version`, D-90, plus three execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
 //! A crate of its own, not a feature of `keeper-graph-protocol`: cargo
@@ -32,9 +32,9 @@ mod ui_vm;
 mod wire_vm;
 
 pub use context::*;
-pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
+pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, version_gate, wire_gate};
 pub use inputs::{
-    Acknowledge, Annotate, Cypher, Direction, Discard, Edit, Entity, EventId, Find,
+    Acknowledge, Annotate, Cypher, Direction, Discard, Edit, EditVersion, Entity, EventId, Find,
     GraphSearchMode, Inspect, Level, Neighbours, Notes, Outline, Page, ProposalRead, Proposals,
     Query, Reverse, River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
 };
@@ -56,7 +56,7 @@ pub use ui_vm::{
     GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphNoteSaidVm, GraphPendingVm,
     GraphPropertyVm, GraphSaidVm, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
-    GraphValueInput, GraphValueKind,
+    GraphValueInput, GraphValueKind, GraphVersionEditVm,
 };
 pub use wire_vm::{
     WireDecisionVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
@@ -162,7 +162,8 @@ fn derived<T: schemars::JsonSchema>() -> Schema {
 }
 
 /// `T`'s schema without its words: every `description` and `title`
-/// removed at any depth, no `$schema`, and none of [`plain`]'s noise (B3:
+/// removed at any depth, no `$schema`, no `default` (an answer says what it says,
+/// and nobody fills one in), and none of [`plain`]'s noise (B3:
 /// `describe_operation` stays well within its budget). For the journey's
 /// outputs, whose words are the view models' own documentation, not a
 /// caller's guide.
@@ -170,6 +171,9 @@ fn lean<T: schemars::JsonSchema>() -> Schema {
     let mut value = schemars::schema_for!(T).to_value();
     strip(&mut value);
     plain(&mut value);
+    keywords(&mut value, &mut |object| {
+        object.remove("default");
+    });
     if let Some(object) = value.as_object_mut() {
         object.remove("$schema");
     }
@@ -739,6 +743,18 @@ pub static OPERATIONS: &[OperationSpec] = &[
             "one edit a person asks for, planned over this device's replica and kept in its queue (offline too), or proposed",
             (lean_defs::<Edit>, lean::<GraphEditAnswerVm>),
             &["graph", "edit"],
+            &[],
+        )
+    },
+    OperationSpec {
+        wire_gate: Some(version_gate),
+        vectors: &["catalogue/vectors/graph.edit_version.wire_gate.json"],
+        ..command(
+            "graph.edit_version",
+            Effect::Write,
+            "a name for one version of a file, or a new file tied to the one it is a variant of, kept in this device's queue (offline too)",
+            (lean_defs::<EditVersion>, lean::<GraphEditAnswerVm>),
+            &["graph", "edit-version"],
             &[],
         )
     },

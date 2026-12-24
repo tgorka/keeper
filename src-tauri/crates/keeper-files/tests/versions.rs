@@ -11,7 +11,7 @@ use std::time::Duration;
 use keeper_accounts_api::Role;
 use keeper_files::local::Probes;
 use keeper_files::writeback::WriteBack;
-use keeper_files::{Files, FilesError, Layout, Restored, Target};
+use keeper_files::{Copied, Files, FilesError, Layout, Restored, Target};
 use keeper_files_api::rows::OriginClass;
 use keeper_files_api::versions::{FileVersion, VersionChange};
 use keeper_folder::platform::OpenFileState;
@@ -154,7 +154,10 @@ fn at(id: &str) -> Target {
 }
 
 fn versions(dev: &Device, id: &str) -> Vec<FileVersion> {
-    let page = dev.files.versions(&at(id), None, 100).expect("versions");
+    let page = dev
+        .files
+        .versions(&at(id), None, 100, false)
+        .expect("versions");
     assert_eq!(page.next, None);
     page.versions
 }
@@ -186,7 +189,7 @@ fn a_page_holds_fifty_contents_and_no_move() {
     loop {
         let page = dev
             .files
-            .versions(&at(&id), before.as_deref(), 50)
+            .versions(&at(&id), before.as_deref(), 50, false)
             .expect("a page");
         assert_eq!(page.newest.as_deref(), Some("119"));
         assert_eq!(page.entry.path, "Docs/plans.md");
@@ -214,12 +217,15 @@ fn a_page_holds_fifty_contents_and_no_move() {
         .iter()
         .all(|v| v.by == "ana" && v.approved_by.is_none()));
 
-    let unknown = dev.files.versions(&at(&id), Some("999"), 50);
+    let unknown = dev.files.versions(&at(&id), Some("999"), 50, false);
     assert!(matches!(unknown, Err(FilesError::NotFound(_))));
 }
 
 fn versions_first(dev: &Device, id: &str) -> FileVersion {
-    let page = dev.files.versions(&at(id), None, 1).expect("the newest");
+    let page = dev
+        .files
+        .versions(&at(id), None, 1, false)
+        .expect("the newest");
     page.versions.into_iter().next().expect("one version")
 }
 
@@ -230,7 +236,10 @@ fn without_the_server_there_is_no_list() {
     let id = world.file("plan.md", &[b"one", b"two"]);
     let dev = device(&world);
     dev.replica.set_online(false);
-    let error = dev.files.versions(&at(&id), None, 50).expect_err("offline");
+    let error = dev
+        .files
+        .versions(&at(&id), None, 50, false)
+        .expect_err("offline");
     assert!(matches!(error, FilesError::Offline(_)), "{error}");
 }
 
@@ -524,6 +533,165 @@ fn a_mark_set_meanwhile_is_taken_away_later() {
     assert_eq!(world.holds(&id), b"one");
 }
 
+// ── names, and a copy (graph-modules E09 S3) ───────────────────────────
+
+/// E09-REQ-18: a version has the names given to any revision it stood at, a move's
+/// among them, whichever node of the file holds them, an archived one too. A name at a
+/// revision the file never had, one of another file and a list nobody can read are no
+/// version's. Whether a name can be given here is the drive's to say.
+#[test]
+fn a_version_has_the_names_of_every_revision_it_stood_at() {
+    let world = World::new();
+    let id = world.file("offer.md", &[b"one", b"two"]);
+    let folder = world.server.mkdir("ana", &world.root, "Sent");
+    world.server.move_entry("ana", &id, &folder, "offer.md");
+    world.save("ana", &id, b"three");
+    let other = world.file("other.md", &[b"else"]);
+    let dev = device(&world);
+    let page = dev
+        .files
+        .versions(&at(&id), None, 50, false)
+        .expect("versions");
+    assert!(!page.can_name, "the drive's profile has no such name");
+    assert!(page.versions.iter().all(|one| one.names.is_empty()));
+
+    let name = |revision: &str, name: &str| serde_json::json!({"revision": revision, "name": name});
+    dev.replica.hold_name(DOMAIN, "keeper:versions");
+    let list = serde_json::json!([name("3", "sent"), name("9", "never"), name("1", "draft")]);
+    dev.replica.hold_names(DOMAIN, ("n1", "active"), &id, &list);
+    let older = serde_json::json!([name("2", "first offer"), name("1", "draft")]);
+    dev.replica
+        .hold_names(DOMAIN, ("n2", "archived"), &id, &older);
+    let odd = serde_json::json!({"4": "odd"});
+    dev.replica.hold_names(DOMAIN, ("n3", "active"), &id, &odd);
+    let theirs = serde_json::json!([name("4", "another file's")]);
+    dev.replica
+        .hold_names(DOMAIN, ("n4", "active"), &other, &theirs);
+
+    let page = dev
+        .files
+        .versions(&at(&id), None, 50, false)
+        .expect("versions");
+    assert!(page.can_name);
+    let names: Vec<(String, Vec<String>)> = page
+        .versions
+        .iter()
+        .map(|one| {
+            let named = one.names.iter();
+            let named = named.map(|given| format!("{} at {}", given.name, given.revision));
+            (one.revision.clone(), named.collect())
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("4".to_owned(), vec![]),
+            (
+                "2".to_owned(),
+                vec!["sent at 3".to_owned(), "first offer at 2".to_owned()]
+            ),
+            ("1".to_owned(), vec!["draft at 1".to_owned()]),
+        ]
+    );
+    // Those with a name are found however far back they lie, a page at a time.
+    let first = dev.files.versions(&at(&id), None, 1, true).expect("named");
+    assert_eq!(first.versions[0].revision, "2");
+    assert_eq!(first.newest.as_deref(), Some("4"));
+    let next = first.next.expect("another");
+    let last = dev.files.versions(&at(&id), Some(&next), 1, true);
+    let last = last.expect("named");
+    assert_eq!(last.versions[0].revision, "1");
+    assert_eq!(last.next, None);
+
+    let (_, [from, to]) = dev.files.versions_at(&at(&id), ["3", "4"]).expect("two");
+    assert_eq!((from.names.len(), to.names.len()), (2, 0));
+}
+
+/// E09-REQ-20: a copy is a file of its own beside the other, with the same content
+/// and no byte sent for it, whatever its size; and it may stand beside another file
+/// than the one it was made from.
+#[test]
+fn a_copy_holds_the_same_and_sends_no_byte() {
+    let world = World::new();
+    let id = world.file("offer.md", &[b"one", b"two"]);
+    let folder = world.server.mkdir("ana", &world.root, "Sent");
+    let main = world
+        .server
+        .create_file("ana", &folder, "main.md", &world.store.seed(b"main"), 4);
+    let dev = device(&world);
+    let sent = world.store.store_bytes_received();
+    let copied = |done: Copied| match done {
+        Copied::Made { entry_id, path } => (entry_id, path),
+        other => panic!("{other:?}"),
+    };
+    let done = dev.files.copy(&at(&id), None, "offer Acme.md");
+    let (copy, path) = copied(done.expect("copied"));
+    assert_eq!(path, "offer Acme.md");
+    assert_eq!(world.holds(&copy), b"two");
+    assert_eq!(world.holds(&id), b"two");
+    assert_eq!(world.server.entry(&copy).expect("it").revision, "1");
+    assert_eq!(world.store.store_bytes_received(), sent);
+
+    // Saved a moment ago, and this device's row is not there yet: what the server has.
+    world.save("bea", &id, b"three");
+    let (late, _) = copied(
+        dev.files
+            .copy(&at(&id), None, "offer Cai.md")
+            .expect("copied"),
+    );
+    assert_eq!(world.holds(&late), b"three");
+
+    dev.replica.pull();
+    let done = dev.files.copy(&at(&copy), Some(&main), "offer Bolt.md");
+    let (beside, path) = copied(done.expect("copied"));
+    assert_eq!(path, "Sent/offer Bolt.md");
+    assert_eq!(world.server.entry(&beside).expect("it").parent_id, folder);
+    assert_eq!(world.holds(&beside), b"two");
+}
+
+/// Nothing is made over a file that is there, of a name no drive allows, in the
+/// drive's `temp`, of text that was not sent yet, or later on when the server is back.
+#[test]
+fn a_copy_that_cannot_be_made_makes_nothing() {
+    let world = World::new();
+    let id = world.file("offer.md", &[b"one"]);
+    let temp = world.server.mkdir("ana", &world.root, "temp");
+    let heavy = world
+        .server
+        .create_file("ana", &temp, "raw.md", &world.store.seed(b"raw"), 3);
+    let folder = world.server.mkdir("ana", &world.root, "Sent");
+    let dev = device(&world);
+    let events = world.server.events().len();
+    let copy = |beside: Option<&str>, name: &str| dev.files.copy(&at(&id), beside, name);
+    for taken in ["offer.md", "OFFER.md", "sent"] {
+        let answer = copy(None, taken);
+        let is_taken = matches!(answer, Ok(Copied::Taken) | Err(FilesError::NotAFile(_)));
+        assert!(is_taken, "{taken}: {answer:?}");
+    }
+    for bad in ["", "a/b.md", "../b.md", "a\\b.md", ".", "CON\u{0}"] {
+        let answer = copy(None, bad);
+        assert!(answer.is_err(), "{bad:?}: {answer:?}");
+    }
+    assert!(
+        copy(Some(&heavy), "b.md").is_err(),
+        "temp stays on its device"
+    );
+    assert!(copy(Some(&folder), "b.md").is_err(), "beside a file");
+    dev.replica.set_online(false);
+    assert!(matches!(copy(None, "b.md"), Err(FilesError::Offline(_))));
+    dev.replica.set_online(true);
+    assert!(dev.files.pending().expect("queue").is_empty());
+    assert_eq!(world.server.events().len(), events);
+
+    dev.files
+        .set_folder(DRIVE, dev.folder.path())
+        .expect("a folder");
+    dev.files.pin(&at(&id), &mut |_| {}).expect("pinned");
+    fs::write(dev.folder.path().join("offer.md"), b"typed just now").expect("typed");
+    assert_eq!(copy(None, "b.md").expect("answered"), Copied::Unsent);
+    assert_eq!(world.server.events().len(), events);
+}
+
 /// The operations over the same files.
 #[cfg(feature = "module")]
 mod operations {
@@ -599,6 +767,28 @@ mod operations {
             json!({"entry": odd, "from": "1", "to": "2"}),
         );
         assert_eq!(told["not_compared"], "not_text");
+    }
+
+    /// `files.copy` by the file's path, and the names on `files.versions`, as the
+    /// command line and an agent ask.
+    #[test]
+    fn a_file_is_copied_by_its_path() {
+        let world = World::new();
+        world.file("offer.md", &[b"one"]);
+        let dev = device(&world);
+        let named = json!({"drive": DRIVE, "path": "offer.md", "name": "offer Acme.md"});
+        let made = ask(&dev, "files.copy", named.clone());
+        assert_eq!(made["outcome"], "copied");
+        assert_eq!(made["path"], "offer Acme.md");
+        let copy = made["entry_id"].as_str().expect("an entry");
+        assert_eq!(world.holds(copy), b"one");
+        dev.replica.pull();
+        let again = ask(&dev, "files.copy", named);
+        assert_eq!(again["outcome"], "taken");
+        assert!(again.get("entry_id").is_none());
+        let list = ask(&dev, "files.versions", json!({"entry": copy}));
+        assert_eq!(list["can_name"], false);
+        assert!(list["versions"][0].get("names").is_none());
     }
 
     /// `files.get` with a revision, `files.versions` and `files.restore` by the

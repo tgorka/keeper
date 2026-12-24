@@ -37,6 +37,17 @@ pub enum VersionChange {
     Restored,
 }
 
+// A name a person gave a version (graph-modules E09 S3), as `keeper:versions` of
+// the file's node holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VersionName {
+    /// The revision it stands at: one the version held.
+    pub revision: String,
+    pub name: String,
+}
+
 /// One version of a file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
@@ -64,6 +75,9 @@ pub struct FileVersion {
     pub size: Option<u64>,
     /// What it holds: two versions of one content id hold the same bytes.
     pub content_id: String,
+    /// The names it was given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<VersionName>,
 }
 
 /// How a text ends its lines; `none` has one line and no end.
