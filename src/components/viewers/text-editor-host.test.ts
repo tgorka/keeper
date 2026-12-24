@@ -25,7 +25,7 @@ import {
   TEXT_LANGUAGE_IDS,
 } from "./text-editor-host";
 
-const RUST_SOURCE = "src-tauri/crates/keeper-core/src/text_file.rs";
+const RUST_SOURCE = "src-tauri/crates/keeper-notes/src/text_file.rs";
 
 /**
  * Every language id the registry actually puts on a row.

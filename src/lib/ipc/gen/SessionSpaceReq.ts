@@ -3,7 +3,7 @@
 /**
  * What the editor sends to save one session space (FR-261).
  *
- * [`crate::notes::vm::NoteSpaceReq`]'s twin, minus `limit` and `template` for
+ * [`keeper_notes::vm::NoteSpaceReq`]'s twin, minus `limit` and `template` for
  * [`SessionSpaceVm`]'s reasons, and with `id` meaning a path rather than a
  * ULID: `None` creates a file whose name is derived from the name, `Some(rel)`
  * rewrites that exact file and never moves it.

@@ -25,6 +25,7 @@ url = { workspace = true }
 keeper-paths = { path = "../keeper-paths" }
 keeper-logfile = { path = "../keeper-logfile" }
 keeper-core = { path = "../keeper-core" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-document = { path = "../keeper-document" }
 keeper-oidc = { path = "../keeper-oidc" }
 keeper-telemetry = { path = "../keeper-telemetry" }

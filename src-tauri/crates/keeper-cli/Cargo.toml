@@ -53,6 +53,7 @@ keeper-settings-api = { path = "../keeper-settings-api" }
 # serve --node-context's in-process evidence assembler, and what a device is
 # called and which class it has (`home`).
 keeper-core = { path = "../keeper-core" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).

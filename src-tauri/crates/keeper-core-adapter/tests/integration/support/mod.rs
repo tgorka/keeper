@@ -543,12 +543,12 @@ pub fn days_ago(days: i64) -> i64 {
 
 use std::collections::BTreeMap;
 
-use keeper_core::notes::index::{IndexBuilder, IndexEntry, IndexSnapshot};
-use keeper_core::notes::naming::note_filename;
-use keeper_core::notes::order::NoteOrder;
 use keeper_core_adapter::notes::{scan, NoteBody, NotesModule, NotesVaults, Reach, VaultError};
 use keeper_core_adapter::sessions::SessionsModule;
 use keeper_core_adapter::vault_fs;
+use keeper_notes::index::{IndexBuilder, IndexEntry, IndexSnapshot};
+use keeper_notes::naming::note_filename;
+use keeper_notes::order::NoteOrder;
 use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, NoteRef, Revision};
 use keeper_runtime::{app_module, system_now_ms, AppInfo, Runtime, WireDispatcher};
 use keeper_runtime_api::{

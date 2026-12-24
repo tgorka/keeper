@@ -14,6 +14,7 @@
   "keeper-companion-host": "composition-root",
   "keeper-files-api": "contract",
   "keeper-core": "legacy",
+  "keeper-notes": "legacy",
   "keeper-document": "legacy",
   "keeper-oidc": "legacy",
   "keeper-telemetry": "legacy",

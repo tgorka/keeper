@@ -1861,7 +1861,7 @@ function TagsProperty({ items, sessionId, onChange }: TagsPropertyProps) {
           // A note may carry a tag no other note carries yet — that is what a
           // first note about a new client is — so this surface creates, and
           // the text goes out exactly as typed. What a tag MEANS is settled in
-          // `keeper-core/src/notes/tags.rs`, at the boundary, and folding it
+          // `keeper-notes/src/tags.rs`, at the boundary, and folding it
           // here would be the second place that decides (AD-20, Story 42.5).
           allowCreate
           // The user pressed "Add tag" to get here, so the caret comes to the

@@ -5,7 +5,7 @@ import type { RecordingNoteTargetKind } from "./RecordingNoteTargetKind";
  * Where an embed target resolved to, and what keeper says it is
  * (Story 46.11; `kind` added by Story 55.4).
  *
- * The answer [`notes_embed_paths`] gives per target, and the whole of what a
+ * The answer `notes_embed_paths` gives per target, and the whole of what a
  * decoration needs in order to draw a photograph, a video, an audio file or a
  * PDF inside a note: a path to compose a `keeper-note://` URL from, and the
  * one classification this repo has.
@@ -16,7 +16,7 @@ import type { RecordingNoteTargetKind } from "./RecordingNoteTargetKind";
  * extension with anything in the frontend's viewer registry, deliberately, so
  * the frontend *cannot* tell them apart even if it were allowed to. The
  * alternative was reading a bounded prefix of every embedded file through
- * [`notes_embed_read`] purely to learn what it was, which is a file read per
+ * `notes_embed_read` purely to learn what it was, which is a file read per
  * photograph to answer a question the resolver already knows the answer to.
  */
 export type NoteEmbedPathVm = { 

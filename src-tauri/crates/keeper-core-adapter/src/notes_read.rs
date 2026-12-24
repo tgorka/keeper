@@ -6,8 +6,8 @@
 
 use std::cmp::Ordering;
 
-use keeper_core::notes::index::IndexEntry;
-use keeper_core::notes::query;
+use keeper_notes::index::IndexEntry;
+use keeper_notes::query;
 use keeper_notes_api::{
     HistoryAnswer, HistoryInput, ListInput, NoteRow, NotesPage, QueryInput, TagCount, TagsAnswer,
     TagsInput, VaultInfo, VaultsAnswer, DEFAULT_LIST_ROWS, MAX_HISTORY, MAX_LIST_ROWS,
@@ -201,7 +201,7 @@ fn page_entries(
 mod tests {
     use std::collections::BTreeMap;
 
-    use keeper_core::notes::order::NoteOrder;
+    use keeper_notes::order::NoteOrder;
 
     use super::*;
 

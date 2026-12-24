@@ -1671,9 +1671,9 @@ fn no_other_code_of_keeper_writes_a_listing_or_a_log() {
         naming(&[&quoted[0], &quoted[1]]),
         [
             // The names a search and the notes leave aside, and OKF's own two.
-            "src-tauri/crates/keeper-core/src/notes/mod.rs",
-            "src-tauri/crates/keeper-core/src/notes/service_files.rs",
             "src-tauri/crates/keeper-graph/src/export.rs",
+            "src-tauri/crates/keeper-notes/src/lib.rs",
+            "src-tauri/crates/keeper-notes/src/service_files.rs",
             "src-tauri/crates/keeper-ported/src/okf/doc.rs",
             "src-tauri/crates/keeper-settings-api/src/keys.rs",
         ]

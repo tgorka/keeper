@@ -720,7 +720,7 @@ pub enum CoreError {
     /// AD-55). The shell's funnel splits these — the first four are
     /// `InvalidInput`, the last two `Internal`.
     #[error(transparent)]
-    Notes(#[from] crate::notes::NotesError),
+    Notes(#[from] keeper_notes::NotesError),
 
     /// A requested capability is not supported on this platform/build. Honest,
     /// non-panicking signal used by not-yet-wired [`crate::platform::Platform`]

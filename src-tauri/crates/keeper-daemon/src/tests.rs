@@ -68,11 +68,11 @@ pub(crate) mod desktop_tests {
     use std::time::{Duration, Instant};
 
     use keeper_core::error::CoreError;
-    use keeper_core::notes::index::IndexSnapshot;
     use keeper_core::platform::Platform;
     use keeper_core_adapter::notes::{NoteBody, NotesVaults, VaultError};
     use keeper_files::Files;
     use keeper_hq_client::Hq;
+    use keeper_notes::index::IndexSnapshot;
     use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, Revision};
     use keeper_runtime_api::{Door, ErrorCode};
     use keeper_wire_api::client::{CallOptions, Client};

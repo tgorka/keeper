@@ -6,7 +6,7 @@
  * **There is no `Off`.** A chip nobody has touched contributes no term, and off
  * is therefore the absence of a key rather than a third value every reader of a
  * query would have to prove harmless. That is also why
- * [`NoteQueryReq`](crate::notes::vm::NoteQueryReq) carries a *map* from tag to
+ * [`NoteQueryReq`](crate::vm::NoteQueryReq) carries a *map* from tag to
  * term instead of an include list beside an exclude list: with two lists,
  * `draft` in both is a state the wire can carry and something downstream would
  * have to resolve by precedence. Keyed by tag, it is a state that cannot be

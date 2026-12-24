@@ -34,7 +34,7 @@ status: string | null,
 order: number, 
 /**
  * The order is the file's own rather than a default keeper supplied —
- * [`crate::notes::order::NoteOrderSource::Own`].
+ * [`keeper_notes::order::NoteOrderSource::Own`].
  */
 orderIsOwn: boolean, 
 /**

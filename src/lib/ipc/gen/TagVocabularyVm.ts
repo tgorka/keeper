@@ -5,7 +5,7 @@ import type { TagVocabularyEntryVm } from "./TagVocabularyEntryVm";
  * The tag vocabulary a completion surface offers: every known tag, flat, with
  * its count (Story 42.5, FR-143).
  *
- * **Flat, where [`crate::notes::vm::NoteTagTreeVm`] is nested, and that is the
+ * **Flat, where [`keeper_notes::vm::NoteTagTreeVm`] is nested, and that is the
  * only difference between them.** Both are projected from the same posting map
  * in the same snapshot, so they can never disagree about what a tag is or how
  * many things carry it. The tree exists because the sidebar renders a

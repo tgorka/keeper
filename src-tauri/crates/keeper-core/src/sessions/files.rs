@@ -31,11 +31,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
-use crate::notes::naming;
 use crate::sessions::model::{ARTIFACTS_DIR, README};
 use crate::sessions::plan::{Plan, PlanStep};
 use crate::sessions::shape::{KindTag, ABOUT, AGENTS};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::naming;
 
 /// BMAD's memory log, the one dotted name keeper writes into a session.
 pub use keeper_ported::bmad::memlog::MEMLOG;
@@ -1838,7 +1838,7 @@ mod tests {
             );
         }
         // …and this is why the test cannot be "did the fold come back empty".
-        assert_eq!(crate::notes::naming::slug("###"), "untitled");
+        assert_eq!(keeper_notes::naming::slug("###"), "untitled");
         // A name somebody really typed still passes, fallback word included.
         assert_eq!(dir_rel("untitled").as_deref(), Ok("untitled"));
     }
@@ -1888,7 +1888,7 @@ mod tests {
             );
         }
         // …and this is why the test cannot be "did the fold come back empty".
-        assert_eq!(crate::notes::naming::slug("###"), "untitled");
+        assert_eq!(keeper_notes::naming::slug("###"), "untitled");
         assert!(
             rename_target("2026-08-16-1812-untitled.md", "###", &taken(&[]))
                 .expect_err("a title that folds to nothing must refuse")

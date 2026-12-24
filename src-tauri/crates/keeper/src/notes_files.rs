@@ -13,12 +13,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use keeper_core::notes::vm::{NoteDiffVm, NoteRevisionVm};
 use keeper_files::readers::Revision;
 use keeper_files::Files;
 use keeper_files_api::roles::{FilesRef, DRIVE_ID_PREFIX, NOTES};
 use keeper_files_api::rows::{Operation, OriginClass};
 use keeper_folder::exclude::ExcludeSet;
+use keeper_notes::vm::{NoteDiffVm, NoteRevisionVm};
 
 use crate::files_drives::HeldDrive;
 use crate::notes_vault::{Vault, VaultConfig};

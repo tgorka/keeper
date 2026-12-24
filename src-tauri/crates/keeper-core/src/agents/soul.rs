@@ -13,7 +13,7 @@
 
 use toml::{Table, Value};
 
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 
 /// The file's name inside a home.
 pub const FILE_NAME: &str = "SOUL.md";

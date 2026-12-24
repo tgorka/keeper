@@ -4,7 +4,7 @@
  * One `field:` term of a space's query, in the shape a removable chip holds.
  *
  * **Only `=` and `!=` reach this type**, and that is the whole of its
- * contract — see [`crate::notes::query::decompose`] for why the four ordered
+ * contract — see [`crate::query::decompose`] for why the four ordered
  * operators and the negated form stay outside the chip vocabulary. A chip that
  * could not be re-emitted as the term it came from would be a chip that edits
  * a query by being read.

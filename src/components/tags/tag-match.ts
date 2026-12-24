@@ -21,7 +21,7 @@
  *
  * **Case is folded when deciding what to OFFER, and that is not a tag rule.**
  * What a tag IS — its case, its whitespace, its slashes — is decided exactly
- * once, in `keeper-core/src/notes/tags.rs::normalise`, and nothing here
+ * once, in `keeper-notes/src/tags.rs::normalise`, and nothing here
  * reverses or restates it. Every string this module returns came out of the
  * vocabulary or out of the user's own keystrokes.
  */

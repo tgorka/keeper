@@ -36,14 +36,14 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::agents::knowledge;
-use crate::notes::frontmatter::Frontmatter;
-use crate::notes::okf;
 use crate::sessions::model::{ARTIFACTS_DIR, WORKSPACE_DIR};
 use crate::sessions::offer::{
     self, ArtifactOfferVm, ChoiceVm, DestinationVm, PanelIntentVm, ReadState, UnlistedVm,
     VaultCopyVm,
 };
 use crate::sessions::plan::sha256_hex;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::okf;
 
 /// One row of the promote table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +378,7 @@ pub fn copy_digest(source: &str, bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     match std::str::from_utf8(bytes) {
         Ok(text) if knowledge::is_note(source) => {
-            let bom = crate::notes::bom_len(text);
+            let bom = keeper_notes::bom_len(text);
             let (fm, body_offset) = Frontmatter::parse(text);
             let (inner, body) = if fm.has_block() {
                 let kept = without_reviews(&text[..body_offset]);

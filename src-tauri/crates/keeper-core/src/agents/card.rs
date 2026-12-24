@@ -17,7 +17,7 @@ use ts_rs::TS;
 use crate::agents::home::is_agent_id;
 use crate::agents::label::Integrity;
 use crate::agents::log::HostSlug;
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 
 /// The agent's run on the card.
 pub const RUN: &str = "run";
@@ -343,7 +343,7 @@ impl CardAgentVm {
 /// The keys a person's move of a card writes (`compile_move`).
 const MOVE_KEYS: [&str; 2] = [
     crate::sessions::tasks::TASK_STATUS_KEY,
-    crate::notes::order::NOTE_ORDER_KEY,
+    keeper_notes::order::NOTE_ORDER_KEY,
 ];
 
 /// The host's own keys: what its run writer sets, and what an agent's write
@@ -395,7 +395,7 @@ pub fn set_host_keys(text: &str, run: Run, last_run: Option<&str>) -> Option<Str
 /// Whether `text` is a card: a file tagged `task`.
 fn is_task(text: &str) -> bool {
     let (fm, body_at) = Frontmatter::parse(text);
-    let tags = crate::notes::tags::note_tags(&fm, text.get(body_at..).unwrap_or(""));
+    let tags = keeper_notes::tags::note_tags(&fm, text.get(body_at..).unwrap_or(""));
     crate::sessions::shape::KindTag::of(&tags) == Some(crate::sessions::shape::KindTag::Task)
 }
 

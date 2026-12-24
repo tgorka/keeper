@@ -103,7 +103,7 @@ export interface LinkFollowResult {
  * `notes_link_targets`: that is a substring search for a completion popup, and
  * a second definition of "what names this note" would open one note while the
  * link kept showing in another's backlinks, with nothing in the UI able to
- * explain it (`keeper-core/src/notes/index.rs` says so in as many words).
+ * explain it (`keeper-notes/src/index.rs` says so in as many words).
  *
  * An empty vault id means the host has no vault to resolve against — a `.md`
  * file opened from a plain sync profile. Refused before the call rather than

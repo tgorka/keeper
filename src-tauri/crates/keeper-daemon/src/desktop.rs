@@ -430,7 +430,7 @@ fn bind(
         })
         .collect();
     let files = keeper_files::module::FilesModule::new(files)
-        .with_evidence(keeper_core::notes::evidence::assemble)
+        .with_evidence(keeper_notes::evidence::assemble)
         .owned_by({
             let kept = data_dir.to_path_buf();
             Arc::new(move |server, source| keeper_accounts::own_now(&kept, server, source))
