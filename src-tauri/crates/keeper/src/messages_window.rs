@@ -38,8 +38,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use keeper_core::account::one_room::ConversationRoomVm;
 use keeper_core::vm::{DraftMirrorBatch, IpcError, IpcErrorCode};
+use keeper_matrix::account::one_room::ConversationRoomVm;
 use serde::Serialize;
 use tauri::ipc::Channel;
 #[cfg(desktop)]

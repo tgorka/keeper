@@ -972,7 +972,7 @@ mod tests {
         let public = tier_of(Readers::Anyone, Integrity::Owner);
         assert_eq!((public.tier, public.gate()), (Tier::T1, Gate::Run));
         let named: std::collections::BTreeSet<_> =
-            [matrix_sdk::ruma::OwnedUserId::try_from("@tgorka:example.org").expect("user")].into();
+            [crate::agents::id::OwnedUserId::try_from("@tgorka:example.org").expect("user")].into();
         let private = tier_of(Readers::Only(named.clone()), Integrity::Owner);
         assert_eq!((private.tier, private.gate()), (Tier::T2, Gate::Person));
         let nobody = tier_of(Readers::Only(Default::default()), Integrity::Owner);

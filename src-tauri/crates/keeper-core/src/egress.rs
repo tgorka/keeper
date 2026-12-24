@@ -38,8 +38,35 @@
 //! IPC command reads the registry rows, the engine's profile rows and the provider
 //! rows, and feeds them all in as data.
 
-use crate::auth::{is_beeper_homeserver, BEEPER_API_BASE};
 use crate::vm::{EgressEndpointVm, EgressKind, Provider};
+
+/// The fixed Beeper homeserver. A Beeper account is always on `matrix.beeper.com`
+/// — the Beeper tab never asks for a homeserver.
+pub const BEEPER_HOMESERVER: &str = "https://matrix.beeper.com";
+
+/// Base URL of Beeper's unofficial login API. This is the single source of truth for
+/// the `api.beeper.com` origin — the egress list (Story 11.2) reuses it so the
+/// disclosed Beeper destination can never drift from where the login flow actually
+/// connects.
+pub const BEEPER_API_BASE: &str = "https://api.beeper.com";
+
+/// Whether `homeserver_url` resolves to Beeper's homeserver host
+/// (`matrix.beeper.com`), matched exactly on the host component. A malformed URL
+/// is not Beeper. Reuses [`BEEPER_HOMESERVER`]'s host as the single source.
+pub fn is_beeper_homeserver(homeserver_url: &str) -> bool {
+    let beeper_host = url::Url::parse(BEEPER_HOMESERVER)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned));
+    match (
+        url::Url::parse(homeserver_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned)),
+        beeper_host,
+    ) {
+        (Some(host), Some(beeper)) => host.eq_ignore_ascii_case(&beeper),
+        _ => false,
+    }
+}
 
 /// The signed auto-update endpoint keeper checks (Story 11.2, NFR-12).
 ///

@@ -21,7 +21,7 @@ fn endpoint(raw: &str) -> Endpoint {
 fn the_pusher_removed_is_the_endpoint_under_the_android_app() {
     assert_eq!(
         endpoint(NTFY).pusher_ids(),
-        matrix_sdk::ruma::api::client::push::PusherIds::new(NTFY.to_owned(), APP_ID.to_owned())
+        keeper_core::agents::push::PusherIds::new(NTFY.to_owned(), APP_ID.to_owned())
     );
 }
 

@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::agents::id::{OwnedRoomId, OwnedUserId, UserId};
 use globset::{GlobBuilder, GlobSetBuilder};
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId};
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::ser::{SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
@@ -228,7 +228,7 @@ impl Label {
                 "What you read here may be shown to no one.".to_owned()
             }
             Readers::Only(set) => {
-                let names: Vec<String> = set.iter().map(|user| name(user)).collect();
+                let names: Vec<String> = set.iter().map(name).collect();
                 format!(
                     "What you read here may be shown only to: {}.",
                     names.join(", ")
@@ -800,7 +800,7 @@ impl LabelVm {
     pub fn compose(label: &Label, name: &dyn Fn(&UserId) -> String) -> LabelVm {
         let (readers, anyone) = match &label.readers {
             Readers::Anyone => (Vec::new(), true),
-            Readers::Only(set) => (set.iter().map(|user| name(user)).collect(), false),
+            Readers::Only(set) => (set.iter().map(name).collect(), false),
         };
         LabelVm {
             readers,

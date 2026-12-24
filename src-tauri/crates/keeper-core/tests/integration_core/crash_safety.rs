@@ -39,8 +39,9 @@ use std::time::Duration;
 
 use keeper_core::archive::db::{insert_event, open_archive_db};
 use keeper_core::archive::{fts, ArchiveEvent};
-use keeper_core::registry::{get_setting, insert_outbox, list_outbox_rows, set_setting};
-use keeper_core::send::MessageKind;
+use keeper_core::registry::{
+    get_setting, insert_outbox, list_outbox_rows, set_setting, MessageKind,
+};
 use rusqlite::Connection;
 
 /// The env var that switches a child entry-point test from "no-op" to "write

@@ -10,8 +10,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::agents::id::OwnedUserId;
 use keeper_files_api::drive_file::{self, DriveFileRefusal};
-use matrix_sdk::ruma::OwnedUserId;
 
 /// The file's name inside an agents zone.
 pub const FILE_NAME: &str = "_drive.toml";

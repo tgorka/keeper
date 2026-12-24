@@ -2920,7 +2920,7 @@ pub fn current_segment_bytes_on_disk(folder: &Path) -> u64 {
 /// [`crate::platform::Platform`].
 ///
 /// Native `async fn` dispatched **statically** via [`drive_session`] — no
-/// `async-trait`, no trait object — exactly like [`crate::bridges::bbctl::BbctlRunner`].
+/// `async-trait`, no trait object — exactly like `keeper_matrix::bridges::bbctl::BbctlRunner`.
 /// The production impl (`keeper/src/recorder.rs`, `#[cfg(desktop)]`) spawns
 /// `keeper-rec` via [`crate::platform::Platform::sidecar_path`] and streams its parsed
 /// NDJSON events; iOS and the not-available paths return [`CoreError::Unsupported`].
@@ -3059,6 +3059,83 @@ pub async fn drive_session<R: Recorder>(
     }
     let terminal = session.lock().unwrap_or_else(|e| e.into_inner()).state();
     Ok(terminal)
+}
+
+/// Post the Story 18.4 recording-**fault** native notification.
+///
+/// The click-through target is [`crate::vm::NotifyTarget::None`] — coarse activation
+/// summons/focuses the window, where the Recording view's banner carries the
+/// Restart action. A notifier failure (or an unset port on a headless build) is
+/// logged at `warn` and swallowed — it must never block the recording driver.
+pub fn notify_recording_fault(platform: &dyn crate::platform::Platform, reason: &str) {
+    let title = "Recording failed".to_owned();
+    let body = format!("{reason} — open keeper to restart the recording.");
+    if let Err(e) = platform.notify(&title, &body, &crate::vm::NotifyTarget::None) {
+        // Best-effort: a notifier failure never blocks the recording driver.
+        tracing::warn!(
+            error = %e,
+            "notify: could not post recording-fault notification; swallowing"
+        );
+    }
+}
+
+/// Post the Story 18.4 recording-**warning** native notification (closing Story
+/// 19.4's deferred native-notification leg for non-fatal sticky warnings, e.g. a
+/// microphone hot-unplug).
+///
+/// Called by the shell's recording driver on a warning **onset** only (the
+/// snapshot's `warning` transitioning `None → Some`); a sticky warning that
+/// merely repeats/updates never re-fires (the caller owns the dedup). The copy
+/// says the recording continues — a warning is not a fault. Same suppression
+/// policy as [`notify_recording_fault`]: bypasses DND and per-Network mute;
+/// same [`crate::vm::NotifyTarget::None`] coarse target; same swallowed-failure posture.
+pub fn notify_recording_warning(platform: &dyn crate::platform::Platform, message: &str) {
+    let title = "Recording warning".to_owned();
+    let body = format!("{message} — the recording is still running.");
+    if let Err(e) = platform.notify(&title, &body, &crate::vm::NotifyTarget::None) {
+        // Best-effort: a notifier failure never blocks the recording driver.
+        tracing::warn!(
+            error = %e,
+            "notify: could not post recording-warning notification; swallowing"
+        );
+    }
+}
+
+/// Post the native notification for a warning that left the session **paused**: its
+/// microphone is gone and there is no other one (Linux's recorder).
+///
+/// Its own entry for [`notify_recording_stopped`]'s reason: the warning copy asserts
+/// "the recording is still running". Same suppression policy and failure posture.
+pub fn notify_recording_paused(platform: &dyn crate::platform::Platform, reason: &str) {
+    if let Err(e) = platform.notify("Recording paused", reason, &crate::vm::NotifyTarget::None) {
+        // Best-effort: a notifier failure never blocks the recording driver.
+        tracing::warn!(
+            error = %e,
+            "notify: could not post recording-paused notification; swallowing"
+        );
+    }
+}
+
+/// Post the Story 18.5 recording-**stopped** native notification for the live
+/// disk guard's graceful hard-floor stop (`free < RECORDING_MIN_FREE_BYTES`).
+///
+/// A distinct entry from [`notify_recording_warning`] on purpose: the warning
+/// copy asserts "the recording is still running", which would flatly contradict
+/// a message announcing that the recording just stopped. This one carries the
+/// stop reason verbatim (the core-owned copy, e.g. "Recording stopped — low
+/// disk") with no such suffix. Same suppression policy as the fault/warning
+/// legs: bypasses DND and per-Network mute, same [`crate::vm::NotifyTarget::None`]
+/// coarse target, same swallowed-failure posture.
+pub fn notify_recording_stopped(platform: &dyn crate::platform::Platform, reason: &str) {
+    let title = "Recording stopped".to_owned();
+    let body = reason.to_owned();
+    if let Err(e) = platform.notify(&title, &body, &crate::vm::NotifyTarget::None) {
+        // Best-effort: a notifier failure never blocks the recording driver.
+        tracing::warn!(
+            error = %e,
+            "notify: could not post recording-stopped notification; swallowing"
+        );
+    }
 }
 
 #[cfg(test)]

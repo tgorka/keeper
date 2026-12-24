@@ -950,7 +950,7 @@ mod tests {
     fn label() -> Label {
         Label {
             readers: Readers::Only(
-                [matrix_sdk::ruma::OwnedUserId::try_from("@tgorka:h").expect("user")].into(),
+                [crate::agents::id::OwnedUserId::try_from("@tgorka:h").expect("user")].into(),
             ),
             ..Label::top()
         }

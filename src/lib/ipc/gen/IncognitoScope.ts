@@ -4,8 +4,8 @@
  * The scope that decided the effective Incognito policy (Story 8.1).
  *
  * Serializes camelCase (`"global" | "account" | "chat"`) and is part of the
- * frontend contract via [`IncognitoVm`](crate::vm::IncognitoVm) — it names *which*
- * scope won the Chat > Account > Global precedence, so the header chip can label
- * "this chat overrides account" even when the underlying value equals the account.
+ * frontend contract via [`IncognitoVm`] — it names *which* scope won the
+ * Chat > Account > Global precedence, so the header chip can label "this chat
+ * overrides account" even when the underlying value equals the account.
  */
 export type IncognitoScope = "global" | "account" | "chat";

@@ -14,6 +14,7 @@ pub mod console;
 pub mod drive;
 pub mod drive_write;
 pub mod home;
+pub mod id;
 pub mod index;
 pub mod knowledge;
 pub mod kvm;

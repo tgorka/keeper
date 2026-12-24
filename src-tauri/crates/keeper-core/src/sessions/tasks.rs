@@ -26,7 +26,7 @@
 //! executes the plan. Nothing here opens a file, and nothing here mints an id —
 //! a task keeper did not author keeps its bytes (FR-121).
 
-use matrix_sdk::ruma::UserId;
+use crate::agents::id::UserId;
 
 use crate::agents::card::{ALLOWED_BY, SCHEDULED_BY};
 use crate::notes::frontmatter::{FieldValue, Frontmatter};

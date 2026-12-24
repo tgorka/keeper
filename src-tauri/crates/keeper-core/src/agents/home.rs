@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use crate::agents::id::{OwnedUserId, UserId};
 use toml::{Table, Value};
 
 use super::drive::DriveDecl;

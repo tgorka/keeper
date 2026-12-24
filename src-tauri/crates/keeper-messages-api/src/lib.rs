@@ -26,7 +26,7 @@
 //!
 //! A draft waits in every write mode that admits it. [`SETTLE`] only records what
 //! the person did with one; the message itself goes through the messenger's one
-//! send gate (`keeper_core::send`), whose two triggers stay two.
+//! send gate (`keeper_matrix::send`), whose two triggers stay two.
 
 use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
 use schemars::JsonSchema;

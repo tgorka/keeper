@@ -4,12 +4,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use keeper_core::account::people::HandleRoomsVm;
-use keeper_core::account::rooms::{RoomActError, RoomPeopleVm};
 use keeper_core::error::{AuthError, CoreError};
-use keeper_core::registry;
-use keeper_core::send::MessageKind;
+use keeper_core::registry::{self, MessageKind};
 use keeper_core::vm::{BackupStatus, PaletteMode, SendState, ThreadVm, TimelineItemVm};
+use keeper_matrix::account::people::HandleRoomsVm;
+use keeper_matrix::account::rooms::{RoomActError, RoomPeopleVm};
 use keeper_wire_api::{Code, Door};
 use serde_json::{json, Value};
 
@@ -619,7 +618,7 @@ impl<'a> Run<'a> {
             &room,
             ben_thread.id,
             &file,
-            keeper_core::media::MediaVariant::Full,
+            keeper_matrix::media::MediaVariant::Full,
         ));
         let got = got.expect("the file").bytes;
         self.report.is(
@@ -1951,7 +1950,7 @@ impl<'a> Run<'a> {
             // An act on a room or its people says that it was done, or why not.
             let acts = text
                 .lines()
-                .filter(|line| line.contains(" keeper_core::account::rooms: "));
+                .filter(|line| line.contains(" keeper_matrix::account::rooms: "));
             let named: Vec<&str> = acts
                 .filter(|line| {
                     line.contains(":example.org")

@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
+use crate::agents::id::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use chrono::{DateTime, SecondsFormat, Utc};
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, RoomId, UserId};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use ulid::Ulid;

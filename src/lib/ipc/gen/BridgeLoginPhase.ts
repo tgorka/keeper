@@ -5,10 +5,8 @@
  *
  * A transport-agnostic projection of the bridgev2 provisioning login state
  * machine, rendered as a distinct native stepper state. The frontend switches on
- * this phase; the same set must render identically whichever [`BridgeTransport`]
+ * this phase; the same set must render identically whichever `BridgeTransport`
  * (provisioning today, bot-driver in 6.4) powered the login. Serializes to its
  * camelCase name — the frontend wire contract.
- *
- * [`BridgeTransport`]: crate::bridges::transport::BridgeTransport
  */
 export type BridgeLoginPhase = "choosingMethod" | "waiting" | "qr" | "codeEntry" | "success" | "failure";

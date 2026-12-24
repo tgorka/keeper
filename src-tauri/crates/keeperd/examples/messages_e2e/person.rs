@@ -9,16 +9,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use keeper_core::account::rooms::{RoomActError, RoomPeopleVm};
-use keeper_core::account::{AccountManager, Answers};
 use keeper_core::error::CoreError;
 use keeper_core::platform::Platform;
-use keeper_core::send::MessageKind;
+use keeper_core::registry::{self, MessageKind};
 use keeper_core::vm::{
     BackupStatus, ConnectionStatus, HeldSendVm, InboxOp, InboxRoomVm, NotifyTarget, ThreadVm,
     TimelineBatch, TimelineItemVm, TimelineOp,
 };
-use keeper_core::{auth, registry};
+use keeper_matrix::account::rooms::{RoomActError, RoomPeopleVm};
+use keeper_matrix::account::{AccountManager, Answers};
+use keeper_matrix::auth;
 use serde_json::{json, Value};
 
 use crate::homeserver::{id_of, Homeserver};

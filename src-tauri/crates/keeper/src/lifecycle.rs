@@ -22,8 +22,8 @@
 //! the kick itself stays the identical `sync_now()`, and pull-to-refresh is
 //! untouched (never a restart, never a second kick).
 //!
-//! [`AccountManager::sync_now`]: keeper_core::account::AccountManager::sync_now
-//! [`AccountManager::pause_all`]: keeper_core::account::AccountManager::pause_all
+//! [`AccountManager::sync_now`]: keeper_matrix::account::AccountManager::sync_now
+//! [`AccountManager::pause_all`]: keeper_matrix::account::AccountManager::pause_all
 
 use std::time::{Duration, SystemTime};
 

@@ -34,7 +34,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::account::rooms::person_at;
+use crate::agents::id::parse_person_or_matrix_uri;
 
 /// The one sentence the empty state and `/help` both teach, because rule 4 is
 /// the only part of this surface a person cannot guess from the menu.
@@ -508,13 +508,15 @@ fn act(spec: &CommandSpec, args: Option<&str>) -> Resolution {
         ("plain", Some(text)) => Resolution::Text(text.to_string()),
         ("shrug", Some(text)) => Resolution::Text(format!("{SHRUG} {text}")),
         ("shrug", None) => Resolution::Text(SHRUG.to_string()),
-        ("invite", Some(user)) if person_at(user).is_none() => Resolution::Refusal {
-            reason: RefusalReason::NotAMatrixId,
-            message: format!(
+        ("invite", Some(user)) if parse_person_or_matrix_uri(user).is_none() => {
+            Resolution::Refusal {
+                reason: RefusalReason::NotAMatrixId,
+                message: format!(
                 "/invite needs a Matrix id like @name:server, and \"{user}\" is not one. Nothing \
                  was sent."
             ),
-        },
+            }
+        }
         (name, args) => Resolution::Command {
             name,
             args: args.map(str::to_string),

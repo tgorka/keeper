@@ -2,7 +2,7 @@
 //! browser that did not come forward can be given it by hand (story 102.9 #1,
 //! R470, R480).
 //!
-//! Both OIDC sign-ins — Matrix single sign-on ([`crate::auth`]) and the
+//! Both OIDC sign-ins — Matrix single sign-on (`keeper_matrix::auth`) and the
 //! organisation account's ([`crate::org_account::oidc`]) — build the
 //! authorization URL, register its `state` with
 //! [`OAuthFlowRegistry::register_with_link`], and ask the platform to open

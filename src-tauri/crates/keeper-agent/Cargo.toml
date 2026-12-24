@@ -38,6 +38,3 @@ tokio = { workspace = true }
 # What a decision path writes to the process log, captured: a rejected
 # value never reaches it.
 tracing-subscriber = { workspace = true }
-# A session's `agent.toml` names its people and room by Matrix id
-# (`keeper_core::agents::session`, R-HQ-69); the promote tests build them.
-matrix-sdk = { workspace = true }

@@ -4200,6 +4200,7 @@ dependencies = [
  "keeper-jobs",
  "keeper-link-api",
  "keeper-logfile",
+ "keeper-matrix",
  "keeper-messages-api",
  "keeper-notes-api",
  "keeper-paths",
@@ -4332,7 +4333,6 @@ dependencies = [
  "keeper-folder",
  "keeper-logfile",
  "keeper-paths",
- "matrix-sdk",
  "rustix",
  "serde",
  "serde_json",
@@ -4483,7 +4483,6 @@ dependencies = [
  "blake3",
  "chacha20poly1305 0.10.1",
  "chrono",
- "eyeball",
  "flate2",
  "futures-util",
  "globset",
@@ -4506,11 +4505,6 @@ dependencies = [
  "keeper-settings",
  "keeper-settings-api",
  "keeper-testkit",
- "matrix-sdk",
- "matrix-sdk-base",
- "matrix-sdk-crypto",
- "matrix-sdk-ui",
- "mime",
  "mime_guess",
  "oauth2-reqwest",
  "openidconnect",
@@ -4897,6 +4891,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-matrix"
+version = "0.14.4"
+dependencies = [
+ "futures-util",
+ "keeper-core",
+ "matrix-sdk",
+ "matrix-sdk-base",
+ "matrix-sdk-crypto",
+ "matrix-sdk-ui",
+ "mime",
+ "mime_guess",
+ "percent-encoding",
+ "qrcode",
+ "rand 0.8.6",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ts-rs",
+ "ulid 1.2.1",
+ "url",
+]
+
+[[package]]
 name = "keeper-messages"
 version = "0.14.4"
 dependencies = [
@@ -5214,6 +5237,7 @@ dependencies = [
  "keeper-core",
  "keeper-daemon",
  "keeper-logfile",
+ "keeper-matrix",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",

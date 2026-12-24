@@ -1001,7 +1001,7 @@ mod tests {
     /// Both families `LastingSecret` names, as keeper-core spells the keys.
     fn lasting_keys() -> [String; 2] {
         [
-            keeper_core::auth::store_passphrase_keychain_key("01A"),
+            keeper_core::platform::store_passphrase_keychain_key("01A"),
             "recovery_key/01A".to_owned(),
         ]
     }

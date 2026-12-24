@@ -175,11 +175,8 @@ impl Endpoint {
     }
 
     /// The pusher's identity on a homeserver: the endpoint and [`APP_ID`].
-    pub fn pusher_ids(&self) -> matrix_sdk::ruma::api::client::push::PusherIds {
-        matrix_sdk::ruma::api::client::push::PusherIds::new(
-            self.as_str().to_owned(),
-            APP_ID.to_owned(),
-        )
+    pub fn pusher_ids(&self) -> crate::agents::push::PusherIds {
+        crate::agents::push::PusherIds::new(self.as_str().to_owned(), APP_ID.to_owned())
     }
 }
 
