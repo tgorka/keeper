@@ -1,0 +1,68 @@
+/* Remote collaborative cursors, selections, and presence chips (story 6.6, C6-REQ-14).
+ * Loaded lazily ONLY when a file enters live mode. */
+
+.live-cursor-caret {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 1.15em;
+  vertical-align: text-bottom;
+  border-left: 2px solid var(--live-peer-caret-light);
+  margin-left: -1px;
+  margin-right: -1px;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.dark .live-cursor-caret {
+  border-left-color: var(--live-peer-caret-dark);
+}
+
+.live-cursor-label {
+  position: absolute;
+  bottom: 100%;
+  left: -2px;
+  padding: 1px 5px;
+  border-radius: 3px 3px 3px 0;
+  background-color: var(--live-peer-bg-light);
+  color: var(--live-peer-fg-light);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.dark .live-cursor-label {
+  background-color: var(--live-peer-bg-dark);
+  color: var(--live-peer-fg-dark);
+}
+
+.live-cursor-selection {
+  background-color: var(--live-peer-sel-light);
+  border-radius: 2px;
+}
+
+.dark .live-cursor-selection {
+  background-color: var(--live-peer-sel-dark);
+}
+
+.live-peer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  background-color: var(--live-peer-bg-light);
+  color: var(--live-peer-fg-light);
+}
+
+.dark .live-peer-chip {
+  background-color: var(--live-peer-bg-dark);
+  color: var(--live-peer-fg-dark);
+}

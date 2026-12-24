@@ -44,6 +44,8 @@ import {
   useState,
 } from "react";
 import { safeHref } from "@/components/viewers/html-view";
+import type { LiveFileSession, RawLiveJoinAnswer } from "@/components/viewers/live/live-session";
+import type { LiveEditorBridge, LiveFileState } from "@/components/viewers/live/types";
 import { RawRenderedView } from "@/components/viewers/raw-rendered-view";
 import { isOversizeForEditing, TextEditorSurface } from "@/components/viewers/text-viewer";
 import { WithVersions } from "@/components/viewers/with-versions";
@@ -335,6 +337,8 @@ type CommentsPanelComponent =
 let cachedCommentsPanel: CommentsPanelComponent | null = null;
 type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyActionDialog;
 let cachedActionDialog: ActionDialogComponent | null = null;
+type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-bar").LiveStatusBar;
+let cachedLiveStatusBar: LiveStatusBarComponent | null = null;
 const logLeafFailure = logFailure("journey.leafViewer");
 
 async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
@@ -575,6 +579,8 @@ function Body({
   shown,
   title,
   draft,
+  live,
+  liveReadOnly,
   onChange,
   onSave,
   onRetry,
@@ -583,6 +589,8 @@ function Body({
   shown: Shown;
   title: string;
   draft: string;
+  live: LiveEditorBridge | null;
+  liveReadOnly: boolean;
   onChange(next: string): void;
   onSave(next: string): Promise<void>;
   onRetry(): void;
@@ -619,7 +627,7 @@ function Body({
     }
     case "text": {
       const isMarkdown = shown.entry.format === "markdown";
-      const savable = shown.entry.writable && !isOversizeForEditing(shown.text);
+      const savable = !liveReadOnly && shown.entry.writable && !isOversizeForEditing(shown.text);
       return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
           <RawRenderedView
@@ -638,6 +646,7 @@ function Body({
             preview={{ vaultId: null }}
             editor={TextEditorSurface}
             onPassageSelect={onPassageSelect}
+            live={live}
           />
         </div>
       );
@@ -709,6 +718,13 @@ export function LeafViewer({
   const [ActionDialogView, setActionDialogView] = useState<ActionDialogComponent | null>(
     () => cachedActionDialog,
   );
+  const [liveState, setLiveState] = useState<LiveFileState | null>(null);
+  const [LiveStatusBarView, setLiveStatusBarView] = useState<LiveStatusBarComponent | null>(
+    () => cachedLiveStatusBar,
+  );
+  const liveSessionRef = useRef<LiveFileSession | null>(null);
+  const liveStateRef = useRef<LiveFileState | null>(null);
+  liveStateRef.current = liveState;
   /** A choice between its two texts was on its way when that was told last. */
   const waited = useRef(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -867,7 +883,11 @@ export function LeafViewer({
   }, [standalone, embedded]);
 
   // Silent in-place refresh when the open file changes on disk or by an agent (story 1.5, C1-REQ-18).
+  // While a file is live (story 6.6, C6-REQ-15), outside changes are merged by the server into
+  // `files_live` and streamed via `files.live_follow`, so no "changed on disk" prompt or conflict
+  // copy appears.
   const refreshInPlace = useCallback(async () => {
+    if (liveStateRef.current?.active) return;
     const current = shownRef.current;
     if (current.kind !== "text" || savingRef.current || refreshingRef.current) return;
     const gen = loadGenRef.current;
@@ -951,9 +971,125 @@ export function LeafViewer({
     };
   }, [client, domain.server, domain.domain, nodeId, refreshInPlace]);
 
+  // Automatically join live co-editing when opening a text file on a domain whose server supports
+  // live files (story 6.6, C6-REQ-14, -15). Probes `files.live_join` first so servers that do not
+  // know live files load zero live chunks and offer nothing at all.
+  const textEntryId = shown.kind === "text" ? shown.entryId : null;
+  useEffect(() => {
+    if (textEntryId === null) {
+      setLiveState(null);
+      return;
+    }
+    let cancelled = false;
+    const target = { server: domain.server, domain: domain.domain };
+    const callRaw = client.call as (op: string, input: unknown) => Promise<unknown>;
+    const unsaved =
+      draftRef.current !== baseTextRef.current
+        ? { base_text: baseTextRef.current, draft_text: draftRef.current }
+        : null;
+
+    void (async () => {
+      let raw: RawLiveJoinAnswer;
+      try {
+        raw = (await callRaw("files.live_join", {
+          target,
+          entry_id: textEntryId,
+          unsaved,
+        })) as RawLiveJoinAnswer;
+      } catch {
+        // Older server or transport without live support -> offer nothing, load zero live chunks.
+        return;
+      }
+      if (cancelled) return;
+      if (raw.status === "unsupported" || raw.status === "unavailable") {
+        setLiveState(null);
+        return;
+      }
+
+      // Lazy-load the live bar & session chunks ONLY now that the server answered with a live
+      // state (live, read_only, too_large, offline, etc.).
+      const [sessionMod, barMod] = await Promise.all([
+        import("@/components/viewers/live/live-session"),
+        cachedLiveStatusBar === null ? import("@/components/viewers/live/live-bar") : null,
+      ]);
+      if (cancelled) return;
+      if (barMod !== null) {
+        cachedLiveStatusBar = barMod.LiveStatusBar;
+        setLiveStatusBarView(() => barMod.LiveStatusBar);
+      }
+
+      const attached = sessionMod.LiveFileSession.attach(client, target, textEntryId, raw, {
+        onState: (next) => {
+          if (cancelled) return;
+          setLiveState(next);
+          if (next.active) {
+            setDiskConflict(null);
+          }
+        },
+        onRemoteText: (nextText) => {
+          if (cancelled) return;
+          draftRef.current = nextText;
+          setDraft(nextText);
+          setDiskConflict(null);
+        },
+      });
+      if (cancelled) {
+        void attached.session?.leave(true);
+        return;
+      }
+      liveSessionRef.current = attached.session;
+      setLiveState(attached.state);
+      if (attached.state.active && attached.text !== null) {
+        draftRef.current = attached.text;
+        setDraft(attached.text);
+        if (!attached.state.dirty) {
+          savedTextRef.current = attached.text;
+          baseTextRef.current = attached.text;
+          setSavedText(attached.text);
+        }
+        overChangedRef.current = false;
+        setDiskConflict(null);
+        setSaveError(null);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      const activeSession = liveSessionRef.current;
+      liveSessionRef.current = null;
+      if (activeSession !== null) {
+        void activeSession.leave(true).then((res) => {
+          if (res?.dirty && !standalone) {
+            leafDraftsStore.getState().setDraft({
+              domain: domain.domain,
+              entryId: textEntryId,
+              nodeId: nodeId(),
+              name: nameRef.current,
+              draft: res.text,
+              baseText: res.savedText,
+            });
+          }
+        });
+      }
+    };
+  }, [client, domain.server, domain.domain, textEntryId, standalone, nodeId]);
+
+  const liveActive = liveState?.active === true;
+  const liveReadOnly = liveActive && liveState.role !== "editor";
+  const liveBridge = useMemo<LiveEditorBridge | null>(() => {
+    if (!liveActive || liveSessionRef.current === null) return null;
+    // Re-snapshot bridge whenever `liveState` (peers/role/closed) updates.
+    void liveState;
+    return liveSessionRef.current.bridge();
+  }, [liveActive, liveState]);
+
   const savable =
-    shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
-  const dirty = savable && draft !== savedText;
+    shown.kind === "text" &&
+    !liveReadOnly &&
+    shown.entry.writable &&
+    !isOversizeForEditing(shown.text);
+  const dirty =
+    savable && (liveActive ? liveState.dirty || draft !== savedText : draft !== savedText);
   dirtyRef.current = dirty;
   // A settings document is a whole TOML file; Rust says whether this one is. Saving is offered
   // while one may still be published, though nothing changed.
@@ -1010,6 +1146,41 @@ export function LeafViewer({
   const save = useCallback(
     async (nextText: string): Promise<boolean> => {
       if (shown.kind !== "text" || !savable || savingRef.current) return false;
+      // While a file is live, Save checkpoints through `files.live_checkpoint` (`files.put`),
+      // never creating a conflict copy (story 6.6, C6-REQ-15).
+      if (liveSessionRef.current !== null && liveStateRef.current?.active) {
+        const gen = loadGenRef.current;
+        savingRef.current = true;
+        setSaving(true);
+        setSaveError(null);
+        setSaveMessage(null);
+        try {
+          const res = await liveSessionRef.current.checkpoint();
+          if (loadGenRef.current !== gen) return false;
+          setSaves((n) => n + 1);
+          baseTextRef.current = res.text;
+          savedTextRef.current = res.text;
+          draftRef.current = res.text;
+          overChangedRef.current = false;
+          setDiskConflict(null);
+          setSavedText(res.text);
+          setDraft(res.text);
+          if (!standalone) {
+            leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
+          }
+          setSaveMessage(res.mergedOutside ? "Saved and merged outside changes." : "Saved.");
+          if (edited !== null) await saved(edited, res.text);
+          return true;
+        } catch (error: unknown) {
+          if (loadGenRef.current !== gen) return false;
+          logLeafFailure(error);
+          setSaveError(actionErrorSentence(error, "keeper could not save this live file."));
+          return false;
+        } finally {
+          savingRef.current = false;
+          setSaving(false);
+        }
+      }
       if (overChangedRef.current) {
         overChangedRef.current = false;
         setSaveError(CHANGED_MEANWHILE);
@@ -1526,6 +1697,14 @@ export function LeafViewer({
           />
         </div>
       )}
+      {LiveStatusBarView !== null && liveState !== null && (
+        <div inert={modalLocked}>
+          <LiveStatusBarView
+            state={liveState}
+            onSave={savable ? () => void save(draft) : undefined}
+          />
+        </div>
+      )}
       {(saveMessage !== null || saveError !== null) && (
         <div
           className={saveError !== null ? "journey-viewer-banner-error" : "journey-viewer-banner"}
@@ -1749,6 +1928,8 @@ export function LeafViewer({
                 shown={shown}
                 title={name}
                 draft={draft}
+                live={liveBridge}
+                liveReadOnly={liveReadOnly}
                 onChange={(next) => {
                   draftRef.current = next;
                   setDraft(next);

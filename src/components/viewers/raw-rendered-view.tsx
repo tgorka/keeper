@@ -74,6 +74,7 @@ import {
 } from "./html-view";
 import type { JsonParseError, JsonRow, JsonStructure } from "./json-structure";
 import { parseJsonlStructure, parseJsonStructure } from "./json-structure";
+import type { LiveEditorBridge } from "./live/types";
 import type { MarkdownEditing, MarkdownPreview, MarkdownPreviewOptions } from "./markdown-preview";
 import { mountMarkdownPreview } from "./markdown-preview";
 import type { FileOrigin } from "./use-text-file";
@@ -115,6 +116,8 @@ export interface RawEditorProps {
   loadedFrom?: FileOrigin;
   /** Optional selection listener for passage comments (story 1.4). */
   onSelection?: (view: EditorView) => void;
+  /** Optional live collaborative editing bridge (story 6.6). */
+  live?: LiveEditorBridge | null;
 }
 
 /** What 44.16's CSV commands understand. A **notes vault** id and a target
@@ -228,6 +231,8 @@ export interface RawRenderedViewProps {
    * or Markdown preview (story 1.4, CV/AD-9). Absent means zero comment-selection work runs.
    */
   onPassageSelect?: (selection: PassageSelection | null) => void;
+  /** Optional live collaborative editing bridge (story 6.6). */
+  live?: LiveEditorBridge | null;
 }
 
 let selectionModulePromise: Promise<typeof import("./comments/selection")> | null = null;
@@ -885,6 +890,7 @@ function MarkdownPane({
   onOutcome,
   onPassageSelect,
   lineOffset,
+  live,
 }: {
   /** Display and aria only. Which file this is is {@link loadedFrom}. */
   fileName: string;
@@ -902,6 +908,7 @@ function MarkdownPane({
   onOutcome: (failure: string | null) => void;
   onPassageSelect: ((selection: PassageSelection | null) => void) | undefined;
   lineOffset: number;
+  live: LiveEditorBridge | null;
 }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<MarkdownPreview | null>(null);
@@ -913,9 +920,10 @@ function MarkdownPane({
   // every rebuild, so a toolbar drawn from `editable` alone is clickable over no
   // editor for the whole of both windows, and every press in them is swallowed.
   const [mounted, setMounted] = useState(false);
-  const latest = useRef({ text, options, editing, onOutcome, onPassageSelect, lineOffset });
-  latest.current = { text, options, editing, onOutcome, onPassageSelect, lineOffset };
+  const latest = useRef({ text, options, editing, onOutcome, onPassageSelect, lineOffset, live });
+  latest.current = { text, options, editing, onOutcome, onPassageSelect, lineOffset, live };
   const editable = editing !== null;
+  const liveActive = live !== null;
   const shape = previewShape(options);
 
   const runFormat = useCallback((action: FormatAction) => {
@@ -998,6 +1006,7 @@ function MarkdownPane({
               onSave: (next) => latest.current.editing?.onSave(next),
             }
           : undefined,
+        live: liveActive ? () => latest.current.live : undefined,
       });
       if (disposed) {
         pane.destroy();
@@ -1007,6 +1016,9 @@ function MarkdownPane({
       // The buffer may have moved while the editor chunk was in flight. A no-op
       // when it has not, which is the ordinary case.
       const refused = pane.setContent(latest.current.text);
+      if (latest.current.live !== null) {
+        pane.setLivePeers?.(latest.current.live.peers);
+      }
       // One report for both refusals, because the reader's position is the same
       // either way: this document is not drawn and the source is.
       latest.current.onOutcome(pane.failure ?? refused);
@@ -1028,7 +1040,7 @@ function MarkdownPane({
       // over an empty host for the whole of the next async mount.
       setMounted(false);
     };
-  }, [editable, fileName, loadedFrom.profileOrVaultId, loadedFrom.relativePath, shape]);
+  }, [editable, liveActive, fileName, loadedFrom.profileOrVaultId, loadedFrom.relativePath, shape]);
 
   useEffect(() => {
     // Reported only when the adoption refused. A `null` here would clear a
@@ -1040,6 +1052,12 @@ function MarkdownPane({
       latest.current.onOutcome(refused);
     }
   }, [text]);
+
+  useEffect(() => {
+    if (live !== null) {
+      mountRef.current?.setLivePeers?.(live.peers);
+    }
+  }, [live]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -1087,6 +1105,7 @@ export function RawRenderedView({
   csvOptions,
   cookie = DOCUMENT_COOKIE,
   onPassageSelect,
+  live = null,
 }: RawRenderedViewProps): React.ReactElement {
   // Story 51.5's third mode, and both halves of the question are here. WHETHER
   // this file may be written is `noteMode` — the frame's verdict, which reads
@@ -1242,6 +1261,34 @@ export function RawRenderedView({
     [hiddenBlock],
   );
 
+  // Shift live UTF-16 offsets when `MarkdownPane` hides a leading YAML frontmatter block so Yjs
+  // edits and peer cursors stay aligned with the full file buffer.
+  const markdownLive = useMemo<LiveEditorBridge | null>(() => {
+    if (live === null) return null;
+    const offset = hiddenBlock.length;
+    if (offset === 0) return live;
+    return {
+      canWrite: live.canWrite,
+      peers: live.peers.map((p) => ({
+        ...p,
+        anchor: p.anchor === null || p.anchor < offset ? null : p.anchor - offset,
+        head: p.head === null || p.head < offset ? null : p.head - offset,
+      })),
+      onEdit: (splices) =>
+        live.onEdit(
+          splices.map((s) => ({ from: s.from + offset, to: s.to + offset, insert: s.insert })),
+        ),
+      onCursor: (anchor, head) =>
+        live.onCursor(
+          anchor === null ? null : anchor + offset,
+          head === null ? null : head + offset,
+        ),
+      onBlur: () => live.onBlur(),
+      onUndo: () => live.onUndo(),
+      onRedo: () => live.onRedo(),
+    };
+  }, [live, hiddenBlock.length]);
+
   const onSourceSelection = useCallback(
     (editorView: EditorView) => {
       if (onPassageSelect === undefined) return;
@@ -1337,6 +1384,7 @@ export function RawRenderedView({
             onSave={onSave}
             writingTools={writingTools}
             onSelection={onPassageSelect !== undefined ? onSourceSelection : undefined}
+            live={live}
           />
         ) : rendered === "markdown" ? (
           <MarkdownPane
@@ -1346,6 +1394,7 @@ export function RawRenderedView({
             options={preview}
             onPassageSelect={onPassageSelect}
             lineOffset={hiddenLineOffset}
+            live={markdownLive}
             // One buffer and one Save, which is the whole of how Note mode adds
             // no write path: an edit here is the same `onChange` the Source tab
             // reports and `Mod-s` is the same `onSave` it calls.
@@ -1368,18 +1417,38 @@ export function RawRenderedView({
         ) : rendered === "table" && csv != null ? (
           <CsvPane coordinates={csv} options={csvOptions} onExternalWrite={onExternalWrite} />
         ) : rendered === "html" ? (
-          <HtmlPane
-            content={content}
-            loadedFrom={loadedFrom}
-            readOnly={readOnly === true}
-            onChange={onChange}
-            // The banner Story 45.4 already built for a preview that refused:
-            // a refused splice is the same kind of fact — keeper declining to
-            // act on bytes, with a sentence — and it clears when the buffer
-            // changes, which is exactly when the refusal stops being true.
-            onRefusal={onOutcome}
-            onPassageSelect={onPassageSelect}
-          />
+          <div className="flex h-full min-h-0 flex-col">
+            {live?.canWrite && (
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/40 px-3 py-1.5 text-muted-foreground text-xs"
+                role="status"
+                data-testid="live-html-source-notice"
+              >
+                <span>Live HTML is edited as source so everyone edits the same text.</span>
+                <button
+                  type="button"
+                  className="ml-auto rounded border border-border bg-background px-2 py-0.5 font-medium text-foreground text-xs hover:bg-muted"
+                  onClick={() => choose("raw")}
+                >
+                  Edit in Source
+                </button>
+              </div>
+            )}
+            <div className="min-h-0 flex-1">
+              <HtmlPane
+                content={content}
+                loadedFrom={loadedFrom}
+                readOnly={readOnly === true || live !== null}
+                onChange={onChange}
+                // The banner Story 45.4 already built for a preview that refused:
+                // a refused splice is the same kind of fact — keeper declining to
+                // act on bytes, with a sentence — and it clears when the buffer
+                // changes, which is exactly when the refusal stops being true.
+                onRefusal={onOutcome}
+                onPassageSelect={onPassageSelect}
+              />
+            </div>
+          </div>
         ) : structure !== null ? (
           <StructurePane structure={structure} />
         ) : null}

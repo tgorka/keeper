@@ -9713,6 +9713,1191 @@
     {
       "cli": {
         "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-checkpoint"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_checkpoint",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_checkpoint` input: flush edits and save to the drive via server `files.put`.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveCheckpointInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_checkpoint` answer.",
+        "properties": {
+          "base_revision": {
+            "type": "string"
+          },
+          "checkpointed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "merged_outside": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_eligible_writer": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpointed",
+          "merged_outside",
+          "base_revision",
+          "text",
+          "doc_version",
+          "dirty",
+          "no_eligible_writer"
+        ],
+        "title": "LiveCheckpointAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "flush pending live edits and checkpoint the live file to the drive through files.put",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-edit"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_edit",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "LiveTextSplice": {
+            "additionalProperties": false,
+            "description": "A single UTF-16 code-unit splice into `Y.Text(\"text\")`.",
+            "properties": {
+              "from": {
+                "description": "Start offset in UTF-16 code units.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "insert": {
+                "description": "Replacement UTF-8 text (empty string for pure deletion).",
+                "type": "string"
+              },
+              "to": {
+                "description": "End offset in UTF-16 code units (`>= from`).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "insert"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_edit` input: apply UTF-16 splices to an open live session.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "flush": {
+            "default": false,
+            "description": "When true (blur, close, save), push coalesced edits immediately without waiting for the\n250 ms coalesce window.",
+            "type": "boolean"
+          },
+          "splices": {
+            "items": {
+              "$ref": "#/$defs/LiveTextSplice"
+            },
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id",
+          "splices"
+        ],
+        "title": "LiveEditInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_edit` answer.",
+        "properties": {
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flushed": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outbox_pending": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "doc_version",
+          "dirty",
+          "can_undo",
+          "can_redo",
+          "flushed",
+          "outbox_pending"
+        ],
+        "title": "LiveEditAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "apply UTF-16 text splices to an open live file and push coalesced Yjs updates",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-follow"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.live_follow",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_follow` input: subscribe to live text, cursor, and status events for one file.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveFollowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "stream",
+      "output": {
+        "$defs": {
+          "LivePeerVm": {
+            "additionalProperties": false,
+            "description": "Another person currently present in a live file (resolved from the domain's directory).",
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "anchor": {
+                "description": "Selection anchor in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "client_id": {
+                "type": "string"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "head": {
+                "description": "Selection head (caret) in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "actor_id",
+              "client_id",
+              "display_name",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "LiveRole": {
+            "description": "Caller's live-file role in this domain.",
+            "enum": [
+              "editor",
+              "reader",
+              "none"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "One event emitted by `files.live_follow`.",
+        "properties": {
+          "base_revision": {
+            "type": "string"
+          },
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`\"sync\"` (text/peers/status update), `\"closed\"` (live session ended), or `\"role_lost\"`.",
+            "type": "string"
+          },
+          "link_state": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_eligible_writer": {
+            "type": "boolean"
+          },
+          "outbox_pending": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/$defs/LivePeerVm"
+            },
+            "type": "array"
+          },
+          "refused_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "$ref": "#/$defs/LiveRole"
+          },
+          "text": {
+            "description": "Present when the live document's materialized text changed from remote/outside merges.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "entry_id",
+          "doc_version",
+          "base_revision",
+          "dirty",
+          "role",
+          "can_undo",
+          "can_redo",
+          "no_eligible_writer",
+          "link_state",
+          "outbox_pending",
+          "peers"
+        ],
+        "title": "LiveFollowEvent",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "follow remote edits, cursors, connection state and role changes of a live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": true
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-join"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_join",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "LiveUnsavedDraft": {
+            "additionalProperties": false,
+            "description": "Unsaved local text carried across the ordinary -> live hand-over (C6-REQ-14/15).",
+            "properties": {
+              "base_text": {
+                "description": "The disk text the person's draft started from.",
+                "type": "string"
+              },
+              "draft_text": {
+                "description": "The person's current unsaved text.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "base_text",
+              "draft_text"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_join` input: open or join live editing for one drive file.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "unsaved": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LiveUnsavedDraft"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional unsaved local draft to merge into the live doc without loss."
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveJoinInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "LiveJoinStatus": {
+            "description": "Outcome of attempting to join or open a file for live collaborative editing.",
+            "oneOf": [
+              {
+                "const": "live",
+                "description": "Active collaborative editing as an editor/reviewer/owner.",
+                "type": "string"
+              },
+              {
+                "const": "read_only",
+                "description": "Watching an open live file read-only (reader role).",
+                "type": "string"
+              },
+              {
+                "const": "too_large",
+                "description": "File exceeds `filesLiveMaxBytes` (512 KiB); ordinary editing stays available.",
+                "type": "string"
+              },
+              {
+                "const": "unsupported",
+                "description": "Server does not support live files (`operation.unknown`); offer nothing.",
+                "type": "string"
+              },
+              {
+                "const": "offline",
+                "description": "Device is offline and no local live row is available; ordinary editing stays available.",
+                "type": "string"
+              },
+              {
+                "const": "not_text",
+                "description": "File is not UTF-8 text.",
+                "type": "string"
+              },
+              {
+                "const": "too_many_open",
+                "description": "Domain hit `filesLiveMaxOpenPerDomain` (64).",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "Entry not found, not syncing, or not eligible.",
+                "type": "string"
+              }
+            ]
+          },
+          "LivePeerVm": {
+            "additionalProperties": false,
+            "description": "Another person currently present in a live file (resolved from the domain's directory).",
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "anchor": {
+                "description": "Selection anchor in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "client_id": {
+                "type": "string"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "head": {
+                "description": "Selection head (caret) in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "actor_id",
+              "client_id",
+              "display_name",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "LiveRole": {
+            "description": "Caller's live-file role in this domain.",
+            "enum": [
+              "editor",
+              "reader",
+              "none"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_join` answer.",
+        "properties": {
+          "base_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "link_state": {
+            "type": "string"
+          },
+          "live_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_eligible_writer": {
+            "type": "boolean"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/$defs/LivePeerVm"
+            },
+            "type": "array"
+          },
+          "role": {
+            "$ref": "#/$defs/LiveRole"
+          },
+          "status": {
+            "$ref": "#/$defs/LiveJoinStatus"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "role",
+          "dirty",
+          "can_undo",
+          "can_redo",
+          "no_eligible_writer",
+          "link_state",
+          "peers",
+          "doc_version"
+        ],
+        "title": "LiveJoinAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "open or join live collaborative editing on a UTF-8 text file in a domain",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-leave"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_leave",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_leave` input: leave live mode and hand text back to ordinary editing.",
+        "properties": {
+          "close_if_alone": {
+            "default": true,
+            "description": "When true and no other peers are present, attempt a final server `files.live_close`.",
+            "type": "boolean"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveLeaveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_leave` answer: preserves all uncheckpointed text for ordinary editing.",
+        "properties": {
+          "closed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved_text": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "saved_text",
+          "dirty",
+          "closed"
+        ],
+        "title": "LiveLeaveAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "leave live collaborative editing and return any uncheckpointed text for ordinary editing",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-presence"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_presence",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_presence` input: publish or clear this person's cursor/selection.",
+        "properties": {
+          "anchor": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "head": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LivePresenceInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_presence` answer.",
+        "properties": {
+          "published": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "published"
+        ],
+        "title": "LivePresenceAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "publish or clear this person's ephemeral cursor and selection on a live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-redo"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_redo",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` input.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveUndoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` answer.",
+        "properties": {
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "text",
+          "doc_version",
+          "dirty",
+          "can_undo",
+          "can_redo"
+        ],
+        "title": "LiveUndoAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "redo only this person's own undone edits in an open live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-undo"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_undo",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` input.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveUndoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` answer.",
+        "properties": {
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "text",
+          "doc_version",
+          "dirty",
+          "can_undo",
+          "can_redo"
+        ],
+        "title": "LiveUndoAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "undo only this person's own edits in an open live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
           "/path"
         ],
         "words": [

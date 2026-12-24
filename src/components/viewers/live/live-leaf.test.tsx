@@ -1,0 +1,400 @@
+/**
+ * `LeafViewer` live co-editing integration tests (story 6.6, C6-REQ-14, -15, CV/AD-12):
+ * - Automatic live join when server supports live files; shows peers & routes Save through
+ *   `files.live_checkpoint` (never `files.put`, no conflict copy).
+ * - Suppresses `CHANGED_ON_DISK` / "changed on disk" prompt while live; outside changes (e.g.
+ *   agent edits on disk) arrive cleanly via `files.live_follow`.
+ * - Hand-over in BOTH directions with unsaved text: ordinary -> live passes kept unsaved draft
+ *   into `files.live_join`; live -> ordinary preserves unsaved text on leave.
+ * - Unsupported server offers nothing at all.
+ * - Passage comments (1.4) and embedded conversation mode (1.5) continue working on live text.
+ */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CHANGED_ON_DISK, LeafViewer } from "@/components/graph-journey/leaf-viewer";
+import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import type { GraphRiverNodeVm, GraphRiverOutput, ViewNode } from "@/lib/core/gen/operations";
+import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import {
+  leafEntryId,
+  RIVER_DOMAIN,
+  RIVER_IDS,
+  riverFrame,
+  riverLeafText,
+  riverViewNode,
+} from "../../../../dev/river-fixture";
+
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  connectionKeep: vi.fn(async () => null),
+  connectionOrigin: vi.fn(async () => null),
+  filesReadonlyGet: vi.fn(),
+  filesReadonlyText: vi.fn(),
+  filesRename: vi.fn(),
+  settingsPublication: vi.fn(async () => null),
+  settingsPublish: vi.fn(async () => null),
+  journeyHoldClose: vi.fn(async () => {}),
+}));
+
+function year(): GraphRiverOutput {
+  return riverFrame({
+    target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
+    focus: RIVER_IDS.y2026,
+    layout: "journey",
+    budget: 9,
+    page: 0,
+    page_size: 5,
+  });
+}
+
+function rowNode(id: string): GraphRiverNodeVm {
+  const frame = year();
+  for (const stone of frame.stones) {
+    const row = stone.rows.find((r) => r.node.id === id);
+    if (row !== undefined) return row.node;
+  }
+  throw new Error(`no row ${id}`);
+}
+
+beforeEach(() => {
+  leafDraftsStore.setState({ drafts: {}, comments: {}, openLeaf: null });
+  vi.mocked(filesReadonlyGet).mockImplementation(async () => ({
+    name: "roadmap.md",
+    media_type: "text/markdown",
+    size_bytes: 128,
+    fetched: false,
+  }));
+  vi.mocked(filesReadonlyText).mockImplementation(async (_domain, entryId) => ({
+    text: riverLeafText(entryId) ?? "# Initial\n\nBody text.\n",
+    truncated: false,
+  }));
+});
+
+afterEach(() => {
+  cleanup();
+  resetCoreClientForTest();
+});
+
+describe("LeafViewer live co-editing integration", () => {
+  it("suppresses changed-on-disk prompt while live, receives outside change via live_follow, and saves via live_checkpoint", async () => {
+    const calls: Array<{ op: string; input: unknown }> = [];
+    let emitGraph: ((ev: { changed: string[]; more: boolean }) => void) | null = null;
+    let emitLive: ((ev: Record<string, unknown>) => void) | null = null;
+
+    const entryId = leafEntryId("f-2026-0");
+    const initialText = riverLeafText(entryId) ?? "# Initial\n";
+    let serverText = initialText;
+
+    const client = {
+      async call(op: string, input: unknown) {
+        calls.push({ op, input });
+        if (op === "graph.view_node") {
+          return riverViewNode(input as ViewNode);
+        }
+        if (op === "files.live_join") {
+          return {
+            status: "live",
+            role: "editor",
+            live_key: `${RIVER_DOMAIN.domain}/${entryId}`,
+            text: serverText,
+            base_revision: "1",
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [
+              {
+                actor_id: "person-marta",
+                client_id: "dev-marta",
+                display_name: "Marta Kowalska",
+                anchor: 0,
+                head: 5,
+              },
+            ],
+            doc_version: 1,
+            message: null,
+          };
+        }
+        if (op === "files.live_edit") {
+          return {
+            doc_version: 2,
+            dirty: true,
+            can_undo: true,
+            can_redo: false,
+            flushed: true,
+            outbox_pending: 0,
+            refused_code: null,
+            message: null,
+          };
+        }
+        if (op === "files.live_checkpoint") {
+          return {
+            checkpointed: true,
+            merged_outside: true,
+            base_revision: "2",
+            text: serverText,
+            doc_version: 3,
+            dirty: false,
+            no_eligible_writer: false,
+            message: null,
+          };
+        }
+        if (op === "files.live_leave") {
+          return {
+            text: serverText,
+            saved_text: serverText,
+            dirty: false,
+            base_revision: "2",
+            closed: true,
+            message: null,
+          };
+        }
+        if (op === "files.live_presence") {
+          return { ok: true };
+        }
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch(op: string, _input: unknown, handlers: { onEvent: (ev: unknown) => void }) {
+        if (op === "graph.watch") {
+          emitGraph = handlers.onEvent as typeof emitGraph;
+        } else if (op === "files.live_follow") {
+          emitLive = handlers.onEvent as typeof emitLive;
+        }
+        return { started: Promise.resolve(), stop() {} };
+      },
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    const onPutInChat = vi.fn(async () => true);
+    const frame = year();
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={frame.path}
+        embedded
+        onPutCommentsInChat={onPutInChat}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    // Wait for live peer chip from directory.
+    await waitFor(() => {
+      expect(screen.getByTestId("live-peer-chip").textContent).toBe("Marta Kowalska");
+    });
+
+    // Simulate an agent editing the file on disk while live: graph.watch fires AND
+    // filesReadonlyText would return different bytes. While live, NO "changed on disk" banner!
+    vi.mocked(filesReadonlyText).mockResolvedValueOnce({
+      text: `${initialText}\n[agent edit on disk]`,
+      truncated: false,
+    });
+    await act(async () => {
+      emitGraph?.({ changed: ["f-2026-0"], more: false });
+    });
+    expect(screen.queryByText(CHANGED_ON_DISK)).toBeNull();
+    expect(screen.queryByTestId("unsaved-both-texts")).toBeNull();
+
+    // Instead, the merged outside change arrives smoothly through `files.live_follow`!
+    serverText = `${initialText}\n[merged by server]`;
+    await act(async () => {
+      emitLive?.({
+        doc_version: 2,
+        text_changed: true,
+        text: serverText,
+        base_revision: "2",
+        dirty: true,
+        role: "editor",
+        can_undo: false,
+        can_redo: false,
+        no_eligible_writer: false,
+        link_state: "connected",
+        outbox_pending: 0,
+        peers: [
+          {
+            actor_id: "person-marta",
+            client_id: "dev-marta",
+            display_name: "Marta Kowalska",
+            anchor: 0,
+            head: 5,
+          },
+        ],
+        refused_code: null,
+        message: null,
+        closed: false,
+        role_lost: false,
+      });
+    });
+
+    // Save routes through `files.live_checkpoint` (NOT `files.put`!).
+    const saveBtn = screen.getByRole("button", { name: "Save" });
+    expect(saveBtn.hasAttribute("disabled")).toBe(false);
+    await act(async () => {
+      fireEvent.click(saveBtn);
+    });
+    await waitFor(() => {
+      expect(calls.some((c) => c.op === "files.live_checkpoint")).toBe(true);
+    });
+    expect(calls.some((c) => c.op === "files.put")).toBe(false);
+
+    // Passage comments panel (1.4) remains available while live & embedded beside conversation (1.5).
+    const commentsBtn = screen.getByRole("button", { name: /^Comments/ });
+    await act(async () => {
+      fireEvent.click(commentsBtn);
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/No comments yet|Comments/)).not.toBeNull();
+    });
+  });
+
+  it("hands over unsaved text in BOTH directions (ordinary -> live and live -> ordinary)", async () => {
+    const entryId = leafEntryId("f-2026-0");
+    const baseText = riverLeafText(entryId) ?? "# Base";
+    const keptUnsaved = `${baseText}\n[unsaved before live]`;
+
+    // Pre-populate kept unsaved draft before opening (ordinary -> live hand-over).
+    leafDraftsStore.getState().setDraft({
+      domain: RIVER_DOMAIN.domain,
+      entryId,
+      nodeId: "f-2026-0",
+      name: "roadmap.md",
+      draft: keptUnsaved,
+      baseText,
+    });
+
+    let capturedJoinInput: unknown = null;
+    let leaveCalled = false;
+    const mergedText = `${keptUnsaved}\n[peer edit]`;
+
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          capturedJoinInput = input;
+          return {
+            status: "live",
+            role: "editor",
+            live_key: `${RIVER_DOMAIN.domain}/${entryId}`,
+            text: mergedText,
+            base_revision: "1",
+            dirty: true,
+            can_undo: true,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [],
+            doc_version: 2,
+            message: null,
+          };
+        }
+        if (op === "files.live_edit") {
+          return {
+            doc_version: 2,
+            dirty: true,
+            can_undo: true,
+            can_redo: false,
+            flushed: true,
+            outbox_pending: 0,
+            refused_code: null,
+            message: null,
+          };
+        }
+        if (op === "files.live_leave") {
+          leaveCalled = true;
+          return {
+            text: mergedText,
+            saved_text: baseText,
+            dirty: true,
+            base_revision: "1",
+            closed: false,
+            message: null,
+          };
+        }
+        if (op === "files.live_presence") return { ok: true };
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    const frame = year();
+    const { unmount } = render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={frame.path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    // Ordinary -> live passed both `base_text` and `draft_text`!
+    await waitFor(() => {
+      expect(capturedJoinInput).not.toBeNull();
+    });
+    expect((capturedJoinInput as { unsaved: unknown }).unsaved).toEqual({
+      base_text: baseText,
+      draft_text: keptUnsaved,
+    });
+
+    // Unmount triggers live -> ordinary hand-over preserving dirty text in `leafDraftsStore`.
+    unmount();
+    await waitFor(() => {
+      expect(leaveCalled).toBe(true);
+      expect(leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, entryId)?.draft).toBe(
+        mergedText,
+      );
+    });
+  });
+
+  it("offers nothing at all when the server does not know live files yet", async () => {
+    const client = {
+      async call(op: string, input: unknown) {
+        if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+        if (op === "files.live_join") {
+          return {
+            status: "unsupported",
+            role: "none",
+            live_key: null,
+            text: null,
+            base_revision: null,
+            dirty: false,
+            can_undo: false,
+            can_redo: false,
+            no_eligible_writer: false,
+            link_state: "connected",
+            peers: [],
+            doc_version: 0,
+            message: null,
+          };
+        }
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+
+    const frame = year();
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={frame.path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save" })).not.toBeNull();
+    });
+    expect(screen.queryByTestId("live-status-bar")).toBeNull();
+    expect(screen.queryByTestId("live-status-banner")).toBeNull();
+  });
+});

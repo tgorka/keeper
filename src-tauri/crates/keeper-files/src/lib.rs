@@ -68,6 +68,8 @@ pub mod graph;
 mod keep;
 #[cfg(feature = "module")]
 pub mod live;
+#[cfg(feature = "module")]
+pub mod live_editor;
 mod live_tree;
 pub mod local;
 pub mod log;
