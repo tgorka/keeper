@@ -408,7 +408,9 @@ pub(crate) fn compose_graph(data_dir: &Path) -> Result<LocalDispatcher, String> 
         .unwrap_or_default();
     let (server, state) = server_and_state(data_dir);
     let (info, graph) = keeper_daemon::graph_parts(&server, state, sources);
-    let graph = graph.editing(keeper_daemon::domain_kinds(data_dir));
+    let graph = graph
+        .editing(keeper_daemon::domain_kinds(data_dir))
+        .taking_programs(keeper_daemon::takes_programs(data_dir));
     let modules: Vec<Arc<dyn Module>> = vec![Arc::new(graph)];
     Runtime::build(info, modules)
         .map(|(_, local)| local)
@@ -472,6 +474,10 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
     // CO/AD-3: the companion is followed while its switch is on, for the rest
     // of the run.
     tauri::async_runtime::spawn(Arc::clone(&core).follow_companion(watching.clone()));
+    // D-91: this device's figures, while its person shares them.
+    tauri::async_runtime::spawn(
+        Arc::clone(&core).share_figures(crate::daemon_shell::ports(), watching.clone()),
+    );
     crate::a2ui_store::open(data_dir.clone()).await;
     core.follow_switch(data_dir, lock, crate::daemon_shell::ports(), watching)
         .await;

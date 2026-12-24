@@ -1592,7 +1592,13 @@ fn follow_hq(
         Arc::clone(&ports),
         quit.clone(),
     ))];
-    tasks.push(follow_listed(inner, data_dir, ports, store, quit.clone()));
+    tasks.push(follow_listed(
+        inner,
+        data_dir,
+        Arc::clone(&ports),
+        store,
+        quit.clone(),
+    ));
     // With no `Hq` (a test's keeperd) the modules are bound to no domain,
     // as the embedded app binds them before its agents server starts.
     let Some(hq) = hq else {
@@ -1600,6 +1606,10 @@ fn follow_hq(
     };
     let nudged = Arc::clone(inner);
     hq.start(move || nudged.nudge());
+    // D-91: this device's figures, while its person shares them.
+    tasks.push(tokio::spawn(
+        Arc::clone(inner).share_figures(ports, quit.clone()),
+    ));
     let (mut bindings, mut quit) = (inner.registry_changes(), quit);
     let (dir, hq) = (data_dir.to_path_buf(), hq.hq());
     tasks.push(tokio::spawn(async move {

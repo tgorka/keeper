@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use super::{
     decimal, digest, graph,
     memory::{Approved, Memory},
-    rank, result, Encoder, Snapshot, Window, DENIED, MAX_DOCUMENT,
+    rank, result,
+    rules::{self, Places, Rule, Stand},
+    Encoder, Snapshot, Window, DENIED, MAX_DOCUMENT,
 };
 
 const READ_PAGE: usize = 32 * 1024;
@@ -81,6 +83,13 @@ impl Document {
         Ok(())
     }
 
+    fn stands(&self, places: &dyn Places) -> Stand {
+        Stand {
+            node: self.node.clone(),
+            folder: places.folder(&self.entry),
+        }
+    }
+
     fn citation(&self, ordinal: usize, byte_start: usize, byte_end: usize) -> Citation {
         Citation {
             entry_id: self.entry.clone(),
@@ -93,21 +102,32 @@ impl Document {
     }
 }
 
-pub(super) fn read(db: &Connection, snapshot: &Snapshot, args: &Value) -> Result<Value> {
+pub(super) fn read(
+    (db, places): (&Connection, &dyn Places),
+    snapshot: &Snapshot,
+    args: &Value,
+) -> Result<Value> {
     let doc = Document::load(db, args["entry_id"].as_str().context(DENIED)?)?;
     let start = args["byte_start"].as_u64().unwrap_or(0) as usize;
     ensure!(start == 0 || start < doc.text.len(), DENIED);
-    let mut end = (start + READ_PAGE).min(doc.text.len());
+    // The rules take their room from the page: what they leave out of the text
+    // is on the next one.
+    let rules = rules::above((db, places), &[doc.stands(places)])?
+        .map(|found| rules::within(found, READ_PAGE / 2))
+        .transpose()?;
+    let page = READ_PAGE - rules::cost(rules.as_deref().unwrap_or_default())?;
+    let mut end = (start + page).min(doc.text.len());
     while !doc.text.is_char_boundary(end) {
         end -= 1;
     }
     let excerpt = doc.text.get(start..end).context(DENIED)?;
     let mut citation = json!(doc.citation(0, start, end));
     citation["domain"] = json!(snapshot.domain);
-    result(
-        json!({"excerpt":excerpt,"citation":citation}),
-        end < doc.text.len(),
-    )
+    let mut row = json!({"excerpt":excerpt,"citation":citation});
+    if let Some(rules) = rules {
+        row["rules"] = json!(rules);
+    }
+    result(row, end < doc.text.len())
 }
 
 #[derive(Serialize)]
@@ -117,7 +137,11 @@ struct Item {
     title: String,
     reasons: Vec<&'static str>,
     excerpt: Option<String>,
+    #[serde(skip)]
+    stands: Stand,
 }
+
+const RULES_OMITTED: &str = "rules_budget";
 
 #[derive(Serialize)]
 pub(super) struct Packet<'a> {
@@ -131,6 +155,9 @@ pub(super) struct Packet<'a> {
     items: Vec<Item>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     memories: Vec<Memory>,
+    /// `None` where the server knows no rules, or none was looked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<Rule>>,
     exact: Option<Value>,
 }
 
@@ -146,6 +173,7 @@ impl<'a> Packet<'a> {
             omissions: Vec::new(),
             items: Vec::new(),
             memories: Vec::new(),
+            rules: None,
             exact: None,
         }
     }
@@ -159,7 +187,7 @@ impl<'a> Packet<'a> {
 
     fn item(
         &mut self,
-        db: &Connection,
+        (db, places): (&Connection, &dyn Places),
         entry: &str,
         ordinal: usize,
         reasons: Vec<&'static str>,
@@ -194,21 +222,68 @@ impl<'a> Packet<'a> {
         Ok(Item {
             citation,
             handle,
+            stands: doc.stands(places),
             title: doc.title,
             reasons,
             excerpt,
         })
     }
 
-    fn fit(&mut self, mut more: bool) -> Result<Value> {
+    /// The answer as it stands, when it is within the budget.
+    fn within(&self, more: bool) -> Result<Option<Value>> {
         // Both wire representations count, including string escaping and
         // the completion discriminator added by an MCP transport.
+        let mut answer = result(serde_json::to_value(self)?, more)?;
+        answer["resultType"] = json!("complete");
+        if serde_json::to_vec(&answer)?.len() > self.budget {
+            return Ok(None);
+        }
+        answer.as_object_mut().context(DENIED)?.remove("resultType");
+        Ok(Some(answer))
+    }
+
+    /// [`Packet::fit`], and then the rules of what the items give a text of. Their
+    /// names have to be there: an excerpt may give way to them, a source does not.
+    /// Their texts have the room that is left, the nearest place's first.
+    fn fit_with_rules(&mut self, at: (&Connection, &dyn Places), more: bool) -> Result<Value> {
+        let (answer, more) = self.fit(more)?;
+        let stands: Vec<_> = self.items.iter().map(|item| item.stands.clone()).collect();
+        let Some(mut rules) = rules::above(at, &stands)? else {
+            return Ok(answer);
+        };
+        let mut texts = rules::named(&mut rules);
+        if !rules.is_empty() {
+            self.omit(RULES_OMITTED);
+        }
+        self.rules = Some(rules);
+        let (mut answer, more) = self.fit(more)?;
+        let gone = texts.len() - self.rules().len();
+        let mut whole = gone == 0;
+        for (at, text) in texts.drain(gone..).enumerate().rev() {
+            self.rules()[at].text = text;
+            if let Some(fuller) = self.within(more)? {
+                answer = fuller;
+            } else {
+                self.rules()[at].text = None;
+                whole = false;
+            }
+        }
+        if whole {
+            self.omissions.retain(|omitted| *omitted != RULES_OMITTED);
+            self.complete = self.omissions.is_empty();
+            answer = self.within(more)?.context(DENIED)?;
+        }
+        Ok(answer)
+    }
+
+    fn rules(&mut self) -> &mut [Rule] {
+        self.rules.as_deref_mut().unwrap_or_default()
+    }
+
+    fn fit(&mut self, mut more: bool) -> Result<(Value, bool)> {
         loop {
-            let mut answer = result(serde_json::to_value(&self)?, more)?;
-            answer["resultType"] = json!("complete");
-            if serde_json::to_vec(&answer)?.len() <= self.budget {
-                answer.as_object_mut().context(DENIED)?.remove("resultType");
-                return Ok(answer);
+            if let Some(answer) = self.within(more)? {
+                return Ok((answer, more));
             }
             if let Some(exact) = &mut self.exact {
                 ensure!(exact["edge_ids"].get(0).is_some(), DENIED);
@@ -225,6 +300,8 @@ impl<'a> Packet<'a> {
                 self.omit("excerpt_budget");
             } else if self.memories.pop().is_some() {
                 self.omit("memory_budget");
+            } else if let Some(rules) = self.rules.as_mut().filter(|rules| !rules.is_empty()) {
+                rules.remove(0);
             } else {
                 self.items.pop().context(DENIED)?;
                 self.omit("source_budget");
@@ -235,7 +312,7 @@ impl<'a> Packet<'a> {
 }
 
 pub(super) fn discover(
-    db: &Connection,
+    at @ (db, _): (&Connection, &dyn Places),
     snapshot: &Snapshot,
     window: &mut Window,
     name: &str,
@@ -245,33 +322,32 @@ pub(super) fn discover(
     let mut packet = Packet::new(snapshot, window, args);
     let mut approved = Approved::load(db)?;
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-    let more = if let Some(predicate) = args.get("predicate") {
+    let detail = name == "context_assemble";
+    let answer = if let Some(predicate) = args.get("predicate") {
         approved.verify_sources(db)?;
         let (exact, more) = graph::exact(db, predicate, offset)?;
         packet.exact = Some(exact);
-        more
+        packet.fit(more)?.0
     } else {
         let limit = args["limit"].as_u64().unwrap_or(5) as usize;
         let query = args["query"].as_str().context(DENIED)?;
         let hits = rank::rank(db, query, encode, &mut packet, &mut approved)?;
-        packet.memories = approved.finish((name == "context_assemble").then_some(query))?;
+        packet.memories = approved.finish(detail.then_some(query))?;
         let more = hits.len() > offset + limit;
         if more {
             packet.omit("result_limit");
         }
         for hit in hits.into_iter().skip(offset).take(limit) {
-            let item = packet.item(
-                db,
-                &hit.entry,
-                hit.ordinal,
-                hit.reasons,
-                name == "context_assemble",
-            )?;
+            let item = packet.item(at, &hit.entry, hit.ordinal, hit.reasons, detail)?;
             packet.items.push(item);
         }
-        more
+        // A search tells where a text is and gives none of it.
+        if detail {
+            packet.fit_with_rules(at, more)?
+        } else {
+            packet.fit(more)?.0
+        }
     };
-    let answer = packet.fit(more)?;
     window.citations = packet
         .items
         .into_iter()
@@ -281,7 +357,7 @@ pub(super) fn discover(
 }
 
 pub(super) fn expand(
-    db: &Connection,
+    at @ (db, _): (&Connection, &dyn Places),
     snapshot: &Snapshot,
     window: &Window,
     name: &str,
@@ -289,16 +365,17 @@ pub(super) fn expand(
 ) -> Result<Value> {
     let handle = args["handle"].as_str().context(DENIED)?;
     let issued = window.citations.get(handle).context(DENIED)?;
-    if name == "context_expand" {
+    let detail = name == "context_expand";
+    if detail {
         Approved::load(db)?.verify_sources(db)?;
     }
     let mut packet = Packet::new(snapshot, window, args);
     let item = packet.item(
-        db,
+        at,
         &issued.entry_id,
         issued.ordinal,
         vec!["expanded"],
-        name == "context_expand",
+        detail,
     )?;
     ensure!(item.citation == *issued && item.handle == handle, DENIED);
     if name == "memory_propose" {
@@ -309,5 +386,5 @@ pub(super) fn expand(
         return Ok(args.clone());
     }
     packet.items.push(item);
-    packet.fit(false)
+    packet.fit_with_rules(at, false)
 }

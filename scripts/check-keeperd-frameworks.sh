@@ -35,6 +35,7 @@ ALLOWED=(
   "Security:security-framework-sys (rustls-platform-verifier <- reqwest <- keeper-core)"
   "Foundation:objc2-foundation (keeper-folder <- keeper-files <- keeper-core)"
   "CoreServices:fsevent-sys (notify <- keeper-folder)"
+  "IOKit:objc2-io-kit (sysinfo <- keeper-daemon, src/device_figures.rs)"
 )
 
 fail() { printf 'check-keeperd-frameworks: %s\n' "$*" >&2; exit 1; }

@@ -19,8 +19,9 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
-| Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, a removed one last; this one's name |
+| Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
 | Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
+| Logs | the module `logs` of your own drive, else a stone of its own | how many logs were sent, and how old the newest is | your devices, this one first: when it wrote its last line, and when each other one sent its log; each opens as its newest 500 lines; whether this device sends its own daily, and `Send log now` |
 | Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
@@ -58,6 +59,13 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   on the other's, its file stays in its folder, and what the file says of its own tags may still name the old topic. A page
   in several topics leaves the one you choose. The line above the map takes either act back with `Undo`, offline too. Where
   neither can be done, in a drive whose graph has a profile older than version 3 for one, it is off, with the reason.
+- **Rules for agents…** in a stone's menu, and `Rules` in the inspector, hold what you tell every agent that works in that
+  place or below it: one text of at most 8,000 characters, which you write, change or empty. The root has rules too, and
+  they hold everywhere in its drive; a stone of several drives asks whose are meant. Where the folder has an `AGENTS.md`,
+  one press copies its text into the field; the file stays, and nothing is a rule before you press Save. The line above
+  the map takes each of it back with `Undo`. What an agent wants to write there waits for you in Settings as a proposal.
+  Agents get the rules through the [context door](#a-places-rules), of your personal drive alone: in a drive of several
+  people they are kept and shown, and no agent follows them yet.
 - **Leave out of the search…** in a stone's menu says how its folder is searched: in full, by its words or by its name.
   It deletes nothing; what it means is in [search.md](search.md#what-is-left-out).
 - **What you make waits in the inbox.** In a drive with an `inbox`, a new note and files you add from the map go to
@@ -70,10 +78,16 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   is and never looks at the page. An address that stands there already is shown instead of a second one. One with a sign-in
   in it, one that is no `https`, and one that the graph of a drive cannot keep, as with `#/settings` at its end, is refused
   with the reason. `Undo` above the map takes a new one back; `Delete…` in its menu does later.
+- **Add an address to …** stands there instead where the drive takes the address of a place in a program too, as
+  `obsidian://open?vault=a`. Your drive's server says whether it does; elsewhere keeper says that the drive takes web
+  addresses alone. A space, a quotation mark, an apostrophe, `\` and `@` in such an address are written encoded, and the
+  dialog shows what keeper will keep. The program gets it like that. Addresses that run something, as `javascript:`, and
+  keeper's own are refused.
 - **What else stands outside keeper** opens from its node too. A repository with an `https` address opens its page in your
   browser. A path of this computer is shown in your file manager; keeper never opens the file itself, and says so when the
-  path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address goes to the program your computer has for it, and
-  keeper says when it has none. Before any but a web page keeper asks, with the whole address, its scheme and who wrote it.
+  path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address and that of a place in a program go to the program
+  your computer has for it, and keeper says when it has none. Before any but a web page keeper asks, with the whole address,
+  its scheme, who wrote it and, where your system tells, the name of the program.
   `Always on this computer` ends the question for that scheme on this device, for addresses you wrote yourself; one that
   somebody else, an agent or a program wrote is asked about every time. `Ask me again` brings the question back: it stands
   under the address right after you ticked `Always`, and later when you open one from the Inspector. Any other address has
@@ -102,13 +116,21 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   it leads to the node when that says the same, else to the stone that has what the flag says.
 - **What could not be read again says so**: how old it is, or that it is not known, and never that there is nothing. Of a
   drive out of reach, Jobs says when it last heard. Nothing of all this is kept, in no drive and on no server.
-- **What this device uses** is read while you look, for this window alone. Your other devices are listed as your agents
-  server knows them, and share no figures; where they are missing the stone says why. None of it is ever on the node of a
-  drive of several people ([D-86](decisions.md)).
+- **What this device uses** is read while you look, for this window alone, until you let it tell your other devices: a
+  switch on its stone, off at first, for this device alone. Then it tells them once a minute by way of your own drive. The
+  server passes that on and keeps nothing; your agents in that drive could hear it too. Your other devices are listed as
+  your agents server knows them, each with what it shares and how old that is, or with the reason why there is nothing. One
+  that fell silent is away, or its switch was turned off there: nobody tells which. None of it is ever on the node of a
+  drive of several people ([D-86](decisions.md), [D-91](decisions.md)).
 - **Tokens are what your agents' answers recorded** in the conversations of your own drive on this device. Beside the sums stands how
   many answers recorded none, the oldest month this device follows, and how many conversations of these days are not wholly
   here, as an archived one. T3 Code's tokens are not read, and there are no prices. In a drive of several people the
   folder `tokens` is a plain folder: what you used is not for the others (D-87).
+- **The logs of your devices are for you alone, in keeper's own window.** This device's is read from its file, another's
+  is fetched when you open it, as that device sent it. Your home folder stands in them as `~`, passwords and tokens in web
+  addresses and sign-in headers as `***`. No program, no agent and no other window reads one, and the drive the logs lie in is on no map, in no search and
+  not in Files. `graph.level` tells an agent at most that there are logs and how old they are. In a drive of several people
+  the folder `logs` is a plain folder ([D-94](decisions.md)).
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
 - **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
@@ -143,6 +165,20 @@ It is off while the file has unsaved text; in Files that text stays and is shown
 version stands first. The versions are on the server: without it keeper says so and the file stays open. The Files view and
 a note of a drive show the same list (D-81).
 
+**A version that matters has a name.** The tag at the end of its row gives it one, `sent` or `signed`: at most 60 characters,
+used once on a file, on at most 50 of its versions. The name stands beside the time, in the heads of what you read and compare, and
+`Only named` lists the versions that have one, however old. It stays through a rename and a move of the file, and a version with a name is never
+removed. `Take the name away` says first that this version may then be removed as any other old one, and does it at the second
+press. If another device changed the file on the map a moment before, keeper says so and shows the names that stand there now; press
+again, and none is lost. Only you, in keeper's own window, take a name away or put another in its place (D-90).
+
+**A file and its variants are one row.** A variant is what has to live on beside a file, one for each customer say. `Make a
+variant…` in a file's menu asks for its name and makes a file of its own beside the main one, with the same content. The
+map lists the main file alone, with `2 variants` on its row: press that to open one. The menu of a variant leads to its main
+file, and a variant of a variant belongs to the main file as well. A search finds each by its own name. If the main file is deleted,
+its variants are files of their own again; so is one that lies in another folder than its main file. In Files and on the
+disk every variant is the file it is. A drive whose graph has a profile older than version 3 has neither names nor variants (D-90).
+
 ## For whoever adds a feature to it
 
 A feature is **data**, never a component on the map. To add one:
@@ -169,8 +205,8 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, and Sync, Devices and Notifications a view and
-settings. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
+Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, Sync, Devices and Notifications a view and
+settings, and Logs these two and how one opens. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
 publishes, so the two never say different things. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
 in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
 settings is given, and in `opened` what a person opened, which only a fill of `node/open/v1` is given. To add a module:
@@ -204,10 +240,11 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
    Escape, and the map under it as it was, with the focus back on the row. Where the component needs Escape itself, it calls
    `preventDefault`. Bind it in `NODE_OPENERS` there, behind `pressedFill`, not in `nodes.tsx`, and name its file in `PRESSED_PLACES`:
    frame and fill come with the press, and until both are here the press can be taken back. Whatever has to be fetched says its size
-   first and waits for a press. `recordings-open.tsx` is one.
+   first and waits for a press. `recordings-open.tsx` is one, and `logs-open.tsx` a small one.
 
-**A module of the person's own drive alone**, as Tokens is and Logs will be. AD-2 gives such a node to no drive of several people, but
-somebody can make one, so the feed itself keeps to the person's own drives. `tokens-signal.ts` and `tokens.tsx` do it:
+**A module of the person's own drive alone**, as Devices, Tokens and Logs are. AD-2 gives such a node to no drive of several people, but
+somebody can make one, so the feed itself keeps to the person's own drives. `logs-signal.ts` and `logs.tsx` do it by who is in the drive
+(`ownDrivesSignal`, D-86); `tokens-signal.ts` and `tokens.tsx` by its kind alone:
 
 - Whose a drive is says `accounts.domains` (`kind` is `personal`), and its server `app.domains`. Ask of those drives only. Where the kinds
   cannot be read, the place says `Not known`, or what was read before with its age.
@@ -228,6 +265,33 @@ itself never asks for a module's fill. What stands for something outside keeper 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### A place's rules
+
+The rules of a place ([D-92](decisions.md)) are one `Guidance` node, scoped to it by one `guidance_scope` edge, its text in
+one content. That node is the place's **own** while it is scoped to nothing else. `keeper-graph/src/rules.rs` is the one
+place that knows this. To read them:
+
+| Who reads | How | What it gets |
+| --- | --- | --- |
+| the map, an export, any program | `graph.rules` with the place's node | `written`, the place's own, with its title and all its text; `others`, the titles of further rules that hold there; `file`, the `AGENTS.md` of its folder |
+| Rust beside the graph's rows | `ui::rules::read` over a `Graph` and an `Overlay` | the same |
+| an agent that is to follow them | the context door, `keeper-cli mcp --context` | `rules`, beside the node or the text it asked for |
+
+- `written` is absent where nobody wrote any and where they were taken away: the node is archived then and keeps its text and
+  its edge, so that the same node comes back. An export takes what `written` says and nothing of an archived node.
+- `graph.rules` answers one place and none above it. Whoever wants all that hold somewhere asks for each place on the way up.
+- `graph.set_rules` writes them whole, blank to take them away. Give `before`, what they said when you read them: rules that
+  somebody changed meanwhile are not written over then.
+- What `graph.rules` answers is data, like every answer of the socket. Only the context door hands rules on as instructions,
+  and only those the server sent it as rules.
+
+The door puts those of the root first and those of the nearest place last, by the longest way up, so a place always stands
+after the places it lies in; a rule that holds by two ways is there once. A page lies in the collections that hold it, in the
+folder of its file, and in the topics of its tags; a topic without rules leads on to what it lies in. The text of a rule is what an
+agent follows, its title is only a name. They come beside one node or a text: `context_focus` and the first page of a
+`context_map`, `context_read`, `context_expand` and `context_assemble`. They count to the bound of that answer: a rule that does
+not fit is named by its title without its text, and `context_focus` on its `place` gives all of it.
 
 ### What stands for something outside keeper
 
@@ -253,7 +317,9 @@ To add a kind, or to give one more than `Copy`:
    which holds that and the resolver to one answer. The question (`source-question.tsx`), who wrote the address, `Always on
    this computer` and the command `source_open` are the same for every kind. The page gives that command a node and never an
    address.
-3. If a person may add it, let `web_page` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is.
+3. If a person may add it, let `named` in `keeper-graph/src/source_edits.rs` take it, by the contract's grammar as it is. A
+   kind that an older keeper stops at waits for the drive's server to say that it takes it, as `program` does
+   ([D-93](decisions.md)).
 
 Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.
 
@@ -279,11 +345,11 @@ What a part may say:
   person, and a part is not told who asks. What is for keeper's own window alone, as this device's figures are, is no part: its
   stone says it. Nor are notifications one: which there are is worked out in the window, of what waits for its person among
   other things, and a member of the drive may not hear that ([D-82](decisions.md)). So on a node of `devices` or
-  `notifications`, `graph.level` answers as for any folder, and `activity` is the sum of sync, tokens and jobs.
+  `notifications`, `graph.level` answers as for any folder, and `activity` is the sum of sync, tokens, jobs and logs.
 - **What is one person's alone, in their own domain and in no other.** Such a part answers `stands_in` with whether the domain is theirs
-  (`Hq::is_own_domain`): where it is not, `activity` does not name it and a node of it is any folder. `keeper-core-adapter/src/tokens.rs`
-  is one, over a reading of keeper-core's, and Logs can copy it. The lines of a log are for keeper's own window alone, so they are in no
-  part.
+  (`Hq::shows_logs` by who is in it, D-86; `Hq::is_own_domain` by its kind alone): where it is not, `activity` does not name it and a node of it is any folder. `keeper-core-adapter/src/tokens.rs`
+  is one, over a reading of keeper-core's, and `logs.rs` beside it another. The lines of a log are for keeper's own window alone, so that part
+  says how many logs there are and how old, and nothing else.
 - **The same facts as its stone.** Where a stone and a part tell one reading, they count alike: a failure for a day, a job asked
   for here among those that wait, a drive out of reach by when it was last heard.
 - **No secret and no reference to one, no account, no path outside the drives, nothing of another domain.** Do not pass on

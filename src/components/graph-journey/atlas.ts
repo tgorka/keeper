@@ -202,6 +202,8 @@ export interface AtlasFrame extends GraphRiverOutput {
 export interface FinderHit {
   node: GraphRiverNodeVm;
   incoming: number;
+  /** How many files are a variant of it (D-90): they stand under it, not beside it. */
+  variants?: number;
   fileExtension?: string | null;
   collection: GraphRiverNodeVm | null;
   path: GraphRiverNodeVm[];
@@ -658,6 +660,17 @@ export class Atlas {
       return trunk !== undefined && trunk.root.id === place.id && trunk.folder !== null
         ? { drive: place.drive, id: trunk.folder.id }
         : place;
+    });
+  }
+
+  /**
+   * Where the rules of `id` are written, one place a drive: at the root the graph's own, which stands
+   * above all of it, also where the stone is the drive's folder.
+   */
+  rulesOf(id: string): Place[] {
+    return this.placesOf(id).map((place) => {
+      const trunk = this.trunks.get(driveKey(place.drive));
+      return trunk?.folder?.id === place.id ? { drive: place.drive, id: trunk.root.id } : place;
     });
   }
 
@@ -1440,6 +1453,7 @@ export class Atlas {
           ? { ...hit.node, id: this.looseId(drive, group.collection?.id ?? "", hit.node.id) }
           : this.adopt(drive, hit.node),
         incoming: hit.incoming,
+        variants: hit.variants,
         fileExtension: hit.file_extension,
         module: hit.module && { drive, node: hit.module },
         tagged: hit.tagged,

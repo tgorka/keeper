@@ -25,6 +25,11 @@ pub struct GraphFindHitVm {
     pub tagged: bool,
     /// How many active `okf:links_to` edges from active nodes end on it.
     pub incoming: u32,
+    /// How many files are a variant of it, as a row of `graph.river` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u32")]
+    #[ts(optional)]
+    pub variants: Option<u32>,
     // Lowercase extension of a live file in this replica, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

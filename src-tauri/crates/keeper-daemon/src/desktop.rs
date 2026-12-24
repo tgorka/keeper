@@ -344,6 +344,16 @@ fn graph_searching(
     )
 }
 
+/// Whether a domain takes the address of a place in a program, from the same
+/// view as [`domain_kinds`]: its server says so in `GET /databases` (D-93).
+#[must_use]
+pub fn takes_programs(data_dir: &Path) -> keeper_graph::module::TakesPrograms {
+    let data_dir = data_dir.to_path_buf();
+    Arc::new(move |server, domain| {
+        keeper_accounts::kept::takes_programs_now(&data_dir, server, domain)
+    })
+}
+
 /// Each domain's kind, from the view keeper-core keeps under `data_dir`: for
 /// the mark on a note its person writes in keeper's window, which is set only
 /// where it is theirs to set (D-59).
@@ -485,13 +495,21 @@ fn bind(
         let t3_is_on = move || crate::companion::companion_on(slot);
         keeper_core_adapter::tokens::part(Arc::clone(hq), server.clone(), t3_is_on)
     });
-    let activity = [Some(sync), tokens, Some(jobs.live())];
+    // That the person's devices sent logs into their own domain, and never a line of one (D-94).
+    let logs = hq.as_ref().map(|hq| {
+        let (reads, shell) = (Arc::clone(hq), Arc::clone(shell));
+        let sent =
+            move |domain: &str| reads.sent_logs(domain, || shell.open_files_here(&reads, domain));
+        keeper_core_adapter::logs::part(Arc::clone(hq), server.clone(), sent)
+    });
+    let activity = [Some(sync), tokens, Some(jobs.live()), logs];
     let live = keeper_graph_api::live::Live {
         activity: activity.into_iter().flatten().collect(),
         settings: keeper_settings::live::parts(&server, sources.clone(), Arc::new(organisation)),
     };
     let graph = graph
         .editing(domain_kinds(data_dir))
+        .taking_programs(takes_programs(data_dir))
         .tying(data_dir.to_path_buf())
         .telling(live);
     // Its ties are the graph module's changes (D-69).

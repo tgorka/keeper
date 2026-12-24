@@ -947,6 +947,166 @@ async fn no_program_marks_a_note() {
     );
 }
 
+/// D-76, D-90: no program on the socket takes the name of a version away or gives
+/// another in its place, through whichever door and operation, a change that writes
+/// the whole node among them; nothing is queued, sent or proposed. It may give a name
+/// beside the others. An approval and a reversal are no operations there at all.
+#[tokio::test(flavor = "current_thread")]
+async fn no_program_takes_the_name_of_a_version_away() {
+    use crate::module::NAMES_STAY;
+    use crate::river_tests::{id, node, target};
+    use crate::ui::version_edits::NAMES_UNSEEN;
+    const FILE: u32 = 933;
+    let locator = |entry: u32| {
+        json!({"kind": "internal", "management": "managed",
+               "locator": format!("files:tgdrive/{}", id(entry)),
+               "selector": null, "version": null, "format": null})
+    };
+    let sent = json!([{"revision": "3", "name": "sent"}]);
+    let held = json!({"keeper:versions": sent, "$locator": locator(934)});
+    // Ten writes a minute reach a handler from one listener: a few cases have one, so
+    // none is refused for having come too often.
+    let listener = || {
+        let w = crate::journey_tests::wire();
+        let known = json!({"$definition": {"defines": "keeper:versions", "of": "property",
+            "status": "active"}});
+        let entry = json!({"id": id(934), "domain": "tgdrive", "drive_key": "tgdrive/main",
+            "parent_id": id(935), "name": "offer.md", "name_fold": "offer.md",
+            "kind": "file", "content_id": null, "size": 1, "media_type": null, "mtime_ms": 1,
+            "mode": "normal", "revision": "5", "lifecycle": "live", "created_event_id": "e",
+            "updated_event_id": "e", "updated_seq": "1", "author_actor": "ana",
+            "author_client": "dev1"});
+        let row = |table: &str, values: Value| RowOp::Upsert {
+            table: table.to_owned(),
+            values: obj(values),
+            base_version: None,
+        };
+        let named = json!({"entry_id": id(934), "graph": "tgdrive", "node_id": id(FILE),
+            "node_kind": "Resource"});
+        w.replica
+            .mutate(vec![
+                node(FILE, "Resource", "Offer", held.clone()),
+                node(936, "Vocabulary", "keeper:versions", known),
+                row("files_entries", entry),
+                row("kg_file_refs", named),
+            ])
+            .unwrap();
+        w
+    };
+    // Why a call was refused: the rule on names, by the gate or by the handler, or
+    // that the door is shut to such a call at all.
+    let by_the_rule = |answer: &keeper_runtime_api::Reply| match answer {
+        Err(error) => {
+            [NAMES_STAY, NAMES_UNSEEN].contains(&error.detail.as_str())
+                || error.reason == "keeper:versions"
+        }
+        Ok(answer) => answer["ok"] == false && answer["sentence"] == NAMES_STAY,
+    };
+    let update = |n: u32, set: Value, remove: Value| {
+        let mut op = json!({"op": "update_node", "id": id(n), "expected_revision": "1"});
+        for (key, value) in [("set_properties", set), ("remove_properties", remove)] {
+            if value != json!({}) && value != json!([]) {
+                op[key] = value;
+            }
+        }
+        op
+    };
+    let moved = json!([{"revision": "4", "name": "sent"}]);
+    let renamed = json!([{"revision": "3", "name": "signed"}]);
+    let taking = [
+        update(FILE, json!({}), json!(["keeper:versions"])),
+        update(FILE, json!({"keeper:versions": []}), json!([])),
+        update(FILE, json!({"keeper:versions": moved}), json!([])),
+        update(
+            FILE,
+            json!({"keeper:versions": renamed, "okf:status": "x"}),
+            json!([]),
+        ),
+        update(FILE, json!({"$locator": locator(937)}), json!([])),
+        // One that is not on this device: nobody here can say what it holds.
+        update(938, json!({"keeper:versions": sent}), json!([])),
+    ];
+    let mut asked: Vec<(&str, Value)> = Vec::new();
+    for op in &taking {
+        asked.push(("graph.apply", json!({"ops": [op]})));
+        asked.push(("graph.enqueue", json!({"ops": [op]})));
+        asked.push(("graph.propose", json!({"change": {"ops": [op]}})));
+    }
+    for edit in [
+        json!({"kind": "name", "entry_id": id(934), "revision": "3"}),
+        json!({"kind": "name", "entry_id": id(934), "revision": "3", "name": "signed"}),
+    ] {
+        asked.push(("graph.edit_version", json!({"edit": edit})));
+    }
+    // The other edits have no word in it either, and say so in their own.
+    let mut others: Vec<(&str, Value)> = vec![(
+        "graph.edit_version",
+        json!({"edit": {"kind": "variant", "entry_id": id(934), "of": id(FILE)}}),
+    )];
+    for edit in [
+        json!({"kind": "remove_property", "node_id": id(FILE), "key": "keeper:versions"}),
+        json!({"kind": "set_property", "node_id": id(FILE), "key": "keeper:versions",
+               "value": {"kind": "text", "value": ""}}),
+    ] {
+        others.push(("graph.edit", json!({"edit": edit})));
+        others.push(("graph.propose", json!({"edit": edit})));
+    }
+    let cases: Vec<(bool, &(&str, Value))> = asked
+        .iter()
+        .map(|case| (true, case))
+        .chain(others.iter().map(|case| (false, case)))
+        .collect();
+    let mut ruled = 0;
+    for door in [Door::Cli, Door::Mcp, Door::Web] {
+        for some in cases.chunks(8) {
+            let w = listener();
+            for (n, (names, (operation, input))) in some.iter().enumerate() {
+                let mut input = input.clone();
+                input["target"] = target();
+                let answer = w
+                    .wire
+                    .call(door, &format!("c{n}"), operation, input.clone())
+                    .await;
+                assert!(refuses(&answer), "{door:?} {operation} {input}: {answer:?}");
+                let closed = matches!(&answer, Err(e) if e.reason == "no_proposal_form");
+                if *names && !closed {
+                    assert!(
+                        by_the_rule(&answer),
+                        "{door:?} {operation} {input}: {answer:?}"
+                    );
+                    ruled += 1;
+                }
+            }
+            let commands = w.recording.commands();
+            assert!(commands.is_empty(), "{door:?}: {commands:?}");
+            let queue = crate::ui::queue_file(w.dir.path(), "tgdrive");
+            if queue.exists() {
+                let pending = json!({"target": target()});
+                let pending = w.local.call("graph.pending", pending).await.unwrap();
+                assert_eq!(pending["entries"], json!([]), "{door:?}");
+            }
+        }
+        let w = listener();
+        for operation in ["graph.decide", "graph.reverse", "graph.discard"] {
+            let input = json!({"target": target(), "event_id": id(939)});
+            let answer = w.wire.call(door, operation, operation, input).await;
+            assert!(answer.is_err_and(|error| error.code == ErrorCode::NotFound));
+        }
+    }
+    // Every case at the command line's door but one, a queued change of a node nobody
+    // knows, which only a proposal may be; and each change as a proposal at the agents'
+    // and the browser's.
+    assert_eq!(ruled, 19 + 12 + 12);
+
+    // A name beside the one that stands, by the door that may write.
+    let w = listener();
+    let given = json!({"target": target(), "edit": {"kind": "name", "entry_id": id(934),
+        "revision": "4", "name": "signed"}});
+    let answer = w.wire.call(Door::Cli, "given", "graph.edit_version", given);
+    let answer = answer.await.unwrap();
+    assert_eq!(answer["kept"], true, "{answer}");
+}
+
 /// Refused, as an error or as an edit's own answer.
 fn refuses(answer: &keeper_runtime_api::Reply) -> bool {
     match answer {

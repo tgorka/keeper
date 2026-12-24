@@ -67,6 +67,9 @@ pub const GROUP_DOMAINS: &str = "wire.group_domains";
 /// `keeper.db` holds none to copy). What the person chose to keep and what was
 /// written stand beside it, in tables of their own (`crate::companion`).
 pub const COMPANION_ENABLED: &str = keeper_companion_api::ENABLED_KEY;
+/// Whether this device shares what it uses with the person's others (D-91): kept
+/// here as `companion.enabled` is, set by the same `wire.settings_set`.
+pub const SHARE_FIGURES: &str = "device.share_figures";
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// `meta`'s key that says [`AGENT_KEYS`] were copied (story E05 S2).
@@ -514,6 +517,14 @@ impl StateStore {
     #[must_use]
     pub fn companion_on(&self) -> bool {
         self.read(COMPANION_ENABLED)
+            .is_some_and(|value| value.trim() == "1")
+    }
+
+    /// Whether this device shares its figures (`device.share_figures` is `1`):
+    /// off when unset, unreadable or anything else (D-91).
+    #[must_use]
+    pub fn shares_figures(&self) -> bool {
+        self.read(SHARE_FIGURES)
             .is_some_and(|value| value.trim() == "1")
     }
 

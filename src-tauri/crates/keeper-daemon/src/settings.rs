@@ -229,6 +229,7 @@ fn settings(
         surfaces: policy.surfaces,
         web: store.web(),
         companion: store.companion_on(),
+        share_figures: store.shares_figures(),
         daemon_mode: store.daemon_mode(),
         host,
         panels_local: panels_local(store, host, view),
@@ -287,9 +288,12 @@ fn set(
     if let Some(web) = change.web {
         values.push(("wire.web", on_off(web)));
     }
-    if let Some(companion) = change.companion {
-        let value = if companion { "1" } else { "0" };
-        values.push((crate::state::COMPANION_ENABLED, value.to_owned()));
+    for (key, on) in [
+        (crate::state::COMPANION_ENABLED, change.companion),
+        (crate::state::SHARE_FIGURES, change.share_figures),
+    ] {
+        let value = on.map(|on| if on { "1" } else { "0" }.to_owned());
+        values.extend(value.map(|value| (key, value)));
     }
     if let Some(mode) = change.daemon_mode {
         values.push(("daemon.mode", mode.as_str().to_owned()));

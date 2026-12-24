@@ -50,6 +50,7 @@ import {
   Pencil,
   Pin as PinIcon,
   PinOff,
+  ScrollText,
   Search,
   Sparkles,
   Sun,
@@ -77,7 +78,7 @@ import {
   ShareSelection,
   type ViewPairing,
 } from "@/components/context-view/share-selection";
-import { coreClient } from "@/lib/core";
+import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
   GraphRiverBankVm,
@@ -90,7 +91,7 @@ import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
-import { oneWebAddress } from "@/lib/sources/address";
+import { oneAddress } from "@/lib/sources/program";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
@@ -179,11 +180,13 @@ import {
   openerOf,
   RELATION_NOTE,
   RIVER_MENU,
+  RULES_DIALOG,
   SEARCH_ANSWER,
   SOURCE_OPENER,
   TOPIC_DIALOG,
   TOPIC_ENTRIES,
   usePressed,
+  VARIANT_ENTRIES,
   WATER_INSPECTOR,
 } from "./pressed";
 import {
@@ -209,6 +212,7 @@ import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, useRiver } from "./use-river";
 import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from "./use-search";
+import type { VariantActs } from "./variant-entries";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
@@ -289,6 +293,7 @@ interface MapProps {
     stoneId: string,
     hit?: FinderHit,
   ): void;
+  onVariants(button: HTMLButtonElement, hit: FinderHit): void;
 }
 
 function syntheticChildStone(
@@ -437,6 +442,7 @@ function JourneyMap(
     onAllEntries,
     onStoneContextMenu,
     onRowContextMenu,
+    onVariants,
     ambience,
     finder,
     filterOpen,
@@ -1083,6 +1089,7 @@ function JourneyMap(
                 onRowContextMenu={(event, hit) =>
                   onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
                 }
+                onVariants={onVariants}
               />
             ) : (
               <Stone
@@ -1480,7 +1487,12 @@ export default function RiverView({
         : rows,
     );
   }, []);
-  const dialog = actionDialog?.kind === "leave-out" ? LEAVE_OUT : ACTION_DIALOG;
+  const dialog =
+    actionDialog?.kind === "leave-out"
+      ? LEAVE_OUT
+      : actionDialog?.kind === "rules"
+        ? RULES_DIALOG
+        : ACTION_DIALOG;
   const ActionDialog = usePressed(dialog, actionDialog !== null, {
     close: () => setActionDialog(null),
     refuse: (sentence) => setRefusal(sentence),
@@ -2949,6 +2961,15 @@ export default function RiverView({
         icon: <Copy className="size-3.5" />,
         onSelect: () => copyText(hitTitle(hit)),
       },
+      ...(placed === null || folder !== null || placed.node.source !== undefined
+        ? []
+        : [
+            {
+              kind: "later" as const,
+              id: "variants",
+              load: () => variantsOf(placed.node, placed.path),
+            },
+          ]),
     ];
     setContextMenu({ x, y, label: `${hitTitle(hit)} actions`, entries });
   };
@@ -3330,8 +3351,10 @@ export default function RiverView({
     inspector.current?.retry();
   };
   /** Follow a rename or a delete; whether the map travelled off a stone that is gone. */
-  const settleOutcome = (outcome: JourneyActionOutcome): boolean => {
-    if (outcome.kind === "created" || outcome.kind === "added" || outcome.proposed) return false;
+  const settleOutcome = (
+    outcome: Exclude<JourneyActionOutcome, { kind: "added" | "ruled" }>,
+  ): boolean => {
+    if (outcome.kind === "created" || outcome.proposed) return false;
     if (outcome.kind === "renamed") {
       setSelection((prev) =>
         prev !== null && prev.id === outcome.nodeId && prev.node != null
@@ -3374,9 +3397,9 @@ export default function RiverView({
       places: atlas === null ? [] : onMap(atlas.foldersOf(node.id)),
       ...(address === undefined ? {} : { address }),
     });
-  /** A page was added, which one press takes back; or its address stood there, and that node is shown. */
+  /** An address was added, which one press takes back; or its address stood there, and that node is shown. */
   const settleAdded = async ({ page, drive, title, parentTitle }: AddedOutcome) => {
-    const { nodeId, stood, sentence } = page;
+    const { nodeId, stood, program, sentence } = page;
     if (stood) {
       const asked = walk.press();
       const state =
@@ -3392,7 +3415,7 @@ export default function RiverView({
     setRefusal(null);
     setTopics({
       act: "done",
-      title: `New page “${title}” in ${parentTitle}`,
+      title: `New ${program ? "address" : "page"} “${title}” in ${parentTitle}`,
       lines: [sentence],
       undo:
         nodeId === null
@@ -3405,7 +3428,7 @@ export default function RiverView({
     });
   };
 
-  // One web address pasted on a stone is offered as a page of it.
+  // One address pasted on a stone is offered to it.
   const onPaste = useRef<(event: ClipboardEvent) => void>(() => {});
   onPaste.current = (event) => {
     const { target } = event;
@@ -3413,7 +3436,7 @@ export default function RiverView({
     if (modalOpen || isTyping(target) || !(target instanceof Element)) return;
     if (target !== document.body && viewRef.current?.contains(target) !== true) return;
     if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
-    const address = oneWebAddress(event.clipboardData?.getData("text/plain") ?? "");
+    const address = oneAddress(event.clipboardData?.getData("text/plain") ?? "");
     if (address === null) return;
     event.preventDefault();
     const on = target.closest<HTMLElement>("[data-stone]")?.dataset.stone;
@@ -3426,7 +3449,7 @@ export default function RiverView({
     return () => window.removeEventListener("paste", hear);
   }, []);
   const change = (
-    kind: "rename" | "delete" | "leave-out",
+    kind: "rename" | "delete" | "leave-out" | "rules",
     node: GraphRiverNodeVm,
     places?: readonly Place[],
   ) => {
@@ -3486,6 +3509,11 @@ export default function RiverView({
       id: `${id}add-page`,
       label: `Add a web page to ${node.title}…`,
       icon: <Globe className="size-3.5" />,
+      renamed: async () => {
+        const drives = atlas === null ? [] : onMap(atlas.foldersOf(node.id)).map((at) => at.drive);
+        const { oneTakesPrograms } = await import("@/lib/sources/takes");
+        return (await oneTakesPrograms(client, drives)) ? `Add an address to ${node.title}…` : null;
+      },
       onSelect: () => createIn("add-page", node),
     },
   ];
@@ -3507,15 +3535,33 @@ export default function RiverView({
     ];
   };
   /** What can be done there with topics, which its drives are asked: last, so that nothing moves. */
+  const topicsOf = async (
+    node: GraphRiverNodeVm,
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    await TOPIC_ENTRIES.load();
+    const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+    const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
+    return (await TOPIC_ENTRIES.get()?.(asking, places, node, ask)) ?? [];
+  };
   const topicEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
     kind: "later",
     id: "topics",
-    async load() {
-      await TOPIC_ENTRIES.load();
-      const places = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
-      const ask = (asked: TopicAsk) => setTopics({ ...asked, from: beforeMenu.current });
-      return (await TOPIC_ENTRIES.get()?.(client, places, node, ask)) ?? [];
-    },
+    load: () => topicsOf(node),
+  });
+  /** Opened for `only`, the drive the inspector shows, or for each drive that has the place. */
+  const writeRules = (node: GraphRiverNodeVm, only?: Place) => {
+    const at = atlas === null ? [] : onMap(atlas.rulesOf(node.id));
+    const here = only === undefined ? at : at.filter(({ drive }) => drive === only.drive);
+    change("rules", node, here);
+  };
+  /** What the person tells whoever works in a place, the root too (D-92). */
+  const rulesEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
+    kind: "item",
+    id: "rules",
+    label: "Rules for agents…",
+    icon: <ScrollText className="size-3.5" />,
+    onSelect: () => writeRules(node),
   });
   const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
     frame?.path[0]?.id === node.id
@@ -3605,11 +3651,60 @@ export default function RiverView({
       ...pinEntry(atlas?.isRoot(stone.node.id) === true ? null : pinOf(stone.node)),
       { kind: "separator", id: "sep-manage" },
       ...createEntries("", stone.node),
+      rulesEntry(stone.node),
       ...changeEntries("stone", stone.node),
       ...copyEntries(stone.node),
       topicEntry(stone.node),
     );
     setContextMenu({ x, y, label: `${stone.node.title} actions`, entries });
+  };
+
+  const pathOfRow = (stoneId: string) => (frame === null ? undefined : pathTo(frame, stoneId));
+  /** The variants of a file and what can be done with them (D-90), which its drives are asked. */
+  const variantsOf = async (
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+    only?: "there",
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    await VARIANT_ENTRIES.load();
+    if (atlas === null) return [];
+    const acts: VariantActs = {
+      open: (one, { drive }) => openViewer({ ...one, id: atlas.idOf(drive, one.id) }, path),
+      ...(shell === undefined
+        ? {}
+        : {
+            make: (places: readonly Place[]) => setActionDialog({ kind: "variant", node, places }),
+          }),
+    };
+    const places = onMap(atlas.placesOf(node.id));
+    return (await VARIANT_ENTRIES.get()?.variantEntries(asking, places, acts, only)) ?? [];
+  };
+  /** Of a file they come with what topics it can go to, both at once: nothing moves under the pointer. */
+  const laterEntry = (
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+  ): RiverMenuEntry => {
+    if (node.kind === "Collection" || node.source !== undefined) return topicEntry(node);
+    const load = async () => {
+      await VARIANT_ENTRIES.load().catch(logRiverFailure);
+      const asking = VARIANT_ENTRIES.get()?.askingOnce(client) ?? client;
+      const all = await Promise.allSettled([
+        variantsOf(node, path, undefined, asking),
+        topicsOf(node, asking),
+      ]);
+      return all.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
+    };
+    return { kind: "later", id: "file", load };
+  };
+  /** Which variants there are, under the number that says how many. */
+  const openVariants = async (button: HTMLButtonElement, hit: FinderHit) => {
+    const label = `Variants of ${hit.node.title}`;
+    if (contextMenu?.label === label) return openButtonMenu(button, label, []);
+    const asked = walk.press();
+    if (!(await came(VARIANT_ENTRIES, setRefusal))) return;
+    const entries = await variantsOf(hit.node, hit.path, "there");
+    if (asked === walk.ticket() && button.isConnected) openButtonMenu(button, label, entries);
   };
 
   const openRowContextMenu = (
@@ -3668,10 +3763,10 @@ export default function RiverView({
       },
       ...pinEntry(pinOf(node)),
       { kind: "separator", id: "sep-manage" },
-      ...(isCollection ? createEntries("row-", node) : []),
+      ...(isCollection ? [...createEntries("row-", node), rulesEntry(node)] : []),
       ...changeEntries("row", node),
       ...copyEntries(node),
-      topicEntry(node),
+      laterEntry(node, hit?.path ?? pathOfRow(stoneId)),
     );
     setContextMenu({ x, y, label: `${node.title} actions`, entries });
   };
@@ -4179,6 +4274,7 @@ export default function RiverView({
                   onOpenRow={openViewer}
                   onStoneContextMenu={openStoneContextMenu}
                   onRowContextMenu={openRowContextMenu}
+                  onVariants={(button, hit) => void openVariants(button, hit)}
                   onAllEntries={(stone) => activate(stone.node.id, "right")}
                   ambience={ambience}
                   finder={finder}
@@ -4267,6 +4363,10 @@ export default function RiverView({
                       places: inspectedAt === null ? [] : [inspectedAt],
                     })
                   }
+                  onRules={(node) =>
+                    inspectedAt !== null &&
+                    writeRules({ ...node, id: inspected ?? node.id }, inspectedAt)
+                  }
                   onRenameNode={(node) =>
                     inspectedAt !== null &&
                     change("rename", { ...node, id: inspected ?? node.id }, [inspectedAt])
@@ -4306,6 +4406,11 @@ export default function RiverView({
                 void settleAdded(outcome);
                 return;
               }
+              if (outcome.kind === "ruled") {
+                setRefusal(null);
+                setTopics(outcome.done);
+                return;
+              }
               const left = settleOutcome(outcome);
               if (!left) refresh();
             }}
@@ -4321,7 +4426,7 @@ export default function RiverView({
               node={openLeaf.node}
               path={openLeaf.path}
               onMutated={(outcome) => {
-                if (outcome.kind === "created" || outcome.kind === "added") return;
+                if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
                 const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
                 settleOutcome({ ...outcome, nodeId });
                 refresh();

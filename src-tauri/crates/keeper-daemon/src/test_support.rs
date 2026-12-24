@@ -158,7 +158,7 @@ pub async fn holding_linked(
     hq
 }
 
-async fn holding_opened(
+pub(crate) async fn holding_opened(
     at: (&str, &str),
     data_dir: &Path,
     domain: &str,
@@ -385,10 +385,15 @@ pub struct Discovers {
     writes: std::sync::Mutex<&'static str>,
     /// The person's actor, this device's client and the domain it opens.
     opens: [String; 3],
+    /// The kind of that domain, and the group's domains it opens beside it.
+    kind: std::sync::Mutex<&'static str>,
+    groups: Vec<String>,
     removed: std::sync::atomic::AtomicBool,
     left: std::sync::atomic::AtomicBool,
     /// The origin of the domain's object store, where it says one.
     store: std::sync::Mutex<Option<String>>,
+    /// What more its entry of the domain has.
+    more: std::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
     /// What a sign-in of [`SignedIn`]'s is answered: whether it is taken.
     takes: tokio::sync::watch::Sender<Option<bool>>,
 }
@@ -412,11 +417,32 @@ impl Discovers {
         Arc::new(Self {
             writes: std::sync::Mutex::new("open"),
             opens: [actor, client, domain].map(str::to_owned),
+            kind: std::sync::Mutex::new("personal"),
+            groups: Vec::new(),
             removed: std::sync::atomic::AtomicBool::new(false),
             left: std::sync::atomic::AtomicBool::new(false),
             store: std::sync::Mutex::default(),
+            more: std::sync::Mutex::default(),
             takes: tokio::sync::watch::Sender::new(None),
         })
+    }
+
+    /// [`Self::of`], and the domain of a group beside it.
+    #[must_use]
+    pub fn of_beside(domain: &str, group: &str) -> Arc<Self> {
+        let mut all = Self::of(domain);
+        if let Some(discovers) = Arc::get_mut(&mut all) {
+            discovers.groups.push(group.to_owned());
+        }
+        all
+    }
+
+    /// From the next discovery on, the domain is of this kind.
+    pub fn set_kind(&self, kind: &'static str) {
+        *self
+            .kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = kind;
     }
 
     /// Answers the sign-in that waits, and every later one: taken, the server
@@ -442,6 +468,14 @@ impl Discovers {
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(origin);
+    }
+
+    /// From the next discovery on, the domain's entry has `value` as its `key`.
+    pub fn say(&self, key: &str, value: serde_json::Value) {
+        self.more
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_owned(), value);
     }
 
     /// From the next discovery on, `files_writes` is `writes`.
@@ -479,13 +513,33 @@ mod discovers {
                 .clone();
             let left = self.left.load(std::sync::atomic::Ordering::SeqCst);
             let [actor_id, client_id, domain] = self.opens.clone();
-            let entry = serde_json::from_value(serde_json::json!({
-                "store": store,
-                "name": domain, "mount": format!("/{domain}"), "kind": "personal",
-                "display_name": domain, "files_writes": writes,
-                "delegated_keys": ["drive/card.toml"]
-            }))
-            .expect("an entry");
+            let more = self
+                .more
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let kind = *self
+                .kind
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = |domain: &String, kind: &str| {
+                serde_json::json!({
+                    "store": store,
+                    "name": domain, "mount": format!("/{domain}"), "kind": kind,
+                    "display_name": domain, "files_writes": writes,
+                    "delegated_keys": ["drive/card.toml"]
+                })
+            };
+            let mut own = entry(&domain, kind);
+            own.as_object_mut().expect("an entry").extend(more);
+            let mut entries = vec![own];
+            entries.extend(self.groups.iter().map(|group| entry(group, "group")));
+            let entries: Vec<_> = entries
+                .into_iter()
+                .map(|entry| serde_json::from_value(entry).expect("an entry"))
+                .collect();
+            let mut databases = vec![domain];
+            databases.extend(self.groups.iter().cloned());
             let removed = self.removed.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 if removed {
@@ -494,8 +548,8 @@ mod discovers {
                 Ok(Discovery {
                     actor_id,
                     client_id,
-                    databases: if left { Vec::new() } else { vec![domain] },
-                    entries: if left { Vec::new() } else { vec![entry] },
+                    databases: if left { Vec::new() } else { databases },
+                    entries: if left { Vec::new() } else { entries },
                 })
             })
         }

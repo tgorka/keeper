@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OpenFlags};
 use rustix::{fs::OFlags, process::geteuid};
 use serde::{Deserialize, Serialize};
 
-use super::{decimal, digest, Manifest, INVALID, PROFILE, VERSION};
+use super::{decimal, digest, Manifest, INVALID, PLAIN, PROFILE, RULED};
 
 const DAY_MS: u64 = 86_400_000;
 const ACTIVE: &str = "active.sqlite";
@@ -36,7 +36,7 @@ pub(super) struct Meta {
 impl Meta {
     pub fn new(client: &str, manifest: &Manifest) -> Self {
         Self {
-            version: VERSION.to_string(),
+            version: manifest.version.to_string(),
             client: client.into(),
             domain: manifest.domain.clone(),
             profile: manifest.profile.clone(),
@@ -45,9 +45,15 @@ impl Meta {
         }
     }
 
+    /// Whether it is of a replica of `version`.
+    pub fn is(&self, version: u8) -> bool {
+        self.version == version.to_string()
+    }
+
+    /// Whether what one holds is a base for the other. The files of either
+    /// version are the same, byte for byte.
     pub fn same_scope(&self, other: &Self) -> bool {
-        self.version == other.version
-            && self.client == other.client
+        self.client == other.client
             && self.domain == other.domain
             && self.profile == other.profile
             && self.epoch == other.epoch
@@ -93,7 +99,7 @@ impl Lease {
     fn validate(&self, client: &str) -> Result<()> {
         let t = now()?;
         ensure!(
-            self.meta.version == VERSION.to_string()
+            (self.meta.is(PLAIN) || self.meta.is(RULED))
                 && !client.trim().is_empty()
                 && self.meta.client == client
                 && !self.meta.domain.trim().is_empty()

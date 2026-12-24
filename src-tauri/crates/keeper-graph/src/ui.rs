@@ -34,7 +34,7 @@ use keeper_graph_api::{
     GraphNodeRefVm, GraphNodeVm, GraphPendingVm, GraphPropertyVm, GraphRiverPriority,
     GraphStoneMode, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
-    GraphValueInput, GraphValueKind,
+    GraphValueInput, GraphValueKind, GraphVersionEditVm,
 };
 use keeper_ports::{LinkState, Replica, ReplicaError, Unit};
 use keeper_runtime_api::Reply;
@@ -44,7 +44,7 @@ use crate::annotation::resource_node;
 use crate::protocol::change::{Change, ChangeOp, NodeFields};
 use crate::protocol::file_ref::{self, EntryKind, SUMMARY};
 use crate::protocol::generated::{read_node, revision_text, GENERATED_TITLE};
-use crate::protocol::okf::{Sender, PRIORITY, WRITTEN};
+use crate::protocol::okf::{Sender, PRIORITY, VERSIONS, WRITTEN};
 use crate::protocol::scope::GRAPH_VARIABLE;
 use crate::protocol::tag::normalise;
 use crate::protocol::value::{property_key, RESERVED_MEMBERS};
@@ -59,6 +59,8 @@ pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
 #[path = "notes.rs"]
 pub(crate) mod notes;
+#[path = "rules.rs"]
+pub(crate) mod rules;
 #[path = "source_edits.rs"]
 pub(crate) mod source_edits;
 #[path = "topic_edits.rs"]
@@ -66,6 +68,8 @@ mod topic_edits;
 pub use topic_edits::PLAIN_TAG;
 #[path = "ties.rs"]
 pub mod ties;
+#[path = "version_edits.rs"]
+pub(crate) mod version_edits;
 
 /// The most nodes the structure view draws; beyond it the view says so.
 pub const MAX_STRUCTURE_NODES: usize = 300;
@@ -292,6 +296,8 @@ pub struct Graph<'a> {
     person: Option<Sender>,
     /// What the drive holds of the item an edit files or takes back.
     item: Option<entry_edits::Item>,
+    /// Whether the domain takes the address of a place in a program (D-93).
+    programs: bool,
 }
 
 /// Why a read could not be made.
@@ -326,6 +332,7 @@ impl<'a> Graph<'a> {
             freeing: false,
             person: None,
             item: None,
+            programs: false,
         }
     }
 
@@ -341,6 +348,14 @@ impl<'a> Graph<'a> {
     #[must_use]
     pub fn by(mut self, person: Option<Sender>) -> Self {
         self.person = person;
+        self
+    }
+
+    /// With `programs`, a new node may have the address of a place in a
+    /// program: the domain's server says that it takes one (D-93).
+    #[must_use]
+    pub fn taking_programs(mut self, programs: bool) -> Self {
+        self.programs = programs;
         self
     }
 
@@ -554,7 +569,19 @@ impl<'a> Graph<'a> {
             matches!(self.node(id), Ok(Some(n)) if at_least(&n.lifecycle_revision, revision))
         }) && moves.edges.iter().all(|(id, revision)| {
             matches!(self.edge(id), Ok(Some(e)) if at_least(&e.revision, revision))
+        }) && moves.contents.iter().all(|(id, revision)| {
+            matches!(self.content_revision(id), Ok(Some(at)) if at_least(&at, revision))
         })
+    }
+
+    /// The revision of content `id`.
+    fn content_revision(&self, id: &str) -> Result<Option<String>, ReadError> {
+        let sql = "SELECT revision FROM kg_contents WHERE graph = ?1 AND id = ?2";
+        let rows = self.query(sql, &[json!(self.domain), json!(id)])?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.get("revision"))
+            .and_then(revision_text))
     }
 
     /// The node standing for entry `entry_id`, if any.
@@ -583,6 +610,8 @@ pub struct Moves {
     pub lifecycles: BTreeMap<String, String>,
     /// Each edge it moves or creates, with the revision it leaves.
     pub edges: BTreeMap<String, String>,
+    /// Each content it writes, with the revision it leaves.
+    pub contents: BTreeMap<String, String>,
     /// The nodes whose lifecycle revision it names (an edge's ends).
     pub ends: BTreeSet<String>,
     /// Every node it names.
@@ -597,6 +626,10 @@ impl Moves {
         later.nodes.keys().any(|id| self.nodes.contains_key(id))
             || later.ends.iter().any(|id| self.lifecycles.contains_key(id))
             || later.edges.keys().any(|id| self.edges.contains_key(id))
+            || later
+                .contents
+                .keys()
+                .any(|id| self.contents.contains_key(id))
     }
 }
 
@@ -707,8 +740,21 @@ pub fn moves(
                     moves.named.insert(node_id.clone());
                 }
             },
-            ChangeOp::CreateContent { owner_node_id, .. }
-            | ChangeOp::UpdateContent { owner_node_id, .. } => {
+            ChangeOp::CreateContent {
+                id, owner_node_id, ..
+            } => {
+                moves.contents.insert(id.clone(), "1".to_owned());
+                moves.named.insert(owner_node_id.clone());
+            }
+            ChangeOp::UpdateContent {
+                id,
+                owner_node_id,
+                expected_revision,
+                ..
+            } => {
+                if let Some(after) = plus(expected_revision, 1) {
+                    moves.contents.insert(id.clone(), after);
+                }
                 moves.named.insert(owner_node_id.clone());
             }
             ChangeOp::MergeNodes {
@@ -1394,6 +1440,8 @@ pub(crate) fn kept_key(key: &str) -> Option<&'static str> {
         Some("Set by the domain's profile tool.")
     } else if generated_key(key) {
         Some("Written with a model's description of this node; it changes with it.")
+    } else if key == VERSIONS {
+        Some(version_edits::NAMES_ELSEWHERE)
     } else {
         None
     }
@@ -1456,7 +1504,13 @@ pub fn node_answer(
         queue_sentence: overlay.unreadable.clone(),
     };
     match node_vm(graph, overlay, id, files) {
-        Ok(Some(node)) => answer.node = Some(node),
+        Ok(Some(mut node)) => {
+            for property in &mut node.properties {
+                let names = version_edits::shown_of(&property.key, &property.display);
+                property.display = names.unwrap_or_else(|| std::mem::take(&mut property.display));
+            }
+            answer.node = Some(node);
+        }
         Ok(None) => answer.sentence = Some(NO_NODE.to_owned()),
         Err(error) => answer.sentence = Some(error.sentence()),
     }
@@ -2563,14 +2617,14 @@ pub fn plan(
                         if !held {
                             return Err(source_edits::NO_PLACE.to_owned());
                         }
-                        let page = source_edits::web_page(address)?;
+                        let named = source_edits::named(address, graph.programs)?;
                         if source_edits::standing(graph, overlay, node_id, address)
                             .map_err(|e| e.sentence())?
                             .is_some()
                         {
                             return Err(source_edits::STANDS.to_owned());
                         }
-                        properties.insert(crate::protocol::locator::MEMBER.to_owned(), page);
+                        properties.insert(crate::protocol::locator::MEMBER.to_owned(), named);
                     }
                     let title = title.trim();
                     if title.is_empty() {
@@ -2732,10 +2786,12 @@ pub fn plan(
             if now.node.pending && !archive {
                 return Err("This node is not on the server yet: wait for it to sync.".to_owned());
             }
+            // One an edit still waiting archives is brought back with that edit.
+            let active = now.node.lifecycle == "active" && !overlay.archiving(node_id);
             if now.node.merged_into.is_some() {
                 return Err("This node was merged into another.".to_owned());
             }
-            if archive != (now.node.lifecycle == "active") {
+            if archive != active {
                 return Err(if archive {
                     "This node is already archived.".to_owned()
                 } else {
@@ -2803,6 +2859,7 @@ pub fn plan(
                 target: target.as_deref(),
                 written: *begun == Some(true),
                 said: said.as_ref(),
+                variant_of: None,
             };
             let added = entry_edits::add(graph, overlay, &asked, mint)?;
             created_node = added.node;
@@ -2921,6 +2978,16 @@ pub fn plan(
         GraphEditVm::MoveTopic { node_id, from, to } => {
             topic_edits::move_page(graph, overlay, node_id, from, to)?
         }
+        GraphEditVm::SetRules {
+            node_id,
+            rules,
+            before,
+        } => {
+            let (made, ops, summary) =
+                rules::set(graph, overlay, node_id, rules, before.as_deref(), mint)?;
+            created_node = made;
+            (ops, summary)
+        }
     };
     let made = (created_node, written);
     let files = matches!(
@@ -2954,6 +3021,48 @@ pub fn plan_tie(
     planned(graph, overlay, ops, summary, made, false)
 }
 
+/// The change `edit` is (D-90), as [`plan`] says an edit's: a name given, changed or
+/// taken away, or a new file tied to its main file.
+pub fn plan_version(
+    graph: &Graph<'_>,
+    overlay: &Overlay,
+    edit: &GraphVersionEditVm,
+    mint: &mut dyn FnMut() -> String,
+) -> Result<Planned, String> {
+    if let Some(sentence) = &overlay.unreadable {
+        return Err(sentence.clone());
+    }
+    let mut note = None;
+    let (created_node, ops, summary) = match edit {
+        GraphVersionEditVm::Name {
+            entry_id,
+            revision,
+            name,
+        } => {
+            note = name.is_none().then(|| version_edits::UNNAMED.to_owned());
+            let at = (entry_id.as_str(), revision.as_str());
+            version_edits::name(graph, overlay, at, name.as_deref(), mint)?
+        }
+        GraphVersionEditVm::Variant { entry_id, of } => {
+            let asked = entry_edits::Adding {
+                entry: entry_id,
+                text: None,
+                target: None,
+                written: false,
+                said: None,
+                variant_of: Some(of),
+            };
+            let added = entry_edits::add(graph, overlay, &asked, mint)?;
+            (added.node, added.ops, added.summary)
+        }
+    };
+    let made = (created_node, Vec::new());
+    Ok(Planned {
+        note,
+        ..planned(graph, overlay, ops, summary, made, true)?
+    })
+}
+
 /// The change that ties a result handed in (D-80), as [`plan`] says an edit's;
 /// [`UNCHANGED`] when nothing is left of it.
 pub fn plan_hand_in(
@@ -2973,7 +3082,7 @@ pub fn plan_hand_in(
 /// `ops` as one change over the waiting edits it joins; `summary` words it,
 /// `created_node` is the node it makes, when it makes one, and `written` what the
 /// file of that one holds, when it is marked. Of one that `files` an item, or
-/// takes that back, or sets the fields of a note, what the node says already is
+/// takes that back, sets the fields of a note or names a version, what the node says already is
 /// left out once it is joined: an undo of a filing never sent sets back what was
 /// never changed, and so does a title typed back.
 fn planned(
@@ -3462,6 +3571,32 @@ fn fold(mut ops: Vec<ChangeOp>, later: Vec<ChangeOp>) -> Result<Vec<ChangeOp>, S
                     None => ops.push(op),
                 }
             }
+            // A text written twice is written once, over what the first one had.
+            ChangeOp::UpdateContent {
+                id,
+                owner_node_id,
+                expected_revision,
+                body,
+            } => {
+                let same = ops.iter_mut().find_map(|o| match o {
+                    ChangeOp::CreateContent { id: c, body, .. }
+                    | ChangeOp::UpdateContent { id: c, body, .. }
+                        if *c == id =>
+                    {
+                        Some(body)
+                    }
+                    _ => None,
+                });
+                match same {
+                    Some(was) => *was = body,
+                    None => ops.push(ChangeOp::UpdateContent {
+                        id,
+                        owner_node_id,
+                        expected_revision,
+                        body,
+                    }),
+                }
+            }
             other => ops.push(other),
         }
     }
@@ -3710,6 +3845,10 @@ pub fn describe(graph: &Graph<'_>, change: &Change) -> String {
                 "Remove the tag {}",
                 quoted(change.canonical_tag(i).unwrap_or(tag))
             ),
+            ChangeOp::CreateContent { owner_node_id, .. }
+            | ChangeOp::UpdateContent { owner_node_id, .. } => {
+                format!("Write the text of {}", title(owner_node_id))
+            }
             _ => "Change the graph".to_owned(),
         })
         .filter(|w| !w.is_empty())

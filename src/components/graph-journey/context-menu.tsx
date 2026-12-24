@@ -14,6 +14,8 @@ export type RiverMenuEntry =
       disabled?: boolean;
       /** Why it is off, said under it: it can still be reached, to be read. */
       why?: string;
+      /** What it is called once that was asked; `null` leaves the label. */
+      renamed?(): Promise<string | null>;
       /** A choice that is on or off, and which it is. */
       checked?: boolean;
       onSelect(): void;

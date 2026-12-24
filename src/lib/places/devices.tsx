@@ -1,16 +1,18 @@
 /**
- * The person's devices on the river map (graph-modules E05 S1 and S2): this one first, with what it and
- * keeper use of it, then the others by name. They stand on the nodes of the module `devices` in the
- * person's own drive alone, never in one of several people (D-86). A figure that could not be read says so;
- * it is never a zero. The figures are read for this window alone: no other device, no drive and no agent
- * hears them (D-82).
+ * The person's devices on the river map (graph-modules E05 S1 to S3): this one first, with what it and
+ * keeper use of it, then the others by name, each with the figures it shares now. They stand on the nodes
+ * of the module `devices` in the person's own drive alone, never in one of several people (D-86). A figure
+ * that could not be read says so; it is never a zero. The figures here are read for this window alone
+ * (D-82). They leave this device only while the person shares them, and never by way of this stone (D-91).
  */
 import { useEffect, useMemo } from "react";
 import type { Live, PlaceRow, PlaceVm } from "@/components/graph-journey/places/contract";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { formatFileSize } from "@/lib/file-size";
 import type { DeviceFactsVm } from "@/lib/ipc/gen/DeviceFactsVm";
+import type { DeviceFiguresVm } from "@/lib/ipc/gen/DeviceFiguresVm";
 import type { HqDeviceVm } from "@/lib/ipc/gen/HqDeviceVm";
+import type { HqSharing } from "@/lib/ipc/gen/HqSharing";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { ago } from "./ago";
 import { type MyDevices, myDevicesSignal, useOwnNodes } from "./devices-signal";
@@ -44,38 +46,54 @@ const usedWords = (used: number, total: number | null): string =>
 const percent = (value: number): string =>
   value > 0 && value < 1 ? "under 1%" : `${Math.round(value)}%`;
 
-/** The app and its background service together; `null` when neither could be found. */
-function keeperWords(processes: DeviceFactsVm["keeper"]): string | null {
-  if (processes.length === 0) return null;
-  const cpu = processes.reduce((sum, one) => sum + one.cpuPercent, 0);
-  const memory = processes.reduce((sum, one) => sum + one.memoryBytes, 0);
-  return `${percent(cpu)} of the processor, ${memoryWords(memory)} of memory`;
+/** What a device uses, this one's or another's. Of keeper it is all its programs together. */
+type Figures = Omit<DeviceFiguresVm, "atMs">;
+
+const NO_FIGURES: Figures = {
+  cpuPercent: null,
+  memoryUsedBytes: null,
+  memoryTotalBytes: null,
+  diskFreeBytes: null,
+  diskTotalBytes: null,
+  keeperCpuPercent: null,
+  keeperMemoryBytes: null,
+};
+
+/** The app and its background service together; not known when neither could be found. */
+function figuresOf({ keeper, ...device }: DeviceFactsVm): Figures {
+  const sum = (of: (one: DeviceFactsVm["keeper"][number]) => number) =>
+    keeper.length === 0 ? null : keeper.reduce((total, one) => total + of(one), 0);
+  return {
+    ...device,
+    keeperCpuPercent: sum(({ cpuPercent }) => cpuPercent),
+    keeperMemoryBytes: sum(({ memoryBytes }) => memoryBytes),
+  };
 }
 
-/** What this device uses, under its row. */
-function figureRows({ facts, failed }: DeviceRead): PlaceRow[] {
-  const none = facts === null && !failed ? READING : NOT_KNOWN;
-  const {
-    cpuPercent = null,
-    memoryUsedBytes: used = null,
-    memoryTotalBytes: total = null,
-  } = facts ?? {};
-  const { diskFreeBytes: free = null, diskTotalBytes: disk = null } = facts ?? {};
+const keeperWords = (cpu: number | null, memory: number | null): string | null =>
+  cpu === null || memory === null
+    ? null
+    : `${percent(cpu)} of the processor, ${memoryWords(memory)} of memory`;
+
+/** What a device uses, under its row; `none` stands for a figure that is not there. */
+function figureRows(device: string, figures: Figures, none = NOT_KNOWN): PlaceRow[] {
+  const { cpuPercent, memoryUsedBytes: used, memoryTotalBytes: total } = figures;
+  const { diskFreeBytes: free, diskTotalBytes: disk } = figures;
   const rows: PlaceRow[] = [
     {
-      id: "device:cpu",
+      id: `${device}:cpu`,
       title: "Processor",
       detail: cpuPercent === null ? none : `${percent(cpuPercent)} in use`,
       icon: "pulse",
     },
     {
-      id: "device:memory",
+      id: `${device}:memory`,
       title: "Memory",
       detail: used === null ? none : `${usedWords(used, total)} in use`,
       icon: "memory",
     },
     {
-      id: "device:disk",
+      id: `${device}:disk`,
       title: "Disk",
       detail:
         free === null
@@ -84,14 +102,21 @@ function figureRows({ facts, failed }: DeviceRead): PlaceRow[] {
       icon: "disk",
     },
     {
-      id: "device:keeper",
+      id: `${device}:keeper`,
       title: "keeper",
-      detail: keeperWords(facts?.keeper ?? []) ?? none,
+      detail: keeperWords(figures.keeperCpuPercent, figures.keeperMemoryBytes) ?? none,
       icon: "computer",
     },
   ];
   return rows.map((row) => ({ ...row, inset: true }));
 }
+
+const ownRows = ({ facts, failed }: DeviceRead): PlaceRow[] =>
+  figureRows(
+    "device",
+    facts === null ? NO_FIGURES : figuresOf(facts),
+    facts === null && !failed ? READING : NOT_KNOWN,
+  );
 
 const THIS = "This device";
 
@@ -100,7 +125,11 @@ function thisRow(mine: MyDevices | null): PlaceRow {
   const own = mine?.devices.find(({ thisDevice }) => thisDevice);
   const name = own?.name ?? mine?.here ?? null;
   const removed = mine?.phase === "removed" || own?.revoked === true;
-  const said = [name === null ? null : THIS, removed ? "Removed" : null].filter(Boolean);
+  const said = [
+    name === null ? null : THIS,
+    removed ? "Removed" : null,
+    !removed && own?.sharing === "shares" ? "shares its figures" : null,
+  ].filter(Boolean);
   return {
     id: "device:this",
     title: name ?? THIS,
@@ -109,13 +138,22 @@ function thisRow(mine: MyDevices | null): PlaceRow {
   };
 }
 
-/** Another device. What it shares would stand under it as this one's figures do: today none shares any. */
-const otherRow = ({ clientId, name, revoked }: HqDeviceVm): PlaceRow => ({
-  id: `device:of:${clientId}`,
-  title: name,
-  detail: revoked ? "Removed" : "Shares no figures",
-  icon: "computer",
-});
+/** Why no figure stands under another device (E05-REQ-10). It is told by nobody whether one that fell silent is off. */
+const SILENT: Record<HqSharing, string> = {
+  unknown: "Its figures are not known now",
+  nothing: "Shares no figures",
+  away: "Away, or no longer sharing",
+  shares: "Shares figures only a newer keeper reads",
+};
+
+/** Another device, and under it what it shares now, with how old that is. */
+function otherRows({ clientId, name, revoked, sharing, figures }: HqDeviceVm): PlaceRow[] {
+  const id = `device:of:${clientId}`;
+  const row: PlaceRow = { id, title: name, icon: "computer" };
+  if (revoked) return [{ ...row, detail: "Removed" }];
+  if (figures === null) return [{ ...row, detail: SILENT[sharing] }];
+  return [{ ...row, detail: "Shares its figures", atMs: figures.atMs }, ...figureRows(id, figures)];
+}
 
 const others = (mine: MyDevices | null): HqDeviceVm[] =>
   (mine?.devices ?? []).filter(({ thisDevice }) => !thisDevice);
@@ -171,6 +209,18 @@ function figureWords({ facts, failed, nowMs }: DeviceRead): string {
   return age > OLD_MS ? `${figure}, ${ago(age)}` : figure;
 }
 
+/** Who gets to see what this device uses, now. */
+const leadWords = (device: DeviceRead | null, mine: MyDevices | null): string => {
+  if (device === null) return "Your devices.";
+  const shared = mine?.devices.some(
+    ({ thisDevice, sharing }) => thisDevice && sharing === "shares",
+  );
+  const who = shared
+    ? "It tells your other devices, by way of your own drive."
+    : "Only you see it, here.";
+  return `Your devices, and what this one uses now. ${who}`;
+};
+
 export interface DevicesState {
   /** `null` where keeper cannot ask: a phone does not say what it uses. */
   device: DeviceRead | null;
@@ -199,15 +249,12 @@ export function devicesVm({
       icon: "computer",
     },
     face: settings?.face ?? {
-      lead:
-        device === null
-          ? "Your devices."
-          : "Your devices, and what this one uses now. Only you see it, here.",
+      lead: leadWords(device, mine.value),
       acts: settings === null ? [] : [settings.act],
       rows: [
         thisRow(mine.value),
-        ...(device === null ? [] : figureRows(device)),
-        ...more.map(otherRow),
+        ...(device === null ? [] : ownRows(device)),
+        ...more.flatMap(otherRows),
       ],
       empty: "",
       links: [],

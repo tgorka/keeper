@@ -73,6 +73,9 @@ pub struct DomainAnswer {
     pub files_writes: Option<FilesWrites>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_root: Option<String>,
+    /// Whether its graph takes the address of a place in a program; absent for no.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub program_locators: bool,
     /// `null` until the domain's directory is on this device.
     pub members: Option<Vec<DomainMemberAnswer>>,
 }

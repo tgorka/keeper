@@ -29,8 +29,9 @@
 //!   history (story 116.6): a proposal's bytes go up through the upload
 //!   grant before `files.propose`, an open revision's come down through the
 //!   download grant; the proposer's own revisions are read from the replica.
-//! - [`versions`]: a file's versions (graph-modules E09): the list, the bytes
-//!   of one, one put back as the newest.
+//! - [`versions`]: a file's versions (graph-modules E09): the list with the names
+//!   a person gave, the bytes of one, one put back as the newest; and [`Files::copy`],
+//!   a new file that holds the same, which a variant starts from.
 //! - [`local`]: pinned, cached, placeholder (story 119.1): a drive's folder on
 //!   this device, the files materialized there, pins, release and leaving.
 //! - [`graph`]: a listing's graph node and tags, from replicated rows.
@@ -56,6 +57,7 @@
 mod across;
 pub mod cache;
 mod command;
+mod copy;
 pub mod editor;
 pub mod facts;
 mod fetch;
@@ -98,6 +100,7 @@ use keeper_ports::written::WrittenMarks;
 use keeper_ports::{ReplicaError, Source, Unit, WindowBase};
 use serde_json::Value;
 
+pub use copy::Copied;
 pub use fetch::Fetched;
 pub use keep::{KeepReport, KeepRule};
 pub use put::{Dropped, PutOutcome, PutReport};
@@ -313,6 +316,8 @@ pub struct Files {
     /// The extractors' data file a listing reads facts through (122.6);
     /// `None` if the shipped file does not read, and then no facts show.
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
+    /// Whether the devices' logs are not there ([`Files::without_logs`]).
+    logs_hidden: bool,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -348,6 +353,7 @@ impl Files {
             marks: None,
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
+            logs_hidden: false,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -402,6 +408,15 @@ impl Files {
     #[must_use]
     pub fn with_facts_catalogue(mut self, catalogue: keeper_files_api::facts::Catalogue) -> Self {
         self.facts = Some(Arc::new(catalogue));
+        self
+    }
+
+    /// For whoever is not keeper's own Logs stone (D-94): the drive the devices
+    /// send their logs to is not there, and neither is anything in it, by its
+    /// path or by its id. What waits here to be sent into it still goes.
+    #[must_use]
+    pub fn without_logs(mut self) -> Self {
+        self.logs_hidden = true;
         self
     }
 

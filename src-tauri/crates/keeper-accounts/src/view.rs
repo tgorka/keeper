@@ -73,6 +73,11 @@ pub struct DomainVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub graph_root: Option<String>,
+    /// Whether the domain's graph takes the address of a place in a program
+    /// (D-79, D-93); a server that does not say so takes none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub program_locators: bool,
     /// The people in it, from its own directory; `null` until that directory
     /// is on this device.
     pub members: Option<Vec<DomainMemberVm>>,
@@ -150,8 +155,16 @@ impl DomainVm {
             replaced_repository: entry.replaced_repository.clone(),
             files_writes: entry.files_writes,
             graph_root: entry.graph_root.clone(),
+            program_locators: entry.program_locators,
             members: None,
         }
+    }
+
+    /// Whether it is the person's own (D-86): a personal one whose directory
+    /// names them and nobody else. The kind alone does not say whose it is.
+    pub fn is_own(&self) -> bool {
+        self.kind == DomainKind::Personal
+            && matches!(self.members.as_deref(), Some([only]) if only.me)
     }
 }
 
@@ -474,8 +487,9 @@ mod tests {
     }
 
     /// 114.5-AC9 over the contract's vectors: `replaced_repository`,
-    /// `files_writes` and `graph_root` are carried when discovery gives them
-    /// and absent otherwise; an entry discovery skips is nowhere.
+    /// `files_writes`, `graph_root` and `program_locators` are carried when
+    /// discovery gives them and absent otherwise, the last one for every value
+    /// but `true`; an entry discovery skips is nowhere.
     #[test]
     fn the_optional_entry_fields_are_carried_exactly_as_discovery_gives_them() {
         let corpus: Value = serde_json::from_str(CORPUS).expect("corpus");
@@ -497,6 +511,7 @@ mod tests {
                     ("replacedRepository", "replaced_repository"),
                     ("filesWrites", "files_writes"),
                     ("graphRoot", "graph_root"),
+                    ("programLocators", "program_locators"),
                 ] {
                     assert_eq!(
                         domain.get(field),

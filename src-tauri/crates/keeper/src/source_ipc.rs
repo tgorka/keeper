@@ -1,6 +1,6 @@
 //! Opening what a node of the map stands for outside keeper, where that is no
-//! web page (graph-modules E07 S2, D-89): a path in the file manager, and an
-//! address by the program this computer has for it.
+//! web page (graph-modules E07 S2 and S5, D-89, D-93): a path in the file
+//! manager, and an address by the program this computer has for it.
 //!
 //! What may leave, and when the person is asked, is
 //! [`keeper_core::platform::open_source`]'s. This reads the node, does the step and says
@@ -23,7 +23,7 @@ use std::sync::{Mutex, PoisonError};
 
 use keeper_core::error::{CoreError, NotOpened};
 use keeper_core::platform::open_source::{
-    step, Allowed, Named, SourceAgreedVm, SourceOpenedVm, Step,
+    step, way, Allowed, Named, SourceAgreedVm, SourceOpenedVm, Step, Way,
 };
 use keeper_core::vm::{IpcError, IpcErrorCode};
 
@@ -42,6 +42,8 @@ trait Hands {
     const OPENS: bool = true;
     /// Show `path` in the file manager. It is not opened.
     fn show(&self, path: &Path) -> Result<(), NotOpened>;
+    /// What the system calls the program for `scheme`, where it tells.
+    fn program(&self, scheme: &str) -> Option<String>;
     /// Give `address`, as it is and as one argument, to the program for `scheme`.
     fn hand_over(&self, scheme: &str, address: &str) -> Result<(), NotOpened>;
 }
@@ -83,6 +85,13 @@ fn open<H: Hands>(
         Allowed::default()
     });
     let (go, path) = match step(named, &allowed, agreed) {
+        Step::Answer(SourceOpenedVm::Asks { mut question }) => {
+            // A path goes to no program.
+            if !matches!(way(&named.kind, &named.address), Way::Show(_)) {
+                question.program = hands.program(&question.scheme);
+            }
+            return Ok(SourceOpenedVm::Asks { question });
+        }
         Step::Answer(answer) => return Ok(answer),
         Step::Show { path, go } => (go, Some(path)),
         Step::HandOver { go } => (go, None),
@@ -178,6 +187,26 @@ impl Hands for System {
         tauri_plugin_opener::reveal_item_in_dir(path).map_err(|_| NotOpened::Failed)
     }
 
+    #[cfg(target_os = "linux")]
+    fn program(&self, scheme: &str) -> Option<String> {
+        use gtk::gio::{prelude::AppInfoExt as _, AppInfo};
+        let name = AppInfo::default_for_uri_scheme(scheme)?.name();
+        Some(name.trim().to_owned()).filter(|name| !name.is_empty())
+    }
+
+    /// The application Launch Services has for the scheme, by its file's name.
+    #[cfg(target_os = "macos")]
+    fn program(&self, scheme: &str) -> Option<String> {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSString, NSURL};
+        let any = NSURL::URLWithString(&NSString::from_str(&format!("{scheme}://")))?;
+        let application = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&any)?;
+        let name = application
+            .URLByDeletingPathExtension()?
+            .lastPathComponent()?;
+        Some(name.to_string())
+    }
+
     /// By the application that says it takes the scheme, and by no other:
     /// `xdg-open` gives an address nobody takes to the browser.
     #[cfg(target_os = "linux")]
@@ -197,6 +226,11 @@ impl Hands for System {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn show(&self, _path: &Path) -> Result<(), NotOpened> {
         Err(NotOpened::Unavailable)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn program(&self, _scheme: &str) -> Option<String> {
+        None
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

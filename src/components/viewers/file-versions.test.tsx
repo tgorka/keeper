@@ -32,12 +32,23 @@ import {
   VERSIONS_FORBIDDEN,
   VERSIONS_LABEL,
   VERSIONS_MORE_LABEL,
+  VERSIONS_NAMED_LABEL,
   VERSIONS_UNREACHABLE,
   versionBy,
   versionTime,
 } from "./file-versions";
 import { HTML_PANE_TESTID } from "./raw-rendered-view";
 import { VERSION_UNREADABLE } from "./version-body";
+import {
+  stillNamed,
+  VERSION_NAME_CHANGE,
+  VERSION_NAME_GIVE,
+  VERSION_NAME_LABEL,
+  VERSION_NAME_TAKE,
+  VERSION_NAME_TAKE_CONFIRM,
+  VERSION_UNNAMED_NOW,
+  VERSION_UNNAMED_OLD,
+} from "./version-name";
 import { WithVersions } from "./with-versions";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
@@ -72,6 +83,8 @@ const failure = (code: string, reason: string, message = reason) => ({
 });
 
 let held: FileVersion[];
+/** Whether the drive's profile knows names for versions. */
+let canName: boolean;
 let calls: { operation: string; input: Record<string, unknown> }[];
 /** What stands in for one operation's answer: a value, or a thrown refusal. */
 let stands: Record<string, (input: Record<string, unknown>) => unknown>;
@@ -93,6 +106,10 @@ const client = {
         versions: held.slice(start, end).reverse(),
         next: start === 0 ? null : held[start].revision,
         newest: held[held.length - 1]?.revision ?? null,
+        can_name: canName,
+        ...(input.named === true
+          ? { versions: held.filter((one) => one.names !== undefined).reverse(), next: null }
+          : {}),
       };
     }
     throw failure("NOT_FOUND", "unknown_operation");
@@ -129,6 +146,7 @@ const asked = (operation: string) => calls.filter((call) => call.operation === o
 
 beforeEach(() => {
   held = [1, 2, 3].map((n) => version(n));
+  canName = true;
   calls = [];
   stands = {};
   resetCoreClientForTest(client as unknown as CoreClient);
@@ -559,5 +577,188 @@ describe("a version put back (E09-REQ-06)", () => {
     fireEvent.click(await row(held[0]));
     expect(await screen.findByRole("button", { name: VERSION_RESTORE_LABEL })).toBeDisabled();
     expect(screen.getByText("Save your changes first.")).toBeInTheDocument();
+  });
+});
+
+describe("the name of a version (E09-REQ-18, E09-REQ-19)", () => {
+  const sent = (revision = "2") => [{ revision, name: "sent" }];
+  const nameButton = (one: FileVersion) =>
+    screen.findByRole("button", {
+      name: (name) => /^(Name|Change the name)/.test(name) && name.endsWith(versionTime(one)),
+    });
+  const field = () => screen.findByRole("textbox", { name: VERSION_NAME_LABEL });
+  /** Rust's part: the name on the version, or why not. */
+  const names = (input: Record<string, unknown>) => {
+    const edit = input.edit as { revision: string; name?: string };
+    held = held.map((one) =>
+      one.revision !== edit.revision
+        ? one
+        : {
+            ...one,
+            names: edit.name === undefined ? undefined : [{ revision: "2", name: edit.name }],
+          },
+    );
+    return { ok: true, kept: true, sentence: "Saved.", note: edit.name ? null : "It may go." };
+  };
+
+  it("is given in its row, and the list says it", async () => {
+    stands["graph.edit_version"] = names;
+    open();
+    fireEvent.click(await nameButton(held[1]));
+    expect(await field()).toHaveFocus();
+    const give = screen.getByRole("button", { name: VERSION_NAME_GIVE });
+    expect(give).toBeDisabled();
+    fireEvent.change(await field(), { target: { value: " sent " } });
+    fireEvent.click(give);
+    await waitFor(async () => expect(await row(held[1])).toHaveTextContent("sent"));
+    expect(asked("graph.edit_version")[0].input).toEqual({
+      target: TARGET,
+      edit: { kind: "name", entry_id: "e-1", revision: "2", name: " sent " },
+    });
+    expect(screen.queryByRole("textbox", { name: VERSION_NAME_LABEL })).toBeNull();
+    expect(screen.getByText("Named “sent”.")).toBeInTheDocument();
+    await fileIsShown();
+  });
+
+  it("keeps what was typed where it is refused, and reads the list again", async () => {
+    const why = "Another version of this file has the name “sent” already.";
+    stands["graph.edit_version"] = () => ({ ok: false, kept: false, sentence: why });
+    held[2] = version(3, { names: sent("3") });
+    open();
+    fireEvent.click(await nameButton(held[1]));
+    fireEvent.change(await field(), { target: { value: "Sent" } });
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_GIVE }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(why);
+    expect(await field()).toHaveValue("Sent");
+    await waitFor(() => expect(asked("files.versions")).toHaveLength(2));
+    // Another device was quicker: what it did is in the list, and the same press gives this one.
+    stands["graph.edit_version"] = names;
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_GIVE }));
+    await waitFor(async () => expect(await row(held[1])).toHaveTextContent("Sent"));
+  });
+
+  it("is taken away by a second press, after it is said what that means", async () => {
+    stands["graph.edit_version"] = names;
+    held[1] = version(2, { names: sent() });
+    open();
+    fireEvent.click(await nameButton(held[1]));
+    expect(await field()).toHaveValue("sent");
+    expect(screen.queryByText(VERSION_UNNAMED_OLD)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_TAKE }));
+    expect(screen.getByText(VERSION_UNNAMED_OLD)).toBeInTheDocument();
+    expect(asked("graph.edit_version")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_TAKE_CONFIRM }));
+    expect(await screen.findByText("It may go.")).toBeInTheDocument();
+    expect(asked("graph.edit_version")[0].input.edit).toEqual({
+      kind: "name",
+      entry_id: "e-1",
+      revision: "2",
+    });
+    await waitFor(async () => expect(await row(held[1])).not.toHaveTextContent("sent"));
+  });
+
+  it("says of the version the file holds now that it goes only once another came", async () => {
+    held[2] = version(3, { names: sent("3") });
+    open();
+    fireEvent.click(await nameButton(held[2]));
+    fireEvent.click(await screen.findByRole("button", { name: VERSION_NAME_TAKE }));
+    expect(screen.getByText(VERSION_UNNAMED_NOW)).toBeInTheDocument();
+  });
+
+  it("changes the one that stands at another revision of the version, and each by itself", async () => {
+    stands["graph.edit_version"] = names;
+    held[1] = version(2, { names: [...sent("5"), { revision: "2", name: "first" }] });
+    open();
+    expect(await row(held[1])).toHaveTextContent("sent, first");
+    fireEvent.click(await nameButton(held[1]));
+    const [one] = await screen.findAllByRole("textbox", { name: VERSION_NAME_LABEL });
+    fireEvent.change(one, { target: { value: "sent to Ana" } });
+    fireEvent.click(screen.getAllByRole("button", { name: VERSION_NAME_CHANGE })[0]);
+    await waitFor(() => expect(asked("graph.edit_version")).toHaveLength(1));
+    expect(asked("graph.edit_version")[0].input.edit).toMatchObject({
+      revision: "5",
+      name: "sent to Ana",
+    });
+  });
+
+  it("finds a version by its name and compares it by that", async () => {
+    held = Array.from({ length: 70 }, (_, n) => version(n + 1));
+    held[1] = version(2, { names: sent() });
+    stands["files.compare"] = (): CompareAnswer =>
+      ({ from: held[1], to: held[69], not_compared: "not_text" }) as unknown as CompareAnswer;
+    open();
+    expect(await rows()).toHaveLength(50);
+    fireEvent.click(screen.getByRole("button", { name: VERSIONS_NAMED_LABEL }));
+    await waitFor(async () => expect(await rows()).toHaveLength(1));
+    fireEvent.click(await row(held[1]));
+    expect(
+      await screen.findByRole("heading", { name: `sent · ${versionTime(held[1])}` }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: VERSION_COMPARE_NOW_LABEL }));
+    expect(
+      await screen.findByRole("heading", {
+        name: `sent · ${versionTime(held[1])} → ${versionTime(held[69])}`,
+      }),
+    ).toBeInTheDocument();
+    expect(asked("files.compare")[0].input).toMatchObject({ from: "2", to: "70" });
+    expect(screen.getByRole("rowheader", { name: "Name" })).toBeInTheDocument();
+  });
+
+  it("keeps a version from further down in sight, with why it was refused, and the focus", async () => {
+    held = Array.from({ length: 118 }, (_, n) => version(n + 1));
+    stands["graph.edit_version"] = () => ({ ok: false, kept: false, sentence: "In use." });
+    open();
+    await rows();
+    fireEvent.click(screen.getByRole("button", { name: VERSIONS_MORE_LABEL }));
+    await waitFor(async () => expect(await rows()).toHaveLength(100));
+    fireEvent.click(await nameButton(held[40]));
+    fireEvent.change(await field(), { target: { value: "Sent" } });
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_GIVE }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("In use.");
+    await waitFor(() => expect(asked("files.versions")).toHaveLength(3));
+    await waitFor(async () => expect(await list()).toHaveAttribute("aria-busy", "false"));
+    expect(await rows()).toHaveLength(100);
+    expect(await field()).toHaveValue("Sent");
+    expect(await field()).toHaveFocus();
+  });
+
+  it("does not close the form of another version when its answer comes", async () => {
+    let answer: (value: unknown) => void = () => {};
+    stands["graph.edit_version"] = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    open();
+    fireEvent.click(await nameButton(held[1]));
+    fireEvent.change(await field(), { target: { value: "sent" } });
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_GIVE }));
+    await waitFor(() => expect(asked("graph.edit_version")).toHaveLength(1));
+    fireEvent.click(await nameButton(held[0]));
+    fireEvent.change(await field(), { target: { value: "first" } });
+    answer({ ok: false, kept: false, sentence: "In use." });
+    // The form it was asked in is gone, so it is said over the list.
+    expect(await screen.findByText("In use.")).toBeInTheDocument();
+    expect(await field()).toHaveValue("first");
+  });
+
+  it("says that a version stays while it has another name", async () => {
+    stands["graph.edit_version"] = names;
+    held[1] = version(2, { names: [...sent("5"), { revision: "2", name: "first" }] });
+    open();
+    fireEvent.click(await nameButton(held[1]));
+    fireEvent.click((await screen.findAllByRole("button", { name: VERSION_NAME_TAKE }))[0]);
+    expect(screen.getByText(stillNamed("first"))).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: VERSION_NAME_TAKE_CONFIRM }));
+    await waitFor(() => expect(asked("graph.edit_version")).toHaveLength(1));
+    expect(await screen.findByText(stillNamed("first"))).toBeInTheDocument();
+    expect(screen.queryByText("It may go.")).toBeNull();
+  });
+
+  it("is nowhere where the drive does not know names", async () => {
+    canName = false;
+    open();
+    await rows();
+    expect(screen.queryByRole("button", { name: /^Name the version/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: VERSIONS_NAMED_LABEL })).toBeNull();
   });
 });

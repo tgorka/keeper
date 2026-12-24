@@ -4173,3 +4173,226 @@ How a kind joins: [river.md](river.md), *What stands for something outside keepe
   asked. A phone opens none of these.
 - **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled
   by CI's macOS job alone.
+
+## D-90 — A version has a name that only a person ends, and a variant stands under its main file
+
+graph-modules E09 S3, over the contract of D-76 (`keeper:versions`, `keeper:variant_of`) and the list of D-81.
+
+- **A name stands at a revision, and any revision the version stood at leads to it.** `files.versions` answers each version with its
+  names, read from this device's rows of every node of the file, an archived one too, for each of them keeps its version. An
+  edit goes to the file's own node. A name an older node of a recreated file keeps is shown, and stays where it is.
+- **One edit is one entry of the list.** Every other entry stays where it is, and the last one takes the property with it. The
+  change names the node's revision, so where another device was first it is refused and nothing is written over; the person
+  sees what stands there now and presses again. It is not repeated by itself: they are asked to look first.
+- **A file without a node gets it with the name, in one change**, where its folder is, as `add_entry` does.
+- **Only the person at keeper's own window takes a name away, or puts another in its place.** The server takes a device for its
+  person, so each way into the graph is held here to the contract's rule (`takes_name`): `graph.apply`, `graph.enqueue`,
+  `graph.propose`, `graph.edit`, `graph.edit_version`, and for the command line, which an agent may run, also the approval of
+  a proposal and a reversal, `graph.decide` and `graph.reverse`. It asks what the node holds before and after, so a change
+  that writes the whole node is caught, and one that leads the node to another file. Of a node this device does not have, or has at
+  an older revision than the change names, nobody can say here what it holds, so its names are not touched. A program may give a
+  name beside the others.
+- **A program does not propose it either.** The contract would let a person approve such a proposal; keeper's own window has the
+  same thing two presses away, and a proposal among many is where a name would go unnoticed. What a server's job proposed is
+  still decided in the window.
+- **The names are no property among the others.** The panel and the Inspector show them as names and say where they are set.
+- **An operation of its own, `graph.edit_version`,** with two kinds. `graph.edit` stands at 5,874 of the 6,000 bytes an agent is given, and
+  no rule was dropped to make room. It has no proposal form, so an agent whose writes are proposals does not call it.
+- **A variant is a copy the drive makes.** `files.copy` names the content the server holds, as a restore does (D-81): no byte is
+  sent, so a film is as quick as a line, and what the map may send in a `files.put` is no limit. It never waits in the
+  queue, never writes over a file, takes the newest content the server has, and is not made while this device has changes of the
+  file that were not sent. `files.put` and `files.move` are as they were.
+- **It holds what the file you stand on holds, beside the main file.** For a variant of a variant these are two files. The
+  tie always leads to the main file, whichever was named: Rust follows it, so there is no chain. A main file that is gone is
+  none, and what was its variant is one. The server files a new copy by itself, and where it was quicker than the tie, the tie is
+  planned again over what it made; a copy that got no tie is said to be one, and is not called a variant.
+- **A copy is no person's writing.** It gets no `keeper:written` (D-59), and one made from outside content is outside content.
+- **A variant is no row only where its main file is one**, in the same folder or topic. One that lies elsewhere, whose main
+  file is gone or is itself a variant, or that names its own variant as its main file has a row, so nothing leaves a list without a
+  row that says so. The rule is one SQL condition (`river.rs`, `is_a_row`) that the stone, its counts, `graph.find`'s list and `graph.level`'s
+  members share. The number on a row counts every variant, wherever it lies.
+- **What is searched or filtered is found as itself**, so the words of a variant's name find it.
+- **In Files and on the disk a variant is a file like any other.** The one row is the map's.
+- **Where the drive does not know the names** (a profile older than version 3) there is no control for either: `can_name` and
+  `can_vary` say so, read from the domain's own definitions.
+- **An answer's schema says no `default`.** Nobody fills in an answer, and `graph.river` needed the room for the number of variants.
+- **Known limits.** `Show on the map` for a variant leads to its folder, where its main file stands and it does not. The Files view makes
+  no variant. Names and ties made offline show on the map once they are sent, as every edit does.
+- **Refused:** a kind of `graph.edit`; a variant by downloading and sending the file; giving a refused name again without asking;
+  folding variants in the Files view, which shows what is on the disk.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative, story E09 S3; the owner.
+
+## D-91 — A device shares its figures as presence on the person's own drive, once a minute, and off at first
+
+graph-modules E05 S3: what a computer uses can stand on the Devices stone of the person's others. How it looks:
+[river.md](river.md).
+
+- **Presence, and nothing else.** One document on the directory's key of the person's own drive (`dir:<domain>`): a version, a
+  time, the figures. The server passes it on and keeps nothing, so there is no row, no event and no history, and it goes when the
+  device's connection does. A real server takes it from a device as from an agent, since the key is one the device is registered on.
+- **The drive is the person's own by D-86's rule**, a personal one that names them and nobody else, and `Hq` itself refuses any
+  other, whoever asks. One that becomes a group's, or gets a second person, is left as soon as this device knows.
+- **Off until its person switches it on there.** `device.share_figures` is kept in `wire/state.db` beside `companion.enabled`: no
+  file, no account and no home document sets it, it never travels, and no program can change it. Off, nothing is measured for it.
+- **Once in 60 seconds at most**, as long as the process that tells it runs. A new connection, or the switch turned off and on,
+  waits for that turn too, so the figures may be missing for up to a minute. The replica clears the key with each new connection
+  and says when it knows who is present; the figures wait for that. A document the replica was handed and has not sent yet when
+  the switch is turned off goes out with the leave right behind it.
+- **The process that holds the replicas tells it**: `keeperd`, or the app where it hosts the core. The read of the figures lives
+  there now (`keeper-daemon`'s `device_figures`), and a phone links none of it. keeper's programs are one sum in the document: no
+  process is named, and no file, no drive and no user.
+- **Agents in that drive could hear it.** Their runtimes stand on the same key, and skip who is no instance of theirs. The switch
+  says so where it is turned.
+- **A device that fell silent is not told apart.** The server says only that the document is gone, so the stone says `Away, or no
+  longer sharing`. One that told nothing since this keeper started `Shares no figures`, one whose document this keeper cannot
+  read says that, and while this device has no connection of its own nothing is claimed of the others.
+- **An age beside every figure**, by the clock of the device that measured it. A device that falls asleep stays until the server
+  misses it, about two minutes.
+- **The others' figures come with the status keeper streams already**, on the device by its client id, read once a second at most
+  while anything moves on the socket. That status is keeper's window's alone: `hq.status` on the local socket has no devices.
+- **Refused:** a row or a file of readings, which every device would sync for good; publishing again at once after each new
+  connection, which a bad line would turn into many a minute; a farewell document that says why, which another device could miss.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner. Owed: a run on a Mac, whose
+  `keeperd` links IOKit through `sysinfo` now (`docs/constraints-and-limitations.md`).
+
+## D-92 — A place's rules are a node of the person's own, and the one thing in an answer that is no data
+
+graph-modules E06 S5 (keeper-hq's planning tree): rules in an `AGENTS.md` are data to every reader keeper has. What a person
+writes on a stone is their own instruction, and the context door hands it over as such. How to read them:
+[river.md](river.md#a-places-rules).
+
+- **One place, one node.** The first text makes a `Guidance` node, its content and its one scope edge in one change. Every
+  later one is written on that node. Emptied, it is archived with its text and its edge, so one step brings it back, and rules
+  written after that stand on the same node. Its title is `Rules of <place>`, given once.
+- **What reaches other places is left alone.** A `Guidance` scoped to several places, or a second one on this place, is named
+  beside the field and not changed there. Those of programs were proposals, so they are the person's own words too. Two
+  devices that each wrote the first rules of a place without the server leave two nodes: both hold, one is shown, the
+  other named, and taking one away and bringing it back leaves the other as it is.
+- **Two operations of their own**, `graph.rules` and `graph.set_rules`. What `describe_operation` says of `graph.edit` stood 57
+  bytes below its bound, and one more edit takes about 135. The edit exists there all the same (`set_rules`), so that
+  `graph.propose` plans it; only its description is elsewhere.
+- **A program's are proposed in every mode**, whatever they are written on: the gate asks nothing of the replica first.
+- **8,000 characters, refused above that by Rust with what was typed left in the field.** So are rules that somebody else changed
+  since they were read: the writer says what they said (`before`), as a saved document does. The dialog closes over unsaved
+  text only when it is asked twice, and saving one drive's rules keeps what is typed for another.
+- **A drive has room for 256 rules of 512 KiB**, which is what its server sends; above that nobody would get any. keeper refuses
+  the text that would not fit.
+- **No text becomes a rule by itself.** `AGENTS.md` is offered, read on that press, put behind what was typed, and saved by
+  another press. No file is written.
+- **The root's rules are its graph's root's**, also where the stone stands for the drive's folder, so they reach what lies beside
+  that folder. The `AGENTS.md` offered there is the one at the top of the drive.
+- **The replica's version 3 is version 2 and `rules`** (`contract-rules.md` of the epic). An older server refuses it with the same
+  word as a device it does not admit. So keeper asks for version 2 next, and only a second refusal ends the lease. A replica
+  that had rules came from a server that knows them: refused, it ends at once. Version 3 is asked for again when the link
+  comes back, not at every pull. The files of both versions are the same bytes and are not fetched twice.
+- **A set of rules that is not as agreed blocks the whole replica**, as approved memories do: this is the part that is obeyed.
+- **The root's first, the nearest place's last, each once.** Where two differ the nearer one counts, as with nested `AGENTS.md`
+  files. The longest way up decides, so that a place stands after all it lies in.
+- **A topic holds the pages of its tag** (D-58, D-63), also where it has no rules itself and only leads on to the module it lies
+  in; the folders it lies in are none of its pages, whatever their tags. The replica does not send which tag a topic defines,
+  so the door asks this device's own rows. It asks them for the folder of a file too, since a file may have no node, or one
+  that nothing holds. Both only choose among rules the server sent.
+- **The text of a rule is what is obeyed, its title is a name.** A title is made of the place's, which a program may change and an
+  import may bring, so the door calls it data like all else.
+- **Beside one node or a text, and never cut.** A page of a file gives up to half of its 32 KiB to rules, and a map what is left of
+  its 128 KiB. In a packet the names of the rules have to be there, and an excerpt may give way to them; their texts have the
+  room that is left then, and never cost a source. The nearest place's go in first. What does not fit is named by title and
+  place, and that place's own page has room for it.
+- **A search says none**, for it gives no text. `context_query` and a map without a root say none either.
+- **An empty list means that there are none; no list, that nobody can tell**: an older server, or a file that stands nowhere.
+- **A proposed text of a node is shown whole in Settings**, no longer folded after 512 characters: what is approved there may be a
+  rule.
+- **Known limits.** Rules written without the server and refused later, because another device was first, are gone from the
+  queue like every such edit: keeper says that something else was there first, and not what they said. A server that refuses version 3 for
+  another reason than its age is taken for an older one, and the door goes on without rules.
+- **Not yet:** the rules of a drive of several people reach no agent (the epic's open question), and the stone does not show that
+  it has rules before somebody opens them. A new person's drive gets none.
+- **Refused:** more kinds of rules than text; writing the text back into `AGENTS.md`; a member of its own in `graph.view_node`,
+  where an agent would read rules as data beside a node's properties.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner decided that rules live on the map.
+
+## D-93 — A place in a program is added and opened like any address, where the drive's server takes one
+
+graph-modules E07 S5: a person puts `obsidian://open?vault=a` on a place of the map, and its node opens that program there.
+The kind is D-79's, the way out and the question D-89's, the adding D-83's.
+
+- **The drive's server says whether it takes one**, and nothing else does: `program_locators` in the domain's entry of
+  `GET /databases`, kept with the view of the person's domains as it was last read, so it holds offline too. It is asked
+  at each edit, a proposal's as well. Nothing known, another value or no server is no. Then `graph.edit` refuses with one
+  sentence and makes nothing, because an older keeper's map of that drive would stop at the node (D-79).
+- **`accounts.domains` says it as `programLocators`**, for yes alone. The map asks it when a stone's menu is opened and
+  when the dialog is, not while it draws. The menu says `Add an address to …` where one of the stone's drives takes them; the
+  dialog goes by the drive that is picked, and says of a program's address there that the drive takes web addresses alone.
+  Where it could not be read the dialog says nothing of it, and the edit does. The map's own window may ask it too: it is one
+  more read of `DETACHED_READS` in `window_gate.rs`, of what this device knows of the person's drives.
+- **What is written is what will be opened.** The contract takes no space, `"`, `'`, `\` and `@` in such an address. The
+  dialog writes them as escapes, as it does letters beyond ASCII, and shows what will be kept before it is added. Rust
+  judges that text by the contract's grammar and adds nothing to it. It is never decoded, neither for the question nor on
+  the way to the program. A web address is not changed in this way: Rust says what to encode, as before.
+- **A scheme goes in small letters.** `Obsidian://` is refused with that reason and not turned into `obsidian://`, since
+  the text that was checked would be another than the one that was typed.
+- **A pasted `scheme://…` is offered on a stone**, with spaces in it too. One without `//`, as `zotero:select`, is not,
+  because much that is copied looks like one, `std::env` for example. It is added in the dialog.
+- **The question names the program**, by what the system calls it: GIO's name of the application on Linux, on macOS the name
+  of the file Launch Services answers for the scheme. Where the system does not tell, the question says the scheme alone,
+  as before. The other kinds that go to a program have the name too. A path has none.
+- **The grammar is asked again at each opening**, in Rust. A node from a replica whose scheme this build refuses has its
+  address and `Copy`, whatever was allowed or agreed to. The page offers the press by the scheme and the signs alone; where
+  a name in the address holds a sign-in, Rust opens nothing and the card says that.
+- **keeper's own second scheme is refused by keeper.** `dev.tgorka.keeper` brings a sign-in back to it, and the contract's list has
+  `keeper` alone. Neither is added or opened; a test reads both from the application's configuration. The contract could
+  take the second one into its list, so that the server refuses it as well.
+- **A sentence quotes a parameter's name only when it is a plain one.** In `ab:me:word,token=x` the name has the word in it.
+- **`Always on this computer` is the scheme's**, whichever kind of node has it. No scheme belongs to two kinds: the
+  contract refuses a program those of the others.
+- **Refused:** guessing that `localhost:3000` was meant as a web page, since the contract takes `localhost` for a scheme:
+  the dialog says instead what it will open in; a list of known programs, for the reason in D-79; asking the server at the
+  moment of the edit, which would leave a person offline without an answer.
+- **Known limits.** `graph.apply` and `graph.enqueue` take a whole change and do not look at the drive's word: the server
+  refuses it there. A drive whose server stops taking the kind keeps the nodes it has. macOS may itself encode a sign such as
+  `{` on the way to the program. A phone opens none of these.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner. The macOS half of the shell
+  is compiled by CI's macOS job alone.
+
+## D-94 — A log is read in keeper's own window alone, and every other door to it is closed
+
+graph-modules E05 S5: the stone `logs` lists the person's devices with the age of each log, and opens one as its newest 500
+lines. This device's comes from its file; another's is what it sent into the drive `.keeper-logs` of the person's own domain
+(story 121.2), fetched when it is opened. How it looks: [river.md](river.md).
+
+- **Two commands, and only the app's window has them:** `logs_list` says which logs there are, `log_read` answers the lines of
+  one. They are in no other window's list and ask who calls them. In daemon mode the window asks `keeperd` for the same over
+  its own pair (`logs_sent`, `log_fetch`), which no program reaches. They name a device, never a path.
+- **Only in a drive that is the person's own by D-86's rule:** a personal one that names them and nobody else. Rust decides that
+  before anything is opened; the stone goes by the same rule, so a node `logs` of any other drive is a plain folder. Devices
+  goes by that rule too, Tokens (D-87) by the drive's kind alone.
+- **The drive for logs is nobody else's to see.** Until now it stood in Files, in the Sync stone and in `files.drives`, and
+  `files.get` gave an agent on the local socket the log in it. Now `Files::without_logs` leaves it out for every caller of a
+  `files.*` operation, for the text a level of the graph reads of a file, and for the windows' reads of a file by its id
+  (`files_readonly_get`, `_text`, `_bytes`, `keeper-hq-file://`). The Files view and Sync list `Files::person_drives`. The search left
+  it out of its answers already and now keeps no line of a log in its index either. `keeper-cli`'s own verbs are over the same
+  closed files. The daily send and *Send log now* are as they were.
+- **`graph.level` says that there are logs and how old they are**, in a part of `activity` that stands in the person's own
+  domain alone (`stands_in`): how many devices sent one, and when. No line and no device's name. What the part of sync lists as
+  waiting for the server says `a log` for one.
+- **Every line passes `log_upload::bundle`**, this device's and another's, which masked its own before: an older keeper may have
+  known less of what a secret looks like.
+- **The lines are text.** They are drawn as one text, held by the opened viewer alone, and read again only when the person asks.
+  The stone reads times and never a line.
+- **The name comes from the list of devices**, by the client that the log's record (`settings_devices`) names. A log whose device is not in
+  the list goes by the name in its record.
+- **What is not known is said:** a device whose log is not there `No log was sent`, and `Not known` while the drive's rows are
+  not on this device, or a log's record is not.
+- **What Settings › About said of the log was old:** it names the person's own drive now, as the stone does, and no repository, to
+  which no device sends since 121.4.
+- **Refused:** the drive among the read-only roots, from which every other reader of roots would have it; an operation of the
+  catalogue for the person alone, whose door would be one more to hold closed; the lines in the graph's level; colouring lines by
+  their level, which would read a text that others may have written.
+- **Known limits.** That a log was sent, by which record and how large it was, stands in the domain's own history
+  (`files.history`) as every change does; its content does not. A program that runs as the person can read this device's log file
+  itself, as it can any file of theirs. A folder that somebody chose for the drive while Files still listed it stays on the disk
+  as it is; keeper counts it among its drives no more. In daemon mode *Send log now* is still refused, as in Settings (121.2 sends in
+  embedded mode). It says `Sent` also of a log that only waits for the server, which is then not sent, since its file is gone by
+  then: older than this story, which does not change when a log is sent.
+- **Status / owner:** decided and built 2026-12-23 for the graph-modules initiative; the owner. The macOS half is compiled by CI's
+  macOS job alone.

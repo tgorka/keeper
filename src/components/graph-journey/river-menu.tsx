@@ -33,6 +33,8 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   onCloseRef.current = onClose;
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const [came, setCame] = useState(NONE);
+  /** What an entry is called by now, by its id. */
+  const [named, setNamed] = useState<Readonly<Record<string, string>>>({});
   const id = useId();
 
   useLayoutEffect(() => {
@@ -57,7 +59,13 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   useEffect(() => {
     let open = true;
     setCame(NONE);
+    setNamed({});
     for (const entry of menu?.entries ?? []) {
+      if (entry.kind === "item") {
+        entry.renamed?.().then((label) => {
+          if (open && label !== null) setNamed((before) => ({ ...before, [entry.id]: label }));
+        }, logLater);
+      }
       if (entry.kind !== "later") continue;
       entry.load().then((entries) => {
         if (open) setCame((before) => ({ ...before, [entry.id]: entries }));
@@ -158,7 +166,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
                 ? {}
                 : {
                     "aria-disabled": true,
-                    "aria-label": entry.label,
+                    "aria-label": named[entry.id] ?? entry.label,
                     "aria-describedby": `${id}-${entry.id}`,
                   })}
               className="journey-context-item"
@@ -175,7 +183,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
                 </span>
               )}
               <span className="journey-context-label">
-                {entry.label}
+                {named[entry.id] ?? entry.label}
                 {entry.why !== undefined && (
                   <span id={`${id}-${entry.id}`} className="journey-context-why">
                     {entry.why}

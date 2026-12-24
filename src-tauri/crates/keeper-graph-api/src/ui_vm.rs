@@ -296,8 +296,9 @@ pub enum GraphTargetVm {
     New {
         title: String,
         node_kind: String,
-        /// The web page it stands for, by its `https` address (D-83): a
-        /// `Resource` held by a collection has one, and nothing else.
+        /// The web page, or where the domain takes one the place in a
+        /// program, it stands for (D-83, D-93): a `Resource` held by a
+        /// collection has one, and nothing else.
         #[serde(default)]
         #[schemars(with = "String")]
         #[ts(optional)]
@@ -584,6 +585,69 @@ pub enum GraphEditVm {
         from: String,
         to: String,
     },
+    /// The rules of a place (graph-modules E06 S5, D-92): what the person tells
+    /// whoever works there, whole, as one `Guidance` node scoped to it alone.
+    /// Blank takes them away: the node is archived, and the same edit with its
+    /// text brings it back. `before` is what they said when they were read:
+    /// another text there now is not written over. `graph.set_rules` asks for
+    /// it and describes it; what every caller reads of `graph.edit` has no room
+    /// left for it.
+    #[schemars(skip)]
+    SetRules {
+        node_id: String,
+        rules: String,
+        #[serde(default)]
+        #[ts(optional)]
+        before: Option<String>,
+    },
+}
+
+/// What a person says of the versions of a file and of its variants (D-90):
+/// `graph.edit_version` takes it as its input's `edit`. An operation of its own,
+/// for what an agent reads of `graph.edit` has no room for more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphVersionEditVm {
+    /// A name for a version of the file `entry_id`, at the revision that
+    /// `files.versions` names it by: given, or put in the place of the name that
+    /// stands there; without `name` that one is taken away. No other name of the
+    /// file changes, and a file without a node gets one where it lies.
+    Name {
+        entry_id: String,
+        revision: String,
+        /// 1 to 60 characters, and no other version of the file has it.
+        #[serde(default)]
+        #[ts(optional)]
+        name: Option<String>,
+    },
+    /// The new file `entry_id` was made from the file of the node `of`: placed on
+    /// the map, its node tied by `keeper:variant_of` to that one, or, where that
+    /// one is a variant itself, to its main file.
+    Variant { entry_id: String, of: String },
+}
+
+impl GraphVersionEditVm {
+    /// `edit` decoded strictly, as [`GraphEditVm::strict`].
+    ///
+    /// # Errors
+    ///
+    /// Why `edit` is not one.
+    pub fn strict(edit: &serde_json::Value) -> Result<Self, String> {
+        strictly(edit)
+    }
+}
+
+/// `edit` decoded, and refused where a member of it is not one of its kind's.
+fn strictly<T: Serialize + serde::de::DeserializeOwned>(
+    edit: &serde_json::Value,
+) -> Result<T, String> {
+    let decoded: T = serde_json::from_value(edit.clone()).map_err(|e| e.to_string())?;
+    let again = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
+    match unknown_member(edit, &again, "") {
+        Some(at) => Err(format!("unknown field `{at}`")),
+        None => Ok(decoded),
+    }
 }
 
 impl GraphEditVm {
@@ -596,12 +660,7 @@ impl GraphEditVm {
     ///
     /// Why `edit` is not an edit.
     pub fn strict(edit: &serde_json::Value) -> Result<Self, String> {
-        let decoded: Self = serde_json::from_value(edit.clone()).map_err(|e| e.to_string())?;
-        let again = serde_json::to_value(&decoded).map_err(|e| e.to_string())?;
-        match unknown_member(edit, &again, "") {
-            Some(at) => Err(format!("unknown field `{at}`")),
-            None => Ok(decoded),
-        }
+        strictly(edit)
     }
 }
 

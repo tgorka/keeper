@@ -8,6 +8,12 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { useVoiceFacts } from "@/hooks/use-voice-facts";
+import {
+  LOG_MASKS,
+  LOG_UPLOAD_LABEL,
+  SEND_LOG_LABEL,
+  SEND_LOG_NEEDS_ACCOUNT,
+} from "@/lib/device-log";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
   type AutoUpdateHold,
@@ -51,12 +57,12 @@ import { updateErrorMessage } from "@/lib/update-error";
  * entry. Naming the second input is what makes the row legible as a disclosure.
  *
  * The log upload is said here too: it adds no server to the list (it goes to
- * the organisation account's repository, already listed), but it is the one
+ * the person's own drive on their agents server, already listed), but it is the one
  * thing sent there that is on unless switched off, so "optional diagnostics
  * are off by default" alone would read as covering it.
  */
 const EGRESS_HONESTY_SENTENCE =
-  "These are the servers keeper connects to, computed from live accounts, folder-sync profiles, model providers and local observability consent. A folder-sync entry shows only the host, never the repository path or credentials. Optional diagnostics, product statistics and remote configuration are off by default; control them in Diagnostics & studies. With an organisation account, this device's log also goes to that account's settings repository once a day unless you switch it off below. App-update files are delivered by GitHub's release CDN (githubusercontent.com).";
+  "These are the servers keeper connects to, computed from live accounts, folder-sync profiles, model providers and local observability consent. A folder-sync entry shows only the host, never the repository path or credentials. Optional diagnostics, product statistics and remote configuration are off by default; control them in Diagnostics & studies. With an organisation account, this device's log also goes to your own drive on your agents server once a day unless you switch it off below. App-update files are delivered by GitHub's release CDN (githubusercontent.com).";
 
 /**
  * The honest copy for the signed-update control (Story 11.2, NFR-12). Explains that
@@ -94,12 +100,7 @@ export function debugModeSentence(logPath: string | null): string {
  * What the daily log upload sends, where to, and who can read it — the switch
  * is on by default, so the line under it has to say all of it.
  */
-const LOG_UPLOAD_SENTENCE =
-  "Once a day, the newest 512 KB of the app log go to logs/ in your directory of the organisation account's settings repository. Before it leaves this device, your home folder is written as ~, and passwords and tokens in web addresses and sign-in headers as ***. What else the log says stays in it — your account and Matrix ids, device and microphone names, folders outside your home folder, error messages — and everyone with access to that repository can read it.";
-
-/** Why "Send log now" is disabled: there is no directory for the log to go to. */
-const SEND_LOG_NEEDS_ACCOUNT =
-  "Sign in to an organisation account under Settings › Account to send this device's log.";
+const LOG_UPLOAD_SENTENCE = `Once a day, the newest 512 KB of the app log go to the drive for logs in your own domain. Before it leaves this device, ${LOG_MASKS}. What else the log says stays in it — your account and Matrix ids, device and microphone names, folders outside your home folder, error messages — and you and whoever runs your agents server can read it.`;
 
 /**
  * The honesty lines of the desktop tier's "On this Mac" voice disclosure
@@ -715,7 +716,7 @@ export function AboutSection({ open }: { open: boolean }) {
 
       <div className="mt-1 flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-2">
-          <Label htmlFor="log-upload">Send this device's log to your account daily</Label>
+          <Label htmlFor="log-upload">{LOG_UPLOAD_LABEL}</Label>
           <div className="flex shrink-0 items-center gap-2">
             <FileControlled settingKey="diagnostics.log_upload" />
             <Switch
@@ -737,7 +738,7 @@ export function AboutSection({ open }: { open: boolean }) {
             disabled={!canSendLog || sendingLog}
             onClick={() => void onSendLog()}
           >
-            {sendingLog ? "Sending…" : "Send log now"}
+            {sendingLog ? "Sending…" : SEND_LOG_LABEL}
           </Button>
         </div>
         {!canSendLog && <p className="text-muted-foreground text-xs">{SEND_LOG_NEEDS_ACCOUNT}</p>}

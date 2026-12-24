@@ -195,6 +195,7 @@ import { connectionsMockHandlers } from "./connections-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import { leftOutMockHandlers } from "./left-out-fixture";
+import { logsHandlers } from "./logs-fixture";
 // Nixi's picture (story 100.4): an SVG from her home, served by Vite here as
 // keeper-file:// serves it in the app — an `<img>` source, never inlined. The
 // other agents have none and keep their letter.
@@ -216,9 +217,9 @@ import {
 import { graphMockHandlers } from "./mock-graph";
 import {
   filesOfRecording,
+  MORE_DEVICES,
   mockWindowOpened,
   placesMockHandlers,
-  REMOVED_DEVICES,
   talkOnDisk,
 } from "./mock-places";
 import { proposedTextsMockHandlers } from "./proposed-texts-fixture";
@@ -233,9 +234,11 @@ import { stopped } from "./river-cypher-fixture";
 import {
   doingsRiver,
   growRiver,
+  layAgents,
   MODULE_IDS,
   RIVER_DOMAIN,
   RIVER_DRIVES,
+  RIVER_IDS,
   riverLeafText,
   shapeRiver,
   sourceRiver,
@@ -243,7 +246,7 @@ import {
   TEAM_DOMAIN,
   TOPIC_DRIVES,
 } from "./river-fixture";
-import { inboxCall, shapeInbox } from "./river-inbox-fixture";
+import { inboxCall, shapeInbox, shapeVariants } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { sourcesFake } from "./sources-fake";
@@ -4699,15 +4702,24 @@ const hqDb = (
 });
 const HQ_DEVICE = { clientId: "ana.0a1b2c3d", name: "keeper on laptop" };
 let hqDevices: HqStatusVm["devices"] = [
-  { ...HQ_DEVICE, addedAtMs: Date.UTC(2026, 9, 20), thisDevice: true, revoked: false },
+  {
+    ...HQ_DEVICE,
+    addedAtMs: Date.UTC(2026, 9, 20),
+    thisDevice: true,
+    revoked: false,
+    sharing: "nothing",
+    figures: null,
+  },
   {
     clientId: "ana.9f8e7d6c",
     name: "keeper on phone",
     addedAtMs: Date.UTC(2026, 9, 20),
     thisDevice: false,
     revoked: false,
+    sharing: "nothing",
+    figures: null,
   },
-  ...REMOVED_DEVICES,
+  ...MORE_DEVICES,
 ];
 const HQ_NOT_PAIRED = `This device is not paired with ${HQ_HOST}. Type the code a paired device shows under Add a device.`;
 const HQ_NOT_CONNECTED = `This device is not connected to ${HQ_HOST} yet.`;
@@ -10048,6 +10060,8 @@ const wireSettings: WireSettingsVm = {
   // E04 (KD/AD-6): the browser extension's switch, off by default.
   web: false,
   companion: companion.on(),
+  // D-91: off until the person turns it on, on the Devices stone.
+  shareFigures: false,
   // Daemon E02 S3: which process hosts keeper's core (`&host=daemon` or
   // `embedded_fallback`), and agent panels kept local (`&panels=local`).
   host: new URLSearchParams(window.location.search).get("host") ?? "embedded",
@@ -10284,7 +10298,14 @@ const wireHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       surfaces?: boolean;
       web?: boolean;
       companion?: boolean;
+      shareFigures?: boolean;
     };
+    if (change.shareFigures !== undefined) {
+      wireSettings.shareFigures = change.shareFigures;
+      const sharing = change.shareFigures ? "shares" : "nothing";
+      hqDevices = hqDevices.map((one) => (one.thisDevice ? { ...one, sharing } : one));
+      if (hqStatus.devices.length > 0) hqPublish({ ...hqStatus, devices: hqDevices });
+    }
     if (change.companion !== undefined) {
       companion.turn(change.companion);
       wireSettings.companion = change.companion;
@@ -10372,7 +10393,7 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  * `graph.view_node`, `graph.find`, `graph.edit` and the `graph.watch` stream. An edit kept in the
  * queue is accepted 1.5 s later with a watch tick, as the server's answer would land.
  * `?river=drives` holds its three drives, one map of them; `?river=modules` two drives of modules
- * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
+ * that each name in their own way, with an agenda each (`dev/calendar-fixture.ts`), `?river=unnumbered` the same without a priority, `?river=inbox` the same with things waiting in their inboxes, `?river=variants` that with a file in two variants; `?river=topics` two with topics, one of an older profile with `?profile=2`; `?river=none` holds no domain; `?river=unavailable` answers `graph_unavailable`, as a drive not on
  * this device does; `?door=web` answers every edit as a proposal (E02-REQ-31).
  *
  * The search bar's `graph.search` answers over it too (`dev/river-search-fixture.ts`):
@@ -10382,15 +10403,21 @@ const a2uiParam = new URLSearchParams(window.location.search).get("a2ui");
  */
 const riverParam = new URLSearchParams(window.location.search).get("river");
 const modulesParam =
-  riverParam === "modules" || riverParam === "unnumbered" || riverParam === "inbox";
+  riverParam === "modules" ||
+  riverParam === "unnumbered" ||
+  riverParam === "inbox" ||
+  riverParam === "variants";
 const RIVER_OPERATIONS = [
   "app.domains",
+  "accounts.domains",
   "graph.river",
   "graph.view_node",
   "graph.find",
   "graph.search",
   "graph.cypher",
   "graph.vocabulary",
+  "graph.rules",
+  "graph.set_rules",
   "graph.edit",
   "files.drives",
   "files.ls",
@@ -10400,16 +10427,22 @@ const RIVER_OPERATIONS = [
   "files.versions",
   "files.compare",
   "files.restore",
+  "files.copy",
+  "graph.edit_version",
 ];
 const searchParam = new URLSearchParams(window.location.search).get("search");
 const lateDrive = new URLSearchParams(window.location.search).get("late");
 const LATE_MS = 30_000;
 const failingDrive = new URLSearchParams(window.location.search).get("fails");
 const stoppingDrive = new URLSearchParams(window.location.search).get("stops");
-/** `?here=none`: no path is on this computer; `?programs=none`: it has no program for any address. */
+/**
+ * `?here=none`: no path is on this computer; `?programs=none`: it has no program for any address.
+ * `?takes=web`: the drives take web addresses alone (D-93).
+ */
 const mockSources = sourcesFake({
   here: () => new URLSearchParams(window.location.search).get("here") !== "none",
   programs: new URLSearchParams(window.location.search).get("programs") === "none" ? [] : undefined,
+  named: { obsidian: "Obsidian" },
 });
 const riverFake = riverTransport({
   answer: (operation, input) => {
@@ -10421,10 +10454,12 @@ const riverFake = riverTransport({
       throw { code: "INTERNAL", reason: "graph_failed", message: "graph_failed", retryable: true };
     }
     if (target?.domain === stoppingDrive && run) return stopped(input as Cypher);
-    if (riverParam === "inbox") {
+    if (riverParam === "inbox" || riverParam === "variants") {
       const answered = inboxCall(operation, input);
       if (answered !== undefined) {
-        const changes = ["files.put", "files.move", "graph.edit"].includes(operation);
+        const changes = ["files.put", "files.move", "graph.edit", "graph.edit_version"].includes(
+          operation,
+        );
         if (changes) setTimeout(() => riverFake.emit(), 0);
         return answered;
       }
@@ -10440,6 +10475,8 @@ const riverFake = riverTransport({
   search: searchParam === "building" || searchParam === "words" ? searchParam : "ready",
   door: new URLSearchParams(window.location.search).get("door") === "web" ? "web" : "local",
   acceptAfterMs: 1500,
+  programs:
+    new URLSearchParams(window.location.search).get("takes") === "web" ? [] : [RIVER_DOMAIN.domain],
   domains:
     riverParam === "none"
       ? []
@@ -10451,7 +10488,13 @@ const riverFake = riverTransport({
             ? TOPIC_DRIVES
             : [RIVER_DOMAIN],
 });
+// A folder whose AGENTS.md may be copied into its rules (D-92).
+layAgents(
+  RIVER_IDS.notes,
+  "# How to work here\n\n- Write in English.\n- Cite the note you read.\n",
+);
 if (riverParam === "inbox") shapeInbox();
+else if (riverParam === "variants") shapeVariants();
 else if (modulesParam) {
   shapeRiver(riverParam === "modules");
   // What the calendar's fixture says was recorded during its Planning.
@@ -10767,6 +10810,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...a2uiHandlers,
   ...graphMockHandlers(),
   ...placesMockHandlers(),
+  ...logsHandlers,
   ...leftOutMockHandlers,
   ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
   ...connectionsMockHandlers,

@@ -58,6 +58,15 @@ export const TOKENS_SIGN = {
   cloth: "green",
 } as const satisfies PlaceSign;
 
+export const LOGS_SIGN = {
+  id: "logs",
+  title: "Logs",
+  icon: "file",
+  cloth: "amber",
+  // As the devices: which drives are the person's own is known only by its code (D-94).
+  within: () => null,
+} as const satisfies PlaceSign;
+
 export const CALENDAR_SIGN = {
   id: "calendar",
   title: "Calendar",

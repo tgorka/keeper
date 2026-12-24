@@ -1299,6 +1299,28 @@ impl FilesReplica {
         .expect("insert a definition");
     }
 
+    /// Hold node `id` of `domain`, which stands for the file `entry_id`, with the
+    /// names of versions `names` (`keeper:versions`) in lifecycle `lifecycle`.
+    pub fn hold_names(
+        &self,
+        domain: &str,
+        (id, lifecycle): (&str, &str),
+        entry_id: &str,
+        names: &serde_json::Value,
+    ) {
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+        let properties = serde_json::json!({
+            "$locator": {"kind": "internal", "locator": format!("files:{domain}/{entry_id}")},
+            "keeper:versions": names,
+        });
+        db.execute(
+            "INSERT OR REPLACE INTO kg_nodes (id, graph, kind, title, lifecycle, properties) \
+             VALUES (?1, ?2, 'Resource', 'A file', ?3, ?4)",
+            rusqlite::params![id, domain, lifecycle, properties.to_string()],
+        )
+        .expect("insert a node with names");
+    }
+
     /// Hold a node of `domain` that calls the text of entry `entry_id` its
     /// person's own writing (`keeper:written`, D-59), as its pull brings one.
     pub fn hold_mark(&self, domain: &str, entry_id: &str) {

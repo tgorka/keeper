@@ -1130,3 +1130,128 @@ fn withdraw_takes_back_all_or_nothing() {
     let counts = queue.counts().expect("counts");
     assert_eq!(counts.get(&State::Queued), None, "nothing in its place");
 }
+
+/// E09-REQ-18 (graph-modules): two devices name two versions of one file at once.
+/// Each names the revision of the node it saw, so the one that arrives second is
+/// refused by it, says so, and holds the place of nothing; asked for again it is
+/// planned over what the first one left, and both names stand.
+#[cfg(feature = "module")]
+#[test]
+fn two_devices_that_name_versions_at_once_lose_no_name() {
+    use crate::ui::{intent_sentence, plan_version, Graph, Overlay};
+    use keeper_graph_api::GraphVersionEditVm;
+    use keeper_ports::{Replica as _, RowOp};
+    use keeper_replica::SyncularReplica;
+    use serde_json::{json, Value};
+
+    const NODE: &str = "01JF0000000000000000000001";
+    const ENTRY: &str = "01JENTRY000000000000000001";
+    let dir = tempfile::tempdir().expect("dir");
+    let stamp = |mut values: Value| {
+        for key in ["created_event_id", "updated_event_id"] {
+            values[key] = json!("e");
+        }
+        values["author_actor"] = json!("server");
+        values["author_client"] = json!("server");
+        values.as_object().cloned().expect("a row")
+    };
+    let upsert = |table: &str, values: Value| RowOp::Upsert {
+        table: table.to_owned(),
+        values: stamp(values),
+        base_version: None,
+    };
+    let node = |id: &str, kind: &str, properties: &Value, revision: u32| {
+        upsert(
+            "kg_nodes",
+            json!({"graph": DB, "id": id, "kind": kind, "title": "Offer", "description": null,
+                   "description_source_id": null, "properties": properties.to_string(),
+                   "lifecycle": "active", "merged_into_id": null,
+                   "revision": revision.to_string(), "lifecycle_revision": "1"}),
+        )
+    };
+    let file = json!({"$locator": {"kind": "internal", "management": "managed",
+        "locator": format!("files:{DB}/{ENTRY}"), "selector": null, "version": null,
+        "format": null}});
+    let known = json!({"$definition": {"defines": "keeper:versions", "of": "property",
+        "status": "active"}});
+    let device = |name: &str| {
+        let replica = SyncularReplica::open(ReplicaSpec {
+            database: DB.to_owned(),
+            path: dir.path().join(name),
+            client_id: Some(name.to_owned()),
+            link: None,
+            units: Vec::new(),
+            watch_presence: None,
+        });
+        let replica = replica.expect("opens");
+        let entry = json!({"id": ENTRY, "domain": DB, "drive_key": "work/main",
+            "parent_id": ENTRY, "name": "offer.md", "name_fold": "offer.md", "kind": "file",
+            "content_id": null, "size": 1, "media_type": null, "mtime_ms": 1, "mode": "normal",
+            "revision": "9", "lifecycle": "live", "updated_seq": "1"});
+        let bound = json!({"entry_id": ENTRY, "graph": DB, "node_id": NODE,
+            "node_kind": "Resource"});
+        let mut bound = upsert("kg_file_refs", bound);
+        if let RowOp::Upsert { values, .. } = &mut bound {
+            values.retain(|key, _| !key.ends_with("_event_id") && !key.starts_with("author_"));
+        }
+        replica
+            .mutate(vec![
+                node(NODE, "Resource", &file, 4),
+                node("01JF0000000000000000000002", "Vocabulary", &known, 1),
+                upsert("files_entries", entry),
+                bound,
+            ])
+            .expect("seeded");
+        replica
+    };
+    let (one, two) = (device("one"), device("two"));
+    let named = |replica: &SyncularReplica, revision: &str, name: &str| {
+        let edit = GraphVersionEditVm::Name {
+            entry_id: ENTRY.to_owned(),
+            revision: revision.to_owned(),
+            name: Some(name.to_owned()),
+        };
+        let graph = Graph::new(replica, DB);
+        let mut mint = || panic!("the file has its node");
+        plan_version(&graph, &Overlay::empty(), &edit, &mut mint).expect("planned")
+    };
+    // The server: a change over another revision than the node has now is refused.
+    let mut held = (4_u32, file.clone());
+    let mut send = |change: &crate::protocol::change::Change| -> bool {
+        let [ChangeOp::UpdateNode {
+            expected_revision,
+            set_properties,
+            ..
+        }] = change.ops()
+        else {
+            panic!("one change of the node: {change:?}");
+        };
+        if *expected_revision != held.0.to_string() {
+            return false;
+        }
+        held.0 += 1;
+        for (key, value) in set_properties {
+            held.1[key] = value.clone();
+        }
+        true
+    };
+
+    let first = named(&one, "3", "sent");
+    let second = named(&two, "5", "signed");
+    assert!(send(&first.change));
+    assert!(!send(&second.change), "refused by the node's revision");
+    let (tone, sentence) = intent_sentence(State::Conflict, Some("revision_conflict"));
+    assert_eq!(tone, "conflict");
+    assert!(sentence.contains("make it again"), "{sentence}");
+
+    // The first one's rows arrive, and the person asks again.
+    let mut after = file.clone();
+    after["keeper:versions"] = json!([{"revision": "3", "name": "sent"}]);
+    two.mutate(vec![node(NODE, "Resource", &after, 5)])
+        .expect("arrived");
+    assert!(send(&named(&two, "5", "signed").change));
+    assert_eq!(
+        held.1["keeper:versions"],
+        json!([{"revision": "3", "name": "sent"}, {"revision": "5", "name": "signed"}])
+    );
+}

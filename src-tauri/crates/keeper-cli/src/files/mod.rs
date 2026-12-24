@@ -729,7 +729,7 @@ pub(crate) fn transfer_from(
 /// The domain's [`Files`] over `source` (`url` trimmed), with a test
 /// build's facts overlay. `graph` is where the domain's graph queue is kept:
 /// a note its person wrote in keeper loses that mark before other bytes go
-/// into it (D-59).
+/// into it (D-59). No verb reads the logs of the person's devices (D-94).
 pub(crate) fn files_over(
     url: &str,
     source: &Source,
@@ -741,7 +741,8 @@ pub(crate) fn files_over(
     let marks = keeper_graph::written::NodeMarks::new(graph.to_path_buf(), url, source.clone());
     let files = Files::new(url, source.clone(), transfer.cloned(), layout)
         .map_err(|e| files_failure(&e))?
-        .with_marks(Arc::new(marks));
+        .with_marks(Arc::new(marks))
+        .without_logs();
     let files = match cache_bytes {
         Some(bytes) => files.with_cache_ceiling(bytes),
         None => files,

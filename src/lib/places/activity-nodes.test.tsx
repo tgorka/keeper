@@ -30,6 +30,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
   recordingStatus: vi.fn(async () => ({ state: "idle", outputPath: null })),
   proposedTextFolders: vi.fn(async () => ({ folders: [], elsewhere: 0, unread: [] })),
   deviceFacts: vi.fn(),
+  logsList: vi.fn(async () => ({ hereAtMs: null, sent: { drive: true, logs: [] } })),
   hqStatusSubscribe: vi.fn(),
   hqStatusUnsubscribe: vi.fn(async () => undefined),
   hqDomainsSubscribe: vi.fn(),
@@ -225,9 +226,12 @@ describe("what keeper does, on the drives' nodes", () => {
       expect(lines(strip())).toEqual([
         ["Sync", "Up to date"],
         ["Devices", "Processor 34%"],
+        // The rig calls both drives the person's own and sums nothing.
+        ["Tokens", "alpha: Not known; beta: Not known"],
         ["Jobs", "1 job failed"],
         // What was seen is not known in this window, so none is called new.
         ["Notifications", "1 notice"],
+        ["Logs", "None sent"],
       ]),
     );
     expect(strip()).toHaveTextContent("1 job failed");

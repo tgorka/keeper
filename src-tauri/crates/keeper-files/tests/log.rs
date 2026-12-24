@@ -10,7 +10,7 @@ use std::time::Duration;
 use keeper_accounts_api::Role;
 use keeper_files::log::{self, LogSent, LogWait};
 use keeper_files::readonly::Writes;
-use keeper_files::{Files, Layout, PutOutcome};
+use keeper_files::{Files, FilesError, Layout, PutOutcome, Target};
 use keeper_files_api::caller::Caller;
 use keeper_files_api::rows::Entry;
 use keeper_files_api::RESERVED_DRIVE;
@@ -70,6 +70,27 @@ fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device
     }
     replica.pull();
 
+    let transfer = transfer(world, &dir);
+    let files = Files::new(
+        SERVER_URL,
+        replica.source(DOMAIN),
+        Some(transfer),
+        &Layout::under(dir.path()),
+    )
+    .expect("open files")
+    .with_receipt_wait(Duration::from_millis(500));
+    files.subscribe_drives().expect("subscribe drives");
+    replica.pull();
+
+    Device {
+        replica,
+        files,
+        dir,
+    }
+}
+
+/// The way to the domain's store, its unfinished transfers under `dir`.
+fn transfer(world: &World, dir: &TempDir) -> Arc<dyn ScopedFileTransfer> {
     let slot = StoreSlot::default();
     slot.set(
         announced_store(
@@ -91,26 +112,9 @@ fn open_device(world: &World, actor: &str, client: &str, dir: TempDir) -> Device
     let mut config = TransferConfig::contract(dir.path().join("plans"));
     config.threshold = PART_BYTES;
     config.part_bytes = PART_BYTES;
-    let transfer: Arc<dyn ScopedFileTransfer> = Arc::new(
+    Arc::new(
         StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("store transfer"),
-    );
-
-    let files = Files::new(
-        SERVER_URL,
-        replica.source(DOMAIN),
-        Some(transfer),
-        &Layout::under(dir.path()),
     )
-    .expect("open files")
-    .with_receipt_wait(Duration::from_millis(500));
-    files.subscribe_drives().expect("subscribe drives");
-    replica.pull();
-
-    Device {
-        replica,
-        files,
-        dir,
-    }
 }
 
 fn write_bundle(dir: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
@@ -330,4 +334,124 @@ fn an_unchanged_log_is_not_sent_again_and_a_changed_one_replaces_it() {
         "expected updated content_id matching {expected_hash}, got {:?}",
         live_logs[0].content_id
     );
+}
+
+/// D-94: for everybody but keeper's own Logs stone the drive is not there, by its name, its id or a log's
+/// id, though the log is in this device's cache; the lists of drives never have it; and a log that waited
+/// here is sent all the same.
+#[test]
+fn a_log_is_there_for_the_logs_stone_alone_and_still_goes() {
+    let world = World::new();
+    let _ = world.server.admin_create_drive(RESERVED_DRIVE);
+    let dev = device(&world);
+    let bundle = write_bundle(&dev.dir, "mine.log", b"a line of mine\n");
+    let on = |transfer| {
+        Files::new(
+            SERVER_URL,
+            dev.replica.source(DOMAIN),
+            transfer,
+            &Layout::under(dev.dir.path()),
+        )
+        .expect("opens")
+        .with_receipt_wait(Duration::from_millis(500))
+    };
+    let waits = on(None)
+        .send_log(Some(Writes::Open), DEV, &bundle)
+        .expect("queued");
+    assert!(matches!(waits, LogSent::Sent(report) if report.outcome == PutOutcome::Queued));
+
+    let others = on(Some(transfer(&world, &dev.dir))).without_logs();
+    let flushed = others.flush().expect("flushed");
+    assert_eq!(flushed[0].outcome, PutOutcome::Accepted);
+    dev.replica.pull();
+
+    let at = |drive: &str, path: &str| Target::Path {
+        drive: drive.to_owned(),
+        path: path.to_owned(),
+    };
+    let name = log::file_name(DEV);
+    let log = dev
+        .files
+        .resolve(&at(RESERVED_DRIVE, &name))
+        .expect("there");
+    dev.files
+        .get(&Target::Entry(log.id.clone()), &mut |_| {})
+        .expect("the stone reads it");
+    dev.files.cached_file(DOMAIN, &log.id).expect("cached");
+    for target in [
+        at(RESERVED_DRIVE, ""),
+        at(RESERVED_DRIVE, &name),
+        at(".KEEPER-LOGS", &name),
+        Target::Entry(log.parent_id.clone()),
+        Target::Entry(log.id.clone()),
+    ] {
+        let absent = |error| matches!(error, FilesError::NotFound(_));
+        assert!(others.resolve(&target).is_err_and(absent), "{target:?}");
+        assert!(others.list(&target).is_err_and(absent), "{target:?}");
+        assert!(
+            others.get(&target, &mut |_| {}).is_err_and(absent),
+            "{target:?}"
+        );
+    }
+    assert!(others.cached_file(DOMAIN, &log.id).is_err());
+    others.list(&at(DRIVE, "")).expect("any other drive is");
+
+    // Whoever opened them: Files, the map and Sync list the drives a person has files in.
+    let named: Vec<String> = dev
+        .files
+        .drives()
+        .expect("drives")
+        .into_iter()
+        .map(|drive| drive.name)
+        .collect();
+    assert_eq!(named, [RESERVED_DRIVE, DRIVE]);
+    for writes in [Writes::Open, Writes::Shadow] {
+        let roots = dev.files.drive_root_vms(Some(writes), 0).expect("roots");
+        let roots: Vec<&str> = roots.iter().map(|root| root.drive.as_str()).collect();
+        assert_eq!(roots, [DRIVE], "{writes:?}");
+    }
+    // A folder chosen while Files still listed it makes it none of the drives held here.
+    let chosen = TempDir::new().expect("tempdir");
+    let folder = chosen.path().join("held");
+    let bound = dev.files.set_folder(RESERVED_DRIVE, &folder);
+    bound.expect("bound");
+    assert!(dev.files.held_drives().expect("held").is_empty());
+    let read_only = dev
+        .files
+        .read_only_root_vms(Some(Writes::Shadow), 0)
+        .expect("roots");
+    assert_eq!(read_only.len(), 1);
+}
+
+/// D-94: a log that goes with an operation of somebody else's is told to nobody.
+#[cfg(feature = "module")]
+#[test]
+fn an_answer_does_not_tell_of_a_log_that_went_with_it() {
+    let world = World::new();
+    let _ = world.server.admin_create_drive(RESERVED_DRIVE);
+    let dev = device(&world);
+    let waits = Files::new(
+        SERVER_URL,
+        dev.replica.source(DOMAIN),
+        None,
+        &Layout::under(dev.dir.path()),
+    )
+    .expect("opens");
+    let bundle = write_bundle(&dev.dir, "mine.log", b"a line of mine\n");
+    let note = write_bundle(&dev.dir, "tides.md", b"# Tides\n");
+    waits
+        .send_log(Some(Writes::Open), DEV, &bundle)
+        .expect("queued");
+    let at = Target::Path {
+        drive: DRIVE.to_owned(),
+        path: "tides.md".to_owned(),
+    };
+    let queued = waits.put(&note, &at, &mut |_| {}).expect("queued");
+
+    let answer = keeper_files::module::call(&dev.files, |_| Ok(serde_json::json!({})));
+    let answer = answer.expect("answered");
+    let flushed = answer["flushed"].as_array().expect("a list");
+    assert_eq!(flushed.len(), 1, "{answer}");
+    assert_eq!(flushed[0]["request_id"], queued.request_id.as_str());
+    assert!(dev.files.pending().expect("read").is_empty(), "both went");
 }

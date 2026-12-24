@@ -47,6 +47,9 @@ import type {
   GraphRiverOutput,
   GraphRiverPriority,
   GraphRiverStoneVm,
+  GraphRulesInput,
+  GraphRulesOutput,
+  GraphSetRulesInput,
   GraphStoneMode,
   GraphStoneViewVm,
   GraphValueKind,
@@ -54,6 +57,8 @@ import type {
   GraphWriter,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { programScheme } from "@/lib/sources/program";
+import { openingOf } from "@/lib/sources/resolvers";
 
 export const RIVER_DOMAIN = { domain: "tgdrive", server: "https://hq.example" };
 /**
@@ -133,6 +138,10 @@ let PENDING = new Map<string, Pending>();
 let MADE = new Map<string, Made>();
 /** The nodes an edit waiting there archives. */
 let GONE = new Set<string>();
+/** The rules somebody wrote, by their place. */
+let RULES = new Map<string, string>();
+/** The `AGENTS.md` that lies in a place's folder, by the place. */
+let AGENTS = new Map<string, string>();
 let revision = 0;
 let requests = 0;
 
@@ -186,6 +195,11 @@ export const growRiver = {
     PARENT.delete(id);
   },
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+  /** Tie `from` to `of`, or to the main file that one is a variant of (D-90). */
+  variant(from: string, of: string): void {
+    const to = mainOf(of) ?? of;
+    LINKS.push({ id: `v-${from}-${to}`, from, to, relation: VARIANT_OF });
+  },
   /** What node `id` says of itself, and how its stone is seen. */
   say: (
     id: string,
@@ -261,6 +275,8 @@ export function resetRiverFixture(): void {
   PENDING = new Map();
   MADE = new Map();
   GONE = new Set();
+  RULES = new Map();
+  AGENTS = new Map();
   revision = 0;
   requests = 0;
 
@@ -493,8 +509,9 @@ export function shapeRiver(numbered = true): void {
 export function doingsRiver(): void {
   const module = (id: string, title: string, parent: string, name: string, priority: number) =>
     add(id, title, parent, { module: name, priority });
-  const own = { sync: 10, devices: 20, tokens: 30, jobs: 40, notifications: 50 };
-  const team = { sync: 10, jobs: 40, notifications: 50 };
+  const own = { sync: 10, devices: 20, tokens: 30, jobs: 40, notifications: 50, logs: 60 };
+  // Somebody made a folder of logs in the team's: it is a folder like any other (D-94).
+  const team = { sync: 10, jobs: 40, notifications: 50, logs: 60 };
   for (const [prefix, parent, modules] of [
     ["m", RIVER_IDS.root, own],
     ["mt", TEAM_IDS.folder, team],
@@ -663,7 +680,12 @@ export const OUTSIDE: readonly OutsideNode[] = [
     address: "postgresql://db.example/berths",
     by: "agent",
   },
-  { id: "s-app", kind: "program", title: "Pilot's notes", address: "obsidian://open?vault=pilot" },
+  {
+    id: "s-app",
+    kind: "program",
+    title: "Pilot's notes",
+    address: "obsidian://open?vault=pilot&file=Low%20water",
+  },
   { id: "s-pigeon", kind: "carrier_pigeon", title: "Loft", address: "loft/7" },
 ];
 export const OUTSIDE_FOLDER = "s-outside";
@@ -804,6 +826,27 @@ function heldBy(node: FixtureNode): FixtureNode[] {
   return [...own, ...tagged.sort((a, b) => byText(a.title, b.title) || byText(a.id, b.id))];
 }
 
+const VARIANT_OF = "keeper:variant_of";
+/** The main file `id` is a variant of, while there is one. */
+const mainOf = (id: string): string | undefined =>
+  LINKS.find(({ from, to, relation }) => relation === VARIANT_OF && from === id && NODES.has(to))
+    ?.to;
+const variantsOf = (id: string): FixtureNode[] =>
+  LINKS.filter(({ to, relation }) => relation === VARIANT_OF && to === id)
+    .flatMap(({ from }) => NODES.get(from) ?? [])
+    .sort((a, b) => byText(a.title, b.title));
+/** `variants` of a row, absent without any. */
+const varied = (id: string): { variants?: number } =>
+  variantsOf(id).length === 0 ? {} : { variants: variantsOf(id).length };
+/** The rows of `node`'s list: a variant stands under its main file there (`river.rs` `is_a_row`). */
+function rowsIn(node: FixtureNode): FixtureNode[] {
+  const held = heldBy(node);
+  return held.filter((one) => {
+    const main = mainOf(one.id);
+    return main === undefined || !held.some(({ id }) => id === main);
+  });
+}
+
 /** The module `node` lies in: the nearest collection above it that is one. */
 function moduleOf(node: FixtureNode): GraphRiverNodeVm | null {
   const above = pathTo(node).slice(0, -1);
@@ -821,7 +864,7 @@ function unchosen(node: FixtureNode): string {
 
 /** A collection's members in its own order: priority, then its view's sort. */
 function membersOf(node: FixtureNode, asked?: string | null): FixtureNode[] {
-  const members = heldBy(node);
+  const members = rowsIn(node);
   return ordered(members, comparing(asked ?? node.view?.sort ?? unchosen(node), members));
 }
 
@@ -1097,6 +1140,7 @@ export function riverFrame(input: GraphRiverInput): GraphRiverOutput {
       node: nodeVm(row),
       module: moduleOf(row),
       incoming: linksTo(row.id).length,
+      ...varied(row.id),
       selected: row.id === selected?.id,
     }));
   }
@@ -1314,6 +1358,9 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     locator: locatorOf(node, locator),
     incoming,
     incoming_total: incoming.length,
+    ...(variantsOf(node.id).length === 0 ? {} : { variants: variantsOf(node.id).map(nodeVm) }),
+    ...(mainOf(node.id) === undefined ? {} : { variant_of: nodeVm(get(mainOf(node.id) ?? "")) }),
+    can_vary: locatorOf(node, locator)?.entry_id != null,
     view: node.collection ? viewOf(node) : null,
     editable: true,
     read_only_reason: null,
@@ -1394,7 +1441,9 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
   const pool = direct
     ? scope === null
       ? []
-      : heldBy(scope)
+      : text === null && !hasFilters
+        ? rowsIn(scope)
+        : heldBy(scope)
     : scope !== null
       ? descendants(scope)
       : [...NODES.values()].filter(
@@ -1443,6 +1492,7 @@ export function findNodes(input: GraphFindInput): GraphFindOutput {
       module: listed ? moduleOf(hit) : null,
       tagged: listed && PARENT.get(hit.id) !== scope?.id,
       incoming: linksTo(hit.id).length,
+      ...varied(hit.id),
       file_extension: hit.collection
         ? null
         : (hit.extension ?? (format === "markdown" ? "md" : (format ?? null))),
@@ -1504,8 +1554,15 @@ function topicsBeside(node: FixtureNode): Map<string, string> {
   ]);
 }
 
-/** Why no node may have `address`: the rules of `source_edits.rs`, as far as these drives need them. */
-function refusedAddress(address: string): string | null {
+/**
+ * Why no node may have `address`: the rules of `source_edits.rs`, as far as these drives need them; `programs`
+ * says that the drive takes the address of a place in a program.
+ */
+function refusedAddress(address: string, programs: boolean): string | null {
+  if (programScheme(address) !== null) {
+    if (!programs) return "This drive takes web addresses alone.";
+    if (openingOf("program", address).how === "program") return null;
+  }
   if (/\s/.test(address)) {
     return "keeper cannot keep this address as it is written. A space, and any sign an address may not have, is written encoded: a space is %20.";
   }
@@ -1532,6 +1589,93 @@ function standingAt(place: FixtureNode, address: string): string | undefined {
   );
 }
 
+/** `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave. */
+function proposedAs(proposal: RiverProposal, request: string) {
+  const outcomes: Record<RiverProposal, Record<string, unknown>> = {
+    proposed: { outcome: "proposed", detail: {}, code: null },
+    accepted: { outcome: "accepted", detail: {}, code: null },
+    pending_visibility: { outcome: "pending_visibility", commit_seq: 7, code: null },
+    rejected: { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" },
+    conflict: { outcome: "conflict", detail: {}, code: "revision_conflict" },
+    unread: { ok: false, error: "pending", detail: "keeper could not read the server's answer." },
+    unsent: { outcome: "pending", cause: "graph_unavailable", code: null },
+    refused: {
+      outcome: "pending",
+      state: 'TechnicalRefusal { code: "change_limit" }',
+      code: "change_limit",
+    },
+    fenced: { outcome: "pending", cause: "refused", code: null },
+  };
+  return {
+    ok: true,
+    request_id: request,
+    descriptor: "graph.change",
+    outcome: outcomes[proposal],
+    fenced: proposal === "fenced" ? true : null,
+  };
+}
+
+// ── graph.rules, graph.set_rules ─────────────────────────────────────────────────────────────
+
+/** The most characters of a place's rules (`MAX_RULES_CHARS`). */
+export const MOST_RULES = 8000;
+
+/** Lay an `AGENTS.md` that says `text` into the folder of `place`. */
+export const layAgents = (place: string, text: string) => void AGENTS.set(place, text);
+
+/** `graph.rules`: what `node`'s say, and the file whose text may be copied. */
+export function rulesOf({ node, copy }: GraphRulesInput): GraphRulesOutput {
+  const at = NODES.get(node);
+  const [text, file] = [RULES.get(node), AGENTS.get(node)];
+  return {
+    ok: true,
+    others: [],
+    most: MOST_RULES,
+    ...(text === undefined
+      ? {}
+      : { written: { id: `g-${node}`, title: `Rules of ${at?.title}`, text, waiting: false } }),
+    ...(file === undefined
+      ? {}
+      : {
+          file: {
+            entry_id: `e-${node}-agents`,
+            name: "AGENTS.md",
+            ...(copy === true ? { text: file } : {}),
+          },
+        }),
+    ...(at?.collection === true
+      ? {}
+      : { why: "Rules are written on a place: a folder, a topic or a module." }),
+  };
+}
+
+/** `graph.set_rules`, by the rules of `rules.rs`: kept at once, or proposed by a door that proposes. */
+export function setRules(
+  { node, rules, before }: GraphSetRulesInput,
+  door: RiverDoor = "local",
+  proposal: RiverProposal = "proposed",
+): unknown {
+  const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
+  const long = [...rules].length;
+  if (long > MOST_RULES) {
+    return refused(
+      `These rules have ${long} characters, and ${MOST_RULES} is the most a place can have. Nothing was saved.`,
+    );
+  }
+  const stands = RULES.get(node) ?? "";
+  if (before != null && before !== stands) {
+    return refused(
+      "These rules were changed elsewhere since you opened them, so yours are not saved. Copy what you typed, and open the rules again.",
+    );
+  }
+  requests += 1;
+  const request = `req-${requests}`;
+  if (door === "web") return proposedAs(proposal, request);
+  if (rules.trim() === "") RULES.delete(node);
+  else RULES.set(node, rules);
+  return { ok: true, kept: true, request_id: request, sentence: "Saved.", created_node: null };
+}
+
 /**
  * `graph.edit`: from the person's door, kept in this device's queue (`{ok, kept, sentence}`) and
  * shown as pending until {@link acceptRiverEdits}; from a proposing door, `graph.propose`'s answer
@@ -1542,6 +1686,8 @@ export function editNode(
   input: GraphEditInput,
   door: RiverDoor = "local",
   proposal: RiverProposal = "proposed",
+  /** The drive takes the address of a place in a program (D-93). */
+  programs = false,
 ): unknown {
   const { edit } = input;
   const refused = (sentence: string) => ({ ok: false, kept: false, sentence, request_id: null });
@@ -1566,7 +1712,7 @@ export function editNode(
       if (page === null || address === undefined) {
         return refused("This fixture does not plan that edit.");
       }
-      const why = refusedAddress(address);
+      const why = refusedAddress(address, programs);
       if (why !== null) return refused(why);
       const stands = standingAt(node, address);
       if (stands !== undefined) {
@@ -1581,7 +1727,13 @@ export function editNode(
         {
           title: page.title.trim(),
           parent: node.id,
-          extra: { collection: false, properties: outsideKeeper("https", address) },
+          extra: {
+            collection: false,
+            properties: outsideKeeper(
+              programScheme(address) === null ? "https" : "program",
+              address,
+            ),
+          },
         },
       ] as const;
       change = () => void MADE.set(...made);
@@ -1709,31 +1861,7 @@ export function editNode(
   }
   requests += 1;
   const request = `req-${requests}`;
-  if (door === "web") {
-    // `graph.propose`'s document (`module.rs` `applied()`), with the outcome the server gave.
-    const outcomes: Record<RiverProposal, Record<string, unknown>> = {
-      proposed: { outcome: "proposed", detail: {}, code: null },
-      accepted: { outcome: "accepted", detail: {}, code: null },
-      pending_visibility: { outcome: "pending_visibility", commit_seq: 7, code: null },
-      rejected: { outcome: "rejected", reason: "invalid_change", detail: {}, code: "rejected" },
-      conflict: { outcome: "conflict", detail: {}, code: "revision_conflict" },
-      unread: { ok: false, error: "pending", detail: "keeper could not read the server's answer." },
-      unsent: { outcome: "pending", cause: "graph_unavailable", code: null },
-      refused: {
-        outcome: "pending",
-        state: 'TechnicalRefusal { code: "change_limit" }',
-        code: "change_limit",
-      },
-      fenced: { outcome: "pending", cause: "refused", code: null },
-    };
-    return {
-      ok: true,
-      request_id: request,
-      descriptor: "graph.change",
-      outcome: outcomes[proposal],
-      fenced: proposal === "fenced" ? true : null,
-    };
-  }
+  if (door === "web") return proposedAs(proposal, request);
   change(pendingOf(node.id));
   return {
     ok: true,

@@ -62,7 +62,8 @@ use crate::lifecycle::{Lifecycle, LifecycleError};
 use crate::outcome::{GraphOutcome, PendingCause};
 use crate::protocol::change::{Change, ChangeOp};
 use crate::protocol::generated::{GENERATOR, GENERATOR_NAME, SOURCE_NAME};
-use crate::protocol::inverse::{PreviewOutcome, Reverse};
+use crate::protocol::inverse::{Plan, PreviewOutcome, Reverse};
+use crate::protocol::proposal::{Decision, Verdict};
 use crate::protocol::review::Target;
 use crate::protocol::tag::normalise;
 use crate::protocol::wire::{HistoryFilter, ProposalRow};
@@ -194,6 +195,9 @@ struct Inner {
     /// Set where this composition serves keeper's own window
     /// ([`GraphModule::editing`]).
     editor: std::sync::OnceLock<DomainKinds>,
+    /// Which domains take the address of a place in a program
+    /// ([`GraphModule::taking_programs`]); without it none does.
+    programs: std::sync::OnceLock<TakesPrograms>,
     /// Where the socket's proposals are recorded, when this composition ties
     /// what was handed in ([`GraphModule::tying`]).
     hand_ins: std::sync::OnceLock<PathBuf>,
@@ -260,6 +264,10 @@ pub(crate) static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 pub const WAITING_HERE: &str = "This node has an edit waiting to sync on this device: it can \
      be changed from keeper itself until that edit is sent.";
 
+/// Answers whether a domain's graph takes the address of a place in a program,
+/// from what its server last told this device: `(server, domain)`.
+pub type TakesPrograms = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 /// The graph module: the facade bound to `keeper-graph-api`'s operations.
 pub struct GraphModule {
     facade: Arc<GraphFacade>,
@@ -315,6 +323,7 @@ impl GraphModule {
                     texts,
                     live: std::sync::OnceLock::new(),
                     editor: std::sync::OnceLock::new(),
+                    programs: std::sync::OnceLock::new(),
                     hand_ins: std::sync::OnceLock::new(),
                 }),
             }),
@@ -328,6 +337,15 @@ impl GraphModule {
     #[must_use]
     pub fn editing(self, kinds: DomainKinds) -> Self {
         let _ = self.facade.inner.editor.set(kinds);
+        self
+    }
+
+    /// This composition with what tells which domains take the address of a
+    /// place in a program (D-93), asked at each edit. Without it such an
+    /// address is refused everywhere, with the reason.
+    #[must_use]
+    pub fn taking_programs(self, takes: TakesPrograms) -> Self {
+        let _ = self.facade.inner.programs.set(takes);
         self
     }
 
@@ -424,14 +442,26 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.history", history);
         bind!(b, f, read, "graph.unreviewed", unreviewed);
         bind!(b, f, write, "graph.propose", propose);
-        bind!(b, f, decide, "graph.decide", decide);
+        // `graph.decide` and `graph.reverse` read who calls: a program on this
+        // device takes no version's name away by either.
+        let facade = Arc::clone(f);
+        b.decide("graph.decide", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.decide(context.witness(), local, input).await }
+        });
         bind!(b, f, read, "graph.proposal", proposal);
         bind!(b, f, read, "graph.proposals", proposals);
         bind!(b, f, read, "graph.outline", outline);
         bind!(b, f, read, "graph.neighbours", neighbours);
         bind!(b, f, decide, "graph.acknowledge", acknowledge);
         bind!(b, f, read, "graph.preview_reversal", preview_reversal);
-        bind!(b, f, decide, "graph.reverse", reverse);
+        let facade = Arc::clone(f);
+        b.decide("graph.reverse", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.reverse(context.witness(), local, input).await }
+        });
         bind!(b, f, read, "graph.status", status);
         bind!(b, f, read, "graph.context_map", context_map);
         bind!(b, f, read, "graph.context_query", context_query);
@@ -442,6 +472,7 @@ impl Module for GraphModule {
         bind!(b, f, read, "graph.vocabulary", vocabulary);
         bind!(b, f, read, "graph.level", level);
         bind!(b, f, read, "graph.notes", notes);
+        bind!(b, f, read, "graph.rules", rules);
         // `graph.search` and `graph.cypher` read who calls: one place among
         // those that run is the person's.
         let facade = Arc::clone(f);
@@ -462,6 +493,23 @@ impl Module for GraphModule {
             let facade = Arc::clone(&facade);
             let local = context.caller().is_local();
             async move { facade.edit(context.witness(), local, input).await }
+        });
+        // An edit like those, by a name of its own.
+        let facade = Arc::clone(f);
+        b.write("graph.set_rules", move |context, input: api::SetRules| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            let (target, edit) = input.edit();
+            async move {
+                let input = api::Edit { target, edit };
+                facade.edit(context.witness(), local, input).await
+            }
+        });
+        let facade = Arc::clone(f);
+        b.write("graph.edit_version", move |context, input| {
+            let facade = Arc::clone(&facade);
+            let local = context.caller().is_local();
+            async move { facade.edit_version(context.witness(), local, input).await }
         });
         let facade = Arc::clone(f);
         b.stream("graph.watch", move |context, input| {
@@ -520,6 +568,10 @@ const ENTRY_NODE_ELSEWHERE: &str =
 /// to everyone but keeper's own window (D-59).
 pub const MARK_ELSEWHERE: &str = "Only keeper's own editor says that a note was written in it.";
 
+/// Why a change that takes a version's name away is refused to everyone but the
+/// person at keeper's own window (D-90).
+pub const NAMES_STAY: &str = crate::ui::version_edits::NAMES_STAY;
+
 /// Whether `edit` names an entry this module cannot place ([`ENTRY_NODE_ELSEWHERE`]).
 fn entry_node(edit: &api::GraphEditVm) -> bool {
     matches!(edit, api::GraphEditVm::CreateEntryNode { .. })
@@ -547,6 +599,8 @@ pub(crate) enum Asked {
     Tie(Tie),
     /// What an agent handed in and its person approved (D-80).
     HandIn(keeper_files_api::hand_in::HandIn),
+    /// A version's name, or a variant's tie (D-90).
+    Version(api::GraphVersionEditVm),
 }
 
 /// What one look at a hand-in the person approved came to (D-80).
@@ -781,6 +835,22 @@ impl GraphFacade {
             .all(|node| kept.iter().any(|written| written.node_id == *node))
     }
 
+    /// Whether the caller is the person at keeper's own window: `local` in a
+    /// composition it stands in front of. The command line is local as well, and an
+    /// agent may run it.
+    fn at_the_window(&self, local: bool) -> bool {
+        local && self.inner.editor.get().is_some()
+    }
+
+    /// Why another program may not do `ops`, where they take the name of a version
+    /// away or may ([`written::would_take_a_name`]).
+    async fn takes_a_name(source: &Source, ops: &[ChangeOp]) -> Option<&'static str> {
+        let (looking, ops) = (source.clone(), ops.to_vec());
+        tokio::task::spawn_blocking(move || written::would_take_a_name(&looking, &ops))
+            .await
+            .unwrap_or(Some(NAMES_STAY))
+    }
+
     async fn apply_or_enqueue(&self, input: api::Targeted, queue: bool, local: bool) -> Value {
         let Opened {
             source, lifecycle, ..
@@ -792,9 +862,14 @@ impl GraphFacade {
             Ok(change) => change,
             Err(error) => return error,
         };
-        let again = local && self.inner.editor.get().is_some();
-        if Self::marks(&source, &lifecycle, &change, again).await {
+        let window = self.at_the_window(local);
+        if Self::marks(&source, &lifecycle, &change, window).await {
             return fail("forbidden", MARK_ELSEWHERE);
+        }
+        if !window {
+            if let Some(why) = Self::takes_a_name(&source, change.ops()).await {
+                return fail("forbidden", why);
+            }
         }
         if !queue {
             return blocking(&source, &lifecycle, move |client, lifecycle| {
@@ -1284,8 +1359,10 @@ impl GraphFacade {
                 return reply(fail("invalid_change", ENTRY_NODE_ELSEWHERE));
             }
             let planning = source.clone();
+            let programs = self.programs(&input.target.server);
             let (planned, stands) = tokio::task::spawn_blocking(move || {
-                let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database);
+                let graph = crate::ui::Graph::new(planning.replica.as_ref(), &planning.database)
+                    .taking_programs(programs(&planning.database));
                 let mut mint = || ulid::Ulid::new().to_string();
                 let nothing = crate::ui::Overlay::empty();
                 let planned = crate::ui::plan(&graph, &nothing, &edit, &|_| None, &mut mint);
@@ -1318,6 +1395,9 @@ impl GraphFacade {
         if Self::marks(&source, &lifecycle, &proposal.change, false).await {
             return reply(fail("forbidden", MARK_ELSEWHERE));
         }
+        if let Some(why) = Self::takes_a_name(&source, proposal.change.ops()).await {
+            return reply(fail("forbidden", why));
+        }
         reply(
             blocking(&source, &lifecycle, move |client, lifecycle| {
                 applied(lifecycle, client.propose(&proposal))
@@ -1326,7 +1406,7 @@ impl GraphFacade {
         )
     }
 
-    pub async fn decide(&self, _: &Decide, input: api::Targeted) -> Reply {
+    pub async fn decide(&self, _: &Decide, local: bool, input: api::Targeted) -> Reply {
         let Opened {
             source, lifecycle, ..
         } = match self.open(&input.target) {
@@ -1337,8 +1417,22 @@ impl GraphFacade {
             Ok(d) => d,
             Err(r) => return reply(fail(r.code(), "payload")),
         };
+        // An approval is the person's act, and the server cannot tell a program
+        // that gives it on this device from them.
+        let looked_at = !self.at_the_window(local) && decision.verdict == Verdict::Approve;
+        let looking = source.clone();
         reply(
             blocking(&source, &lifecycle, move |client, lifecycle| {
+                if looked_at {
+                    match proposed_ops(&client, &decision) {
+                        Ok(ops) => {
+                            if let Some(why) = written::would_take_a_name(&looking, &ops) {
+                                return fail("forbidden", why);
+                            }
+                        }
+                        Err(refusal) => return refusal,
+                    }
+                }
                 applied(lifecycle, client.decide(&decision))
             })
             .await,
@@ -1498,7 +1592,7 @@ impl GraphFacade {
         )
     }
 
-    pub async fn reverse(&self, _: &Decide, input: api::Reverse) -> Reply {
+    pub async fn reverse(&self, _: &Decide, local: bool, input: api::Reverse) -> Reply {
         let Opened {
             source, lifecycle, ..
         } = match self.open(&input.target) {
@@ -1507,6 +1601,7 @@ impl GraphFacade {
         };
         let id = input.event_id;
         let approval_id = input.approval_id;
+        let window = self.at_the_window(local);
         reply(
             blocking(&source, &lifecycle, move |client, lifecycle| {
                 let preview = match client.preview_reversal(&id) {
@@ -1518,7 +1613,11 @@ impl GraphFacade {
                     PreviewOutcome::ApprovalRequired => approval_id.is_some(),
                     PreviewOutcome::Conflict | PreviewOutcome::Rejected => false,
                 };
+                // Taking back the change that gave a name takes the name away.
+                let takes =
+                    |plan: &Plan| !window && plan.ops.iter().any(written::plans_to_take_a_name);
                 match preview.plan.as_ref().filter(|_| ready) {
+                    Some(plan) if takes(plan) => fail("forbidden", NAMES_STAY),
                     Some(plan) => match Reverse::of(plan, approval_id, None) {
                         Ok(reverse) => applied(lifecycle, client.reverse(&reverse)),
                         Err(r) => fail(r.code(), "reverse"),
@@ -1547,6 +1646,13 @@ impl GraphFacade {
             .ok_or_else(unknown_domain)?;
         let source = binding.source.clone()?;
         Ok((binding, source))
+    }
+
+    /// Whether a domain of `server` takes the address of a place in a program:
+    /// a file is read for it, so it is asked where the edit is planned.
+    fn programs(&self, server: &str) -> impl Fn(&str) -> bool + Send + 'static {
+        let (takes, server) = (self.inner.programs.get().cloned(), server.to_owned());
+        move |domain| takes.as_ref().is_some_and(|takes| takes(&server, domain))
     }
 
     /// Use only the bound remote port. No queue, projection, flush or
@@ -1705,6 +1811,37 @@ impl GraphFacade {
         .await
     }
 
+    /// `graph.rules`: what the rules of one place say, from the domain's replica
+    /// with this device's waiting edits.
+    pub async fn rules(&self, _: &Read, input: api::Rules) -> Reply {
+        let (binding, source) = self.bound(&input.target)?;
+        let (state, server) = (self.inner.config.state.clone(), binding.server.clone());
+        let texts = self.inner.texts.clone();
+        reading(move || {
+            let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+            let overlay = crate::river::overlay(&graph, &source, &state, &server);
+            let read = crate::ui::rules::read(&graph, &overlay, &input.node);
+            let mut rules = read.map_err(|sentence| {
+                if sentence == crate::ui::NO_NODE {
+                    unknown_domain()
+                } else {
+                    OpError::new(ErrorCode::Unavailable, "graph_unavailable", sentence)
+                }
+            })?;
+            if let Some(file) = rules.file.take_if(|_| input.copy) {
+                let text = match &texts {
+                    Some(texts) => {
+                        texts.text(&server, &source.database, &file.entry_id, MOST_WORDS)
+                    }
+                    None => api::EntryText::Unreadable("no files are open here".to_owned()),
+                };
+                rules.file = Some(crate::ui::rules::copied(file, text));
+            }
+            Ok(rules)
+        })
+        .await
+    }
+
     /// `graph.watch` (RJ/AD-3, KD/AD-9): a tick after each commit that
     /// changes the domain's graph rows, from its replica; a domain not
     /// bound here is the stream's one answer.
@@ -1828,6 +1965,64 @@ impl GraphFacade {
         }
     }
 
+    /// `graph.edit_version` (D-90): what a person says of a version of a file or
+    /// of a file made from another, planned, kept and sent as
+    /// [`GraphFacade::edit`] does an edit. Where another device was first a name is
+    /// refused and asked for again by the person: they see what stands there now,
+    /// and no name of the other is lost. A variant's tie is planned again.
+    pub async fn edit_version(&self, _: &Write, local: bool, input: api::EditVersion) -> Reply {
+        let variant = matches!(input.edit, api::GraphVersionEditVm::Variant { .. });
+        if variant && !local {
+            return edit_answer(refused_edit(ENTRY_NODE_ELSEWHERE.to_owned()));
+        }
+        let (_, source) = self.bound(&input.target)?;
+        // The drive took it a moment ago; its rows may still be on their way.
+        let arrived = || {
+            let graph = crate::ui::Graph::new(source.replica.as_ref(), &source.database);
+            match &input.edit {
+                api::GraphVersionEditVm::Name {
+                    entry_id, revision, ..
+                } => graph.entry_reached(entry_id, revision),
+                api::GraphVersionEditVm::Variant { entry_id, .. } => graph.has_entry(entry_id),
+            }
+        };
+        let started = Instant::now();
+        while source.replica.state().link == LinkState::Connected
+            && !arrived()
+            && started.elapsed() < ROWS_WITHIN
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let asked = Asked::Version(input.edit);
+        let mut attempts = 0;
+        loop {
+            let once = self.edit_once(local, &input.target, &asked, false, None);
+            return edit_answer(match once.await? {
+                Edited::Kept { answer, .. } => *answer,
+                Edited::Refused {
+                    overtaken: true,
+                    by_server,
+                    sentence,
+                } => {
+                    // What stands there now, before anything is asked again.
+                    source.replica.sync_now();
+                    tokio::time::sleep(OVERTAKEN_FOR).await;
+                    attempts += 1;
+                    // The file is copied already, and the drive's import may have made its
+                    // node a moment before: that node is tied, as a filing goes on.
+                    if variant && attempts < FILING_ATTEMPTS {
+                        continue;
+                    }
+                    refused_edit(match by_server && !variant {
+                        true => crate::ui::version_edits::NAMES_MOVED.to_owned(),
+                        false => sentence,
+                    })
+                }
+                Edited::Refused { sentence, .. } => refused_edit(sentence),
+            });
+        }
+    }
+
     /// Send what waits for the domain, while its link is up, and give it time
     /// to arrive: a filing planned over an edit not sent yet would hold it, and
     /// where another device was first both would be refused together, the
@@ -1942,6 +2137,7 @@ impl GraphFacade {
         // Who sits at keeper's own window, and no other caller, may have the
         // note they begin there marked as theirs.
         let window = self.inner.editor.get().filter(|_| local).cloned();
+        let programs = self.programs(&server);
         let editing = window.is_some();
         if editing {
             self.saved_again(target, asked);
@@ -1953,6 +2149,7 @@ impl GraphFacade {
                 .reading(documents)
                 .by(person)
                 .with_item(item)
+                .taking_programs(programs(&planning.database))
                 .freeing(freeing);
             let overlay = crate::river::overlay(&graph, &planning, &state, &server);
             let mut mint = || ulid::Ulid::new().to_string();
@@ -1960,6 +2157,7 @@ impl GraphFacade {
                 Asked::Edit(edit) => crate::ui::plan(&graph, &overlay, edit, &|_| None, &mut mint),
                 Asked::Tie(tie) => crate::ui::plan_tie(&graph, &overlay, tie, &mut mint),
                 Asked::HandIn(asked) => crate::ui::plan_hand_in(&graph, &overlay, asked, &mut mint),
+                Asked::Version(edit) => crate::ui::plan_version(&graph, &overlay, edit, &mut mint),
             };
             let stands = match (&planned, &edit) {
                 (Err(sentence), Asked::Edit(edit)) if sentence == STANDS => {
@@ -1974,7 +2172,11 @@ impl GraphFacade {
         let planned = match planned {
             Ok(planned) => planned,
             // The graph is right already: nothing to keep, and no refusal.
-            Err(sentence) if sentence == crate::ui::UNCHANGED || stands.is_some() => {
+            Err(sentence)
+                if sentence == crate::ui::UNCHANGED
+                    || sentence == crate::ui::rules::AS_THEY_ARE
+                    || stands.is_some() =>
+            {
                 let answer = EditAnswer {
                     ok: true,
                     sentence,
@@ -2003,6 +2205,9 @@ impl GraphFacade {
                 tokio::task::spawn_blocking(move || written::would_mark(&looking, &ops)).await;
             if !marked.is_ok_and(|nodes| nodes.is_empty()) {
                 return refused(MARK_ELSEWHERE);
+            }
+            if let Some(why) = Self::takes_a_name(&source, planned.change.ops()).await {
+                return refused(why);
             }
         }
         // Filing and its undo have no word in the mark, whoever asks: only a note
@@ -2874,6 +3079,21 @@ fn describe_sources(rows: &[ProposalRow]) -> Vec<String> {
         }
     }
     ids.into_iter().collect()
+}
+
+/// What the revision `decision` is on would change, or why that cannot be read:
+/// nobody approves for a person what they could not look at.
+fn proposed_ops(client: &GraphClient, decision: &Decision) -> Result<Vec<ChangeOp>, Value> {
+    let rows = client
+        .proposal(&decision.proposal_id)
+        .map_err(|error| fail("refused", &error.to_string()))?;
+    let row = rows
+        .iter()
+        .find(|row| row.revision == decision.proposal_revision);
+    let row = row.ok_or_else(|| fail("not_found", "no such revision of this proposal"))?;
+    change::parse(&row.change, normalise)
+        .map(|change| change.ops().to_vec())
+        .map_err(|refusal| fail(refusal.code(), "the proposal"))
 }
 
 /// `graph.proposal`'s answer: the revisions, and the place of each document

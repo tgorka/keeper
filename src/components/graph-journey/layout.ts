@@ -573,6 +573,9 @@ export function aboveBar(box: Rect, height: number, room: number): Rect {
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
 /** A stone's counts line: "11 collections · 47 files"; an empty one is "Nothing here yet". */
+/** What a row says of the files that are variants of its own (D-90). */
+export const variantsLine = (count: number): string => plural(count, "variant", "variants");
+
 export function countsLine(stone: GraphRiverStoneVm): string {
   const parts: string[] = [];
   if (stone.collections > 0) parts.push(plural(stone.collections, "collection", "collections"));

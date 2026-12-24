@@ -18,7 +18,8 @@ use std::path::PathBuf;
 use keeper_files_api::rows::{
     ApprovalBasis, Entry, Event, Kind, Op, Operation, OriginClass, Outcome,
 };
-use keeper_files_api::versions::{FileVersion, VersionChange};
+use keeper_files_api::versions::{FileVersion, VersionChange, VersionName};
+use keeper_graph_protocol::{file_ref, okf};
 use keeper_ports::transfer::Progress;
 use serde_json::{json, Value};
 
@@ -43,6 +44,8 @@ pub struct VersionsPage {
     pub next: Option<String>,
     /// The version the file holds now, whatever page this is.
     pub newest: Option<String>,
+    /// Whether this drive knows names of versions (graph-modules E09 S3).
+    pub can_name: bool,
 }
 
 /// What became of a version somebody wanted back.
@@ -72,6 +75,7 @@ struct Stood {
     change: VersionChange,
     size: Option<u64>,
     content_id: String,
+    names: Vec<VersionName>,
 }
 
 /// Everything a file held, the oldest first.
@@ -99,10 +103,26 @@ impl Past {
         }
     }
 
+    /// The place of the version that stood at `revision`.
+    fn place(&self, revision: &str) -> Option<usize> {
+        let found = self.revisions.iter().rfind(|(at, _)| at == revision)?;
+        Some(found.1)
+    }
+
     /// The version that stood at `revision`.
     fn at(&self, revision: &str) -> Option<&Stood> {
-        let found = self.revisions.iter().rfind(|(at, _)| at == revision)?;
-        self.versions.get(found.1)
+        self.versions.get(self.place(revision)?)
+    }
+
+    /// Give each version its names: one holds on whichever revision of it it
+    /// stands. A name at a revision the file never had is no version's.
+    fn name(&mut self, names: Vec<VersionName>) {
+        for name in names {
+            let place = self.place(&name.revision);
+            if let Some(version) = place.and_then(|at| self.versions.get_mut(at)) {
+                version.names.push(name);
+            }
+        }
     }
 
     /// The file's revision now.
@@ -140,6 +160,7 @@ fn stood(event: &Event, op: &Op, content_id: &str, again: bool) -> Stood {
             .and_then(|value| value.get("size"))
             .and_then(Value::as_u64),
         content_id: content_id.to_owned(),
+        names: Vec::new(),
     }
 }
 
@@ -168,6 +189,7 @@ impl Names<'_> {
             change: stood.change,
             size: stood.size,
             content_id: stood.content_id.clone(),
+            names: stood.names.clone(),
         }
     }
 }
@@ -196,7 +218,7 @@ impl Files {
     }
 
     /// The live file `target` names.
-    fn file_at(&self, target: &Target) -> Result<Entry, FilesError> {
+    pub(crate) fn file_at(&self, target: &Target) -> Result<Entry, FilesError> {
         self.guard_left()?;
         let entry = self.resolve(target)?;
         if entry.kind == Kind::File {
@@ -213,8 +235,70 @@ impl Files {
         Ok(past)
     }
 
+    /// [`Files::past`], each version with its names: for whoever is shown one.
+    fn named_past(&self, entry_id: &str) -> Result<Past, FilesError> {
+        let mut past = self.past(entry_id)?;
+        past.name(self.names_given(entry_id)?);
+        Ok(past)
+    }
+
+    /// The names given to revisions of file `entry_id`, as this device's rows
+    /// have them: from every node that stands for the file, an archived one too,
+    /// for each of them keeps its version. A list keeper cannot read says none.
+    fn names_given(&self, entry_id: &str) -> Result<Vec<VersionName>, FilesError> {
+        let found = self.source.replica.query(
+            &format!(
+                "SELECT json_extract(properties, '$.\"{0}\"') AS names FROM kg_nodes \
+                 WHERE graph = ?1 AND kind = 'Resource' AND instr(properties, '{0}') > 0 \
+                 AND json_valid(properties) \
+                 AND json_extract(properties, '$.\"$locator\".locator') = ?2 ORDER BY id",
+                okf::VERSIONS
+            ),
+            &[
+                json!(self.at().domain),
+                json!(file_ref::text(&self.at().domain, entry_id)),
+            ],
+        );
+        let rows = match found {
+            Ok(rows) => rows,
+            Err(error) if crate::graph::absent_table(&error) => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut names: Vec<VersionName> = Vec::new();
+        for row in rows {
+            let list = row.get("names").and_then(Value::as_str);
+            let list = list.and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let Some(list) = list.filter(okf::admits_versions) else {
+                continue;
+            };
+            for name in serde_json::from_value::<Vec<VersionName>>(list).unwrap_or_default() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Whether this drive's graph has the name `keeper:versions`, as this device
+    /// holds it: a change that uses a name it does not declare is refused whole.
+    fn declares_names(&self) -> Result<bool, FilesError> {
+        let found = self.source.replica.query(
+            "SELECT 1 AS one FROM kg_nodes WHERE graph = ?1 AND kind = 'Vocabulary' \
+             AND lifecycle = 'active' AND json_valid(properties) \
+             AND json_extract(properties, '$.\"$definition\".defines') = ?2 LIMIT 1",
+            &[json!(self.at().domain), json!(okf::VERSIONS)],
+        );
+        match found {
+            Ok(rows) => Ok(!rows.is_empty()),
+            Err(error) if crate::graph::absent_table(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The versions of the file `target` names, the newest first: at most
-    /// `limit` of those before the version `before`, or from the newest on.
+    /// `limit` of those before the version `before`, or from the newest on; with
+    /// `named` only those that have a name, however far back they lie.
     ///
     /// # Errors
     ///
@@ -226,9 +310,10 @@ impl Files {
         target: &Target,
         before: Option<&str>,
         limit: usize,
+        named: bool,
     ) -> Result<VersionsPage, FilesError> {
         let entry = self.file_at(target)?;
-        let past = self.past(&entry.id)?;
+        let past = self.named_past(&entry.id)?;
         let end = match before {
             None => past.versions.len(),
             Some(before) => past
@@ -237,14 +322,24 @@ impl Files {
                 .position(|version| version.revision == before)
                 .ok_or_else(|| no_version(before))?,
         };
-        let start = end.saturating_sub(limit.max(1));
-        let page = &past.versions[start..end];
+        let mut page: Vec<&Stood> = past.versions[..end]
+            .iter()
+            .rev()
+            .filter(|one| !named || !one.names.is_empty())
+            .take(limit.max(1).saturating_add(1))
+            .collect();
+        let more = page.len() > limit.max(1);
+        page.truncate(limit.max(1));
         let mut names = self.names();
         Ok(VersionsPage {
             entry: self.listed(&entry)?,
-            versions: page.iter().rev().map(|one| names.shown(one)).collect(),
-            next: (start > 0).then(|| page[0].revision.clone()),
+            next: page
+                .last()
+                .filter(|_| more)
+                .map(|oldest| oldest.revision.clone()),
+            versions: page.into_iter().map(|one| names.shown(one)).collect(),
             newest: past.versions.last().map(|newest| newest.revision.clone()),
+            can_name: self.declares_names()?,
         })
     }
 
@@ -260,7 +355,7 @@ impl Files {
         revisions: [&str; 2],
     ) -> Result<(Entry, [FileVersion; 2]), FilesError> {
         let entry = self.file_at(target)?;
-        let past = self.past(&entry.id)?;
+        let past = self.named_past(&entry.id)?;
         let mut names = self.names();
         let mut one = |revision: &str| {
             let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
@@ -289,7 +384,7 @@ impl Files {
         let Some(revision) = revision.filter(|asked| *asked != entry.revision) else {
             return self.get(target, progress).map(|fetched| (fetched, None));
         };
-        let past = self.past(&entry.id)?;
+        let past = self.named_past(&entry.id)?;
         let stood = past.at(revision).ok_or_else(|| no_version(revision))?;
         let version = self.names().shown(stood);
         let fetched = self.get_version(&entry, &version, progress)?;
@@ -361,6 +456,23 @@ impl Files {
             }
         }
         Ok(done)
+    }
+
+    /// The content of `entry`'s newest version and its size, as the server has it now:
+    /// this device's row may still be on its way. `None` where this device holds
+    /// bytes of it that were not sent.
+    pub(crate) fn newest_content(
+        &self,
+        entry: &Entry,
+    ) -> Result<Option<(String, u64)>, FilesError> {
+        let past = self.past(&entry.id)?;
+        if self.has_unsent(entry, &past)? {
+            return Ok(None);
+        }
+        let newest = past.versions.last();
+        let held = newest.and_then(|newest| Some((newest.content_id.clone(), newest.size?)));
+        held.map(Some)
+            .ok_or_else(|| FilesError::Row(format!("{} holds no content", entry.id)))
     }
 
     /// Whether this device holds bytes of `entry` that the server never had: a

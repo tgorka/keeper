@@ -619,6 +619,15 @@
           }
         },
         {
+          "id": "logs.open",
+          "module": "app",
+          "component": "logs.open",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
           "id": "source.open",
           "module": "app",
           "component": "source.open",
@@ -664,6 +673,15 @@
           "id": "notifications.settings",
           "module": "app",
           "component": "notifications.settings",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "logs.settings",
+          "module": "app",
+          "component": "logs.settings",
           "condition": {
             "capability": null,
             "tier": null
@@ -751,6 +769,15 @@
           "id": "notifications.view",
           "module": "app",
           "component": "notifications.view",
+          "condition": {
+            "capability": null,
+            "tier": null
+          }
+        },
+        {
+          "id": "logs.view",
+          "module": "app",
+          "component": "logs.view",
           "condition": {
             "capability": null,
             "tier": null

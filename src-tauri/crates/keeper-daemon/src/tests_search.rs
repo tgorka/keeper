@@ -229,7 +229,7 @@ async fn search(d: &LocalDispatcher, mut input: Value) -> Value {
     d.call("graph.search", input).await.expect("an answer")
 }
 
-async fn until_built(d: &LocalDispatcher) {
+pub(crate) async fn until_built(d: &LocalDispatcher) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let index = search(d, json!({"text": "x"})).await["index"].take();
@@ -261,7 +261,7 @@ fn marked(hit: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn index_of(dir: &Path) -> PathBuf {
+pub(crate) fn index_of(dir: &Path) -> PathBuf {
     let server = keeper_ports::server::ServerUrl::parse(TEST_SERVER)
         .unwrap()
         .unwrap();
@@ -1156,7 +1156,7 @@ impl Lender {
             json!({"entry_id": entry, "revision": "1", "content_id": blob_id(text.as_bytes()),
                    "node_id": null})
         };
-        let mut answer = json!({"version": 2, "profile": PROFILE, "epoch": "1"});
+        let mut answer = json!({"version": params["version"], "profile": PROFILE, "epoch": "1"});
         if params["kind"] == "manifest" {
             let generation = hex(blob_id(format!("{texts:?}").as_bytes()));
             let known = params["known"] == json!(generation);
@@ -1165,6 +1165,7 @@ impl Lender {
             answer["expires_ms"] = json!(expires);
             answer["nodes"] = json!([]);
             answer["edges"] = json!([]);
+            answer["rules"] = json!([]);
             let files = texts.iter().filter(|_| !known).map(|(entry, text)| {
                 let mut file = pin(entry, text);
                 file["size"] = json!(text.len());

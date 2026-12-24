@@ -1,7 +1,7 @@
 /**
  * Reusable River Journey modal dialog for creating files (`.md`), adding files, creating folders
- * (stones), adding web pages, renaming files/folders, and confirming deletions (with Rust's `deletePlan`
- * when available).
+ * (stones), adding web pages and other addresses, making variants of a file, renaming files/folders, and
+ * confirming deletions (with Rust's `deletePlan` when available).
  *
  * In a drive with an inbox something new waits there, meant for the place it was made on; the dialog
  * says so, and `Put it there now` skips the wait for this one alone (graph-modules E04).
@@ -10,12 +10,23 @@
  * guard so Escape always works even during loading/refusal, restores focus on close, and never
  * auto-focuses the destructive Delete button.
  */
-import { FilePlus, Files, FolderPlus, Globe, Loader2, Pencil, Trash2, X } from "lucide-react";
+import {
+  CopyPlus,
+  FilePlus,
+  Files,
+  FolderPlus,
+  Globe,
+  Loader2,
+  Pencil,
+  Trash2,
+  X,
+} from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { asciiAddress } from "@/lib/sources/address";
+import { keptAddress, programScheme } from "@/lib/sources/program";
+import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";
 import {
   type AddedPage,
@@ -29,11 +40,14 @@ import {
   deleteJourneyNode,
   destinationOf,
   driveNameOf,
+  makeVariant,
   planDeleteJourneyNode,
+  planVariant,
   renameJourneyNode,
 } from "./drive-actions";
 import { DriveMark } from "./drive-marks";
 import type { JourneyFilesShell } from "./shell-port";
+import type { TopicDone } from "./topics";
 
 /**
  * Where an action may be done: the folder something new goes to, or the node renamed or deleted, in
@@ -52,15 +66,20 @@ export type JourneyActionRequest = InDrives &
     | { kind: "add-page"; parentId: string; parentTitle: string; address?: string }
     | { kind: "rename"; node: GraphRiverNodeVm; currentName: string }
     | { kind: "delete"; node: GraphRiverNodeVm }
-    // Another dialog's ({@link LeaveOutDialog}), which stands in this one's place.
+    /** A file of its own that starts as this one is, kept beside its main file (D-90). */
+    | { kind: "variant"; node: GraphRiverNodeVm }
+    // Other dialogs' (`LeaveOutDialog`, `RulesDialog`), which stand in this one's place.
     | { kind: "leave-out"; node: GraphRiverNodeVm }
+    | { kind: "rules"; node: GraphRiverNodeVm }
   );
 
 export type JourneyActionOutcome =
   | { kind: "created"; item: CreatedItem }
   | { kind: "added"; page: AddedPage; drive: DomainVm; title: string; parentTitle: string }
   | { kind: "renamed"; nodeId: string; name: string; title: string; proposed?: boolean }
-  | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean };
+  | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean }
+  /** A place's rules were written: the line that says so, with its way back. */
+  | { kind: "ruled"; done: TopicDone };
 
 export interface JourneyActionDialogProps {
   request: JourneyActionRequest | null;
@@ -102,7 +121,7 @@ export function JourneyActionDialog({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const busyRef = useRef(false);
   const [name, setName] = useState("");
-  /** A web page's title; its address is the name. */
+  /** The title of what is added by its address, which is the name. */
   const [pageTitle, setPageTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -111,8 +130,12 @@ export function JourneyActionDialog({
   const [deletePlan, setDeletePlan] = useState<DeleteNodePlan | null>(null);
   const [planningDelete, setPlanningDelete] = useState(false);
   const [files, setFiles] = useState<readonly File[]>([]);
+  /** Whether the drive takes the address of a place in a program; `null` until that is known. */
+  const [programs, setPrograms] = useState<boolean | null>(null);
   /** Where this goes unless it is put there now: whether it waits in the inbox, and for a place. */
   const [waits, setWaits] = useState<{ meant: boolean } | null>(null);
+  /** The main file a variant will stand beside, once it is known. */
+  const [beside, setBeside] = useState<string | null>(null);
 
   const restoreFocusAndClose = useCallback(() => {
     const returnTo = previousFocusRef.current;
@@ -126,7 +149,7 @@ export function JourneyActionDialog({
   useEffect(() => {
     const again = started.current === request;
     started.current = request;
-    if (request === null || request.kind === "leave-out") return;
+    if (request === null || request.kind === "leave-out" || request.kind === "rules") return;
     if (previousFocusRef.current === null && document.activeElement instanceof HTMLElement) {
       previousFocusRef.current = document.activeElement;
     }
@@ -136,6 +159,38 @@ export function JourneyActionDialog({
     setNotice(null);
     setDeletePlan(null);
     setPlanningDelete(false);
+    if (request.kind === "variant") {
+      const typed = () => inputRef.current !== null && inputRef.current.value !== filled.current;
+      setBeside(null);
+      if (!again || !typed()) {
+        filled.current = "";
+        setName("");
+        requestAnimationFrame(() => inputRef.current?.focus());
+      }
+      let open = true;
+      planVariant(client, domain, target).then(
+        ({ copied, main }) => {
+          if (!open) return;
+          setBeside(main.name);
+          if (typed()) return;
+          // It begins as the file's own name: what tells this one apart is written behind it.
+          const dot = copied.name.lastIndexOf(".");
+          const stem = dot > 0 ? dot : copied.name.length;
+          filled.current = `${copied.name.slice(0, stem)} ${copied.name.slice(stem)}`;
+          setName(filled.current);
+          requestAnimationFrame(() => {
+            inputRef.current?.focus();
+            inputRef.current?.setSelectionRange(stem + 1, stem + 1);
+          });
+        },
+        (err: unknown) => {
+          if (open) setError(actionErrorSentence(err, "keeper could not read this file's name."));
+        },
+      );
+      return () => {
+        open = false;
+      };
+    }
     if (request.kind === "rename") {
       const show = (shown: string) => {
         filled.current = shown;
@@ -166,7 +221,7 @@ export function JourneyActionDialog({
     }
     if (request.kind !== "delete") {
       if (again) return;
-      const given = request.kind === "add-page" ? asciiAddress(request.address ?? "") : "";
+      const given = request.kind === "add-page" ? keptAddress(request.address ?? "") : "";
       setName(given);
       setPageTitle("");
       setFiles([]);
@@ -212,6 +267,19 @@ export function JourneyActionDialog({
     };
   }, [adds, client, domain, target]);
 
+  const adding = request?.kind === "add-page";
+  useEffect(() => {
+    setPrograms(null);
+    if (!adding) return;
+    let live = true;
+    void takesPrograms(client, domain).then((takes) => {
+      if (live) setPrograms(takes);
+    });
+    return () => {
+      live = false;
+    };
+  }, [adding, client, domain]);
+
   // Window-level Escape listener guarantees Escape closes the modal even while delete planning
   // is loading or when the Delete button is disabled by a refusal.
   useEffect(() => {
@@ -226,7 +294,7 @@ export function JourneyActionDialog({
     return () => window.removeEventListener("keydown", onWindowKeyDown, true);
   }, [request, restoreFocusAndClose]);
 
-  if (request === null || request.kind === "leave-out") return null;
+  if (request === null || request.kind === "leave-out" || request.kind === "rules") return null;
 
   const heading =
     request.kind === "create-file"
@@ -236,10 +304,12 @@ export function JourneyActionDialog({
         : request.kind === "create-folder"
           ? `New folder in ${request.parentTitle}`
           : request.kind === "add-page"
-            ? `Add a web page to ${request.parentTitle}`
+            ? `${programs ? "Add an address" : "Add a web page"} to ${request.parentTitle}`
             : request.kind === "rename"
               ? `Rename “${request.currentName}”`
-              : deletePlan?.question || `Delete “${request.node.title}”?`;
+              : request.kind === "variant"
+                ? `Make a variant of ${request.node.title}`
+                : deletePlan?.question || `Delete “${request.node.title}”?`;
 
   const submit = async (now: boolean) => {
     if (busyRef.current || notice !== null) return;
@@ -278,7 +348,7 @@ export function JourneyActionDialog({
       }
       if (request.kind === "add-page") {
         // Shown as it will stand, also where it is refused.
-        const address = asciiAddress(name);
+        const address = keptAddress(name);
         setName(address);
         const title = pageTitle.trim();
         const page = await addWebPage(client, domain, target, address, title);
@@ -294,6 +364,12 @@ export function JourneyActionDialog({
           request.kind === "create-file"
             ? await createDriveFile(client, domain, target, name, { now })
             : await createDriveFolder(client, domain, target, name);
+        onComplete({ kind: "created", item });
+        finish(item.notice);
+        return;
+      }
+      if (request.kind === "variant") {
+        const item = await makeVariant(client, domain, target, name);
         onComplete({ kind: "created", item });
         finish(item.notice);
         return;
@@ -339,8 +415,10 @@ export function JourneyActionDialog({
             : request.kind === "rename"
               ? "keeper could not rename this item."
               : request.kind === "add-page"
-                ? "keeper could not add this page."
-                : "keeper could not create this item.",
+                ? "keeper could not add this address."
+                : request.kind === "variant"
+                  ? "keeper could not make this variant."
+                  : "keeper could not create this item.",
         ),
       );
       busyRef.current = false;
@@ -353,7 +431,10 @@ export function JourneyActionDialog({
     void submit(false);
   };
   const plural = files.length > 1;
-  const adding = request.kind === "add-page";
+  const kept = adding ? keptAddress(name) : "";
+  /** The scheme of a program's address, which this drive may take or not. */
+  const scheme = adding ? programScheme(kept) : null;
+  const refused = scheme !== null && programs === false;
   const ready =
     request.kind === "add-files"
       ? files.length > 0
@@ -381,6 +462,7 @@ export function JourneyActionDialog({
             )}
             {adding && <Globe className="size-4 shrink-0" aria-hidden />}
             {request.kind === "rename" && <Pencil className="size-4 shrink-0" aria-hidden />}
+            {request.kind === "variant" && <CopyPlus className="size-4 shrink-0" aria-hidden />}
             {request.kind === "delete" && <Trash2 className="size-4 shrink-0" aria-hidden />}
             <span>{heading}</span>
           </h2>
@@ -450,7 +532,9 @@ export function JourneyActionDialog({
                       ? "Folder name"
                       : adding
                         ? "Address"
-                        : "New name"}
+                        : request.kind === "variant"
+                          ? "Name of the variant"
+                          : "New name"}
               </label>
               {request.kind === "add-files" ? (
                 <input
@@ -479,8 +563,12 @@ export function JourneyActionDialog({
                       : request.kind === "create-folder"
                         ? "New collection"
                         : request.kind === "add-page"
-                          ? "https://"
-                          : request.currentName
+                          ? programs
+                            ? "https:// or obsidian://"
+                            : "https://"
+                          : request.kind === "variant"
+                            ? request.node.title
+                            : request.currentName
                   }
                   {...(adding ? { spellCheck: false, inputMode: "url" as const } : {})}
                   onChange={(event) => {
@@ -488,6 +576,16 @@ export function JourneyActionDialog({
                     if (error !== null) setError(null);
                   }}
                 />
+              )}
+              {adding && !refused && kept !== name.trim() && (
+                <p className="journey-action-hint journey-action-kept" role="status">
+                  keeper will keep <span className="journey-action-kept-address">{kept}</span>
+                </p>
+              )}
+              {scheme !== null && programs !== null && error === null && (
+                <p className="journey-action-hint" role="status">
+                  {refused ? WEB_ALONE : `This opens in the program for ${scheme} addresses.`}
+                </p>
               )}
               {adding && (
                 <>
@@ -504,9 +602,18 @@ export function JourneyActionDialog({
                     onChange={(event) => setPageTitle(event.target.value)}
                   />
                   <p className="journey-action-hint">
-                    keeper keeps the address and the title, and reads nothing of the page.
+                    {scheme === null
+                      ? "keeper keeps the address and the title, and reads nothing of the page."
+                      : "keeper keeps the address and the title, and reads nothing behind it."}
                   </p>
                 </>
+              )}
+              {request.kind === "variant" && (
+                <p className="journey-action-hint" role="status">
+                  A file of its own with the same content, kept beside{" "}
+                  {beside === null ? "the main file" : `“${beside}”`}. The map lists the main file
+                  and says how many variants it has.
+                </p>
               )}
               {adds && waits !== null && (
                 <p className="journey-action-hint" role="status">

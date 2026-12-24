@@ -90,6 +90,8 @@ export const UNREADABLE_SENTENCE = "keeper could not bring this file to this dev
 export const NOT_HERE_SENTENCE = "keeper cannot show this kind of file here.";
 /** Why no older version may be put back while the file has unsaved text. */
 export const RESTORE_AFTER_SAVE = "Save your changes first, or reload the file to discard them.";
+/** Why no variant is made while the file has unsaved text: it would start without it. */
+export const VARIANT_AFTER_SAVE = "Save the file first: a variant starts as what is saved.";
 /** A version came back while the person went on writing: their text stays, and is not saved. */
 export const RESTORED_UNDER_EDIT =
   "An older version was restored while you were writing. Here is your text, not the file's: save it to make it the newest version, or reload the file.";
@@ -968,6 +970,24 @@ export function LeafViewer({
         icon: <Copy className="size-3.5" />,
         onSelect: () => void navigator.clipboard?.writeText(node.link).catch(logLeafFailure),
       },
+      // Of a file that is open: a variant has no row of its own on the map (D-90).
+      {
+        kind: "later",
+        id: "variants",
+        async load() {
+          const { variantEntries } = await import("./variant-entries");
+          const place = { drive: domain, id: nodeId() };
+          // A file a save made again stands for another node by now.
+          const make = () => setActionDialog({ kind: "variant", node: { ...node, id: place.id } });
+          const acts = { open() {}, make };
+          const entries = await variantEntries(client, [place], acts, "make");
+          return dirtyRef.current
+            ? entries.map((one) =>
+                one.kind === "item" ? { ...one, why: VARIANT_AFTER_SAVE } : one,
+              )
+            : entries;
+        },
+      },
     );
     setMenu({ x, y, label: `${name} actions`, entries });
   };
@@ -1220,6 +1240,10 @@ export function LeafViewer({
             } else {
               setSaveMessage(`Rename to “${outcome.name}” saved as a proposal.`);
             }
+          } else if (outcome.kind === "created") {
+            // Why it is on the drive and no variant, the dialog says itself.
+            const { name: made, notice } = outcome.item;
+            if (notice === undefined) setSaveMessage(`Made the variant “${made}”.`);
           } else if (outcome.kind === "deleted") {
             if (outcome.proposed) {
               setSaveMessage("Delete saved as a proposal awaiting review.");

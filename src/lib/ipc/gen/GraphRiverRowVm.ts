@@ -15,6 +15,11 @@ module?: GraphRiverNodeVm,
  */
 incoming: number, 
 /**
+ * How many files are a variant of it (`keeper:variant_of`): those that lie
+ * here too are no rows of their own. Absent without any.
+ */
+variants?: number, 
+/**
  * It is the frame's selected node.
  */
 selected: boolean, };

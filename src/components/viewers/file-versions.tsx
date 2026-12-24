@@ -1,7 +1,8 @@
 /**
  * A file's versions (graph-modules E09 S1): one list for a file on the map, a file in the Files view
  * and a note of a drive. Rust says what a version is and whose (`files.versions`), which lines differ
- * between two (`files.compare`), and what became of one put back (`files.restore`); this draws it.
+ * between two (`files.compare`), and what became of one put back (`files.restore`); this draws it. A name
+ * somebody gave a version stands beside its time (S3, D-90), and is given there (`version-name.tsx`).
  *
  * It stands beside the file, never over it: the host draws {@link FileVersions} and, after it, the file,
  * and takes the file out of sight only while an older version or a comparison is shown in its place
@@ -9,7 +10,7 @@
  *
  * It loads with the press that opens it: its hosts import it lazily.
  */
-import { RotateCcw, X } from "lucide-react";
+import { RotateCcw, Tag, X } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -36,9 +37,11 @@ import { formatFileSize } from "@/lib/file-size";
 import { cn } from "@/lib/utils";
 import type { ViewerFile } from "@/lib/viewers";
 import { VersionBody } from "./version-body";
+import { type NameEntry, otherNames, stillNamed, VersionNames } from "./version-name";
 
-/** How many versions one page asks for. */
+/** How many versions one page asks for, and the most it may. */
 export const VERSIONS_PAGE = 50;
+const VERSIONS_MOST = 100;
 
 export const VERSIONS_LABEL = "Versions";
 export const VERSIONS_CLOSE_LABEL = "Close versions";
@@ -47,6 +50,8 @@ export const VERSION_NOW_LABEL = "Now";
 export const VERSION_BACK_LABEL = "Back to the file";
 export const VERSION_COMPARE_NOW_LABEL = "Compare with now";
 export const VERSION_RESTORE_LABEL = "Restore this version";
+export const VERSIONS_NAMED_LABEL = "Only named";
+export const VERSIONS_NONE_NAMED = "No version of this file has a name yet.";
 /** The second press is the one that writes. */
 export const VERSION_RESTORE_CONFIRM = "Restore: press again";
 
@@ -70,6 +75,9 @@ export const RESTORE_FORBIDDEN_SENTENCE = "You may not change this file, so noth
 export const COMPARE_UNREACHABLE =
   "The server cannot be reached, so these versions cannot be compared.";
 export const COMPARE_FAILED = "keeper could not compare these versions.";
+export const NAME_FAILED = "keeper could not change this name.";
+export const NAME_UNREACHABLE =
+  "keeper's map of this drive cannot be reached, so nothing was named.";
 export const NOT_TEXT_SENTENCE = "This file is no text, so here is what is known of both versions.";
 export const TOO_LARGE_SENTENCE =
   "This file is too large to compare line by line, so here is what is known of both versions.";
@@ -124,6 +132,16 @@ export function versionTime(version: FileVersion): string {
     dateStyle: "medium",
     timeStyle: "short",
   });
+}
+
+/** The names a version was given, as one text; `null` without any. */
+export const versionNames = ({ names }: FileVersion): string | null =>
+  names === undefined || names.length === 0 ? null : names.map(({ name }) => name).join(", ");
+
+/** What a version is called: its name before its time, where it has one. */
+export function versionCalled(version: FileVersion): string {
+  const names = versionNames(version);
+  return names === null ? versionTime(version) : `${names} · ${versionTime(version)}`;
 }
 
 export function versionBy({ by, origin, approved_by }: FileVersion): string {
@@ -202,6 +220,7 @@ interface Listed {
   versions: FileVersion[];
   next: string | null;
   newest: string | null;
+  canName: boolean;
 }
 
 type Shown =
@@ -230,6 +249,12 @@ export function FileVersions({
   const [shown, setShown] = useState<Shown>({ kind: "file" });
   const [armed, setArmed] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  /** Only the versions that have a name are listed. */
+  const [named, setNamed] = useState(false);
+  /** The version whose name is being written, by its revision. */
+  const [naming, setNaming] = useState<string | null>(null);
+  const namingAt = useRef(naming);
+  namingAt.current = naming;
   const sectionRef = useRef<HTMLElement>(null);
   const fileRef = useRef(file);
   fileRef.current = file;
@@ -238,9 +263,13 @@ export function FileVersions({
   /** The page asked for last: what is asked again when it did not come. */
   const page = useRef<string | undefined>(undefined);
   const comparing = useRef(0);
+  const onlyNamed = useRef(false);
+  /** The newest version somebody saw here, and what the file is called: known to a list of named ones too. */
+  const [first, setFirst] = useState<FileVersion | null>(null);
   const key = JSON.stringify([file.domain, file.at]);
 
-  const read = useCallback(async (before?: string): Promise<void> => {
+  /** Reads the page before `before`, or the first; `least` is how many versions that has to hold. */
+  const read = useCallback(async (before?: string, least = VERSIONS_PAGE): Promise<void> => {
     const mine = ++listing.current;
     page.current = before;
     setReading(true);
@@ -248,13 +277,23 @@ export function FileVersions({
     try {
       const client = coreClient();
       const target = await targetOf(client, fileRef.current);
-      const came = await client.call("files.versions", {
-        target,
-        ...fileRef.current.at,
-        limit: VERSIONS_PAGE,
-        ...(before === undefined ? {} : { before }),
-      });
+      const ask = (from: string | undefined, limit: number) =>
+        client.call("files.versions", {
+          target,
+          ...fileRef.current.at,
+          limit,
+          ...(from === undefined ? {} : { before: from }),
+          ...(onlyNamed.current ? { named: true } : {}),
+        });
+      const came = await ask(before, Math.min(least, VERSIONS_MOST));
+      while (came.next != null && came.versions.length < least && listing.current === mine) {
+        const more = await ask(came.next, VERSIONS_MOST);
+        came.versions.push(...more.versions);
+        came.next = more.next;
+      }
       if (listing.current !== mine) return;
+      const top = came.versions.find((one) => one.revision === came.newest);
+      if (top !== undefined) setFirst(top);
       setListed((had) => {
         const older = before === undefined ? null : had;
         return {
@@ -264,6 +303,7 @@ export function FileVersions({
           // A restore is asked over the newest version somebody saw here, and an older page may know
           // of one that came since.
           newest: older === null ? (came.newest ?? null) : older.newest,
+          canName: came.can_name,
         };
       });
     } catch (error: unknown) {
@@ -284,6 +324,10 @@ export function FileVersions({
   // biome-ignore lint/correctness/useExhaustiveDependencies: another file is another list.
   useEffect(() => {
     setListed(null);
+    setFirst(null);
+    setNamed(false);
+    onlyNamed.current = false;
+    setNaming(null);
     setNotice(null);
     setTicked([]);
     show({ kind: "file" });
@@ -304,7 +348,8 @@ export function FileVersions({
   useEffect(() => sectionRef.current?.focus(), []);
 
   const known = (revision: string | null) =>
-    listed?.versions.find((one) => one.revision === revision) ?? null;
+    listed?.versions.find((one) => one.revision === revision) ??
+    (first !== null && first.revision === revision && revision === listed?.newest ? first : null);
   const versionShown = shown.kind === "version" ? known(shown.revision) : null;
   const newest = known(listed?.newest ?? null);
 
@@ -316,10 +361,8 @@ export function FileVersions({
   }, [showing, onShowing]);
 
   const compare = async (pair: readonly string[]): Promise<void> => {
-    const all = listed?.versions ?? [];
-    const place = (revision: string) => all.findIndex((one) => one.revision === revision);
-    // The list has the newest first, so the older of the two stands further down.
-    const [to, from] = [...pair].sort((a, b) => place(a) - place(b));
+    // A revision is a number that only grows, so the older of the two has the lower one.
+    const [to, from] = [...pair].sort((a, b) => Number(b) - Number(a));
     show({ kind: "comparing" });
     const mine = comparing.current;
     try {
@@ -404,6 +447,66 @@ export function FileVersions({
     await read();
   };
 
+  const narrow = (only: boolean) => {
+    onlyNamed.current = only;
+    setNamed(only);
+    setNaming(null);
+    setTicked([]);
+    show({ kind: "file" });
+    void read();
+  };
+
+  /** Reads again what is listed, as far down as it was: the version somebody names stays in sight. */
+  const readAgain = () => read(undefined, Math.max(VERSIONS_PAGE, listed?.versions.length ?? 0));
+
+  /** A name given, changed or taken away: why not, or `null` once it is so and the list says it. */
+  const say = async (
+    version: FileVersion,
+    entry: NameEntry,
+    name: string | null,
+  ): Promise<string | null> => {
+    /** Another version may be written at by now, or none: its form is not this one's to close. */
+    const open = () => namingAt.current === version.revision;
+    if (listed === null) return NAME_FAILED;
+    const mine = key;
+    const here = () => JSON.stringify([fileRef.current.domain, fileRef.current.at]) === mine;
+    try {
+      const client = coreClient();
+      const target = await targetOf(client, fileRef.current);
+      const answer = await client.call("graph.edit_version", {
+        target,
+        edit: {
+          kind: "name",
+          entry_id: listed.entryId,
+          revision: entry.revision,
+          ...(name === null ? {} : { name }),
+        },
+      });
+      if (!here()) return null;
+      // Whatever became of it, the list says it: another device may have named one meanwhile.
+      if (!answer.ok) {
+        void readAgain();
+        if (!open()) setNotice(answer.sentence);
+        return answer.sentence;
+      }
+      const waits = answer.kept && answer.sentence !== "Saved." ? ` ${answer.sentence}` : "";
+      const others = otherNames(version, entry);
+      const gone = others === null ? answer.note : stillNamed(others);
+      const done = name === null ? (gone ?? "The name is gone.") : `Named “${name.trim()}”.`;
+      setNotice(`${done}${waits}`);
+      if (open()) {
+        setNaming(null);
+        sectionRef.current?.focus();
+      }
+      await readAgain();
+      return null;
+    } catch (error: unknown) {
+      log(error);
+      if (isCoreError(error) && error.code === "UNAVAILABLE") return NAME_UNREACHABLE;
+      return NAME_FAILED;
+    }
+  };
+
   /** Escape leads back a step: from what stands in the file's place, then out of the list. */
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -427,6 +530,17 @@ export function FileVersions({
       >
         <header className="flex min-h-10 shrink-0 items-center gap-2 border-b px-3 py-1">
           <h2 className="min-w-0 flex-1 truncate text-sm font-medium">{VERSIONS_LABEL}</h2>
+          {listed?.canName === true && (named || listed.versions.length > 1) && (
+            <Button
+              type="button"
+              size="xs"
+              variant={named ? "secondary" : "ghost"}
+              aria-pressed={named}
+              onClick={() => narrow(!named)}
+            >
+              {VERSIONS_NAMED_LABEL}
+            </Button>
+          )}
           {onClose !== undefined && (
             <Button
               type="button"
@@ -464,6 +578,9 @@ export function FileVersions({
         )}
         {listed !== null && (
           <div className="min-h-0 flex-1 overflow-y-auto">
+            {named && listed.versions.length === 0 && (
+              <p className="px-3 pt-2 text-meta text-muted-foreground">{VERSIONS_NONE_NAMED}</p>
+            )}
             {listed.versions.length > 1 && (
               <p className="px-3 pt-2 text-meta text-muted-foreground">
                 Press one to read it, tick two to compare them.
@@ -484,6 +601,24 @@ export function FileVersions({
                   tickable={listed.versions.length > 1}
                   onPick={() => pick(version.revision)}
                   onTick={(on) => tick(version.revision, on)}
+                  onName={
+                    listed.canName
+                      ? () => setNaming((at) => (at === version.revision ? null : version.revision))
+                      : undefined
+                  }
+                  naming={
+                    naming === version.revision && (
+                      <VersionNames
+                        version={version}
+                        now={version.revision === listed.newest}
+                        onSay={(entry, name) => say(version, entry, name)}
+                        onClose={() => {
+                          setNaming(null);
+                          sectionRef.current?.focus();
+                        }}
+                      />
+                    )
+                  }
                 />
               ))}
             </ol>
@@ -507,7 +642,7 @@ export function FileVersions({
       {versionShown !== null && listed !== null && (
         <Stand
           label={`The version of ${versionTime(versionShown)}`}
-          title={versionTime(versionShown)}
+          title={versionCalled(versionShown)}
           said="An older version, read only"
           onBack={back}
           onKeyDown={onKeyDown}
@@ -559,7 +694,7 @@ export function FileVersions({
           label="Two versions compared"
           title={
             shown.kind === "compared"
-              ? `${versionTime(shown.answer.from)} → ${versionTime(shown.answer.to)}`
+              ? `${versionCalled(shown.answer.from)} → ${versionCalled(shown.answer.to)}`
               : "Two versions"
           }
           onBack={back}
@@ -583,8 +718,8 @@ export function FileVersions({
 }
 
 /**
- * One version. Room for what it may have to say later: a name a person gave it stands beside its time,
- * and that its content was removed takes the place of the second line.
+ * One version: a name a person gave it stands beside its time, and its button gives one. Room for what it
+ * may have to say later: that its content was removed takes the place of the second line.
  */
 function VersionRow({
   version,
@@ -594,6 +729,8 @@ function VersionRow({
   tickable,
   onPick,
   onTick,
+  onName,
+  naming,
 }: {
   version: FileVersion;
   now: boolean;
@@ -602,10 +739,15 @@ function VersionRow({
   tickable: boolean;
   onPick(): void;
   onTick(on: boolean): void;
+  /** Absent where a version cannot have a name. */
+  onName?(): void;
+  /** Where its name is written, while it is. */
+  naming: ReactNode;
 }) {
   const time = versionTime(version);
+  const names = versionNames(version);
   return (
-    <li className={cn("flex items-start gap-3 px-3", current && "bg-accent")}>
+    <li className={cn("flex flex-wrap items-start gap-x-3 px-3", current && "bg-accent")}>
       {tickable && (
         <Checkbox
           className="mt-2.5"
@@ -622,12 +764,31 @@ function VersionRow({
       >
         <span className="flex flex-wrap items-baseline gap-x-2 text-xs">
           <span className="tabular-nums">{time}</span>
+          {names !== null && <span className="max-w-full font-semibold break-words">{names}</span>}
           {now && <span className="font-medium text-primary">{VERSION_NOW_LABEL}</span>}
         </span>
         <span className="block text-meta break-words text-muted-foreground">
           {CHANGES[version.change]} · {versionBy(version)} · {versionSize(version)}
         </span>
       </button>
+      {onName !== undefined && (
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          className="mt-1.5"
+          aria-expanded={naming !== false}
+          aria-label={
+            names === null
+              ? `Name the version of ${time}`
+              : `Change the name “${names}” of the version of ${time}`
+          }
+          onClick={onName}
+        >
+          <Tag className="size-3" aria-hidden />
+        </Button>
+      )}
+      {naming !== false && <div className="w-full">{naming}</div>}
     </li>
   );
 }
@@ -795,7 +956,11 @@ function ComparedRow({ line, at }: { line: ComparedLine; at: number }) {
 }
 
 function Facts({ from, to }: { from: FileVersion; to: FileVersion }) {
+  const named = versionNames(from) !== null || versionNames(to) !== null;
   const rows: [string, (version: FileVersion) => string][] = [
+    ...(named
+      ? [["Name", (one: FileVersion) => versionNames(one) ?? "none"] as [string, typeof versionBy]]
+      : []),
     ["Time", versionTime],
     ["By", versionBy],
     ["Size", versionSize],

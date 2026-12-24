@@ -11,12 +11,14 @@ use std::collections::BTreeSet;
 use keeper_runtime_api::{Facts, Gate, OpError};
 use serde_json::{json, Value};
 
-use keeper_graph_protocol::okf::WRITTEN;
+use keeper_graph_protocol::okf::{VERSIONS, WRITTEN};
 
-use crate::{GraphEditVm, GraphTargetVm};
+use crate::{GraphEditVm, GraphTargetVm, GraphVersionEditVm, SetRules};
 
+/// The kind of a node that holds rules.
+const GUIDANCE: &str = "Guidance";
 /// The node kinds a wire caller changes only through a proposal.
-const GATED_KINDS: [&str; 2] = ["Guidance", "Vocabulary"];
+const GATED_KINDS: [&str; 2] = [GUIDANCE, "Vocabulary"];
 /// The edge type a wire caller changes only through a proposal.
 const GATED_EDGE: &str = "guidance_scope";
 
@@ -270,6 +272,26 @@ pub fn edit_to_proposal(input: &Value) -> Result<Value, OpError> {
     Ok(json!({"target": target, "edit": edit}))
 }
 
+/// `graph.set_rules`' input as `graph.edit`'s: `{"target", "edit"}`.
+fn rules_edit(input: &Value) -> Result<Value, OpError> {
+    let asked: SetRules = serde_json::from_value(input.clone())
+        .map_err(|error| OpError::invalid_argument("", error.to_string()))?;
+    let (target, edit) = asked.edit();
+    Ok(json!({"target": target, "edit": edit}))
+}
+
+/// `graph.set_rules`' input → `graph.propose`'s, as [`edit_to_proposal`]'s.
+pub fn rules_to_proposal(input: &Value) -> Result<Value, OpError> {
+    edit_to_proposal(&rules_edit(input)?)
+}
+
+/// The gate over `graph.set_rules`: a program's rules are a proposal in every
+/// write mode, whatever they are written on. An input that does not decode is
+/// refused by whoever reads it next.
+pub fn rules_gate(input: &Value, facts: &dyn Facts) -> Gate {
+    rules_edit(input).map_or(Gate::Pass, |edit| edit_gate(&edit, facts))
+}
+
 /// The gate over an edit (`{edit, ...}`), CR-4's parity with [`wire_gate`]:
 /// `ProposeOnly` an edit that names a node the replica knows as a
 /// `Guidance` or `Vocabulary` node or does not know, creates such a node,
@@ -338,6 +360,8 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
             edge(edge_id, &BTreeSet::new(), facts, &mut propose);
         }
         GraphEditVm::CreateNode { node_kind, .. } => created(node_kind, &mut propose),
+        // Rules are a `Guidance` node, there already or made.
+        GraphEditVm::SetRules { .. } => created(GUIDANCE, &mut propose),
         // A file's `Resource` or a folder's `Collection`, never gated.
         GraphEditVm::CreateEntryNode { .. } => {}
         // What a drive's file did is said by the person who made it do so.
@@ -351,5 +375,19 @@ pub fn edit_gate(input: &Value, facts: &dyn Facts) -> Gate {
     match verdict {
         Some(reason) => Gate::ProposeOnly(reason),
         None => Gate::Pass,
+    }
+}
+
+/// The gate over `graph.edit_version` (D-90): `Refuse` one that takes a
+/// version's name away, and one that says from what a file was made, which is
+/// its maker's to say; `Pass` a name that is given. Whether it comes in the place
+/// of another is not to be seen here: the handler refuses that, as it does one
+/// that does not decode.
+pub fn version_gate(input: &Value, _: &dyn Facts) -> Gate {
+    let edit = input.get("edit").map(GraphVersionEditVm::strict);
+    match edit {
+        Some(Ok(GraphVersionEditVm::Name { name: None, .. })) => Gate::Refuse(VERSIONS.into()),
+        Some(Ok(GraphVersionEditVm::Variant { .. })) => Gate::Refuse("edit_of_a_file".into()),
+        _ => Gate::Pass,
     }
 }

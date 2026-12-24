@@ -1,8 +1,8 @@
 /**
  * What only a press opens is loaded by that press (RJ/AD-13; `check:journey-chunks`): a feature's
  * stone, the inspector, the dialog that creates, renames and deletes, the note about a relationship,
- * a menu, the stone a search is answered on, what groups a topic's list, what makes a topic, what
- * unfolds an overview, and what opens a web page or another thing outside keeper. Nobody who only walks the river waits for them, and nothing loads them ahead of
+ * a menu, the stone a search is answered on, what groups a topic's list, what makes a topic, which
+ * variants a file has, what unfolds an overview, and what opens a web page or another thing outside keeper. Nobody who only walks the river waits for them, and nothing loads them ahead of
  * the press.
  *
  * Not `React.lazy`: what opens such a part has the rest of the view to answer to. The view renders
@@ -61,6 +61,9 @@ export const ACTION_DIALOG = pressedPart("the dialog", () =>
 export const LEAVE_OUT = pressedPart("this dialog", () =>
   import("./leave-out-dialog").then((module) => module.LeaveOutDialog),
 );
+export const RULES_DIALOG = pressedPart("this dialog", () =>
+  import("./rules-dialog").then((module) => module.RulesDialog),
+);
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
 );
@@ -85,6 +88,8 @@ export const TOPIC_LIST = pressedPart("this topic's groups", () =>
 export const TOPIC_ENTRIES = pressedPart("the topics", () =>
   import("./topic-entries").then((module) => module.topicEntries),
 );
+/** What a menu says of a file's variants, and which there are (D-90). */
+export const VARIANT_ENTRIES = pressedPart("the variants", () => import("./variant-entries"));
 export const TOPIC_DIALOG = pressedPart("this dialog", () =>
   import("./topic-dialog").then((module) => module.TopicDialog),
 );

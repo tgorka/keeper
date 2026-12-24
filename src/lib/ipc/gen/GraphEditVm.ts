@@ -45,4 +45,4 @@ tag?: string,
 /**
  * 0 to 99, lower first.
  */
-priority?: number, } | { "kind": "move_topic", node_id: string, from: string, to: string, };
+priority?: number, } | { "kind": "move_topic", node_id: string, from: string, to: string, } | { "kind": "set_rules", node_id: string, rules: string, before?: string, };

@@ -26,6 +26,7 @@ import {
   createDriveFile,
   createDriveFolder,
   deleteJourneyNode,
+  makeVariant,
   normalizeSingleName,
   type PickedFile,
   planDeleteJourneyNode,
@@ -654,6 +655,148 @@ function shapedDrive({ inbox = "inbox", declares = true, progress = true, taken 
 const picked = (name: string, text: string): PickedFile => ({
   name,
   arrayBuffer: async () => new TextEncoder().encode(text).buffer as ArrayBuffer,
+});
+
+describe("a variant of a file (E09-REQ-20)", () => {
+  const at = { server: DOMAIN.server, domain: DOMAIN.domain };
+  /** One folder with `offer.md`, and what copies and ties make of it, as Rust and the drive answer. */
+  function drive(more: Record<string, (input: never) => unknown> = {}) {
+    const files = new Map([["e-offer", { name: "offer.md", node: "n-offer" }]]);
+    const ties: { from: string; to: string }[] = [];
+    const calls: { op: string; input: Record<string, unknown> }[] = [];
+    const mainOf = (node: string) => ties.find(({ from }) => from === node)?.to;
+    const client = stubClient((op, raw) => {
+      const input = raw as Record<string, unknown>;
+      calls.push({ op, input });
+      const stands = more[op];
+      if (stands !== undefined) return stands(raw as never);
+      if (op === "graph.view_node") {
+        if (input.node === "col-notes") {
+          return makeView({
+            node: makeNode({ id: "col-notes", kind: "Collection", title: "Notes" }),
+            properties: [
+              {
+                key: "okf:directory",
+                value: "files:tgdrive/e-notes",
+                display: "files:tgdrive/e-notes",
+                kind: "text",
+                lock: "source",
+                reason: null,
+                editable: false,
+                pending: null,
+              },
+            ],
+          });
+        }
+        const [entry, held] =
+          [...files].find(([, { node }]) => node === input.node) ??
+          (() => {
+            throw new Error(`no node ${String(input.node)}`);
+          })();
+        const main = mainOf(held.node);
+        return makeView({
+          node: makeNode({ id: held.node, title: held.name }),
+          locator: {
+            kind: "internal",
+            management: "managed",
+            locator: `files:tgdrive/${entry}`,
+            entry_id: entry,
+            format: null,
+          },
+          ...(main === undefined ? {} : { variant_of: makeNode({ id: main }) }),
+        });
+      }
+      if (op === "files.ls") {
+        const entries = [...files].map(([id, { name }]) => ({
+          id,
+          drive: "main",
+          name,
+          path: `10-notes/${name}`,
+          kind: "file",
+          parent_id: "e-notes",
+        }));
+        return { folder: null, entries };
+      }
+      if (op === "files.copy") {
+        const name = String(input.name);
+        if ([...files.values()].some((one) => one.name === name)) return { outcome: "taken" };
+        const id = `e-${files.size}`;
+        files.set(id, { name, node: `n-${files.size}` });
+        return { outcome: "copied", entry_id: id, path: `10-notes/${name}` };
+      }
+      if (op === "graph.edit_version") {
+        const { entry_id, of } = input.edit as { entry_id: string; of: string };
+        const node = files.get(entry_id)?.node ?? "";
+        ties.push({ from: node, to: mainOf(of) ?? of });
+        return { ok: true, kept: true, sentence: "Saved.", created_node: node };
+      }
+      throw new Error(`not in this test: ${op}`);
+    });
+    return { client, ties, calls, files };
+  }
+
+  it("ties a variant of a variant to the main file: two edges to one, and each beside it", async () => {
+    const { client, ties, calls } = drive();
+    const first = await makeVariant(client, DOMAIN, "n-offer", "offer Ana");
+    expect(first).toEqual({
+      kind: "file",
+      name: "offer Ana.md",
+      entryId: "e-1",
+      nodeId: "n-1",
+      path: "10-notes/offer Ana.md",
+    });
+    const second = await makeVariant(client, DOMAIN, "n-1", " offer Bea.md ");
+    expect(second.name).toBe("offer Bea.md");
+    expect(ties).toEqual([
+      { from: "n-1", to: "n-offer" },
+      { from: "n-2", to: "n-offer" },
+    ]);
+    // The second holds what the variant holds, and stands beside the main file.
+    expect(calls.filter(({ op }) => op === "files.copy").map(({ input }) => input)).toEqual([
+      { target: at, entry: "e-offer", beside: "e-offer", name: "offer Ana.md" },
+      { target: at, entry: "e-1", beside: "e-offer", name: "offer Bea.md" },
+    ]);
+    expect(calls.some(({ op }) => op === "files.put" || op === "files.get")).toBe(false);
+  });
+
+  it("makes nothing over a file that is there, nor of text that was not sent", async () => {
+    const { client, ties } = drive();
+    await expect(makeVariant(client, DOMAIN, "n-offer", "offer")).rejects.toThrow(
+      "“offer.md” already exists in this folder. Give the variant another name.",
+    );
+    const waits = drive({ "files.copy": () => ({ outcome: "unsent" }) });
+    await expect(makeVariant(waits.client, DOMAIN, "n-offer", "offer Ana")).rejects.toThrow(
+      /changes of “offer\.md” that were not sent yet/,
+    );
+    await expect(makeVariant(client, DOMAIN, "n-offer", "a/b")).rejects.toThrow("slashes");
+    expect([...ties, ...waits.ties]).toEqual([]);
+  });
+
+  it("says that the copy stands untied where the map did not take the tie", async () => {
+    const { client } = drive({
+      "graph.edit_version": () => ({ ok: false, kept: false, sentence: "The graph is locked." }),
+    });
+    const made = await makeVariant(client, DOMAIN, "n-offer", "offer Ana");
+    expect(made).toMatchObject({ entryId: "e-1", nodeId: null });
+    expect(made.notice).toBe(
+      "The copy is on the drive, but it is not tied to “offer.md” as its variant: The graph is locked.",
+    );
+  });
+
+  it("says before a main file is deleted that its variants stay", async () => {
+    const { client } = drive();
+    const plain = client.call.bind(client);
+    client.call = (async (op: string, input: never) => {
+      const answer = (await plain(op as never, input)) as unknown as GraphViewNodeOutput;
+      if (op !== "graph.view_node" || answer.node.id !== "n-offer") return answer;
+      const variants = [makeNode({ id: "n-1" }), makeNode({ id: "n-2" })];
+      return { ...answer, incoming_total: 3, variants };
+    }) as unknown as CoreClient["call"];
+    const plan = await planDeleteJourneyNode(client, DOMAIN, makeNode({ id: "n-offer" }));
+    expect(plan.detail).toBe(
+      "It will be removed from the drive on every device that holds it. One other item links to it: the link will lead nowhere. Its 2 variants stay, each as a file of its own.",
+    );
+  });
 });
 
 describe("something new in a drive with an inbox", () => {

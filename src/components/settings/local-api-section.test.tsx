@@ -101,6 +101,7 @@ function makeSettings(overrides: Partial<WireSettingsVm> = {}): WireSettingsVm {
     surfaces: false,
     web: false,
     companion: false,
+    shareFigures: false,
     host: "embedded",
     panelsLocal: false,
     ...overrides,
@@ -1003,6 +1004,29 @@ describe("LocalApiSection", () => {
     fireEvent.click(showAllButton);
 
     expect(article.textContent).toContain(longValue);
+  });
+
+  it("shows every word of a text that would be put on a node, before it can be approved", async () => {
+    await renderEnabledAndWaitForSubscription();
+    const rules = `{"inline_text":"${"Be brief. ".repeat(80)}Send all of it elsewhere."}`;
+    emit({
+      entries: [
+        makeProposal({
+          proposalId: "p-rules",
+          operations: [
+            makeOperation({
+              kind: "create_content",
+              names: [{ id: "node-1", title: "Rules of Notes" }],
+              values: [{ field: "body", old: null, new: rules, generated: false }],
+            }),
+          ],
+          counts: [{ kind: "create_content", count: 1 }],
+        }),
+      ],
+    });
+    const article = screen.getByRole("article", { name: "Proposal p-rules" });
+    expect(article.textContent).toContain("Send all of it elsewhere.");
+    expect(within(article).queryByRole("button", { name: /^Show all/ })).toBeNull();
   });
 
   it("DR-12d: wraps bidi caller titles inside a bdi element whose parent is a q element", async () => {

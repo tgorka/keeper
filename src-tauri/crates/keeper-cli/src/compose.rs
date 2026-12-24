@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use keeper_accounts::module::{AccountsConfig, AccountsModule};
+use keeper_accounts::DomainVm as KeptDomain;
 use keeper_accounts_api::DomainKind;
 use keeper_app_api::DomainVm;
 use keeper_files::module::{FilesBinding, FilesModule};
@@ -38,17 +39,34 @@ struct Followed {
     organisation: Option<Source>,
 }
 
-/// The tokens of the person's own domain (D-87), by the view kept under this state:
-/// this binary follows no conversation, so it knows none of them, and says so.
-struct Tokens(std::path::PathBuf);
+/// What is one person's alone and this binary does not follow: the tokens their
+/// agents used (D-87), the logs their devices sent (D-94). It says so of the
+/// person's own domain, by the view kept under this state, and of no other.
+struct NotFollowed {
+    state: std::path::PathBuf,
+    why: &'static str,
+    /// Whether a domain is theirs.
+    own: fn(&KeptDomain) -> bool,
+}
 
-impl LiveReads for Tokens {
+const NO_TOKENS: &str = "this program does not follow the conversations with agents";
+const NO_LOGS: &str = "this program does not follow the logs of devices";
+
+fn is_personal(domain: &KeptDomain) -> bool {
+    domain.kind == DomainKind::Personal
+}
+
+impl LiveReads for NotFollowed {
     fn stands_in(&self, server: &str, domain: &str) -> bool {
-        crate::home::kind_of(&self.0, server, domain) == Some(DomainKind::Personal)
+        let kept = keeper_accounts::read_kept_view(&self.state, server);
+        kept.is_ok_and(|view| {
+            let mut domains = view.domains.iter();
+            domains.any(|one| one.name == domain && (self.own)(one))
+        })
     }
 
     fn now(&self, _: &str, _: &str) -> Result<LiveSaid, String> {
-        Err("this program does not follow the conversations with agents".to_owned())
+        Err(self.why.to_owned())
     }
 }
 
@@ -74,26 +92,41 @@ fn modules(
     beside.extend(followed.organisation);
     let organisation = crate::home::organisation(&config.state, server, beside);
     let jobs = JobsModule::new(jobs);
-    let tokens = LivePart {
-        module: "tokens",
-        title: "Tokens",
-        reads: Arc::new(Tokens(config.state.clone())),
+    let not_followed = |module, title, why, own| LivePart {
+        module,
+        title,
+        reads: Arc::new(NotFollowed {
+            state: config.state.clone(),
+            why,
+            own,
+        }),
     };
     let live = Live {
-        activity: vec![keeper_files::live::part(followed.sync), tokens, jobs.live()],
+        activity: vec![
+            keeper_files::live::part(followed.sync),
+            not_followed("tokens", "Tokens", NO_TOKENS, is_personal),
+            jobs.live(),
+            not_followed("logs", "Logs", NO_LOGS, KeptDomain::is_own),
+        ],
         settings: parts(server.unwrap_or_default(), sources, organisation),
     };
     let accounts = AccountsConfig {
         data_dir: config.state.clone(),
         server: server.map(str::to_owned),
     };
+    let kept = config.state.clone();
+    let programs = Arc::new(move |server: &str, domain: &str| {
+        keeper_accounts::kept::takes_programs_now(&kept, server, domain)
+    });
     vec![
         keeper_runtime::app_module_with_home(home),
         // `keeper-cli link resolve` (KD/AD-8): over the runtime's bound
         // domains, one per `--database`.
         keeper_runtime::link_module(),
         Arc::new(
-            GraphModule::composed(config, domains, None, search, Some(files.texts())).telling(live),
+            GraphModule::composed(config, domains, None, search, Some(files.texts()))
+                .taking_programs(programs)
+                .telling(live),
         ),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(jobs),
@@ -348,10 +381,10 @@ mod tests {
         text
     }
 
-    /// D-87, INV-1: of tokens this binary knows nothing, and it says so of the
-    /// person's own domain alone.
+    /// D-87, D-94, INV-1: of tokens and logs this binary knows nothing, and it
+    /// says so of the person's own domain alone.
     #[test]
-    fn tokens_are_not_known_here_and_named_in_no_group_s_domain() {
+    fn what_is_one_person_s_is_not_known_here_and_named_in_no_group_s_domain() {
         use crate::home::tests::{keep, URL};
         let state = tempfile::tempdir().expect("a state");
         let kinds = [
@@ -359,13 +392,29 @@ mod tests {
             ("beta", "Beta", DomainKind::Group),
             ("home", "Home", DomainKind::General),
         ];
-        let tokens = Tokens(state.path().to_path_buf());
-        let own = || ["alpha", "beta", "home", "gone"].map(|domain| tokens.stands_in(URL, domain));
-        assert_eq!(own(), [false; 4], "no list was kept yet");
+        let part = |why, own| NotFollowed {
+            state: state.path().to_path_buf(),
+            why,
+            own,
+        };
+        let (tokens, logs) = (
+            part(NO_TOKENS, is_personal),
+            part(NO_LOGS, KeptDomain::is_own),
+        );
+        let of = |part: &NotFollowed| {
+            ["alpha", "beta", "home", "gone"].map(|domain| part.stands_in(URL, domain))
+        };
+        assert_eq!(of(&tokens), [false; 4], "no list was kept yet");
         keep(state.path(), &kinds);
-        assert_eq!(own(), [true, false, false, false]);
-        let said = tokens.now(URL, "alpha").expect_err("not known");
-        assert!(said.contains("does not follow the conversations"), "{said}");
+        assert_eq!(of(&tokens), [true, false, false, false]);
+        assert_eq!(of(&logs), [false; 4], "who is in it is not known (D-86)");
+        for (part, says) in [
+            (tokens, "does not follow the conversations"),
+            (logs, "does not follow the logs"),
+        ] {
+            let said = part.now(URL, "alpha").expect_err("not known");
+            assert!(said.contains(says), "{said}");
+        }
     }
 
     /// Each composition root builds its real list under its targets' cfgs
@@ -450,7 +499,7 @@ mod tests {
                 "app.version"
             ]
         );
-        assert_eq!(graph.len(), 34, "{graph:?}");
+        assert_eq!(graph.len(), 37, "{graph:?}");
         // 123.7-AC2 (accounts): one read, addressing a domain at `/target`,
         // with no proposal form and no wire rule of its own.
         let accounts: Vec<&OperationSpec> = catalogue
@@ -552,6 +601,7 @@ mod tests {
                     none
                 ),
                 ("files.context_read", Effect::Read, ProposalForm::None, none),
+                ("files.copy", Effect::Write, ProposalForm::None, none),
                 ("files.decide", Effect::Decide, ProposalForm::None, none),
                 (
                     "files.delete",
@@ -624,7 +674,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 70);
+        assert_eq!(ids.len(), 74);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

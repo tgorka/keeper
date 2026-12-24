@@ -170,7 +170,7 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
                 continue;
             }
         };
-        let drives = match files.drives() {
+        let drives = match files.person_drives() {
             Ok(drives) => drives,
             Err(error) => {
                 tracing::debug!(%domain, %error, when, "files: phone round could not list drives");

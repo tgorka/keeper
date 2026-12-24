@@ -27,6 +27,26 @@
   { "kind": "git", "address": "ssh://git.example/pier/plans.git", "opens": "copy" },
   { "kind": "git", "address": "git://git.example/pier/plans.git", "opens": "copy" },
   { "kind": "git", "address": "git.example:/srv/plans.git", "opens": "copy" },
-  { "kind": "program", "address": "obsidian://open?vault=harbor", "opens": "copy" },
+  { "kind": "program", "address": "obsidian://open?vault=harbor", "opens": "program" },
+  {
+    "kind": "program",
+    "address": "obsidian://open?vault=a%20b&file=%27c%27;d",
+    "opens": "program"
+  },
+  { "kind": "program", "address": "zotero:select/items/1", "opens": "program" },
+  { "kind": "program", "address": "a1+b-c.d:e", "opens": "program" },
+  { "kind": "program", "address": "open/vault/a", "opens": "copy" },
+  { "kind": "program", "address": "obsidian:", "opens": "copy" },
+  { "kind": "program", "address": "Obsidian://open", "opens": "copy" },
+  { "kind": "program", "address": "a://b", "opens": "copy" },
+  { "kind": "program", "address": "obsidian://open?vault=a b", "opens": "copy" },
+  { "kind": "program", "address": "obsidian://open?vault='a'", "opens": "copy" },
+  { "kind": "program", "address": "obsidian://me@host/", "opens": "copy" },
+  { "kind": "program", "address": "javascript:alert(1)", "opens": "copy" },
+  { "kind": "program", "address": "https://example.org/a", "opens": "copy" },
+  { "kind": "program", "address": "file:///srv/tools/tide.sh", "opens": "copy" },
+  { "kind": "program", "address": "keeper://d/tgdrive/node/a", "opens": "copy" },
+  { "kind": "program", "address": "dev.tgorka.keeper:/oauth/callback?code=a", "opens": "copy" },
+  { "kind": "s3", "address": "obsidian://open?vault=harbor", "opens": "copy" },
   { "kind": "carrier_pigeon", "address": "s3://tides/2026/", "opens": "copy" }
 ]

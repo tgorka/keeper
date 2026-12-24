@@ -100,6 +100,7 @@ describe("what opening does", () => {
   it("opens a drive's file in keeper, and copies what nothing here opens (E07-REQ-06)", () => {
     expect(openingOf("internal", "files:tgdrive/e")).toEqual({ how: "viewer" });
     for (const kind of ["program", "s3", "relational", "ssh_fs", "local_fs"]) {
+      // A program's address is one of its own kind, and a web page's is none.
       expect(openingOf(kind, "https://example.org"), kind).toEqual(COPY);
     }
     for (const kind of ["carrier_pigeon", "constructor", "__proto__", "", null, undefined]) {

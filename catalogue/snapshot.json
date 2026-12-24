@@ -997,6 +997,10 @@
               "name": {
                 "type": "string"
               },
+              "programLocators": {
+                "description": "Whether its graph takes the address of a place in a program; absent for no.",
+                "type": "boolean"
+              },
               "replacedRepository": {
                 "description": "The git repository the domain replaces; never a drive already cut over.",
                 "type": [
@@ -5914,6 +5918,13 @@
                 "description": "The event that did.",
                 "type": "string"
               },
+              "names": {
+                "description": "The names it was given.",
+                "items": {
+                  "$ref": "#/$defs/VersionName"
+                },
+                "type": "array"
+              },
               "origin": {
                 "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
                 "type": [
@@ -6041,6 +6052,23 @@
               "restored"
             ],
             "type": "string"
+          },
+          "VersionName": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "revision": {
+                "description": "The revision it stands at: one the version held.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "name"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -6853,6 +6881,161 @@
     {
       "cli": {
         "positional": [
+          "/path"
+        ],
+        "words": [
+          "files",
+          "copy"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "files.copy",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.copy`' input: a file, and the name of the new one that holds the same.",
+        "properties": {
+          "beside": {
+            "description": "The file it is put beside, by its entry; without it, the one copied.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive": {
+            "description": "The drive's name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry": {
+            "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The new file's name.",
+            "type": "string"
+          },
+          "path": {
+            "description": "The drive-relative path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "name"
+        ],
+        "title": "CopyInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "AtAnswer": {
+            "additionalProperties": false,
+            "description": "The domain an answer is about.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.copy`' answer: `copied`, with the new file's entry and path, or\nnothing was made, because the folder has that name (`taken`) or the file\nhas changes on this device that were not sent yet (`unsent`).",
+        "properties": {
+          "at": {
+            "$ref": "#/$defs/AtAnswer"
+          },
+          "entry_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flush_error": true,
+          "flushed": {
+            "items": true,
+            "type": "array"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "round": true,
+          "round_error": true
+        },
+        "required": [
+          "at",
+          "flushed",
+          "outcome"
+        ],
+        "title": "CopyAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a new file beside another that holds what that one holds now, made on the server with no bytes sent; never over a file that is there",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
           "/ids"
         ],
         "words": [
@@ -7464,6 +7647,13 @@
                 "description": "The event that did.",
                 "type": "string"
               },
+              "names": {
+                "description": "The names it was given.",
+                "items": {
+                  "$ref": "#/$defs/VersionName"
+                },
+                "type": "array"
+              },
               "origin": {
                 "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
                 "type": [
@@ -7504,6 +7694,23 @@
               "restored"
             ],
             "type": "string"
+          },
+          "VersionName": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "revision": {
+                "description": "The revision it stands at: one the version held.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "name"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -10417,6 +10624,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "named": {
+            "description": "Only those that have a name.",
+            "type": "boolean"
+          },
           "path": {
             "description": "The drive-relative path.",
             "type": [
@@ -10486,6 +10697,13 @@
                 "description": "The event that did.",
                 "type": "string"
               },
+              "names": {
+                "description": "The names it was given.",
+                "items": {
+                  "$ref": "#/$defs/VersionName"
+                },
+                "type": "array"
+              },
               "origin": {
                 "description": "Whether that is a person (`human`), an `agent`, a `tool`, an `import` or\na `job`; absent where nobody can tell.",
                 "type": [
@@ -10526,14 +10744,34 @@
               "restored"
             ],
             "type": "string"
+          },
+          "VersionName": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "revision": {
+                "description": "The revision it stands at: one the version held.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "revision",
+              "name"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "`files.versions`' answer: the newest first, each a content the file held.\n`next` is what `before` is on the next page; `newest` is the version the\nfile holds now, on every page.",
+        "description": "`files.versions`' answer: the newest first, each a content the file held.\n`next` is what `before` is on the next page; `newest` is the version the\nfile holds now, on every page. `can_name`: this drive knows names of\nversions, which `graph.edit_version` gives.",
         "properties": {
           "at": {
             "$ref": "#/$defs/AtAnswer"
+          },
+          "can_name": {
+            "type": "boolean"
           },
           "entry": true,
           "flush_error": true,
@@ -10566,7 +10804,8 @@
           "at",
           "flushed",
           "entry",
-          "versions"
+          "versions",
+          "can_name"
         ],
         "title": "VersionsAnswer",
         "type": "object"
@@ -13802,6 +14041,169 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "graph",
+          "edit-version"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "write",
+      "id": "graph.edit_version",
+      "input": {
+        "$defs": {
+          "GraphVersionEditVm": {
+            "oneOf": [
+              {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "name"
+                  },
+                  "name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "revision": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id",
+                  "revision"
+                ]
+              },
+              {
+                "properties": {
+                  "entry_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "variant"
+                  },
+                  "of": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "entry_id",
+                  "of"
+                ]
+              }
+            ],
+            "type": "object"
+          },
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "One word on a version of a file, or on a file made from another: kept as an\nedit of `graph.edit` is.",
+        "properties": {
+          "edit": {
+            "$ref": "#/$defs/GraphVersionEditVm",
+            "description": "What is said, as JSON on the command line (`--edit`). Only the person at\nkeeper's own window takes a name away or puts another in its place, and no\nprogram on the socket says of what a file is a variant.",
+            "x-cli-flag": "edit"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "edit"
+        ],
+        "type": "object"
+      },
+      "input_enums": {
+        "/edit/kind": [
+          "name",
+          "variant"
+        ]
+      },
+      "kind": "command",
+      "output": {
+        "properties": {
+          "created_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filed": {},
+          "kept": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sentence": {
+            "type": "string"
+          },
+          "unread": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "kept",
+          "sentence"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "a name for one version of a file, or a new file tied to the one it is a variant of, kept in this device's queue (offline too)",
+      "to_proposal": false,
+      "vectors": {
+        "catalogue/vectors/graph.edit_version.wire_gate.json": "b21ff47b14d3af8dc0737f25c92acf84c0311201d8d57ba28cf50603cb0c5963"
+      },
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": true,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           ""
         ],
@@ -14664,8 +15066,10 @@
                 "$ref": "#/$defs/GraphRiverNodeVm"
               },
               "tagged": {
-                "default": false,
                 "type": "boolean"
+              },
+              "variants": {
+                "type": "integer"
               }
             },
             "required": [
@@ -15108,6 +15512,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "variants": {
+                "type": "integer"
               }
             },
             "required": [
@@ -17442,6 +17849,9 @@
               },
               "selected": {
                 "type": "boolean"
+              },
+              "variants": {
+                "type": "integer"
               }
             },
             "required": [
@@ -17493,7 +17903,6 @@
                 "$ref": "#/$defs/GraphNodeTextVm"
               },
               "tagged": {
-                "default": false,
                 "type": "boolean"
               },
               "unfolded": {
@@ -17537,7 +17946,6 @@
                 "type": "string"
               },
               "sort_chosen": {
-                "default": false,
                 "type": "boolean"
               },
               "stored": {
@@ -17653,6 +18061,177 @@
         "domain": "/target"
       },
       "summary": "one frame of the river map: path, parent, stones with their rows, banks, edges and hidden counts, from this device's replica",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/node"
+        ],
+        "words": [
+          "graph",
+          "rules"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "read",
+      "id": "graph.rules",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.rules`: one place's rules, with this device's own edits of them that\nstill wait.",
+        "properties": {
+          "copy": {
+            "default": false,
+            "description": "Read the text of the `AGENTS.md` in its folder too: nothing is written.",
+            "type": "boolean"
+          },
+          "node": {
+            "description": "The place: a folder, a topic, a module or the drive's root.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "node"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "GraphRuleVm": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "waiting": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "text",
+              "waiting"
+            ],
+            "type": "object"
+          },
+          "GraphRulesFileVm": {
+            "properties": {
+              "entry_id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unread": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entry_id",
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "file": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphRulesFileVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "most": {
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "others": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "written": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphRuleVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "others",
+          "most"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "what a person wrote on one place for whoever works there, and the AGENTS.md of its folder, from this device's replica",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -18097,6 +18676,133 @@
       "wire_fix": [],
       "wire_forbid": [],
       "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/node"
+        ],
+        "words": [
+          "graph",
+          "set-rules"
+        ]
+      },
+      "concise": [
+        "/ok"
+      ],
+      "effect": "write",
+      "id": "graph.set_rules",
+      "input": {
+        "$defs": {
+          "Target": {
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "description": "`graph.set_rules`: the rules of one place, written whole. A person's are\nkept in this device's queue; a program's become a proposal.",
+        "properties": {
+          "before": {
+            "description": "What they said when they were read (`graph.rules`), empty when there\nwere none: refused where they say something else by now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "The place: a folder, a topic, a module or the drive's root.",
+            "type": "string"
+          },
+          "rules": {
+            "description": "All they say, at most 8000 characters. Blank takes them away.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/Target"
+          }
+        },
+        "required": [
+          "target",
+          "node",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "properties": {
+          "created_node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filed": {},
+          "kept": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "request_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sentence": {
+            "type": "string"
+          },
+          "unread": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "kept",
+          "sentence"
+        ],
+        "type": "object"
+      },
+      "page": null,
+      "proposal": {
+        "via": "graph.propose"
+      },
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "write the rules of one place, whole, or take them away: a person's are kept in this device's queue (offline too), a program's are proposed",
+      "to_proposal": true,
+      "vectors": {
+        "catalogue/vectors/graph.set_rules.to_proposal.json": "f8b4110b9c61f6f72c24b639030993ffc95eae3d0ec31403815ca0cd8fae21d1",
+        "catalogue/vectors/graph.set_rules.wire_gate.json": "3bedb00431a251ec1bb9729d948cca96456238976092ad7c23a25d4b4791261a"
+      },
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": true,
       "wire_refuse": false
     },
     {
@@ -18642,7 +19348,6 @@
                 "type": "string"
               },
               "sort_chosen": {
-                "default": false,
                 "type": "boolean"
               },
               "stored": {
@@ -18693,6 +19398,9 @@
           }
         },
         "properties": {
+          "can_vary": {
+            "type": "boolean"
+          },
           "description": {
             "type": [
               "string",
@@ -18788,6 +19496,22 @@
           "tags_removing": {
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "variant_of": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/GraphRiverNodeVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/$defs/GraphRiverNodeVm"
             },
             "type": "array"
           },
@@ -24805,6 +25529,11 @@
             "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
             "type": "boolean"
           },
+          "share_figures": {
+            "default": false,
+            "description": "This device shares what it uses with the person's others\n(`device.share_figures`, D-91).",
+            "type": "boolean"
+          },
           "surfaces": {
             "description": "Agents on this computer may draw their own panels in keeper.",
             "type": "boolean"
@@ -24940,6 +25669,13 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "share_figures": {
+            "description": "Whether this device shares what it uses (`device.share_figures`, D-91):\nthe person's alone too.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -25112,6 +25848,11 @@
           },
           "panels_local": {
             "description": "Agent panels stay on this device for now: daemon mode with a sync\ntarget set, until keeper's background service opens the domains\n(KD/AD-11, E02-REQ-32).",
+            "type": "boolean"
+          },
+          "share_figures": {
+            "default": false,
+            "description": "This device shares what it uses with the person's others\n(`device.share_figures`, D-91).",
             "type": "boolean"
           },
           "surfaces": {

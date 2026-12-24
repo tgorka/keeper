@@ -11,9 +11,16 @@ use std::{
 use unicase::UniCase;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{decimal, digest, result, ulid, Snapshot, Window, DENIED};
+use super::{
+    decimal, digest, result,
+    rules::{self, Places, Stand},
+    ulid, Snapshot, Window, DENIED,
+};
 
 const PAGE: usize = 24;
+/// The most a slice of the graph weighs, and so the most a page of it does
+/// with the rules beside it.
+const SLICE: usize = 128 * 1024;
 
 #[derive(Clone)]
 pub(super) struct Grant {
@@ -203,7 +210,7 @@ impl Slice {
 
     fn fingerprint(&self) -> Result<String> {
         let bytes = serde_json::to_vec(self)?;
-        ensure!(bytes.len() <= 131072, DENIED);
+        ensure!(bytes.len() <= SLICE, DENIED);
         Ok(digest(bytes))
     }
 
@@ -344,7 +351,7 @@ fn page(
 }
 
 pub(super) fn call(
-    db: &Connection,
+    at @ (db, _): (&Connection, &dyn Places),
     snapshot: &Snapshot,
     window: &mut Window,
     name: &str,
@@ -405,6 +412,15 @@ pub(super) fn call(
         .collect::<Vec<_>>());
     row["edges"] = json!(links);
     row["vocabulary"] = json!([]);
+    // Beside the root of a walk, on its first page.
+    let beside = args["root"]
+        .as_str()
+        .filter(|_| args.get("continuation").is_none())
+        .map(|root| rules::above(at, &[Stand::node(root)]));
+    if let Some(found) = beside.transpose()?.flatten() {
+        let room = SLICE.saturating_sub(serde_json::to_vec(&row)?.len());
+        row["rules"] = json!(rules::within(found, room)?);
+    }
     result(row, more)
 }
 

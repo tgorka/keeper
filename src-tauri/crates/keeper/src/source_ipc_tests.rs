@@ -27,6 +27,10 @@ impl Hands for Noting {
         self.says
     }
 
+    fn program(&self, scheme: &str) -> Option<String> {
+        (scheme != "sftp").then(|| format!("the test's {scheme}"))
+    }
+
     fn hand_over(&self, scheme: &str, address: &str) -> Result<(), NotOpened> {
         let asked = format!("{scheme} {address}");
         self.asked.borrow_mut().push(asked);
@@ -151,6 +155,104 @@ fn an_address_is_handed_to_the_system_as_it_is() {
     }
 }
 
+/// E07-REQ-16, E07-REQ-11: a place in a program is asked about with its scheme
+/// and what the system calls the program, handed over once and byte by byte;
+/// an agent's is asked about each time, also where the scheme is allowed.
+#[test]
+fn a_place_in_a_program_is_handed_over_as_it_is_once_they_agree() {
+    const PLACE: &str = "obsidian://open?vault=a%20b&file=%27c%27;d";
+    let home = tempdir().expect("a data directory");
+    let hands = Noting::that(Ok(()));
+    let question = |node: &Named| match open(home.path(), node, None, &hands) {
+        Ok(SourceOpenedVm::Asks { question }) => question,
+        other => panic!("asked about: {other:?}"),
+    };
+    let mine = named("program", PLACE, ME);
+    assert_eq!(
+        question(&mine),
+        SourceQuestionVm {
+            address: PLACE.to_owned(),
+            scheme: "obsidian".to_owned(),
+            program: Some("the test's obsidian".to_owned()),
+            written_by: ME,
+            may_always: true,
+        }
+    );
+    assert!(hands.asked.borrow().is_empty(), "nothing before a yes");
+    let done = open(home.path(), &mine, Some(&yes(PLACE, true)), &hands);
+    assert_eq!(done, Ok(opened("obsidian", true)));
+    let line = format!("obsidian {PLACE}");
+    assert_eq!(*hands.asked.borrow(), std::slice::from_ref(&line));
+    let done = open(home.path(), &mine, None, &hands);
+    assert_eq!(done, Ok(opened("obsidian", true)), "no question any more");
+    assert_eq!(hands.asked.borrow().len(), 2);
+
+    let agents = named("program", PLACE, AGENT);
+    for times in [3, 4] {
+        let asked = question(&agents);
+        assert_eq!((asked.written_by, asked.may_always), (AGENT, false));
+        let done = open(home.path(), &agents, Some(&yes(PLACE, true)), &hands);
+        assert_eq!(done, Ok(opened("obsidian", false)));
+        assert_eq!(hands.asked.borrow().len(), times);
+    }
+    assert!(hands.asked.borrow().iter().all(|asked| *asked == line));
+
+    // Where the system does not tell, and for a path, no program is named.
+    let logs = named("ssh_fs", "sftp://harbor.example/srv", ME);
+    assert_eq!(question(&logs).program, None);
+    assert_eq!(question(&named("local_fs", "/srv/scans", ME)).program, None);
+}
+
+/// A node from a replica whose address this keeper refuses goes nowhere, also
+/// when its scheme was allowed and the page says that the person agreed.
+#[test]
+fn an_address_the_contract_refuses_now_is_not_handed_over() {
+    let home = tempdir().expect("a data directory");
+    let hands = Noting::that(Ok(()));
+    for address in [
+        "javascript:alert(1)",
+        "file:///srv/tools/tide.sh",
+        "keeper://d/tgdrive/node/a",
+        "dev.tgorka.keeper:/oauth/callback?code=a&state=b",
+        "ms-msdt:/id",
+        "Obsidian://open",
+        "obsidian://open?vault=a b",
+        "obsidian://open?token=1",
+    ] {
+        let scheme = address.split(':').next().expect("a scheme");
+        change_allowed(home.path(), |allowed| allowed.allow(scheme)).expect("allowed");
+        let node = named("program", address, ME);
+        for agreed in [None, Some(yes(address, true))] {
+            let done = open(home.path(), &node, agreed.as_ref(), &hands);
+            assert_eq!(done, Ok(SourceOpenedVm::Nothing), "{address}");
+        }
+    }
+    assert!(hands.asked.borrow().is_empty());
+}
+
+/// Every scheme that brings the system back to keeper itself is one no node
+/// opens: the list is the application's own configuration.
+#[test]
+fn no_node_leads_back_into_keeper() {
+    let conf: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("the configuration");
+    let links = &conf["plugins"]["deep-link"];
+    let mobile = links["mobile"].as_array().expect("mobile").iter();
+    let own: Vec<&str> = std::iter::once(&links["desktop"]["schemes"])
+        .chain(mobile.map(|one| &one["scheme"]))
+        .flat_map(|schemes| schemes.as_array().expect("schemes"))
+        .map(|scheme| scheme.as_str().expect("a scheme"))
+        .collect();
+    assert!(own.len() >= 4, "{own:?}");
+    for scheme in own {
+        assert_eq!(
+            way("program", &format!("{scheme}:/a")),
+            Way::Copy,
+            "{scheme}"
+        );
+    }
+}
+
 /// Where keeper has no way to open anything, the person is not asked either.
 #[test]
 fn a_phone_asks_nothing_and_opens_nothing() {
@@ -159,6 +261,9 @@ fn a_phone_asks_nothing_and_opens_nothing() {
         const OPENS: bool = false;
         fn show(&self, _: &Path) -> Result<(), NotOpened> {
             Err(NotOpened::Unavailable)
+        }
+        fn program(&self, _: &str) -> Option<String> {
+            panic!("nobody is asked, so nothing is named")
         }
         fn hand_over(&self, _: &str, _: &str) -> Result<(), NotOpened> {
             Err(NotOpened::Unavailable)
@@ -226,14 +331,20 @@ fn a_damaged_list_asks() {
 }
 
 /// The Linux half against the system itself, with an application of the test's
-/// own: it gets the address as one argument, and a scheme no application takes
-/// has none. In a process of its own, whose folders of applications are the
+/// own: it has the name the question says, gets the address as one argument, and
+/// a scheme no application takes has none. In a process of its own, whose folders of applications are the
 /// test's.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_application_gets_the_address_as_one_argument() {
     const HOME: &str = "KEEPER_SOURCE_HANDS_TEST";
-    const ADDRESS: &str = "s3://tides/2026/a%20b&c$(x)'d";
+    const ADDRESSES: [(&str, &str); 2] = [
+        ("s3", "s3://tides/2026/a%20b&c$(x)'d"),
+        (
+            "obsidian",
+            "obsidian://open?vault=a%20b&file=%27c%27;d=$(x)`y`",
+        ),
+    ];
     let Some(home) = std::env::var_os(HOME).map(PathBuf::from) else {
         let home = tempdir().expect("a folder");
         let applications = home.path().join("share/applications");
@@ -253,14 +364,15 @@ fn an_application_gets_the_address_as_one_argument() {
             applications.join("tides.desktop"),
             format!(
                 "[Desktop Entry]\nType=Application\nName=Tides\nExec={} %u\n\
-                 MimeType=x-scheme-handler/s3;\n",
+                 MimeType=x-scheme-handler/s3;x-scheme-handler/obsidian;\n",
                 takes.display()
             ),
         )
         .expect("its entry");
         std::fs::write(
             applications.join("mimeapps.list"),
-            "[Default Applications]\nx-scheme-handler/s3=tides.desktop\n",
+            "[Default Applications]\nx-scheme-handler/s3=tides.desktop\n\
+             x-scheme-handler/obsidian=tides.desktop\n",
         )
         .expect("what it takes");
         let test = "source_ipc::tests::an_application_gets_the_address_as_one_argument";
@@ -276,16 +388,37 @@ fn an_application_gets_the_address_as_one_argument() {
         assert!(status.success());
         return;
     };
-    assert_eq!(System.hand_over("s3", ADDRESS), Ok(()));
-    let got = home.join("got");
-    for _ in 0..200 {
-        if got.exists() {
-            break;
+    let kept = home.join("kept");
+    std::fs::create_dir(&kept).expect("a data directory");
+    let mine = |kind: &str, address: &str| named(kind, address, ME);
+    for (kind, (scheme, address)) in ["s3", "program"].into_iter().zip(ADDRESSES) {
+        // An agent's is asked about each time, also once the scheme is allowed.
+        for node in [mine(kind, address), named(kind, address, AGENT)] {
+            let asked = open(&kept, &node, None, &System);
+            let Ok(SourceOpenedVm::Asks { question }) = asked else {
+                panic!("{address} is asked about: {asked:?}");
+            };
+            assert_eq!(question.scheme, scheme);
+            assert_eq!(question.program.as_deref(), Some("Tides"));
+            assert_eq!(question.written_by, node.written_by);
+            change_allowed(&kept, |allowed| allowed.allow(scheme)).expect("allowed");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!home.join("got").exists(), "nothing before a yes");
+        let theirs = named(kind, address, AGENT);
+        let done = open(&kept, &theirs, Some(&yes(address, false)), &System);
+        assert_eq!(done, Ok(opened(scheme, false)));
+        let got = home.join("got");
+        for _ in 0..200 {
+            if got.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let read = std::fs::read_to_string(&got).expect("the application ran");
+        assert_eq!(read, format!("1\n{address}\n"));
+        std::fs::remove_file(got).expect("read");
     }
-    let got = std::fs::read_to_string(got).expect("the application ran");
-    assert_eq!(got, format!("1\n{ADDRESS}\n"));
+    assert_eq!(System.program("sftp"), None);
     assert_eq!(
         System.hand_over("sftp", "sftp://harbor.example/srv"),
         Err(NotOpened::NoHandler)
@@ -297,7 +430,7 @@ fn an_application_gets_the_address_as_one_argument() {
 #[cfg(unix)]
 #[test]
 fn macos_s_open_gets_the_address_as_one_argument() {
-    const ADDRESS: &str = "s3://tides/2026/a%20b&c$(x)";
+    const ADDRESS: &str = "obsidian://open?vault=a%20b&file=%27c%27;d=$(x)";
     let home = tempdir().expect("a folder");
     let stand_in = home.path().join("open");
     let got = home.path().join("got");

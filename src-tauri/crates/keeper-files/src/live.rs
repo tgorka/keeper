@@ -10,6 +10,7 @@ use keeper_ports::LinkState;
 use crate::module::FilesBinding;
 use crate::queue::{Pending, PendingOp};
 use crate::sync_view::bytes_text;
+use crate::tree::is_for_logs;
 use crate::{Files, FilesError, DRIVE_VARIABLE};
 
 /// The most files told one by one.
@@ -103,6 +104,8 @@ fn said(
     let line = |put: &&Pending| {
         let name = match &put.op {
             PendingOp::Create { .. } => "a new file",
+            // Its name is the device's (D-94).
+            PendingOp::Replace { .. } if is_for_logs(&put.drive) => "a log",
             PendingOp::Replace { name, .. } => name,
         };
         let stands = match put.refused {

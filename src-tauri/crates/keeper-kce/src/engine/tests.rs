@@ -1,4 +1,5 @@
 mod memories;
+mod rules;
 
 use super::*;
 use rusqlite::params;

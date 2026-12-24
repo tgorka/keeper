@@ -841,3 +841,44 @@ async fn a_topic_holds_its_own_domains_nodes_alone() {
         assert_eq!(hits(&found), ["Theirs"], "{input}");
     }
 }
+
+/// A topic's list is of rows too (graph-modules E09 S3, D-90): a variant that carries
+/// the tag stands under its main file where that carries it as well, by whichever way
+/// either is in the topic, and has a row where it does not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_topic_lists_a_main_file_for_its_variants() {
+    let tied = |also: u32| {
+        alpha(|s| {
+            page(s, 20, "Plan Acme", 6);
+            s.tag(60, "product/x", &[20, also]);
+            s.edge("keeper:variant_of", 20, PLAN, json!({}));
+            s.edge("keeper:variant_of", 20, PLAIN, json!({}));
+        })
+    };
+    let w = tied(VISION);
+    let input = json!({"focus": id(PRODUCT), "rows_per_stone": 8});
+    let frame = w.frame(input.clone()).await;
+    assert_eq!(rows(&frame, PRODUCT), ["Vision", "Numbers", "Plan"]);
+    assert_eq!(counted(&frame, PRODUCT), (2, 3, 0, 0));
+    let list = w.found(json!({"collection": id(PRODUCT)})).await;
+    assert_eq!(list.count, 5);
+    assert!(!hits(&list).contains(&"Plan Acme".to_owned()));
+    let plan = |page: &GraphFindVm| {
+        let hits = page.groups.iter().flat_map(|group| &group.hits);
+        let found = hits.clone().find(|hit| hit.node.id == id(PLAN)).cloned();
+        found.and_then(|hit| hit.variants)
+    };
+    assert_eq!(plan(&list), Some(1));
+    // By a tag it is found as itself.
+    assert_eq!(w.tagged("product/x").await, ["Plan Acme", "Vision"]);
+
+    let apart = alpha(|s| {
+        page(s, 20, "Plain Acme", 6);
+        s.tag(60, "product/x", &[20]);
+        s.edge("keeper:variant_of", 20, PLAIN, json!({}));
+    });
+    let frame = apart.frame(input).await;
+    assert_eq!(rows(&frame, PRODUCT)[0], "Plain Acme");
+    let files = apart.found(json!({"collection": id(FILES)})).await;
+    assert_eq!(files.count, 5, "beside its main file it is no row");
+}

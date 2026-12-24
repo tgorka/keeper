@@ -1,8 +1,9 @@
 //! The graph module's catalogue (story 123.2; A-4): one operation per verb
-//! of `keeper-cli graph` — thirty-four (113.5's seventeen, 116.5's
+//! of `keeper-cli graph` — thirty-seven (113.5's seventeen, 116.5's
 //! `annotate`, 117.5's `outline` and `neighbours`, and the river journey's
 //! `river`, `view-node`, `find`, `watch` and `edit`, RJ/AD-3, its search's
-//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, `notes`, plus three
+//! `search`, `cypher` and `vocabulary`, JS/AD-1, `level`, `notes`, `rules`,
+//! `set-rules` and `edit-version`, D-90, plus three
 //! execution-scoped context reads) — each naming
 //! the `(server, domain)` pair it addresses at `/target`.
 //!
@@ -26,6 +27,7 @@ mod level_vm;
 pub mod live;
 mod notes_vm;
 mod river_vm;
+mod rules_vm;
 pub mod schemas;
 mod search_vm;
 mod texts_vm;
@@ -33,9 +35,12 @@ mod ui_vm;
 mod wire_vm;
 
 pub use context::*;
-pub use gate::{edit_gate, edit_to_proposal, propose_gate, to_proposal, wire_gate};
+pub use gate::{
+    edit_gate, edit_to_proposal, propose_gate, rules_gate, rules_to_proposal, to_proposal,
+    version_gate, wire_gate,
+};
 pub use inputs::{
-    Acknowledge, Annotate, Cypher, Direction, Discard, Edit, Entity, EventId, Find,
+    Acknowledge, Annotate, Cypher, Direction, Discard, Edit, EditVersion, Entity, EventId, Find,
     GraphSearchMode, Inspect, Level, Neighbours, Notes, Outline, Page, ProposalRead, Proposals,
     Query, Reverse, River, Search, Sync, Target, TargetOnly, Targeted, ViewNode, Vocabulary, Watch,
 };
@@ -50,6 +55,7 @@ pub use river_vm::{
     GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
     GraphStoneViewVm, GraphViewNodeVm, GraphWriter, RiverLimits, RIVER_LIMITS,
 };
+pub use rules_vm::*;
 pub use search_vm::*;
 pub use texts_vm::{
     ProposedFolderVm, ProposedFoldersVm, ProposedLevel, ProposedMemberVm, ProposedTextVm,
@@ -61,7 +67,7 @@ pub use ui_vm::{
     GraphNodeAnswerVm, GraphNodeRefVm, GraphNodeVm, GraphNoteSaidVm, GraphPendingVm,
     GraphPropertyVm, GraphSaidVm, GraphStructureEdgeVm, GraphStructureNodeVm, GraphSuggestField,
     GraphSuggestionsVm, GraphSyncLineVm, GraphTagSuggestionVm, GraphTagVm, GraphTargetVm,
-    GraphValueInput, GraphValueKind,
+    GraphValueInput, GraphValueKind, GraphVersionEditVm,
 };
 pub use wire_vm::{
     WireDecisionVm, WireHandInVm, WireKindCountVm, WireNameVm, WireOperationVm, WireProposalStatus,
@@ -167,7 +173,8 @@ fn derived<T: schemars::JsonSchema>() -> Schema {
 }
 
 /// `T`'s schema without its words: every `description` and `title`
-/// removed at any depth, no `$schema`, and none of [`plain`]'s noise (B3:
+/// removed at any depth, no `$schema`, no `default` (an answer says what it says,
+/// and nobody fills one in), and none of [`plain`]'s noise (B3:
 /// `describe_operation` stays well within its budget). For the journey's
 /// outputs, whose words are the view models' own documentation, not a
 /// caller's guide.
@@ -175,6 +182,9 @@ fn lean<T: schemars::JsonSchema>() -> Schema {
     let mut value = schemars::schema_for!(T).to_value();
     strip(&mut value);
     plain(&mut value);
+    keywords(&mut value, &mut |object| {
+        object.remove("default");
+    });
     if let Some(object) = value.as_object_mut() {
         object.remove("$schema");
     }
@@ -721,6 +731,13 @@ pub static OPERATIONS: &[OperationSpec] = &[
             &["/drive"],
         )
     },
+    read(
+        "graph.rules",
+        "what a person wrote on one place for whoever works there, and the AGENTS.md of its folder, from this device's replica",
+        (lean_defs::<Rules>, lean::<GraphRulesVm>),
+        &["graph", "rules"],
+        &["/node"],
+    ),
     base(
         "graph.watch",
         Kind::Stream,
@@ -745,6 +762,35 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (lean_defs::<Edit>, lean::<GraphEditAnswerVm>),
             &["graph", "edit"],
             &[],
+        )
+    },
+    OperationSpec {
+        wire_gate: Some(version_gate),
+        vectors: &["catalogue/vectors/graph.edit_version.wire_gate.json"],
+        ..command(
+            "graph.edit_version",
+            Effect::Write,
+            "a name for one version of a file, or a new file tied to the one it is a variant of, kept in this device's queue (offline too)",
+            (lean_defs::<EditVersion>, lean::<GraphEditAnswerVm>),
+            &["graph", "edit-version"],
+            &[],
+        )
+    },
+    OperationSpec {
+        proposal: ProposalForm::Via("graph.propose"),
+        to_proposal: Some(rules_to_proposal),
+        wire_gate: Some(rules_gate),
+        vectors: &[
+            "catalogue/vectors/graph.set_rules.to_proposal.json",
+            "catalogue/vectors/graph.set_rules.wire_gate.json",
+        ],
+        ..command(
+            "graph.set_rules",
+            Effect::Write,
+            "write the rules of one place, whole, or take them away: a person's are kept in this device's queue (offline too), a program's are proposed",
+            (lean_defs::<SetRules>, lean::<GraphEditAnswerVm>),
+            &["graph", "set-rules"],
+            &["/node"],
         )
     },
 ];

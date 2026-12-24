@@ -203,11 +203,11 @@ fn the_one_registration_passes_the_gate() {
 }
 
 /// Security review H2: a journey window dispatches the `read` operations
-/// of `app`, `link` and `graph` and the two reads of `files` that say where a
-/// file is, and among the writes `graph.edit` and what a person does with the
-/// drive's own files there — never a `decide`, `secret` or `present`, and no
-/// other write; `main` dispatches all of them; print, voice and quick capture
-/// none.
+/// of `app`, `link` and `graph`, the reads of `files` that say where a file is
+/// and what the server says of a drive, and among the writes `graph.edit` and
+/// what a person does with the drive's own files there — never a `decide`,
+/// `secret` or `present`, and no other write; `main` dispatches all of them;
+/// print, voice and quick capture none.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
@@ -218,6 +218,7 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         .iter()
         .chain(keeper_link_api::OPERATIONS)
         .chain(keeper_graph_api::OPERATIONS)
+        .chain(keeper_accounts_api::catalogue::OPERATIONS)
         .chain(keeper_files_api::catalogue::OPERATIONS)
         .chain(keeper_a2ui_api::catalogue::OPERATIONS)
         .chain(keeper_companion_api::OPERATIONS)
@@ -249,6 +250,7 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
             Effect::Read => {
                 DETACHED_READ_MODULES.contains(&module)
                     || [
+                        "accounts.domains",
                         "files.compare",
                         "files.drives",
                         "files.ls",
@@ -257,12 +259,14 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
                     .contains(&spec.id)
             }
             Effect::Write => [
+                "files.copy",
                 "files.delete",
                 "files.mkdir",
                 "files.move",
                 "files.put",
                 "files.restore",
                 "graph.edit",
+                "graph.edit_version",
             ]
             .contains(&spec.id),
             _ => false,
@@ -282,6 +286,7 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
             keeper_graph_api::OPERATIONS
                 .iter()
                 .chain(keeper_files_api::catalogue::OPERATIONS)
+                .chain(keeper_accounts_api::catalogue::OPERATIONS)
                 .any(|spec| spec.id == *id),
             "{id} is an operation"
         );

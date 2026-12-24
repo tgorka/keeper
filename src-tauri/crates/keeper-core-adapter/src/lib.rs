@@ -18,6 +18,7 @@
 //!   stands with the agents server.
 
 pub mod agents;
+pub mod logs;
 pub mod notes;
 mod notes_read;
 mod notes_write;

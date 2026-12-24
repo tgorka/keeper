@@ -14,6 +14,8 @@ use tokio::sync::watch;
 
 /// Rows a query answers.
 type Rows = Vec<Map<String, Value>>;
+/// A link, and whether who is present is known over it.
+type Says = (LinkState, bool);
 type Remote = Box<dyn Fn(&str, &Value) -> Option<Result<Rows, ReplicaError>> + Send + Sync>;
 
 /// Wraps `inner`: every call goes to it except `granted("actors", "dir")`,
@@ -27,22 +29,28 @@ pub struct Scripted {
     answers: Mutex<HashMap<String, Vec<Map<String, Value>>>>,
     rows: Mutex<Vec<(String, Rows)>>,
     server: Mutex<Option<Remote>>,
+    /// What was told on each presence key while the link said connected.
+    told: Mutex<Vec<(String, Option<Value>)>>,
     /// The link it says it has, and its states with that in them; none, and it
     /// says connected and tells `inner`'s states.
-    link: Option<(watch::Sender<LinkState>, watch::Receiver<ReplicaState>)>,
+    link: Option<(watch::Sender<Says>, watch::Receiver<ReplicaState>)>,
 }
 
 impl Scripted {
     /// [`Scripted::new`], whose link is what [`Scripted::set_link`] says,
     /// connected at first, until `inner` closes.
     pub fn linked(inner: Arc<dyn Replica>) -> Self {
-        let (link, mut says) = watch::channel(LinkState::Connected);
+        let (link, mut says) = watch::channel((LinkState::Connected, false));
         let mut inners = inner.watch();
-        let with = |state: ReplicaState, link: LinkState| match state.link {
+        let with = |state: ReplicaState, (link, presence_known)| match state.link {
             LinkState::Closed => state,
-            _ => ReplicaState { link, ..state },
+            _ => ReplicaState {
+                link,
+                presence_known,
+                ..state
+            },
         };
-        let (tell, states) = watch::channel(with(*inners.borrow(), LinkState::Connected));
+        let (tell, states) = watch::channel(with(*inners.borrow(), *link.borrow()));
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().build();
             runtime.expect("a runtime").block_on(async {
@@ -65,11 +73,24 @@ impl Scripted {
         }
     }
 
-    /// From now on its link is `link`.
+    /// From now on its link is `link`, over which nobody is known to be present.
     pub fn set_link(&self, link: LinkState) {
         if let Some((says, _)) = &self.link {
-            says.send_replace(link);
+            says.send_replace((link, false));
         }
+    }
+
+    /// Its link is connected, and whoever was present there has reached it.
+    pub fn know_presence(&self) {
+        if let Some((says, _)) = &self.link {
+            says.send_replace((LinkState::Connected, true));
+        }
+    }
+
+    /// Every document told on a presence key, in order, `None` for a leave.
+    pub fn told(&self) -> Vec<(String, Option<Value>)> {
+        let told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        told.clone()
     }
 
     /// Script nothing yet: no directory granted, every remote query empty.
@@ -81,6 +102,7 @@ impl Scripted {
             answers: Mutex::new(HashMap::new()),
             rows: Mutex::new(Vec::new()),
             server: Mutex::new(None),
+            told: Mutex::default(),
             link: None,
         }
     }
@@ -169,7 +191,12 @@ impl Replica for Scripted {
     }
 
     fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
-        self.inner.set_presence(scope_key, doc)
+        if self.link.is_none() || self.state().link != LinkState::Connected {
+            return self.inner.set_presence(scope_key, doc);
+        }
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        told.push((scope_key.to_owned(), doc));
+        Ok(())
     }
 
     fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
@@ -289,7 +316,8 @@ impl Replica for Scripted {
             return match state.link {
                 LinkState::Closed => state,
                 _ => ReplicaState {
-                    link: *says.borrow(),
+                    link: says.borrow().0,
+                    presence_known: says.borrow().1,
                     ..state
                 },
             };

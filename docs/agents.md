@@ -64,6 +64,13 @@ keeps only the client halves: the drive's sessions runtime, *Promote*, the surfa
 some `keeper_core::agents` decision modules and the tool policy in `keeper_core::bots`, because
 keeper-hq imports them at a pinned revision. keeper itself runs no turn with them (AGENTS.md).
 
+**The rules of a place** ([D-92](decisions.md)). What you write under `Rules for agents…` on a stone is your own
+instruction to every agent that works there. An agent on your computer gets it from the context door,
+`keeper-cli mcp --context`, as `rules` beside the place or the text it asked for; everything else that door answers is
+data, and it says so ([river.md](river.md#a-places-rules)). An `AGENTS.md` in a drive stays a file like any other: its
+text is no rule until you copy it there and save it. An agent may propose rules and never set them. The agents on the
+server do not read them yet, and neither do those of a drive of several people.
+
 **keeper-hq's own build on electra** (108.3b acceptance 3, met on 2026-10-23 against keeper-hq
 60b0da0 with the R-HQ-72 models). The first run, on fdf5255, had failed all four checks on the
 agents' models, not on the build. The rerun, with Nixi in a tgdrive session, was checked by the

@@ -19,6 +19,7 @@ import {
   Link2,
   Lock,
   Pencil,
+  ScrollText,
   ShieldAlert,
   TextCursorInput,
   Trash2,
@@ -472,6 +473,8 @@ export interface WaterInspectorProps {
   sources?: SourcesPort;
   onNewFile?(node: GraphRiverNodeVm): void;
   onNewFolder?(node: GraphRiverNodeVm): void;
+  /** Read and write the rules of a place, for whoever works there (D-92). */
+  onRules?(node: GraphRiverNodeVm): void;
   onRenameNode?(node: GraphRiverNodeVm, currentName: string): void;
   onDeleteNode?(node: GraphRiverNodeVm): void;
   agentResolver?: NodeRefResolver;
@@ -658,6 +661,16 @@ export function WaterInspector(props: WaterInspectorProps) {
                   >
                     <FolderPlus className="size-3.5" aria-hidden />
                     New folder
+                  </button>
+                )}
+                {props.onRules !== undefined && (
+                  <button
+                    type="button"
+                    className="journey-water-btn"
+                    onClick={() => props.onRules?.(model.node)}
+                  >
+                    <ScrollText className="size-3.5" aria-hidden />
+                    Rules
                   </button>
                 )}
               </>

@@ -14,6 +14,7 @@ import type {
   GraphEditVm,
   GraphFindOutput,
   GraphRiverNodeVm,
+  GraphSetRulesInput,
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { nameKey, type Place } from "./atlas";
@@ -75,12 +76,15 @@ export interface TopicAsk {
   from?: Element | null;
 }
 
-/** An act that was done, and the way back from it. */
+/** The rules of a place as somebody leaves them, and what they said before (D-92). */
+export type Ruling = Omit<GraphSetRulesInput, "target">;
+
+/** An act that was done, and the way back from it: an edit, or a place's rules as they were. */
 export interface TopicDone {
   act: "done";
   title: string;
   lines: readonly string[];
-  undo: { drive: DomainVm; edit: GraphEditVm; title: string } | null;
+  undo: ({ drive: DomainVm; title: string } & ({ edit: GraphEditVm } | { rules: Ruling })) | null;
 }
 
 export type TopicState = TopicAsk | TopicDone;
@@ -264,13 +268,16 @@ export function nextNumber(beside: readonly Topic[]): number | null {
 
 // ── The acts ─────────────────────────────────────────────────────────────────────────────────
 
-/** `edit` in `drive`: what became of it in words. Throws what refused it. */
-async function edited(
+/** `asked` in `drive`: what became of it in words. Throws what refused it. */
+export async function edited(
   client: Client,
   drive: DomainVm,
-  edit: GraphEditVm,
+  asked: GraphEditVm | Ruling,
 ): Promise<{ said: string; made: string | null; proposed: boolean }> {
-  const answer: unknown = await client.call("graph.edit", { target: targetOf(drive), edit });
+  const target = targetOf(drive);
+  const answer: unknown = await ("kind" in asked
+    ? client.call("graph.edit", { target, edit: asked })
+    : client.call("graph.set_rules", { target, ...asked }));
   const { ok, kept, sentence, created_node } = answer as Partial<GraphEditOutput>;
   const said = { said: sentence ?? "", made: created_node ?? null, proposed: false };
   // It took back one that was never sent, or the graph is as it asks already.
@@ -364,8 +371,8 @@ export async function movePage(
 /** Take back what was done, by one edit. */
 export async function takeBack(
   client: Client,
-  { drive, edit, title }: NonNullable<TopicDone["undo"]>,
+  { drive, title, ...undo }: NonNullable<TopicDone["undo"]>,
 ): Promise<TopicDone> {
-  const { said } = await edited(client, drive, edit);
+  const { said } = await edited(client, drive, "rules" in undo ? undo.rules : undo.edit);
   return { act: "done", title, lines: [said], undo: null };
 }

@@ -1,6 +1,7 @@
 /**
  * What the person is asked before an address of the map leaves keeper for another program (graph-modules
- * E07 S2, D-89): its scheme and who wrote it, under the whole address, which the card shows. The question
+ * E07 S2 and S5, D-89, D-93): its scheme, the program that will open it where the system tells, and who wrote
+ * it, under the whole address, which the card shows. The question
  * comes from Rust (`keeper_core::platform::open_source`), and nothing is opened before its answer went back there.
  */
 import { useEffect, useId, useRef, useState } from "react";
@@ -21,7 +22,7 @@ export interface SourceQuestionProps {
 }
 
 export function SourceQuestion({ question, onYes, onNo }: SourceQuestionProps) {
-  const { scheme, writtenBy, mayAlways } = question;
+  const { scheme, program, writtenBy, mayAlways } = question;
   const [always, setAlways] = useState(false);
   const asked = useId();
   const group = useRef<HTMLFieldSetElement>(null);
@@ -43,11 +44,19 @@ export function SourceQuestion({ question, onYes, onNo }: SourceQuestionProps) {
       <p id={asked} className="source-question-asked">
         {path
           ? "Show this in your file manager?"
-          : `Hand this address to the program this computer has for ${scheme}?`}
+          : program === null
+            ? `Hand this address to the program this computer has for ${scheme}?`
+            : `Open this address in ${program}?`}
       </p>
       <dl className="source-question-facts">
         <dt>Scheme</dt>
         <dd>{path ? "file, a path of this computer" : scheme}</dd>
+        {program !== null && (
+          <>
+            <dt>Opens in</dt>
+            <dd>{program}</dd>
+          </>
+        )}
         <dt>Written by</dt>
         <dd>{writtenBy === null ? "keeper does not know" : WROTE[writtenBy]}</dd>
       </dl>
