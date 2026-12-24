@@ -122,6 +122,9 @@ pub const KEPT_LOCALLY_SENTENCE: &str = "This folder was deleted on another devi
 /// (or holding only the system's own files), that write-back does not make
 /// again.
 pub const HELD_DELETED_SENTENCE: &str = "This folder was deleted on another device. It stays on this disk, holding nothing keeper sends, and is not made again on the drive. Put a file in it to send it again, or delete it here.";
+/// A file that has another place in the drive now, which this disk cannot give
+/// it: the drive is not here, or something else lies there.
+pub const MOVED_ELSEWHERE_SENTENCE: &str = "This file has another place in the drive now, and keeper could not move it there on this disk. It stays here and is not sent again.";
 /// Why keeper sends nothing into a drive's `temp` folder ([`in_temp`]).
 pub const TEMP_SENTENCE: &str =
     "Files in a drive's temp folder stay on this device, so keeper does not send them.";
@@ -143,6 +146,7 @@ pub enum WriteBackProblem {
     OpenUnknown,
     KeptLocally,
     HeldDeleted,
+    MovedElsewhere,
 }
 
 impl WriteBackProblem {
@@ -162,6 +166,7 @@ impl WriteBackProblem {
             Self::OpenUnknown => OPEN_UNKNOWN_SENTENCE,
             Self::KeptLocally => KEPT_LOCALLY_SENTENCE,
             Self::HeldDeleted => HELD_DELETED_SENTENCE,
+            Self::MovedElsewhere => MOVED_ELSEWHERE_SENTENCE,
         }
     }
 }
@@ -2265,7 +2270,7 @@ impl Files {
             .collect();
         // The turn each file was first come to in.
         let mut turn: Vec<Option<usize>> = vec![None; wait.len()];
-        let mut ring: Vec<usize> = Vec::new();
+        let mut rings: Vec<Vec<usize>> = Vec::new();
         for start in 0..wait.len() {
             let mut at = Some(start);
             while let Some(index) = at.filter(|index| turn[*index].is_none()) {
@@ -2273,15 +2278,22 @@ impl Files {
                 at = next[index];
             }
             // Come round to one of this very turn: a ring.
-            ring.extend(at.filter(|index| turn[*index] == Some(start)));
+            let Some(first) = at.filter(|index| turn[*index] == Some(start)) else {
+                continue;
+            };
+            let round = std::iter::successors(next[first], |index| next[*index]);
+            let mut ring = vec![first];
+            ring.extend(round.take_while(|index| *index != first));
+            rings.push(ring);
         }
-        let Some(drive) = ring.first().map(|index| wait[*index].0.drive.clone()) else {
+        let Some(drive) = rings.first().map(|ring| wait[ring[0]].0.drive.clone()) else {
             return Ok(false);
         };
         // Told first, so that one cut off before it is recorded is found
         // ([`Self::find_asides`]).
-        let ids: Vec<String> = ring
+        let ids: Vec<String> = rings
             .iter()
+            .flatten()
             .map(|index| wait[*index].0.entry_id.clone())
             .collect();
         self.local.set_asides(&drive, &ids)?;
@@ -2290,29 +2302,45 @@ impl Files {
             hook(self);
         }
         let mut stepped = false;
-        for index in ring {
-            let seen = &mut wait[index].0;
-            let aside = aside_name(&seen.entry_id);
-            let Ok(dir) = root.descend(folders_of(&seen.path), false) else {
-                continue;
-            };
-            let leaf = OsStr::new(leaf_of(&seen.path));
-            if dir
-                .rename_if_absent(leaf, &dir, OsStr::new(&aside))
-                .is_err()
-            {
-                continue;
+        for ring in rings {
+            // One of each is enough; the next one is asked where it cannot.
+            for index in ring {
+                if self.set_aside_for_another(root, generation, &mut wait[index].0)? {
+                    stepped = true;
+                    break;
+                }
             }
-            #[cfg(test)]
-            if let Some(hook) = &self.seam.after_aside {
-                hook(self);
-            }
-            seen.path = join(parent_of(&seen.path), &aside);
-            self.moved_seen(seen, generation)?;
-            stepped = true;
         }
         self.local.set_asides(&drive, &[])?;
         Ok(stepped)
+    }
+
+    /// Rename the file `seen` to the name it has while it is aside, and record
+    /// that; whether it was.
+    fn set_aside_for_another(
+        &self,
+        root: &DirHandle,
+        generation: &str,
+        seen: &mut Seen,
+    ) -> Result<bool, FilesError> {
+        let aside = aside_name(&seen.entry_id);
+        let Ok(dir) = root.descend(folders_of(&seen.path), false) else {
+            return Ok(false);
+        };
+        let leaf = OsStr::new(leaf_of(&seen.path));
+        if dir
+            .rename_if_absent(leaf, &dir, OsStr::new(&aside))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.after_aside {
+            hook(self);
+        }
+        seen.path = join(parent_of(&seen.path), &aside);
+        self.moved_seen(seen, generation)?;
+        Ok(true)
     }
 
     /// The files of `drive` that stepped aside when keeper was cut off are
@@ -2332,11 +2360,13 @@ impl Files {
                 continue;
             };
             let aside = aside_name(id);
-            let lies_there = root
-                .descend(folders_of(&seen.path), false)
-                .and_then(|dir| dir.file(OsStr::new(&aside)))
-                .is_ok_and(|file| file.is_some());
-            if lies_there && leaf_of(&seen.path) != aside {
+            let Ok(dir) = root.descend(folders_of(&seen.path), false) else {
+                continue;
+            };
+            let is_file = |name: &str| dir.file(OsStr::new(name)).is_ok_and(|f| f.is_some());
+            // With something at its path it never left, or the person has put
+            // another there: what lies aside is then no file of the drive.
+            if is_file(&aside) && !is_file(leaf_of(&seen.path)) {
                 seen.path = join(parent_of(&seen.path), &aside);
                 self.moved_seen(&seen, generation)?;
             }
@@ -3715,8 +3745,15 @@ impl Files {
                         && self.is_live(&seen.entry_id)
                 })
             });
-            if sample != file.sample || moved_on || anothers {
+            if sample != file.sample || moved_on {
                 scan.report.settling.push(file.rel.clone());
+                continue;
+            }
+            // It may wait for its place for good, and is not one that is
+            // missing: it holds back no delete.
+            if anothers {
+                let line = WriteBackProblemVm::new(&file.rel, WriteBackProblem::MovedElsewhere);
+                scan.report.problems.push(line);
                 continue;
             }
             if let Some(entry) = &entry {
@@ -3779,6 +3816,12 @@ impl Files {
                 })
                 .map(|(drive, op)| (drive, op, None)),
         };
+        // Judged as a new one, and by now the drive has a file there: another
+        // device's, which is not this one's to replace. The next pass sees both.
+        if entry.is_none() && matches!(planned, Ok((_, PendingOp::Replace { .. }, _))) {
+            report.settling.push(rel);
+            return Ok(false);
+        }
         let (drive, op, conflict_of) = match planned {
             Ok(planned) => planned,
             Err(error) => {

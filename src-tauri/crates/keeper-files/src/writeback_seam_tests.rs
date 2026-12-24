@@ -2356,3 +2356,67 @@ fn a_file_of_an_entry_that_is_gone_is_not_held_back() {
     let is_it = |entry: &keeper_files_api::rows::Entry| entry.content_id.as_ref() == Some(&content);
     assert!(sent.iter().any(is_it), "sent as the new file it is");
 }
+
+/// A file whose new place this disk cannot give it stays, is not sent and is
+/// named, and what the person deletes beside it is still deleted.
+#[test]
+fn a_file_that_cannot_go_to_its_place_holds_back_no_delete() {
+    let world = World::new();
+    let folder = TempDir::new().expect("folder");
+    let dev = device(&world, folder.path());
+    let (_, b) = two_files(&world, &dev);
+    rounds(&dev, 1);
+    let other = world.server.create_drive("owner", "other");
+    dev._replica.pull();
+    dev.files.subscribe_drives().expect("the other drive too");
+    world.server.move_entry("owner", &b, &other, "b.txt");
+    fs::remove_file(folder.path().join("a.txt")).expect("the person deletes it");
+    let events = world.server.events().len();
+    rounds(&dev, 3);
+    let sent = sent_since(&world, events);
+    assert_eq!(sent, [("Delete".to_owned(), "a.txt".to_owned())]);
+    assert_eq!(texts(folder.path()), named(&[("b.txt", "beta")]));
+    let report = dev.files.write_back(&mut wb()).expect("pass");
+    let drive = report.drive(DRIVE).expect("the drive");
+    let lines: Vec<_> = drive
+        .problems
+        .iter()
+        .map(|line| (line.path.as_str(), line.problem))
+        .collect();
+    let elsewhere = crate::writeback::WriteBackProblem::MovedElsewhere;
+    assert_eq!(lines, [("b.txt", elsewhere)]);
+    assert!(drive.settling.is_empty());
+}
+
+/// Another device's new file that comes to a name while the person's new one is
+/// on its way is not replaced: both are kept.
+#[test]
+fn a_new_file_never_replaces_another_devices_new_file() {
+    for when in ["after the walk", "before it sends"] {
+        let world = World::new();
+        let folder = TempDir::new().expect("folder");
+        let mut dev = device(&world, folder.path());
+        let _ = two_files(&world, &dev);
+        dev.files
+            .set_pin_rules(DRIVE, &["*".to_owned()])
+            .expect("rules");
+        rounds(&dev, 1);
+        fs::write(folder.path().join("n.txt"), "mine").expect("mine");
+        let theirs = world.file("n.txt", b"theirs");
+        let replica = Arc::clone(&dev._replica);
+        let hook = once(move |_: &Files| replica.pull());
+        match when {
+            "after the walk" => dev.files.seam.after_walk = Some(hook),
+            _ => dev.files.seam.before_send = Some(hook),
+        }
+        let _ = dev.files.write_back(&mut wb()).expect("pass");
+        rounds(&dev, 4);
+        assert!(holds(&world, &theirs, "theirs"), "{when}");
+        assert_eq!(live_with(&world, b"mine"), 1, "{when}: a copy beside it");
+        let here = texts(folder.path());
+        assert!(
+            here.contains(&("n.txt".to_owned(), "theirs".to_owned())),
+            "{here:?}"
+        );
+    }
+}

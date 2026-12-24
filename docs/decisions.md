@@ -4632,7 +4632,8 @@ old name left the disk at once.
   the next start, and an edit made in it goes with the file.
 - **What a pass sends is what it walked.** Another thread may follow the drive while a pass is on its way. A file that is not the one the walk found, whose
   entry lies elsewhere by now, or that is known by its identity to be another entry's of the drive is not sent; the next pass looks again. Before, such a
-  file could be sent as the other's new content.
+  file could be sent as the other's new content. Neither does a file that was new to the walk replace one that came to the drive under its name
+  meanwhile. One that has another place in the drive now, which this disk cannot give it, is named on the folder's card and holds back nothing else.
 - **A drive's roles and its pin rules are of folders and not of names.** A round remembers which entry each of them stood for, and where it lay
   (`named_places`), and writes the new path when the entry lies or is called otherwise, whoever did it. It is asked before the pins are fetched and before
   anything is let go of.
