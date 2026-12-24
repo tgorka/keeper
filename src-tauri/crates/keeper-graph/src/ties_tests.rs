@@ -736,6 +736,7 @@ async fn a_link_of_the_text_is_there_once_when_its_tie_is_planned_again() {
         text: Some(format!("link: {WALKED}\n")),
         target: None,
         written: None,
+        said: None,
     };
     let made = laptop.edit(add()).await;
     let note = made.created_node.expect("a node");
