@@ -26,7 +26,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "b24cb3e9d6a5eea83a741b3669ac704f6eb7084a4fa7ce5f704af7bab4c9aad7";
+export const CATALOGUE_DIGEST = "f88a5be9d2800be91f8e40835a4c640f7528f6eada1ef3c17f3381791c58bca4";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1498,6 +1498,11 @@ export type FailureAnswer = {
 };
 
 /**
+ * How the text of a file stands: only with `text` there is one.
+ */
+export type FileTextState = "text" | "not_text" | "too_large" | "unreadable";
+
+/**
  * One version of a file.
  */
 export type FileVersion = {
@@ -2307,6 +2312,15 @@ export type GraphExportInput = {
    */
   folder: string;
   /**
+   * Only say how many private ones there are, and write nothing.
+   */
+  look?: boolean;
+  /**
+   * What is private goes along: a page or a file tagged so, and all that lies in
+   * a folder that is. Without it these are left out and counted.
+   */
+  private?: boolean;
+  /**
    * The `run` of an answer that was still at work: how far it is now. Left
    * out, an export is started.
    */
@@ -2323,10 +2337,12 @@ export type GraphExportOutput = {
   assets: number;
   folder: string;
   left_out: Array<GraphExportLeftVm>;
+  looked?: boolean;
   of: number;
   ok: boolean;
   pages: number;
   private: number;
+  private_left: number;
   run?: string;
   sentence: string;
   ties_left: number;
@@ -5298,6 +5314,46 @@ export type TargetOnly = {
 };
 
 /**
+ * `files.text`'s answer: one page of a file's text, or why there is none.
+ */
+export type TextAnswer = {
+  at: AtAnswer;
+  drive: string;
+  /**
+   * The file's entry id.
+   */
+  entry: string;
+  media_type?: string | null;
+  /**
+   * What `after` is for the next page; null on the last.
+   */
+  next?: string | null;
+  /**
+   * Why there is no text.
+   */
+  note?: string | null;
+  /**
+   * The text is somebody else's, or nobody can say here that it is not.
+   */
+  outside_content: boolean;
+  path: string;
+  /**
+   * With `outside_content`: how to take the text.
+   */
+  read_as?: string | null;
+  /**
+   * The version the page is of.
+   */
+  revision: string;
+  /**
+   * In bytes.
+   */
+  size?: number | null;
+  state: FileTextState;
+  text?: string | null;
+};
+
+/**
  * What differs between two texts.
  */
 export type TextComparison = {
@@ -5324,6 +5380,34 @@ export type TextEnds = {
    */
   last: boolean;
   lines: LineEnds;
+};
+
+/**
+ * `files.text`'s input: one file, by drive and path or by entry id, and which
+ * page of its text.
+ */
+export type TextInput = {
+  /**
+   * The `next` of the page before; the first page when absent.
+   */
+  after?: string | null;
+  /**
+   * The most characters of the page: 1 to 32000.
+   */
+  chars?: number;
+  /**
+   * The drive's name.
+   */
+  drive?: string | null;
+  /**
+   * An entry's id, in place of a drive and path.
+   */
+  entry?: string | null;
+  /**
+   * The drive-relative path.
+   */
+  path?: string | null;
+  target: FilesDomainTarget;
 };
 
 /**
@@ -6208,6 +6292,12 @@ export interface CoreOperations {
     effect: "decide";
     input: StartRemovalInput;
     output: StartRemovalAnswer;
+  };
+  "files.text": {
+    kind: "query";
+    effect: "read";
+    input: TextInput;
+    output: TextAnswer;
   };
   "files.unreviewed": {
     kind: "query";

@@ -212,6 +212,8 @@ pub fn reference(path: &str) -> String {
 pub struct Head {
     pub title: String,
     pub description: Option<String>,
+    /// What it does not hold, in a few words, under a key of keeper's own.
+    pub left_out: Option<String>,
 }
 
 /// One line of a listing.
@@ -236,6 +238,8 @@ pub fn index(head: Option<&Head>, sections: &[(&str, Vec<Entry>)]) -> String {
             said.filter(|said| !said.is_empty())
                 .map(|said| Key::text("description", said)),
         );
+        let left = head.left_out.as_deref().map(line);
+        keys.extend(left.map(|left| Key::text("x-keeper-left-out", left)));
         block(&mut out, &keys);
         out.push('\n');
     }
@@ -544,6 +548,7 @@ mod tests {
         let head = Head {
             title: "Harbour".to_owned(),
             description: Some("All  of\nit.".to_owned()),
+            left_out: Some("2 pages".to_owned()),
         };
         let listing = index(
             Some(&head),
@@ -562,7 +567,8 @@ mod tests {
         );
         assert_eq!(
             listing,
-            "---\nokf_version: \"0.3\"\ntitle: Harbour\ndescription: All of it.\n---\n\n\
+            "---\nokf_version: \"0.3\"\ntitle: Harbour\ndescription: All of it.\n\
+             x-keeper-left-out: \"2 pages\"\n---\n\n\
              # Folders\n\n* [Old](old/)\n\n# Files\n\n\
              * [A \\[b\\] \\<i\\>](a.pdf) - Say \\*no\\*. # Not a heading\n"
         );

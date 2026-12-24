@@ -28,7 +28,7 @@ use crate::{Files, FilesError};
 pub const FACTS_VARIABLE: &str = facts::VARIABLE;
 
 /// The drive file whose `[integrity]` names the drive's untrusted globs.
-const DRIVE_FILE: &str = "_drive.toml";
+pub(crate) const DRIVE_FILE: &str = "_drive.toml";
 
 /// Maximum number of ids bound per SQL `IN (...)` clause.
 const CHUNK_SIZE: usize = 500;

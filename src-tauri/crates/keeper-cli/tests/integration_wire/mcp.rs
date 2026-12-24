@@ -472,6 +472,7 @@ async fn search_finds_the_files_module() {
         ("files.drives", "read"),
         ("files.ls", "read"),
         ("files.get", "read"),
+        ("files.text", "read"),
         ("files.put", "write"),
         ("files.move", "write"),
         ("files.delete", "write"),

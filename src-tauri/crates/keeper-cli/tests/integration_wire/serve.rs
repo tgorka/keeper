@@ -2143,4 +2143,142 @@ mod fresh_state_standin {
         assert_eq!(asked(), ["file1"]);
         assert!(!cached.exists());
     }
+
+    /// `domain`'s drive `tg` on the server, with one file `name` that holds `text`.
+    fn drive_of(standin: &StandInServer, domain: &str, name: &str, text: &str) {
+        let put = |table: &str, mut row: Value| {
+            row["author_actor"] = json!("a1");
+            row["author_client"] = json!("c1");
+            standin.put_row(domain, table, row.as_object().expect("a row"));
+        };
+        let drives = json!([{"name": "tg", "root_id": "root1"}]);
+        put(
+            "files_head",
+            json!({"id": domain, "domain": domain, "seq": "1", "event_id": "e1",
+                   "digest": "d", "drives": drives}),
+        );
+        let content = keeper_testkit::blob_id(text.as_bytes());
+        for (id, name, kind, content, size) in [
+            ("root1", "tg", "dir", None, None),
+            ("file1", name, "file", Some(content), Some(text.len())),
+        ] {
+            let entry = json!({
+                "id": id, "domain": domain, "drive_key": format!("{domain}/tg"),
+                "parent_id": "root1", "name": name, "name_fold": name, "kind": kind,
+                "content_id": content, "size": size,
+                "media_type": size.map(|_| "text/markdown"), "mtime_ms": 1,
+                "mode": "normal", "revision": "1", "lifecycle": "live",
+                "created_event_id": "e1", "updated_event_id": "e1", "updated_seq": "1",
+            });
+            put("files_entries", entry);
+        }
+    }
+
+    /// D-98: an agent in another container than the node reads the text of a file of
+    /// its person's own drive over the socket, through either door, and with the
+    /// word on whose it is; a group's is refused with the reason. `keeper-cli files
+    /// text` answers the same as the socket's client and in its own process.
+    #[tokio::test]
+    async fn a_node_hands_out_a_file_s_text_from_the_person_s_own_drive_alone() {
+        use keeper_wire_api::{client::CallOptions, Door};
+
+        let note = "The keeper of the light rows out at dusk.";
+        let standin = StandInServer::start(&[
+            ("mine", "personal", &["a1"]),
+            ("team", "group", &["a1", "a2"]),
+        ]);
+        let url = standin.url();
+        standin.take_sockets();
+        // As its launcher names it, and as a node keeps its server.
+        let server = url.trim_end_matches('/');
+        let dir = fresh_state_dir();
+        let _stores = ["mine", "team"].map(|domain| {
+            let kept = keeper_testkit::store::StandIn::start(domain);
+            kept.seed(note.as_bytes());
+            standin.keep_files(domain, &kept);
+            drive_of(&standin, domain, "dusk.md", note);
+            kept
+        });
+        let mut cmd = serve_against(dir.path(), &url, &["mine", "team"], &["mine"]);
+        cmd.args([
+            "--group-domain",
+            "team",
+            "--node-context",
+            "--writes",
+            "refuse",
+        ]);
+        let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut node = Reaped(cmd.spawn().expect("spawn keeper-cli serve"));
+        wait_serving(&mut node);
+        let client = Client::connect(dir.path(), "test").await.expect("connects");
+        let ask = |domain: &str, door: Door| {
+            let target = json!({"server": server, "domain": domain});
+            let input = json!({"target": target, "entry": "file1", "chars": 10});
+            let options = CallOptions {
+                door: Some(door),
+                ..CallOptions::default()
+            };
+            client.call("files.text", input, options)
+        };
+        // Neither a drive's rows, its map nor a group's directory is waited for at the
+        // start, and while one is on its way nobody can say whose a text is.
+        let deadline = Instant::now() + WAIT_SERVING_TIMEOUT;
+        for domain in ["mine", "team"] {
+            while match ask(domain, Door::Cli).await {
+                Ok(page) => page["outside_content"] == true,
+                Err(error) => error.code == Code::NotFound,
+            } {
+                assert!(Instant::now() < deadline, "{domain} never came");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        for door in [Door::Mcp, Door::Cli] {
+            let page = ask("mine", door).await.expect("a page");
+            assert_eq!(page["text"], "The keeper", "{page}");
+            assert_eq!(
+                (&page["path"], &page["next"]),
+                (&json!("dusk.md"), &json!("1:10"))
+            );
+            assert_eq!(page["outside_content"], false, "{page}");
+            let refused = ask("team", door).await.expect_err("a group's");
+            assert_eq!(refused.code, Code::Refused, "{refused:?}");
+            let why = keeper_wire_api::sentence(Code::Refused, "not_your_own");
+            assert_eq!(refused.message, why);
+        }
+
+        // Its verb, as this node's client and, with no listener, in its own process.
+        let verb = |domain: &str, more: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+            cmd.args(["files", "--state"]).arg(dir.path());
+            cmd.args(["--database", domain]).args(more);
+            cmd.args(["text", "--entry", "file1"]);
+            let out = cmd.env("KEEPER_FILES_TOKEN", STANDIN_TOKEN).output();
+            String::from_utf8(out.expect("keeper-cli runs").stdout).expect("UTF-8")
+        };
+        let read = |said: String| serde_json::from_str::<Value>(&said).expect("one JSON line");
+        let page = read(verb("mine", &["--json"]));
+        assert!(page.to_string().contains(note), "{page}");
+        drop(client);
+        assert_eq!(stop(&mut node).code(), Some(0));
+
+        let alone = [
+            "--url",
+            &url,
+            "--actor",
+            "a1",
+            "--client",
+            "c1",
+            "--wait-ms",
+            "300",
+        ];
+        let page = read(verb("mine", &[&alone[..], &["--json"]].concat()));
+        assert_eq!(
+            (&page["ok"], &page["text"]),
+            (&json!(true), &json!(note)),
+            "{page}"
+        );
+        assert_eq!(verb("mine", &alone), format!("{note}\n"));
+        let refused = read(verb("team", &[&alone[..], &["--json"]].concat()));
+        assert_eq!(refused["code"], "not_your_own", "{refused}");
+    }
 }

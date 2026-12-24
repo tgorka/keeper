@@ -1180,6 +1180,9 @@ pub(crate) fn sentence(answer: &Value) -> String {
             items.len()
         );
     }
+    if answer["outside_content"].is_boolean() {
+        return text_lines(answer);
+    }
     if let Some(drives) = answer["drives"].as_array() {
         return drives
             .iter()
@@ -1270,6 +1273,26 @@ pub(crate) fn sentence(answer: &Value) -> String {
     // `get`: the cached file's path alone, so a shell reads it as `lfs-object`
     // printed the store's (119.6); `fetched` says whether it travelled.
     answer["file"].as_str().unwrap_or_default().to_owned()
+}
+
+/// A page of `files.text` for a person: how to take it, then the text or why there
+/// is none, then where it goes on. A terminal takes some signs in a text as
+/// commands, so they are written out.
+fn text_lines(answer: &Value) -> String {
+    let said = |key: &str| answer[key].as_str().map(str::to_owned);
+    let text = said("text").map(|text| {
+        let mut shown = String::with_capacity(text.len());
+        for c in text.replace("\r\n", "\n").chars() {
+            match c.is_control() && !matches!(c, '\n' | '\t') {
+                true => shown.extend(c.escape_default()),
+                false => shown.push(c),
+            }
+        }
+        shown
+    });
+    let more = said("next").map(|next| format!("There is more: --after {next}"));
+    let lines = [said("read_as"), said("note"), text, more];
+    lines.into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
 fn proposal_line(proposal: &Value) -> String {
@@ -1439,12 +1462,50 @@ async fn generated(
         Ok(source) => source,
         Err(answer) => return answer,
     };
+    if verb.id == "files.text" {
+        learn_whose(&args, &token, &source).await;
+    }
     let answer = dispatch(&args, &token, &source, verb, parsed, deadline_ms, announced)
         .await
         .unwrap_or_else(|answer| answer);
     source.replica.close();
     source.replica.join();
     answer
+}
+
+/// Have what says whose drive this is, and whose text a file holds (D-98): the
+/// domain's kind, kept beside this state, its directory, which the units of the
+/// files do not bring, and its map. Where neither the server nor this device says
+/// whose the drive is, the verb is refused; without the map a text is outside content.
+async fn learn_whose(args: &Args, token: &str, source: &Source) {
+    let (state, url, token) = (args.state.clone(), args.url.clone(), token.to_owned());
+    let kept = tokio::task::spawn_blocking(move || {
+        crate::reach::keep_discovered(&state, &url, &token).map_err(|why| why.sentence)
+    });
+    if let Ok(Err(why)) = kept.await {
+        tracing::info!(%why, "files: the domain's kind is as it was kept");
+    }
+    let domain = keeper_runtime_api::DomainRef::new(&args.url, &args.database);
+    let held = keeper_graph::wire_host::HeldDomain {
+        domain: domain.clone(),
+        source: source.clone(),
+    };
+    crate::reach::follow_directory(&[held], &[domain], crate::reach::DIRECTORY_WAIT).await;
+    let started = Instant::now();
+    loop {
+        let here = source
+            .replica
+            .granted("kg_nodes", keeper_files::graph::GRAPH_VARIABLE);
+        let here = here.is_ok_and(|graphs| graphs.contains(&source.database));
+        let online = matches!(
+            source.replica.state().link,
+            LinkState::Connected | LinkState::Connecting
+        );
+        if here || !online || started.elapsed() >= args.opening.wait {
+            return;
+        }
+        tokio::time::sleep(SETTLE_POLL).await;
+    }
 }
 
 /// Settle the opened domain, hand it to the module, and call the verb's

@@ -35,6 +35,7 @@ use super::{
 use crate::protocol::file_ref;
 use crate::protocol::generated::revision_text;
 use crate::protocol::okf::PRIORITY;
+use crate::protocol::tag::normalise;
 use crate::river::{self, Reader};
 
 #[path = "export_folder.rs"]
@@ -62,6 +63,9 @@ pub(crate) const AT_WORK: &str =
 pub(crate) const NO_PLACE: &str = "Only a folder, a topic or a module can be exported.";
 pub(crate) const NOT_WHOLE: &str =
     "This drive's map has not arrived whole on this device yet: try again in a moment.";
+const ALL_PRIVATE: &str =
+    "This place is private, by itself or by the folder it lies in: without what is \
+     private nothing is left to export.";
 const DELETED: &str = "Its file was deleted from the drive.";
 const NOT_KNOWN: &str = "This device does not know its file yet.";
 const ELSEWHERE: &str = "Its file lies in another drive.";
@@ -101,6 +105,10 @@ impl Known {
         self.node.properties.get(key)
     }
 
+    fn private(&self) -> bool {
+        self.tags.iter().any(|tag| is_private(tag))
+    }
+
     /// The order a folder lists its members in: by priority, then by title.
     fn rank(&self) -> (u8, String, &str) {
         let number = self.property(PRIORITY).and_then(river::number);
@@ -110,6 +118,11 @@ impl Known {
             &self.node.id,
         )
     }
+}
+
+/// Whether whoever has `tag` is private.
+fn is_private(tag: &str) -> bool {
+    normalise(tag).is_some_and(|tag| tag == "private" || tag.starts_with("private/"))
 }
 
 /// A relation of a node.
@@ -143,8 +156,10 @@ struct Item {
     description: Option<String>,
     /// Where the bytes of its file stand.
     here: Option<PathBuf>,
-    /// It will not be in the bundle.
+    /// It cannot be had, so it will not be in the bundle.
     lost: bool,
+    /// It is tagged so, by its node or in its own text, or its folder is private.
+    private: bool,
 }
 
 /// One folder of the bundle.
@@ -160,10 +175,12 @@ struct Folder {
     description: Option<String>,
     /// The names in it, by their fold: a disk may take two of one fold for one.
     taken: HashSet<String>,
-    /// The last number tried for a name, by that name's fold.
-    numbers: HashMap<String, usize>,
+    /// The last number tried for a name and who has the first, by that name's fold.
+    numbers: HashMap<String, (usize, Member)>,
     lists: Vec<Member>,
     listed: HashSet<Member>,
+    /// It is tagged so, or lies in one that is.
+    private: bool,
 }
 
 /// What a listing leads to.
@@ -171,6 +188,25 @@ struct Folder {
 enum Member {
     Folder(usize),
     Item(usize),
+}
+
+/// Something the answer names, with the reason.
+struct Left {
+    folder: usize,
+    name: String,
+    why: String,
+    of: Of,
+}
+
+/// What it is.
+#[derive(Clone, Copy, Debug)]
+enum Of {
+    /// Something that has a place in the bundle.
+    Member(Member),
+    /// The same, called otherwise there, for the second had its name.
+    Renamed(Member, Member),
+    /// Something that has none, and whether it is private.
+    Nothing(bool),
 }
 
 /// The nodes a folder lists that may stand elsewhere: looked at once everything in
@@ -193,6 +229,8 @@ impl Later {
 #[derive(Default)]
 pub(crate) struct Run {
     pub(crate) folder: String,
+    /// It writes nothing, so it is in nobody's way.
+    look: bool,
     pages: AtomicU32,
     assets: AtomicU32,
     of: AtomicU32,
@@ -201,9 +239,10 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    pub(crate) fn of(folder: String) -> Self {
+    pub(crate) fn of(folder: String, look: bool) -> Self {
         Self {
             folder,
+            look,
             ..Self::default()
         }
     }
@@ -281,6 +320,10 @@ pub(crate) struct Asked {
     /// Where this device keeps the domain's state.
     pub(crate) state: PathBuf,
     pub(crate) collection: String,
+    /// What is private goes along.
+    pub(crate) private: bool,
+    /// Only how many private ones there are is asked.
+    pub(crate) look: bool,
     pub(crate) documents: Option<DocumentReader>,
     pub(crate) files: Option<Arc<dyn EntryTexts>>,
     pub(crate) okf: Arc<dyn Okf>,
@@ -369,39 +412,69 @@ pub(crate) fn export(asked: &Asked, chosen: &Chosen, run: &Run) -> GraphExportVm
         parents: HashMap::new(),
         drives: HashMap::new(),
         marked: HashMap::new(),
+        secret: HashMap::new(),
         left_out: Vec::new(),
         left: HashSet::new(),
         put_off: 0,
         paths: HashSet::new(),
-        private: 0,
         ties_left: 0,
     };
-    if let Err(error) = gather(&mut bundle) {
-        return run.stopped(&error.sentence(), bundle.left_out);
+    // Nothing is named before it is known what is private.
+    if let Err(error) = gather(&mut bundle).and_then(|()| bundle.mark()) {
+        return run.stopped(&error.sentence(), Vec::new());
     }
     // It went between the look at it and this.
     if bundle.folders.is_empty() {
-        return run.stopped(super::NO_NODE, bundle.left_out);
+        return run.stopped(super::NO_NODE, Vec::new());
     }
-    bundle.fetch();
+    if !asked.look && bundle.hides(Member::Folder(0)) {
+        return GraphExportVm {
+            sentence: ALL_PRIVATE.to_owned(),
+            folder: chosen.path.clone(),
+            private_left: bundle.left_private(),
+            ..GraphExportVm::default()
+        };
+    }
+    if let Err(error) = bundle.fetch() {
+        return run.stopped(&error.sentence(), bundle.told());
+    }
+    if asked.look {
+        let private = bundle.left_private();
+        return GraphExportVm {
+            looked: true,
+            sentence: match private {
+                0 => "Nothing here is private.".to_owned(),
+                1 => "1 of the pages and files here is private.".to_owned(),
+                n => format!("{n} of the pages and files here are private."),
+            },
+            folder: chosen.path.clone(),
+            private_left: private,
+            ..GraphExportVm::default()
+        };
+    }
     bundle.paths = bundle.all_paths();
-    let all = bundle.items.iter().filter(|item| !item.lost).count();
-    run.of.store(river::len(all), Ordering::Relaxed);
+    let all = (0..bundle.items.len()).filter(|at| bundle.stands(*at));
+    run.of.store(river::len(all.count()), Ordering::Relaxed);
     if let Err(why) = bundle.write(&chosen.root, run) {
-        return run.stopped(&why, bundle.left_out);
+        return run.stopped(&why, bundle.told());
     }
     let (pages, assets, of) = run.counts();
+    let (private, private_left) = match asked.private {
+        true => (bundle.private_in(), 0),
+        false => (0, bundle.left_private()),
+    };
     GraphExportVm {
         ok: true,
-        run: None,
-        sentence: bundle.sentence(pages, assets),
+        sentence: bundle.sentence((pages, assets), (private, private_left)),
         folder: chosen.path.clone(),
         pages,
         assets,
         of,
-        private: bundle.private,
+        private,
+        private_left,
         ties_left: bundle.ties_left,
-        left_out: bundle.left_out,
+        left_out: bundle.told(),
+        ..GraphExportVm::default()
     }
 }
 
@@ -420,14 +493,15 @@ struct Bundle<'a> {
     drives: HashMap<String, page::Drive>,
     /// Whether each folder of the drive is marked as outside content on the map.
     marked: HashMap<String, bool>,
-    left_out: Vec<GraphExportLeftVm>,
+    /// Whether each is private there.
+    secret: HashMap<String, bool>,
+    left_out: Vec<Left>,
     /// The nodes below the collection that are not in the bundle.
     left: HashSet<String>,
     /// How many were put off ([`Later`]), so that each has its turn.
     put_off: usize,
     /// Every path of the bundle, a folder's without its last `/`.
     paths: HashSet<String>,
-    private: u32,
     ties_left: u32,
 }
 
@@ -623,6 +697,7 @@ impl Bundle<'_> {
             numbers: HashMap::new(),
             lists: Vec::new(),
             listed: HashSet::new(),
+            private: false,
         });
         if let Some(above) = above {
             self.list(above, Member::Folder(at));
@@ -638,18 +713,134 @@ impl Bundle<'_> {
         }
     }
 
-    fn leave(&mut self, at: usize, name: &str, why: impl Into<String>) {
-        self.left_out.push(GraphExportLeftVm {
-            name: format!("{}{name}", self.folders[at].path),
+    fn leave(&mut self, at: usize, name: &str, why: impl Into<String>, of: Of) {
+        self.left_out.push(Left {
+            folder: at,
+            name: name.to_owned(),
             why: why.into(),
+            of,
         });
+    }
+
+    /// What the answer names. Nothing private is among it unless that was to go
+    /// along: it is counted.
+    fn told(&self) -> Vec<GraphExportLeftVm> {
+        let hidden = |left: &Left| {
+            self.hides(Member::Folder(left.folder))
+                || match left.of {
+                    Of::Member(member) => self.hides(member),
+                    // A number says enough of what is not there.
+                    Of::Renamed(member, first) => self.hides(member) || self.hides(first),
+                    Of::Nothing(private) => private && !self.asked.private,
+                }
+        };
+        let named = self.left_out.iter().filter(|left| !hidden(left));
+        named
+            .map(|left| GraphExportLeftVm {
+                name: format!("{}{}", self.folders[left.folder].path, left.name),
+                why: left.why.clone(),
+            })
+            .collect()
+    }
+
+    // ── What is private ───────────────────────────────────────────────────
+
+    /// Mark what the map says is private: whoever has the tag, and all that lies in
+    /// a folder that has it, one of the bundle or one of the drive above what is
+    /// exported. What a file says itself is read with its text.
+    fn mark(&mut self) -> Result<(), ReadError> {
+        for at in 0..self.folders.len() {
+            let folder = &self.folders[at];
+            // The folder above stands before it.
+            let above = folder.above.map(|above| self.folders[above].private);
+            let tagged = folder.known.as_ref().is_some_and(Known::private);
+            let entry = folder.entry.clone();
+            self.folders[at].private =
+                tagged || above == Some(true) || self.is_below_private(entry.as_deref())?;
+        }
+        for at in 0..self.items.len() {
+            let item = &self.items[at];
+            let tagged = item.known.as_ref().is_some_and(Known::private);
+            let above = self.folders[item.folder].private;
+            let entry = match &item.what {
+                What::Page(entry) | What::Asset(entry) => Some(entry.clone()),
+                What::About(of) => {
+                    self.items[at].private = self.items[*of].private;
+                    continue;
+                }
+                _ => None,
+            };
+            self.items[at].private = tagged || above || self.is_below_private(entry.as_deref())?;
+        }
+        Ok(())
+    }
+
+    /// Whether a folder of the drive above `entry` is private.
+    fn is_below_private(&mut self, entry: Option<&str>) -> Result<bool, ReadError> {
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        // It reads the way up.
+        self.lies(entry)?;
+        let mut at = entry.to_owned();
+        while let Some(Some((above, _))) = self.parents.get(&at) {
+            at.clone_from(above);
+            let private = match self.secret.get(&at) {
+                Some(private) => *private,
+                None => {
+                    let node = self.graph.bound(self.overlay, &at);
+                    let node = node.map_err(ReadError::Replica)?;
+                    let ids: Vec<String> = node.into_iter().map(|node| node.id).collect();
+                    let private = self.known(&ids)?.iter().any(Known::private);
+                    self.secret.insert(at.clone(), private);
+                    private
+                }
+            };
+            if private {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `member` is private and does not go along.
+    fn hides(&self, member: Member) -> bool {
+        let private = match member {
+            Member::Folder(at) => self.folders[at].private,
+            Member::Item(at) => self.items[at].private,
+        };
+        private && !self.asked.private
+    }
+
+    /// Whether item `at` is in the bundle.
+    fn stands(&self, at: usize) -> bool {
+        !self.items[at].lost && !self.hides(Member::Item(at))
+    }
+
+    /// The private pages and files, one that has a page beside it once.
+    fn private(&self) -> impl Iterator<Item = &Item> {
+        let beside = |item: &&Item| !matches!(item.what, What::About(_));
+        let private = self.items.iter().filter(|item| item.private);
+        private.filter(beside)
+    }
+
+    fn private_in(&self) -> u32 {
+        river::len(self.private().filter(|item| !item.lost).count())
+    }
+
+    /// How many private ones are not in a bundle without them, those among them that
+    /// have no place in any.
+    fn left_private(&self) -> u32 {
+        let nowhere = self.left_out.iter();
+        let nowhere = nowhere.filter(|left| matches!(left.of, Of::Nothing(true)));
+        river::len(self.private().count() + nowhere.count())
     }
 
     /// Leave the node `known` out for good: a relation to it leads to something that
     /// is named already.
     fn pass_over(&mut self, at: usize, known: &Known, why: &str) {
         self.left.insert(known.node.id.clone());
-        self.leave(at, &known.node.title, why);
+        self.leave(at, &known.node.title, why, Of::Nothing(known.private()));
     }
 
     /// What stands in folder `at`: first what is a file or a folder of the drive,
@@ -795,7 +986,8 @@ impl Bundle<'_> {
             }
             // A folder of the map alone, whatever became of the drive's.
             _ if folder => {
-                let name = self.name(at, &plain(&title), "");
+                let next = Member::Folder(self.folders.len());
+                let name = self.name(at, &plain(&title), "", next);
                 self.open(Some(at), name, Some(known), queue)?;
             }
             Entry::File(file) if !file.live => self.pass_over(at, &known, DELETED),
@@ -827,18 +1019,20 @@ impl Bundle<'_> {
             }),
         };
         if named.starts_with('.') {
+            let private = known.as_ref().is_some_and(Known::private);
             self.left.extend(known.map(|known| known.node.id));
-            self.leave(at, &named, HIDDEN);
+            self.leave(at, &named, HIDDEN, Of::Nothing(private));
             return;
         }
         if file.dir {
-            let name = self.name(at, &named, "");
+            let next = Member::Folder(self.folders.len());
+            let name = self.name(at, &named, "", next);
             self.open_at(Some(at), name, known, Some(file.id), queue);
             return;
         }
         let lower = named.to_ascii_lowercase();
         if known.is_none() && RESERVED.contains(&lower.as_str()) {
-            self.leave(at, &named, OWN_LISTING);
+            self.leave(at, &named, OWN_LISTING, Of::Nothing(false));
             return;
         }
         let entry = file.id;
@@ -872,8 +1066,8 @@ impl Bundle<'_> {
         stem: &str,
         ending: &str,
     ) -> usize {
-        let name = self.name(at, stem, ending);
         let item = self.items.len();
+        let name = self.name(at, stem, ending, Member::Item(item));
         let node = known.as_ref().map(|known| &known.node);
         let title = node.map_or_else(|| name.clone(), |node| node.title.clone());
         let description = node.and_then(|node| node.description.clone());
@@ -892,17 +1086,21 @@ impl Bundle<'_> {
             description,
             here: None,
             lost: false,
+            private: false,
         });
         self.list(at, Member::Item(item));
         item
     }
 
-    /// A name nothing in folder `at` has. The second of one name is numbered, and
-    /// named in the answer: a link to it by that name leads to the first.
-    fn name(&mut self, at: usize, stem: &str, ending: &str) -> String {
+    /// A name nothing in folder `at` has, for `of`. The second of one name is
+    /// numbered, and named in the answer: a link to it by that name leads to the
+    /// first.
+    fn name(&mut self, at: usize, stem: &str, ending: &str, of: Member) -> String {
         let folder = &mut self.folders[at];
         let asked = format!("{stem}{ending}");
-        let number = folder.numbers.entry(fold(&asked)).or_default();
+        let numbers = folder.numbers.entry(fold(&asked));
+        let (number, first) = numbers.or_insert((0, of));
+        let first = *first;
         let name = loop {
             *number += 1;
             let counted = match *number {
@@ -918,7 +1116,7 @@ impl Bundle<'_> {
         };
         if *number > 1 {
             let why = format!("Its name was taken, so it is called “{name}” here.");
-            self.leave(at, &asked, why);
+            self.leave(at, &asked, why, Of::Renamed(of, first));
         }
         name
     }
@@ -981,11 +1179,13 @@ impl Bundle<'_> {
 
     // ── What can be had ───────────────────────────────────────────────────
 
-    /// Ask for every file, so that nothing written names one that is not there.
-    fn fetch(&mut self) {
+    /// Ask for every file, so that nothing written names one that is not there. What
+    /// is left out is not asked for, and for a look only what may say it is private.
+    fn fetch(&mut self) -> Result<(), ReadError> {
         for at in 0..self.items.len() {
-            let entry = match &self.items[at].what {
-                What::Page(entry) | What::Asset(entry) => entry.clone(),
+            let (entry, page) = match &self.items[at].what {
+                What::Page(entry) => (entry.clone(), true),
+                What::Asset(entry) => (entry.clone(), false),
                 // Beside its file, which stands before it, or not at all.
                 What::About(of) => {
                     self.items[at].lost = self.items[*of].lost;
@@ -993,11 +1193,16 @@ impl Bundle<'_> {
                 }
                 _ => continue,
             };
-            let page = matches!(self.items[at].what, What::Page(_));
+            if self.hides(Member::Item(at)) || (self.asked.look && !page) {
+                continue;
+            }
             match self.bytes(&entry) {
                 // A page is read here already: one that names it may be written first.
                 Ok(here) if page => match std::fs::read_to_string(&here) {
-                    Ok(_) => self.items[at].here = Some(here),
+                    Ok(text) => {
+                        self.items[at].private |= self.says_private(&entry, &text)?;
+                        self.items[at].here = Some(here);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                         self.lose(at, NOT_UTF8.to_owned());
                     }
@@ -1007,6 +1212,7 @@ impl Bundle<'_> {
                 Err(why) => self.lose(at, away(&why)),
             }
         }
+        Ok(())
     }
 
     fn bytes(&self, entry: &str) -> Result<PathBuf, String> {
@@ -1022,7 +1228,7 @@ impl Bundle<'_> {
     fn lose(&mut self, at: usize, why: String) {
         let (folder, name) = (self.items[at].folder, self.items[at].name.clone());
         self.items[at].lost = true;
-        self.leave(folder, &name, why);
+        self.leave(folder, &name, why, Of::Member(Member::Item(at)));
     }
 
     fn all_paths(&self) -> HashSet<String> {
@@ -1038,6 +1244,7 @@ impl Bundle<'_> {
     /// is not in the bundle.
     fn path(&self, member: Member) -> Option<String> {
         match member {
+            _ if self.hides(member) => None,
             Member::Folder(at) => Some(self.folders[at].path.clone()),
             Member::Item(at) => {
                 let item = &self.items[at];
@@ -1075,11 +1282,15 @@ impl Bundle<'_> {
             let Some(above) = self.folders[at].above else {
                 continue;
             };
+            if self.hides(Member::Folder(at)) {
+                continue;
+            }
             let dir = into(above, &self.folders)?;
             let made = dir.as_ref().unwrap_or(root).make(&self.folders[at].name);
             made.map_err(|error| not_written(&self.folders[at].path, &error))?;
         }
         let mut order: Vec<usize> = (0..self.items.len()).collect();
+        order.retain(|at| self.stands(*at));
         order.sort_by_key(|at| self.items[*at].folder);
         let mut open: Option<(usize, Option<Dir>)> = None;
         for at in order {
@@ -1107,6 +1318,9 @@ impl Bundle<'_> {
         }
         // The one at the root says that the bundle is whole.
         for at in (0..self.folders.len()).rev() {
+            if self.hides(Member::Folder(at)) {
+                continue;
+            }
             let dir = into(at, &self.folders)?;
             let dir = dir.as_ref().unwrap_or(root);
             put(dir, &self.folders[at].path, RESERVED[0], &self.listing(at))?;
@@ -1136,6 +1350,12 @@ impl Bundle<'_> {
                     Ok(_) => match String::from_utf8(bytes) {
                         Err(_) => Err(Lost::Source(std::io::Error::other(NOT_UTF8))),
                         Ok(text) => {
+                            // It may be another text by now.
+                            let private = self.says_private(&entry, &text);
+                            self.items[at].private |= private.map_err(|e| e.sentence())?;
+                            if self.hides(Member::Item(at)) {
+                                return Ok(());
+                            }
                             let page = self.page(at, Some(&text)).map_err(|e| e.sentence())?;
                             dir.put(&name, &mut page.as_bytes())
                         }
@@ -1224,6 +1444,12 @@ impl Bundle<'_> {
         let head = here.above.is_none().then(|| Head {
             title: here.title.clone(),
             description: here.description.clone(),
+            left_out: match self.left_private() {
+                _ if self.asked.private => None,
+                0 => None,
+                1 => Some("1 private page or file".to_owned()),
+                n => Some(format!("{n} private pages or files")),
+            },
         });
         self.asked.okf.index(head.as_ref(), &sections)
     }
@@ -1232,7 +1458,10 @@ impl Bundle<'_> {
     /// holds of its file and its node.
     fn days(&self) -> Result<Vec<(String, Vec<Changed>)>, ReadError> {
         let mut of: HashMap<&str, (usize, bool)> = HashMap::new();
-        for (at, item) in self.items.iter().enumerate().filter(|(_, item)| !item.lost) {
+        for (at, item) in self.items.iter().enumerate() {
+            if !self.stands(at) {
+                continue;
+            }
             let filed = match &item.what {
                 What::Page(entry) => {
                     of.insert(entry, (at, true));
@@ -1290,18 +1519,21 @@ impl Bundle<'_> {
     }
 
     /// What is said of a bundle that stands.
-    fn sentence(&self, pages: u32, assets: u32) -> String {
+    fn sentence(&self, (pages, assets): (u32, u32), (private, left): (u32, u32)) -> String {
         let mut said = format!(
             "{} and {} are in the bundle.",
             many(pages, "page"),
             many(assets, "file")
         );
-        if self.private > 0 {
-            let verb = if self.private == 1 { "is" } else { "are" };
-            said.push_str(&format!(
-                " {} of the pages {verb} tagged private.",
-                self.private
-            ));
+        match private {
+            0 => {}
+            1 => said.push_str(" 1 of them is private."),
+            n => said.push_str(&format!(" {n} of them are private.")),
+        }
+        match left {
+            0 => {}
+            1 => said.push_str(" 1 private one was left out."),
+            n => said.push_str(&format!(" {n} private ones were left out.")),
         }
         if self.ties_left > 0 {
             said.push_str(&format!(
@@ -1404,7 +1636,8 @@ pub(crate) fn under_way(run: Arc<Run>) -> Option<String> {
     let id = ulid::Ulid::new().to_string();
     let mut runs = runs();
     runs.retain(|_, run| run.answer().is_none());
-    if runs.values().any(|other| other.folder == run.folder) {
+    let mut writing = runs.values().filter(|other| !other.look && !run.look);
+    if writing.any(|other| other.folder == run.folder) {
         return None;
     }
     runs.insert(id.clone(), run);

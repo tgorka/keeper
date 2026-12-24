@@ -235,6 +235,7 @@ import { stopped } from "./river-cypher-fixture";
 import {
   doingsRiver,
   growRiver,
+  holdPrivate,
   layAgents,
   MODULE_IDS,
   RIVER_DOMAIN,
@@ -10515,6 +10516,11 @@ else if (modulesParam) {
 } else if (riverParam === "sources") sourceRiver();
 else growSearch();
 if (versionsParam !== null) servePictures();
+// `?private=3`: Notes holds so many private pages, for its export.
+holdPrivate(
+  RIVER_IDS.notes,
+  Number(new URLSearchParams(window.location.search).get("private") ?? 0),
+);
 function riverCall(operation: string, input: unknown): Promise<unknown> {
   if (operation === "link.resolve") {
     // `link.resolve` stands in for the Rust grammar here: the TypeScript twin of it, plus the

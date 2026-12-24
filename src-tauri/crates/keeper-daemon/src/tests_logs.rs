@@ -298,6 +298,7 @@ async fn no_other_door_leads_to_a_log() {
     for operation in [
         "files.ls",
         "files.get",
+        "files.text",
         "files.versions",
         "files.compare",
         "files.restore",
@@ -328,10 +329,13 @@ async fn no_other_door_leads_to_a_log() {
             }
         }
     }
-    assert_eq!(asked, 80);
+    assert_eq!(asked, 90);
     // The ids are right: what is in the other drive is answered by the same words.
     let other = json!({"target": target(), "drive": "tg"});
     w.wire("files.ls", other).await.expect("the other drive");
+    let lease = json!({"target": target(), "entry": LEASE.0});
+    let lease = w.wire("files.text", lease).await.expect("its text");
+    assert_eq!(lease["text"], LEASE.3, "{lease}");
 
     for (operation, input) in [
         ("files.drives", json!({"target": target()})),
