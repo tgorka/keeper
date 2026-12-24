@@ -31,6 +31,7 @@ function file(relative: string): string {
 
 const VOICE_WINDOW_RS = file("src-tauri/crates/keeper/src/voice_window.rs");
 const VOICE_IPC_RS = file("src-tauri/crates/keeper/src/voice_ipc.rs");
+const VOICE_COMMANDS_RS = file("src-tauri/crates/keeper/src/commands/voice.rs");
 const LIB_RS = file("src-tauri/crates/keeper/src/lib.rs");
 const CLIENT_TS = file("src/lib/ipc/client.ts");
 const VITE_CONFIG = file("vite.config.ts");
@@ -136,6 +137,7 @@ describe("the spoken turn (Epic 67, AD-205)", () => {
     expect(VOICE_IPC_RS).toMatch(/crate::hq_ipc::spoken_agents\(\)/);
     // The command the webview used to speak with is gone on both sides.
     expect(LIB_RS).not.toContain("voice_ipc::voice_speak");
+    expect(VOICE_COMMANDS_RS).not.toContain("voice_ipc::voice_speak");
     expect(CLIENT_TS).not.toContain('"voice_speak"');
   });
 
