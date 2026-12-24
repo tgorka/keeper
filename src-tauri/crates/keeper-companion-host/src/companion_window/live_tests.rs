@@ -24,8 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use keeper_companion_api::{WindowPlaceVm, CONNECT, DISCONNECT};
+use keeper_companion_api::{WindowPlaceVm, ASK_FIRST, CONNECT, DISCONNECT, WINDOW_SIGN_IN};
 use keeper_daemon::test_support::core_beside;
+use keeper_daemon::Core;
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, CompanionError, CompanionServer, Cursor, Grant, GrantState,
     Organize, Page, ServerFacts, Snapshot, Transcript, WatchEvent, WindowCode, WindowPlace,
@@ -74,6 +75,7 @@ fn wait(what: &str, within: u64, done: impl Fn() -> bool) {
 struct Shell {
     data: PathBuf,
     program: PathBuf,
+    core: Arc<Core>,
     browsed: Arc<Mutex<Vec<String>>>,
     answers: Arc<Mutex<VecDeque<bool>>>,
     asked: Arc<AtomicUsize>,
@@ -102,6 +104,16 @@ impl Host for Shell {
             .pop_front()
             .expect("the person was not to be asked")
     }
+    async fn sign_in(&self, confirmed: bool) -> Result<SignIn, OpError> {
+        let input = json!({ "confirmed": confirmed });
+        match self.core.local().call(WINDOW_SIGN_IN, input).await {
+            Ok(answer) => serde_json::from_value(answer)
+                .map(SignIn::At)
+                .map_err(|_| OpError::new(ErrorCode::Internal, "native_answer", "bad answer")),
+            Err(refused) if refused.reason == ASK_FIRST => Ok(SignIn::AskFirst),
+            Err(refused) => Err(refused),
+        }
+    }
 }
 
 /// A picture of the display when a test fails.
@@ -128,7 +140,7 @@ struct Desk {
 }
 
 impl Desk {
-    fn new(data: &str, origin: &str) -> Self {
+    fn new(data: &str, origin: &str, core: Arc<Core>) -> Self {
         let home = sandbox();
         let data = home.join(data);
         std::fs::create_dir(&data).expect("a data directory");
@@ -136,6 +148,7 @@ impl Desk {
             shell: Shell {
                 data,
                 program: home.join("bin/keeper"),
+                core,
                 browsed: Arc::default(),
                 answers: Arc::default(),
                 asked: Arc::default(),
@@ -168,8 +181,17 @@ impl Desk {
 
     /// Settings' page asks for `operation`, as keeper's main window does.
     async fn person(&self, operation: &str) {
-        let tried = |done| crate::companion_ipc::tried(&self.shell, operation, done);
-        let answer = crate::core_ipc::from_webview("main", operation, json!({}), tried).await;
+        let answer = self.shell.core.local().call(operation, json!({})).await;
+        let done = answer.is_ok();
+        let tried = match operation {
+            DISCONNECT => self.windows.disconnected(&self.shell).await,
+            CONNECT if done => {
+                self.windows.connected(&self.shell).await;
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        let answer = answer.and_then(|value| tried.map(|()| value));
         let answer = answer.map_err(|error| error.reason);
         assert!(answer.is_ok(), "{operation}: {answer:?}");
     }
@@ -462,11 +484,12 @@ fn on_a_page() -> OnAPage {
     let served = Arc::clone(&site);
     let origin = listen_with(move |stream| serve(stream, &served));
     // Each test has its own, one sandbox being all of theirs.
+    let home = sandbox();
     let own = |name: &str| format!("{name}-{}", std::process::id());
-    let desk = Desk::new(&own("page"), &origin);
     let fake = FakeCompanionServer::new(connected_to(&origin));
-    let core = private(&desk.home.join(own("core")));
-    crate::shell_registry::serve_for_test(Arc::new(core_beside(&core, Arc::new(fake.clone()))));
+    let core = private(&home.join(own("core")));
+    let core = Arc::new(core_beside(&core, Arc::new(fake.clone())));
+    let desk = Desk::new(&own("page"), &origin, core);
     OnAPage {
         desk,
         fake,
@@ -1069,14 +1092,14 @@ async fn the_window_on_a_real_server() {
     let first = conversation(&t3, "Plan the picnic", notes);
     let second = conversation(&t3, "Water the garden", "The tomatoes first.");
 
-    let desk = Desk::new("t3-data", &t3.origin());
     let fake = FakeCompanionServer::new(connected_to(&t3.origin()));
     let real = Real {
         fake: fake.clone(),
         t3: Arc::clone(&t3),
     };
     let core = private(&home.join("t3-core"));
-    crate::shell_registry::serve_for_test(Arc::new(core_beside(&core, Arc::new(real))));
+    let core = Arc::new(core_beside(&core, Arc::new(real)));
+    let desk = Desk::new("t3-data", &t3.origin(), core);
     let shows = |text: &str| {
         let shown = format!("document.body.innerText.includes({text:?})");
         wait(&format!("the page shows {text}"), 60, || {
@@ -1322,13 +1345,13 @@ async fn an_atlas_card_in_the_window() {
         running: Mutex::new(None),
     });
     let place = given("KEEPER_ATLAS_CARD_PLACE");
-    let desk = Desk::new("window-data", &t3.origin());
     let real = Real {
         fake: FakeCompanionServer::new(connected_to(&t3.origin())),
         t3: Arc::clone(&t3),
     };
     let core = private(&home.join("window-core"));
-    crate::shell_registry::serve_for_test(Arc::new(core_beside(&core, Arc::new(real))));
+    let core = Arc::new(core_beside(&core, Arc::new(real)));
+    let desk = Desk::new("window-data", &t3.origin(), core);
     desk.open(&place).await;
     desk.stands(&place);
 

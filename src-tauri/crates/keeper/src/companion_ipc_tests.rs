@@ -18,7 +18,8 @@ use keeper_runtime_api::{BoxFuture, BoxStream, ErrorCode, OpError, Reply};
 use keeper_testkit::companion::{Command, FakeCompanionServer, Script, WINDOW_CODE};
 use serde_json::{json, Value};
 
-use super::linked::{loopback, place, sign_in, SignIn};
+use super::linked::{loopback, place, sign_in};
+use super::SignIn;
 use crate::companion_window::data;
 use crate::companion_window::Host;
 use crate::core_ipc::{from_webview, CoreError};
@@ -106,6 +107,13 @@ impl Process {
     }
 }
 
+impl crate::companion_window::IntoHost for Process {
+    type Host = Self;
+    fn to_host(&self) -> Self {
+        self.clone()
+    }
+}
+
 impl Host for Process {
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.path().to_owned())
@@ -116,6 +124,9 @@ impl Host for Process {
     fn browse(&self, _: &url::Url) {}
     async fn ask(&self) -> bool {
         false
+    }
+    async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
+        Err(OpError::new(ErrorCode::Unavailable, "no_sign_in", "none"))
     }
     async fn forget_store(&self, _: [u8; 16]) -> Result<(), String> {
         if self.stays.load(Ordering::SeqCst) {

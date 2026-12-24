@@ -737,7 +737,7 @@ no framework outside its pinned allowlist, each entry naming its crate):
   window's descriptor table; a release build has no such seam. Linux and macOS compile and test
   it; `keeperd` starts a window with one on both.
 - The companion window's page on macOS (companion E01 S5, CO/AD-8): four function-level
-  `#[allow(unsafe_code)]` in `crates/keeper/src/companion_process/view_macos.rs`, each with a
+  `#[allow(unsafe_code)]` in `crates/keeper-companion-host/src/companion_process/view_macos.rs`, each with a
   `// SAFETY:` comment, in the process that holds nothing of keeper's. `wry` gives a page's scripts
   no world of their own and answers a view's address by a panic when nothing loaded: `world`
   (`WKContentWorld worldWithName:`), `watch` (a `WKUserScript` in that world, given to the view's

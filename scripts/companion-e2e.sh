@@ -25,7 +25,7 @@
 # src-tauri/crates/keeperd/examples/companion_e2e/.
 #
 # The window's steps run when keeper has the companion window's process
-# (crates/keeper/src/companion_process): keeper itself is then built, in the
+# (crates/keeper-companion-host/src/companion_process): keeper itself is then built, in the
 # nix-shell of docs/linux.md, and shown under Xvfb. --keeper names one already
 # built instead.
 #
@@ -99,7 +99,7 @@ done
 status=0
 driver=(/home/user/bin/companion_e2e --server "$server" --port "$port"
   --agent /home/probe/stub-acp-agent.mjs)
-if [ "$window" = 1 ] && { [ -n "$keeper" ] || [ -d crates/keeper/src/companion_process ]; }; then
+if [ "$window" = 1 ] && { [ -n "$keeper" ] || [ -d crates/keeper-companion-host/src/companion_process ]; }; then
   # shellcheck disable=SC2086 # the package list is words
   KEPT="$kept" KEEPER="$keeper" nix-shell -p $PKGS --run '
     set -euo pipefail

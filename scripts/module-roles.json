@@ -11,6 +11,7 @@
   "keeper-cli": "composition-root",
   "keeper-companion": "implementation",
   "keeper-companion-api": "contract",
+  "keeper-companion-host": "composition-root",
   "keeper-files-api": "contract",
   "keeper-core": "legacy",
   "keeper-hq-client": "legacy",

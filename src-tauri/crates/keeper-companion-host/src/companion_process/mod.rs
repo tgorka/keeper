@@ -298,7 +298,7 @@ fn desktop() -> bool {
     }
     // GTK has made one of the name by now, its first letter a capital.
     gdk::set_program_class(APP_ID);
-    let icon: &[u8] = include_bytes!("../../icons/128x128.png");
+    let icon: &[u8] = include_bytes!("../../../keeper/icons/128x128.png");
     if let Ok(icon) = gdk_pixbuf::Pixbuf::from_read(icon) {
         gtk::Window::set_default_icon(&icon);
     }
