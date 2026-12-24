@@ -725,7 +725,7 @@ fn words(text: &Describe, node: &Row, contents: &HashMap<String, Row>) -> Vec<Pr
     let summary = summary_ref(node).and_then(|(id, _)| contents.get(&id));
     let owned = summary
         .filter(|content| river::text(content, "owner_node_id").as_deref() == Some(&text.node));
-    let reading = read_node(node, owned, None);
+    let reading = read_node(node, owned, None, None);
     let row = |level, field, new: Option<String>, old: Option<String>| ProposedWordsVm {
         level,
         old_by_person: old.is_some() && !reading.has(field),
