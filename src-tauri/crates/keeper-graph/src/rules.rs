@@ -448,7 +448,7 @@ fn file(graph: &Graph<'_>, place: &NodeRow) -> Result<Option<GraphRulesFileVm>, 
 /// graph that of the domain's one drive.
 fn folder(graph: &Graph<'_>, place: &NodeRow) -> Result<Option<String>, ReadError> {
     if let Some(target) = file_ref::named(&place.image_with_kind()) {
-        return Ok(Some(target.entry_id).filter(|_| target.domain == graph.domain));
+        return Ok((target.domain == graph.domain).then_some(target.entry_id));
     }
     let reader = Reader {
         graph,

@@ -584,7 +584,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 70);
+        assert_eq!(ids.len(), 72);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

@@ -709,11 +709,17 @@ async fn follow(context: Weak<Context>) {
             }
         };
         let mut refresh = tokio::task::spawn_blocking(move || owner.refresh(&binding).is_ok());
+        // A link that goes and comes back meanwhile is a new one, though it then
+        // stands as it did before.
+        let mut anew = false;
         let ok = loop {
             tokio::select! {
                 done = &mut refresh => break done.unwrap_or(false),
-                // A link that goes and comes back meanwhile is a new one.
-                Ok(()) = changes.changed() => sees(changes.borrow_and_update().link),
+                Ok(()) = changes.changed() => {
+                    let link = changes.borrow_and_update().link;
+                    anew |= link != before.link;
+                    sees(link);
+                }
             }
         };
         if !ok {
@@ -726,10 +732,8 @@ async fn follow(context: Weak<Context>) {
                 || current.directory != before.directory
                 || current.link != before.link
         });
-        if tokio::time::timeout(Duration::from_secs(wait), next)
-            .await
-            .is_ok()
-        {
+        let next = tokio::time::timeout(Duration::from_secs(wait), next);
+        if anew || next.await.is_ok() {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
