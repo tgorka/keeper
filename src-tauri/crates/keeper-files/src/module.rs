@@ -14,6 +14,7 @@ mod hand_in;
 mod live_view;
 mod memory;
 mod review;
+mod text;
 mod versions;
 
 use std::collections::HashSet;
@@ -26,16 +27,17 @@ use keeper_files_api::catalogue::{
     ContextReadAnswer, ContextReadInput, CopyInput, DecideInput, DeleteInput, DomainTarget,
     DrivesInput, EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput,
     MkdirInput, MoveInput, OldVersionsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
-    RestoreInput, StartRemovalInput, UnreviewedInput, VersionsInput, MODULE, OPERATIONS,
+    RestoreInput, StartRemovalInput, TextInput, UnreviewedInput, VersionsInput, MODULE, OPERATIONS,
     PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
 use keeper_files_api::live_view::{PresentInput, SelectionInput};
 use keeper_files_api::memory::{InspectInput, ProposeInput as MemoryProposeInput, ReviewInput};
+use keeper_files_api::rows::Entry;
 use keeper_files_api::wire::{ReviewerRole, Reviewers, RoleReviewers};
 use keeper_graph_api::{EntryFile, EntryText, EntryTexts};
-use keeper_ports::ReplicaError;
+use keeper_ports::{ReplicaError, Source};
 use keeper_runtime_api::{
     Bindings, CallContext, Contributions, Decide, ErrorCode, Manifest, Module, OpError, Read,
     SlotDecl, Write,
@@ -44,7 +46,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::readonly::Writes;
-use crate::tree::is_for_logs;
+use crate::tree::{is_for_logs, Listed};
 use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
 
 /// What the module adds to the interface: Files' header, acting on the
@@ -121,22 +123,31 @@ impl EntryTexts for Texts {
 /// Why a file of the drive is not to be had while its server is away.
 const AWAY: &str = "it is not on this device, and the server is not reached";
 
+/// Why a file is not to be had here now, in words.
+fn not_had(error: &FilesError) -> String {
+    match error {
+        FilesError::Offline(_) => AWAY.to_owned(),
+        FilesError::Replica(error) if crate::command::unreachable(error) => AWAY.to_owned(),
+        error => error.to_string(),
+    }
+}
+
+/// The live file `target` names, one of another domain being none.
+fn file_here(files: &Files, target: &Target) -> Result<Entry, FilesError> {
+    let found = files.file_at(target)?;
+    match found.domain == files.at().domain {
+        true => Ok(found),
+        false => Err(FilesError::NotFound(format!("entry {}", found.id))),
+    }
+}
+
 /// Where the body of the live file `entry` stands, fetched if it is not here.
 fn entry_file(files: &Files, entry: &str) -> Result<std::path::PathBuf, String> {
     let target = Target::Entry(entry.to_owned());
-    match files.resolve(&target) {
-        Ok(found) if found.domain == files.at().domain => {}
-        Ok(_) => return Err(NOT_HELD.to_owned()),
-        Err(error) => return Err(error.to_string()),
-    }
-    match files.get(&target, &mut |_| {}) {
-        Ok(fetched) => Ok(fetched.file),
-        Err(FilesError::Offline(_)) => Err(AWAY.to_owned()),
-        Err(FilesError::Replica(error)) if crate::command::unreachable(&error) => {
-            Err(AWAY.to_owned())
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    file_here(files, &target)
+        .and_then(|_| files.get(&target, &mut |_| {}))
+        .map(|fetched| fetched.file)
+        .map_err(|error| not_had(&error))
 }
 
 /// Whether a file of `media_type` is known to be no text before it is read:
@@ -156,32 +167,50 @@ fn no_text(media_type: &str) -> bool {
     }
 }
 
-/// The text of the live file `entry`, when it is at most `most` bytes. A
-/// larger one, or one that is no text by its type, is not fetched.
-fn entry_text(files: &Files, entry: &str, most: u64) -> EntryText {
-    let target = Target::Entry(entry.to_owned());
-    let found = match files.resolve(&target) {
-        Ok(found) if found.domain == files.at().domain => found,
-        Ok(_) => return EntryText::Unreadable(NOT_HELD.to_owned()),
-        Err(error) => return EntryText::Unreadable(error.to_string()),
-    };
+/// Why there is no text of a file.
+enum NoText {
+    NotText,
+    TooLarge,
+    Failed(FilesError),
+}
+
+/// The live file `target` names and its text, when it is at most `most` bytes. A
+/// larger one, or one that is no text by its type, is not fetched. The one place
+/// that says what a file's text is, and when it has none.
+fn read_text(files: &Files, target: &Target, most: u64) -> Result<(Listed, String), NoText> {
+    let found = file_here(files, target).map_err(NoText::Failed)?;
     if found.media_type.as_deref().is_some_and(no_text) {
-        return EntryText::NotText;
+        return Err(NoText::NotText);
     }
     if found.size.is_some_and(|size| size > most) {
-        return EntryText::TooLarge;
+        return Err(NoText::TooLarge);
     }
-    let read = files.get(&target, &mut |_| {}).and_then(|fetched| {
-        std::fs::read(&fetched.file).map_err(|error| FilesError::storage("read a file", &error))
-    });
-    match read {
-        // It may have grown since it was looked at.
-        Ok(bytes) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > most => EntryText::TooLarge,
-        Ok(bytes) if bytes.contains(&0) => EntryText::NotText,
-        Ok(bytes) => String::from_utf8(bytes).map_or(EntryText::NotText, EntryText::Text),
-        Err(error) => EntryText::Unreadable(error.to_string()),
+    let fetched = files
+        .get(&Target::Entry(found.id), &mut |_| {})
+        .map_err(NoText::Failed)?;
+    let bytes = std::fs::read(&fetched.file)
+        .map_err(|error| NoText::Failed(FilesError::storage("read a file", &error)))?;
+    // It may have grown since it was looked at.
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > most {
+        return Err(NoText::TooLarge);
+    }
+    let text = versions::text_of(bytes).ok_or(NoText::NotText)?;
+    Ok((fetched.entry, text))
+}
+
+/// [`read_text`] of the live file `entry`, as the graph's levels ask for it.
+fn entry_text(files: &Files, entry: &str, most: u64) -> EntryText {
+    match read_text(files, &Target::Entry(entry.to_owned()), most) {
+        Ok((_, text)) => EntryText::Text(text),
+        Err(NoText::NotText) => EntryText::NotText,
+        Err(NoText::TooLarge) => EntryText::TooLarge,
+        Err(NoText::Failed(error)) => EntryText::Unreadable(not_had(&error)),
     }
 }
+
+/// Whether a domain, by its server and its replica here, is its person's own: a
+/// personal one that names them and nobody else (D-86). The composition says it.
+pub type Own = Arc<dyn Fn(&str, &Source) -> bool + Send + Sync>;
 
 /// The files module.
 pub struct FilesModule {
@@ -189,6 +218,8 @@ pub struct FilesModule {
     bindings: Arc<Vec<FilesBinding>>,
     /// Whether this composition serves keeper's own window.
     editing: bool,
+    /// Which domains are the person's own; `None`: that is known of none.
+    own: Option<Own>,
 }
 
 impl FilesModule {
@@ -199,7 +230,16 @@ impl FilesModule {
             bindings: Arc::new(bindings),
             evidence: Evidence::Off,
             editing: false,
+            own: None,
         }
+    }
+
+    /// The module told which domains are the person's own: in those alone
+    /// `files.text` hands out a file's text (D-98).
+    #[must_use]
+    pub fn owned_by(mut self, own: Own) -> Self {
+        self.own = Some(own);
+        self
     }
 
     /// The module with keeper's own editor in front of it: its local caller is
@@ -741,6 +781,8 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.drives" => read::<DrivesInput>(input).and_then(|_| drives(files)),
         "files.ls" => ls(files, &read(input)?),
         "files.get" => get(files, &read(input)?),
+        // Whose the domain is, only a composition says.
+        "files.text" => text::text(files, &read(input)?, false),
         "files.put" => put(files, &read(input)?),
         "files.propose" => review::propose(files, &read(input)?),
         "files.hand_in" => Err(hand_in::elsewhere()),
@@ -825,13 +867,12 @@ fn chosen<'a>(
         .ok_or_else(not_held)
 }
 
-/// Open the asked domain and run `verb` through [`call`], off the async
-/// workers: the replica's commands and the transfer block. No caller of an
-/// operation reads the devices' logs (D-94).
-async fn blocking<F>(
+/// Open the asked domain and run `verb` on it, off the async workers: the
+/// replica's commands and the transfer block. No caller of an operation reads the
+/// devices' logs (D-94).
+async fn opened<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
-    run_round: bool,
     verb: F,
 ) -> Result<Value, OpError>
 where
@@ -843,17 +884,33 @@ where
         let files = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
+        verb(&files)
+    })
+    .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
+}
+
+/// [`opened`], `verb` run through [`call`].
+async fn blocking<F>(
+    bindings: &Arc<Vec<FilesBinding>>,
+    target: DomainTarget,
+    run_round: bool,
+    verb: F,
+) -> Result<Value, OpError>
+where
+    F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
+{
+    opened(bindings, target, move |files| {
         if !run_round {
             // A read on a node must not flush puts left by a previous writer.
-            let mut answer = verb(&files)?;
+            let mut answer = verb(files)?;
             answer["at"] = json!(files.at());
             answer["flushed"] = json!([]);
             return Ok(answer);
         }
-        call(&files, verb)
+        call(files, verb)
     })
     .await
-    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
 }
 
 fn context_unavailable() -> OpError {
@@ -1059,6 +1116,21 @@ impl Module for FilesModule {
         );
         bind!(read, Read, "files.ls", LsInput, ls);
         bind!(read, Read, "files.get", GetInput, get);
+        // A page of a text sends nothing that waits and runs no round.
+        let (held, own) = (Arc::clone(&self.bindings), self.own.clone());
+        bindings.read(
+            "files.text",
+            move |_: CallContext<Read>, input: TextInput| {
+                let (held, own) = (Arc::clone(&held), own.clone());
+                async move {
+                    opened(&held, input.target.clone(), move |files| {
+                        let own = own.is_some_and(|own| own(&files.at().server, &files.source));
+                        text::text(files, &input, own)
+                    })
+                    .await
+                }
+            },
+        );
         bind!(read, Read, "files.history", HistoryInput, review::history);
         bind!(
             read,

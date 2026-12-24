@@ -818,6 +818,30 @@ while their `index` is alike. `untold` counts the hits whose level 1 was `missin
 `unreadable`: their few bytes told the agent nothing, so a low total with many of them is no gain.
 Keep real questions and records out of this repository.
 
+### The text of a file, `files.text`
+
+`files.get` answers where keeper keeps a file on the node's own disk. A program in another container cannot open that path, so
+it asks for the text itself ([D-98](decisions.md)):
+
+```json
+{"target": {"server": "https://hq.example", "domain": "harbor"},
+ "drive": "harbor", "path": "inbox/new/ferry.md"}
+```
+
+- The file is named by `drive` and `path`, or by `entry` alone, as `files.ls` lists it. `chars` is 1 to 32,000 characters
+  of a page (4,000 when left out). `next` is the `after` of the next page, and null on the last.
+- The pages are of one version. Did the file change in between, the next one is refused with `CONFLICT`: read it from the start again.
+- `state` is `text`, or it says why there is none, with a sentence in `note`: `not_text`, `too_large` (over 2 MiB) or `unreadable`
+  (not here, and the server is not reached; or left out by its label). `text` is null then, and `""` only for a file that is empty.
+- Only a drive that is your own answers, one in which nobody else is. In a group's it is `REFUSED`, though its other reads
+  answer. The logs of your devices are not found, as everywhere.
+- `outside_content` is true for what came from outside: a file in `inbox` that is not a note you wrote in keeper yourself, one in the
+  other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted. Then
+  `read_as` says so in words. What cannot be judged on this device counts as such.
+- It sends nothing, proposes nothing and is the same in every write mode. `keeper-cli files text` does it on the command line.
+- Through the MCP door a `concise` page holds 7,000 bytes. Where a page of yours is longer, `next_cursor` gives the rest of it first,
+  and then `next` goes on.
+
 ### The rules of a place, `graph.rules` and `graph.set_rules`
 
 `graph.rules` answers what a person wrote on one place for whoever works there, from this device's rows with its own edits

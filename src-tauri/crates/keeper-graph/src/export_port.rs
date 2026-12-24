@@ -57,6 +57,8 @@ pub struct Block {
 pub struct Head {
     pub title: String,
     pub description: Option<String>,
+    /// What it does not hold, in a few words.
+    pub left_out: Option<String>,
 }
 
 /// One line of a listing.

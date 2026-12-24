@@ -24,7 +24,10 @@ use super::super::entry_edits::{is_marked, DOCUMENT_RELATIONS, INTEGRITY, SOURCE
 use super::super::notes::written_at;
 use super::super::{object, text, EXTRA};
 use super::port::{Block, Key};
-use super::{Bundle, DocumentRules, Graph, Known, Member, ReadError, Tie, What, CONTAINS, VERSION};
+use super::{
+    is_private, Bundle, DocumentRules, Graph, Known, Member, Of, ReadError, Tie, What, CONTAINS,
+    VERSION,
+};
 use crate::protocol::assertion;
 use crate::protocol::change::ChangeOp;
 use crate::protocol::file_ref::{DIRECTORY, PROFILE_VERSION, PROVENANCE, SUMMARY};
@@ -180,7 +183,7 @@ impl Bundle<'_> {
         };
         if own.said.broken {
             let name = self.items[at].name.clone();
-            self.leave(folder, &name, BROKEN);
+            self.leave(folder, &name, BROKEN, Of::Member(Member::Item(at)));
         }
         if known.is_none() && text.is_some() {
             self.items[at].title.clone_from(&own.said.called);
@@ -192,7 +195,7 @@ impl Bundle<'_> {
         };
         if contents.iter().any(|content| content.elsewhere) {
             let name = self.items[at].name.clone();
-            self.leave(folder, &name, KEPT_ELSEWHERE);
+            self.leave(folder, &name, KEPT_ELSEWHERE, Of::Member(Member::Item(at)));
         }
         let node = known.as_ref().map(|known| known.node.image());
         let notes: Vec<&str> = node
@@ -310,21 +313,15 @@ impl Bundle<'_> {
         keys.extend(description.map(|said| Key::new("description", said)));
 
         // A file that says it is private is, whatever its node says (D-75).
-        let private = |tag: &String| tag == "private" || tag.starts_with("private/");
         let tags: Vec<String> = match known {
             Some(known) => {
                 let own = own.said.tags.iter().filter_map(|tag| normalise(tag));
                 let mut tags = known.tags.clone();
-                tags.extend(own.filter(private));
+                tags.extend(own.filter(|tag| is_private(tag)));
                 tags.into_iter().collect()
             }
             None => own.said.tags.clone(),
         };
-        let hides = tags
-            .iter()
-            .filter_map(|tag| normalise(tag))
-            .any(|tag| private(&tag));
-        self.private += u32::from(hides);
         keys.push(Key::new("tags", json!(tags)));
 
         let status = said(STATUS).or_else(|| own.said.status.clone());
@@ -345,6 +342,19 @@ impl Bundle<'_> {
                 keys.push(Key::new("title", name));
             }
         }
+    }
+
+    /// Whether the file `entry` says in its own block that its `text` is private.
+    pub(super) fn says_private(&mut self, entry: &str, text: &str) -> Result<bool, ReadError> {
+        let lies = self.lies(entry)?;
+        let drive = match &lies {
+            Some(lies) => self.drive(&lies.root)?,
+            None => Drive::default(),
+        };
+        let path = lies.as_ref().map_or("", |lies| lies.path.as_str());
+        let version = drive.rules.okf_version.as_deref();
+        let said = self.asked.okf.block(path, text, version);
+        Ok(said.tags.iter().any(|tag| is_private(tag)))
     }
 
     /// `resource`, and the node's own where another one takes the key.
@@ -375,7 +385,7 @@ impl Bundle<'_> {
         }
         // The map holds it as the file wrote it, a path of the drive too.
         let said = match held.or_else(|| own.said.resource.clone()) {
-            Some(said) => Some(self.field(at, own, lies, &said)?.0),
+            Some(said) => self.field(at, own, lies, &said)?.0,
             None => None,
         };
         Ok(said.map(|said| (Key::new("resource", said), None)))
@@ -393,7 +403,7 @@ impl Bundle<'_> {
             return Ok(Some(path));
         }
         match own.said.superseded_by.as_deref() {
-            Some(said) => Ok(Some(self.field(at, own, lies, said)?.0)),
+            Some(said) => Ok(self.field(at, own, lies, said)?.0),
             None => {
                 if let Some(tie) = ties.next() {
                     self.misses(&tie.to);
@@ -425,6 +435,9 @@ impl Bundle<'_> {
             if let Some(text) = entry.get("resource").and_then(said) {
                 let (moved, leads) = self.field(at, own, lies, &text)?;
                 named.extend(leads);
+                let Some(moved) = moved else {
+                    continue;
+                };
                 entry.insert("resource".to_owned(), json!(moved));
             }
             all.push(Value::Object(entry));
@@ -566,16 +579,17 @@ impl Bundle<'_> {
     }
 
     /// The path field `value` of item `at`, which lies at `lies` in its drive, as
-    /// it leads to the same thing in the bundle; and the entry it names.
+    /// it leads to the same thing in the bundle; and the entry it names. No path
+    /// where that is private and left out: its name is a word of it.
     fn field(
         &self,
         at: usize,
         own: &Own<'_>,
         lies: Option<&Lies>,
         value: &str,
-    ) -> Result<(String, Option<String>), ReadError> {
+    ) -> Result<(Option<String>, Option<String>), ReadError> {
         let (Some(lies), Some(here)) = (lies, self.path(Member::Item(at))) else {
-            return Ok((value.to_owned(), None));
+            return Ok((Some(value.to_owned()), None));
         };
         let anchor = value.find('#').map_or("", |at| &value[at..]);
         let as_it_is = self.asked.okf.leads(&here, value, false).into_iter().next();
@@ -584,7 +598,11 @@ impl Bundle<'_> {
             let Some(entry) = entry.map_err(ReadError::Replica)? else {
                 continue;
             };
-            let to = self.entries.get(&entry).and_then(|to| self.path(*to));
+            let to = self.entries.get(&entry).copied();
+            if to.is_some_and(|to| self.hides(to)) {
+                return Ok((None, Some(entry)));
+            }
+            let to = to.and_then(|to| self.path(to));
             let moved = match to {
                 Some(to) if as_it_is.as_deref() == Some(to.trim_end_matches('/')) => {
                     value.to_owned()
@@ -592,14 +610,14 @@ impl Bundle<'_> {
                 Some(to) => format!("/{}{anchor}", self.asked.okf.reference(&to)),
                 None => self.outward(&here, value, as_it_is.as_deref()),
             };
-            return Ok((moved, Some(entry)));
+            return Ok((Some(moved), Some(entry)));
         }
         // It names nothing in the drive: then it names nothing in the bundle.
         let moved = match &as_it_is {
             Some(path) if self.paths.contains(path) => self.outward(&here, value, Some(path)),
             _ => value.to_owned(),
         };
-        Ok((moved, None))
+        Ok((Some(moved), None))
     }
 
     /// `value`, which names something the bundle does not hold and would lead to

@@ -144,6 +144,8 @@ let GONE = new Set<string>();
 let RULES = new Map<string, string>();
 /** The `AGENTS.md` that lies in a place's folder, by the place. */
 let AGENTS = new Map<string, string>();
+/** How many private things a place holds, by the place. */
+let PRIVATE = new Map<string, number>();
 let revision = 0;
 let requests = 0;
 
@@ -279,6 +281,7 @@ export function resetRiverFixture(): void {
   GONE = new Set();
   RULES = new Map();
   AGENTS = new Map();
+  PRIVATE = new Map();
   revision = 0;
   requests = 0;
 
@@ -1626,13 +1629,27 @@ function proposedAs(proposal: RiverProposal, request: string) {
 /** How many answers of an export say how far it is before the one that ends it. */
 const EXPORT_STEPS = 2;
 
+/** Let `place` hold `count` private pages and files. */
+export const holdPrivate = (place: string, count: number) => void PRIVATE.set(place, count);
+
 /**
  * `graph.export`, by the rules of `export.rs`: a folder called `full` is not empty, one called `stops`
- * fails half way, and any other gets its bundle after a while.
+ * fails half way, and any other gets its bundle after a while. What is private goes along only when asked for.
  */
-export function exportPlace({ collection, folder, run }: GraphExportInput): GraphExportOutput {
+export function exportPlace(input: GraphExportInput): GraphExportOutput {
+  const { collection, folder, run } = input;
   const at = NODES.get(collection);
-  const none = { ok: false, folder, pages: 0, assets: 0, of: 0, private: 0, ties_left: 0 };
+  const held = PRIVATE.get(collection) ?? 0;
+  const none = {
+    ok: false,
+    folder,
+    pages: 0,
+    assets: 0,
+    of: 0,
+    private: 0,
+    private_left: 0,
+    ties_left: 0,
+  };
   if (folder.endsWith("/full")) {
     return {
       ...none,
@@ -1641,7 +1658,17 @@ export function exportPlace({ collection, folder, run }: GraphExportInput): Grap
     };
   }
   const step = Number(run ?? 0);
-  const of = 12;
+  if (input.look) {
+    if (step === 0) {
+      return { ...none, run: "1", sentence: "Looking at what is there…", left_out: [] };
+    }
+    const sentence =
+      held === 0
+        ? "Nothing here is private."
+        : `${held} of the pages and files here ${held === 1 ? "is" : "are"} private.`;
+    return { ...none, looked: true, sentence, private_left: held, left_out: [] };
+  }
+  const of = input.private ? 12 + held : 12;
   if (step < EXPORT_STEPS) {
     const pages = step * 4;
     const sentence = step === 0 ? "Looking at what is there…" : `${pages} of ${of} written`;
@@ -1661,14 +1688,18 @@ export function exportPlace({ collection, folder, run }: GraphExportInput): Grap
       left_out,
     };
   }
+  const ones = input.private
+    ? ` ${held} of them ${held === 1 ? "is" : "are"} private.`
+    : ` ${held} private ${held === 1 ? "one was" : "ones were"} left out.`;
   return {
     ...none,
     ok: true,
-    sentence: `10 pages and 2 files are in the bundle. 1 of the pages is tagged private. 3 relations to something outside it were not written.${at === undefined ? " (unknown place)" : ""}`,
-    pages: 10,
+    sentence: `${of - 2} pages and 2 files are in the bundle.${held === 0 ? "" : ones} 3 relations to something outside it were not written.${at === undefined ? " (unknown place)" : ""}`,
+    pages: of - 2,
     assets: 2,
     of,
-    private: 1,
+    private: input.private ? held : 0,
+    private_left: input.private ? 0 : held,
     ties_left: 3,
     left_out,
   };

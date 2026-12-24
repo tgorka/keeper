@@ -134,6 +134,15 @@ fn modules(
     ]
 }
 
+/// The files module over `files`, told which domains are the person's own by the
+/// view kept under `state` (D-98).
+fn files_module(state: &std::path::Path, files: Vec<FilesBinding>) -> FilesModule {
+    let state = state.to_path_buf();
+    FilesModule::new(files).owned_by(Arc::new(move |server, source| {
+        keeper_accounts::own_now(&state, server, source)
+    }))
+}
+
 /// What `app.version` and `app.domains` answer for this binary: `domains`
 /// are the replicas the command line opened, one per `--database`.
 fn info(domains: &[DomainBinding]) -> AppInfo {
@@ -178,7 +187,7 @@ pub fn build_searching(
     search: Option<Arc<dyn SearchIndex>>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
     let home = crate::home::provider(&config.state, server, opened(&domains));
-    let files = FilesModule::new(files);
+    let files = files_module(&config.state, files);
     Runtime::build(
         info(&domains),
         modules(
@@ -219,7 +228,7 @@ pub fn serve(
     search: Option<Arc<dyn SearchIndex>>,
     organisation: Option<Source>,
 ) -> Result<WireDispatcher, StartError> {
-    let files = FilesModule::new(files);
+    let files = files_module(&config.state, files);
     let files = if node_context {
         files.with_node_context(keeper_core::notes::evidence::assemble)
     } else {
@@ -667,6 +676,7 @@ mod tests {
                     ProposalForm::None,
                     none
                 ),
+                ("files.text", Effect::Read, ProposalForm::None, none),
                 ("files.unreviewed", Effect::Read, ProposalForm::None, none),
                 ("files.versions", Effect::Read, ProposalForm::None, none),
             ]
@@ -681,7 +691,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(ids.len(), 77);
+        assert_eq!(ids.len(), 78);
         for spec in &catalogue {
             assert!(!spec.summary.is_empty(), "{}: summary", spec.id);
             assert!(

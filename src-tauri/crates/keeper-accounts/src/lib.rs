@@ -24,7 +24,7 @@ pub mod view;
 
 pub use kept::{
     group_listable, group_listable_in, group_listable_now, keep_view, kept_view_path, listable,
-    listable_in, listable_now, read_kept_view, KeptViewError, NotListable,
+    listable_in, listable_now, own_now, read_kept_view, KeptViewError, NotListable,
 };
 pub use plan::{plan, Answer, Fate};
 pub use view::{members, DomainMemberVm, DomainVm, DomainsState, DomainsVm, LeftDomainVm, Unsent};
