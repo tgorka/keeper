@@ -46,6 +46,8 @@
  * folder picker, a save button, a discard affordance. Escape files the thought;
  * nothing anywhere on this window discards text.
  */
+import { listen } from "@tauri-apps/api/event";
+import { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { CaptureDraftDocument } from "@/components/capture/capture-document";
 import {
@@ -55,7 +57,15 @@ import {
 } from "@/components/capture/capture-window";
 import { SystemTheme } from "@/components/system-theme";
 import { captureTargetFromSearch, DRAFT_CAPTURE_KEY } from "@/lib/capture-target";
+import { logFailure } from "@/lib/failure";
 import "./index.css";
+
+/**
+ * How long the hidden prewarmed window lets the main window's cold start settle
+ * before loading CodeMirror and resolving a draft note in the background.
+ */
+const CAPTURE_PREWARM_DELAY_MS = 1_500;
+const CAPTURE_SHOWN_EVENT = "keeper://notes-capture-shown";
 
 /**
  * The prewarmed window. Its chrome is handed the document's OWN dismissal, so
@@ -77,6 +87,47 @@ function CaptureDraftWindow() {
   );
 }
 
+function DeferredCaptureDraftWindow() {
+  const [ready, setReady] = useState(() => document.visibilityState !== "hidden");
+
+  useEffect(() => {
+    if (ready) {
+      return;
+    }
+    let cancelled = false;
+    let stopShown: (() => void) | null = null;
+    const activate = () => {
+      if (!cancelled) {
+        setReady(true);
+      }
+    };
+    const timer = window.setTimeout(activate, CAPTURE_PREWARM_DELAY_MS);
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") {
+        activate();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    void listen<null>(CAPTURE_SHOWN_EVENT, activate)
+      .then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+          return;
+        }
+        stopShown = unlisten;
+      })
+      .catch(logFailure("capture.prewarm"));
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      stopShown?.();
+    };
+  }, [ready]);
+
+  return ready ? <CaptureDraftWindow /> : null;
+}
+
 export function CapturePanel({ search }: { search: string }) {
   const target = captureTargetFromSearch(search);
   return (
@@ -84,7 +135,7 @@ export function CapturePanel({ search }: { search: string }) {
       {target.kind === "note" ? (
         <CaptureNoteWindow vaultId={target.vaultId} noteId={target.noteId} />
       ) : (
-        <CaptureDraftWindow />
+        <DeferredCaptureDraftWindow />
       )}
     </SystemTheme>
   );

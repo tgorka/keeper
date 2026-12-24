@@ -9,9 +9,11 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use crate::moved::NamedPlaces;
 use crate::FilesError;
 
+const LOCAL_STORE_SCHEMA_VERSION: i64 = 1;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
+
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -232,7 +234,15 @@ impl LocalStore {
             }
         }
         let conn = rusqlite::Connection::open(path).map_err(db_err)?;
-        conn.execute_batch(SCHEMA).map_err(db_err)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(db_err)?;
+        if version < LOCAL_STORE_SCHEMA_VERSION {
+            conn.execute_batch(SCHEMA).map_err(db_err)?;
+            conn.pragma_update(None, "user_version", LOCAL_STORE_SCHEMA_VERSION)
+                .map_err(db_err)?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             server: server.to_owned(),
@@ -2078,9 +2088,10 @@ fn map_seen(r: &rusqlite::Row<'_>) -> rusqlite::Result<Seen> {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::OptionalExtension;
     use tempfile::TempDir;
 
-    use super::{LocalStore, PendingRow, Row};
+    use super::{LocalStore, PendingRow, Row, LOCAL_STORE_SCHEMA_VERSION};
 
     fn sample_row(entry_id: &str, drive: &str) -> Row {
         Row {
@@ -2360,5 +2371,44 @@ mod tests {
             .update_folder_ids("docs", 8, &[], &["sub".to_owned()])
             .expect("forget");
         assert_eq!(store.folder_ids("docs", 8).expect("read").len(), 1);
+    }
+
+    #[test]
+    fn user_version_gates_schema_batch_on_reopen() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("files.sqlite");
+        {
+            let store = LocalStore::open(&db, "https://srv.example", "d").expect("first open");
+            store.set_volume("docs", "vol-1").expect("write row");
+            let v: i64 = store
+                .conn()
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("user_version");
+            assert_eq!(v, LOCAL_STORE_SCHEMA_VERSION);
+        }
+        // Drop a non-meta table in the already-v1 file to prove a subsequent
+        // `LocalStore::open` skips `execute_batch(SCHEMA)`.
+        {
+            let raw = rusqlite::Connection::open(&db).expect("raw");
+            raw.execute("DROP TABLE brought", []).expect("drop brought");
+        }
+        let reopened = LocalStore::open(&db, "https://srv.example", "d").expect("reopen");
+        assert_eq!(
+            reopened.volume("docs").expect("read volume").as_deref(),
+            Some("vol-1")
+        );
+        let brought_exists: Option<i64> = reopened
+            .conn()
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'brought'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("check brought");
+        assert_eq!(
+            brought_exists, None,
+            "already-v1 store must skip the 11-statement SCHEMA DDL batch"
+        );
     }
 }

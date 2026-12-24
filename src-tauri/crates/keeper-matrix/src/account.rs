@@ -251,7 +251,7 @@ type ActivatedAccount = (
     members::MemberReader,
     EventHandlerHandle,
     JoinHandle<()>,
-    tokio::sync::broadcast::Sender<OutboxChange>,
+    OutboxSignal,
 );
 
 /// A live, supervised account: its `Client`, `SyncService`, and the abort
@@ -335,12 +335,12 @@ struct AccountHandle {
     /// notifies the outbox broadcast so subscribers re-snapshot. Aborted in
     /// [`AccountManager::shutdown`] and on partial activation teardown.
     outbox_scheduler: JoinHandle<()>,
-    /// Per-account outbox change broadcast (Story 8.3): every mutation of this
-    /// account's `outbox` rows (hold, cancel, scheduler dispatch) signals here so
-    /// each live [`AccountManager::subscribe_outbox`] producer re-reads its room's
-    /// rows and emits a fresh snapshot. Cloned into the scheduler on activation and
-    /// into every outbox producer on subscribe.
-    outbox_tx: tokio::sync::broadcast::Sender<OutboxChange>,
+    /// Per-account outbox change broadcast + scheduler wakeup (Story 8.3): every
+    /// mutation of this account's `outbox` rows (hold, cancel, scheduler dispatch)
+    /// signals here so each live [`AccountManager::subscribe_outbox`] producer
+    /// re-reads its room's rows and emits a fresh snapshot, and enqueues/cancels
+    /// wake the event-driven scheduler immediately.
+    outbox_tx: OutboxSignal,
     /// Live per-room outbox subscriptions, keyed by subscription id → the producer
     /// task. Aborted on `unsubscribe_outbox` and on shutdown; a producer whose sink
     /// closes ends on its own.
@@ -353,6 +353,31 @@ struct AccountHandle {
 /// the broadcast ring is trivially cloneable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxChange;
+
+#[derive(Clone)]
+struct OutboxSignal {
+    tx: tokio::sync::broadcast::Sender<OutboxChange>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl OutboxSignal {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            tx,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn notify(&self) {
+        self.wake.notify_one();
+        let _ = self.tx.send(OutboxChange);
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<OutboxChange> {
+        self.tx.subscribe()
+    }
+}
 
 /// Current wall-clock time in milliseconds since the Unix epoch (UTC), saturating to
 /// `i64::MAX` on an out-of-range duration and `0` if the clock is before the epoch.
@@ -455,7 +480,7 @@ async fn run_outbox_scheduler(
     client: Client,
     account_id: String,
     platform: Arc<dyn Platform>,
-    outbox_tx: tokio::sync::broadcast::Sender<OutboxChange>,
+    outbox_tx: OutboxSignal,
 ) {
     let data_dir = match platform.data_dir() {
         Ok(dir) => dir,
@@ -464,12 +489,6 @@ async fn run_outbox_scheduler(
             return;
         }
     };
-    let mut ticker =
-        tokio::time::interval(std::time::Duration::from_millis(OUTBOX_SCHEDULER_TICK_MS));
-    // A slow tick must not trigger a catch-up burst of back-to-back ticks; delay the
-    // next tick a full interval instead (this loop is already sequential, so bursts
-    // would only add contention).
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sweep_staged(&data_dir);
     // A row handed to the SDK send queue whose delete has not yet succeeded is
     // remembered as sent ([`in_hand::sent`]): it is already durable in the SDK queue, so
@@ -484,33 +503,65 @@ async fn run_outbox_scheduler(
     let mut backoff: std::collections::HashMap<String, (u32, i64)> =
         std::collections::HashMap::new();
     loop {
-        ticker.tick().await;
+        // Arm the notification future before reading `keeper.db` so an enqueue
+        // landing between the query and parking at the bottom of the loop is
+        // never missed. Runs one initial check on startup so persisted outbox
+        // items still dispatch on boot, then sleeps until the earliest due/retry
+        // timestamp or parks indefinitely while the outbox is empty.
+        let notified = outbox_tx.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let rows = match registry::list_outbox_rows_for_account(&data_dir, &account_id) {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read rows; retrying next tick");
+                tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read rows; retrying");
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = tokio::time::sleep(std::time::Duration::from_millis(OUTBOX_SCHEDULER_TICK_MS)) => {}
+                }
                 continue;
             }
         };
         let now = now_ms();
-        // Oldest-first (the query orders by held_at_ts asc): dispatch every elapsed row.
         let mut changed = false;
-        for row in rows
-            .into_iter()
-            .filter(|r| outbox_row_due(r.dispatch_at_ts, now))
-        {
-            // Already dispatched to the SDK queue on a prior tick; only its delete is
-            // pending. Retry the delete — never re-dispatch.
-            if backoff.get(&row.id).is_some_and(|(_, next)| now < *next) {
+        let mut next_due_ms: Option<i64> = None;
+        let mut consider_wake = |at_ms: i64| {
+            next_due_ms = Some(next_due_ms.map_or(at_ms, |cur| cur.min(at_ms)));
+        };
+        let retry_soon =
+            || now_ms().saturating_add(i64::try_from(OUTBOX_SCHEDULER_TICK_MS).unwrap_or(250));
+
+        // Oldest-first (the query orders by held_at_ts asc): dispatch every elapsed row,
+        // and track the earliest wakeup needed for still-future or backed-off rows.
+        for row in rows {
+            if !outbox_row_due(row.dispatch_at_ts, now) {
+                consider_wake(row.dispatch_at_ts);
                 continue;
             }
+            // Of an original that is gone nobody is asked again, on this run or the next:
+            // the answer stays the same, and the row waits for the person's Undo.
+            if row.stuck == Some(HeldStuck::AnsweredGone) {
+                continue;
+            }
+            if let Some((_, next)) = backoff.get(&row.id) {
+                if now < *next {
+                    consider_wake(*next);
+                    continue;
+                }
+            }
+            // Already dispatched to the SDK queue on a prior pass; only its delete is
+            // pending. Retry the delete — never re-dispatch.
             if in_hand::was_sent(&row.id) {
                 if registry::delete_outbox(&data_dir, &row.id).is_ok() {
+                    backoff.remove(&row.id);
                     in_hand::gone(&row.id);
                     if let Some(file) = &row.attachment {
                         unstage(&file.path);
                     }
                     changed = true;
+                } else {
+                    consider_wake(retry_soon());
                 }
                 continue;
             }
@@ -519,17 +570,13 @@ async fn run_outbox_scheduler(
                 // wedge the scheduler forever.
                 tracing::warn!(account_id = %account_id, "outbox scheduler: dropping row with unparsable room id");
                 let _ = registry::delete_outbox(&data_dir, &row.id);
+                backoff.remove(&row.id);
                 changed = true;
                 continue;
             };
             // A row of a thread, or a reply to a message of one, goes to that thread,
             // never to the room in its place (D-53). While keeper cannot tell, the row
             // stays held, to be undone.
-            // Of an original that is gone nobody is asked again, on this run or the next:
-            // the answer stays the same, and the row waits for the person's Undo.
-            if row.stuck == Some(HeldStuck::AnsweredGone) {
-                continue;
-            }
             let place = goes_to(&client, &parsed_room, &row).await;
             let stuck = match &place {
                 // Said by the dispatch itself, below, and still so until it goes.
@@ -539,10 +586,14 @@ async fn run_outbox_scheduler(
                 Err(CoreError::Send(SendError::TargetNotFound)) => Some(HeldStuck::AnsweredGone),
                 Err(_) => Some(HeldStuck::AnsweredUnread),
             };
-            if stuck != row.stuck {
+            let mut stuck_saved = stuck == row.stuck;
+            if !stuck_saved {
                 // Said where the person sees the message waiting, not in the log alone.
                 match registry::set_outbox_stuck(&data_dir, &row.id, stuck) {
-                    Ok(()) => changed = true,
+                    Ok(()) => {
+                        changed = true;
+                        stuck_saved = true;
+                    }
                     Err(e) => {
                         tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not keep why a message is held");
                     }
@@ -550,10 +601,17 @@ async fn run_outbox_scheduler(
             }
             let thread = match place {
                 Ok(thread) => thread,
+                Err(CoreError::Send(SendError::TargetNotFound)) if stuck_saved => {
+                    backoff.remove(&row.id);
+                    tracing::warn!(account_id = %account_id, "outbox scheduler: target of held message is gone; it is kept");
+                    continue;
+                }
                 Err(e) => {
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
                     let wait_ms = outbox_retry_delay_ms(failures);
-                    backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    let retry_at = now_ms().saturating_add(wait_ms);
+                    backoff.insert(row.id.clone(), (failures, retry_at));
+                    consider_wake(retry_at);
                     tracing::warn!(account_id = %account_id, error = %e, failures, "outbox scheduler: where a held message goes is not known; it is kept");
                     continue;
                 }
@@ -563,7 +621,8 @@ async fn run_outbox_scheduler(
                 Ok(timeline) => timeline,
                 Err(e) => {
                     // The room isn't resolvable yet (still syncing / offline): leave the
-                    // row for a later tick. Never lost.
+                    // row for a later pass. Never lost.
+                    consider_wake(retry_soon());
                     tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: no timeline yet; will retry");
                     continue;
                 }
@@ -573,23 +632,28 @@ async fn run_outbox_scheduler(
             let _in_hand = in_hand::take(&row.id).await;
             match registry::held_row(&data_dir, &row.id) {
                 Ok(Some(_)) => {}
-                Ok(None) => continue,
+                Ok(None) => {
+                    backoff.remove(&row.id);
+                    continue;
+                }
                 Err(e) => {
-                    tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read a row again; retrying next tick");
+                    consider_wake(retry_soon());
+                    tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read a row again; retrying");
                     continue;
                 }
             }
             // Dispatch-then-delete: hand to the SDK send queue (which persists it),
             // then remove the row. A dispatch error is best-effort — leave the row to
-            // retry next tick rather than deleting an undispatched message.
+            // retry later rather than deleting an undispatched message.
             let sent = dispatch_held(&timeline, &row, thread.as_ref()).await;
             match sent {
                 Ok(()) => {
                     backoff.remove(&row.id);
                     if let Err(e) = registry::delete_outbox(&data_dir, &row.id) {
-                        // Handed off but not yet deleted: remember it so the next tick
+                        // Handed off but not yet deleted: remember it so the next pass
                         // retries the delete instead of re-dispatching a duplicate.
                         in_hand::sent(&row.id);
+                        consider_wake(retry_soon());
                         tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: dispatched but could not delete row; will retry delete");
                     } else if let Some(file) = &row.attachment {
                         // Only once the row is gone: a row that outlives a crash
@@ -602,7 +666,9 @@ async fn run_outbox_scheduler(
                 Err(e) => {
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
                     let wait_ms = outbox_retry_delay_ms(failures);
-                    backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    let retry_at = now_ms().saturating_add(wait_ms);
+                    backoff.insert(row.id.clone(), (failures, retry_at));
+                    consider_wake(retry_at);
                     let why = match &e {
                         CoreError::Send(SendError::NotEncrypted) => Some(HeldStuck::NotEncrypted),
                         CoreError::Send(SendError::NotSure) => Some(HeldStuck::NotSure),
@@ -627,7 +693,21 @@ async fn run_outbox_scheduler(
         if changed {
             // Notify subscribers to re-snapshot (held bubble/pill removed; SDK echo
             // takes over). No live subscriber → swallowed no-op.
-            let _ = outbox_tx.send(OutboxChange);
+            let _ = outbox_tx.tx.send(OutboxChange);
+        }
+        match next_due_ms {
+            Some(due_ms) => {
+                let wait_ms = u64::try_from(due_ms.saturating_sub(now_ms()).max(0)).unwrap_or(0);
+                if wait_ms > 0 {
+                    tokio::select! {
+                        () = &mut notified => {}
+                        () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+                    }
+                }
+            }
+            None => {
+                notified.await;
+            }
         }
     }
 }
@@ -3599,13 +3679,13 @@ impl AccountManager {
     /// snapshot. A closed channel (no live subscribers) is a swallowed no-op — the
     /// authoritative rows are already durable in `keeper.db`. The account not being
     /// live (e.g. a cancel just after sign-out) is likewise a no-op.
-    async fn notify_outbox(&self, account_id: &str) {
+    pub(crate) async fn notify_outbox(&self, account_id: &str) {
         let tx = {
             let accounts = self.accounts.lock().await;
             accounts.get(account_id).map(|h| h.outbox_tx.clone())
         };
         if let Some(tx) = tx {
-            let _ = tx.send(OutboxChange);
+            tx.notify();
         }
     }
 
@@ -6465,7 +6545,7 @@ async fn activate(
     // was down (crash/offline durability, NFR-8). A modest broadcast ring: outbox
     // mutations are low-frequency and every subscriber re-reads authoritative rows, so
     // a `Lagged` receiver only re-snapshots.
-    let (outbox_tx, _) = tokio::sync::broadcast::channel::<OutboxChange>(64);
+    let outbox_tx = OutboxSignal::new();
     //
     // Beside it, and gone with it, the drafts are taken back that the server must not
     // have (companion E05).
@@ -6481,7 +6561,7 @@ async fn activate(
     // And where the account sends nothing, it is tried again, and whoever shows what is
     // held says so.
     let changed = outbox_tx.clone();
-    let trying = sealed::keep_trying(client.clone(), move || drop(changed.send(OutboxChange)));
+    let trying = sealed::keep_trying(client.clone(), move || drop(changed.tx.send(OutboxChange)));
     let outbox_scheduler = tokio::spawn(
         async move {
             match drafts {

@@ -851,6 +851,11 @@ pub fn set_tray_presence(app: &AppHandle, enabled: bool) {
     // recording for at most ~1 s — the next tick re-forces the tray.
     FORCED_PRESENCE.store(false, Ordering::Relaxed);
     let tray = if enabled { build_tray(app) } else { None };
+    if enabled {
+        *LISTENING_MODEL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
     let mut guard = tray_guard();
     if enabled {
         // Replace any existing tray so a re-enable never leaks a second icon.
@@ -1372,6 +1377,9 @@ fn notes_model() -> NotesTray {
 ///    thing returns without touching the OS.
 pub fn apply_notes_state(app: &AppHandle, model: &NotesTray) {
     let _ = app;
+    if !present() {
+        return;
+    }
     {
         let mut slot = notes_slot();
         if slot.as_ref() == Some(model) {
@@ -1440,6 +1448,9 @@ static LISTENING_MODEL: Mutex<Option<String>> = Mutex::new(None);
 /// without a second event path. A write happens on a change, never on a
 /// tick; an unreadable registry leaves the previous words.
 pub fn apply_listening_state(app: &AppHandle) {
+    if !present() {
+        return;
+    }
     let Some(label) = listening_label(app) else {
         return;
     };

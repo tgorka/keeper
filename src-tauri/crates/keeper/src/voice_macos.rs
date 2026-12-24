@@ -604,11 +604,25 @@ impl Worker {
         }
     }
 
+    fn is_idle(&self) -> bool {
+        self.wanted.is_none()
+            && self.capture.is_none()
+            && self.recognition.is_none()
+            && self.speaking_since.is_none()
+            && self.silence_due.is_none()
+            && !self.speaking.load(Ordering::SeqCst)
+    }
+
     /// The loop: serve commands, and between them keep the capture alive
     /// and watch the synthesiser.
     fn run(mut self, inbox: Receiver<Command>) {
         loop {
-            match inbox.recv_timeout(SPEAK_POLL) {
+            let next = if self.is_idle() {
+                inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                inbox.recv_timeout(SPEAK_POLL)
+            };
+            match next {
                 Ok(Command::Availability(reply)) => {
                     let _ = reply.send(self.availability());
                 }

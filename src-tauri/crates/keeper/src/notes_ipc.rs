@@ -631,11 +631,32 @@ fn rows_of(
     entries: &[&IndexEntry],
 ) -> Vec<NoteRowVm> {
     let heads = notes_vault::heads(vault_id).unwrap_or_default();
+    let any_foreign = entries
+        .iter()
+        .any(|entry| heads.get(&entry.path).is_some_and(HeadRevision::is_foreign));
+    let marks = if any_foreign {
+        platform.data_dir().ok().map(|dir| {
+            match keeper_core::registry::notes_read_marks_map(&dir) {
+                Ok(marks) => marks,
+                Err(error) => {
+                    tracing::warn!(%error, "notes: could not read the acknowledged revisions");
+                    std::collections::BTreeMap::new()
+                }
+            }
+        })
+    } else {
+        None
+    };
     entries
         .iter()
         .map(|entry| {
             let head = heads.get(&entry.path);
-            let unread = notes_vault::is_unread(platform, head, entry);
+            let unread = match (head, marks.as_ref()) {
+                (Some(head), Some(marks)) if head.is_foreign() => {
+                    !notes_vault::is_acknowledged_in(marks, entry, &head.rev)
+                }
+                _ => false,
+            };
             row_of(vault_id, entry, head, unread)
         })
         .collect()
@@ -7170,6 +7191,9 @@ pub const NOTES_SHOW_UNREAD_EVENT: &str = "keeper://notes-show-unread";
 /// an engine, because painting a menu label must not open a database.
 #[cfg(desktop)]
 pub fn tray_snapshot(app: &AppHandle) -> crate::tray::NotesTray {
+    if !crate::tray::present() {
+        return crate::tray::NotesTray::default();
+    }
     let state = app.state::<AppState>();
     let platform = state.platform.as_ref();
     let vault_id = notes_vault::active_vault(platform);

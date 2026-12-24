@@ -1889,7 +1889,7 @@ pub(crate) fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: 
     let Some(url) = ServerUrl::parse(server).ok().flatten() else {
         return Overlay::unreadable(ui::queue_sentence("storage_unavailable"));
     };
-    match GraphQueue::open(&path, Binding::of(&url, source)).and_then(|queue| queue.intents()) {
+    match GraphQueue::read_intents_readonly(&path, Binding::of(&url, source)) {
         Ok(intents) => Overlay::new(graph, intents, &BTreeMap::new()),
         Err(error) => Overlay::unreadable(ui::queue_sentence(error.code())),
     }

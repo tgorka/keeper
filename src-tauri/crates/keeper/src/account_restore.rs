@@ -225,6 +225,7 @@ pub(crate) fn add_provider(
         }
         return Err(error);
     }
+    crate::notes_vault::embedding_provider_changed();
     Ok(())
 }
 

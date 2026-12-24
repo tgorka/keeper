@@ -217,6 +217,7 @@ enum Work {
     /// Discard everything and cold-scan — `notes_index_rebuild`.
     Rebuild,
     EmbeddingModelChanged,
+    EmbeddingProviderChanged,
     EmbedTick,
     Embedded {
         generation: u64,
@@ -400,6 +401,12 @@ pub fn search_state(id: &str) -> Option<NoteSearchStateVm> {
 pub fn embedding_model_changed() {
     for slot in registry().values() {
         let _ = slot.work.send(Work::EmbeddingModelChanged);
+    }
+}
+
+pub fn embedding_provider_changed() {
+    for slot in registry().values() {
+        let _ = slot.work.send(Work::EmbeddingProviderChanged);
     }
 }
 
@@ -755,6 +762,7 @@ async fn reconcile(
             }
             Some(Work::Rebuild) => {
                 embedding.refused = false;
+                embedding.no_model_configured = false;
                 embedding.retry_at = None;
                 let writer = Arc::clone(&search);
                 let dir = vault.keeper_dir();
@@ -830,6 +838,11 @@ async fn reconcile(
                         "Could not reset meaning search — rebuild the index.".to_owned()
                     };
                 });
+            }
+            Some(Work::EmbeddingProviderChanged) => {
+                embedding.refused = false;
+                embedding.no_model_configured = false;
+                embedding.retry_at = None;
             }
             Some(Work::EmbedTick) => {
                 let now = now_ms();
@@ -1118,6 +1131,7 @@ struct EmbeddingBackfill {
     generation: u64,
     running: bool,
     refused: bool,
+    no_model_configured: bool,
     complete: bool,
     lexical_refused: bool,
     retry_at: Option<Instant>,
@@ -1302,6 +1316,8 @@ async fn embed_tick(
     use keeper_core::providers::{embed, store};
     if backfill.running
         || backfill.complete
+        || backfill.refused
+        || backfill.no_model_configured
         || backfill.lexical_refused
         || backfill
             .retry_at
@@ -1313,8 +1329,13 @@ async fn embed_tick(
     let Ok(dir) = state.platform.data_dir() else {
         return;
     };
-    let Ok(Some(model)) = keeper_core::registry::get_embedding_model(&dir) else {
-        return;
+    let model = match keeper_core::registry::get_embedding_model(&dir) {
+        Ok(Some(model)) => model,
+        Ok(None) => {
+            backfill.no_model_configured = true;
+            return;
+        }
+        Err(_) => return,
     };
     // Re-read the configured row so editing/removing its endpoint retries a refusal.
     let revision = store::get_provider(&dir, &model.provider).ok().flatten();
@@ -3368,37 +3389,28 @@ pub fn cadence_tick() {
 // Unread state (AD-63)
 // ---------------------------------------------------------------------------
 
-/// Whether a note is unread: its head revision came from somewhere the user is
-/// not, and the user has not acknowledged that revision.
-///
-/// `Accept` is what clears the mark (FR-113) — not opening the note — so the
-/// acknowledged *revision* is what is compared, never a timestamp.
-pub fn is_unread(platform: &dyn Platform, head: Option<&HeadRevision>, note: &IndexEntry) -> bool {
-    let Some(head) = head else {
-        return false;
-    };
-    if !head.is_foreign() {
-        return false;
-    }
-    let Ok(data_dir) = platform.data_dir() else {
-        return false;
-    };
-    !is_acknowledged(&data_dir, note, &head.rev)
+/// Whether `rev` of `note` appears in the batched `notes.read.*` map under any
+/// id the note answers to (D-75).
+pub(crate) fn is_acknowledged_in(
+    marks: &std::collections::BTreeMap<String, String>,
+    note: &IndexEntry,
+    rev: &str,
+) -> bool {
+    let matches = |id: &str| marks.get(id).map(String::as_str) == Some(rev);
+    matches(&note.id) || note.also().any(matches)
 }
 
 /// Whether `rev` of the note was acknowledged, under any id it answers to: one
 /// just made is opened under its own, and has its entry's afterwards (D-75).
+#[cfg(test)]
 pub(crate) fn is_acknowledged(data_dir: &Path, note: &IndexEntry, rev: &str) -> bool {
-    let read = |id: &str| match keeper_core::registry::notes_read_mark_get(data_dir, id) {
-        Ok(acknowledged) => acknowledged.as_deref() == Some(rev),
+    match keeper_core::registry::notes_read_marks_map(data_dir) {
+        Ok(marks) => is_acknowledged_in(&marks, note, rev),
         Err(error) => {
-            // Losing the mark marks things unread rather than losing data, which
-            // is the right direction for an advisory record.
             tracing::warn!(%error, "notes: could not read the acknowledged revision");
             false
         }
-    };
-    read(&note.id) || note.also().any(read)
+    }
 }
 
 /// How many notes in a vault are unread.
@@ -3407,10 +3419,30 @@ pub fn unread_count(platform: &dyn Platform, vault_id: &str) -> u32 {
         return 0;
     };
     let heads = heads(vault_id).unwrap_or_default();
-    let count = snapshot
+    let foreign: Vec<(&IndexEntry, &str)> = snapshot
         .entries()
         .iter()
-        .filter(|entry| is_unread(platform, heads.get(&entry.path), entry))
+        .filter_map(|entry| {
+            let head = heads.get(&entry.path)?;
+            head.is_foreign().then_some((entry, head.rev.as_str()))
+        })
+        .collect();
+    if foreign.is_empty() {
+        return 0;
+    }
+    let Ok(data_dir) = platform.data_dir() else {
+        return 0;
+    };
+    let marks = match keeper_core::registry::notes_read_marks_map(&data_dir) {
+        Ok(marks) => marks,
+        Err(error) => {
+            tracing::warn!(%error, "notes: could not read the acknowledged revisions");
+            std::collections::BTreeMap::new()
+        }
+    };
+    let count = foreign
+        .into_iter()
+        .filter(|(entry, rev)| !is_acknowledged_in(&marks, entry, rev))
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
