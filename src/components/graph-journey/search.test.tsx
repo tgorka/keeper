@@ -1182,15 +1182,20 @@ describe("acting on a row (E05-REQ-17)", () => {
 
     await answered("harbor review");
     await screen.findByRole("heading", { name: "“harbor review”" });
-    open = await menu("f-harbor-review");
-    expect(items(open)).toEqual([
-      "Open",
-      "Show on the map",
-      "Inspect",
-      "Only under this folder",
-      "Copy link",
-      "Copy title",
-    ]);
+    const file = await menu("f-harbor-review");
+    // The last one comes a moment after the menu, which is what asks for it.
+    await waitFor(() =>
+      expect(items(file)).toEqual([
+        "Open",
+        "Show on the map",
+        "Inspect",
+        "Only under this folder",
+        "Copy link",
+        "Copy title",
+        "Make a variant…",
+      ]),
+    );
+    open = file;
     fireEvent.click(open.getByRole("menuitem", { name: "Copy link" }));
     expect(written).toHaveBeenLastCalledWith("keeper://d/tgdrive/node/f-harbor-review");
     // The Menu key opens it on the row under the cursor.
