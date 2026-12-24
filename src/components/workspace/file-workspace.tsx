@@ -72,6 +72,13 @@ export interface FileWorkspaceProps {
    * passage comments are handed over into the docked chat.
    */
   revealAsideSeq?: number;
+  /**
+   * When true, the main file pane is unmounted and the docked aside stays open at full width
+   * without remounting (story 6.7: when the right to the file ends, the file closes and the room stays).
+   */
+  mainClosed?: boolean;
+  /** Optional status banner rendered above the aside when `mainClosed` is true. */
+  mainClosedNotice?: ReactNode;
   /** Additional classes for the outer workspace container. */
   className?: string;
 }
@@ -95,6 +102,8 @@ export function FileWorkspace({
   asideQuiet,
   persistKey = "file-workspace",
   revealAsideSeq = 0,
+  mainClosed = false,
+  mainClosedNotice,
   className,
 }: FileWorkspaceProps) {
   const rootRef = useRef<HTMLElement | null>(null);
@@ -271,9 +280,9 @@ export function FileWorkspace({
     }
   };
 
-  const showMain = !isNarrow || !hasAside || narrowPane === "main";
-  const showAside = hasAside && (isNarrow ? narrowPane === "aside" : !folded);
-  const showFoldRail = hasAside && !isNarrow && folded;
+  const showMain = !mainClosed && (!isNarrow || !hasAside || narrowPane === "main");
+  const showAside = hasAside && (mainClosed || (isNarrow ? narrowPane === "aside" : !folded));
+  const showFoldRail = !mainClosed && hasAside && !isNarrow && folded;
 
   return (
     <section
@@ -283,9 +292,10 @@ export function FileWorkspace({
       data-testid="file-workspace"
       data-slot="file-workspace"
       data-layout={isNarrow ? "narrow" : "wide"}
-      data-aside-folded={hasAside && !isNarrow && folded ? "true" : "false"}
+      data-aside-folded={hasAside && !isNarrow && !mainClosed && folded ? "true" : "false"}
     >
-      {hasAside && isNarrow && (
+      {mainClosed && mainClosedNotice != null && mainClosedNotice}
+      {!mainClosed && hasAside && isNarrow && (
         <div
           className="journey-file-workspace-narrow-bar"
           role="tablist"
@@ -316,18 +326,20 @@ export function FileWorkspace({
       )}
 
       <div className="journey-file-workspace-body">
-        <div
-          className={cn(
-            "journey-file-workspace-main",
-            !showMain && "journey-file-workspace-hidden",
-          )}
-          data-slot="file-workspace-main"
-          aria-hidden={!showMain || undefined}
-        >
-          {children}
-        </div>
+        {!mainClosed && (
+          <div
+            className={cn(
+              "journey-file-workspace-main",
+              !showMain && "journey-file-workspace-hidden",
+            )}
+            data-slot="file-workspace-main"
+            aria-hidden={!showMain || undefined}
+          >
+            {children}
+          </div>
+        )}
 
-        {hasAside && !isNarrow && !folded && (
+        {!mainClosed && hasAside && !isNarrow && !folded && (
           <hr
             tabIndex={0}
             aria-orientation="vertical"
@@ -349,14 +361,14 @@ export function FileWorkspace({
           <div
             className={cn(
               "journey-file-workspace-aside",
-              isNarrow && "journey-file-workspace-aside-narrow",
+              (isNarrow || mainClosed) && "journey-file-workspace-aside-narrow",
               !showAside && "journey-file-workspace-hidden",
             )}
-            style={isNarrow ? undefined : { width: `${effectiveWidth}px` }}
+            style={isNarrow || mainClosed ? undefined : { width: `${effectiveWidth}px` }}
             data-slot="file-workspace-aside"
             aria-hidden={!showAside || undefined}
           >
-            {!isNarrow && (
+            {!isNarrow && !mainClosed && (
               <div className="journey-file-workspace-aside-bar">
                 <div className="min-w-0 flex-1">{asideHeader}</div>
                 <button
@@ -373,7 +385,7 @@ export function FileWorkspace({
                 </button>
               </div>
             )}
-            {isNarrow && asideHeader != null && (
+            {(isNarrow || mainClosed) && asideHeader != null && (
               <div className="journey-file-workspace-aside-bar">
                 <div className="min-w-0 flex-1">{asideHeader}</div>
               </div>

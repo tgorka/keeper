@@ -484,9 +484,16 @@ export interface LeafViewerProps {
   commentThreadId?: string;
   /**
    * Optional handler that receives the finished comments draft (at most 8,000 characters) instead
-   * of opening the companion window (story 1.5 feeds the docked chat composer here).
+   * of opening the companion window (story 1.5 feeds the docked chat composer here; story 6.7
+   * feeds the docked room composer when the rooms side is active).
    */
   onPutCommentsInChat?: PutCommentsInChat;
+  /** Optional label for the comments hand-over button ("Put in the chat" vs "Put in the room"). */
+  commentDestinationLabel?: string;
+  /** Called once the file's drive entry id and display name resolve (story 6.7). */
+  onFileResolved?: (info: { entryId: string | null; fileName?: string }) => void;
+  /** Called when the person's read access to this open file ends (story 6.7). */
+  onFileAccessLost?: (sentence?: string) => void;
 }
 
 /** What a link the file holds does when clicked: the webview itself never navigates. */
@@ -681,6 +688,9 @@ export function LeafViewer({
   onMutated,
   commentThreadId,
   onPutCommentsInChat,
+  commentDestinationLabel,
+  onFileResolved,
+  onFileAccessLost,
 }: LeafViewerProps) {
   const client = useMemo<CoreClient>(() => coreClient(), []);
   const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
@@ -728,6 +738,10 @@ export function LeafViewer({
   const nameRef = useRef(node.title);
   const nodeRef = useRef(node);
   nodeRef.current = node;
+  const onFileResolvedRef = useRef(onFileResolved);
+  onFileResolvedRef.current = onFileResolved;
+  const onFileAccessLostRef = useRef(onFileAccessLost);
+  onFileAccessLostRef.current = onFileAccessLost;
   /** The node a file recreated by a save stands for now, in place of `node`. */
   const recreatedRef = useRef<{ of: string; id: string } | null>(null);
   /** The file that was shown last: what the list of versions is of while it is read again. */
@@ -806,6 +820,7 @@ export function LeafViewer({
         restoredOverRef.current = null;
         if (next.kind === "text") {
           openedEntryRef.current = next.entryId;
+          onFileResolvedRef.current?.({ entryId: next.entryId, fileName: next.file.name });
           const keptComments = leafDraftsStore.getState().getComments(domain.domain, next.entryId);
           setComments(keptComments);
           if (keptComments.length > 0) setCommentsOpen(true);
@@ -839,6 +854,10 @@ export function LeafViewer({
           }
         } else {
           openedEntryRef.current = "entryId" in next ? next.entryId : null;
+          onFileResolvedRef.current?.({
+            entryId: "entryId" in next ? next.entryId : null,
+            fileName: "file" in next ? next.file.name : undefined,
+          });
           setComments([]);
           setCommentsOpen(false);
           setCommentComposing(false);
@@ -877,14 +896,40 @@ export function LeafViewer({
       try {
         await filesReadonlyGet(domain.domain, entryId);
       } catch (err: unknown) {
-        if (isCoreError(err) && err.code === "NOT_FOUND") {
-          const answer = await client.call("graph.view_node", {
-            target: { server: domain.server, domain: domain.domain },
-            node: nodeId(),
-          });
-          if (answer.locator?.entry_id) {
-            entryId = answer.locator.entry_id;
-            await filesReadonlyGet(domain.domain, entryId);
+        if (
+          isCoreError(err) &&
+          (err.code === "NOT_FOUND" || err.code === "PERMISSION_DENIED" || err.code === "FORBIDDEN")
+        ) {
+          try {
+            const answer = await client.call("graph.view_node", {
+              target: { server: domain.server, domain: domain.domain },
+              node: nodeId(),
+            });
+            if (answer.locator?.entry_id) {
+              entryId = answer.locator.entry_id;
+              await filesReadonlyGet(domain.domain, entryId);
+            } else {
+              setShown({
+                kind: "failed",
+                sentence: "You no longer have access to this file.",
+                retryable: false,
+              });
+              onFileAccessLostRef.current?.("You no longer have access to this file.");
+              return;
+            }
+          } catch (accessErr: unknown) {
+            if (
+              isCoreError(accessErr) &&
+              (accessErr.code === "NOT_FOUND" ||
+                accessErr.code === "PERMISSION_DENIED" ||
+                accessErr.code === "FORBIDDEN")
+            ) {
+              const sentence = sentenceOf(accessErr);
+              setShown({ kind: "failed", sentence, retryable: false });
+              onFileAccessLostRef.current?.(sentence);
+              return;
+            }
+            throw accessErr;
           }
         } else {
           throw err;
@@ -1796,6 +1841,7 @@ export function LeafViewer({
                 }
                 onClearComments={() => updateComments(() => [])}
                 onPutInChat={putCommentsInChat}
+                submitLabel={commentDestinationLabel}
                 onClose={() => {
                   setCommentComposing(false);
                   setCommentsOpen(false);

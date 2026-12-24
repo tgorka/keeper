@@ -96,7 +96,7 @@ export function roomsPlaceVm(domains: readonly DomainRooms[], loading: boolean):
     parts.push(`${room.memberCount} ${room.memberCount === 1 ? "member" : "members"}`);
     if (room.presentCount > 0) parts.push(`${room.presentCount} here now`);
     if (room.fileLink != null) {
-      parts.push(`File: ${room.fileLink.name ?? room.fileLink.entryId}`);
+      parts.push(room.fileLink.name ? `File: ${room.fileLink.name}` : "Linked file (no access)");
     }
     rows.push({
       id: `room:${target.domain}/${room.id}`,

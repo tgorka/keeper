@@ -988,6 +988,12 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
 
         {/* Composer footer */}
         <footer className="flex shrink-0 flex-col gap-2 border-border border-t px-3 py-2.5">
+          <p
+            className="text-meta text-muted-foreground"
+            data-testid="companion-chat-composer-audience"
+          >
+            {audience}
+          </p>
           {sendError && (
             <div
               role="alert"
