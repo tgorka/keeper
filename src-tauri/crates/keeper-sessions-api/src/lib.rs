@@ -21,6 +21,8 @@ pub const MODULE: &str = "sessions";
 pub const DEFAULT_PAGE: u32 = 50;
 /// … and never more than this.
 pub const MAX_PAGE: u32 = 200;
+/// The most days `sessions.usage` sums, today among them.
+pub const MAX_USAGE_DAYS: u32 = 31;
 /// The longest message body `sessions.send` takes, in bytes.
 pub const MAX_SEND_BYTES: usize = 64 * 1024;
 
@@ -177,6 +179,87 @@ pub struct SendAnswer {
     pub session: String,
     /// Written to the device's replica; it reaches the agent when it syncs.
     pub sent: bool,
+}
+
+/// `sessions.usage`' input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsageInput {
+    pub target: DomainTarget,
+    /// Today and the days before it, together. A day begins at midnight on
+    /// this device.
+    #[cfg_attr(feature = "catalogue", schemars(range(min = 1, max = 31)))]
+    pub days: u32,
+}
+
+/// Tokens the models were given and wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsageTokens {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// The two in words: `12.3k in, 4.5k out`. Where nothing is counted it is
+    /// `none`, `not recorded`, or `not known` where something may be missing.
+    pub said: String,
+    /// The two as one: `16.8k`, or the same word.
+    pub total: String,
+}
+
+/// The tokens of some days, and what is not in their sum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsageSpan {
+    pub tokens: UsageTokens,
+    /// Answers that recorded no tokens.
+    pub unrecorded: u32,
+    /// Conversations of these days that are not wholly on this device, as an
+    /// archived one: their answers may be missing.
+    pub missing: u32,
+}
+
+/// What one agent used of one model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsageSum {
+    /// The agent's actor id.
+    pub agent: String,
+    /// The agent's name from the domain's directory.
+    pub agent_name: String,
+    /// As the answers name it; absent where they name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub today: UsageTokens,
+    pub days: UsageTokens,
+}
+
+/// `sessions.usage`' answer: the tokens recorded with the answers of the
+/// domain's agents that this device holds. T3 Code's are not among them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsageAnswer {
+    /// Today on this device (`YYYY-MM-DD`).
+    pub date: String,
+    /// The first of the days asked for.
+    pub from: String,
+    /// Today in a few words: `16.8k tokens today`.
+    pub brief: String,
+    pub today: UsageSpan,
+    /// All of the days asked for, today among them.
+    pub days: UsageSpan,
+    /// By agent and model, whose sum of the days is the largest first.
+    pub sums: Vec<UsageSum>,
+    /// The oldest month (`YYYY-MM`) of the conversations this device follows;
+    /// absent when it follows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_from: Option<String>,
+    /// This device is in step with the server; where it is not, newer answers
+    /// may be missing.
+    pub connected: bool,
 }
 
 // ------------------------------------------------------------------ rung B

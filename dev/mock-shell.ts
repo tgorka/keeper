@@ -246,6 +246,7 @@ import { inboxCall, shapeInbox } from "./river-inbox-fixture";
 import { growSearch } from "./river-search-fixture";
 import { riverTransport } from "./river-transport";
 import { sourcesFake } from "./sources-fake";
+import { tokensCall } from "./tokens-fixture";
 import { transcriptionMockHandlers } from "./transcription-fixture";
 import UNIFIEDPUSH_FIXTURE from "./unifiedpush-fixture.json";
 import { servePictures, versionBody, versionsCall, versionsParam } from "./versions-fixture";
@@ -10528,6 +10529,8 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     if (operation.startsWith("calendar.")) {
       return calendarCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }
+    const tokens = tokensCall(operation, payload.input);
+    if (tokens !== undefined) return tokens;
     if (operation.startsWith("messages.")) {
       return messagesCall(operation, payload.input) ?? Promise.reject(unknownOperation());
     }

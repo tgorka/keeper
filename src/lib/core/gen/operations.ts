@@ -27,6 +27,7 @@ import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
 export const CATALOGUE_DIGEST = "0e0015360ce87eebc990ad1112255728c2ca091729f1934846a0c149c35d1001";
+export const CATALOGUE_DIGEST = "ab462cd8fee20b486bada4cc70f374683117a777735e18c41500d13b57c71081";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -5031,6 +5032,109 @@ export type UnreviewedInput = {
 };
 
 /**
+ * `sessions.usage`' answer: the tokens recorded with the answers of the
+ * domain's agents that this device holds. T3 Code's are not among them.
+ */
+export type UsageAnswer = {
+  /**
+   * Today in a few words: `16.8k tokens today`.
+   */
+  brief: string;
+  /**
+   * This device is in step with the server; where it is not, newer answers
+   * may be missing.
+   */
+  connected: boolean;
+  /**
+   * Today on this device (`YYYY-MM-DD`).
+   */
+  date: string;
+  /**
+   * All of the days asked for, today among them.
+   */
+  days: UsageSpan;
+  /**
+   * The first of the days asked for.
+   */
+  from: string;
+  /**
+   * The oldest month (`YYYY-MM`) of the conversations this device follows;
+   * absent when it follows none.
+   */
+  held_from?: string | null;
+  /**
+   * By agent and model, whose sum of the days is the largest first.
+   */
+  sums: Array<UsageSum>;
+  today: UsageSpan;
+};
+
+/**
+ * `sessions.usage`' input.
+ */
+export type UsageInput = {
+  /**
+   * Today and the days before it, together. A day begins at midnight on
+   * this device.
+   */
+  days: number;
+  target: AgentsDomainTarget;
+};
+
+/**
+ * The tokens of some days, and what is not in their sum.
+ */
+export type UsageSpan = {
+  /**
+   * Conversations of these days that are not wholly on this device, as an
+   * archived one: their answers may be missing.
+   */
+  missing: number;
+  tokens: UsageTokens;
+  /**
+   * Answers that recorded no tokens.
+   */
+  unrecorded: number;
+};
+
+/**
+ * What one agent used of one model.
+ */
+export type UsageSum = {
+  /**
+   * The agent's actor id.
+   */
+  agent: string;
+  /**
+   * The agent's name from the domain's directory.
+   */
+  agent_name: string;
+  days: UsageTokens;
+  /**
+   * As the answers name it; absent where they name none.
+   */
+  model?: string | null;
+  today: UsageTokens;
+};
+
+/**
+ * Tokens the models were given and wrote.
+ */
+export type UsageTokens = {
+  completion_tokens: number;
+  prompt_tokens: number;
+  /**
+   * The two in words: `12.3k in, 4.5k out`. Where nothing is counted it is
+   * `none`, `not recorded`, or `not known` where something may be missing.
+   */
+  said: string;
+  /**
+   * The two as one: `16.8k`, or the same word.
+   */
+  total: string;
+};
+
+/**
  * One vault a wire caller reaches: ticked for the socket and held here.
  */
 export type VaultInfo = {
@@ -6128,6 +6232,12 @@ export interface CoreOperations {
     effect: "write";
     input: SettingsInput;
     output: SessionsSettingsAnswer;
+  };
+  "sessions.usage": {
+    kind: "query";
+    effect: "read";
+    input: UsageInput;
+    output: UsageAnswer;
   };
   "window.call": {
     kind: "command";

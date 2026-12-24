@@ -20,6 +20,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, a removed one last; this one's name |
+| Tokens | the module `tokens` of your own drive, else a stone of its own | how many tokens your agents used today | what their answers recorded, by agent and model, for today and for seven days, and what is not in it |
 | Jobs | the drives' module `jobs`, else a stone of its own | failed, running or waiting jobs | the jobs that run, wait or failed in the last week; each leads to Jobs in Settings |
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
@@ -104,6 +105,10 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 - **What this device uses** is read while you look, for this window alone. Your other devices are listed as your agents
   server knows them, and share no figures; where they are missing the stone says why. None of it is ever on the node of a
   drive of several people ([D-86](decisions.md)).
+- **Tokens are what your agents' answers recorded** in the conversations of your own drive on this device. Beside the sums stands how
+  many answers recorded none, the oldest month this device follows, and how many conversations of these days are not wholly
+  here, as an archived one. T3 Code's tokens are not read, and there are no prices. In a drive of several people the
+  folder `tokens` is a plain folder: what you used is not for the others (D-87).
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
 - **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
@@ -164,7 +169,7 @@ registry, called after the module:
 | `node/settings/v1` | `<module>.settings` | its settings, each with whose value it is; as data, which its view puts on the stone |
 | `node/open/v1` | `<module>.open` | how it opens a node; the only one that draws |
 
-Recordings has all four, the Calendar, the Inbox, Activity and Jobs a view, and Sync, Devices and Notifications a view and
+Recordings has all four, the Calendar, the Inbox, Activity, Tokens and Jobs a view, and Sync, Devices and Notifications a view and
 settings. A module below `activity` gets its line there by its id alone (`PARTS` in `activity.tsx`): the line is what its place
 publishes, so the two never say different things. All four hand a fill the same `NodeSlotProps`: the `module`, the `space` it stands in,
 in `at` its node in each drive that has one (none in `node/open/v1`, since what is opened may have no node), in `settings` the nodes that say they configure it (`keeper:configures`), which only the fill of its
@@ -200,6 +205,20 @@ settings is given, and in `opened` what a person opened, which only a fill of `n
    `preventDefault`. Bind it in `NODE_OPENERS` there, behind `pressedFill`, not in `nodes.tsx`, and name its file in `PRESSED_PLACES`:
    frame and fill come with the press, and until both are here the press can be taken back. Whatever has to be fetched says its size
    first and waits for a press. `recordings-open.tsx` is one.
+
+**A module of the person's own drive alone**, as Tokens is and Logs will be. AD-2 gives such a node to no drive of several people, but
+somebody can make one, so the feed itself keeps to the person's own drives. `tokens-signal.ts` and `tokens.tsx` do it:
+
+- Whose a drive is says `accounts.domains` (`kind` is `personal`), and its server `app.domains`. Ask of those drives only. Where the kinds
+  cannot be read, the place says `Not known`, or what was read before with its age.
+- `folders` are the nodes in those drives, so the node of any other is a folder as ever, and `within` is `null` for the others. Activity
+  then has no line of it there. With no drive of the person's own there is no place.
+- The feature's own stone says in its `note` that the others are left out.
+- A node with nothing else in it may show its rows itself: give the rows of `within` a `part` and a `target`, as `tokens.tsx` does.
+  A strip shows no other rows.
+- `shared` and `polled` (`signals.ts`) make a signal that asks only while a person can see the place or Activity's line of it. Keep
+  what was read last with its age.
+- In `graph.level` its part says `stands_in` for the person's own domain alone (below).
 
 What no fill opens is opened as ever: a folder is walked into, and a file has the viewer it has (`LeafViewer`, or its own window on a
 desktop), also in a folder of a module with such a fill. A node says `keeper:module` only when it is a folder, so a row of the map
@@ -250,7 +269,8 @@ has that node. To give a module below `activity` or `settings` its levels:
    what there is to it, what matters most first. The bounds and the levels are made of these for every part alike
    (`keeper-graph/src/live.rs`).
 2. Name it in a `LivePart` with the module's id and its title, and add that to `Live` in both compositions:
-   `keeper-daemon/src/desktop.rs` and `keeper-cli/src/compose.rs`. Nothing else is edited.
+   `keeper-daemon/src/desktop.rs` and `keeper-cli/src/compose.rs`. Nothing else is edited. What one of the two does not
+   follow, it says with an error, as `keeper-cli` does of tokens.
 3. Keep the making of the words in a pure function, and test it over every state.
 
 What a part may say:
@@ -259,7 +279,11 @@ What a part may say:
   person, and a part is not told who asks. What is for keeper's own window alone, as this device's figures are, is no part: its
   stone says it. Nor are notifications one: which there are is worked out in the window, of what waits for its person among
   other things, and a member of the drive may not hear that ([D-82](decisions.md)). So on a node of `devices` or
-  `notifications`, `graph.level` answers as for any folder, and `activity` is the sum of sync and jobs.
+  `notifications`, `graph.level` answers as for any folder, and `activity` is the sum of sync, tokens and jobs.
+- **What is one person's alone, in their own domain and in no other.** Such a part answers `stands_in` with whether the domain is theirs
+  (`Hq::is_own_domain`): where it is not, `activity` does not name it and a node of it is any folder. `keeper-core-adapter/src/tokens.rs`
+  is one, over a reading of keeper-core's, and Logs can copy it. The lines of a log are for keeper's own window alone, so they are in no
+  part.
 - **The same facts as its stone.** Where a stone and a part tell one reading, they count alike: a failure for a day, a job asked
   for here among those that wait, a drive out of reach by when it was last heard.
 - **No secret and no reference to one, no account, no path outside the drives, nothing of another domain.** Do not pass on

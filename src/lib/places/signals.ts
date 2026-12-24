@@ -64,7 +64,7 @@ type PlaceId = (typeof PLACE_ORDER)[number];
 // ── One read, many listeners ─────────────────────────────────────────────────────────────────
 
 /** Started by the first listener, ended by the last; its value is then `first` again. */
-function shared<T>(first: T, start: (say: (next: T) => void) => () => void): Live<T> {
+export function shared<T>(first: T, start: (say: (next: T) => void) => () => void): Live<T> {
   const heard = new Set<{ changed(): void }>();
   let value = first;
   let stop: (() => void) | null = null;
@@ -153,7 +153,7 @@ export function streamed<T>(
  * window that is not hidden, and at once when that begins. A question still open when its turn comes is not asked twice: `late` hears
  * of it instead. `ask` handles its own failure.
  */
-function polled(
+export function polled(
   places: readonly PlaceId[] | null,
   everyMs: number,
   ask: () => Promise<void>,

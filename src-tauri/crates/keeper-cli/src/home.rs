@@ -119,7 +119,7 @@ fn device_facts(state: &Path) -> DeviceFacts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use keeper_accounts::DomainsVm;
@@ -131,12 +131,12 @@ mod tests {
 
     use super::*;
 
-    const URL: &str = "http://127.0.0.1:9/";
+    pub(crate) const URL: &str = "http://127.0.0.1:9/";
     const ORG: &str = "zorgdrive";
     const ORG_NAME: &str = "Zorg Industries";
 
     /// Keep the view of the person's domains for [`URL`] under `state`.
-    fn keep(state: &Path, kinds: &[(&str, &str, DomainKind)]) {
+    pub(crate) fn keep(state: &Path, kinds: &[(&str, &str, DomainKind)]) {
         let entries: Vec<DomainEntry> = kinds
             .iter()
             .map(|(name, display_name, kind)| DomainEntry {

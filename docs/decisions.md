@@ -4050,6 +4050,42 @@ this one stay as D-82 has them. How it looks: [river.md](river.md).
 - **Refused:** going by the kind of a drive alone; removing a device from the stone, which stays in Settings.
 - **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner.
 
+## D-87 — Tokens are summed from what answers recorded, and what is missing stands beside the sum
+
+graph-modules E05 S4: the stone `tokens` says what the person's agents used, by agent and model, for today and for seven days.
+`sessions.usage` answers it for 1 to 31 days.
+
+- **It sums what is recorded and nothing else.** An answer carries its usage (`messages.metadata`), which its runtime made of all
+  the turn's calls of a model. keeper counts no text itself, and says no money, for it knows no prices. How full a conversation
+  is stays a figure of its own (`hq/context.rs`).
+- **An answer without a figure is counted, and is no zero.** So is one whose metadata does not read, and one with half of its
+  figure, since the sum would say that the other half is none. A question to the person is no answer; nor is the beginning of an
+  answer that has ended since.
+- **The sum says how far it can see.** A device holds the newest month of each conversation and the one that is now, and of an
+  archived one nothing. So beside the oldest month it follows it says how many conversations of these days are not wholly
+  here, and that it is not connected. Where nothing is counted and something may be missing, today is `not known`.
+- **What it cannot see:** an answer moves nothing of its conversation, so that there was one is known by the person's last message and by
+  how far they read. One that nobody read, long after the question and in a conversation archived since, is told by nothing.
+- **A day begins at midnight on this device.** The months of the conversations are UTC's, so the first hours of a month may lie
+  in the one before.
+- **Only in the person's own drive.** What they used is for no other member of a drive of several people. The node of such a drive
+  is a plain folder, `graph.level` names no tokens there, and the feature's own stone says that these are not counted. Whose a
+  drive is comes from the kind of its domain; where that is not known, there are no figures.
+- **One reading, two ways to it.** `keeper_core::hq::usage` reads the domain's replica at each question, and stores nothing. The
+  stone shows the answer of `sessions.usage`, `graph.level` a part made of the same (D-78), and Rust words the figures for both.
+- **A part may not be there at all** (`LiveReads::stands_in`): that is neither `none` nor `not known here`. What is one person's
+  alone uses it, and logs will.
+- **`keeper-cli` follows no conversation.** Its part says so in a person's own domain, and no sum of nothing.
+- **Old sums keep their age**, before their words: what they call today may have been yesterday.
+- **T3 Code's tokens are not read**, and the stone and the level say so while the companion is on. Its lists and transcripts hold no
+  figure; what it answers about tokens is not known yet.
+- **The sums stand on the node itself.** Nothing else is in that folder, so its strip lists them as it lists the parts of
+  Activity, and each leads to the stone that has them all.
+- **Refused:** a table of sums kept beside the replica, which would be a store that can be wrong; two drives as one sum, which no
+  drive would have used; and an estimate for what recorded nothing.
+- **Status / owner:** decided and built 2026-12-24 for the graph-modules initiative; the owner. Open: where the company's figures
+  belong.
+
 ## D-89 — An address leaves keeper through Rust, after a question, and a path is shown and never opened
 
 graph-modules E07 S2: a repository, a folder, a bucket and a database open from their nodes (D-83 left them with `Copy`).

@@ -76,6 +76,7 @@ pub mod signin;
 pub mod spoken;
 pub mod thumbnails;
 pub mod timeline;
+pub mod usage;
 pub mod vm;
 pub mod vocabulary;
 pub mod window;
