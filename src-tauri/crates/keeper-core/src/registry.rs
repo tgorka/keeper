@@ -1337,6 +1337,75 @@ pub fn set_first_run_setup_skipped(data_dir: &Path, skipped: bool) -> Result<(),
     )
 }
 
+/// The `settings` key holding which primary view keeper starts on when the
+/// person has not moved yet (epic-open-and-read, C1-REQ-08, C1-REQ-10).
+/// Absent ⇒ `"journey"` (the river).
+const UI_START_VIEW_KEY: &str = "ui.start_view";
+
+/// The valid stored spellings for [`UI_START_VIEW_KEY`], matching `keys.rs`.
+const START_VIEW_CHOICES: &[&str] = &["journey", "inbox", "home", "agents"];
+
+/// Read which view keeper starts on (C1-REQ-08). Absent or unrecognised ⇒
+/// `"journey"` (a new install and an existing one without a choice both start
+/// on the river).
+pub fn get_start_view(data_dir: &Path) -> Result<String, CoreError> {
+    match get_setting(data_dir, UI_START_VIEW_KEY)?.as_deref() {
+        Some(value) if START_VIEW_CHOICES.contains(&value) => Ok(value.to_owned()),
+        _ => Ok("journey".to_owned()),
+    }
+}
+
+/// Persist which view keeper starts on (`journey`, `inbox`, `home`, or
+/// `agents`). Refuses any other spelling rather than writing a row the getter
+/// would silently ignore.
+pub fn set_start_view(data_dir: &Path, view: &str) -> Result<(), CoreError> {
+    if !START_VIEW_CHOICES.contains(&view) {
+        return Err(CoreError::Internal(format!(
+            "ui.start_view expects one of journey, inbox, home, agents; got \"{view}\""
+        )));
+    }
+    set_setting(data_dir, UI_START_VIEW_KEY, view)
+}
+
+/// The `settings` key holding whether keeper starts full screen on desktops
+/// (epic-open-and-read, C1-REQ-08). Stored as `"1"`/`"0"`; absent ⇒ full screen.
+const UI_START_FULLSCREEN_KEY: &str = "ui.start_fullscreen";
+
+/// Read whether keeper starts full screen on desktops (C1-REQ-08). Absent or
+/// anything other than `"0"` ⇒ `true`.
+pub fn get_start_fullscreen(data_dir: &Path) -> Result<bool, CoreError> {
+    Ok(get_setting(data_dir, UI_START_FULLSCREEN_KEY)?.as_deref() != Some("0"))
+}
+
+/// Persist whether keeper starts full screen on desktops (`"1"`/`"0"`).
+pub fn set_start_fullscreen(data_dir: &Path, enabled: bool) -> Result<(), CoreError> {
+    set_setting(
+        data_dir,
+        UI_START_FULLSCREEN_KEY,
+        if enabled { "1" } else { "0" },
+    )
+}
+
+/// The `settings` key holding whether opening a file from the river map or a
+/// search opens a separate window by default (epic-open-and-read, C1-REQ-12).
+/// Stored as `"1"`/`"0"`; absent ⇒ inside keeper over the map (`false`).
+const UI_OPEN_FILES_IN_WINDOW_KEY: &str = "ui.open_files_in_window";
+
+/// Read whether opening a file from the map or search defaults to a separate
+/// window (C1-REQ-12). `"1"` ⇒ `true`; `"0"` or absent ⇒ `false`.
+pub fn get_open_files_in_window(data_dir: &Path) -> Result<bool, CoreError> {
+    Ok(get_setting(data_dir, UI_OPEN_FILES_IN_WINDOW_KEY)?.as_deref() == Some("1"))
+}
+
+/// Persist whether opening a file defaults to a separate window (`"1"`/`"0"`).
+pub fn set_open_files_in_window(data_dir: &Path, in_window: bool) -> Result<(), CoreError> {
+    set_setting(
+        data_dir,
+        UI_OPEN_FILES_IN_WINDOW_KEY,
+        if in_window { "1" } else { "0" },
+    )
+}
+
 /// The `settings` key holding the recovered-session acknowledgement seen-set
 /// (Story 20.3, FR-73). A JSON array of opaque session **keys** — every
 /// crash-recovered session the user has already been shown-and-dismissed. The
@@ -7523,6 +7592,59 @@ mod tests {
         assert!(get_menu_bar_presence(&dir).expect("read back on"));
         set_menu_bar_presence(&dir, false).expect("disable");
         assert!(!get_menu_bar_presence(&dir).expect("read back off"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_view_defaults_to_journey_and_round_trips() {
+        let dir = temp_dir();
+        assert_eq!(get_start_view(&dir).expect("read default"), "journey");
+        for view in ["inbox", "home", "agents", "journey"] {
+            set_start_view(&dir, view).expect("persist valid view");
+            assert_eq!(get_start_view(&dir).expect("read back"), view);
+        }
+        assert!(set_start_view(&dir, "unknown").is_err());
+        // Stray row falls back to journey.
+        set_setting(&dir, "ui.start_view", "stray").expect("seed stray");
+        assert_eq!(get_start_view(&dir).expect("stray fallback"), "journey");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_fullscreen_defaults_on_and_round_trips() {
+        let dir = temp_dir();
+        assert!(get_start_fullscreen(&dir).expect("read default"));
+        set_start_fullscreen(&dir, false).expect("disable");
+        assert!(!get_start_fullscreen(&dir).expect("read back off"));
+        assert_eq!(
+            get_setting(&dir, "ui.start_fullscreen").expect("raw off"),
+            Some("0".to_owned())
+        );
+        set_start_fullscreen(&dir, true).expect("enable");
+        assert!(get_start_fullscreen(&dir).expect("read back on"));
+        assert_eq!(
+            get_setting(&dir, "ui.start_fullscreen").expect("raw on"),
+            Some("1".to_owned())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_files_in_window_defaults_off_and_round_trips() {
+        let dir = temp_dir();
+        assert!(!get_open_files_in_window(&dir).expect("read default"));
+        set_open_files_in_window(&dir, true).expect("enable");
+        assert!(get_open_files_in_window(&dir).expect("read back on"));
+        assert_eq!(
+            get_setting(&dir, "ui.open_files_in_window").expect("raw on"),
+            Some("1".to_owned())
+        );
+        set_open_files_in_window(&dir, false).expect("disable");
+        assert!(!get_open_files_in_window(&dir).expect("read back off"));
+        assert_eq!(
+            get_setting(&dir, "ui.open_files_in_window").expect("raw off"),
+            Some("0".to_owned())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

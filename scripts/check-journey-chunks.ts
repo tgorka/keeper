@@ -99,6 +99,8 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
 export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Companion", module: /\/src\/lib\/places\/companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
+  { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
+  { name: "Notifications", module: /\/src\/lib\/places\/notifications\.tsx$/ },
   { name: "Activity", module: /\/src\/lib\/places\/activity\.tsx$/ },
   { name: "Jobs", module: /\/src\/lib\/places\/jobs\.tsx$/ },
   { name: "Devices", module: /\/src\/lib\/places\/devices\.tsx$/ },
@@ -110,6 +112,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Connections", module: /\/src\/lib\/places\/sync-connections\.ts$/ },
   { name: "Modules' nodes", module: /\/src\/lib\/places\/follow-nodes\.ts$/ },
   { name: "Spike", module: /\/src\/components\/graph-journey\/spike\.tsx$/ },
+  { name: "The water", module: /\/src\/components\/graph-journey\/water\.tsx$/ },
   { name: "Inbox drop", module: /\/src\/components\/graph-journey\/inbox-drop-host\.tsx$/ },
   { name: "What was recorded", module: /\/src\/lib\/places\/recordings-saved\.ts$/ },
   { name: "New recording", module: /\/src\/lib\/places\/recordings-create\.ts$/ },

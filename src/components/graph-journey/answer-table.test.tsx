@@ -31,7 +31,14 @@ const [TG, NEURA, HOME] = [RIVER_DOMAIN, TEAM_DOMAIN, HOME_DOMAIN].map(({ domain
 
 const openWindow = vi.fn();
 const writeText = vi.fn();
-const shell: JourneyShell = { openWindow, LeafViewer: () => null };
+const shell: JourneyShell = {
+  openWindow,
+  LeafViewer: ({ onClose }) => (
+    <button type="button" onClick={onClose}>
+      Close
+    </button>
+  ),
+};
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
 beforeAll(() => RIVER_MENU.load());
@@ -574,7 +581,7 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
     expect(screen.getByRole("button", { name: /^Change the query/ })).toHaveFocus();
   });
 
-  it("picks a file by a click, and opens it by a double click, Enter, Ctrl Enter and its arrow", async () => {
+  it("picks a file by a click, and opens it inside keeper by double click, Enter and its arrow, or in a window by Ctrl Enter", async () => {
     await opened(rows);
     await asked();
     await table();
@@ -582,14 +589,32 @@ describe("acting on a node in a cell (E05-REQ-17)", () => {
     expect(link("Harbor review")).toHaveAttribute("aria-current", "true");
     expect(river()).toBe("journey-search");
     expect(openWindow).not.toHaveBeenCalled();
+
+    // Arrow opens inside keeper over the map.
     fireEvent.click(within(stone()).getByRole("button", { name: "Open Harbor review" }));
-    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(1));
+    const ws1 = await screen.findByTestId("file-workspace");
+    expect(openWindow).not.toHaveBeenCalled();
+    fireEvent.click(within(ws1).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // Double-click opens inside keeper over the map.
     fireEvent.doubleClick(link("Harbor review"));
-    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(2));
+    const ws2 = await screen.findByTestId("file-workspace");
+    fireEvent.click(within(ws2).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // Enter opens inside keeper over the map.
+    link("Harbor review").focus();
     key("Enter");
-    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(3));
+    const ws3 = await screen.findByTestId("file-workspace");
+    fireEvent.click(within(ws3).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // Ctrl+Enter opens in a separate window.
+    link("Harbor review").focus();
     key("Enter", { ctrlKey: true });
-    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(openWindow).toHaveBeenCalledTimes(1));
+
     // The same file in two cells is picked in both.
     const [first, second] = within(stone()).getAllByRole("link", { name: "Winter costs" });
     fireEvent.click(first);

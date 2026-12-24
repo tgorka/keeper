@@ -5,7 +5,7 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { lazy, type ReactNode, Suspense } from "react";
+import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
@@ -28,10 +28,12 @@ import {
   searchLeftOut,
   sourceAskAgain,
   sourceOpen,
+  uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { keptPlaces } from "@/lib/places/kept";
-import { publishedPlaces, showPlaces } from "@/lib/places/published";
+import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { platformStore } from "@/lib/stores/platform";
 
 const LeafViewer = lazy(() =>
@@ -151,6 +153,21 @@ export const desktopJourneyShell: JourneyShell = {
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
+  commands: {
+    openCompanion: companionOpen,
+    moduleDrives: (module) => {
+      const create = createsStore.getState()[module];
+      return create?.drives ?? null;
+    },
+    prepareCreate: (module, drive) => {
+      const create = createsStore.getState()[module];
+      if (create == null) return `No creation form is available for ${module}.`;
+      if (create.open) return create.open(drive);
+      if (create.act.off !== null && create.act.off !== undefined) return create.act.off;
+      const result = create.act.run();
+      return typeof result === "string" ? result : null;
+    },
+  },
 };
 
 /**
@@ -166,6 +183,7 @@ const detachedJourneyShell: JourneyShell = {
   openLink: undefined,
   pictures: { read: readFile },
   nodeOpen: undefined,
+  commands: { openCompanion: companionOpen },
 };
 
 /**
@@ -174,6 +192,17 @@ const detachedJourneyShell: JourneyShell = {
  * window gate keeps to the app window (JP/AD-3).
  */
 export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
+  useEffect(() => {
+    let live = true;
+    void uiOpenFilesInWindowGet()
+      .then((value) => {
+        if (live) openFilesPrefStore.getState().setOpenInWindow(value);
+      })
+      .catch(logFailure("journey.openFilesPref"));
+    return () => {
+      live = false;
+    };
+  }, []);
   return (
     <>
       <JourneyView {...props} shell={props.detached ? detachedJourneyShell : desktopJourneyShell} />

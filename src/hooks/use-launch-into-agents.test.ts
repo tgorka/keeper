@@ -1,26 +1,43 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
-import type { AgentDefaultSessionVm } from "@/lib/ipc/client";
+import type { AgentDefaultSessionVm, ShellRegistryVm, StartView } from "@/lib/ipc/client";
 import { agentSessionsStore } from "@/lib/stores/agent-sessions";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
 import { homeStore } from "@/lib/stores/home";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 
-const launch = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/ipc/client", () => ({ agentSessionDefault: launch }));
+const launchAgent = vi.hoisted(() => vi.fn());
+const startViewGet = vi.hoisted(() => vi.fn<() => Promise<StartView>>());
+vi.mock("@/lib/ipc/client", () => ({
+  agentSessionDefault: launchAgent,
+  uiStartViewGet: startViewGet,
+}));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+
 const target: AgentDefaultSessionVm = {
   agentActor: "assistant",
   agentName: "Assistant",
   database: "beta",
   sessionId: "device.1",
 };
+
+function registryWithoutJourney(): ShellRegistryVm {
+  const current = shellRegistryStore.getState().registry;
+  if (current === null) throw new Error("expected setup.ts shell registry");
+  return {
+    ...current,
+    views: current.views.filter((view) => view.id !== "journey"),
+  };
+}
+
 beforeEach(() => {
-  launch.mockReset().mockResolvedValue(target);
+  launchAgent.mockReset().mockResolvedValue(target);
+  startViewGet.mockReset().mockResolvedValue("journey");
   capabilitiesStore.setState({
     capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true },
     hydrated: true,
@@ -31,8 +48,84 @@ beforeEach(() => {
   primaryViewStore.getState().setView("inbox");
   roomsStore.getState().selectRoom(null);
 });
-describe("database default-agent launch", () => {
-  it("opens Rust's database-qualified local default without a Matrix account", async () => {
+
+describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
+  it("starts on the river on desktops by default and replaces launch into Agents", async () => {
+    renderHook(() => useLaunchIntoAgents());
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+    expect(launchAgent).not.toHaveBeenCalled();
+    expect(roomsStore.getState().selected).toBeNull();
+  });
+
+  it("waits for journey to join the shell registry after domains bind, then opens the river", async () => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
+    renderHook(() => useLaunchIntoAgents());
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("inbox");
+
+    act(() => shellRegistryStore.getState().applyRegistry(full));
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+    expect(launchAgent).not.toHaveBeenCalled();
+  });
+
+  it("yields when the person moves before journey joins the shell registry", async () => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
+    renderHook(() => useLaunchIntoAgents());
+    await act(async () => {});
+
+    act(() => primaryViewStore.getState().setView("settings"));
+    act(() => shellRegistryStore.getState().applyRegistry(full));
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("settings");
+  });
+
+  it("yields when the person moves while the start-view setting is pending", async () => {
+    let resolve: (value: StartView) => void = () => {};
+    startViewGet.mockReturnValue(
+      new Promise<StartView>((done) => {
+        resolve = done;
+      }),
+    );
+    renderHook(() => useLaunchIntoAgents());
+    act(() => primaryViewStore.getState().setView("settings"));
+    await act(async () => resolve("journey"));
+    expect(primaryViewStore.getState().view).toBe("settings");
+  });
+
+  it("still lands on the river when keeper itself left a hidden Chats while pending", async () => {
+    let resolve: (value: StartView) => void = () => {};
+    startViewGet.mockReturnValue(
+      new Promise<StartView>((done) => {
+        resolve = done;
+      }),
+    );
+    renderHook(() => useLaunchIntoAgents());
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+    expect(primaryViewStore.getState().view).toBe("home");
+    await act(async () => resolve("journey"));
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+  });
+
+  it("respects ui.start_view = inbox and never opens river or agents", async () => {
+    startViewGet.mockResolvedValue("inbox");
+    renderHook(() => useLaunchIntoAgents());
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(launchAgent).not.toHaveBeenCalled();
+  });
+
+  it("respects ui.start_view = home", async () => {
+    startViewGet.mockResolvedValue("home");
+    homeStore.getState().applyHome(homeVm());
+    renderHook(() => useLaunchIntoAgents());
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe("home"));
+    expect(launchAgent).not.toHaveBeenCalled();
+  });
+
+  it("opens the default agent only when ui.start_view is explicitly agents", async () => {
+    startViewGet.mockResolvedValue("agents");
     renderHook(() => useLaunchIntoAgents());
     await waitFor(() =>
       expect(agentSessionsStore.getState().selected).toEqual({
@@ -43,57 +136,29 @@ describe("database default-agent launch", () => {
     expect(primaryViewStore.getState().view).toBe("agents");
     expect(roomsStore.getState().selected).toBeNull();
   });
-  it("does not replace navigation made while the answer was pending", async () => {
-    let resolve: (value: AgentDefaultSessionVm) => void = () => {};
-    launch.mockReturnValue(
-      new Promise<AgentDefaultSessionVm>((done) => {
-        resolve = done;
-      }),
-    );
-    renderHook(() => useLaunchIntoAgents());
-    act(() => primaryViewStore.getState().setView("settings"));
-    await act(async () => resolve(target));
-    expect(primaryViewStore.getState().view).toBe("settings");
-    expect(agentSessionsStore.getState().selected).toBeNull();
-  });
-  it("still launches when keeper itself left a hidden Chats while the answer was pending", async () => {
-    let resolve: (value: AgentDefaultSessionVm) => void = () => {};
-    launch.mockReturnValue(
-      new Promise<AgentDefaultSessionVm>((done) => {
-        resolve = done;
-      }),
-    );
-    renderHook(() => useLaunchIntoAgents());
-    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
-    expect(primaryViewStore.getState().view).toBe("home");
-    await act(async () => resolve(target));
-    expect(primaryViewStore.getState().view).toBe("agents");
-  });
-  it("waits for the home, and launches nothing where Agents is hidden", async () => {
+
+  it("does not launch onto river when river is hidden by home", async () => {
     homeStore.getState().reset();
-    roomsStore.getState().selectRoom({ accountId: "a", roomId: "!r" });
     renderHook(() => useLaunchIntoAgents());
     await act(async () => {});
-    expect(launch).toHaveBeenCalledTimes(1);
+    await act(async () => homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] })));
     expect(primaryViewStore.getState().view).toBe("inbox");
-    await act(async () => homeStore.getState().applyHome(homeVm({ hiddenViews: ["agents"] })));
-    expect(primaryViewStore.getState().view).toBe("inbox");
-    expect(agentSessionsStore.getState().selected).toBeNull();
-    expect(roomsStore.getState().selected).toEqual({ accountId: "a", roomId: "!r" });
   });
+
+  it("does not launch onto river or agents on a phone by default", async () => {
+    capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: true });
+    renderHook(() => useLaunchIntoAgents());
+    await act(async () => {});
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(launchAgent).not.toHaveBeenCalled();
+  });
+
   it("restores a phone's navigation instead of launching over it", async () => {
-    capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES });
+    capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: true });
     defaultAgentStore.setState({ navRestore: "restored" });
     renderHook(() => useLaunchIntoAgents());
     await act(async () => {});
-    expect(launch).not.toHaveBeenCalled();
-  });
-  it("opens a new-session composer when the default has no session yet", async () => {
-    launch.mockResolvedValue({ ...target, sessionId: null });
-    renderHook(() => useLaunchIntoAgents());
-    await waitFor(() =>
-      expect(agentSessionsStore.getState().newSession).toEqual({ ...target, sessionId: null }),
-    );
-    expect(agentSessionsStore.getState().selected).toBeNull();
+    expect(startViewGet).not.toHaveBeenCalled();
+    expect(launchAgent).not.toHaveBeenCalled();
   });
 });

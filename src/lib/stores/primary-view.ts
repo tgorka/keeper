@@ -55,8 +55,15 @@ import type { PrimaryView } from "@/lib/ipc/gen/PrimaryView";
  */
 export type { PrimaryView };
 
+/**
+ * The graph module's River view id (`keeper_graph_api::JOURNEY_VIEW`). Contributed outside
+ * `keeper-app-api`'s static enum once domains bind, and opened at launch on desktops unless
+ * `ui.start_view` chooses otherwise (epic-open-and-read, C1-REQ-08).
+ */
+export const RIVER_VIEW = "journey" as PrimaryView;
+
 export interface PrimaryViewState {
-  /** The active primary view; defaults to the Unified Inbox. */
+  /** The active primary view; initial fallback before the launch rule lands on the River. */
   view: PrimaryView;
   /** Switch the active primary view. */
   setView: (view: PrimaryView) => void;

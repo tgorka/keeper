@@ -12,6 +12,7 @@ import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { SourcesPort } from "@/lib/sources/port";
+import type { OpenCompanion } from "./commands/nixi";
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
@@ -59,6 +60,19 @@ export interface JourneyFilesShell {
 export interface NodeOpenProps {
   opened: Opened;
   onClose(): void;
+}
+
+/**
+ * What the river bar's commands need from the shell (epic-commands, CV/AD-6):
+ * opening Nixi as a draft (never sent by itself; INV-2) and preparing a module's
+ * creation form (`node/create/v1`) with node-decided drives.
+ */
+export interface JourneyCommandsShell {
+  openCompanion?: OpenCompanion;
+  /** Drives the module's nodes offer for `module::action::<drive>` completion; `null` while loading. */
+  moduleDrives?(module: string): readonly string[] | null;
+  /** Open the module's prepared create form with optional `drive`; returns refusal text or `null`. */
+  prepareCreate?(module: string, drive?: string | null): string | null;
 }
 
 export interface JourneyShell {
@@ -116,4 +130,6 @@ export interface JourneyShell {
    * on the web, where no feature stands. A node that no module opens is the `LeafViewer`'s.
    */
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
+  /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
+  commands?: JourneyCommandsShell;
 }

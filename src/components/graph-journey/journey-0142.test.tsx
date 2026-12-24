@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphFindInput, GraphFindOutput, GraphRiverInput } from "@/lib/core/gen/operations";
 import { journeyOpenWindow } from "@/lib/ipc/client";
+import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
 import { findNodes, RIVER_DOMAIN, RIVER_IDS, riverFrame } from "../../../dev/river-fixture";
 import {
   type RiverTransport,
@@ -44,11 +45,13 @@ function rig(options?: RiverTransportOptions): RiverTransport {
 const stoneOf = (id: string) => document.querySelector<HTMLElement>(`[data-stone="${id}"]`);
 
 beforeEach(() => {
+  resetOpenFilesPrefForTest();
   vi.mocked(journeyOpenWindow).mockReset().mockResolvedValue("opened");
 });
 
 afterEach(() => {
   resetCoreClientForTest();
+  resetOpenFilesPrefForTest();
 });
 
 describe("0.14.2 whole-stone clicks (E04-REQ-04)", () => {
@@ -74,7 +77,7 @@ describe("0.14.2 whole-stone clicks (E04-REQ-04)", () => {
 });
 
 describe("0.14.2 in-map scrollable leaves and standalone file windows (E04-REQ-01, E04-REQ-05)", () => {
-  it("renders all leaves inside the scrollable rock face and opens standalone windows on double-click or open button", async () => {
+  it("renders all leaves inside the scrollable rock face and opens inside keeper by default, or standalone windows when preferred", async () => {
     rig();
     render(<RiverView shell={testShell} />);
     await waitFor(() => expect(stoneOf(RIVER_IDS.notes)).not.toBeNull());
@@ -89,6 +92,14 @@ describe("0.14.2 in-map scrollable leaves and standalone file windows (E04-REQ-0
     await waitFor(() => expect(within(scroller).getAllByRole("link").length).toBeGreaterThan(4));
 
     const firstRow = within(scroller).getAllByRole("link")[0];
+    fireEvent.doubleClick(firstRow);
+    const workspace = await screen.findByTestId("file-workspace");
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
+    fireEvent.click(within(workspace).getByRole("button", { name: "Close viewer" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // When `ui.open_files_in_window` is on, double-click and the row open button launch standalone windows.
+    act(() => openFilesPrefStore.getState().setOpenInWindow(true));
     fireEvent.doubleClick(firstRow);
     await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
     expect(journeyOpenWindow).toHaveBeenLastCalledWith(
@@ -202,11 +213,11 @@ describe("0.14.2 right-click context menus everywhere (E04-REQ-08)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("journey-context-menu")).toBeNull());
 
-    // 6. Right-click a leaf row opens standalone-window menu item
+    // 6. Right-click a leaf row offers Open in a window menu item
     const row = within(scroller).getAllByRole("link")[0];
     fireEvent.contextMenu(row, { clientX: 300, clientY: 260 });
     menu = await screen.findByTestId("journey-context-menu");
-    fireEvent.click(within(menu).getByRole("menuitem", { name: "Open in standalone window" }));
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in a window/ }));
     await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
     expect(journeyOpenWindow).toHaveBeenCalledWith(
       expect.stringContaining("keeper://view/journey?focus="),
@@ -330,18 +341,17 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
       "image",
     );
     // Clicking the row selects it and asks nothing of it: the inspector is closed. A double-click
-    // opens a standalone window.
+    // opens inside keeper over the map; Ctrl+Enter opens a standalone window.
     fireEvent.click(row);
     expect(row).toHaveAttribute("aria-current", "true");
     expect(row).toBeInTheDocument();
     expect(transport.calls.some((call) => call.operation === "graph.view_node")).toBe(false);
     fireEvent.doubleClick(row);
-    expect(journeyOpenWindow).toHaveBeenCalledWith(
-      expect.stringContaining("f-notes-0"),
-      "Reading list",
-      "file",
-    );
-    fireEvent.keyDown(within(list).getByRole("button", { name: "Open Coastal atlas in window" }), {
+    const workspace = await screen.findByTestId("file-workspace");
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
+    fireEvent.click(within(workspace).getByRole("button", { name: "Close viewer" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+    fireEvent.keyDown(within(list).getByRole("button", { name: "Open Coastal atlas" }), {
       key: "Enter",
       ctrlKey: true,
     });
@@ -350,7 +360,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
       "Coastal atlas",
       "file",
     );
-    expect(journeyOpenWindow).toHaveBeenCalledTimes(2);
+    expect(journeyOpenWindow).toHaveBeenCalledTimes(1);
     row.focus();
     fireEvent.keyDown(row, { key: "F10", shiftKey: true });
     expect(await screen.findByRole("menu", { name: "Reading list actions" })).toBeInTheDocument();

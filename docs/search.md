@@ -277,6 +277,23 @@ It is a cache: nothing is lost with it. To drop it, quit keeper (and stop `keepe
 your drives), delete the `.search` file with its `.search-wal` and `.search-shm`, and start again.
 keeper builds a new one. One that is damaged, or was made by another version, is rebuilt by itself.
 
+
+## Commands in the bar
+
+The bar also takes commands. Tab completes one step at a time; Enter opens what the command prepares,
+and nothing is recorded, sent or changed before you say so there.
+
+| Type | Enter opens |
+| --- | --- |
+| `recordings::new` or `/recording` | a new recording |
+| `recordings::new::<drive>` or `/recording <drive>` | a new recording that goes to that drive |
+| `graph::cypher` or `/cypher` | the query editor |
+| `/nixi <text>` | a conversation with the text as a draft, never sent by itself |
+
+A command is `/name`, or a module's name with `::` after it. Everything else is searched for, also the
+plain word `recording`, code such as `std::vec` and a path such as `/etc/hosts`. A command keeper does not
+know says so and is not searched for.
+
 ## Asking the graph
 
 Words find what a file says. A question about how things are connected — which folder holds the most

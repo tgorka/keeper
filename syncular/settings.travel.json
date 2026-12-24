@@ -403,10 +403,28 @@
       "settable": "never"
     },
     {
+      "class": "every_device",
+      "family": false,
+      "key": "ui.open_files_in_window",
+      "settable": "any_layer"
+    },
+    {
       "class": "never",
       "family": false,
       "key": "ui.recovered_sessions_acknowledged",
       "settable": "never"
+    },
+    {
+      "class": "every_device",
+      "family": false,
+      "key": "ui.start_fullscreen",
+      "settable": "any_layer"
+    },
+    {
+      "class": "every_device",
+      "family": false,
+      "key": "ui.start_view",
+      "settable": "any_layer"
     },
     {
       "class": "never",

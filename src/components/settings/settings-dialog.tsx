@@ -21,6 +21,7 @@ import {
   type SettingsSections,
 } from "@/components/settings/settings-categories";
 import { UnsetShortcutRow } from "@/components/settings/unset-shortcut-row";
+import { WindowLaunchSettings } from "@/components/settings/window-launch-settings";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -815,6 +816,7 @@ export function BackgroundSection({ open }: { open: boolean }) {
         </div>
       )}
       <p className="text-muted-foreground">{BACKGROUND_QUIT_SENTENCE}</p>
+      <WindowLaunchSettings open={open} />
     </div>
   );
 }

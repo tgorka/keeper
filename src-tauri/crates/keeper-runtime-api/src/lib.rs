@@ -30,10 +30,11 @@ mod stream;
 
 pub use call::{CallContext, Caller, Decide, Door, Local, Present, Read, Secret, Witness, Write};
 pub use contribution::{
-    ActionContribution, CapabilityFlag, Condition, Contributions, Desktop, DocumentArea,
-    PanelKindDecl, RegistryCategoryVm, RegistryFillVm, RegistryPanelKindVm, RegistrySectionVm,
-    RegistrySlotVm, RegistryViewVm, SettingsCategoryDecl, SettingsSectionContribution,
-    ShellRegistryVm, SlotDecl, SlotFill, ViewContribution,
+    ActionContribution, CapabilityFlag, CommandArgument, CommandContribution, Condition,
+    Contributions, Desktop, DocumentArea, PanelKindDecl, RegistryCategoryVm, RegistryCommandVm,
+    RegistryFillVm, RegistryPanelKindVm, RegistrySectionVm, RegistrySlotVm, RegistryViewVm,
+    SettingsCategoryDecl, SettingsSectionContribution, ShellRegistryVm, SlotDecl, SlotFill,
+    ViewContribution,
 };
 pub use error::{ErrorCode, OpError};
 pub use host::{

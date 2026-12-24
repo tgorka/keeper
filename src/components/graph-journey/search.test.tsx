@@ -78,7 +78,15 @@ function memory(): Storage {
 
 const openWindow = vi.fn();
 const openLink = vi.fn();
-const shell: JourneyShell = { openWindow, openLink, LeafViewer: () => null };
+const shell: JourneyShell = {
+  openWindow,
+  openLink,
+  LeafViewer: ({ onClose }) => (
+    <button type="button" onClick={onClose}>
+      Close
+    </button>
+  ),
+};
 
 // Both come with a press (`pressed.test.tsx`): here they are there at once.
 beforeAll(() => Promise.all([RIVER_MENU.load(), SEARCH_ANSWER.load()]));
@@ -1090,7 +1098,7 @@ describe("acting on a row (E05-REQ-17)", () => {
     expect(row("f-harbor-review")).toHaveAttribute("aria-current", "true");
   });
 
-  it("selects a file on a click, opens it on a double click, on Enter and by its arrow", async () => {
+  it("selects a file on a click, opens it inside keeper on double click, Enter and its arrow, and in a window on Ctrl+Enter", async () => {
     rig();
     await opened();
     await answered();
@@ -1098,12 +1106,31 @@ describe("acting on a row (E05-REQ-17)", () => {
     expect(row("f-harbor-review")).toHaveAttribute("aria-current", "true");
     expect(openWindow).not.toHaveBeenCalled();
     const expected = [expect.stringContaining("f-harbor-review"), "Harbor review", "file"];
+
+    // Double-click opens inside FileWorkspace.
     fireEvent.doubleClick(row("f-harbor-review"));
-    expect(openWindow).toHaveBeenLastCalledWith(...expected);
+    const ws1 = await screen.findByTestId("file-workspace");
+    expect(openWindow).not.toHaveBeenCalled();
+    fireEvent.click(within(ws1).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // Enter opens inside FileWorkspace.
     row("f-harbor-review").focus();
     fireEvent.keyDown(row("f-harbor-review"), { key: "Enter" });
-    fireEvent.click(screen.getByRole("button", { name: "Open Harbor review in window" }));
-    expect(openWindow).toHaveBeenCalledTimes(3);
+    const ws2 = await screen.findByTestId("file-workspace");
+    fireEvent.click(within(ws2).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // Inline arrow opens inside FileWorkspace.
+    fireEvent.click(screen.getByRole("button", { name: "Open Harbor review" }));
+    const ws3 = await screen.findByTestId("file-workspace");
+    fireEvent.click(within(ws3).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
+
+    // Ctrl+Enter opens in a separate window.
+    row("f-harbor-review").focus();
+    fireEvent.keyDown(row("f-harbor-review"), { key: "Enter", ctrlKey: true });
+    expect(openWindow).toHaveBeenCalledTimes(1);
     expect(openWindow).toHaveBeenLastCalledWith(...expected);
     // The search stands: nothing was travelled to.
     expect(stone()).not.toBeNull();
@@ -1187,6 +1214,7 @@ describe("acting on a row (E05-REQ-17)", () => {
     await waitFor(() =>
       expect(items(file)).toEqual([
         "Open",
+        "Open in a window",
         "Show on the map",
         "Inspect",
         "Only under this folder",

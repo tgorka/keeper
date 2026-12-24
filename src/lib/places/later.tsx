@@ -28,6 +28,20 @@ export const COMPANION_SIGN = {
   cloth: "jade",
 } as const satisfies PlaceSign;
 
+export const RECORDINGS_SIGN = {
+  id: "recordings",
+  title: "Recordings",
+  icon: "mic",
+  cloth: "red",
+} as const satisfies PlaceSign;
+
+export const NOTIFICATIONS_SIGN = {
+  id: "notifications",
+  title: "Notifications",
+  icon: "bell",
+  cloth: "amber",
+} as const satisfies PlaceSign;
+
 export const ACTIVITY_SIGN = {
   id: "activity",
   title: "Activity",

@@ -860,7 +860,7 @@ describe("new window (E02-REQ-32)", () => {
   });
 });
 
-describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)", () => {
+describe("opening leaves inside keeper over the map (C1-REQ-11, C1-REQ-12, E02-REQ-34)", () => {
   beforeEach(() => {
     vi.mocked(journeyOpenWindow).mockReset().mockResolvedValue("opened");
     vi.mocked(filesReadonlyGet).mockReset().mockResolvedValue(undefined);
@@ -880,7 +880,7 @@ describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)",
     return within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getAllByRole("link");
   }
 
-  it("Options offers Open for a selected row only, and Enter on the selected row opens a standalone file window", async () => {
+  it("Options offers Open for a selected row only, and Enter on the selected row opens it inside keeper", async () => {
     const rows = await atYear(fakeClient());
     const options = screen.getByRole("button", { name: "Options" });
     fireEvent.click(options);
@@ -890,22 +890,19 @@ describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)",
     fireEvent.keyDown(rows[0], { key: "Enter" });
     expect(rows[0]).toHaveAttribute("aria-current", "true");
     fireEvent.click(options);
-    expect(screen.getByRole("menuitem", { name: /^Open Harbor walk/ })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: /^Open Harbor walk\s*↵$/ })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: /Open Harbor walk in a window/ })).toBeEnabled();
     fireEvent.click(options);
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByTestId("file-workspace")).toBeNull();
     expect(journeyOpenWindow).not.toHaveBeenCalled();
     fireEvent.keyDown(rows[0], { key: "Enter" });
-    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
-    expect(journeyOpenWindow).toHaveBeenCalledWith(
-      expect.stringContaining("keeper://view/journey?focus="),
-      "Harbor walk",
-      "file",
-    );
-    // Standalone OS window, never a floating modal over the map.
-    expect(screen.queryByRole("dialog")).toBeNull();
+    const workspace = await screen.findByTestId("file-workspace");
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
+    fireEvent.click(await within(workspace).findByRole("button", { name: "Close viewer" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
   });
 
-  it("opening a leaf keeps the map focus, selection, layout and page unchanged", async () => {
+  it("opening a leaf inside keeper and closing keeps the map focus, selection, layout and page unchanged", async () => {
     const fake = fakeClient();
     const rows = await atYear(fake);
     fireEvent.click(rows[1]);
@@ -917,14 +914,11 @@ describe("opening leaves in standalone windows (0.14.2 E04-REQ-01, E02-REQ-34)",
       crumbs: crumbs(),
     };
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: /^Open Winter light/ }));
-    await waitFor(() => expect(journeyOpenWindow).toHaveBeenCalledTimes(1));
-    expect(journeyOpenWindow).toHaveBeenCalledWith(
-      expect.stringContaining("keeper://view/journey?focus="),
-      "Winter light",
-      "file",
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Open Winter light↵?$/ }));
+    const workspace = await screen.findByTestId("file-workspace");
+    expect(journeyOpenWindow).not.toHaveBeenCalled();
+    fireEvent.click(await within(workspace).findByRole("button", { name: "Back to river" }));
+    await waitFor(() => expect(screen.queryByTestId("file-workspace")).toBeNull());
     expect(fake.rivers).toHaveLength(before.asked);
     expect(last(fake.rivers)?.focus).toBe(before.focus);
     expect(last(fake.rivers)?.layout).toBe(before.layout);

@@ -1,4 +1,4 @@
-import { type LucideIcon, WifiOff } from "lucide-react";
+import { type LucideIcon, Minimize2, WifiOff } from "lucide-react";
 import { AccountStatusLine } from "@/components/account/account-status-line";
 import { AccountFooter } from "@/components/layout/account-footer";
 import {
@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { IconHint } from "@/components/ui/tooltip";
+import { exitFullscreen } from "@/hooks/use-fullscreen";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { BRIDGE_HEALTH_LABEL, BRIDGE_HEALTH_LAMP } from "@/lib/bridges";
 import { iconFor } from "@/lib/contributions/icons";
@@ -27,6 +28,7 @@ import {
   useCapabilitiesStore,
 } from "@/lib/stores/capabilities";
 import { usePendingDraftCount } from "@/lib/stores/drafts";
+import { useFullscreen } from "@/lib/stores/fullscreen";
 import { hiddenViews, useHiddenViews } from "@/lib/stores/home";
 import { type PrimaryView, primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
 import { useDraftedCount } from "@/lib/stores/proposed-drafts";
@@ -202,6 +204,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
   // has not been given yet is absent rather than a tap that does nothing
   // (AD-27). Off the phone the registry is drawn whole.
   const { phone } = useShellLayout();
+  const fullscreen = useFullscreen();
   const hidden = useHiddenViews();
   const registry = viewsOf(shellRegistry, capabilityState, hidden);
   // Spaces and Networks only filter the Inbox, so they go with it.
@@ -446,6 +449,38 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
           region. The account row is always mounted while signed in; the pill
           shows only while disconnected. */}
       <div className="mt-auto flex shrink-0 flex-col">
+        {!phone &&
+          fullscreen &&
+          (collapsed ? (
+            <div className="flex shrink-0 justify-center border-border border-t p-1.5">
+              <IconHint label="Exit full screen (F11)" side="right">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size={FOLD_STRIP.controlSize}
+                  aria-label="Exit full screen"
+                  data-slot="exit-fullscreen"
+                  onClick={() => void exitFullscreen()}
+                >
+                  <Minimize2 aria-hidden="true" />
+                </Button>
+              </IconHint>
+            </div>
+          ) : (
+            <div className="border-border border-t px-2 py-1.5">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-slot="exit-fullscreen"
+                className="w-full justify-start gap-2 text-muted-foreground hover:text-foreground"
+                onClick={() => void exitFullscreen()}
+              >
+                <Minimize2 aria-hidden="true" className="size-4" />
+                Exit full screen
+              </Button>
+            </div>
+          ))}
         {/* The account's one line (Epic 82, UX-DR116): beside the offline
             pill, in its shape, and silent unless the account is offline, needs
             a sign-in, or was blocked. */}
