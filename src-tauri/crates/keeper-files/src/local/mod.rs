@@ -178,10 +178,7 @@ struct Reach {
 
 impl Reach {
     fn of(rules: &[String], floor: Option<u64>) -> Self {
-        // What a glob does not read as itself.
-        let plain = |name: &str| {
-            !name.is_empty() && !name.contains(['*', '?', '[', ']', '{', '}', '\\', '!'])
-        };
+        let plain = crate::moved::is_plain;
         let mut reach = Self {
             everywhere: floor.is_some(),
             ..Self::default()
@@ -1663,6 +1660,8 @@ impl Files {
         let Some(root_dev) = self.root_dev(drive)? else {
             return Ok(());
         };
+        let folder = self.local.folder_binding(drive)?.folder;
+        let mut placed = Vec::new();
         let mut set = Vec::new();
         let mut id = parent_id.to_owned();
         let mut at = Some(dir);
@@ -1676,11 +1675,18 @@ impl Files {
             let Some(found) = dir_id_at(path) else {
                 break;
             };
+            let place = folder
+                .as_deref()
+                .and_then(|top| path.strip_prefix(top).ok());
+            if let Some(place) = place.and_then(Path::to_str) {
+                placed.push((entry.id.clone(), place.replace('\\', "/")));
+            }
             set.push((entry.id, found));
             id = entry.parent_id;
             at = path.parent();
         }
-        self.local.update_folder_ids(drive, root_dev, &set, &[])
+        self.local.update_folder_ids(drive, root_dev, &set, &[])?;
+        self.local.set_folder_places(drive, &placed)
     }
 
     /// The device `drive`'s bound folder is on now, read through the folder
@@ -1734,6 +1740,9 @@ impl Files {
             refused: Vec::new(),
             budget_stopped: false,
         };
+        // A folder may have been moved elsewhere since the last round: what
+        // keeps its files here is asked by where it is now.
+        self.follow_places(&name)?;
         let gates = self.gates(&name)?;
         if let Err(declined) = admit(&gates, trigger) {
             if trigger == Trigger::Schedule && declined == Declined::NotScheduled {

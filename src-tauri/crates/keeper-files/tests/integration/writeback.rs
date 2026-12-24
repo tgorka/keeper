@@ -17,6 +17,7 @@ use keeper_files::writeback::{
     UNSPELLABLE_SENTENCE,
 };
 use keeper_files::{Files, Layout, Target};
+use keeper_files_api::roles::DriveRoles;
 use keeper_files_api::rows::{Lifecycle, Operation};
 use keeper_files_api::CHANGE_LIMIT;
 use keeper_folder::platform::OpenFileState;
@@ -4737,4 +4738,301 @@ fn a_waiting_edit_whose_folder_became_temp_stays_here() {
         a.files.entry_status(DRIVE, "temp/a.txt", false),
         keeper_files::readers::EntryStatus::Scratch
     );
+}
+
+// ---------------------------------------------------------------------------
+// D-100: a folder the drive has elsewhere now, and what this device calls by
+// its name.
+// ---------------------------------------------------------------------------
+
+/// The live entries of the drive by their paths, a file with its content id.
+fn live_paths(world: &World) -> std::collections::BTreeMap<String, Option<String>> {
+    let entries = world.server.entries();
+    let live = |id: &str| {
+        entries
+            .iter()
+            .find(|e| e.id == id && e.lifecycle == Lifecycle::Live)
+    };
+    let mut paths = std::collections::BTreeMap::new();
+    for entry in &entries {
+        let (mut names, mut at) = (Vec::new(), live(&entry.id));
+        while let Some(here) = at.filter(|here| here.id != world.root) {
+            names.push(here.name.clone());
+            at = live(&here.parent_id);
+        }
+        if at.is_some() && !names.is_empty() {
+            names.reverse();
+            paths.insert(names.join("/"), entry.content_id.clone());
+        }
+    }
+    paths
+}
+
+/// What follows a round with the server: its pins and releases, and the passes
+/// until nothing settles.
+fn come_round(dev: &Device, wb: &mut WriteBack) {
+    for _ in 0..3 {
+        dev.replica.pull();
+        let _ = dev.files.on_round().expect("round");
+        let _ = settle(dev, wb);
+    }
+}
+
+/// `notes/{a.md, sub/b.md, talks/one/t.md}` and `media/talks/two/t.md`, with
+/// all of it on one device; the ids by path.
+fn two_zones(
+    world: &World,
+) -> (
+    std::collections::HashMap<&'static str, String>,
+    Device,
+    WriteBack,
+) {
+    let mut ids = std::collections::HashMap::new();
+    for path in [
+        "notes",
+        "notes/sub",
+        "notes/talks",
+        "notes/talks/one",
+        "media",
+        "media/talks",
+        "media/talks/two",
+    ] {
+        let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = ids.get(above).cloned().unwrap_or(world.root.clone());
+        ids.insert(path, world.server.mkdir("owner", &parent, name));
+    }
+    for (path, text) in [
+        ("notes/a.md", "a"),
+        ("notes/sub/b.md", "b"),
+        ("notes/talks/one/t.md", "one"),
+        ("media/talks/two/t.md", "two"),
+    ] {
+        let (above, name) = path.rsplit_once('/').expect("a folder");
+        ids.insert(path, world.file(&ids[above], name, text.as_bytes()));
+    }
+    let dev = device(world);
+    for zone in ["notes", "media"] {
+        dev.files.pin(&at(zone), &mut |_| {}).expect("pin");
+    }
+    let mut wb = wb();
+    let _ = settle(&dev, &mut wb);
+    (ids, dev, wb)
+}
+
+/// `notes` becomes `wiki`, `media` goes into `files`, and the talk in the notes
+/// joins the others there, its folder deleted.
+fn reshape(world: &World, ids: &std::collections::HashMap<&'static str, String>) {
+    let server = &world.server;
+    let files = server.mkdir("owner", &world.root, "files");
+    server.move_entry("owner", &ids["notes"], &world.root, "wiki");
+    server.move_entry("owner", &ids["media"], &files, "media");
+    server.move_entry("owner", &ids["notes/talks/one"], &ids["media/talks"], "one");
+    server.delete_entry("owner", &ids["notes/talks"]);
+}
+
+/// Folders moved elsewhere are renamed whole here: an excluded file, an index
+/// of keeper's, a file not sent yet and an edit go along, nothing takes an old
+/// name on the drive again, and nothing goes up but what the person did.
+#[test]
+fn a_folder_moved_elsewhere_takes_along_what_is_in_it() {
+    for apart in [false, true] {
+        let world = World::new();
+        let (ids, dev, mut wb) = two_zones(&world);
+        for folder in ["notes", "notes/sub", "media", "media/talks/two"] {
+            fs::write(dev.path(folder).join(".DS_Store"), DS_STORE).expect("finder");
+        }
+        fs::create_dir(dev.path("notes/.keeper")).expect("index");
+        fs::write(dev.path("notes/.keeper/search.db"), "index").expect("index");
+        come_round(&dev, &mut wb);
+        let events = world.server.events().len();
+        if apart {
+            dev.replica.set_online(false);
+            fs::write(dev.path("notes/sub/b.md"), "b, edited").expect("edit");
+            fs::write(dev.path("notes/new.md"), "new").expect("new");
+            let _ = settle(&dev, &mut wb);
+            // Not looked at before the folders are found moved.
+            fs::write(dev.path("notes/late.md"), "late").expect("late");
+        }
+        reshape(&world, &ids);
+        let shaped = world.server.events().len();
+        dev.replica.set_online(true);
+        come_round(&dev, &mut wb);
+
+        let mut expected = vec![
+            ("files", None),
+            ("files/media", None),
+            ("files/media/talks", None),
+            ("files/media/talks/one", None),
+            ("files/media/talks/one/t.md", Some("one")),
+            ("files/media/talks/two", None),
+            ("files/media/talks/two/t.md", Some("two")),
+            ("wiki", None),
+            ("wiki/a.md", Some("a")),
+            ("wiki/sub", None),
+            ("wiki/sub/b.md", Some(if apart { "b, edited" } else { "b" })),
+        ];
+        if apart {
+            expected.push(("wiki/late.md", Some("late")));
+            expected.push(("wiki/new.md", Some("new")));
+        }
+        let expected = expected
+            .into_iter()
+            .map(|(path, text)| (path.to_owned(), text.map(|text| sha(text.as_bytes()))))
+            .collect();
+        assert_eq!(live_paths(&world), expected, "apart: {apart}");
+        for path in ["wiki/a.md", "wiki/sub/b.md", "files/media/talks/one/t.md"] {
+            assert!(dev.path(path).is_file(), "{path}, apart: {apart}");
+        }
+        for path in [
+            "wiki/.DS_Store",
+            "wiki/sub/.DS_Store",
+            "wiki/.keeper/search.db",
+            "files/media/talks/two/.DS_Store",
+        ] {
+            assert!(dev.path(path).is_file(), "{path}, apart: {apart}");
+        }
+        assert!(!dev.path("notes").exists() && !dev.path("media").exists());
+        assert_eq!(
+            world.server.entry(&ids["notes/a.md"]).expect("a").parent_id,
+            ids["notes"]
+        );
+        if !apart {
+            assert_eq!(world.server.events().len(), shaped, "nothing went up");
+        }
+        assert!(shaped > events);
+    }
+}
+
+/// A folder renamed here whose record was cut off is known at its new place,
+/// and one the person moved here meanwhile is theirs: it is not taken back, and
+/// every file of it is on the drive.
+#[test]
+fn a_folder_already_moved_here_is_left_where_it_is() {
+    let world = World::new();
+    let (ids, dev, mut wb) = two_zones(&world);
+    let events = world.server.events().len();
+    world
+        .server
+        .move_entry("owner", &ids["notes"], &world.root, "wiki");
+    fs::rename(dev.path("notes"), dev.path("wiki")).expect("cut off");
+    come_round(&dev, &mut wb);
+    assert_eq!(world.server.events().len(), events + 1, "nothing went up");
+    assert!(dev.path("wiki/sub/b.md").is_file() && !dev.path("notes").exists());
+
+    dev.replica.set_online(false);
+    fs::rename(dev.path("media"), dev.path("mine")).expect("the person's");
+    world
+        .server
+        .move_entry("owner", &ids["media"], &world.root, "theirs");
+    dev.replica.set_online(true);
+    come_round(&dev, &mut wb);
+    assert!(dev.path("mine/talks/two/t.md").is_file());
+    assert!(!world.live_with(&sha(b"two")).is_empty());
+}
+
+/// A folder goes into one that comes out of it, and a third takes the name the
+/// second leaves: each waits for the other.
+#[test]
+fn folders_that_take_one_anothers_places_follow_in_their_order() {
+    let world = World::new();
+    let (ids, dev, mut wb) = two_zones(&world);
+    fs::write(dev.path("notes/sub/.DS_Store"), DS_STORE).expect("finder");
+    let server = &world.server;
+    server.move_entry("owner", &ids["notes/sub"], &world.root, "sub");
+    server.move_entry("owner", &ids["notes"], &ids["notes/sub"], "notes");
+    server.move_entry("owner", &ids["media"], &world.root, "notes");
+    let events = server.events().len();
+    come_round(&dev, &mut wb);
+    assert_eq!(server.events().len(), events, "nothing went up");
+    for path in [
+        "sub/b.md",
+        "sub/.DS_Store",
+        "sub/notes/a.md",
+        "sub/notes/talks/one/t.md",
+        "notes/talks/two/t.md",
+    ] {
+        assert!(dev.path(path).is_file(), "{path}");
+    }
+    assert!(!dev.path("media").exists() && !dev.path("notes/a.md").exists());
+}
+
+/// A drive's roles and pin rules are of its folders and not of their names:
+/// moved elsewhere, they are still its roles, and what they keep here stays.
+#[test]
+fn roles_and_rules_follow_their_folders() {
+    let world = World::new();
+    let (ids, dev, mut wb) = two_zones(&world);
+    let mut roles = DriveRoles::default();
+    for (role, folder) in [("notes", "notes/sub"), ("recordings", "media/talks")] {
+        roles.set(role, folder).expect("role");
+    }
+    dev.files.set_roles(DRIVE, &roles).expect("roles");
+    let rules = [
+        "notes/**",
+        "media/talks/**/t.*",
+        "*.txt",
+        "gone/**",
+        "n*/a.md",
+    ];
+    let rules: Vec<String> = rules.iter().map(|rule| (*rule).to_owned()).collect();
+    for zone in ["notes", "media"] {
+        dev.files.unpin(&at(zone)).expect("the rules keep it");
+    }
+    dev.files.set_pin_rules(DRIVE, &rules).expect("rules");
+    come_round(&dev, &mut wb);
+    dev.knobs.advance(5 * 24 * 60 * 60 * 1000);
+
+    reshape(&world, &ids);
+    come_round(&dev, &mut wb);
+    let now = dev.files.roles(DRIVE).expect("roles");
+    assert_eq!(now.get("notes"), Some("wiki/sub"));
+    assert_eq!(now.get("recordings"), Some("files/media/talks"));
+    assert_eq!(
+        dev.files.local_store().pin_rules(DRIVE).expect("rules"),
+        [
+            "wiki/**",
+            "files/media/talks/**/t.*",
+            "*.txt",
+            "gone/**",
+            "n*/a.md"
+        ]
+    );
+    for path in ["wiki/a.md", "wiki/sub/b.md", "files/media/talks/one/t.md"] {
+        assert!(dev.path(path).is_file(), "{path} stays here");
+    }
+
+    // Who takes an old name again means what is there now.
+    let again = world.server.mkdir("owner", &world.root, "notes");
+    dev.replica.pull();
+    let mut back = now.clone();
+    back.set("notes", "notes").expect("role");
+    dev.files.set_roles(DRIVE, &back).expect("roles");
+    come_round(&dev, &mut wb);
+    assert_eq!(
+        dev.files.roles(DRIVE).expect("roles").get("notes"),
+        Some("notes")
+    );
+    world
+        .server
+        .move_entry("owner", &again, &world.root, "journal");
+    come_round(&dev, &mut wb);
+    assert_eq!(
+        dev.files.roles(DRIVE).expect("roles").get("notes"),
+        Some("journal")
+    );
+
+    // A folder that is gone leaves its role as it was written, and so does one
+    // whose new place holds another role.
+    world
+        .server
+        .move_entry("owner", &ids["media/talks"], &again, "talks");
+    come_round(&dev, &mut wb);
+    let kept = dev.files.roles(DRIVE).expect("roles");
+    assert_eq!(kept.get("recordings"), Some("files/media/talks"));
+    assert_eq!(kept.get("notes"), Some("journal"));
+    world
+        .server
+        .delete_entry("owner", &world.server.mkdir("owner", &again, "empty"));
+    come_round(&dev, &mut wb);
+    assert_eq!(dev.files.roles(DRIVE).expect("roles"), kept);
 }

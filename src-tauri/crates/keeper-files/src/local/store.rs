@@ -1,6 +1,6 @@
 //! Device-local SQLite store for one `(server, domain)` of `keeper-files`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -648,12 +648,183 @@ impl LocalStore {
         }
         for entry in forget {
             tx.execute(
-                "DELETE FROM meta WHERE key = ?1",
-                params![self.folder_id_key(drive, entry)],
+                "DELETE FROM meta WHERE key IN (?1, ?2)",
+                params![
+                    self.folder_id_key(drive, entry),
+                    self.folder_place_key(drive, entry)
+                ],
             )
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
+    }
+
+    /// Where each folder of [`Self::folder_ids`] was in `drive`'s folder when
+    /// keeper last looked, by its entry: the place it is found at as long as
+    /// nobody moved it here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn folder_places(&self, drive: &str) -> Result<HashMap<String, String>, FilesError> {
+        let prefix = self.folder_place_key(drive, "");
+        let conn = self.conn();
+        let mut statement = conn
+            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?1 || char(0x10ffff)")
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map(params![prefix], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db_err)?;
+        let mut found = HashMap::new();
+        for row in rows {
+            let (key, value) = row.map_err(db_err)?;
+            if let Some(entry) = key
+                .strip_prefix(prefix.as_str())
+                .filter(|entry| !entry.contains(':'))
+            {
+                found.insert(entry.to_owned(), value);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Record each (`entry`, `place`) of `set` as one of
+    /// [`Self::folder_places`], in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_folder_places(
+        &self,
+        drive: &str,
+        set: &[(String, String)],
+    ) -> Result<(), FilesError> {
+        if set.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        for (entry, place) in set {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.folder_place_key(drive, entry), place],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// The folder at `from` in `drive`'s folder is at `to` now, with all that
+    /// was in it: each `seen` row and each of [`Self::folder_places`] below it
+    /// says so, in one transaction and only while the folder is bound at
+    /// `generation`. Whether it was.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn carry_below(
+        &self,
+        drive: &str,
+        from: &str,
+        to: &str,
+        generation: &str,
+    ) -> Result<bool, FilesError> {
+        use crate::writeback::{fold_path, under};
+        let top = fold_path(from);
+        let carried =
+            |at: &str| under(&fold_path(at), &top).then(|| crate::moved::carried(at, from, to));
+        let seen: Vec<(String, String)> = self
+            .seen_in(drive)?
+            .into_iter()
+            .filter_map(|row| Some((carried(&row.path)?, row.entry_id)))
+            .collect();
+        let places: Vec<(String, String)> = self
+            .folder_places(drive)?
+            .into_iter()
+            .filter_map(|(entry, at)| Some((carried(&at)?, entry)))
+            .collect();
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let bound: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
+                params![self.generation_key(drive), generation],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !bound {
+            return Ok(false);
+        }
+        for (path, entry) in &seen {
+            tx.execute(
+                "UPDATE seen SET path = ?1 \
+                 WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND drive = ?5",
+                params![path, &self.server, &self.domain, entry, drive],
+            )
+            .map_err(db_err)?;
+        }
+        for (place, entry) in &places {
+            tx.execute(
+                "UPDATE meta SET value = ?1 WHERE key = ?2",
+                params![place, self.folder_place_key(drive, entry)],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// The entry that was at each path of `drive` this device names a folder
+    /// by, its roles' and its pin rules', when a round last looked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn named_places(&self, drive: &str) -> Result<BTreeMap<String, String>, FilesError> {
+        let conn = self.conn();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.named_places_key(drive)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        // What does not read is as if nobody had looked yet.
+        Ok(value
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default())
+    }
+
+    /// Replace [`Self::named_places`] of `drive`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn set_named_places(
+        &self,
+        drive: &str,
+        places: &BTreeMap<String, String>,
+    ) -> Result<(), FilesError> {
+        let value = serde_json::to_string(places)
+            .map_err(|error| FilesError::Storage(format!("local: {error}")))?;
+        let conn = self.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.named_places_key(drive), value],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn named_places_key(&self, drive: &str) -> String {
+        format!("named:{}:{}:{drive}", self.server, self.domain)
+    }
+
+    fn folder_place_key(&self, drive: &str, entry: &str) -> String {
+        format!("dirat:{}:{}:{drive}:{entry}", self.server, self.domain)
     }
 
     fn folder_id_key(&self, drive: &str, entry: &str) -> String {
@@ -1319,25 +1490,33 @@ impl LocalStore {
     pub fn set_pin_rules(&self, drive: &str, rules: &[String]) -> Result<(), FilesError> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
+        self.write_pin_rules(&tx, drive, rules)?;
+        tx.commit().map_err(db_err)
+    }
+
+    fn write_pin_rules(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+        rules: &[String],
+    ) -> Result<(), FilesError> {
         tx.execute(
             "DELETE FROM pin_rules WHERE server = ?1 AND domain = ?2 AND drive = ?3",
             params![&self.server, &self.domain, drive],
         )
         .map_err(db_err)?;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO pin_rules (server, domain, drive, ordinal, pattern) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO pin_rules (server, domain, drive, ordinal, pattern) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(db_err)?;
+        for (idx, pattern) in rules.iter().enumerate() {
+            let ordinal = usize_to_i64(idx)?;
+            stmt.execute(params![&self.server, &self.domain, drive, ordinal, pattern])
                 .map_err(db_err)?;
-            for (idx, pattern) in rules.iter().enumerate() {
-                let ordinal = usize_to_i64(idx)?;
-                stmt.execute(params![&self.server, &self.domain, drive, ordinal, pattern])
-                    .map_err(db_err)?;
-            }
         }
-        tx.commit().map_err(db_err)
+        Ok(())
     }
 
     /// The drive's `pin_rules` in `ordinal` order.
@@ -1346,7 +1525,14 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn pin_rules(&self, drive: &str) -> Result<Vec<String>, FilesError> {
-        let conn = self.conn();
+        self.read_pin_rules(&self.conn(), drive)
+    }
+
+    fn read_pin_rules(
+        &self,
+        conn: &rusqlite::Connection,
+        drive: &str,
+    ) -> Result<Vec<String>, FilesError> {
         let mut stmt = conn
             .prepare(
                 "SELECT pattern FROM pin_rules \
@@ -1373,6 +1559,16 @@ impl LocalStore {
     ) -> Result<(), FilesError> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db_err)?;
+        self.write_roles(&tx, drive, roles)?;
+        tx.commit().map_err(db_err)
+    }
+
+    fn write_roles(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        drive: &str,
+        roles: &keeper_files_api::roles::DriveRoles,
+    ) -> Result<(), FilesError> {
         tx.execute(
             "DELETE FROM drive_roles WHERE server = ?1 AND domain = ?2 AND drive = ?3",
             params![&self.server, &self.domain, drive],
@@ -1386,7 +1582,33 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
-        tx.commit().map_err(db_err)
+        Ok(())
+    }
+
+    /// Replace `drive`'s roles and pin rules by `after`, together, only while
+    /// they are `before`; whether they were.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite failure.
+    pub fn rename_places(
+        &self,
+        drive: &str,
+        before: (&keeper_files_api::roles::DriveRoles, &[String]),
+        after: (&keeper_files_api::roles::DriveRoles, &[String]),
+    ) -> Result<bool, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        if self.read_roles(&tx, drive)? != *before.0 || self.read_pin_rules(&tx, drive)? != before.1
+        {
+            return Ok(false);
+        }
+        self.write_roles(&tx, drive, after.0)?;
+        self.write_pin_rules(&tx, drive, after.1)?;
+        tx.commit().map_err(db_err)?;
+        Ok(true)
     }
 
     /// `drive`'s roles (119.4); empty if it carries none.
@@ -1395,7 +1617,14 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn roles(&self, drive: &str) -> Result<keeper_files_api::roles::DriveRoles, FilesError> {
-        let conn = self.conn();
+        self.read_roles(&self.conn(), drive)
+    }
+
+    fn read_roles(
+        &self,
+        conn: &rusqlite::Connection,
+        drive: &str,
+    ) -> Result<keeper_files_api::roles::DriveRoles, FilesError> {
         let mut stmt = conn
             .prepare(
                 "SELECT role, folder FROM drive_roles \

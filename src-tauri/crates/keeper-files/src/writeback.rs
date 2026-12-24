@@ -461,16 +461,16 @@ pub(crate) fn join(prefix: &str, name: &str) -> String {
     }
 }
 
-fn parent_of(rel: &str) -> &str {
+pub(crate) fn parent_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-fn leaf_of(rel: &str) -> &str {
+pub(crate) fn leaf_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or(rel, |(_, leaf)| leaf)
 }
 
 /// Whether folded `rel` is folded `prefix` or below it.
-fn under(rel: &str, prefix: &str) -> bool {
+pub(crate) fn under(rel: &str, prefix: &str) -> bool {
     rel == prefix
         || rel
             .strip_prefix(prefix)
@@ -1496,7 +1496,7 @@ fn delete_op(entry: &Entry) -> WireOp {
 /// through the handle of the folder above it and never through a link; the
 /// first one that is not empty (or not reached) stops the climb, and `root`
 /// itself stays.
-fn prune(root: &DirHandle, folders: &[&str]) {
+pub(crate) fn prune(root: &DirHandle, folders: &[&str]) {
     for depth in (1..=folders.len()).rev() {
         let (Some(above), Some(name)) = (folders.get(..depth - 1), folders.get(depth - 1)) else {
             return;
@@ -1988,12 +1988,13 @@ impl Files {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut held = Vec::new();
         for row in self.local.drives()? {
-            let Some(folder) = row.folder.as_deref() else {
-                continue;
-            };
             if row.drive == DOMAIN_WIDE || only.is_some_and(|only| only != row.drive) {
                 continue;
             }
+            self.follow_places(&row.drive)?;
+            let Some(folder) = row.folder.as_deref() else {
+                continue;
+            };
             let Some(generation) = self.generation_of(&row.drive, folder)? else {
                 continue;
             };
@@ -2012,6 +2013,10 @@ impl Files {
             }
             let waiting = self.waiting_places()?;
             let mut folders = Folders::default();
+            // A folder first, with all that is in it; then what moved by itself.
+            if let Some(root) = &root {
+                self.follow_folders(&row.drive, folder, &generation, root, &mut folders)?;
+            }
             // What a walk of this folder would take, read once a delete needs it.
             let mut rules: Option<Rules<'_>> = None;
             for seen in self.local.seen_in(&row.drive)? {
@@ -2768,8 +2773,10 @@ impl Files {
         disk: &Disk,
     ) -> Result<HashSet<FolderId>, FilesError> {
         let mut records = self.local.folder_ids(drive, disk.dev)?;
+        let places = self.local.folder_places(drive)?;
         let mut live: HashMap<FolderId, String> = HashMap::new();
         let mut set = Vec::new();
+        let mut placed = Vec::new();
         for rel in &disk.dirs {
             let (Some(entry), Some(id)) = (tree.at(rel)?, disk.dir_id(rel)) else {
                 continue;
@@ -2781,6 +2788,9 @@ impl Files {
             if records.get(&entry.id) != Some(&id) {
                 records.insert(entry.id.clone(), id);
                 set.push((entry.id.clone(), id));
+            }
+            if places.get(&entry.id) != Some(rel) {
+                placed.push((entry.id.clone(), rel.clone()));
             }
         }
         let walked: HashSet<FolderId> = disk.dir_ids.values().copied().collect();
@@ -2806,6 +2816,7 @@ impl Files {
         }
         self.local
             .update_folder_ids(drive, disk.dev, &set, &forget)?;
+        self.local.set_folder_places(drive, &placed)?;
         Ok(deleted)
     }
 
