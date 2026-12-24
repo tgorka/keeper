@@ -26,7 +26,7 @@
 //! plain facts. It takes bytes and paths and returns values. It never opens a
 //! file, never spawns a task, and never learns that a profile id means
 //! anything to git — session IO lives in the `keeper` shell on `keeper-sync`'s
-//! watcher (AD-108). Frontmatter is [`crate::notes::frontmatter`]'s — one
+//! watcher (AD-108). Frontmatter is [`keeper_notes::frontmatter`]'s — one
 //! parser, one writer, byte-preserving (AD-109); a fork here would be a
 //! defect.
 //!

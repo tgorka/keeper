@@ -23,10 +23,10 @@ use crate::agents::log::reader::{read_session, SessionLog};
 use crate::agents::log::writer::AppendReceipt;
 use crate::agents::log::{ChunkName, ClaimAction, LineBody, LogLine, LOG_DIR};
 use crate::agents::session::{self, parse_session_agent_toml, SessionAgent};
-use crate::notes::frontmatter::Frontmatter;
 use crate::sessions::model::{ARTIFACTS_DIR, ATTACHMENTS_DIR, WORKSPACE_DIR};
 use crate::sessions::pool::{read_one, PoolFile};
 use crate::sessions::shape::KindTag;
+use keeper_notes::frontmatter::Frontmatter;
 
 /// The index's folder and file inside a zone.
 pub const INDEX_PATH: [&str; 2] = [".keeper", "agents.db"];

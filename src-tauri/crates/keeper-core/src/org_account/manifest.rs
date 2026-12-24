@@ -455,7 +455,7 @@ pub fn offers(
 
 fn parse_toml<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8 text".to_owned())?;
-    crate::toml_order::from_str(text)
+    keeper_notes::toml_order::from_str(text)
         .map_err(|error| format!("it cannot be read: {}", error.message()))
 }
 

@@ -19,10 +19,10 @@
 
 use std::collections::BTreeMap;
 
-use keeper_core::notes::search_index::{self, NoteDoc, SearchIndex};
 use keeper_core::providers::embed::{self, EmbedRequest};
 use keeper_core::providers::store::{insert_provider, list_providers};
 use keeper_core::providers::{http, parse_base_url, Endpoint, Provider, ProviderKind};
+use keeper_notes::search_index::{self, NoteDoc, SearchIndex};
 
 const NOTES: [(&str, &str, &str); 3] = [
     (

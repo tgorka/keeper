@@ -37,7 +37,7 @@ use keeper_core::bots::tools::{
     ToolLoop, ToolLoopEvent, ToolLoopOptions, ToolName, ToolOutcome,
 };
 use keeper_core::bots::{Endpoint, ProviderKind};
-use keeper_core::notes::okf::ActorKind;
+use keeper_notes::okf::ActorKind;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

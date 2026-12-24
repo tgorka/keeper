@@ -35,7 +35,7 @@ pub const TOOL: &str = "drive_write";
 pub const MAX_TEXT_BYTES: usize = 262_144;
 
 /// The most bytes a file may hold after the change: a file a person can still
-/// open in keeper's editor (`crate::text_file::TEXT_EDIT_MAX_BYTES`).
+/// open in keeper's editor (`keeper_notes::text_file::TEXT_EDIT_MAX_BYTES`).
 pub const MAX_FILE_BYTES: usize = 1_000_000;
 
 /// The most bytes `path` or `to` may hold. Each of its names is held to

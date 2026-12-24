@@ -20,7 +20,7 @@
  * to do more than insert text. It does not.
  *
  * **Why it normalises nothing.** What a tag MEANS is decided once, in Rust
- * (`keeper-core/src/notes/tags.rs`): case, whitespace, separators, emptiness.
+ * (`keeper-notes/src/tags.rs`): case, whitespace, separators, emptiness.
  * This field shows what the user typed and hands it onward verbatim. The one
  * text rule it does own is where the current tag STARTS inside a
  * comma-separated field — a caret rule, the direct analogue of the `OPEN_TAG`

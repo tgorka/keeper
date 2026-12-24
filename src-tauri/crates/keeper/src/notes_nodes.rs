@@ -22,12 +22,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use keeper_core::notes::frontmatter::Frontmatter;
-use keeper_core::notes::index::FIELD_LIST_SEPARATOR;
-use keeper_core::notes::live_editor::split_note;
-use keeper_core::notes::node_facts::{heading, title_after, FileFacts, Filed, MadeNote, NodeFacts};
-use keeper_core::notes::tags::{is_private, normalise_all};
-use keeper_core::notes::vm::NoteFieldsReq;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::index::FIELD_LIST_SEPARATOR;
+use keeper_notes::live_editor::split_note;
+use keeper_notes::node_facts::{heading, title_after, FileFacts, Filed, MadeNote, NodeFacts};
+use keeper_notes::tags::{is_private, normalise_all};
+use keeper_notes::vm::NoteFieldsReq;
 use keeper_paths::conflict::originals_of;
 use keeper_runtime_api::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -193,7 +193,7 @@ fn with<T>(vault_id: &str, on: impl FnOnce(&mut Known) -> T) -> T {
 
 /// The files a saved space is defined in stay their own editor's.
 fn moves(vault: &Vault, rel: &str) -> bool {
-    !rel.starts_with(&vault.spaces_prefix()) || keeper_core::notes::is_okf_reserved(rel)
+    !rel.starts_with(&vault.spaces_prefix()) || keeper_notes::is_okf_reserved(rel)
 }
 
 /// `sha256:<hex>`, as a drive names a content.

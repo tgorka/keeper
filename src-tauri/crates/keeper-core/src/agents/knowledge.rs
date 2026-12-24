@@ -20,8 +20,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
-use crate::notes::okf::{self, ActorKind, Verification};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::okf::{self, ActorKind, Verification};
 
 /// Where in a session harvested notes live, session-relative.
 pub const KNOWLEDGE_DIR: &str = "artifacts/knowledge";

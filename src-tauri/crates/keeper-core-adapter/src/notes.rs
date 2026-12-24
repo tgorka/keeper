@@ -11,8 +11,8 @@
 
 use std::sync::Arc;
 
-use keeper_core::notes::index::IndexSnapshot;
-use keeper_core::notes::search;
+use keeper_notes::index::IndexSnapshot;
+use keeper_notes::search;
 use keeper_notes_api::catalogue::OPERATIONS;
 use keeper_notes_api::{
     CreateAnswer, CreateInput, NoteHit, NothingInput, ReadAnswer, ReadInput, Revision,
@@ -104,7 +104,7 @@ pub struct ScanHit {
 /// The one content scan of a vault, shared by the notes view's search and
 /// `notes.search`: over the index's `entries` (id, path, title) in order,
 /// each note read once by `read` (a note that cannot be read is skipped),
-/// `keeper_core::notes::search::find` on its text, at most `limit` hits (and
+/// `keeper_notes::search::find` on its text, at most `limit` hits (and
 /// never more than [`MAX_SEARCH_HITS`]). An empty or blank `needle` finds
 /// nothing. `sink` takes each hit in order; it answers `false` to stop.
 pub fn scan<'a, E, R, S>(entries: E, mut read: R, needle: &str, limit: usize, mut sink: S)

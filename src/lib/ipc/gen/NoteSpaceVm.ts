@@ -23,13 +23,13 @@ query: string,
  * `modified desc` (FR-158, Story 44.4). Kept as the file's own text rather
  * than as a parsed enum, so a value keeper could not read survives a round
  * trip through the editor unrewritten — the same promise the query and the
- * icon make. [`crate::notes::sort::read`] is what turns it into an
+ * icon make. [`crate::sort::read`] is what turns it into an
  * ordering, and into the sentence in `warnings` when it cannot.
  */
 sort: string, 
 /**
  * The ordering the list is actually running, as the canonical
- * `<key> <dir>` — always an ordering [`crate::notes::sort`] knows, even
+ * `<key> <dir>` — always an ordering [`crate::sort`] knows, even
  * when `sort` above holds nothing, or holds `bananas`.
  *
  * It exists so the editor never parses `sort`. A dropdown that had to work
@@ -63,7 +63,7 @@ limit: number,
 icon: string | null, 
 /**
  * Which seeded default this space is, when it is one
- * ([`crate::notes::default_spaces`], Story 44.3). `None` for every space a
+ * ([`crate::default_spaces`], Story 44.3). `None` for every space a
  * person or an agent wrote.
  *
  * It is the identity, not the name: a default is editable like any other

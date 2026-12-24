@@ -39,13 +39,13 @@
  * # The duplicate rule, and where it also lives
  *
  * {@link embeddedAttachmentNames} is a mirror of
- * `keeper_core::notes::attach::embedded_attachment_names`. The mirror exists
+ * `keeper_notes::attach::embedded_attachment_names`. The mirror exists
  * because the open editor's buffer lives only in the webview — Rust cannot read
  * what has not been saved — while the note chooser has to answer the same
  * question about notes that are closed on disk, which only Rust can read.
  *
  * The two are pinned to each other by
- * `src-tauri/crates/keeper-core/src/notes/attach-vectors.json`, which both test
+ * `src-tauri/crates/keeper-notes/src/attach-vectors.json`, which both test
  * suites load. If they drift, the chooser offers a note that the panel then
  * refuses to write into — the same "two answers to one question" the two
  * inserters were. A mirror documented as a mirror drifts within a month; a

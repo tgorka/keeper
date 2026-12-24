@@ -24,7 +24,7 @@
 //!    re-encodes or rewrites anything, so the exported file is byte-identical
 //!    to the one in the vault and a person can diff the two. That is also why a
 //!    note's embeds are copied to the *same vault-relative paths* rather than
-//!    having their links rewritten — see `keeper_core::notes::export` for the
+//!    having their links rewritten — see `keeper_notes::export` for the
 //!    argument.
 //! 2. **keeper never writes over something it did not create.** The destination
 //!    is somebody's Desktop, not a folder keeper manages. A name already taken
@@ -307,7 +307,7 @@ pub fn export_entry(
 
 /// Copy a note and the files it embeds into a new folder in the destination.
 ///
-/// `carried` is `keeper_core::notes::export::plan`'s answer: vault-relative
+/// `carried` is `keeper_notes::export::plan`'s answer: vault-relative
 /// paths, in document order, already deduplicated. It arrives as plain strings
 /// because this crate is deliberately `keeper-core`-free (AD-40) — which files
 /// a note needs is a notes rule, and copying them is this crate's.

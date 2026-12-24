@@ -36,7 +36,7 @@ import {
  */
 const FIXTURE = resolve(
   import.meta.dirname,
-  "../../../src-tauri/crates/keeper-core/src/notes/attach-vectors.json",
+  "../../../src-tauri/crates/keeper-notes/src/attach-vectors.json",
 );
 
 interface AttachVectors {
@@ -49,7 +49,7 @@ const shared = JSON.parse(readFileSync(FIXTURE, "utf8")) as AttachVectors;
 describe("embeddedAttachmentNames, against keeper-core's own vectors", () => {
   /**
    * The whole point of the mirror. If this fails, either this module or
-   * `keeper-core/src/notes/attach.rs` has changed and the other has not — and
+   * `keeper-notes/src/attach.rs` has changed and the other has not — and
    * the Files-pane chooser is about to offer a note the attachments panel will
    * refuse to write into.
    */

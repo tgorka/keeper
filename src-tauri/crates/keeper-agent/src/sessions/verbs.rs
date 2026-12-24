@@ -291,7 +291,7 @@ fn create_with(
     );
     let body = match (pattern_record, flat) {
         (Some((_, text)), _) => {
-            let (_, body_at) = keeper_core::notes::frontmatter::Frontmatter::parse(text);
+            let (_, body_at) = keeper_notes::frontmatter::Frontmatter::parse(text);
             plan::skeleton_from(&text[body_at..], &title, &date)
         }
         // No record to inherit: the default template's own record body, reached
@@ -383,7 +383,7 @@ fn create_with(
     // second rule: it is what stops a template's `.png` being read into memory
     // at all. A file keeper cannot read as UTF-8 is simply not offered, and
     // copies byte for byte as it always did.
-    let ctx = keeper_core::notes::templates::TemplateCtx {
+    let ctx = keeper_notes::templates::TemplateCtx {
         title: title.clone(),
         id: id.clone(),
         now_local,

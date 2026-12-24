@@ -4,7 +4,7 @@
  * One space definition in a zone's `_spaces/`, projected for the rail and the
  * editor (FR-261, AD-121).
  *
- * Deliberately field-for-field [`crate::notes::vm::NoteSpaceVm`] minus the two
+ * Deliberately field-for-field [`keeper_notes::vm::NoteSpaceVm`] minus the two
  * things a session space does not have — a template (a session's files are made
  * by the file verbs, not by a space) and a limit (a session holds tens of files,
  * not thousands, so a cap would only ever hide one). Same names, same meanings,
@@ -65,7 +65,7 @@ folded: boolean | null,
  * How many rows this space's section RENDERS, or `None` for all of them
  * (Story 51.3, FR-290).
  *
- * Not a selection cap. [`crate::notes::vm::NoteSpaceVm`]'s `limit` narrows
+ * Not a selection cap. [`keeper_notes::vm::NoteSpaceVm`]'s `limit` narrows
  * what the query asks the index for; this narrows what one card draws, and
  * the header keeps counting the whole selection so a capped section can say
  * how much it is not showing. Capping the selection instead would make that

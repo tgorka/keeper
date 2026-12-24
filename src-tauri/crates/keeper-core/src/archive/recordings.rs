@@ -40,11 +40,11 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 
 use crate::error::ArchiveError;
-use crate::notes::tags;
 use crate::recording::{
     outside, SegmentEntry, SessionManifest, RECOVERY_MAX_DEPTH, RECOVERY_MAX_VISITS,
 };
 use crate::vm::RecordingDurabilityState;
+use keeper_notes::tags;
 
 /// One recording session, in the shape the `recordings` table stores it.
 ///
@@ -759,7 +759,7 @@ impl RecordingRow {
     ///
     /// **This is where a recording's tags enter the one vocabulary** (Story
     /// 42.5, FR-143). `tags_json` is written through
-    /// [`crate::notes::tags::normalise_all`], so `Client/Acme ` on a recording
+    /// [`keeper_notes::tags::normalise_all`], so `Client/Acme ` on a recording
     /// and `client/acme` on a note are the same tag everywhere downstream: the
     /// `tag:` predicate, the search text, the browser's chips and the tag tree
     /// all read this column and none of them normalises again. The manifest is

@@ -6,7 +6,7 @@
  * Externally tagged as `{"kind": "...", ...}` rather than serde's default
  * external tagging, so a TypeScript consumer narrows on `target.kind` — the
  * idiom every other tagged VM in this codebase already uses
- * ([`crate::notes::vm::NoteBodyBatch`], [`crate::notes::vm::NoteListOp`]) and
+ * ([`keeper_notes::vm::NoteBodyBatch`], [`keeper_notes::vm::NoteListOp`]) and
  * the one a `switch` statement can be exhaustive over.
  */
 export type PanelTargetVm = { "kind": "note", 

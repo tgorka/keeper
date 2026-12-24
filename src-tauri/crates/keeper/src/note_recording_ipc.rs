@@ -12,17 +12,17 @@
 //! without a note. Tags a crash left behind are swept whenever nothing
 //! records here.
 //!
-//! The texts are `keeper_core::notes::note_recording`'s; this module reads
+//! The texts are `keeper_notes::note_recording`'s; this module reads
 //! and writes them, and holds which note the one live session belongs to.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use keeper_core::notes::media_block::{self, Source};
-use keeper_core::notes::note_recording;
-use keeper_core::notes::NotesError;
 use keeper_core::recording::{LinkedNote, SessionManifest};
 use keeper_core::vm::IpcError;
+use keeper_notes::media_block::{self, Source};
+use keeper_notes::note_recording;
+use keeper_notes::NotesError;
 use serde::Serialize;
 
 use crate::notes_vault::{self, Vault};

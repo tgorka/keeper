@@ -1,8 +1,8 @@
 //! Measure the actual structured MCP envelope, including its escaped text copy.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use keeper_core::notes::{chunk, derivation::V1, evidence::assemble};
 use keeper_files_api::evidence::{Omission, Relation, Request};
+use keeper_notes::{chunk, derivation::V1, evidence::assemble};
 use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

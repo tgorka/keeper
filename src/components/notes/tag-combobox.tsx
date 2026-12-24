@@ -35,7 +35,7 @@
  * empty list with no explanation — so it passes `allowCreate={false}` and the
  * control says there is no such tag. A surface that WRITES a tag passes
  * `allowCreate`, and the typed text goes out verbatim: what a tag means is
- * settled in `keeper-core/src/notes/tags.rs`, at the boundary, and a control
+ * settled in `keeper-notes/src/tags.rs`, at the boundary, and a control
  * that folded case here would be the second place that decides.
  *
  * **Focus never leaves the field.** Arrowing moves `aria-activedescendant`

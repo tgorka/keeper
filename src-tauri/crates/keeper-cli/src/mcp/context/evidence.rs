@@ -138,7 +138,7 @@ fn accepts(surface: &Surface, input: &EvidenceInput, p: &Packet) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
-        || keeper_core::notes::derivation::dimensions(&p.profile).is_err()
+        || keeper_notes::derivation::dimensions(&p.profile).is_err()
         || p.complete != p.omissions.is_empty()
         || p.omissions
             .iter()

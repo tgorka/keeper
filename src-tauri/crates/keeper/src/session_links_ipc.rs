@@ -10,9 +10,9 @@
 //! escapes) is left alone, and a new key goes in last, where every value above it
 //! has ended.
 
-use keeper_core::notes::frontmatter::Frontmatter;
 use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_matrix::account::addresses;
+use keeper_notes::frontmatter::Frontmatter;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 

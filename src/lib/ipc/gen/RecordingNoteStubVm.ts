@@ -3,7 +3,7 @@
 /**
  * The note stub the stop surface presents (Story 42.4, FR-142).
  *
- * Composed by [`crate::notes::recording_note::compose`] at finalize and written
+ * Composed by [`keeper_notes::recording_note::compose`] at finalize and written
  * to disk by the shell, so by the time this VM exists there is a real file at
  * [`Self::path`]. `None` on the summary side means only "no stub file for this
  * session" — never written, or already dismissed — and the surface renders
