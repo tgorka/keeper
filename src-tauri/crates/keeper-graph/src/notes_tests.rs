@@ -409,3 +409,54 @@ async fn an_archived_node_is_none() {
     w.replica.mutate(vec![rest]).expect("off the map");
     assert!(!w.asked(json!({})).await.placed);
 }
+
+/// D-101: `graph.notes` prefers a valid `keeper:created_at` over
+/// `okf:extra.created`, and falls back to `okf:extra.created` when
+/// `keeper:created_at` is absent, non-string, or malformed.
+#[tokio::test(flavor = "current_thread")]
+async fn keeper_created_at_takes_precedence_over_extra_created() {
+    let w = drive();
+    let set_props = |props: Value| {
+        let mut row = w.row("kg_nodes", "id", &id(PLAN))[0].clone();
+        row["properties"] = props.to_string().into();
+        w.replica
+            .mutate(vec![upsert("kg_nodes", row)])
+            .expect("node properties updated");
+    };
+    let locator = json!({
+        "kind": "internal",
+        "management": "managed",
+        "locator": format!("files:{DB}/{}", id(E + PLAN)),
+        "selector": null,
+        "version": null,
+        "format": "text/markdown"
+    });
+    set_props(json!({
+        "$locator": locator,
+        "okf:extra": {"created": "2025-01-01T00:00:00Z"},
+        "keeper:created_at": "2026-06-15T12:30:00Z"
+    }));
+    let node = w.note("plan.md").await.node.expect("its node");
+    assert_eq!(node.created.as_deref(), Some("2026-06-15T12:30:00Z"));
+
+    for bad in [json!(42), json!("not-a-date"), json!("")] {
+        set_props(json!({
+            "$locator": locator,
+            "okf:extra": {"created": "2025-01-01T00:00:00Z"},
+            "keeper:created_at": bad
+        }));
+        let fallback = w.note("plan.md").await.node.expect("its node");
+        assert_eq!(
+            fallback.created.as_deref(),
+            Some("2025-01-01T00:00:00Z"),
+            "fallback for {bad}"
+        );
+    }
+
+    set_props(json!({
+        "$locator": locator,
+        "okf:extra": {"created": "2025-01-01T00:00:00Z"}
+    }));
+    let absent = w.note("plan.md").await.node.expect("its node");
+    assert_eq!(absent.created.as_deref(), Some("2025-01-01T00:00:00Z"));
+}
