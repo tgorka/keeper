@@ -1628,7 +1628,7 @@ pub struct SessionMetaInput<'a> {
     /// The program/session note, as typed.
     pub note: Option<&'a str>,
     /// The tag field as ONE comma-separated line, exactly as typed (Story
-    /// 42.5). Not a list: [`crate::notes::tags::split_list`] is the single
+    /// 42.5). Not a list: [`keeper_notes::tags::split_list`] is the single
     /// tokenisation, and a caller that split it first would be a second one.
     pub tags: Option<&'a str>,
     /// The repeatable custom rows, as typed.
@@ -1660,7 +1660,7 @@ impl SessionMeta {
     ///
     /// The rules, all of which used to live inline in `recording_start`:
     /// free text is trimmed and blank means absent ([`clean_field`]); the tag
-    /// line is tokenised once by [`crate::notes::tags::split_list`], which keeps
+    /// line is tokenised once by [`keeper_notes::tags::split_list`], which keeps
     /// the tokens verbatim so the manifest still says what the user typed; a
     /// custom row needs a NAME (a blank value is legal — "Ticket:" with nothing
     /// after it is a row the user is still filling in, a nameless row is one
@@ -1668,7 +1668,7 @@ impl SessionMeta {
     pub fn from_input(session_id: Option<String>, input: &SessionMetaInput<'_>) -> Self {
         let tags = input
             .tags
-            .map(crate::notes::tags::split_list)
+            .map(keeper_notes::tags::split_list)
             .filter(|list| !list.is_empty());
         let custom: Vec<SessionMetaField> = input
             .custom
@@ -1693,7 +1693,7 @@ impl SessionMeta {
     /// The tag list rendered back into the ONE comma-separated line the form
     /// field holds (Story 45.19).
     ///
-    /// The inverse of the [`crate::notes::tags::split_list`] this block was
+    /// The inverse of the [`keeper_notes::tags::split_list`] this block was
     /// built with, and it lives here for the same reason that split does: the
     /// separator is one decision, and a frontend that joined with `","` while
     /// Rust split on `", "` would grow a leading space on every tag each time

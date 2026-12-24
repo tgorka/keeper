@@ -27,7 +27,7 @@
 use crate::agents::id::{OwnedUserId, UserId};
 
 use crate::chat::commands::{RoomKind, SHRUG};
-use crate::notes::index::IndexSnapshot;
+use keeper_notes::index::IndexSnapshot;
 
 /// The longest query after the slash worth asking about, in bytes: past it
 /// the token is a word, not a search.

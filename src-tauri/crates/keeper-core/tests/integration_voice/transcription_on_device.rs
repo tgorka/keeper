@@ -155,6 +155,12 @@ fn transcription_sources_carry_no_network_path() {
         "keeper-core transcription",
         |d, o| collect_ext(d, "rs", o),
     );
+    core.extend(scanned(
+        &manifest.join("../keeper-notes/src/transcription"),
+        3,
+        "keeper-notes transcription",
+        |d, o| collect_ext(d, "rs", o),
+    ));
     let arrivals = manifest.join("../keeper-hq-client/src/arrivals.rs");
     assert!(
         arrivals.is_file(),

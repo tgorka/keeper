@@ -7,8 +7,7 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
-use ts_rs::TS;
+pub use keeper_notes::transcription::{AsrToken, TranscriptionLanguage};
 
 use super::models::ModelSet;
 
@@ -68,15 +67,6 @@ impl TrackSelect {
     }
 }
 
-/// One SentencePiece piece with its timing; '▁' marks a word start.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AsrToken {
-    pub text: String,
-    pub start: f64,
-    pub end: f64,
-    pub confidence: f32,
-}
-
 /// The recognizer's answer for one buffer, times relative to its start.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AsrOutput {
@@ -105,41 +95,6 @@ pub struct DiarSpeaker {
 pub struct DiarOutput {
     pub segments: Vec<DiarSegment>,
     pub speakers: Vec<DiarSpeaker>,
-}
-
-/// The language transcription expects (`transcription.language`). Passed to
-/// Parakeet as its token-language filter; `Auto` filters nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub enum TranscriptionLanguage {
-    #[default]
-    #[serde(rename = "auto")]
-    Auto,
-    #[serde(rename = "en")]
-    English,
-    #[serde(rename = "pl")]
-    Polish,
-}
-
-impl TranscriptionLanguage {
-    /// The wire and settings spelling.
-    pub fn as_wire(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::English => "en",
-            Self::Polish => "pl",
-        }
-    }
-
-    /// Parse the wire spelling; anything else is `None`.
-    pub fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "en" => Some(Self::English),
-            "pl" => Some(Self::Polish),
-            _ => None,
-        }
-    }
 }
 
 /// Why this machine cannot transcribe. Each variant carries its own sentence

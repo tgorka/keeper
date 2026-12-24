@@ -33,7 +33,7 @@ use ts_rs::TS;
 use crate::approvals::{self, Decisions, ShownApprovalVm};
 use crate::sessions::{authored, now_ms, object, person_message};
 use crate::timeline::session_row;
-use keeper_core::notes::outline::heading_in;
+use keeper_notes::outline::heading_in;
 use keeper_ports::Source;
 use keeper_ports::{ReplicaError, RowOp};
 

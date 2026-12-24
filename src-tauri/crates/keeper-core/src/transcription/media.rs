@@ -19,12 +19,12 @@ use super::vm::{
 };
 use crate::archive::recordings_fts::kind_for_file_name;
 use crate::file_asset::is_servable_path;
-use crate::notes::media_block::{self, Block, BlockRefusal, ClipSource, Source, MAX_SRC_BYTES};
 use crate::recording::{
     lfs_pointer_media_size, SessionManifest, AUDIO_SEGMENT_STEM_PREFIX, CAMERA_SEGMENT_STEM_PREFIX,
     PARTIAL_SEGMENT_SUFFIX, SEGMENT_STEM_PREFIX,
 };
 use crate::vm::RecordingNoteTargetKind;
+use keeper_notes::media_block::{self, Block, BlockRefusal, ClipSource, Source, MAX_SRC_BYTES};
 
 /// Where an indexed recording is now: its folder, and that folder relative
 /// to the recordings destination root — what `recording_note_targets`

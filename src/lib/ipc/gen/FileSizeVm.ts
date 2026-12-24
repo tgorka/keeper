@@ -5,7 +5,7 @@
  *
  * **Both halves, and the label is not derivable from the bytes by the
  * caller.** `bytes` is the exact count, for a tooltip, a sort, or a threshold
- * a viewer applies. `label` is [`crate::size::format_file_size`]'s answer,
+ * a viewer applies. `label` is [`keeper_notes::size::format_file_size`]'s answer,
  * computed here so that the Files pane, 45.2's unknown viewer, 45.3's delete
  * confirmation and any later surface all show the same string for the same
  * file. A frontend handed only `bytes` would divide by something, and the six
@@ -23,7 +23,7 @@ export type FileSizeVm = {
  */
 bytes: number, 
 /**
- * The rendered size, decimal, from [`crate::size::format_file_size`]. The
+ * The rendered size, decimal, from [`keeper_notes::size::format_file_size`]. The
  * only string any surface shows for this file's size.
  */
 label: string, };

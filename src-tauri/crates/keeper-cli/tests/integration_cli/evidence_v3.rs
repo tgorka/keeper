@@ -1,7 +1,7 @@
 //! Frozen synthetic discovery judgments. No human review or device qualification.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use keeper_core::notes::{
+use keeper_notes::{
     chunk,
     derivation::{Index, V1, V2},
     evidence::encode,

@@ -28,7 +28,7 @@ text: string | null,
  * The size of the file on disk, in bytes.
  *
  * `number` on the wire rather than ts-rs's default `bigint` for `u64`, the
- * same reading [`crate::vm::CopyEntryVm::bytes`] takes: Tauri delivers JSON,
+ * same reading `keeper_core::vm::CopyEntryVm::bytes` takes: Tauri delivers JSON,
  * a JSON number loses precision above 2^53, and 2^53 bytes is nine
  * petabytes. A `bigint` here would make every arithmetic comparison in the
  * frontend a type error for a limit no file will reach.

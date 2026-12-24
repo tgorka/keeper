@@ -1,7 +1,7 @@
 //! The notes driven adapter (AD-56, AD-57, AD-62) — every effect the notes
 //! domain refuses to own.
 //!
-//! `keeper_core::notes` is pure: it takes bytes and returns values (AD-55). This
+//! `keeper_notes` is pure: it takes bytes and returns values (AD-55). This
 //! module is where the platform lives, and it is to notes what `recorder.rs` is
 //! to recording (AD-33). It owns:
 //!
@@ -48,21 +48,21 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use keeper_core::notes::frontmatter::{FieldValue, Frontmatter};
-use keeper_core::notes::index::{
+use keeper_core::platform::Platform;
+use keeper_folder::exclude::ExcludeSet;
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::index::{
     link_key, IndexBuilder, IndexCache, IndexEntry, IndexSnapshot, NoteDelta, RecordingTagDelta,
     INDEX_SCHEMA,
 };
-use keeper_core::notes::node_facts::{FileFacts, Filed};
-use keeper_core::notes::order;
-use keeper_core::notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
-use keeper_core::notes::vm::NoteSearchStateVm;
-use keeper_core::notes::vm::{
+use keeper_notes::node_facts::{FileFacts, Filed};
+use keeper_notes::order;
+use keeper_notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
+use keeper_notes::vm::NoteSearchStateVm;
+use keeper_notes::vm::{
     NoteAttachmentVm, NoteDiffVm, NoteHunkVm, NoteIndexProgressVm, NoteRevisionVm, NoteVaultVm,
 };
-use keeper_core::notes::{links, naming, recording_note, tags, templates, NotesError};
-use keeper_core::platform::Platform;
-use keeper_folder::exclude::ExcludeSet;
+use keeper_notes::{links, naming, recording_note, tags, templates, NotesError};
 use keeper_settings::left_out::{NoteRules, SearchLeaves};
 use keeper_settings_api::search::{Reach, SearchDoc};
 use tauri::{AppHandle, Manager};
@@ -845,7 +845,7 @@ async fn reconcile(
                             match fm.get("keeper") {
                                 Some(FieldValue::Map(pairs)) => pairs.iter().any(|(key, value)| {
                                     key == "expires"
-                                        && keeper_core::notes::lifetime::read_expires(
+                                        && keeper_notes::lifetime::read_expires(
                                             &value.index_string(),
                                         )
                                         .ok()
@@ -2205,7 +2205,7 @@ fn parse_filed(
 
 /// What is kept of a file that holds `text`.
 pub(crate) fn filed(text: &str) -> Filed {
-    let (block, body) = keeper_core::notes::live_editor::split_note(text);
+    let (block, body) = keeper_notes::live_editor::split_note(text);
     Filed {
         content: crate::notes_nodes::content_of(text.as_bytes()),
         inline_tags: tags::inline_tags(body),
@@ -2261,17 +2261,17 @@ fn parse_note(
     // in, a generated listing under `spaces/` becomes a space that selects
     // nothing and says its query cannot be read — which is what the vault that
     // prompted this was showing. That is not a broken space; it is not a space.
-    if rel.starts_with(spaces_prefix) && !keeper_core::notes::is_okf_reserved(rel) {
+    if rel.starts_with(spaces_prefix) && !keeper_notes::is_okf_reserved(rel) {
         flags.push("space".to_owned());
         if let Some(FieldValue::Map(pairs)) = fm.get("keeper") {
             if pairs.iter().any(|(key, value)| {
-                key == "ttl_hours" && keeper_core::notes::lifetime::read_ttl_hours(value).is_ok()
+                key == "ttl_hours" && keeper_notes::lifetime::read_ttl_hours(value).is_ok()
             }) {
                 flags.push("temporary".to_owned());
             }
         }
     }
-    if keeper_core::notes::is_okf_reserved(rel) {
+    if keeper_notes::is_okf_reserved(rel) {
         flags.push("generated".to_owned());
     }
     if rel.starts_with("journal/") {
@@ -2328,11 +2328,11 @@ fn parse_note(
         flags.push("private".to_owned());
     }
     let title = note_title(&fm, body, rel);
-    let preview = keeper_core::notes::snippet::prose_after_title(
+    let preview = keeper_notes::snippet::prose_after_title(
         body,
         &title,
         SNIPPET_CHARS,
-        keeper_core::notes::media_block::OwnRecording::of(&fm),
+        keeper_notes::media_block::OwnRecording::of(&fm),
     );
 
     IndexEntry {
@@ -2360,7 +2360,7 @@ fn parse_note(
         // consumers naming the key in one place, they cannot drift apart again,
         // and a new predicate spelling is understood everywhere the moment
         // `link_predicate_map` understands it.
-        link_predicates: keeper_core::notes::index::link_predicate_map(&parsed),
+        link_predicates: keeper_notes::index::link_predicate_map(&parsed),
         flags,
         snippet: preview,
         // Read once, here, so the list's comparator never re-parses a string
@@ -3567,7 +3567,7 @@ mod tests {
 
     #[tokio::test]
     async fn cross_drive_creation_names_the_source_space_without_inheriting_it() {
-        use keeper_core::notes::vm::NoteCreateReq;
+        use keeper_notes::vm::NoteCreateReq;
         let mut source = test_vault("outside-space-source");
         source.id = crate::ids::new_ulid();
         source.name = "Work".into();
@@ -3664,8 +3664,8 @@ mod tests {
             return;
         }
         assert_eq!(chrono::Local::now().offset().local_minus_utc(), -8 * 3600);
-        use keeper_core::notes::index::NoteTagTerm;
-        use keeper_core::notes::vm::{NoteSpaceParkReq, NoteSpaceReq};
+        use keeper_notes::index::NoteTagTerm;
+        use keeper_notes::vm::{NoteSpaceParkReq, NoteSpaceReq};
         let mut vault = test_vault("space-publication");
         vault.id = crate::ids::new_ulid();
         let (work, mut requests) = mpsc::unbounded_channel();
@@ -3778,7 +3778,7 @@ mod tests {
                 .iter()
                 .find(|row| &row.id == id)
                 .expect("visible saved row");
-            let query = keeper_core::notes::query::parse(&row.query).expect("stored query");
+            let query = keeper_notes::query::parse(&row.query).expect("stored query");
             let mut note = parse_note(
                 "note.md",
                 &stat(0, 0, 0),
@@ -3786,14 +3786,14 @@ mod tests {
                 0,
                 "spaces/",
             );
-            assert!(!keeper_core::notes::query::eval(
+            assert!(!keeper_notes::query::eval(
                 &query,
                 &note,
                 &mut String::new,
                 0
             ));
             note.tags.push("two".into());
-            assert!(keeper_core::notes::query::eval(
+            assert!(keeper_notes::query::eval(
                 &query,
                 &note,
                 &mut String::new,
@@ -3813,8 +3813,8 @@ mod tests {
         let source = read_note(&vault, &parked_entry.path).expect("parked file");
         let old_expiry = parked.expires_ms.expect("expiry") - 60_000;
         let source = source.replace(
-            &keeper_core::notes::lifetime::expiry_stamp(parked.expires_ms.expect("expiry")),
-            &keeper_core::notes::lifetime::expiry_stamp(old_expiry),
+            &keeper_notes::lifetime::expiry_stamp(parked.expires_ms.expect("expiry")),
+            &keeper_notes::lifetime::expiry_stamp(old_expiry),
         );
         std::fs::write(vault.root.join(&parked_entry.path), source).expect("age parked clock");
         let before = writes.load(std::sync::atomic::Ordering::SeqCst);
@@ -3854,8 +3854,8 @@ mod tests {
         );
         let source = read_note(&vault, &parked_entry.path).expect("refreshed file");
         let source = source.replace(
-            &keeper_core::notes::lifetime::expiry_stamp(refreshed.expires_ms.expect("expiry")),
-            &keeper_core::notes::lifetime::expiry_stamp(now_ms() - 10_000),
+            &keeper_notes::lifetime::expiry_stamp(refreshed.expires_ms.expect("expiry")),
+            &keeper_notes::lifetime::expiry_stamp(now_ms() - 10_000),
         );
         std::fs::write(vault.root.join(&parked_entry.path), source).expect("expire for touch");
         let touched = crate::notes_ipc::notes_space_touch(vault.id.clone(), parked.id.clone())
@@ -3867,8 +3867,8 @@ mod tests {
         );
         let source = read_note(&vault, &parked_entry.path).expect("touched file");
         let source = source.replace(
-            &keeper_core::notes::lifetime::expiry_stamp(touched.expires_ms.expect("expiry")),
-            &keeper_core::notes::lifetime::expiry_stamp(now_ms() + 20 * 3_600_000),
+            &keeper_notes::lifetime::expiry_stamp(touched.expires_ms.expect("expiry")),
+            &keeper_notes::lifetime::expiry_stamp(now_ms() + 20 * 3_600_000),
         );
         std::fs::write(vault.root.join(&parked_entry.path), source).expect("caption boundary");
         let rows = crate::notes_ipc::notes_spaces(vault.id.clone(), Vec::new())
@@ -3890,7 +3890,7 @@ mod tests {
                 .expect("pinned note");
             publish_saved_space(&vault.id, vec!["spaces/pinned.md".into()]).await;
             let pinned = read_space_entry(&vault, "spaces/pinned.md").expect("pinned entry");
-            let mut req = keeper_core::notes::vm::NoteQueryReq {
+            let mut req = keeper_notes::vm::NoteQueryReq {
                 vault_ids: vec![vault.id.clone(), "missing-vault".into()],
                 hide_service_files: false,
                 space_terms: true,
@@ -3918,7 +3918,7 @@ mod tests {
             let space = crate::notes_ipc::notes_space_save(vault.id.clone(), space)
                 .await
                 .expect("sort space");
-            req.spaces = vec![keeper_core::notes::vm::NoteSpaceRefReq {
+            req.spaces = vec![keeper_notes::vm::NoteSpaceRefReq {
                 vault_id: vault.id.clone(),
                 space_id: space.id,
             }];
@@ -3950,7 +3950,7 @@ mod tests {
     #[cfg(desktop)]
     #[tokio::test]
     async fn a_scope_of_two_spaces_searches_each_drive_through_its_own() {
-        use keeper_core::notes::vm::{NoteQueryReq, NoteSpaceRefReq};
+        use keeper_notes::vm::{NoteQueryReq, NoteSpaceRefReq};
         let mut a = test_vault("two-spaces-a");
         a.id = crate::ids::new_ulid();
         let mut b = test_vault("two-spaces-b");
@@ -4145,7 +4145,7 @@ mod tests {
             link_predicates: Default::default(),
             flags: Vec::new(),
             snippet: String::new(),
-            order: keeper_core::notes::order::NoteOrder::default(),
+            order: keeper_notes::order::NoteOrder::default(),
         }
     }
 
@@ -4363,7 +4363,7 @@ mod tests {
         let at = |target: &str| {
             entry
                 .link_predicates
-                .get(&keeper_core::notes::index::link_key(target))
+                .get(&keeper_notes::index::link_key(target))
                 .cloned()
                 .unwrap_or_default()
         };
@@ -4388,7 +4388,7 @@ mod tests {
         assert!(
             !entry
                 .link_predicates
-                .contains_key(&keeper_core::notes::index::link_key("E.md")),
+                .contains_key(&keeper_notes::index::link_key("E.md")),
             "a link with nothing on it must not appear in the map at all"
         );
         // The colon is stripped rather than carried, so the empty prefix, the
@@ -4878,7 +4878,7 @@ mod tests {
     /// whose query admits it, nothing is withheld.
     #[tokio::test]
     async fn a_space_definition_is_a_service_file_of_the_plain_list_only() {
-        use keeper_core::notes::vm::{NoteQueryReq, NoteSpaceRefReq};
+        use keeper_notes::vm::{NoteQueryReq, NoteSpaceRefReq};
         let mut vault = test_vault("space-service-file");
         vault.id = crate::ids::new_ulid();
         let platform = ScratchPlatform {

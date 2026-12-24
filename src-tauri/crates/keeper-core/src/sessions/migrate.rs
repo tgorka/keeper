@@ -51,12 +51,12 @@
 //! `workspace/`: those are the two subtrees that are not markdown, and the flat
 //! contract keeps both (AD-119).
 
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
-use crate::notes::naming::slug;
 use crate::sessions::model::{log_entries, README};
 use crate::sessions::plan::{Plan, PlanStep};
 use crate::sessions::refs;
 use crate::sessions::shape::{kind_dir, shape, KindTag, Shape, ABOUT, AGENTS, KINDS};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::naming::slug;
 
 /// One markdown file the migration carries into the pool, as the shell read it.
 ///
@@ -177,7 +177,7 @@ pub fn compile_migrate(input: &MigrateInput) -> Option<Plan> {
     //    nothing to guard and nothing to lose, and `GuardedWrite` cannot express
     //    that — the executor reads the target first — so that one case is an
     //    ordinary write.
-    let title = crate::notes::naming::title_from_body(body);
+    let title = keeper_notes::naming::title_from_body(body);
     let record_id = match fm.as_string("id") {
         Some(existing) if !existing.trim().is_empty() => existing.to_owned(),
         _ => next_id().to_owned(),
@@ -676,7 +676,7 @@ fn clock(index: usize) -> String {
 /// A name not already in `taken`, appending `-2`, `-3`, … until it is free, and
 /// recording the answer.
 ///
-/// Case-insensitive for the reason [`crate::notes::naming::note_filename`] is:
+/// Case-insensitive for the reason [`keeper_notes::naming::note_filename`] is:
 /// APFS and NTFS fold case, so two files differing only in case are one file on
 /// the machine the operator is looking at, and finding that out during a sync
 /// push is far worse than finding it out here.

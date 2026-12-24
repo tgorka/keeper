@@ -9,13 +9,13 @@
 
 use std::path::Path;
 
-use keeper_core::notes::frontmatter::Frontmatter;
 use keeper_core::sessions::model::{lineage, README};
 use keeper_core::sessions::pool::{self, Pool, PoolFile};
 use keeper_core::sessions::shape::Shape;
 use keeper_core::sessions::vm::{
     SessionDetailVm, SessionLogEntryVm, SessionPropertyVm, SessionRowVm, SessionTaskVm,
 };
+use keeper_notes::frontmatter::Frontmatter;
 
 use super::scan::{read_ref_sources, section_snippet, RefSource, DETAIL_SCAN_BUDGET};
 

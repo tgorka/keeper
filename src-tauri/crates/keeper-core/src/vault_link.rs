@@ -30,7 +30,7 @@
 //! So the rule is authored here, mirrored in `src/lib/vault-link/rule.ts`, and
 //! the two are pinned to each other by `vault-link-vectors.json`, which both
 //! test suites load. That is the same treatment `keeper_core::size`,
-//! `keeper_core::file_asset` and `keeper_core::notes::attach` already have, and
+//! `keeper_core::file_asset` and `keeper_notes::attach` already have, and
 //! for the same reason: a rule that must run in both languages is drift waiting
 //! to happen unless one table fails the commit that introduces it.
 //!
@@ -48,7 +48,7 @@
 //! as a refusal with a name rather than as a path that already collapsed.
 
 /// One vault as this rule needs to see it — a projection of
-/// [`crate::notes::vm::NoteVaultVm`], borrowed so resolving one file against
+/// [`keeper_notes::vm::NoteVaultVm`], borrowed so resolving one file against
 /// twenty vaults allocates nothing.
 ///
 /// Deliberately **not** `NoteVaultVm` itself. That VM carries `root`, an

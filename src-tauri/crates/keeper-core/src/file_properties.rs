@@ -9,7 +9,7 @@
 //! in `sync_ipc.rs` would be a splice nobody could exercise until macOS, over
 //! the one class of bug that is invisible until somebody's `README.md` comes
 //! back with its body shifted. So the arithmetic is here, pure over `&str`, and
-//! the command is a call site. [`crate::text_file`] is here for the same
+//! the command is a call site. [`keeper_notes::text_file`] is here for the same
 //! reason.
 //!
 //! # Why it is not in `notes`
@@ -18,7 +18,7 @@
 //! thing that files a file into a space (`sessions::pool`), so a session's
 //! `README.md` needs properties without ever being a note — it has no note id,
 //! no subscription and no vault. What it shares with a note is the *bytes*, and
-//! those come from [`crate::notes::frontmatter`], which stays the one
+//! those come from [`keeper_notes::frontmatter`], which stays the one
 //! frontmatter parser and the one frontmatter writer. Nothing here re-implements
 //! it: [`block_of`] and [`replace_block`] are two calls to
 //! [`Frontmatter::parse`] and a splice around what it says.
@@ -54,8 +54,8 @@
 //! change to the block through. Comparing the bytes that are about to be
 //! replaced is both cheaper and exact.
 
-use crate::notes::bom_len;
-use crate::notes::frontmatter::Frontmatter;
+use keeper_notes::bom_len;
+use keeper_notes::frontmatter::Frontmatter;
 
 /// Why a properties write did not land.
 ///

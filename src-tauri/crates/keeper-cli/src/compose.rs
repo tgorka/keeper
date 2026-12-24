@@ -230,7 +230,7 @@ pub fn serve(
 ) -> Result<WireDispatcher, StartError> {
     let files = files_module(&config.state, files);
     let files = if node_context {
-        files.with_node_context(keeper_core::notes::evidence::assemble)
+        files.with_node_context(keeper_notes::evidence::assemble)
     } else {
         files
     };

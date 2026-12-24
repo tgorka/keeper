@@ -23,7 +23,7 @@ dest: string | null, tags: Array<string>,
  *
  * The space's **id**, never its query text: the shell reads the space note
  * and derives what the new note has to carry through
- * [`crate::notes::seed`], so no surface outside Rust ever parses a query
+ * [`crate::seed`], so no surface outside Rust ever parses a query
  * or decides what `is:pinned` means (AD-58). An id naming no space creates
  * an ordinary note — a space deleted between the click and the write is
  * not a reason to lose the thought.

@@ -5,7 +5,7 @@
 //! indexer would each claim the same markdown — so `notes_search` cannot reach
 //! a session file no matter which id it is handed. This module is the other
 //! half of the answer to "search everywhere": the same matcher
-//! ([`crate::notes::search::find`], with its case and diacritic folding) run
+//! ([`keeper_notes::search::find`], with its case and diacritic folding) run
 //! over the pool the sessions scan already reads.
 //!
 //! The matcher is reused rather than reimplemented for AD-20's reason: two
@@ -22,8 +22,8 @@
 //! question is *which session was that in* — an order they already know beats a
 //! score they cannot see.
 
-use crate::notes::search::find;
 use crate::sessions::vm::SessionSearchHitVm;
+use keeper_notes::search::find;
 
 /// The most hits one scan will produce when the caller asks for no limit.
 ///

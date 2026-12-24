@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use chrono::DateTime;
 use keeper_core::archive::recordings::{RecordingRow, RecordingSegmentRow};
 use keeper_core::error::CoreError;
-use keeper_core::notes::frontmatter::Frontmatter;
 use keeper_core::platform::Platform;
 use keeper_core::recording::{
     CaptureTarget, ManifestStatus, RecordingEvent, RecordingSession, SessionDevices,
@@ -19,6 +18,7 @@ use keeper_core::vm::{
     IpcErrorCode, NotifyTarget, RecordingDestinationKind, RecordingDurabilityState,
     RecordingDurabilityVm, RecordingStatusVm, RecordingUiState,
 };
+use keeper_notes::frontmatter::Frontmatter;
 use keeper_recorder::destination::RecordingDestination;
 use keeper_recorder::durability::{
     begin_recording_sync, durability_state, index_retitled_session_on, with_disk_figures,
@@ -2133,7 +2133,7 @@ fn stopping_a_recording_leaves_one_stub_whose_frontmatter_round_trips() {
         &source[body..],
         format!(
             "\n# Weekly sync\n\n{}\n",
-            keeper_core::notes::media_block::session_block(
+            keeper_notes::media_block::session_block(
                 "01JQDEVICE0000000000000000-01JQSTUBAAAA00000000000000"
             )
         ),
@@ -2389,7 +2389,7 @@ fn an_untitled_session_gets_a_dated_stub_with_a_real_heading() {
         &source[body..],
         format!(
             "\n# 2026-01-02\n\n{}\n",
-            keeper_core::notes::media_block::session_block(
+            keeper_notes::media_block::session_block(
                 "01JQDEVICE0000000000000000-01JQSTUBAAAA00000000000000"
             )
         )
@@ -2505,7 +2505,7 @@ async fn the_stub_commands_read_save_and_then_refuse_to_delete_what_was_saved() 
         body,
         format!(
             "# Weekly sync\n\n{}\n",
-            keeper_core::notes::media_block::session_block(
+            keeper_notes::media_block::session_block(
                 "01JQDEVICE0000000000000000-01JQSTUBAAAA00000000000000"
             )
         ),

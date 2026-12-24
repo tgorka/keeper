@@ -106,7 +106,7 @@ pub enum Pick {
 
 /// Whether one candidate survives what the operator typed into the picker.
 ///
-/// Not [`crate::notes::query`]. That language selects *notes in a vault* and
+/// Not [`keeper_notes::query`]. That language selects *notes in a vault* and
 /// answers with an index; this filters a list of three different things — notes,
 /// recordings and files — that is already in hand, and running a query engine
 /// over a `Vec` in order to filter it would be the second evaluator AD-73

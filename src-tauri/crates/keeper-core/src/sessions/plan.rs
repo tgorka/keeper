@@ -19,8 +19,8 @@
 //!    before them costs re-running cheap steps and the window after them is
 //!    the verb having completed.
 
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
 use crate::sessions::model::KEY_CONTINUED_BY;
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 
 /// One primitive the executor knows how to run. Paths are zone-relative,
 /// `/`-joined; the executor owns joining them onto the zone root.

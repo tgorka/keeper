@@ -514,6 +514,7 @@ pub(crate) fn calls(name: &str) -> Vec<String> {
     for sources in [
         "src",
         "../keeper-core/src",
+        "../keeper-notes/src",
         "../keeper-hq-client/src",
         "../keeper-oidc/src",
         "../keeper-telemetry/src",
@@ -522,7 +523,9 @@ pub(crate) fn calls(name: &str) -> Vec<String> {
         "../keeper/src",
         "../keeperd/src",
     ] {
-        look(&here.join(sources), &format!(".{name}("), &mut found);
+        let dir = here.join(sources);
+        assert!(dir.is_dir(), "expected {}", dir.display());
+        look(&dir, &format!(".{name}("), &mut found);
     }
     found
 }
