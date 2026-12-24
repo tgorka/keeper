@@ -790,6 +790,7 @@ pub fn nearest_existing_ancestor(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     use crate::session::tests::scan_temp_dir;
     use keeper_core::recording::MicSelection;
 
@@ -812,6 +813,7 @@ mod tests {
         assert!(unset.ends_with("keeper"));
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn reveal_resolves_to_the_nearest_existing_ancestor() {
         let base = scan_temp_dir("reveal");

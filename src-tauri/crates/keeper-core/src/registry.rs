@@ -5522,6 +5522,7 @@ mod tests {
             "keeper-oidc",
             "keeper-telemetry",
             "keeper-document",
+            "keeper-recorder",
         ] {
             let dir =
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../{sibling}/src"));

@@ -627,9 +627,13 @@ class Crate:
                 g = self.fns[key]
                 if g.trait or g.name in dotted:
                     add([key])
-        # A function passed as a value (`.map(helper)`): the file's own.
+        # A function passed as a value (`.map(helper)`): the file's own or an imported crate fn.
         for m in re.finditer(r"[(,]\s*([a-z_]\w*)\s*(?=[),])", text):
-            add([self.free(module, m.group(1))])
+            name = m.group(1)
+            if local := self.free(module, name):
+                add([local])
+            elif imp := self.imports[module].get(name):
+                add([self.free(imp[0], imp[1] or name)])
         # Statics named here: their initializer.
         for m in re.finditer(r"(?<![\w.])((?:[a-z_]\w*::)*)([A-Z][A-Z0-9_]+)\b", text):
             path, name = m.groups()

@@ -472,10 +472,12 @@ pub fn recording_note_targets_in(
 mod tests {
     use super::*;
     use crate::destination::{DestinationProfileRow, RecordingsPlace};
-    use crate::session::tests::{
-        local_at, parsed, reserved_set, scan_temp_dir, seed_session, RETITLE_ID,
-    };
+    use crate::session::tests::scan_temp_dir;
+    #[cfg(all(not(any(target_os = "ios", target_os = "android")), unix))]
+    use crate::session::tests::{local_at, parsed, reserved_set, seed_session, RETITLE_ID};
+    #[cfg(all(not(any(target_os = "ios", target_os = "android")), unix))]
     use keeper_core::recording::path_template::DEFAULT_TEMPLATE;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     use keeper_core::recording::{CaptureTarget, SessionDevices, SessionManifest};
     use keeper_core::vm::RecordingDurabilityState;
 

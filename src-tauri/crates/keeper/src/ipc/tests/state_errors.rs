@@ -197,6 +197,7 @@ fn dir_unavailable_maps_to_internal_code() {
     assert_eq!(ipc.code, IpcErrorCode::Internal);
 }
 
+#[cfg(desktop)]
 #[test]
 fn desktop_platform_data_dir_is_wired() {
     let p = DesktopPlatform;

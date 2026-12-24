@@ -952,6 +952,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::error::plain_lock;
     use keeper_core::recording::{CaptureTarget, SessionDevices};
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
     use std::time::SystemTime;
 
     // --- recovered-sessions scan (Story 20.3) -------------------------------
@@ -970,6 +971,7 @@ pub(crate) mod tests {
 
     /// Write a session folder under `base` with a manifest of the given `status`
     /// and one 100-byte `screen-0000.mov` reconciled into the ledger.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn write_session(base: &Path, name: &str, status: ManifestStatus) -> PathBuf {
         let folder = base.join(name);
         let mut manifest = SessionManifest::create(
@@ -989,6 +991,7 @@ pub(crate) mod tests {
         folder
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_lists_recovered_excludes_acknowledged_and_non_recovered() {
         let base = scan_temp_dir("list");
@@ -1027,6 +1030,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_missing_destination_dir_is_empty() {
         let base = scan_temp_dir("missing");
@@ -1037,6 +1041,7 @@ pub(crate) mod tests {
 
     // --- Story 40.3: the template nests, so the scan walks and keys relative --
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_lists_a_nested_recovered_session() {
         // The default template puts a session under `{yyyy}/`, so it is no
@@ -1056,6 +1061,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_acknowledgement_is_keyed_on_the_root_relative_path() {
         // Two sessions share a leaf under different years: a basename key would
@@ -1087,6 +1093,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_honours_a_pre_nesting_basename_acknowledgement() {
         // Backward compatibility: every entry written before Story 40.3 is a
@@ -1104,6 +1111,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_ignores_dot_dirs_and_manifest_less_strays() {
         let base = scan_temp_dir("strays");
@@ -1125,6 +1133,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_stops_at_the_depth_cap() {
         let base = scan_temp_dir("depth");
@@ -1144,6 +1153,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_descends_past_an_unloadable_intermediate_manifest() {
         let base = scan_temp_dir("stray-manifest");
@@ -1170,6 +1180,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn scan_stops_at_its_visit_budget() {
         // Depth cannot bound a root that is WIDE — a Movies library, a sync
@@ -1646,6 +1657,7 @@ pub(crate) mod tests {
 
     /// A fixed local instant on an arbitrary day, for the sessions whose start is
     /// not the one [`start_at`] pins.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn local_at(
         year: i32,
         month: u32,
@@ -1662,6 +1674,7 @@ pub(crate) mod tests {
     /// A creator that stamps the manifest with `started_at` the way
     /// `recording_start` does, so a retitle re-renders against a KNOWN instant
     /// whatever zone the test machine is in.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn make_started_at(
         session_id: &str,
         started_at: &DateTime<Local>,
@@ -1689,6 +1702,7 @@ pub(crate) mod tests {
     /// Put a finished session on disk the way a completed recording leaves one:
     /// named from `named_at`, stamped `started_at`, titled, with one 100-byte
     /// screen segment in its ledger (the file that must ride along on a move).
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn seed_session(
         root: &Path,
         template: &PathTemplate,
@@ -1715,6 +1729,7 @@ pub(crate) mod tests {
     }
 
     /// The session id every retitle test asserts is byte-identical afterwards.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) const RETITLE_ID: &str = "01KYDKP6SN2HR4SJBJ9JTBVC2Z-01KZAAAAAAAAAAAAAAAAAAAAAA";
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]

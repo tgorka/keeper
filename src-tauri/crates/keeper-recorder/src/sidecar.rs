@@ -722,8 +722,10 @@ mod tests {
 
     /// Write a minimal executable shell script to the OS temp dir and return its
     /// path. Removed by [`FakeSidecar`]'s `Drop` even when an assertion fails.
+    #[cfg(unix)]
     struct FakeSidecar(std::path::PathBuf);
 
+    #[cfg(unix)]
     impl FakeSidecar {
         fn write(name: &str, body: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
@@ -740,6 +742,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for FakeSidecar {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -747,8 +750,10 @@ mod tests {
     }
 
     /// A canned, protocol-matching `getCapabilities` response body (id 1).
+    #[cfg(unix)]
     const CANNED_CAPABILITIES: &str = r#"{"id":1,"result":{"protocolVersion":1,"macos":"15.5.0","features":{"systemAudio":true,"microphone":false,"camera":false},"permissions":{"screenRecording":"granted","microphone":"notDetermined","camera":"notDetermined"}}}"#;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_response_skips_interleaved_lines_and_reaps() {
         // The script echoes an unsolicited event line and a garbage line BEFORE the
@@ -764,6 +769,7 @@ mod tests {
         assert_eq!(line, CANNED_CAPABILITIES);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_response_honors_response_despite_late_nonzero_exit() {
         // A response that arrived is the contract — a late non-zero exit after the
@@ -776,6 +782,7 @@ mod tests {
         assert_eq!(line, CANNED_CAPABILITIES);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn request_response_surfaces_a_silent_clean_exit_as_protocol_fault() {
         // A sidecar that exits 0 without ever answering is a protocol fault, not a
@@ -794,6 +801,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn mismatched_protocol_version_resolves_unsupported() {
         // The real `fetch_capabilities` body against a sidecar reporting version 2:
@@ -811,6 +819,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn future_version_with_a_changed_shape_still_resolves_unsupported() {
         // A realistic v2 bump also changes the result shape. The handshake must
@@ -829,6 +838,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_request_screen_recording_round_trips_the_fake_sidecar() {
         // The real `fetch_request_screen_recording` body against a fake sidecar
@@ -844,6 +854,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_sidecar_resolves_a_clean_timeout_error_not_a_spinner() {
         // The spinner guard (Story 16.5): a sidecar that reads the request and then
@@ -881,6 +892,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_request_microphone_round_trips_the_fake_sidecar() {
         // Story 19.3: the real `fetch_request_microphone` body against a fake
@@ -901,6 +913,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_request_microphone_resolves_a_clean_timeout_error() {
         // Story 19.3: even with the generous human-scale prompt bound in
@@ -922,6 +935,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_request_camera_round_trips_the_fake_sidecar() {
         // Story 20.1: the real `fetch_request_camera` body against a fake
@@ -943,6 +957,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_request_camera_resolves_a_clean_timeout_error() {
         // Story 20.1: even with the generous human-scale prompt bound in
@@ -964,6 +979,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fetch_sources_round_trips_the_fake_sidecar() {
         // Story 19.1: the sources round-trip now carries real applications
@@ -983,6 +999,7 @@ mod tests {
         assert!(vm.applications[0].icon.is_some());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_list_sources_resolves_a_clean_timeout_error_not_a_spinner() {
         // Story 19.1: `listSources` enumeration is async on the sidecar
