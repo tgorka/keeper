@@ -235,7 +235,8 @@ describe("connections in Settings (E11-REQ-24)", () => {
     const target = screen.getByLabelText("Folder of the drive");
     expect(target).toHaveValue("files/code");
     expect(target).toHaveAttribute("aria-invalid", "true");
-    expect(target).toHaveFocus();
+    // The focus moves in an effect after the sentence is drawn.
+    await waitFor(() => expect(target).toHaveFocus());
     ipc.connectionChange.mockResolvedValue({ key: null, sentence: "Only an owner." });
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Only an owner."));
