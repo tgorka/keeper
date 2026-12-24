@@ -1146,6 +1146,7 @@ pub(super) fn handed_in(
         text: None,
         target: place.as_ref().map(|place| place.id.as_str()),
         written: false,
+        said: None,
     };
     let (made, mut ops, summary) = match add(graph, overlay, &adding, mint) {
         Ok(added) => (added.node, added.ops, added.summary),
