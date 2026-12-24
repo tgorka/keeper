@@ -42,7 +42,7 @@ mod turn_folds;
 /// The registered `sessionPage` query's operation id, as `syncular/`'s
 /// generated `syncular.queries.ts` names it.
 pub const SESSION_PAGE: &str =
-    "sha256:2bd1671ad75fae5f546c3328965c87982dcb0e64c19db5e714fd92aa9cde293c/sessionPage";
+    "sha256:35b0d70df36ece9574adc4646a84044048968cf05d2c6e33b4324074231108b7/sessionPage";
 
 /// Messages per remote page: the newest page an archived session opens on.
 pub const PAGE_SIZE: usize = 50;

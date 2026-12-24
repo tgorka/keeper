@@ -4,6 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
+import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import type { KeepInput } from "@/lib/ipc/gen/KeepInput";
 import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
@@ -18,19 +19,25 @@ import type { OrganizeInput } from "@/lib/ipc/gen/OrganizeInput";
 import type { OrganizedVm } from "@/lib/ipc/gen/OrganizedVm";
 import type { SaveInput } from "@/lib/ipc/gen/SaveInput";
 import type { SavedVm } from "@/lib/ipc/gen/SavedVm";
+import type { SendInput } from "@/lib/ipc/gen/SendInput";
+import type { SentVm } from "@/lib/ipc/gen/SentVm";
+import type { StopInput } from "@/lib/ipc/gen/StopInput";
+import type { StoppedVm } from "@/lib/ipc/gen/StoppedVm";
 import type { ThreadsInput } from "@/lib/ipc/gen/ThreadsInput";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import type { TranscriptInput } from "@/lib/ipc/gen/TranscriptInput";
 import type { WindowInput } from "@/lib/ipc/gen/WindowInput";
 import type { WindowPlaceVm } from "@/lib/ipc/gen/WindowPlaceVm";
 import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "0075eda9e1f433da9efc131c6b0b9def389cd7aff6a9b4912b0a05b98561d7da";
+export const CATALOGUE_DIGEST = "497191f4804b9a10b4da6c1b71083377d893b1416ad71d66a3487c8fff2cbc6a";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
 export type { CompanionStatusVm };
+export type { CompanionTranscriptVm };
 export type { KeepInput };
 export type { LinkResolveInput };
 export type { LinkTargetVm };
@@ -45,8 +52,13 @@ export type { OrganizeInput };
 export type { OrganizedVm };
 export type { SaveInput };
 export type { SavedVm };
+export type { SendInput };
+export type { SentVm };
+export type { StopInput };
+export type { StoppedVm };
 export type { ThreadsInput };
 export type { ThreadsPageVm };
+export type { TranscriptInput };
 export type { WindowInput };
 export type { WindowPlaceVm };
 export type { WindowSignInInput };
@@ -5241,21 +5253,6 @@ export type SendAnswer = {
 };
 
 /**
- * `sessions.send`'s input.
- */
-export type SendInput = {
-  /**
-   * The message, as the person's own (at most 64 KiB).
-   */
-  body: string;
-  /**
-   * The session's id.
-   */
-  session: string;
-  target: AgentsDomainTarget;
-};
-
-/**
  * `jobs.submit`'s and `jobs.cancel`'s answer: the command's request and
  * outcome.
  */
@@ -5415,6 +5412,21 @@ export type SessionsRenameInput = {
    * The new title (at most 200 characters).
    */
   title: string;
+};
+
+/**
+ * `sessions.send`'s input.
+ */
+export type SessionsSendInput = {
+  /**
+   * The message, as the person's own (at most 64 KiB).
+   */
+  body: string;
+  /**
+   * The session's id.
+   */
+  session: string;
+  target: AgentsDomainTarget;
 };
 
 /**
@@ -6543,6 +6555,12 @@ export interface CoreOperations {
     input: SaveInput;
     output: SavedVm;
   };
+  "companion.send": {
+    kind: "command";
+    effect: "decide";
+    input: SendInput;
+    output: SentVm;
+  };
   "companion.settings": {
     kind: "query";
     effect: "secret";
@@ -6555,11 +6573,23 @@ export interface CoreOperations {
     input: CompanionNoInput;
     output: CompanionStatusVm;
   };
+  "companion.stop": {
+    kind: "command";
+    effect: "decide";
+    input: StopInput;
+    output: StoppedVm;
+  };
   "companion.threads": {
     kind: "query";
     effect: "secret";
     input: ThreadsInput;
     output: ThreadsPageVm;
+  };
+  "companion.transcript": {
+    kind: "query";
+    effect: "secret";
+    input: TranscriptInput;
+    output: CompanionTranscriptVm;
   };
   "companion.window": {
     kind: "query";
@@ -7266,7 +7296,7 @@ export interface CoreOperations {
   "sessions.send": {
     kind: "command";
     effect: "write";
-    input: SendInput;
+    input: SessionsSendInput;
     output: SendAnswer;
   };
   "sessions.settings": {

@@ -4658,6 +4658,86 @@
         "positional": [],
         "words": [
           "companion",
+          "send"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.send",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.send`'s input (CV/AD-3, C2-REQ-09, C2-REQ-10): one user message\ncarrying a caller-chosen idempotency `commandId` so a retry after a dropped\nconnection sends at most once.",
+        "properties": {
+          "commandId": {
+            "description": "Idempotency id for this send (UUID); retries reuse the same value.",
+            "type": "string"
+          },
+          "messageId": {
+            "default": null,
+            "description": "Optional message id; defaults to `commandId` when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "text",
+          "commandId"
+        ],
+        "title": "SendInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.send`'s answer.",
+        "properties": {
+          "commandId": {
+            "type": "string"
+          },
+          "messageId": {
+            "type": "string"
+          },
+          "sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "commandId",
+          "messageId",
+          "sequence"
+        ],
+        "title": "SentVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "send one user message to a conversation with an idempotent command id, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "settings"
         ]
       },
@@ -5256,6 +5336,69 @@
         "positional": [],
         "words": [
           "companion",
+          "stop"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.stop",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.stop`'s input (C2-REQ-12).",
+        "properties": {
+          "commandId": {
+            "default": null,
+            "description": "Optional idempotency id; keeper chooses one when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId"
+        ],
+        "title": "StopInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.stop`'s answer.",
+        "properties": {
+          "sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sequence"
+        ],
+        "title": "StoppedVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "stop the active run of one conversation, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "threads"
         ]
       },
@@ -5578,6 +5721,491 @@
       "proposal": "none",
       "scope": "app",
       "summary": "one shelf's conversations (active, settled or archived), paged by an opaque cursor",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "transcript"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.transcript",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.transcript`'s input (CV/AD-3, CV/AD-4, C2-REQ-09).",
+        "properties": {
+          "afterSequence": {
+            "default": null,
+            "description": "When omitted, returns the full current transcript snapshot. When set,\nwaits for live protocol updates past this sequence (long poll).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId"
+        ],
+        "title": "TranscriptInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "PendingApprovalVm": {
+            "description": "A pending approval or question waiting for the person in T3's own window.",
+            "properties": {
+              "atMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "$ref": "#/$defs/ThreadNeeds"
+              },
+              "label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requestId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "requestId",
+              "kind",
+              "atMs"
+            ],
+            "type": "object"
+          },
+          "RunPhaseVm": {
+            "description": "The phase of a conversation's latest run.",
+            "enum": [
+              "idle",
+              "running",
+              "waiting",
+              "completed",
+              "interrupted",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "ThreadNeeds": {
+            "description": "What a conversation waiting for the person asks for.",
+            "enum": [
+              "question",
+              "approval"
+            ],
+            "type": "string"
+          },
+          "ToolCallStatusVm": {
+            "description": "The state of a single tool call inside a conversation.",
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "ToolCallVm": {
+            "description": "One tool call made by the model, folded to a line in the chat view.",
+            "properties": {
+              "atMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/ToolCallStatusVm"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "status",
+              "atMs"
+            ],
+            "type": "object"
+          },
+          "TranscriptDeltaVm": {
+            "description": "One incremental update on a live conversation. Every text has passed the redactor.",
+            "oneOf": [
+              {
+                "properties": {
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "run_state",
+                    "type": "string"
+                  },
+                  "phase": {
+                    "$ref": "#/$defs/RunPhaseVm"
+                  },
+                  "runId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "runId",
+                  "phase"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "atMs": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "message_updated",
+                    "type": "string"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/TranscriptRoleVm"
+                  },
+                  "streaming": {
+                    "type": "boolean"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "role",
+                  "text",
+                  "streaming",
+                  "atMs"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "tool_call_updated",
+                    "type": "string"
+                  },
+                  "tool": {
+                    "$ref": "#/$defs/ToolCallVm"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "pending_approval",
+                    "type": "string"
+                  },
+                  "pending": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/PendingApprovalVm"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "atMs": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "error",
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "message",
+                  "atMs"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TranscriptEventVm": {
+            "description": "One sequenced live event returned by `companion.transcript`.",
+            "properties": {
+              "delta": {
+                "$ref": "#/$defs/TranscriptDeltaVm"
+              },
+              "sequence": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "sequence",
+              "delta"
+            ],
+            "type": "object"
+          },
+          "TranscriptItemVm": {
+            "description": "One item in a conversation snapshot. Every text has passed the redactor.",
+            "oneOf": [
+              {
+                "properties": {
+                  "atMs": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "attachments": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "inherited": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "message",
+                    "type": "string"
+                  },
+                  "role": {
+                    "$ref": "#/$defs/TranscriptRoleVm"
+                  },
+                  "streaming": {
+                    "type": "boolean"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "role",
+                  "text",
+                  "streaming",
+                  "atMs",
+                  "inherited",
+                  "attachments"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "tool_call",
+                    "type": "string"
+                  },
+                  "tool": {
+                    "$ref": "#/$defs/ToolCallVm"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "tool"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "pending_approval",
+                    "type": "string"
+                  },
+                  "pending": {
+                    "$ref": "#/$defs/PendingApprovalVm"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pending"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "atMs": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "error",
+                    "type": "string"
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "message",
+                  "atMs"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TranscriptRoleVm": {
+            "description": "Who wrote a message in a conversation transcript.",
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.transcript`'s answer: either a full snapshot (`reset: true`) or\nincremental protocol events since `afterSequence` (`reset: false`).",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/$defs/TranscriptEventVm"
+            },
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/$defs/TranscriptItemVm"
+            },
+            "type": "array"
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live": {
+            "description": "Whether keeper follows the thread live on the companion server.",
+            "type": "boolean"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/PendingApprovalVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reset": {
+            "description": "True when `items` replaces prior state (initial load or after a resync).",
+            "type": "boolean"
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runPhase": {
+            "$ref": "#/$defs/RunPhaseVm"
+          },
+          "sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threadId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "title",
+          "sequence",
+          "runPhase",
+          "reset",
+          "live",
+          "items",
+          "events"
+        ],
+        "title": "CompanionTranscriptVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "one conversation's transcript snapshot or incremental live updates, for keeper's own windows alone",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
