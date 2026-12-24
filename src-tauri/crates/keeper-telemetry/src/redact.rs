@@ -385,7 +385,7 @@ mod tests {
             "open <path>",
         );
         check("read ~/notes/plan.md: denied", "read <path>");
-        check("path=/home/dev/x.txt", "path=<path>");
+        check("path=/home/alice/x.txt", "path=<path>");
         check(r"C:\Users\marta\file.txt", "<path>");
         check("C:/Users/marta/file.txt", "<path>");
         check(

@@ -1,17 +1,17 @@
 //! The Android secret store's file (Epic 98, story 98.3 #2): it round-trips,
 //! refuses a flipped byte, another key and another version, never writes a
 //! secret in plaintext, and takes a fresh nonce per write. A fixed key stands
-//! in for the Keystore plugin (`keeper_core::secret_file::KeyProvider`).
+//! in for the Keystore plugin (`super::KeyProvider`).
 
 use std::fs;
 use std::path::Path;
 
+use super::{
+    key_from_hex, open, seal, KeyProvider, Refusal, SecretFile, FILE_NAME, KEY_LEN, MAGIC, VERSION,
+};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use keeper_core::error::{CoreError, PlatformError};
-use keeper_core::secret_file::{
-    key_from_hex, open, seal, KeyProvider, Refusal, SecretFile, FILE_NAME, KEY_LEN, MAGIC, VERSION,
-};
 
 /// Magic + version: where the nonce starts.
 const HEADER_LEN: usize = MAGIC.len() + 1;

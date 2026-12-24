@@ -10,7 +10,7 @@
 //!
 //! # When a sheet ends, and what must stay alive until when
 //!
-//! The table is `keeper_core::sign_in_sheet::Sheets`, and two questions are
+//! The table is `keeper_oidc::sign_in_sheet::Sheets`, and two questions are
 //! kept apart in it. A sheet stops holding back the next one when it
 //! *retires*, which this file does explicitly on every way a sheet ends: its
 //! completion ran, Apple refused to start it, or its sign-in ended however
@@ -52,8 +52,8 @@ use std::time::Instant;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
-use keeper_core::oauth::OAuthFlowRegistry;
-use keeper_core::sign_in_sheet::{Activation, PreviousSheet, Retention, Sheet, SheetId, Sheets};
+use keeper_oidc::oauth::OAuthFlowRegistry;
+use keeper_oidc::sign_in_sheet::{Activation, PreviousSheet, Retention, Sheet, SheetId, Sheets};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{available, AnyThread, MainThreadMarker};

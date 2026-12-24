@@ -1,11 +1,124 @@
 use super::*;
+use std::sync::{Condvar, Once, Weak};
 
-struct LocalDir(PathBuf);
+/// Process-global `keeper_core::config` account layers and observer are shared
+/// across tests when running under plain `cargo test` (single-process). Normal
+/// tests hold a shared read permit (via `LocalDir::new`) so they run in
+/// parallel; tests that install global account layers hold the exclusive
+/// write permit, swap the weak observer target, and clear BOTH the observer
+/// target and the global account layers on drop before releasing the permit.
+static TEST_OBSERVER: Mutex<Option<Weak<Telemetry>>> = Mutex::new(None);
+static INSTALL_OBSERVER: Once = Once::new();
+
+fn set_test_layers_observer(telemetry: &Arc<Telemetry>) {
+    INSTALL_OBSERVER.call_once(|| {
+        keeper_core::config::set_account_layers_observer(Box::new(|| {
+            Box::new(|| {
+                let target = TEST_OBSERVER
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(Weak::upgrade);
+                if let Some(telemetry) = target {
+                    let _ = telemetry.reload_consent();
+                }
+            })
+        }));
+    });
+    *TEST_OBSERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(telemetry));
+}
+
+struct LayersGate {
+    /// `>= 0`: active shared readers; `-1`: active exclusive writer.
+    state: Mutex<isize>,
+    cv: Condvar,
+}
+
+static ACCOUNT_LAYERS_GATE: LayersGate = LayersGate {
+    state: Mutex::new(0),
+    cv: Condvar::new(),
+};
+
+struct SharedLayersPermit;
+impl SharedLayersPermit {
+    fn acquire() -> Self {
+        let mut state = ACCOUNT_LAYERS_GATE
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *state < 0 {
+            state = ACCOUNT_LAYERS_GATE
+                .cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *state += 1;
+        Self
+    }
+}
+impl Drop for SharedLayersPermit {
+    fn drop(&mut self) {
+        let mut state = ACCOUNT_LAYERS_GATE
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state -= 1;
+        if *state == 0 {
+            ACCOUNT_LAYERS_GATE.cv.notify_all();
+        }
+    }
+}
+
+struct ExclusiveLayersPermit;
+impl ExclusiveLayersPermit {
+    fn acquire() -> Self {
+        let mut state = ACCOUNT_LAYERS_GATE
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *state != 0 {
+            state = ACCOUNT_LAYERS_GATE
+                .cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *state = -1;
+        Self
+    }
+}
+impl Drop for ExclusiveLayersPermit {
+    fn drop(&mut self) {
+        // Clear the weak observer BEFORE resetting the global layers so the
+        // reset never fires into a dying test's `Telemetry` and re-creates its
+        // deleted temp directory.
+        *TEST_OBSERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        keeper_core::config::install_account_layers(None);
+        let mut state = ACCOUNT_LAYERS_GATE
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state = 0;
+        ACCOUNT_LAYERS_GATE.cv.notify_all();
+    }
+}
+
+struct LocalDir(PathBuf, #[allow(dead_code)] Option<SharedLayersPermit>);
 impl LocalDir {
     fn new() -> Self {
+        let permit = SharedLayersPermit::acquire();
         let path = std::env::temp_dir().join(format!("keeper-telemetry-{}", random_id::<16>()));
         std::fs::create_dir_all(&path).expect("create test directory");
-        Self(path)
+        Self(path, Some(permit))
+    }
+
+    fn unshared() -> Self {
+        let path = std::env::temp_dir().join(format!("keeper-telemetry-{}", random_id::<16>()));
+        std::fs::create_dir_all(&path).expect("create test directory");
+        Self(path, None)
     }
 }
 impl Drop for LocalDir {
@@ -129,13 +242,13 @@ fn corrupted_version_or_synced_style_consent_fails_closed() {
     }
     // R462: the account's settings table is the consent, and only `"1"` is on.
     std::fs::remove_file(&path).expect("remove corrupt state");
-    crate::registry::set_setting(&local.0, "telemetry.diagnostics", "true").expect("row");
+    keeper_core::registry::set_setting(&local.0, "telemetry.diagnostics", "true").expect("row");
     assert!(!Telemetry::open(Some(&local.0), Some(config()))
         .status()
         .expect("status")
         .consent
         .any());
-    crate::registry::set_telemetry_consent(&local.0, true, false).expect("rows");
+    keeper_core::registry::set_telemetry_consent(&local.0, true, false).expect("rows");
     assert!(
         Telemetry::open(Some(&local.0), Some(config()))
             .status()
@@ -593,7 +706,7 @@ fn the_shells_agents_server_lines_leave_without_the_persons_databases() {
             remote_config: true,
         })
         .expect("consent");
-    let refusal = "Nixie works in several databases (cancer-care, private-employer). Start a conversation in Agents to choose which one.".to_owned();
+    let refusal = "Ada works in several databases (cancer-care, private-employer). Start a conversation in Agents to choose which one.".to_owned();
     forwarding(&telemetry, || {
         tracing::warn!(target: "keeper_lib::hq_ipc", message = %refusal, "agents: a spoken question was not sent");
         tracing::warn!(target: SHELL_AGENTS_TARGET, why = %refusal, "push: the agents item could not be read");
@@ -614,7 +727,7 @@ fn the_shells_agents_server_lines_leave_without_the_persons_databases() {
     for payload in [&payloads[0], &payloads[1], &payloads[2], &payloads[4]] {
         assert!(!payload.contains("cancer-care"), "{payload}");
         assert!(!payload.contains("private-employer"), "{payload}");
-        assert!(!payload.contains("Nixie"), "{payload}");
+        assert!(!payload.contains("Ada"), "{payload}");
         assert!(payload.contains("$exception_fingerprint"), "{payload}");
     }
     assert!(payloads[0].contains("\"keeper_lib::hq_ipc\""));
@@ -754,7 +867,8 @@ async fn only_the_exporters_own_lines_are_held_back() {
     .await
     .expect("a sync task");
     tracing::dispatcher::with_default(&dispatch, || {
-        tracing::error!(target: "keeper_core::telemetry", "export failed");
+        tracing::error!(target: "keeper_telemetry", "export failed");
+        tracing::error!(target: "keeper_core::telemetry", "legacy export failed");
         tracing::error!(target: "keeper::frontend", "frontend error");
     });
     let payloads = queued_payloads(&telemetry);
@@ -1139,7 +1253,7 @@ fn a_webview_error_leaves_with_its_redacted_message() {
 /// turning it off there discards what was queued and the installation id.
 #[test]
 fn consent_is_the_accounts_synced_setting_and_a_pulled_change_takes_effect() {
-    use crate::org_account::settings_sync::{synced_file, SyncedFile};
+    use keeper_core::org_account::settings_sync::{synced_file, SyncedFile};
     for key in ["telemetry.diagnostics", "telemetry.product_analytics"] {
         assert_eq!(synced_file(key), Some(SyncedFile::Shared), "{key}");
     }
@@ -1147,13 +1261,13 @@ fn consent_is_the_accounts_synced_setting_and_a_pulled_change_takes_effect() {
     let telemetry = Telemetry::open(Some(&local.0), Some(config()));
     telemetry.set_consent(diagnostics()).expect("consent");
     assert_eq!(
-        crate::registry::get_telemetry_consent(&local.0).expect("rows"),
+        keeper_core::registry::get_telemetry_consent(&local.0).expect("rows"),
         (true, false)
     );
     telemetry.capture_log(site(1), "queued".to_owned());
     // What a sync applies: the row, written without the local observer.
-    crate::registry::with_observer_suppressed(|| {
-        crate::registry::set_telemetry_consent(&local.0, false, false)
+    keeper_core::registry::with_observer_suppressed(|| {
+        keeper_core::registry::set_telemetry_consent(&local.0, false, false)
     })
     .expect("pulled off");
     let off = telemetry.reload_consent().expect("reload");
@@ -1161,8 +1275,8 @@ fn consent_is_the_accounts_synced_setting_and_a_pulled_change_takes_effect() {
     assert!(off.installation_id.is_none());
     assert!(telemetry.inner.lock().expect("state").queue.is_empty());
     assert!(!telemetry.wants_problems());
-    crate::registry::with_observer_suppressed(|| {
-        crate::registry::set_telemetry_consent(&local.0, true, true)
+    keeper_core::registry::with_observer_suppressed(|| {
+        keeper_core::registry::set_telemetry_consent(&local.0, true, true)
     })
     .expect("pulled on");
     let on = telemetry.reload_consent().expect("reload");
@@ -1188,10 +1302,10 @@ fn v1_store(dir: &Path, diagnostics: bool, remote_config: bool) {
 /// against `remote` and `base`, nothing applied yet.
 fn merge_shared(
     dir: &Path,
-    remote: &crate::org_account::settings_sync::Values,
-    base: &crate::org_account::settings_sync::Values,
-) -> crate::org_account::settings_sync::Merged {
-    use crate::org_account::settings_sync::{self, Catalog, SyncedFile};
+    remote: &keeper_core::org_account::settings_sync::Values,
+    base: &keeper_core::org_account::settings_sync::Values,
+) -> keeper_core::org_account::settings_sync::Merged {
+    use keeper_core::org_account::settings_sync::{self, Catalog, SyncedFile};
     let catalog = Catalog::default();
     let local =
         settings_sync::local_values(dir, SyncedFile::Shared, &catalog, Some(base)).expect("local");
@@ -1205,13 +1319,13 @@ fn merge_shared(
 /// without the local observer. Returns the merge.
 fn sync_shared(
     dir: &Path,
-    remote: &crate::org_account::settings_sync::Values,
-    base: &crate::org_account::settings_sync::Values,
-) -> crate::org_account::settings_sync::Merged {
+    remote: &keeper_core::org_account::settings_sync::Values,
+    base: &keeper_core::org_account::settings_sync::Values,
+) -> keeper_core::org_account::settings_sync::Merged {
     let merged = merge_shared(dir, remote, base);
-    crate::registry::with_observer_suppressed(|| {
+    keeper_core::registry::with_observer_suppressed(|| {
         for (key, value) in &merged.apply {
-            crate::registry::apply_synced_setting(dir, key, value.as_deref()).expect("apply");
+            keeper_core::registry::apply_synced_setting(dir, key, value.as_deref()).expect("apply");
         }
     });
     merged
@@ -1226,12 +1340,12 @@ fn sync_shared(
 /// device whose account never chose adopts its "on" and pushes it.
 #[test]
 fn an_old_installations_on_never_overrides_the_accounts_off() {
-    use crate::org_account::settings_sync::Values;
+    use keeper_core::org_account::settings_sync::Values;
     let base = Values::default();
     let empty = Values::default();
 
     let a = LocalDir::new();
-    crate::registry::set_telemetry_consent(&a.0, false, false).expect("A turns it off");
+    keeper_core::registry::set_telemetry_consent(&a.0, false, false).expect("A turns it off");
     let account = sync_shared(&a.0, &empty, &base).file;
     assert_eq!(
         account
@@ -1255,7 +1369,7 @@ fn an_old_installations_on_never_overrides_the_accounts_off() {
         Some("0123456789abcdef0123456789abcdef")
     );
     assert!(
-        crate::registry::stored_settings(&b.0, &["telemetry.diagnostics"])
+        keeper_core::registry::stored_settings(&b.0, &["telemetry.diagnostics"])
             .expect("rows")
             .is_empty()
     );
@@ -1266,7 +1380,7 @@ fn an_old_installations_on_never_overrides_the_accounts_off() {
     assert!(!status.consent.diagnostics);
     assert!(!telemetry.wants_problems());
     assert_eq!(
-        crate::registry::get_telemetry_consent(&b.0).expect("rows"),
+        keeper_core::registry::get_telemetry_consent(&b.0).expect("rows"),
         (false, false)
     );
     let next = sync_shared(&b.0, &account, &pulled.base_if_pushed);
@@ -1313,10 +1427,10 @@ fn an_old_installations_on_never_overrides_the_accounts_off() {
 /// dropped for good.
 #[test]
 fn a_failed_apply_of_the_accounts_off_never_lets_the_old_on_in() {
-    use crate::org_account::settings_sync::Values;
+    use keeper_core::org_account::settings_sync::Values;
     let base = Values::default();
     let a = LocalDir::new();
-    crate::registry::set_telemetry_consent(&a.0, false, false).expect("A turns it off");
+    keeper_core::registry::set_telemetry_consent(&a.0, false, false).expect("A turns it off");
     let account = sync_shared(&a.0, &Values::default(), &base).file;
 
     let b = LocalDir::new();
@@ -1335,7 +1449,7 @@ fn a_failed_apply_of_the_accounts_off_never_lets_the_old_on_in() {
     assert!(!status.consent.diagnostics);
     assert!(!telemetry.wants_problems());
     assert!(
-        crate::registry::stored_settings(&b.0, &["telemetry.diagnostics"])
+        keeper_core::registry::stored_settings(&b.0, &["telemetry.diagnostics"])
             .expect("rows")
             .is_empty(),
         "nothing adopted over a value the account has"
@@ -1356,7 +1470,7 @@ fn a_failed_apply_of_the_accounts_off_never_lets_the_old_on_in() {
         .expect("settled");
     assert!(!status.consent.diagnostics && !telemetry.wants_problems());
     assert_eq!(
-        crate::registry::stored_settings(&b.0, &["telemetry.diagnostics"])
+        keeper_core::registry::stored_settings(&b.0, &["telemetry.diagnostics"])
             .expect("rows")
             .get("telemetry.diagnostics")
             .map(String::as_str),
@@ -1368,9 +1482,9 @@ fn a_failed_apply_of_the_accounts_off_never_lets_the_old_on_in() {
 }
 
 /// The account directory of a test: `keeper.toml` holding `settings`.
-fn account_layers(dir: &Path, settings: &str) -> crate::config::AccountLayers {
+fn account_layers(dir: &Path, settings: &str) -> keeper_core::config::AccountLayers {
     std::fs::write(dir.join("keeper.toml"), format!("[settings]\n{settings}")).expect("layer");
-    crate::config::load_account_layers(&crate::config::AccountLayerSource {
+    keeper_core::config::load_account_layers(&keeper_core::config::AccountLayerSource {
         dir: dir.to_path_buf(),
         device: "laptop".to_owned(),
         account_name: "Acme".to_owned(),
@@ -1385,27 +1499,22 @@ fn account_layers(dir: &Path, settings: &str) -> crate::config::AccountLayers {
 /// answer back.
 #[test]
 fn an_account_layer_change_alone_takes_effect_and_drops_what_was_queued() {
-    let local = LocalDir::new();
-    let account = LocalDir::new();
+    let _layers = ExclusiveLayersPermit::acquire();
+    let local = LocalDir::unshared();
+    let account = LocalDir::unshared();
     let telemetry = Telemetry::open(Some(&local.0), Some(config()));
     telemetry.set_consent(diagnostics()).expect("consent");
-    let observed = Arc::clone(&telemetry);
-    crate::config::set_account_layers_observer(Box::new(move || {
-        let observed = Arc::clone(&observed);
-        Box::new(move || {
-            let _ = observed.reload_consent();
-        })
-    }));
+    set_test_layers_observer(&telemetry);
     telemetry.capture_log(site(1), "queued".to_owned());
     assert_eq!(telemetry.inner.lock().expect("state").queue.len(), 1);
     let in_flight = *telemetry.epoch.borrow();
 
-    crate::config::install_account_layers(Some(account_layers(
+    keeper_core::config::install_account_layers(Some(account_layers(
         &account.0,
         "\"telemetry.diagnostics\" = false\n",
     )));
     assert_eq!(
-        crate::registry::stored_settings(&local.0, &["telemetry.diagnostics"])
+        keeper_core::registry::stored_settings(&local.0, &["telemetry.diagnostics"])
             .expect("rows")
             .get("telemetry.diagnostics")
             .map(String::as_str),
@@ -1423,7 +1532,7 @@ fn an_account_layer_change_alone_takes_effect_and_drops_what_was_queued() {
     telemetry.capture_log(site(2), "after the layer".to_owned());
     assert!(telemetry.inner.lock().expect("state").queue.is_empty());
 
-    crate::config::install_account_layers(None);
+    keeper_core::config::install_account_layers(None);
     assert!(telemetry.wants_problems());
 }
 
@@ -1433,11 +1542,12 @@ fn an_account_layer_change_alone_takes_effect_and_drops_what_was_queued() {
 /// "off".
 #[test]
 fn a_local_save_takes_effect_only_as_far_as_a_settings_file_allows() {
-    let local = LocalDir::new();
-    let account = LocalDir::new();
+    let _layers = ExclusiveLayersPermit::acquire();
+    let local = LocalDir::unshared();
+    let account = LocalDir::unshared();
     let telemetry = Telemetry::open(Some(&local.0), Some(config()));
 
-    crate::config::install_account_layers(Some(account_layers(
+    keeper_core::config::install_account_layers(Some(account_layers(
         &account.0,
         "\"telemetry.diagnostics\" = false\n",
     )));
@@ -1446,7 +1556,7 @@ fn a_local_save_takes_effect_only_as_far_as_a_settings_file_allows() {
     assert!(!saved.consent.diagnostics);
     assert!(!telemetry.wants_problems());
     assert_eq!(
-        crate::registry::stored_settings(&local.0, &["telemetry.diagnostics"])
+        keeper_core::registry::stored_settings(&local.0, &["telemetry.diagnostics"])
             .expect("rows")
             .get("telemetry.diagnostics")
             .map(String::as_str),
@@ -1454,7 +1564,7 @@ fn a_local_save_takes_effect_only_as_far_as_a_settings_file_allows() {
         "the choice is kept for when the file stops setting it"
     );
 
-    crate::config::install_account_layers(Some(account_layers(
+    keeper_core::config::install_account_layers(Some(account_layers(
         &account.0,
         "\"telemetry.diagnostics\" = true\n",
     )));
@@ -1476,7 +1586,7 @@ fn hold_transitions(hook: impl FnMut(TransitionPoint) + 'static) {
 #[track_caller]
 fn revoked_everywhere(local: &LocalDir, telemetry: &Telemetry) {
     assert_eq!(
-        crate::registry::get_telemetry_consent(&local.0).expect("rows"),
+        keeper_core::registry::get_telemetry_consent(&local.0).expect("rows"),
         (false, false),
         "the effective answer is off"
     );
@@ -1566,7 +1676,7 @@ fn an_older_read_is_never_installed_over_a_newer_one() {
 /// leaves it — the off is what is stored, read, cached and in force.
 #[test]
 fn an_adoption_never_overwrites_an_off_saved_after_it_decided() {
-    use crate::org_account::settings_sync::Values;
+    use keeper_core::org_account::settings_sync::Values;
     let b = LocalDir::new();
     v1_store(&b.0, true, true);
     let telemetry = Telemetry::open(Some(&b.0), Some(config()));
@@ -1599,7 +1709,7 @@ fn an_adoption_never_overwrites_an_off_saved_after_it_decided() {
     release.send(()).expect("the adoption resumes");
     let adopted = adoption.join().expect("adoption").expect("settled");
     assert!(!adopted.consent.diagnostics && !adopted.consent.product_analytics);
-    let rows = crate::registry::stored_settings(
+    let rows = keeper_core::registry::stored_settings(
         &b.0,
         &["telemetry.diagnostics", "telemetry.product_analytics"],
     )
@@ -1845,9 +1955,46 @@ async fn live_a_warning_reaches_posthog() {
 /// encoded, cut short, or nested in a forge's `redirect_to`.
 #[test]
 fn an_opener_that_quotes_the_sign_in_page_leaves_none_of_it_in_the_log_or_the_export() {
-    use crate::error::{CoreError, NotOpened, PlatformError};
-    use crate::sign_in_link::offer;
-    use crate::sign_in_link::tests::{Recorder, PAGE};
+    use keeper_core::error::{CoreError, NotOpened, PlatformError};
+    use keeper_core::platform::Platform;
+    use keeper_core::sign_in_link::{offer, SignInLinkVm};
+    use keeper_core::vm::NotifyTarget;
+
+    const PAGE: &str = "https://id.example:8451/authorize?client_id=k&state=Zq3xW9vLp2Rt8sYb\
+                        &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&nonce=n0nce4Sign1n";
+
+    struct Recorder;
+
+    impl Platform for Recorder {
+        fn data_dir(&self) -> Result<std::path::PathBuf, CoreError> {
+            Err(CoreError::Unsupported("none".to_owned()))
+        }
+        fn keychain_set(&self, _: &str, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn keychain_get(&self, _: &str) -> Result<Option<String>, CoreError> {
+            Ok(None)
+        }
+        fn keychain_delete(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn open_url(&self, _: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn show_sign_in_link(&self, _: u64, _: Option<&SignInLinkVm>) {}
+        fn notify(&self, _: &str, _: &str, _: &NotifyTarget) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn sidecar_path(&self, _: &str) -> Result<std::path::PathBuf, CoreError> {
+            Err(CoreError::Unsupported("none".to_owned()))
+        }
+        fn exclude_from_backup(&self, _: &std::path::Path) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn set_badge_count(&self, _: Option<u32>) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
 
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -1878,7 +2025,7 @@ fn an_opener_that_quotes_the_sign_in_page_leaves_none_of_it_in_the_log_or_the_ex
 
     // One telemetry per opener: a callsite's problem is admitted once a
     // minute, and every opener's line must reach the export.
-    let platform = Recorder::default();
+    let platform = Recorder;
     let mut log = String::new();
     let mut payloads = Vec::new();
     for (page, error) in openers {
@@ -1934,4 +2081,72 @@ fn an_opener_that_quotes_the_sign_in_page_leaves_none_of_it_in_the_log_or_the_ex
             );
         }
     }
+}
+
+#[test]
+fn telemetry_egress_closes_the_everything_on_disclosure_matrix() {
+    use keeper_core::egress::{compute_egress, org_account_egress, push_egress};
+    use keeper_core::org_account::descriptor;
+    use keeper_core::vm::{EgressKind, Provider};
+
+    const ALL_KINDS: &[EgressKind] = &[
+        EgressKind::Homeserver,
+        EgressKind::Beeper,
+        EgressKind::ModelProvider,
+        EgressKind::Update,
+        EgressKind::Telemetry,
+        EgressKind::Account,
+        EgressKind::PushGateway,
+        EgressKind::AgentsServer,
+        EgressKind::Loopback,
+    ];
+
+    // Wildcard-free exhaustive match: a new `EgressKind` variant makes this
+    // non-exhaustive and fails compilation here as well as in `keeper-core`.
+    for kind in ALL_KINDS {
+        match kind {
+            EgressKind::Homeserver => {}
+            EgressKind::Beeper => {}
+            EgressKind::ModelProvider => {}
+            EgressKind::Update => {}
+            EgressKind::Telemetry => {}
+            EgressKind::Account => {}
+            EgressKind::PushGateway => {}
+            EgressKind::AgentsServer => {}
+            EgressKind::Loopback => {}
+        }
+    }
+
+    let accounts = vec![("https://matrix.beeper.com".to_owned(), Provider::Beeper)];
+    let providers = vec!["https://gw.example.org/v1".to_owned()];
+    let mut out = compute_egress(
+        &accounts,
+        &providers,
+        &["https://agents.example.org".to_owned()],
+        &[],
+        Some("http://127.0.0.1:41773"),
+        "https://github.com/tgorka/keeper/releases/latest/download/latest.json",
+    );
+    let telemetry = Telemetry::open(
+        None,
+        PublicConfig::parse("https://us.i.posthog.com", "phc_synthetic_fixture"),
+    );
+    telemetry.study_config().expect("synthetic study consent");
+    out.extend(telemetry.egress());
+    let account = descriptor::parse_json(
+        r#"{ "version": 1, "id": "acme", "name": "Acme",
+             "auth": { "issuer": "https://id.acme.dev", "client_id": "keeper" },
+             "config": { "url": "https://id.acme.dev/git/keeper-config.git" } }"#,
+    )
+    .expect("descriptor fixture");
+    out.extend(org_account_egress(Some(&account), None));
+    out.extend(push_egress(Some("https://push.example.org")));
+
+    for kind in ALL_KINDS {
+        assert!(
+            out.iter().any(|e| e.kind == *kind),
+            "no entry of kind {kind:?} was disclosed for the everything-on fleet"
+        );
+    }
+    assert_eq!(out.len(), ALL_KINDS.len());
 }

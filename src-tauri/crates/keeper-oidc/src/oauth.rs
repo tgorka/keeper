@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
-use crate::error::CoreError;
+use keeper_core::error::CoreError;
 
 /// The redirect URI registered for the native public client: RFC 8252's
 /// private-use scheme in reverse-DNS form. Its scheme is `client_uri`'s host
@@ -647,10 +647,7 @@ mod tests {
 
     #[test]
     fn the_address_names_the_host_and_the_port_it_names() {
-        assert_eq!(
-            address_of("https://electra.siren-alsephina.ts.net:8451"),
-            "electra.siren-alsephina.ts.net:8451"
-        );
+        assert_eq!(address_of("https://id.acme.dev:8451"), "id.acme.dev:8451");
         assert_eq!(address_of("https://id.acme.dev/realms/x"), "id.acme.dev");
         assert_eq!(address_of("http://127.0.0.1:8008/"), "127.0.0.1:8008");
         // A bare Matrix server name is not a URL: named as typed.
@@ -660,8 +657,8 @@ mod tests {
     #[test]
     fn a_server_that_does_not_answer_is_named_with_its_port() {
         assert_eq!(
-            no_answer("electra.siren-alsephina.ts.net:8451"),
-            "Can't reach electra.siren-alsephina.ts.net:8451: it did not answer within 10 \
+            no_answer("id.acme.dev:8451"),
+            "Can't reach id.acme.dev:8451: it did not answer within 10 \
              seconds. Check that this device is on a network (or VPN) that can reach it."
         );
     }
