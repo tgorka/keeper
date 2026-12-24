@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import * as actions from "./drive-actions";
+import * as inboxDropActions from "./inbox-drop-actions";
 import { JourneyActionDialog, type JourneyActionRequest } from "./journey-action-dialog";
 
 vi.mock("./drive-actions", async (original) => ({
@@ -14,6 +15,11 @@ vi.mock("./drive-actions", async (original) => ({
   destinationOf: vi.fn(),
   createDriveFile: vi.fn(),
   addDriveFiles: vi.fn(),
+}));
+vi.mock("./inbox-drop-actions", async (original) => ({
+  ...(await original<typeof inboxDropActions>()),
+  resolveInboxDestination: vi.fn(),
+  finalizeUploadedPaths: vi.fn(),
 }));
 
 const DOMAIN = { server: "https://hq.example", domain: "tgdrive" };
@@ -168,5 +174,77 @@ describe("an address added where a place is in several drives (E07-REQ-16)", () 
     expect(
       await screen.findByText("This opens in the program for obsidian addresses."),
     ).toBeDefined();
+  });
+
+  it("uses path-based picker and upload when desktop filesShell provides them (C4-REQ-02, C4-REQ-04)", async () => {
+    vi.mocked(inboxDropActions.resolveInboxDestination).mockResolvedValue({
+      folder: { entryId: "e-new", drive: "main", path: "inbox/new" },
+      meantFor: "notes",
+      waits: true,
+    });
+    vi.mocked(inboxDropActions.finalizeUploadedPaths).mockResolvedValue({
+      items: [made("big-50mb.bin")],
+      refused: [{ name: "inbox/new/bad-link", why: "It is a link." }],
+    });
+    const pickSources = vi.fn(async () => ["/tmp/big-50mb.bin", "/tmp/bad-link"]);
+    const uploadPlan = vi.fn(async () => ({
+      domain: DOMAIN.domain,
+      drive: "main",
+      folder: "inbox/new",
+      items: [],
+      files: 1,
+      folders: 0,
+      bytes: 50 * 1024 * 1024,
+      collisions: 0,
+      refused: 1,
+      refusal: null,
+      summary: "1 file, 52.4 MB, into “new”.",
+      question: null,
+      choices: [],
+    }));
+    const uploadRun = vi.fn(async () => ({
+      outcomes: [],
+      folders: [],
+      sent: 1,
+      waiting: 0,
+      unconfirmed: 0,
+      refused: 1,
+      skipped: 0,
+      cancelled: false,
+      summary: "1 file sent, 1 not sent.",
+    }));
+    const onComplete = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <JourneyActionDialog
+        request={{ kind: "add-files", parentId: "notes", parentTitle: "Notes" }}
+        client={client}
+        domain={DOMAIN}
+        filesShell={{
+          rename: vi.fn(),
+          deletePlan: vi.fn(),
+          delete: vi.fn(),
+          pickSources,
+          uploadPlan,
+          uploadRun,
+        }}
+        onClose={onClose}
+        onComplete={onComplete}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder…" }));
+    expect(await screen.findByText("2 items selected")).toBeDefined();
+    expect(pickSources).toHaveBeenCalledWith(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByText(/inbox\/new\/bad-link: It is a link\./)).toBeDefined();
+    expect(uploadPlan).toHaveBeenCalledWith(DOMAIN.domain, "main", "inbox/new", [
+      "/tmp/big-50mb.bin",
+      "/tmp/bad-link",
+    ]);
+    expect(uploadRun).toHaveBeenCalledTimes(1);
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

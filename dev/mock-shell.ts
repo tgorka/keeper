@@ -9450,6 +9450,7 @@ function mockUploadPlan(folder: string, sources: string[]): UploadPlanVm {
       refusal,
     })),
     files: sent.length,
+    folders: 0,
     bytes,
     collisions,
     refused: items.length - sent.length,
@@ -9594,6 +9595,7 @@ async function mockUploadRun(payload: Record<string, unknown>): Promise<UploadRu
   const line = parts.length === 0 ? "Nothing was uploaded." : `${parts.join(", ")}.`;
   return {
     outcomes,
+    folders: [],
     sent: count("sent"),
     waiting: count("waiting"),
     unconfirmed: count("unconfirmed"),
