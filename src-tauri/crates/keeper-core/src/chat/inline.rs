@@ -24,7 +24,7 @@
 //! Choosing a row replaces the token — the `/` and what follows it up to the
 //! caret — and nothing else of the draft.
 
-use crate::agents::id::{OwnedUserId, UserId};
+use keeper_agents::id::{OwnedUserId, UserId};
 
 use crate::chat::commands::{RoomKind, SHRUG};
 use keeper_notes::index::IndexSnapshot;

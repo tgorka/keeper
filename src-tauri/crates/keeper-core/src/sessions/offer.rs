@@ -837,11 +837,11 @@ mod tests {
         }
         assert_eq!(
             vectors["maxNoteBytes"].as_u64(),
-            Some(crate::agents::knowledge::MAX_NOTE_BYTES as u64)
+            Some(keeper_agents::knowledge::MAX_NOTE_BYTES as u64)
         );
         assert_eq!(
             vectors["maxReviewedBytes"].as_u64(),
-            Some(crate::agents::knowledge::MAX_REVIEWED_BYTES as u64)
+            Some(keeper_agents::knowledge::MAX_REVIEWED_BYTES as u64)
         );
     }
 }

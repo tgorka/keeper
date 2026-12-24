@@ -11,18 +11,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use keeper_core::agents::id::{OwnedUserId, UserId};
-use keeper_core::agents::index::Index;
-use keeper_core::agents::label::{Integrity, Label, Readers};
-use keeper_core::agents::log::reader::{hydrate_blob, read_session, ClaimConflict};
-use keeper_core::agents::log::writer::{rotate_at, ChunkWriter};
-use keeper_core::agents::log::{
+use keeper_agents::id::{OwnedUserId, UserId};
+use keeper_agents::label::{Integrity, Label, Readers};
+use keeper_agents::log::reader::{hydrate_blob, read_session, ClaimConflict};
+use keeper_agents::log::writer::{rotate_at, ChunkWriter};
+use keeper_agents::log::{
     AssistantBody, ChunkName, ClaimAction, ClaimBody, CompactBody, ErrorBody, HostSlug, LineBody,
     LogError, LogLine, OpenBody, RunBody, RunState, ToolCallBody, ToolOutcomeWord, ToolResultBody,
     Usage, UserBody, LINE_VERSION,
 };
-use keeper_core::agents::redact::redact_secrets;
-use keeper_core::agents::session::SessionKind;
+use keeper_agents::redact::redact_secrets;
+use keeper_agents::session::SessionKind;
+use keeper_core::agents::index::Index;
 use keeper_core::bots::chat::{
     cancellation, ChatEvent, ChatMessage, ChatOptions, ChatRequest, Role,
 };
@@ -138,7 +138,7 @@ fn chunk_path(session: &Path, name: &str) -> PathBuf {
     session.join("log").join(name)
 }
 
-fn texts(log: &keeper_core::agents::log::reader::SessionLog) -> Vec<String> {
+fn texts(log: &keeper_agents::log::reader::SessionLog) -> Vec<String> {
     log.lines
         .iter()
         .filter_map(|line| match &line.body {
@@ -159,30 +159,30 @@ fn a_torn_tail_of_the_hosts_own_chunk_is_truncated_on_open_and_the_rest_reads() 
     let scratch = Scratch::new();
     let session = &scratch.0;
     {
-        let mut writer = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("open");
+        let mut writer = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("open");
         writer
-            .append(&user_line("electra", 1, at(0), 1, "one"))
+            .append(&user_line("cedar", 1, at(0), 1, "one"))
             .expect("one");
         writer
-            .append(&user_line("electra", 1, at(1), 2, "two"))
+            .append(&user_line("cedar", 1, at(1), 2, "two"))
             .expect("two");
         writer.sync().expect("sync");
     }
-    let path = chunk_path(session, "2026-09-30.electra.1.jsonl");
+    let path = chunk_path(session, "2026-09-30.cedar.1.jsonl");
     let whole = fs::read(&path).expect("chunk");
     // The host died half way through a third line.
     let mut torn = whole.clone();
     torn.extend_from_slice(br#"{"v":1,"id":"01K6DQ"#);
     fs::write(&path, &torn).expect("tear");
 
-    let mut writer = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("reopen");
+    let mut writer = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("reopen");
     assert_eq!(
         fs::read(&path).expect("chunk"),
         whole,
         "truncated to the last newline"
     );
     writer
-        .append(&user_line("electra", 1, at(2), 3, "three"))
+        .append(&user_line("cedar", 1, at(2), 3, "three"))
         .expect("three");
     writer.sync().expect("sync");
 
@@ -196,33 +196,32 @@ fn another_hosts_torn_tail_is_left_alone_and_skipped() {
     let scratch = Scratch::new();
     let session = &scratch.0;
     {
-        let mut hesperia =
-            ChunkWriter::open(session, &host("hesperia"), ROTATE, day()).expect("open");
-        hesperia
-            .append(&user_line("hesperia", 1, at(0), 1, "h1"))
+        let mut hazel = ChunkWriter::open(session, &host("hazel"), ROTATE, day()).expect("open");
+        hazel
+            .append(&user_line("hazel", 1, at(0), 1, "h1"))
             .expect("h1");
-        hesperia.sync().expect("sync");
+        hazel.sync().expect("sync");
     }
-    let theirs = chunk_path(session, "2026-09-30.hesperia.1.jsonl");
+    let theirs = chunk_path(session, "2026-09-30.hazel.1.jsonl");
     let mut torn = fs::read(&theirs).expect("chunk");
     torn.extend_from_slice(br#"{"v":1,"id":"01K6"#);
     fs::write(&theirs, &torn).expect("tear");
 
-    let mut electra = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("open");
-    electra
-        .append(&user_line("electra", 1, at(5), 2, "e1"))
+    let mut cedar = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("open");
+    cedar
+        .append(&user_line("cedar", 1, at(5), 2, "e1"))
         .expect("e1");
-    electra.sync().expect("sync");
+    cedar.sync().expect("sync");
 
     assert_eq!(
         fs::read(&theirs).expect("chunk"),
         torn,
-        "hesperia's bytes untouched"
+        "hazel's bytes untouched"
     );
     let log = read_session(session);
     assert_eq!(texts(&log), ["h1", "e1"]);
     assert_eq!(log.problems.len(), 1, "{:?}", log.problems);
-    assert_eq!(log.problems[0].chunk, "2026-09-30.hesperia.1.jsonl");
+    assert_eq!(log.problems[0].chunk, "2026-09-30.hazel.1.jsonl");
     assert!(log.problems[0].sentence.contains("half a line"));
     assert_eq!(
         fs::read(&theirs).expect("chunk"),
@@ -260,7 +259,7 @@ fn no_chunk_ever_reaches_rotate_at() {
     let scratch = Scratch::new();
     let session = &scratch.0;
     let limit = rotate_at(256 * 1024);
-    let mut writer = ChunkWriter::open(session, &host("electra"), limit, day()).expect("open");
+    let mut writer = ChunkWriter::open(session, &host("cedar"), limit, day()).expect("open");
     // Realistic sizes: mostly short messages, some long answers, now and
     // then a tool result just under the blob threshold.
     for i in 0..10_000u64 {
@@ -271,7 +270,7 @@ fn no_chunk_ever_reaches_rotate_at() {
         };
         let text = "x".repeat(len);
         writer
-            .append(&user_line("electra", 1, at(i as i64), i, &text))
+            .append(&user_line("cedar", 1, at(i as i64), i, &text))
             .expect("append");
     }
     writer.sync().expect("sync");
@@ -291,7 +290,7 @@ fn no_chunk_ever_reaches_rotate_at() {
 fn a_utc_date_change_starts_a_new_chunk() {
     let scratch = Scratch::new();
     let session = &scratch.0;
-    let mut writer = ChunkWriter::open(session, &host("electra"), 40 * 1024, day()).expect("open");
+    let mut writer = ChunkWriter::open(session, &host("cedar"), 40 * 1024, day()).expect("open");
     let late = Utc
         .with_ymd_and_hms(2026, 9, 30, 23, 59, 59)
         .single()
@@ -299,7 +298,7 @@ fn a_utc_date_change_starts_a_new_chunk() {
     // Two chunks on the first day, by size.
     for i in 0..4 {
         writer
-            .append(&user_line("electra", 1, late, i, &"y".repeat(12_000)))
+            .append(&user_line("cedar", 1, late, i, &"y".repeat(12_000)))
             .expect("append");
     }
     let midnight = Utc
@@ -307,9 +306,9 @@ fn a_utc_date_change_starts_a_new_chunk() {
         .single()
         .expect("ts");
     let receipt = writer
-        .append(&user_line("electra", 1, midnight, 9, "tomorrow"))
+        .append(&user_line("cedar", 1, midnight, 9, "tomorrow"))
         .expect("append");
-    assert_eq!(receipt.chunk.to_string(), "2026-10-01.electra.1.jsonl");
+    assert_eq!(receipt.chunk.to_string(), "2026-10-01.cedar.1.jsonl");
     assert_eq!(receipt.offset, 0);
     let names: Vec<String> = chunks_of(session)
         .iter()
@@ -318,9 +317,9 @@ fn a_utc_date_change_starts_a_new_chunk() {
     assert_eq!(
         names,
         [
-            "2026-09-30.electra.1.jsonl",
-            "2026-09-30.electra.2.jsonl",
-            "2026-10-01.electra.1.jsonl"
+            "2026-09-30.cedar.1.jsonl",
+            "2026-09-30.cedar.2.jsonl",
+            "2026-10-01.cedar.1.jsonl"
         ]
     );
 }
@@ -331,7 +330,7 @@ fn a_utc_date_change_starts_a_new_chunk() {
 
 fn result_line(seq: u64, content: String) -> LogLine {
     line(
-        "electra",
+        "cedar",
         1,
         at(seq as i64),
         seq,
@@ -351,7 +350,7 @@ fn result_line(seq: u64, content: String) -> LogLine {
 fn a_body_over_16_kib_becomes_a_blob_written_before_its_line() {
     let scratch = Scratch::new();
     let session = &scratch.0;
-    let mut writer = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("open");
+    let mut writer = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("open");
     let content = "the changelog\n".repeat(1_400);
     let first = result_line(1, content.clone());
     let receipt = writer.append(&first).expect("append");
@@ -405,19 +404,19 @@ fn a_body_over_16_kib_becomes_a_blob_written_before_its_line() {
 fn a_line_still_over_64_kib_after_blobbing_is_refused_and_not_written() {
     let scratch = Scratch::new();
     let session = &scratch.0;
-    let mut writer = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("open");
+    let mut writer = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("open");
     writer
-        .append(&user_line("electra", 1, at(0), 1, "before"))
+        .append(&user_line("cedar", 1, at(0), 1, "before"))
         .expect("before");
-    let mut huge = user_line("electra", 1, at(1), 2, "small body");
+    let mut huge = user_line("cedar", 1, at(1), 2, "small body");
     huge.claim = Some("c".repeat(70 * 1024));
-    let before = fs::read(chunk_path(session, "2026-09-30.electra.1.jsonl")).expect("chunk");
+    let before = fs::read(chunk_path(session, "2026-09-30.cedar.1.jsonl")).expect("chunk");
     assert!(matches!(
         writer.append(&huge),
         Err(LogError::LineTooLong { .. })
     ));
     assert_eq!(
-        fs::read(chunk_path(session, "2026-09-30.electra.1.jsonl")).expect("chunk"),
+        fs::read(chunk_path(session, "2026-09-30.cedar.1.jsonl")).expect("chunk"),
         before
     );
 }
@@ -435,7 +434,7 @@ fn the_writer_refuses_a_symlinked_log_directory() {
     fs::create_dir_all(&session).expect("session");
     std::os::unix::fs::symlink(&elsewhere.0, session.join("log")).expect("link");
     assert!(matches!(
-        ChunkWriter::open(&session, &host("electra"), ROTATE, day()),
+        ChunkWriter::open(&session, &host("cedar"), ROTATE, day()),
         Err(LogError::Symlink { .. })
     ));
     assert_eq!(fs::read_dir(&elsewhere.0).expect("target").count(), 0);
@@ -445,9 +444,9 @@ fn the_writer_refuses_a_symlinked_log_directory() {
     fs::create_dir_all(other.0.join("log")).expect("log");
     let target = elsewhere.0.join("x.jsonl");
     fs::write(&target, b"").expect("target");
-    std::os::unix::fs::symlink(&target, chunk_path(&other.0, "2026-09-30.electra.1.jsonl"))
+    std::os::unix::fs::symlink(&target, chunk_path(&other.0, "2026-09-30.cedar.1.jsonl"))
         .expect("link");
-    assert!(ChunkWriter::open(&other.0, &host("electra"), ROTATE, day()).is_err());
+    assert!(ChunkWriter::open(&other.0, &host("cedar"), ROTATE, day()).is_err());
     assert_eq!(fs::read(&target).expect("target"), b"");
 }
 
@@ -456,21 +455,20 @@ fn a_writer_never_appends_a_line_of_another_host() {
     let scratch = Scratch::new();
     let session = &scratch.0;
     {
-        let mut hesperia =
-            ChunkWriter::open(session, &host("hesperia"), ROTATE, day()).expect("open");
-        hesperia
-            .append(&user_line("hesperia", 1, at(0), 1, "mine"))
+        let mut hazel = ChunkWriter::open(session, &host("hazel"), ROTATE, day()).expect("open");
+        hazel
+            .append(&user_line("hazel", 1, at(0), 1, "mine"))
             .expect("mine");
     }
-    let theirs = chunk_path(session, "2026-09-30.hesperia.1.jsonl");
+    let theirs = chunk_path(session, "2026-09-30.hazel.1.jsonl");
     let before = fs::read(&theirs).expect("chunk");
-    let mut electra = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("open");
+    let mut cedar = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("open");
     assert!(matches!(
-        electra.append(&user_line("hesperia", 1, at(1), 2, "forged")),
+        cedar.append(&user_line("hazel", 1, at(1), 2, "forged")),
         Err(LogError::ForeignHost { .. })
     ));
     assert_eq!(fs::read(&theirs).expect("chunk"), before);
-    assert_eq!(chunks_of(session).len(), 1, "electra opened nothing");
+    assert_eq!(chunks_of(session).len(), 1, "cedar opened nothing");
 }
 
 // ---------------------------------------------------------------------------
@@ -481,29 +479,29 @@ fn a_writer_never_appends_a_line_of_another_host() {
 fn two_hosts_chunks_merge_by_ts_host_id() {
     let scratch = Scratch::new();
     let session = &scratch.0;
-    let mut electra = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("e");
-    let mut hesperia = ChunkWriter::open(session, &host("hesperia"), ROTATE, day()).expect("h");
-    electra
-        .append(&user_line("electra", 1, at(0), 1, "e@0"))
+    let mut cedar = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("e");
+    let mut hazel = ChunkWriter::open(session, &host("hazel"), ROTATE, day()).expect("h");
+    cedar
+        .append(&user_line("cedar", 1, at(0), 1, "e@0"))
         .expect("w");
-    electra
-        .append(&user_line("electra", 1, at(20), 2, "e@20"))
+    cedar
+        .append(&user_line("cedar", 1, at(20), 2, "e@20"))
         .expect("w");
-    electra
-        .append(&user_line("electra", 1, at(30), 3, "e@30"))
+    cedar
+        .append(&user_line("cedar", 1, at(30), 3, "e@30"))
         .expect("w");
-    hesperia
-        .append(&user_line("hesperia", 1, at(10), 4, "h@10"))
+    hazel
+        .append(&user_line("hazel", 1, at(10), 4, "h@10"))
         .expect("w");
-    hesperia
-        .append(&user_line("hesperia", 1, at(30), 5, "h@30"))
+    hazel
+        .append(&user_line("hazel", 1, at(30), 5, "h@30"))
         .expect("w");
     // Same ts and host: the id decides.
-    hesperia
-        .append(&user_line("hesperia", 1, at(40), 7, "h@40b"))
+    hazel
+        .append(&user_line("hazel", 1, at(40), 7, "h@40b"))
         .expect("w");
-    hesperia
-        .append(&user_line("hesperia", 1, at(40), 6, "h@40a"))
+    hazel
+        .append(&user_line("hazel", 1, at(40), 6, "h@40a"))
         .expect("w");
     let log = read_session(session);
     assert_eq!(
@@ -517,37 +515,37 @@ fn a_superseded_epochs_late_lines_are_dropped() {
     let scratch = Scratch::new();
     let session = &scratch.0;
     let t = 60_000;
-    let mut electra = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("e");
-    let mut hesperia = ChunkWriter::open(session, &host("hesperia"), ROTATE, day()).expect("h");
-    electra
-        .append(&claim_line("electra", 1, at(0), 1, "$c1"))
+    let mut cedar = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("e");
+    let mut hazel = ChunkWriter::open(session, &host("hazel"), ROTATE, day()).expect("h");
+    cedar
+        .append(&claim_line("cedar", 1, at(0), 1, "$c1"))
         .expect("w");
-    electra
-        .append(&user_line("electra", 1, at(t - 5_000), 2, "before"))
+    cedar
+        .append(&user_line("cedar", 1, at(t - 5_000), 2, "before"))
         .expect("w");
-    hesperia
-        .append(&claim_line("hesperia", 2, at(t), 3, "$c2"))
+    hazel
+        .append(&claim_line("hazel", 2, at(t), 3, "$c2"))
         .expect("w");
-    electra
-        .append(&user_line("electra", 1, at(t + 5_000), 4, "late"))
+    cedar
+        .append(&user_line("cedar", 1, at(t + 5_000), 4, "late"))
         .expect("w");
-    hesperia
-        .append(&user_line("hesperia", 2, at(t + 6_000), 5, "after"))
+    hazel
+        .append(&user_line("hazel", 2, at(t + 6_000), 5, "after"))
         .expect("w");
     // The loser notices: its `lost` is written after the takeover by nature.
-    let mut lost = claim_line("electra", 1, at(t + 7_000), 6, "$c1");
+    let mut lost = claim_line("cedar", 1, at(t + 7_000), 6, "$c1");
     if let LineBody::Claim(body) = &mut lost.body {
         body.action = ClaimAction::Lost;
     }
-    electra.append(&lost).expect("w");
+    cedar.append(&lost).expect("w");
 
     let log = read_session(session);
     assert_eq!(texts(&log), ["before", "after"]);
     assert!(!log.conflicted());
     assert_eq!(log.problems.len(), 1);
     assert!(log.problems[0].sentence.contains("newer epoch"));
-    // The dropped line is named where it is: electra's chunk, line 3.
-    assert_eq!(log.problems[0].chunk, "2026-09-30.electra.1.jsonl");
+    // The dropped line is named where it is: cedar's chunk, line 3.
+    assert_eq!(log.problems[0].chunk, "2026-09-30.cedar.1.jsonl");
     assert_eq!(log.problems[0].line, Some(3));
     assert!(
         log.lines.iter().any(|line| matches!(
@@ -560,17 +558,17 @@ fn a_superseded_epochs_late_lines_are_dropped() {
     // Only an acquisition fences: a release at a newer epoch drops nothing,
     // and two releases of one epoch with different events are no conflict.
     let calm = Scratch::new();
-    let mut only = ChunkWriter::open(&calm.0, &host("electra"), ROTATE, day()).expect("e");
-    only.append(&claim_line("electra", 1, at(0), 1, "$c1"))
+    let mut only = ChunkWriter::open(&calm.0, &host("cedar"), ROTATE, day()).expect("e");
+    only.append(&claim_line("cedar", 1, at(0), 1, "$c1"))
         .expect("w");
     for (seq, event) in [(2, "$r1"), (3, "$r2")] {
-        let mut released = claim_line("electra", 2, at(t), seq, event);
+        let mut released = claim_line("cedar", 2, at(t), seq, event);
         if let LineBody::Claim(body) = &mut released.body {
             body.action = ClaimAction::Released;
         }
         only.append(&released).expect("w");
     }
-    only.append(&user_line("electra", 1, at(t + 5_000), 4, "kept"))
+    only.append(&user_line("cedar", 1, at(t + 5_000), 4, "kept"))
         .expect("w");
     let log = read_session(&calm.0);
     assert_eq!(texts(&log), ["kept"]);
@@ -581,17 +579,17 @@ fn a_superseded_epochs_late_lines_are_dropped() {
 fn a_double_acquire_at_one_epoch_is_a_conflict() {
     let scratch = Scratch::new();
     let session = &scratch.0;
-    let mut electra = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("e");
-    let mut hesperia = ChunkWriter::open(session, &host("hesperia"), ROTATE, day()).expect("h");
-    electra
-        .append(&claim_line("electra", 2, at(0), 1, "$a"))
+    let mut cedar = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("e");
+    let mut hazel = ChunkWriter::open(session, &host("hazel"), ROTATE, day()).expect("h");
+    cedar
+        .append(&claim_line("cedar", 2, at(0), 1, "$a"))
         .expect("w");
-    hesperia
-        .append(&claim_line("hesperia", 2, at(10), 2, "$b"))
+    hazel
+        .append(&claim_line("hazel", 2, at(10), 2, "$b"))
         .expect("w");
     // The same claim event logged twice is not a conflict.
-    hesperia
-        .append(&claim_line("hesperia", 2, at(20), 3, "$b"))
+    hazel
+        .append(&claim_line("hazel", 2, at(20), 3, "$b"))
         .expect("w");
     let log = read_session(session);
     assert_eq!(
@@ -607,10 +605,10 @@ fn a_double_acquire_at_one_epoch_is_a_conflict() {
         .any(|p| p.sentence.contains("conflicted")));
 
     let calm = Scratch::new();
-    let mut only = ChunkWriter::open(&calm.0, &host("electra"), ROTATE, day()).expect("e");
-    only.append(&claim_line("electra", 2, at(0), 1, "$a"))
+    let mut only = ChunkWriter::open(&calm.0, &host("cedar"), ROTATE, day()).expect("e");
+    only.append(&claim_line("cedar", 2, at(0), 1, "$a"))
         .expect("w");
-    only.append(&claim_line("electra", 2, at(10), 2, "$a"))
+    only.append(&claim_line("cedar", 2, at(10), 2, "$a"))
         .expect("w");
     assert!(!read_session(&calm.0).conflicted());
 }
@@ -788,7 +786,7 @@ struct Logging {
 impl Logging {
     fn next(&mut self, parent: Option<Ulid>, body: LineBody) -> Ulid {
         self.seq += 1;
-        let mut entry = line("electra", 1, at(self.seq as i64 * 10), self.seq, body);
+        let mut entry = line("cedar", 1, at(self.seq as i64 * 10), self.seq, body);
         entry.parent = parent;
         let id = entry.id;
         self.writer.append(&entry).expect("append");
@@ -867,7 +865,7 @@ async fn logged_turn(session: &Path, secret: Option<&str>) -> String {
     };
 
     let state = Arc::new(Mutex::new(Logging {
-        writer: ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("writer"),
+        writer: ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("writer"),
         seq: 0,
         text: String::new(),
         finish: String::new(),
@@ -997,8 +995,7 @@ async fn a_secret_never_reaches_the_log() {
 
     // Every other field a model or a tool writes: a summary, an error, and a
     // result large enough to become a blob.
-    let mut writer =
-        ChunkWriter::open(&scratch.0, &host("electra"), ROTATE, day()).expect("writer");
+    let mut writer = ChunkWriter::open(&scratch.0, &host("cedar"), ROTATE, day()).expect("writer");
     let summary = format!("Earlier the deploy token {secret} was read.");
     for (seq, body) in [
         (
@@ -1017,7 +1014,7 @@ async fn a_secret_never_reaches_the_log() {
         ),
     ] {
         writer
-            .append(&line("electra", 1, at(seq * 10), seq as u64, body))
+            .append(&line("cedar", 1, at(seq * 10), seq as u64, body))
             .expect("append");
     }
     let big = format!("{}\nThe token is {secret}.", "x".repeat(20_000));
@@ -1047,20 +1044,20 @@ fn yesterdays_torn_tail_is_repaired_when_the_host_reopens_today() {
     let scratch = Scratch::new();
     let session = &scratch.0;
     {
-        let mut writer = ChunkWriter::open(session, &host("electra"), ROTATE, day()).expect("open");
+        let mut writer = ChunkWriter::open(session, &host("cedar"), ROTATE, day()).expect("open");
         writer
-            .append(&user_line("electra", 1, at(0), 1, "yesterday"))
+            .append(&user_line("cedar", 1, at(0), 1, "yesterday"))
             .expect("w");
         writer.sync().expect("sync");
     }
-    let path = chunk_path(session, "2026-09-30.electra.1.jsonl");
+    let path = chunk_path(session, "2026-09-30.cedar.1.jsonl");
     let whole = fs::read(&path).expect("chunk");
     let mut torn = whole.clone();
     torn.extend_from_slice(br#"{"v":1,"id":"01K6"#);
     fs::write(&path, &torn).expect("tear");
 
     let tomorrow = day().succ_opt().expect("tomorrow");
-    let writer = ChunkWriter::open(session, &host("electra"), ROTATE, tomorrow).expect("reopen");
+    let writer = ChunkWriter::open(session, &host("cedar"), ROTATE, tomorrow).expect("reopen");
     assert_eq!(
         fs::read(&path).expect("chunk"),
         whole,
@@ -1078,22 +1075,22 @@ fn yesterdays_torn_tail_is_repaired_when_the_host_reopens_today() {
 fn a_chunk_bound_too_small_for_an_inline_body_is_refused() {
     let scratch = Scratch::new();
     assert!(matches!(
-        ChunkWriter::open(&scratch.0, &host("electra"), rotate_at(16 * 1024), day()),
+        ChunkWriter::open(&scratch.0, &host("cedar"), rotate_at(16 * 1024), day()),
         Err(LogError::RotateTooSmall { .. })
     ));
-    assert!(ChunkWriter::open(&scratch.0, &host("electra"), 32 * 1024, day()).is_ok());
+    assert!(ChunkWriter::open(&scratch.0, &host("cedar"), 32 * 1024, day()).is_ok());
 }
 
 #[test]
 fn a_raw_line_after_midnight_starts_a_new_chunk() {
     let scratch = Scratch::new();
-    let mut writer = ChunkWriter::open(&scratch.0, &host("electra"), ROTATE, day()).expect("open");
+    let mut writer = ChunkWriter::open(&scratch.0, &host("cedar"), ROTATE, day()).expect("open");
     let first = writer.append_line(day(), "{}").expect("first");
     let next = writer
         .append_line(day().succ_opt().expect("tomorrow"), "{}")
         .expect("next");
-    assert_eq!(first.chunk.to_string(), "2026-09-30.electra.1.jsonl");
-    assert_eq!(next.chunk.to_string(), "2026-10-01.electra.1.jsonl");
+    assert_eq!(first.chunk.to_string(), "2026-09-30.cedar.1.jsonl");
+    assert_eq!(next.chunk.to_string(), "2026-10-01.cedar.1.jsonl");
 }
 
 #[cfg(unix)]
@@ -1104,14 +1101,11 @@ fn a_chunk_that_is_a_link_is_named_as_a_problem() {
     fs::create_dir_all(scratch.0.join("log")).expect("log");
     let target = elsewhere.0.join("x.jsonl");
     fs::write(&target, b"").expect("target");
-    std::os::unix::fs::symlink(
-        &target,
-        chunk_path(&scratch.0, "2026-09-30.hesperia.1.jsonl"),
-    )
-    .expect("link");
+    std::os::unix::fs::symlink(&target, chunk_path(&scratch.0, "2026-09-30.hazel.1.jsonl"))
+        .expect("link");
     let log = read_session(&scratch.0);
     assert_eq!(log.problems.len(), 1, "{:?}", log.problems);
-    assert_eq!(log.problems[0].chunk, "2026-09-30.hesperia.1.jsonl");
+    assert_eq!(log.problems[0].chunk, "2026-09-30.hazel.1.jsonl");
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,7 +1131,8 @@ fn the_index_answers_with_the_logs_gone() {
     let scratch = Scratch::new();
     let zone = scratch.0.join("60-sessions");
     copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agents/sessions"),
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../keeper-agents/tests/fixtures/agents/sessions"),
         &zone,
     );
     let session_dir = zone.join(FIXTURE_SESSION);
@@ -1163,7 +1158,7 @@ fn the_index_answers_with_the_logs_gone() {
     );
     assert_eq!(row.scope, ["tgdrive", "neuradrive"]);
     assert_eq!(row.run.as_deref(), Some("blocked"));
-    assert_eq!(row.claim_host.as_deref(), Some("hesperia"));
+    assert_eq!(row.claim_host.as_deref(), Some("hazel"));
     assert_eq!(row.claim_epoch, Some(2));
     assert_eq!(row.lines, 11);
     assert_eq!(row.last_ts.as_deref(), Some("2026-09-30T09:00:03.000Z"));
@@ -1171,19 +1166,19 @@ fn the_index_answers_with_the_logs_gone() {
     assert!(!index.seen(FIXTURE_SESSION, "$other:h").expect("seen"));
     let chunks = index.chunks(FIXTURE_SESSION).expect("chunks");
     assert_eq!(chunks.len(), 2);
-    assert_eq!(chunks[1].host, "hesperia");
+    assert_eq!(chunks[1].host, "hazel");
 
     let cards = index.cards(FIXTURE_SESSION).expect("cards");
     assert_eq!(cards.len(), 1, "only the file tagged task");
     assert_eq!(cards[0].rel, "card-release-notes.md");
     assert_eq!(cards[0].run.as_deref(), Some("blocked"));
     assert_eq!(cards[0].assignee.as_deref(), Some("amelia"));
-    assert_eq!(cards[0].host.as_deref(), Some("electra"));
+    assert_eq!(cards[0].host.as_deref(), Some("cedar"));
     assert_eq!(cards[0].requested_by.as_deref(), Some("@tgorka:h"));
 
     // `apply` after an append changes exactly that session's row.
     fs::rename(scratch.0.join("log-away"), session_dir.join("log")).expect("restore");
-    let other_agent = keeper_core::agents::session::parse_session_agent_toml(
+    let other_agent = keeper_agents::session::parse_session_agent_toml(
         &fs::read_to_string(session_dir.join("agent.toml"))
             .expect("toml")
             .replace("amelia", "winston"),
@@ -1194,9 +1189,9 @@ fn the_index_answers_with_the_logs_gone() {
         .expect("add");
     let other_before = index.session("active/2026-09-30-other").expect("q");
     let mut writer =
-        ChunkWriter::open(&session_dir, &host("hesperia"), ROTATE, day()).expect("writer");
+        ChunkWriter::open(&session_dir, &host("hazel"), ROTATE, day()).expect("writer");
     let mut appended = line(
-        "hesperia",
+        "hazel",
         2,
         Utc.with_ymd_and_hms(2026, 9, 30, 9, 5, 0)
             .single()
@@ -1283,7 +1278,8 @@ fn where_a_card_runs_comes_from_its_sessions_log() {
     let scratch = Scratch::new();
     let zone = scratch.0.join("60-sessions");
     copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agents/sessions"),
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../keeper-agents/tests/fixtures/agents/sessions"),
         &zone,
     );
     let session_dir = zone.join(FIXTURE_SESSION);
@@ -1293,22 +1289,22 @@ fn where_a_card_runs_comes_from_its_sessions_log() {
         .refresh_session(FIXTURE_SESSION, Some(&pool_of(&pool)))
         .expect("refresh")
         .expect("an agent session");
-    assert_eq!(row.claim_host.as_deref(), Some("hesperia"));
+    assert_eq!(row.claim_host.as_deref(), Some("hazel"));
     let cards = index.cards(FIXTURE_SESSION).expect("cards");
-    assert_eq!(cards[0].host.as_deref(), Some("electra"), "the pin");
+    assert_eq!(cards[0].host.as_deref(), Some("cedar"), "the pin");
     assert_eq!(row.run.as_deref(), Some("blocked"));
     assert_eq!(row.waiting(), None, "blocked is not waiting");
     assert_eq!(row.lines, 11);
 
-    // electra's chunk is rewritten to the same size: no refresh reads it.
-    let electra = session_dir.join("log/2026-09-30.electra.1.jsonl");
-    let size = fs::metadata(&electra).expect("electra").len();
-    let electra_bytes = fs::read(&electra).expect("electra");
-    fs::write(&electra, "x".repeat(size as usize)).expect("same size");
+    // cedar's chunk is rewritten to the same size: no refresh reads it.
+    let cedar = session_dir.join("log/2026-09-30.cedar.1.jsonl");
+    let size = fs::metadata(&cedar).expect("cedar").len();
+    let cedar_bytes = fs::read(&cedar).expect("cedar");
+    fs::write(&cedar, "x".repeat(size as usize)).expect("same size");
     let mut writer =
-        ChunkWriter::open(&session_dir, &host("hesperia"), ROTATE, day()).expect("writer");
+        ChunkWriter::open(&session_dir, &host("hazel"), ROTATE, day()).expect("writer");
     let mut waiting = line(
-        "hesperia",
+        "hazel",
         2,
         Utc.with_ymd_and_hms(2026, 9, 30, 9, 5, 0)
             .single()
@@ -1316,7 +1312,7 @@ fn where_a_card_runs_comes_from_its_sessions_log() {
         12,
         LineBody::Run(RunBody {
             state: RunState::Waiting,
-            detail: Some("hesperia — a live host".to_owned()),
+            detail: Some("hazel — a live host".to_owned()),
             step: None,
         }),
     );
@@ -1326,13 +1322,13 @@ fn where_a_card_runs_comes_from_its_sessions_log() {
         .refresh_session(FIXTURE_SESSION, None)
         .expect("refresh")
         .expect("row");
-    assert_eq!(row.lines, 12, "one line read, electra's bytes untouched");
+    assert_eq!(row.lines, 12, "one line read, cedar's bytes untouched");
     assert_eq!(row.run.as_deref(), Some("waiting"));
-    assert_eq!(row.waiting(), Some("hesperia — a live host"));
-    assert_eq!(row.claim_host.as_deref(), Some("hesperia"));
+    assert_eq!(row.waiting(), Some("hazel — a live host"));
+    assert_eq!(row.claim_host.as_deref(), Some("hazel"));
 
     let mut released = line(
-        "hesperia",
+        "hazel",
         2,
         Utc.with_ymd_and_hms(2026, 9, 30, 9, 6, 0)
             .single()
@@ -1356,22 +1352,19 @@ fn where_a_card_runs_comes_from_its_sessions_log() {
 
     // A chunk that shrank is a rewrite, not an append: it is read whole
     // again, and the release it no longer holds is gone from the row.
-    fs::write(&electra, &electra_bytes).expect("restore");
-    let hesperia = session_dir.join("log").join(
-        writer
-            .current_chunk()
-            .expect("hesperia's chunk")
-            .to_string(),
-    );
-    let text = fs::read_to_string(&hesperia).expect("chunk");
+    fs::write(&cedar, &cedar_bytes).expect("restore");
+    let hazel = session_dir
+        .join("log")
+        .join(writer.current_chunk().expect("hazel's chunk").to_string());
+    let text = fs::read_to_string(&hazel).expect("chunk");
     let cut = text.trim_end_matches('\n').rfind('\n').expect("two lines") + 1;
-    fs::write(&hesperia, &text[..cut]).expect("shrink");
+    fs::write(&hazel, &text[..cut]).expect("shrink");
     let row = index
         .refresh_session(FIXTURE_SESSION, None)
         .expect("refresh")
         .expect("row");
     assert_eq!(row.lines, 12);
-    assert_eq!(row.claim_host.as_deref(), Some("hesperia"));
+    assert_eq!(row.claim_host.as_deref(), Some("hazel"));
 
     // Cards wherever the pool reads them (R52); never under log/ or
     // workspace/.
@@ -1414,7 +1407,7 @@ fn where_a_card_runs_comes_from_its_sessions_log() {
 fn a_refresh_agrees_with_a_whole_read_whatever_the_order() {
     let toml = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/agents/sessions")
+            .join("../keeper-agents/tests/fixtures/agents/sessions")
             .join(FIXTURE_SESSION)
             .join("agent.toml"),
     )
@@ -1434,7 +1427,7 @@ fn a_refresh_agrees_with_a_whole_read_whatever_the_order() {
         fs::write(dir.join("agent.toml"), &toml).expect("agent.toml");
         let mut index = Index::open(&zone).expect("open");
         index.refresh_session("active/s", None).expect("first read");
-        let hosts = ["electra", "hesperia", "kalypso"];
+        let hosts = ["cedar", "hazel", "linden"];
         for seq in 0..30u64 {
             let slug = hosts[next(3) as usize];
             let epoch = 1 + next(3);
@@ -1503,7 +1496,7 @@ fn a_refresh_fences_a_superseded_epochs_late_line() {
     fs::create_dir_all(dir.join("log")).expect("log");
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/agents/sessions")
+            .join("../keeper-agents/tests/fixtures/agents/sessions")
             .join(FIXTURE_SESSION)
             .join("agent.toml"),
         dir.join("agent.toml"),
@@ -1523,10 +1516,10 @@ fn a_refresh_fences_a_superseded_epochs_late_line() {
     };
     let mut index = Index::open(&zone).expect("open");
     index.refresh_session("active/s", None).expect("first read");
-    append("hesperia", &claim_line("hesperia", 2, at(1), 1, "$e2"));
+    append("hazel", &claim_line("hazel", 2, at(1), 1, "$e2"));
     index.refresh_session("active/s", None).expect("refresh");
     let stale = line(
-        "electra",
+        "cedar",
         1,
         at(2),
         2,
@@ -1536,7 +1529,7 @@ fn a_refresh_fences_a_superseded_epochs_late_line() {
             step: None,
         }),
     );
-    append("electra", &stale);
+    append("cedar", &stale);
     let row = index
         .refresh_session("active/s", None)
         .expect("refresh")
@@ -1552,7 +1545,8 @@ fn a_refresh_reads_a_bounded_amount_of_log() {
     let scratch = Scratch::new();
     let zone = scratch.0.join("60-sessions");
     copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agents/sessions"),
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../keeper-agents/tests/fixtures/agents/sessions"),
         &zone,
     );
     let session_dir = zone.join(FIXTURE_SESSION);
@@ -1562,7 +1556,7 @@ fn a_refresh_reads_a_bounded_amount_of_log() {
         .expect("refresh")
         .expect("row");
     let mut writer =
-        ChunkWriter::open(&session_dir, &host("hesperia"), ROTATE, day()).expect("writer");
+        ChunkWriter::open(&session_dir, &host("hazel"), ROTATE, day()).expect("writer");
     let base = Utc
         .with_ymd_and_hms(2026, 9, 30, 10, 0, 0)
         .single()
@@ -1570,7 +1564,7 @@ fn a_refresh_reads_a_bounded_amount_of_log() {
     let mut one = 0;
     for seq in 0..20u64 {
         let mut written = user_line(
-            "hesperia",
+            "hazel",
             2,
             base + chrono::Duration::seconds(seq as i64),
             100 + seq,

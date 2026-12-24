@@ -737,3 +737,16 @@ pub enum CoreError {
     #[error("internal error: {0}")]
     Internal(String),
 }
+
+impl From<keeper_agents::bots::deliverable::DeliverableError> for CoreError {
+    fn from(error: keeper_agents::bots::deliverable::DeliverableError) -> Self {
+        match error {
+            keeper_agents::bots::deliverable::DeliverableError::Unsupported(msg) => {
+                Self::Unsupported(msg)
+            }
+            keeper_agents::bots::deliverable::DeliverableError::Internal(msg) => {
+                Self::Internal(msg)
+            }
+        }
+    }
+}

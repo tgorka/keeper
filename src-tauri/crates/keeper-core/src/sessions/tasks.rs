@@ -26,17 +26,16 @@
 //! executes the plan. Nothing here opens a file, and nothing here mints an id —
 //! a task keeper did not author keeps its bytes (FR-121).
 
-use crate::agents::id::UserId;
+use keeper_agents::id::UserId;
 
-use crate::agents::card::{ALLOWED_BY, SCHEDULED_BY};
 use crate::sessions::files::{check_rel, FileVerbError};
 use crate::sessions::plan::{Plan, PlanStep};
 use crate::sessions::shape::TaskStatus;
+use keeper_agents::card::{ALLOWED_BY, SCHEDULED_BY};
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::order::{drop_order, renumbered_order, set_order_in};
 
-/// The frontmatter key that decides a card's column.
-pub const TASK_STATUS_KEY: &str = "status";
+pub use keeper_agents::session_constants::TASK_STATUS_KEY;
 
 /// One member of a column, as the shell read it.
 ///

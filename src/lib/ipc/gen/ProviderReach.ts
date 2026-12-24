@@ -4,7 +4,7 @@
  * Whether an endpoint answered, in the two words the app already uses for a
  * remote it cannot reach.
  *
- * Deliberately [`ConnectionStatus`]'s vocabulary rather than a third spelling
+ * Deliberately `ConnectionStatus`'s vocabulary rather than a third spelling
  * of the same fact: `keeper-sync` calls an unreachable folder's state
  * `offline` (`profile/mod.rs`, `progress.rs`'s status line) and the Matrix
  * connection pill calls a dead homeserver `offline` too. A chat endpoint that

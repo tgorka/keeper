@@ -1798,7 +1798,7 @@ fn agent_commands_keep_history_and_create_no_phantom_prompt() {
 #[test]
 fn agent_commands_filter_capabilities_and_never_send_unknown_commands_as_prose() {
     use crate::commands::{preview, Offers};
-    use keeper_core::bots::chat::Effort;
+    use keeper_agents::bots::chat::Effort;
     use keeper_core::vm::ChatCommandVerdictVm;
     let none = Offers::default();
     let names = |offers: Offers| {

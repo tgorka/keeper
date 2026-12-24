@@ -2,7 +2,7 @@
 //! the person heard a spoken agent answer — the heard row's metadata — and
 //! which moves stop it.
 
-use keeper_core::agents::log::HeardReason;
+use keeper_agents::log::HeardReason;
 use keeper_core::voice::backchannel::Utterance;
 use keeper_core::voice::{Effect, TurnEvent, TurnState};
 use keeper_hq_client::sessions::AgentSessionRef;

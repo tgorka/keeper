@@ -651,7 +651,7 @@ fn run_step(zone: &Path, step: &PlanStep) -> Result<(), ExecError> {
                     found.len() == files.len()
                         && found.iter().all(|(name, bytes)| {
                             files.get(name).map(String::as_str)
-                                == Some(keeper_core::agents::approval::sha256_hex(bytes).as_str())
+                                == Some(keeper_agents::approval::sha256_hex(bytes).as_str())
                         })
                 })
             };
@@ -2489,7 +2489,7 @@ mod tests {
                     .map(|(name, text)| {
                         (
                             (*name).to_owned(),
-                            keeper_core::agents::approval::sha256_hex(text.as_bytes()),
+                            keeper_agents::approval::sha256_hex(text.as_bytes()),
                         )
                     })
                     .collect(),

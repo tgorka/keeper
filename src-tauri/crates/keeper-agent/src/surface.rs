@@ -11,7 +11,7 @@
 //! The surface tools — a request into the person's focused device over the
 //! agent's Matrix room — left keeper in 108.2 (DW-E106-1).
 
-use keeper_core::agents::drive::{self, DriveDecl};
+use keeper_agents::drive::{self, DriveDecl};
 
 use crate::drive::DriveFolder;
 
@@ -31,9 +31,9 @@ pub struct DriveRef {
 pub fn declared(profile: &DriveFolder) -> Result<DriveDecl, String> {
     let zone = profile
         .agents_root()
-        .ok_or_else(|| keeper_core::agents::zone::NO_DRIVE.to_owned())?;
+        .ok_or_else(|| keeper_agents::zone::NO_DRIVE.to_owned())?;
     let text = read_text(&zone, drive::FILE_NAME)?
-        .ok_or_else(|| keeper_core::agents::zone::NO_DRIVE.to_owned())?;
+        .ok_or_else(|| keeper_agents::zone::NO_DRIVE.to_owned())?;
     drive::parse(&text).map_err(|refusal| refusal.sentence())
 }
 

@@ -8,7 +8,7 @@ use crate::approvals::{self, Decisions, ShownApprovalVm};
 use crate::sessions::{self, AgentSessionRef};
 use crate::settings::{self, AgentSettingsChange, AgentSettingsPick};
 use crate::{drives, live, timeline, Hq, HqError};
-use keeper_core::bots::chat::Effort;
+use keeper_agents::bots::chat::Effort;
 use keeper_core::chat::commands::{
     self, ArgMode, CommandSpec, Context, Place, Resolution, RoomKind,
 };

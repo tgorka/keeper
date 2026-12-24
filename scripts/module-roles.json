@@ -6,6 +6,7 @@
   "keeper-accounts-api": "contract",
   "keeper-app-api": "contract",
   "keeper-agent": "legacy",
+  "keeper-agents": "legacy",
   "keeper-calendar": "implementation",
   "keeper-calendar-api": "contract",
   "keeper-cli": "composition-root",

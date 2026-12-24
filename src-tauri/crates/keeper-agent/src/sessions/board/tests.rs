@@ -146,7 +146,7 @@ type Card = (
     Option<String>,
 );
 
-fn key(vm: Option<&keeper_core::agents::card::CardKeyVm>) -> Option<String> {
+fn key(vm: Option<&keeper_agents::card::CardKeyVm>) -> Option<String> {
     vm.map(|key| {
         if key.readable {
             key.value.clone()
@@ -285,7 +285,7 @@ fn board_projection_fixture() {
 /// One `claim acquired` line by `electra`, as a host's writer leaves it.
 fn claimed_by_electra(session: &std::path::Path) {
     use chrono::{TimeZone, Utc};
-    use keeper_core::agents::log::{
+    use keeper_agents::log::{
         ClaimAction, ClaimBody, HostSlug, LineBody, LogLine, LINE_VERSION, LOG_DIR,
     };
 

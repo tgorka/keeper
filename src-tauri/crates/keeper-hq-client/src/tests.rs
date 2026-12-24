@@ -1737,7 +1737,7 @@ async fn a_heard_mark_is_stored_as_the_mark_the_runtime_reads() {
     mark.handed(33);
     mark.spoken();
     let metadata = mark
-        .metadata(keeper_core::agents::log::HeardReason::Stop)
+        .metadata(keeper_agents::log::HeardReason::Stop)
         .expect("a mark");
     hq.spoken_heard(&ask.key, metadata).expect("written");
 

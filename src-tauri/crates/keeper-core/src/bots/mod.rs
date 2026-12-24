@@ -15,20 +15,18 @@
 //! 108.3c is not rewritten on its way out.
 
 pub mod audit;
-pub mod context_files;
-pub mod deliverable;
 pub mod grant;
 pub mod identity;
 pub mod remote;
 pub mod session;
 pub mod store;
-pub mod tools;
 
 pub use crate::providers::{
     delete_provider_token, provider_token_key, save_provider_token, Provider, ProviderHealth,
     ProviderHealthState,
 };
 pub use crate::providers::{discover, embed};
+pub use keeper_agents::bots::{context_files, deliverable, tools};
 pub use keeper_llm::{chat, error, http, quirks, sse, url};
 pub use keeper_llm::{
     parse_base_url, parse_bot_target, BaseUrl, BaseUrlError, BotTargetError, Endpoint, ProviderKind,
