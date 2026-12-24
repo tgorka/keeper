@@ -22,7 +22,10 @@
 import {
   Archive,
   ArchiveRestore,
+  ArrowDown,
   Bot,
+  Check,
+  Copy,
   FileText,
   LogOut,
   Pencil,
@@ -34,14 +37,25 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { type CoreInput, type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { formatRoomTimestamp } from "@/lib/format-time";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { cn } from "@/lib/utils";
+import {
+  clearSentFromDraft,
+  readRoomDraft,
+  roomDraftKey,
+  writeRoomDraft,
+} from "./room-draft-storage";
+import { ambiguousDisplayNames, extractMentionIds } from "./room-mentions";
 import { RoomMessageBody } from "./room-message-body";
+
+export { extractMentionIds };
+
+const BOTTOM_THRESHOLD_PX = 48;
 
 export type RoomTarget = CoreInput<"rooms.read">["target"];
 export type RoomViewModel = CoreOutput<"rooms.read">;
@@ -66,30 +80,16 @@ function errorSentence(raw: unknown, fallback: string): string {
   return fallback;
 }
 
-/**
- * Extract member actor ids explicitly referenced via `@displayName` or `@actorId`
- * in the draft text, merged with any member chips toggled by the person.
- * Addressee resolution itself runs in Rust (`rooms.preview_addressees`).
- */
-export function extractMentionIds(
-  body: string,
-  pinnedMentions: readonly string[],
-  members: readonly RoomMemberModel[],
-): string[] {
-  const found = new Set<string>(pinnedMentions);
-  const lower = body.toLowerCase();
-  for (const member of members) {
-    if (member.me) continue;
-    const byId = `@${member.actorId.toLowerCase()}`;
-    const byName = `@${member.displayName.toLowerCase()}`;
-    if (lower.includes(byId) || (member.displayName.trim() !== "" && lower.includes(byName))) {
-      found.add(member.actorId);
-    }
-  }
-  return [...found].sort();
+function isWindowActiveForRead(): boolean {
+  if (typeof document === "undefined") return false;
+  if (document.visibilityState !== "visible") return false;
+  if (typeof document.hasFocus === "function" && !document.hasFocus()) return false;
+  return true;
 }
 
 export function RoomView({ target, roomId, onOpenFile, onGone, className }: RoomViewProps) {
+  const targetKey = roomDraftKey(target, roomId);
+
   const [view, setView] = useState<RoomViewModel | null>(null);
   const [olderMessages, setOlderMessages] = useState<RoomMessageModel[]>([]);
   const [olderCursor, setOlderCursor] = useState<{
@@ -102,38 +102,54 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
   const [loadError, setLoadError] = useState<string | null>(null);
   const [removedNotice, setRemovedNotice] = useState<string | null>(null);
 
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState<string>(() => readRoomDraft(targetKey));
+  const [copiedDraft, setCopiedDraft] = useState(false);
   const [pinnedMentions, setPinnedMentions] = useState<string[]>([]);
   const [replyToId, setReplyToId] = useState<string | null>(null);
   const [supersedeCommitId, setSupersedeCommitId] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
 
-  const [preview, setPreview] = useState<RoomPreviewModel | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    key: string;
+    preview: RoomPreviewModel;
+  } | null>(null);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
+  const [atBottom, setAtBottom] = useState(true);
   const [showMembers, setShowMembers] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
 
+  const draftRef = useRef<string>(draft);
+  const targetKeyRef = useRef<string>(targetKey);
+  const viewRef = useRef<RoomViewModel | null>(view);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const atBottomRef = useRef<boolean>(true);
+  const prependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const lastReadSentRef = useRef<number>(0);
   const onGoneRef = useRef(onGone);
   onGoneRef.current = onGone;
+  viewRef.current = view;
 
-  const targetKey = `${target.server}\u0000${target.domain}\u0000${roomId}`;
+  const updateDraft = useCallback(
+    (next: string) => {
+      draftRef.current = next;
+      setDraft(next);
+      writeRoomDraft(targetKey, next);
+      setCopiedDraft(false);
+    },
+    [targetKey],
+  );
 
-  const loadRoom = useCallback(async () => {
-    try {
-      const next = await coreClient().call("rooms.read", {
-        target,
-        room_id: roomId,
-      });
-      setView(next);
-      setLoadError(null);
-      setRemovedNotice(null);
-      // Mark newest confirmed message read.
-      const newestConfirmed = [...next.messages].reverse().find((m) => m.delivery === "confirmed");
+  const maybeMarkRead = useCallback(
+    (roomView: RoomViewModel | null) => {
+      if (!roomView || !atBottomRef.current || !isWindowActiveForRead()) return;
+      const newestConfirmed = [...roomView.messages]
+        .reverse()
+        .find((m) => m.delivery === "confirmed");
       if (newestConfirmed && newestConfirmed.createdAtMs > lastReadSentRef.current) {
         lastReadSentRef.current = newestConfirmed.createdAtMs;
         void coreClient()
@@ -144,6 +160,19 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
           })
           .catch(logFailure("rooms.markRead"));
       }
+    },
+    [target, roomId],
+  );
+
+  const loadRoom = useCallback(async () => {
+    try {
+      const next = await coreClient().call("rooms.read", {
+        target,
+        room_id: roomId,
+      });
+      setView(next);
+      setLoadError(null);
+      setRemovedNotice(null);
     } catch (raw: unknown) {
       if (isCoreError(raw) && raw.code === "NOT_FOUND") {
         setView(null);
@@ -154,14 +183,28 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
     }
   }, [target, roomId]);
 
-  // Initial load, presence lifecycle, and live `rooms.follow` stream.
+  // Initial load, per-room draft restoration (never auto-sent), presence lifecycle, and live `rooms.follow` stream.
   // biome-ignore lint/correctness/useExhaustiveDependencies: targetKey captures target+roomId identity.
   useEffect(() => {
     let active = true;
+    targetKeyRef.current = targetKey;
+    const savedDraft = readRoomDraft(targetKey);
+    draftRef.current = savedDraft;
+    setDraft(savedDraft);
+    setCopiedDraft(false);
+    setPinnedMentions([]);
+    setReplyToId(null);
+    setSupersedeCommitId(null);
+    setSendError(null);
+    setPreviewState(null);
+    setPreviewNonce(0);
     setOlderMessages([]);
     setOlderCursor(null);
     setRemovedNotice(null);
     setLoadError(null);
+    atBottomRef.current = true;
+    setAtBottom(true);
+    prependAnchorRef.current = null;
     lastReadSentRef.current = 0;
 
     void loadRoom();
@@ -199,6 +242,23 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
     };
   }, [targetKey, loadRoom]);
 
+  // Mark messages read only when the window is visible, focused, and at the bottom.
+  useEffect(() => {
+    maybeMarkRead(view);
+  }, [view, maybeMarkRead]);
+
+  useEffect(() => {
+    const onActive = () => {
+      maybeMarkRead(viewRef.current);
+    };
+    window.addEventListener("focus", onActive);
+    document.addEventListener("visibilitychange", onActive);
+    return () => {
+      window.removeEventListener("focus", onActive);
+      document.removeEventListener("visibilitychange", onActive);
+    };
+  }, [maybeMarkRead]);
+
   // Merge older paginated messages with live messages, deduplicated by id.
   const allMessages = useMemo(() => {
     const live = view?.messages ?? [];
@@ -208,23 +268,74 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
     return [...uniqueOlder, ...live];
   }, [olderMessages, view?.messages]);
 
+  // Preserve viewport position when older messages are prepended above.
+  const olderCount = olderMessages.length;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: olderCount triggers scroll restoration after prepended messages commit.
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = timelineRef.current;
+    if (!anchor || !el) return;
+    prependAnchorRef.current = null;
+    const delta = el.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      el.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [olderCount]);
+
+  // Follow newest message while at the bottom of the timeline; stay put when scrolled up.
+  const liveMessages = view?.messages ?? [];
+  const lastLiveMsg = liveMessages[liveMessages.length - 1];
+  const tailKey = `${liveMessages.length}:${lastLiveMsg?.id ?? ""}:${lastLiveMsg?.delivery ?? ""}`;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tailKey captures newest live message arrival.
+  useLayoutEffect(() => {
+    const el = timelineRef.current;
+    if (!el || !atBottomRef.current || prependAnchorRef.current !== null) return;
+    el.scrollTop = el.scrollHeight;
+  }, [tailKey]);
+
+  const handleTimelineScroll = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= BOTTOM_THRESHOLD_PX;
+    atBottomRef.current = nearBottom;
+    setAtBottom(nearBottom);
+    if (nearBottom) {
+      maybeMarkRead(viewRef.current);
+    }
+  }, [maybeMarkRead]);
+
+  const scrollToBottom = useCallback(() => {
+    const el = timelineRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    atBottomRef.current = true;
+    setAtBottom(true);
+    maybeMarkRead(viewRef.current);
+  }, [maybeMarkRead]);
+
   const mentionIds = useMemo(
     () => (view ? extractMentionIds(draft, pinnedMentions, view.members) : []),
     [draft, pinnedMentions, view],
   );
 
-  // Ask Rust for CV/AD-10 addressee preview before sending whenever mentions or reply target change.
+  const duplicateNames = useMemo(
+    () => (view ? ambiguousDisplayNames(view.members) : new Set<string>()),
+    [view],
+  );
+
+  const membersSignature = useMemo(
+    () => (view ? view.members.map((m) => `${m.actorId}:${m.role}`).join(",") : ""),
+    [view],
+  );
+
+  const needsRemotePreview = mentionIds.length > 0 || replyToId !== null || previewNonce > 0;
+  const previewKey = `${targetKey}|${membersSignature}|${mentionIds.join(",")}|${replyToId ?? ""}|${previewNonce}`;
+
+  // Ask Rust for CV/AD-10 addressee preview whenever mentions, reply target, or membership changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: previewKey encodes all preview inputs.
   useEffect(() => {
-    if (!view) {
-      setPreview(null);
-      return;
-    }
-    if (mentionIds.length === 0 && replyToId === null) {
-      setPreview({
-        toActors: view.defaultToActors,
-        recipients: view.defaultRecipients,
-        summary: view.defaultAddressingSummary,
-      });
+    if (!view || !needsRemotePreview) {
       return;
     }
     let current = true;
@@ -237,18 +348,39 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
         speech_to_agent: false,
       })
       .then((res) => {
-        if (current) setPreview(res);
+        if (current) {
+          setPreviewState({ key: previewKey, preview: res });
+        }
       })
       .catch(logFailure("rooms.previewAddressees"));
     return () => {
       current = false;
     };
-  }, [target, roomId, view, mentionIds, replyToId]);
+  }, [previewKey, needsRemotePreview, view !== null]);
+
+  const effectivePreview: RoomPreviewModel | null = useMemo(() => {
+    if (!view) return null;
+    if (!needsRemotePreview) {
+      return {
+        toActors: view.defaultToActors,
+        recipients: view.defaultRecipients,
+        summary: view.defaultAddressingSummary,
+      };
+    }
+    return previewState?.key === previewKey ? previewState.preview : null;
+  }, [view, needsRemotePreview, previewState, previewKey]);
 
   const handleLoadOlder = async () => {
     if (!view || loadingOlder) return;
     setLoadingOlder(true);
     setActionError(null);
+    const el = timelineRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      };
+    }
     const beforeMs = olderCursor ? olderCursor.beforeMs : view.oldestMs;
     const beforeId = olderCursor ? olderCursor.beforeId : view.oldestId;
     const pageKey = olderCursor ? olderCursor.pageKey : view.oldestPageKey;
@@ -260,6 +392,9 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
         before_id: beforeId,
         page_key: pageKey,
       });
+      if (page.messages.length === 0) {
+        prependAnchorRef.current = null;
+      }
       setOlderMessages((prev) => {
         const seen = new Set(prev.map((m) => m.id));
         const fresh = page.messages.filter((m) => !seen.has(m.id));
@@ -272,6 +407,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
         hasMore: page.hasMore,
       });
     } catch (raw: unknown) {
+      prependAnchorRef.current = null;
       setActionError(errorSentence(raw, "keeper could not load older messages."));
     } finally {
       setLoadingOlder(false);
@@ -279,27 +415,47 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
   };
 
   const handleSend = async () => {
-    if (!view || sending || draft.trim() === "") return;
+    const sentRaw = draftRef.current;
+    const sentTrimmed = sentRaw.trim();
+    if (!view || sending || sentTrimmed === "" || effectivePreview === null) return;
+    const sendRoomKey = targetKey;
+    const expectedToActors = effectivePreview.toActors;
     setSending(true);
     setSendError(null);
     try {
       await coreClient().call("rooms.send", {
         target,
         room_id: roomId,
-        body: draft,
+        body: sentRaw,
         mentions: mentionIds,
         reply_to_id: replyToId,
         speech_to_agent: false,
         supersede_commit_id: supersedeCommitId,
+        expected_to_actors: expectedToActors,
       });
-      setDraft("");
-      setPinnedMentions([]);
-      setReplyToId(null);
-      setSupersedeCommitId(null);
+      const remaining = clearSentFromDraft(
+        targetKeyRef.current === sendRoomKey ? draftRef.current : readRoomDraft(sendRoomKey),
+        sentRaw,
+        sentTrimmed,
+      );
+      writeRoomDraft(sendRoomKey, remaining);
+      if (targetKeyRef.current === sendRoomKey) {
+        draftRef.current = remaining;
+        setDraft(remaining);
+        setPinnedMentions([]);
+        setReplyToId(null);
+        setSupersedeCommitId(null);
+        setPreviewNonce(0);
+      }
       await loadRoom();
     } catch (raw: unknown) {
       // Keep the person's draft text intact on any refusal.
       setSendError(errorSentence(raw, "keeper could not send this message."));
+      if (isCoreError(raw) && raw.reason === "rooms.addressees_changed") {
+        setPreviewState(null);
+        setPreviewNonce((n) => n + 1);
+        await loadRoom();
+      }
     } finally {
       setSending(false);
     }
@@ -403,12 +559,22 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
     );
   };
 
+  const handleCopySavedDraft = async () => {
+    if (draft.length === 0) return;
+    try {
+      await navigator.clipboard?.writeText(draft);
+      setCopiedDraft(true);
+    } catch {
+      // Clipboard unavailable; the textarea remains selectable.
+    }
+  };
+
   if (removedNotice !== null) {
     return (
       <section
         aria-label="Room unavailable"
         className={cn(
-          "flex h-full min-h-0 flex-col items-start justify-center gap-2 p-4 text-sm",
+          "flex h-full min-h-0 flex-col items-start justify-center gap-3 p-4 text-sm",
           className,
         )}
         data-testid="room-removed-state"
@@ -416,6 +582,39 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
         <p role="status" className="font-medium">
           {removedNotice}
         </p>
+        {draft.trim().length > 0 && (
+          <div className="w-full max-w-lg space-y-2 rounded-md border border-border bg-muted/40 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-foreground">Your unsent draft was kept</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-xs"
+                onClick={() => void handleCopySavedDraft()}
+              >
+                {copiedDraft ? (
+                  <>
+                    <Check className="size-3" aria-hidden />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="size-3" aria-hidden />
+                    <span>Copy draft</span>
+                  </>
+                )}
+              </Button>
+            </div>
+            <textarea
+              readOnly
+              aria-label="Kept unsent draft"
+              rows={3}
+              value={draft}
+              className="w-full resize-none rounded border border-input bg-background px-2 py-1.5 text-sm text-foreground"
+            />
+          </div>
+        )}
       </section>
     );
   }
@@ -722,113 +921,133 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
       )}
 
       {/* Timeline */}
-      <div
-        className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3"
-        data-testid="room-timeline"
-      >
-        {hasMore && (
-          <div className="flex justify-center">
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={timelineRef}
+          onScroll={handleTimelineScroll}
+          className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3"
+          data-testid="room-timeline"
+        >
+          {hasMore && (
+            <div className="flex justify-center">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleLoadOlder()}
+                disabled={loadingOlder}
+              >
+                {loadingOlder ? "Loading older messages…" : "Load older messages"}
+              </Button>
+            </div>
+          )}
+
+          {allMessages.length === 0 ? (
+            <p className="text-center text-muted-foreground text-xs">
+              No messages yet. Write the first message below.
+            </p>
+          ) : (
+            allMessages.map((msg) => {
+              const replied =
+                msg.replyToId === null
+                  ? null
+                  : (allMessages.find((m) => m.id === msg.replyToId) ?? null);
+              return (
+                <article
+                  key={`${msg.id}:${msg.delivery}`}
+                  className={cn(
+                    "flex flex-col gap-1 rounded-md border border-border/60 p-2.5",
+                    msg.mine ? "bg-primary/5" : "bg-card",
+                    msg.delivery === "refused" && "border-destructive/60 bg-destructive/5",
+                  )}
+                  data-testid="room-message"
+                  data-delivery={msg.delivery}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-foreground">{msg.authorName}</span>
+                      {msg.authorKind === "agent" && (
+                        <span className="rounded bg-muted px-1 py-0.5 text-meta text-muted-foreground">
+                          Agent
+                        </span>
+                      )}
+                      {msg.toNames.length > 0 && (
+                        <span className="text-muted-foreground">→ {msg.toNames.join(", ")}</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      {msg.delivery === "waiting" && (
+                        <span className="text-bridge-degraded">Waiting to sync…</span>
+                      )}
+                      {msg.delivery === "refused" && (
+                        <span className="font-medium text-destructive">Not sent</span>
+                      )}
+                      <time dateTime={new Date(msg.createdAtMs).toISOString()}>
+                        {formatRoomTimestamp(msg.createdAtMs, nowMs)}
+                      </time>
+                      {msg.delivery !== "refused" && view.canPost && (
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground"
+                          aria-label={`Reply to ${msg.authorName}`}
+                          onClick={() => setReplyToId(msg.id)}
+                        >
+                          <Reply className="size-3" aria-hidden />
+                          <span>Reply</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {replied !== null && (
+                    <p className="truncate border-border border-l-2 pl-2 text-muted-foreground text-xs">
+                      Replying to {replied.authorName}: {replied.body}
+                    </p>
+                  )}
+
+                  <RoomMessageBody body={msg.body} />
+
+                  {msg.delivery === "refused" && (
+                    <div
+                      role="alert"
+                      className="mt-1 flex flex-wrap items-center justify-between gap-2 text-destructive text-xs"
+                    >
+                      <span>{msg.refusalSentence ?? "The server refused this message."}</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-xs"
+                        onClick={() => {
+                          updateDraft(msg.body);
+                          setSupersedeCommitId(msg.commitId ?? null);
+                          setSendError(null);
+                        }}
+                      >
+                        Edit &amp; retry
+                      </Button>
+                    </div>
+                  )}
+                </article>
+              );
+            })
+          )}
+        </div>
+
+        {!atBottom && allMessages.length > 0 && (
+          <div className="pointer-events-none absolute right-3 bottom-2">
             <Button
               type="button"
               size="sm"
-              variant="outline"
-              onClick={() => void handleLoadOlder()}
-              disabled={loadingOlder}
+              variant="secondary"
+              className="pointer-events-auto h-7 gap-1 border border-border shadow-sm text-xs"
+              data-testid="room-scroll-bottom"
+              onClick={scrollToBottom}
             >
-              {loadingOlder ? "Loading older messages…" : "Load older messages"}
+              <ArrowDown className="size-3.5" aria-hidden />
+              <span>Latest</span>
             </Button>
           </div>
-        )}
-
-        {allMessages.length === 0 ? (
-          <p className="text-center text-muted-foreground text-xs">
-            No messages yet. Write the first message below.
-          </p>
-        ) : (
-          allMessages.map((msg) => {
-            const replied =
-              msg.replyToId === null
-                ? null
-                : (allMessages.find((m) => m.id === msg.replyToId) ?? null);
-            return (
-              <article
-                key={`${msg.id}:${msg.delivery}`}
-                className={cn(
-                  "flex flex-col gap-1 rounded-md border border-border/60 p-2.5",
-                  msg.mine ? "bg-primary/5" : "bg-card",
-                  msg.delivery === "refused" && "border-destructive/60 bg-destructive/5",
-                )}
-                data-testid="room-message"
-                data-delivery={msg.delivery}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold text-foreground">{msg.authorName}</span>
-                    {msg.authorKind === "agent" && (
-                      <span className="rounded bg-muted px-1 py-0.5 text-meta text-muted-foreground">
-                        Agent
-                      </span>
-                    )}
-                    {msg.toNames.length > 0 && (
-                      <span className="text-muted-foreground">→ {msg.toNames.join(", ")}</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 text-muted-foreground">
-                    {msg.delivery === "waiting" && (
-                      <span className="text-bridge-degraded">Waiting to sync…</span>
-                    )}
-                    {msg.delivery === "refused" && (
-                      <span className="font-medium text-destructive">Not sent</span>
-                    )}
-                    <time dateTime={new Date(msg.createdAtMs).toISOString()}>
-                      {formatRoomTimestamp(msg.createdAtMs, nowMs)}
-                    </time>
-                    {msg.delivery !== "refused" && view.canPost && (
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground"
-                        aria-label={`Reply to ${msg.authorName}`}
-                        onClick={() => setReplyToId(msg.id)}
-                      >
-                        <Reply className="size-3" aria-hidden />
-                        <span>Reply</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {replied !== null && (
-                  <p className="truncate border-border border-l-2 pl-2 text-muted-foreground text-xs">
-                    Replying to {replied.authorName}: {replied.body}
-                  </p>
-                )}
-
-                <RoomMessageBody body={msg.body} />
-
-                {msg.delivery === "refused" && (
-                  <div
-                    role="alert"
-                    className="mt-1 flex flex-wrap items-center justify-between gap-2 text-destructive text-xs"
-                  >
-                    <span>{msg.refusalSentence ?? "The server refused this message."}</span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-6 px-2 text-xs"
-                      onClick={() => {
-                        setDraft(msg.body);
-                        setSupersedeCommitId(msg.commitId ?? null);
-                        setSendError(null);
-                      }}
-                    >
-                      Edit &amp; retry
-                    </Button>
-                  </div>
-                )}
-              </article>
-            );
-          })
         )}
       </div>
 
@@ -863,12 +1082,15 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
               data-testid="room-addressee-preview"
             >
               <span className="font-medium text-foreground">
-                {preview?.summary ?? view.defaultAddressingSummary}
+                {effectivePreview ? effectivePreview.summary : "Checking recipients…"}
               </span>
               {view.members
                 .filter((m) => !m.me)
                 .map((m) => {
                   const active = mentionIds.includes(m.actorId);
+                  const isDuplicate = duplicateNames.has(
+                    m.displayName.normalize("NFC").trim().toLowerCase(),
+                  );
                   return (
                     <button
                       key={m.actorId}
@@ -883,6 +1105,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                       )}
                     >
                       @{m.displayName}
+                      {isDuplicate ? ` (${m.actorId})` : ""}
                       {m.role === "agent" ? " (agent)" : ""}
                     </button>
                   );
@@ -900,7 +1123,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                 aria-label="Message"
                 rows={2}
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => updateDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -914,7 +1137,7 @@ export function RoomView({ target, roomId, onOpenFile, onGone, className }: Room
                 type="button"
                 size="sm"
                 onClick={() => void handleSend()}
-                disabled={sending || draft.trim() === ""}
+                disabled={sending || effectivePreview === null || draft.trim() === ""}
               >
                 <Send className="size-3.5" aria-hidden />
                 <span>Send</span>

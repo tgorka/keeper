@@ -21,7 +21,8 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CoreWatchHandlers } from "@/lib/core";
 import { CreateRoomForm } from "./create-room-form";
-import { RoomView, type RoomViewModel } from "./room-view";
+import { clearAllRoomDraftsForTest } from "./room-draft-storage";
+import { extractMentionIds, RoomView, type RoomViewModel } from "./room-view";
 
 const callMock = vi.fn();
 const watchMock = vi.fn();
@@ -199,6 +200,7 @@ describe("RoomView", () => {
   }> | null = null;
 
   beforeEach(() => {
+    clearAllRoomDraftsForTest();
     callMock.mockReset();
     watchMock.mockReset();
     followHandlers = null;
@@ -453,5 +455,608 @@ describe("RoomView", () => {
       });
       expect(onCreated).toHaveBeenCalledWith(TARGET, "dev-ana.1", "Offline room");
     });
+  });
+
+  it("extractMentionIds matches whole names longest-first with Polish letters and spaces, and skips ambiguous names", () => {
+    const members: RoomViewModel["members"] = [
+      {
+        actorId: "me",
+        displayName: "Me",
+        role: "owner",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: true,
+        joining: false,
+        present: true,
+        canRemove: false,
+      },
+      {
+        actorId: "ana",
+        displayName: "Ana",
+        role: "person",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+      {
+        actorId: "ana-k",
+        displayName: "Ana Kowalska",
+        role: "person",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+      {
+        actorId: "ben",
+        displayName: "Ben",
+        role: "person",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+      {
+        actorId: "zolc",
+        displayName: "Żółć Kowalski",
+        role: "person",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+      {
+        actorId: "helper",
+        displayName: "Helper",
+        role: "agent",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+      {
+        actorId: "jan-1",
+        displayName: "Jan",
+        role: "person",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+      {
+        actorId: "jan-2",
+        displayName: "Jan",
+        role: "person",
+        addedByActor: "me",
+        addedAtMs: T0,
+        readUntil: null,
+        me: false,
+        joining: false,
+        present: false,
+        canRemove: true,
+      },
+    ];
+
+    // Substring and email traps must NOT match.
+    expect(extractMentionIds("Hi @Benedict!", [], members)).toEqual([]);
+    expect(extractMentionIds("mail a@ana.org and ops@helper.example", [], members)).toEqual([]);
+    expect(extractMentionIds("Ping @helper_bot and @ben2", [], members)).toEqual([]);
+
+    // Whole name with punctuation matches.
+    expect(extractMentionIds("Ping @Ben, please look.", [], members)).toEqual(["ben"]);
+
+    // Polish letters and spaces match (case-insensitive and NFD normalized).
+    expect(extractMentionIds("Cześć @Żółć Kowalski!", [], members)).toEqual(["zolc"]);
+    expect(extractMentionIds("Cześć @żółć kowalski?", [], members)).toEqual(["zolc"]);
+    expect(extractMentionIds("Cześć @Z\u0307o\u0301łc\u0301 Kowalski.", [], members)).toEqual([
+      "zolc",
+    ]);
+
+    // Longest name first: "@Ana Kowalska" must NOT also match "Ana".
+    expect(extractMentionIds("Ask @Ana Kowalska about the doc.", [], members)).toEqual(["ana-k"]);
+    expect(extractMentionIds("Ask @Ana Kowalska and @Ana.", [], members)).toEqual(["ana", "ana-k"]);
+
+    // Ambiguous display name: do NOT pick either; person chooses by chip.
+    expect(extractMentionIds("Hey @Jan please check", [], members)).toEqual([]);
+    expect(extractMentionIds("Hey @Jan please check", ["jan-2"], members)).toEqual(["jan-2"]);
+  });
+
+  it("waits for fresh addressee preview before sending, sends expected_to_actors, and refreshes on rooms.addressees_changed", async () => {
+    let currentView = sampleView();
+    let resolvePreview: ((value: unknown) => void) | null = null;
+    let sendAttempt = 0;
+
+    callMock.mockImplementation(async (op: string, input: Record<string, unknown>) => {
+      if (op === "rooms.read") return currentView;
+      if (op === "rooms.set_presence" || op === "rooms.mark_read") {
+        return { roomId: currentView.id, delivery: "confirmed" };
+      }
+      if (op === "rooms.preview_addressees") {
+        const mentions = (input.mentions as string[]) ?? [];
+        if (mentions.includes("helper") && sendAttempt === 0) {
+          return new Promise((resolve) => {
+            resolvePreview = resolve;
+          });
+        }
+        return {
+          toActors: ["ben"],
+          recipients: [{ actorId: "ben", displayName: "Ben", kind: "person" }],
+          summary: "To Ben",
+        };
+      }
+      if (op === "rooms.send") {
+        sendAttempt += 1;
+        if (sendAttempt === 1) {
+          // Simulate room membership changing before send completes.
+          currentView = sampleView({
+            members: currentView.members.filter((m) => m.actorId !== "helper"),
+            defaultToActors: ["ben"],
+            defaultRecipients: [{ actorId: "ben", displayName: "Ben", kind: "person" }],
+            defaultAddressingSummary: "To Ben",
+          });
+          throw {
+            code: "REFUSED",
+            reason: "rooms.addressees_changed",
+            message:
+              "Who this message will address changed while you were writing. Review the updated recipients and send again — your text was kept.",
+            retryable: false,
+          };
+        }
+        return {
+          roomId: currentView.id,
+          messageId: "01J00000000000000000000099",
+          commitId: "c-confirmed",
+          toActors: ["ben"],
+          delivery: "confirmed",
+        };
+      }
+      throw new Error(`unexpected call: ${op}`);
+    });
+
+    render(<RoomView target={TARGET} roomId="dev-ana.1" />);
+    await screen.findByTestId("room-view");
+
+    const textarea = screen.getByLabelText("Message");
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+
+    // Typing @Helper triggers an in-flight preview; Send must stay disabled and Enter must not send.
+    fireEvent.change(textarea, { target: { value: "@Helper check this" } });
+    expect(sendBtn).toBeDisabled();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(callMock).not.toHaveBeenCalledWith("rooms.send", expect.anything());
+
+    // Once the preview resolves for the current draft, Send enables and sends expected_to_actors.
+    await waitFor(() => expect(resolvePreview).not.toBeNull());
+    act(() => {
+      resolvePreview?.({
+        toActors: ["helper"],
+        recipients: [{ actorId: "helper", displayName: "Helper", kind: "agent" }],
+        summary: "To Helper",
+      });
+    });
+
+    await waitFor(() => expect(sendBtn).not.toBeDisabled());
+    expect(screen.getByTestId("room-addressee-preview")).toHaveTextContent("To Helper");
+
+    fireEvent.click(sendBtn);
+
+    // First send passes expected_to_actors: ["helper"] and receives rooms.addressees_changed:
+    // draft text MUST stay, alert MUST show, and preview refreshes to "To Ben" for confirmation.
+    await waitFor(() => {
+      expect(callMock).toHaveBeenCalledWith(
+        "rooms.send",
+        expect.objectContaining({
+          body: "@Helper check this",
+          expected_to_actors: ["helper"],
+        }),
+      );
+    });
+    expect(textarea).toHaveValue("@Helper check this");
+    expect(screen.getByText(/Who this message will address changed/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("room-addressee-preview")).toHaveTextContent("To Ben");
+    });
+
+    // Confirming sends with the refreshed expected_to_actors: ["ben"].
+    fireEvent.click(sendBtn);
+    await waitFor(() => {
+      expect(callMock).toHaveBeenCalledWith(
+        "rooms.send",
+        expect.objectContaining({
+          body: "@Helper check this",
+          expected_to_actors: ["ben"],
+        }),
+      );
+    });
+  });
+
+  it("clears only what was sent when typing continues mid-send", async () => {
+    const view = sampleView();
+    let resolveSend: ((value: unknown) => void) | null = null;
+
+    callMock.mockImplementation(async (op: string) => {
+      if (op === "rooms.read") return view;
+      if (op === "rooms.set_presence" || op === "rooms.mark_read") {
+        return { roomId: view.id, delivery: "confirmed" };
+      }
+      if (op === "rooms.send") {
+        return new Promise((resolve) => {
+          resolveSend = resolve;
+        });
+      }
+      throw new Error(`unexpected call: ${op}`);
+    });
+
+    render(<RoomView target={TARGET} roomId="dev-ana.1" />);
+    await screen.findByTestId("room-view");
+
+    const textarea = screen.getByLabelText("Message");
+    fireEvent.change(textarea, { target: { value: "First thought" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(resolveSend).not.toBeNull());
+
+    // User keeps typing while rooms.send is still in flight.
+    fireEvent.change(textarea, { target: { value: "First thought Second thought" } });
+
+    act(() => {
+      resolveSend?.({
+        roomId: view.id,
+        messageId: "01J00000000000000000000050",
+        commitId: "c-50",
+        toActors: ["ben", "clara"],
+        delivery: "confirmed",
+      });
+    });
+
+    await waitFor(() => {
+      expect(textarea).toHaveValue("Second thought");
+    });
+  });
+
+  it("persists unsent draft per room without auto-sending and keeps it copyable after removal", async () => {
+    const view1 = sampleView({ id: "dev-ana.1" });
+    const view2 = sampleView({ id: "dev-ana.2", title: "Other room" });
+
+    callMock.mockImplementation(async (op: string, input: Record<string, unknown>) => {
+      if (op === "rooms.read") {
+        return input.room_id === "dev-ana.2" ? view2 : view1;
+      }
+      return { roomId: String(input.room_id), delivery: "confirmed" };
+    });
+
+    const first = render(<RoomView target={TARGET} roomId="dev-ana.1" />);
+    await screen.findByTestId("room-view");
+    fireEvent.change(screen.getByLabelText("Message"), {
+      target: { value: "Unsent draft for room 1" },
+    });
+    first.unmount();
+
+    // Another room has its own isolated empty draft.
+    const second = render(<RoomView target={TARGET} roomId="dev-ana.2" />);
+    await screen.findByTestId("room-view");
+    expect(screen.getByLabelText("Message")).toHaveValue("");
+    second.unmount();
+
+    // Reopening room 1 restores the draft and NEVER auto-sends it.
+    render(<RoomView target={TARGET} roomId="dev-ana.1" />);
+    await screen.findByTestId("room-view");
+    expect(screen.getByLabelText("Message")).toHaveValue("Unsent draft for room 1");
+    expect(callMock).not.toHaveBeenCalledWith("rooms.send", expect.anything());
+
+    // Removal while connected keeps the unsent draft visible and copyable.
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    act(() => {
+      followHandlers?.onEvent({
+        kind: "removed",
+        domain: "alpha",
+        roomId: "dev-ana.1",
+        removed: true,
+        linkState: "connected",
+        outbox: 0,
+        rowsRev: 8,
+        presenceRev: 1,
+      });
+    });
+
+    const removed = await screen.findByTestId("room-removed-state");
+    expect(removed).toHaveTextContent("Unsent draft for room 1");
+    fireEvent.click(screen.getByRole("button", { name: /copy/i }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("Unsent draft for room 1");
+    });
+  });
+
+  it("follows newest messages at bottom, stays put when scrolled up with jump-to-bottom, and preserves scroll when prepending older messages", async () => {
+    let currentView = sampleView();
+    callMock.mockImplementation(async (op: string) => {
+      if (op === "rooms.read") return currentView;
+      if (op === "rooms.page") {
+        return {
+          roomId: currentView.id,
+          messages: [
+            {
+              id: "01J00000000000000000000000",
+              roomId: currentView.id,
+              pageKey: "dev-ana.1/2026-09",
+              authorActor: "clara",
+              authorName: "Clara",
+              authorKind: "person",
+              mine: false,
+              toActors: ["ana"],
+              toNames: ["Ana"],
+              replyToId: null,
+              body: "Older prepended message",
+              metadata: null,
+              createdAtMs: T0 - 86_400_000,
+              delivery: "confirmed",
+            },
+          ],
+          hasMore: false,
+          nextBeforeMs: T0 - 86_400_000,
+          nextBeforeId: "01J00000000000000000000000",
+          nextPageKey: "dev-ana.1/2026-09",
+        };
+      }
+      return { roomId: currentView.id, delivery: "confirmed" };
+    });
+
+    render(<RoomView target={TARGET} roomId="dev-ana.1" />);
+    const timeline = await screen.findByTestId("room-timeline");
+
+    let scrollHeight = 1000;
+    const clientHeight = 300;
+    let scrollTop = 700;
+    Object.defineProperty(timeline, "scrollHeight", {
+      get: () => scrollHeight,
+      configurable: true,
+    });
+    Object.defineProperty(timeline, "clientHeight", {
+      get: () => clientHeight,
+      configurable: true,
+    });
+    Object.defineProperty(timeline, "scrollTop", {
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+      configurable: true,
+    });
+
+    // At bottom: new incoming message auto-scrolls to newest.
+    scrollHeight = 1200;
+    currentView = sampleView({
+      messages: [
+        ...currentView.messages,
+        {
+          id: "01J00000000000000000000004",
+          roomId: "dev-ana.1",
+          pageKey: "dev-ana.1/2026-10",
+          authorActor: "ben",
+          authorName: "Ben",
+          authorKind: "person",
+          mine: false,
+          toActors: ["ana"],
+          toNames: ["Ana"],
+          replyToId: null,
+          body: "Fresh arrival at bottom",
+          metadata: null,
+          createdAtMs: T0 + 12_000,
+          delivery: "confirmed",
+        },
+      ],
+    });
+    act(() => {
+      followHandlers?.onEvent({
+        kind: "rows",
+        domain: "alpha",
+        roomId: "dev-ana.1",
+        removed: false,
+        linkState: "connected",
+        outbox: 0,
+        rowsRev: 2,
+        presenceRev: 1,
+      });
+    });
+    await screen.findByText("Fresh arrival at bottom");
+    expect(scrollTop).toBe(1200);
+
+    // User scrolls up: jump-to-bottom button appears and new messages do NOT yank scroll down.
+    scrollTop = 100;
+    fireEvent.scroll(timeline);
+    expect(screen.getByTestId("room-scroll-bottom")).toBeInTheDocument();
+
+    scrollHeight = 1400;
+    currentView = sampleView({
+      messages: [
+        ...currentView.messages,
+        {
+          id: "01J00000000000000000000005",
+          roomId: "dev-ana.1",
+          pageKey: "dev-ana.1/2026-10",
+          authorActor: "clara",
+          authorName: "Clara",
+          authorKind: "person",
+          mine: false,
+          toActors: ["ana"],
+          toNames: ["Ana"],
+          replyToId: null,
+          body: "Another arrival while scrolled up",
+          metadata: null,
+          createdAtMs: T0 + 15_000,
+          delivery: "confirmed",
+        },
+      ],
+    });
+    act(() => {
+      followHandlers?.onEvent({
+        kind: "rows",
+        domain: "alpha",
+        roomId: "dev-ana.1",
+        removed: false,
+        linkState: "connected",
+        outbox: 0,
+        rowsRev: 3,
+        presenceRev: 1,
+      });
+    });
+    await screen.findByText("Another arrival while scrolled up");
+    expect(scrollTop).toBe(100);
+
+    // Loading older messages above shifts scrollTop by the added height so view stays anchored.
+    const originalPageCall = callMock.getMockImplementation();
+    callMock.mockImplementation(async (op: string, ...rest: unknown[]) => {
+      const res = await originalPageCall?.(op, ...rest);
+      if (op === "rooms.page") {
+        scrollHeight = 1800; // +400px prepended above
+      }
+      return res;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    await screen.findByText("Older prepended message");
+    expect(scrollTop).toBe(500);
+
+    // Clicking jump-to-bottom scrolls back to the newest end and hides the button.
+    fireEvent.click(screen.getByTestId("room-scroll-bottom"));
+    expect(scrollTop).toBe(1800);
+    expect(screen.queryByTestId("room-scroll-bottom")).toBeNull();
+  });
+
+  it("marks messages read only when the window is visible, focused, and at the bottom", async () => {
+    const view = sampleView();
+    callMock.mockImplementation(async (op: string) => {
+      if (op === "rooms.read") return view;
+      return { roomId: view.id, delivery: "confirmed" };
+    });
+
+    let visibility: DocumentVisibilityState = "hidden";
+    let focused = false;
+    const visSpy = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockImplementation(() => visibility);
+    const focusSpy = vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+
+    try {
+      render(<RoomView target={TARGET} roomId="dev-ana.1" />);
+      await screen.findByTestId("room-view");
+
+      // Hidden & unfocused: must NOT mark read.
+      expect(callMock).not.toHaveBeenCalledWith("rooms.mark_read", expect.anything());
+
+      // Visible but still unfocused: still must NOT mark read.
+      visibility = "visible";
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(callMock).not.toHaveBeenCalledWith("rooms.mark_read", expect.anything());
+
+      // Now focused AND visible: marks newest confirmed message read.
+      focused = true;
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await waitFor(() => {
+        expect(callMock).toHaveBeenCalledWith("rooms.mark_read", {
+          target: TARGET,
+          room_id: "dev-ana.1",
+          read_until_ms: T0 + 5_000,
+        });
+      });
+
+      // Scroll away from bottom: a newer message arriving must NOT mark read until back at bottom.
+      const timeline = screen.getByTestId("room-timeline");
+      Object.defineProperty(timeline, "scrollHeight", { value: 1000, configurable: true });
+      Object.defineProperty(timeline, "clientHeight", { value: 300, configurable: true });
+      let scrollTop = 50;
+      Object.defineProperty(timeline, "scrollTop", {
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = v;
+        },
+        configurable: true,
+      });
+      fireEvent.scroll(timeline);
+
+      const newerView = sampleView({
+        messages: [
+          ...view.messages,
+          {
+            id: "01J00000000000000000000077",
+            roomId: "dev-ana.1",
+            pageKey: "dev-ana.1/2026-10",
+            authorActor: "ben",
+            authorName: "Ben",
+            authorKind: "person",
+            mine: false,
+            toActors: ["ana"],
+            toNames: ["Ana"],
+            replyToId: null,
+            body: "Arrived while scrolled up",
+            metadata: null,
+            createdAtMs: T0 + 25_000,
+            delivery: "confirmed",
+          },
+        ],
+      });
+      callMock.mockImplementation(async (op: string) => {
+        if (op === "rooms.read") return newerView;
+        return { roomId: newerView.id, delivery: "confirmed" };
+      });
+      act(() => {
+        followHandlers?.onEvent({
+          kind: "rows",
+          domain: "alpha",
+          roomId: "dev-ana.1",
+          removed: false,
+          linkState: "connected",
+          outbox: 0,
+          rowsRev: 4,
+          presenceRev: 1,
+        });
+      });
+      await screen.findByText("Arrived while scrolled up");
+      expect(callMock).not.toHaveBeenCalledWith(
+        "rooms.mark_read",
+        expect.objectContaining({ read_until_ms: T0 + 25_000 }),
+      );
+
+      // Jumping back to the bottom marks the newer message read.
+      fireEvent.click(screen.getByTestId("room-scroll-bottom"));
+      await waitFor(() => {
+        expect(callMock).toHaveBeenCalledWith("rooms.mark_read", {
+          target: TARGET,
+          room_id: "dev-ana.1",
+          read_until_ms: T0 + 25_000,
+        });
+      });
+    } finally {
+      visSpy.mockRestore();
+      focusSpy.mockRestore();
+    }
   });
 });

@@ -483,6 +483,21 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
       const mentions = Array.isArray(input.mentions) ? (input.mentions as string[]) : [];
       const replyToId = typeof input.reply_to_id === "string" ? input.reply_to_id : null;
       const toActors = resolveFixtureAddressees(room, mentions, replyToId);
+      if (Array.isArray(input.expected_to_actors)) {
+        const expected = [...new Set(input.expected_to_actors.map(String))].sort();
+        if (
+          expected.length !== toActors.length ||
+          expected.some((actor, idx) => actor !== toActors[idx])
+        ) {
+          throw {
+            code: "REFUSED",
+            reason: "rooms.addressees_changed",
+            message:
+              "Who this message will address changed while you were writing. Review the updated recipients and send again — your text was kept.",
+            retryable: false,
+          };
+        }
+      }
       const now = Date.now();
       const id = `01J00000000000000000000${String(nextMsgSeq++).padStart(3, "0")}`;
       room.messages.push({
