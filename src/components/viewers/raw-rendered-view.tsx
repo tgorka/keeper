@@ -52,6 +52,7 @@
  * properties FORM above them is HOLDING — the form's own bytes, never a second
  * parse of the buffer — without changing one byte of what a save writes.
  */
+import type { EditorView } from "@codemirror/view";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CsvTableOptions } from "@/components/notes/editor/csv-table";
 import { renderCsvTableInto } from "@/components/notes/editor/csv-table";
@@ -63,6 +64,7 @@ import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { withoutTextSubstitution } from "@/lib/text-entry";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
+import type { PassageSelection } from "@/lib/viewers/comment-types";
 import {
   buildHtmlView,
   NOT_EDITABLE_HERE,
@@ -111,6 +113,8 @@ export interface RawEditorProps {
    * (story 51.1), and a panel replaces its target in place.
    */
   loadedFrom?: FileOrigin;
+  /** Optional selection listener for passage comments (story 1.4). */
+  onSelection?: (view: EditorView) => void;
 }
 
 /** What 44.16's CSV commands understand. A **notes vault** id and a target
@@ -219,6 +223,19 @@ export interface RawRenderedViewProps {
   /** Where the remembered view lives. Defaults to `document.cookie`; a test
    *  passing its own string is testing the memory rather than the jar. */
   cookie?: { read: () => string; write: (assignment: string) => void };
+  /**
+   * Called when the reader selects a passage in the rendered HTML page (its shadow root), Source,
+   * or Markdown preview (story 1.4, CV/AD-9). Absent means zero comment-selection work runs.
+   */
+  onPassageSelect?: (selection: PassageSelection | null) => void;
+}
+
+let selectionModulePromise: Promise<typeof import("./comments/selection")> | null = null;
+function loadSelectionModule(): Promise<typeof import("./comments/selection")> {
+  if (selectionModulePromise === null) {
+    selectionModulePromise = import("./comments/selection");
+  }
+  return selectionModulePromise;
 }
 
 /** What each view is called on its tab. The rendered one says what it IS —
@@ -314,17 +331,19 @@ function HtmlPane({
   readOnly,
   onChange,
   onRefusal,
+  onPassageSelect,
 }: {
   content: string;
   loadedFrom: FileOrigin;
   readOnly: boolean;
   onChange: ((next: string) => void) | undefined;
   onRefusal: (reason: string) => void;
+  onPassageSelect: ((selection: PassageSelection | null) => void) | undefined;
 }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
   // Read imperatively so typing does not remount the shadow DOM under the caret.
-  const latest = useRef({ content, readOnly, onChange, onRefusal });
-  latest.current = { content, readOnly, onChange, onRefusal };
+  const latest = useRef({ content, readOnly, onChange, onRefusal, onPassageSelect });
+  latest.current = { content, readOnly, onChange, onRefusal, onPassageSelect };
   // The exact source the currently mounted shadow DOM and `runsRef` represent.
   const builtFromRef = useRef<string | null>(null);
   const runsRef = useRef<TextRun[]>([]);
@@ -385,14 +404,35 @@ function HtmlPane({
     // a second call.
     const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
     renderInto(root, latest.current.content, readOnly);
-    if (readOnly) {
-      return () => {
-        builtFromRef.current = null;
-        runsRef.current = [];
-        emittedRef.current = [];
-        root.replaceChildren();
-      };
-    }
+    let disposed = false;
+    let hadSelection = false;
+    const syncSelection = (fromShadowEvent: boolean): void => {
+      const report = latest.current.onPassageSelect;
+      if (report === undefined) return;
+      void loadSelectionModule().then((mod) => {
+        if (disposed) return;
+        const next = mod.readHtmlShadowSelection(root);
+        if (next !== null) {
+          hadSelection = true;
+          report(next);
+        } else if (hadSelection && fromShadowEvent) {
+          hadSelection = false;
+          report(null);
+        }
+      });
+    };
+    const onShadowSelect = (): void => syncSelection(true);
+    const onDocSelection = (): void => {
+      if (latest.current.onPassageSelect === undefined) return;
+      const active = document.activeElement;
+      if (active === host || root.contains(active)) {
+        syncSelection(true);
+      }
+    };
+    root.addEventListener("mouseup", onShadowSelect);
+    root.addEventListener("keyup", onShadowSelect);
+    document.addEventListener("selectionchange", onDocSelection);
+
     const onInput = (event: Event): void => {
       const span = (event.target as HTMLElement | null)?.closest<HTMLElement>(`[${TEXT_RUN_ATTR}]`);
       const indexAttr = span?.getAttribute(TEXT_RUN_ATTR);
@@ -430,9 +470,17 @@ function HtmlPane({
     // listener out there would look for the edited span, find an element with
     // no run attribute on it, and drop every keystroke without a word. Inside
     // the root the target is the span that was typed into.
-    root.addEventListener("input", onInput);
+    if (!readOnly) {
+      root.addEventListener("input", onInput);
+    }
     return () => {
-      root.removeEventListener("input", onInput);
+      disposed = true;
+      root.removeEventListener("mouseup", onShadowSelect);
+      root.removeEventListener("keyup", onShadowSelect);
+      document.removeEventListener("selectionchange", onDocSelection);
+      if (!readOnly) {
+        root.removeEventListener("input", onInput);
+      }
       builtFromRef.current = null;
       runsRef.current = [];
       emittedRef.current = [];
@@ -664,6 +712,8 @@ function MarkdownPane({
   options,
   editing,
   onOutcome,
+  onPassageSelect,
+  lineOffset,
 }: {
   /** Display and aria only. Which file this is is {@link loadedFrom}. */
   fileName: string;
@@ -679,6 +729,8 @@ function MarkdownPane({
    */
   editing: Omit<MarkdownEditing, "label"> | null;
   onOutcome: (failure: string | null) => void;
+  onPassageSelect: ((selection: PassageSelection | null) => void) | undefined;
+  lineOffset: number;
 }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<MarkdownPreview | null>(null);
@@ -690,8 +742,8 @@ function MarkdownPane({
   // every rebuild, so a toolbar drawn from `editable` alone is clickable over no
   // editor for the whole of both windows, and every press in them is swallowed.
   const [mounted, setMounted] = useState(false);
-  const latest = useRef({ text, options, editing, onOutcome });
-  latest.current = { text, options, editing, onOutcome };
+  const latest = useRef({ text, options, editing, onOutcome, onPassageSelect, lineOffset });
+  latest.current = { text, options, editing, onOutcome, onPassageSelect, lineOffset };
   const editable = editing !== null;
   const shape = previewShape(options);
 
@@ -733,10 +785,38 @@ function MarkdownPane({
       return;
     }
     let disposed = false;
+    let hadSelection = false;
+    const reportFromView = (editorView: EditorView | null, allowClear: boolean): void => {
+      const report = latest.current.onPassageSelect;
+      if (report === undefined || editorView === null) return;
+      void loadSelectionModule().then((mod) => {
+        if (disposed) return;
+        const next = mod.readCodeMirrorSelection(editorView, "markdown", latest.current.lineOffset);
+        if (next !== null) {
+          hadSelection = true;
+          report(next);
+        } else if (hadSelection && allowClear) {
+          hadSelection = false;
+          report(null);
+        }
+      });
+    };
+    const onHostSelect = (): void => reportFromView(mountRef.current?.view ?? null, true);
+    host.addEventListener("mouseup", onHostSelect);
+    host.addEventListener("keyup", onHostSelect);
     void (async () => {
       const pane = await mountMarkdownPreview(host, latest.current.text, {
         vaultId: null,
         ...latest.current.options,
+        onSelection: (editorView) => {
+          if (latest.current.onPassageSelect === undefined) return;
+          if (!editorView.state.selection.main.empty) {
+            reportFromView(editorView, false);
+          } else if (hadSelection && editorView.hasFocus) {
+            hadSelection = false;
+            latest.current.onPassageSelect(null);
+          }
+        },
         // Indirected through the ref because the view outlives every render: a
         // handler captured here would report this pane's edits to the first
         // render's host forever.
@@ -766,6 +846,8 @@ function MarkdownPane({
     })();
     return () => {
       disposed = true;
+      host.removeEventListener("mouseup", onHostSelect);
+      host.removeEventListener("keyup", onHostSelect);
       mountRef.current?.destroy();
       mountRef.current = null;
       host.replaceChildren();
@@ -833,6 +915,7 @@ export function RawRenderedView({
   editor: Editor,
   csvOptions,
   cookie = DOCUMENT_COOKIE,
+  onPassageSelect,
 }: RawRenderedViewProps): React.ReactElement {
   // Story 51.5's third mode, and both halves of the question are here. WHETHER
   // this file may be written is `noteMode` — the frame's verdict, which reads
@@ -980,7 +1063,27 @@ export function RawRenderedView({
   const choose = (next: ViewMode): void => {
     setChosen(next);
     cookie.write(viewModeCookie(cookie.read(), format, next));
+    onPassageSelect?.(null);
   };
+
+  const hiddenLineOffset = useMemo(
+    () => (hiddenBlock === "" ? 0 : hiddenBlock.split("\n").length - 1),
+    [hiddenBlock],
+  );
+
+  const onSourceSelection = useCallback(
+    (editorView: EditorView) => {
+      if (onPassageSelect === undefined) return;
+      if (editorView.state.selection.main.empty) {
+        if (editorView.hasFocus) onPassageSelect(null);
+        return;
+      }
+      void loadSelectionModule().then((mod) => {
+        onPassageSelect(mod.readCodeMirrorSelection(editorView, "source"));
+      });
+    },
+    [onPassageSelect],
+  );
 
   const onOutcome = useCallback(
     // The text the PANE was given, which is the buffer minus anything hidden from
@@ -1062,6 +1165,7 @@ export function RawRenderedView({
             onChange={onChange}
             onSave={onSave}
             writingTools={writingTools}
+            onSelection={onPassageSelect !== undefined ? onSourceSelection : undefined}
           />
         ) : rendered === "markdown" ? (
           <MarkdownPane
@@ -1069,6 +1173,8 @@ export function RawRenderedView({
             loadedFrom={loadedFrom}
             text={shown}
             options={preview}
+            onPassageSelect={onPassageSelect}
+            lineOffset={hiddenLineOffset}
             // One buffer and one Save, which is the whole of how Note mode adds
             // no write path: an edit here is the same `onChange` the Source tab
             // reports and `Mod-s` is the same `onSave` it calls.
@@ -1101,6 +1207,7 @@ export function RawRenderedView({
             // act on bytes, with a sentence — and it clears when the buffer
             // changes, which is exactly when the refusal stops being true.
             onRefusal={onOutcome}
+            onPassageSelect={onPassageSelect}
           />
         ) : structure !== null ? (
           <StructurePane structure={structure} />

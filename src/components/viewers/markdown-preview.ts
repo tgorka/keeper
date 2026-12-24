@@ -72,6 +72,7 @@
  */
 import type { ensureSyntaxTree } from "@codemirror/language";
 import type { EditorState } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
 import type { NoteWidgetOptions } from "@/components/notes/editor/note-widget";
 import { logFailure } from "@/lib/failure";
@@ -160,6 +161,8 @@ export interface MarkdownPreviewOptions {
    * read it must not land in an editor.
    */
   editing?: MarkdownEditing;
+  /** Optional selection listener for passage comments (story 1.4). */
+  onSelection?: (view: EditorView) => void;
 }
 
 /** A mounted preview, or the sentence explaining why there is not one. */
@@ -205,6 +208,8 @@ export interface MarkdownPreview {
    * to format.
    */
   runFormat: ((action: FormatAction) => void) | null;
+  /** The mounted CodeMirror view, or `null` when construction failed. */
+  view?: EditorView | null;
   /** Always safe to call, including after a failure. */
   destroy: () => void;
 }
@@ -287,6 +292,7 @@ export async function mountMarkdownPreview(
       setContent: () => null,
       // Nothing to press against, for the same reason.
       runFormat: null,
+      view: null,
       destroy: () => {},
     };
   }
@@ -302,6 +308,11 @@ export async function mountMarkdownPreview(
     doc: text,
     extensions: [
       view.EditorView.lineWrapping,
+      view.EditorView.updateListener.of((update) => {
+        if (update.selectionSet) {
+          options.onSelection?.(update.view);
+        }
+      }),
       ...(editing === null || commands === null || indent === null || writing === null
         ? [
             // The clamp, reached when no caller named a destination for an edit
@@ -419,6 +430,7 @@ export async function mountMarkdownPreview(
         writing === null
           ? null
           : (action: FormatAction) => writing.runFormatAction(mounted, action),
+      view: mounted,
       destroy: () => mounted.destroy(),
     };
   } catch (error) {
@@ -435,6 +447,7 @@ export async function mountMarkdownPreview(
       setContent: () => null,
       // Nor anything to format: there is no view.
       runFormat: null,
+      view: null,
       destroy: () => {},
     };
   }
