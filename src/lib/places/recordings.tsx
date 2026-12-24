@@ -51,6 +51,7 @@ import { RECORDINGS_SIGN } from "./later";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
 import { createsStore, drawnStore, type NodeCreate, publishPlace } from "./published";
+import { titleOf, whenLabel } from "./recording-title";
 import {
   forgetRecordingsHere,
   readRecordingSetup,
@@ -173,26 +174,6 @@ export function lengthOf(ms: number): string {
   if (minutes < 60) return `${minutes} min`;
   const rest = minutes % 60;
   return rest === 0 ? `${minutes / 60} h` : `${Math.floor(minutes / 60)} h ${rest} min`;
-}
-
-/** `Dec 18, 2:03 PM`, with its year once that is not this one. */
-function whenLabel(ms: number): string {
-  const at = new Date(ms);
-  return at.toLocaleString(undefined, {
-    year: at.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
-
-/** Its title, else when it was made: an untitled recording is never a blank line. */
-export function titleOf(title: string | null, startedMs: number | null, folder: string): string {
-  const said = title?.trim() ?? "";
-  if (said !== "") return said;
-  if (startedMs !== null) return `Recording of ${whenLabel(startedMs)}`;
-  return folder.split("/").filter(Boolean).pop() ?? "Recording";
 }
 
 /** In the list of them an untitled one is its moment alone: the words before it would be all the
