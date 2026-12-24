@@ -194,24 +194,22 @@ fn what_may_go_is_listed_with_its_file_as_the_server_judged_it() {
 #[test]
 fn a_version_of_a_log_is_listed_without_its_name() {
     let world = World::new();
-    let logs = world.server.admin_create_drive(RESERVED_DRIVE);
-    let (cid, size) = (blob_id(b"a line"), 6);
-    world.server.add_object(&cid);
-    let log = world
-        .server
-        .create_file("owner", &logs, "phone.log", &cid, size);
+    // The stand-in lets no person lay a file there, so the drive's own entry stands for a log.
+    let log = world.server.admin_create_drive(RESERVED_DRIVE);
     let walk = world.film("walk.mp4", &[b"one", b"two"]);
     world.server.set_old_versions(OldVersions {
         setting: Some(setting(90)),
         now_ms: NOW,
         versions: vec![
-            old(&log, "1", b"a line", size, 100),
+            old(&log, "1", b"a line", 6, 100),
             old(&walk, "1", b"one", 3, 95),
         ],
         ..OldVersions::default()
     });
     let dev = device(&world, "owner", Role::Owner);
     let others = files_over(&dev.replica, &dev.dir).without_logs();
+    let whole = listed(&dev, None, 10);
+    assert_eq!(whole.versions[0].drive.as_deref(), Some(RESERVED_DRIVE));
     let page = others.old_versions(None, None, 10).expect("answers");
     let page = page.expect("the server knows");
     let said: Vec<_> = page
