@@ -4646,3 +4646,28 @@ old name left the disk at once.
   between a folder's renaming and its record heals unless the folder is moved once more before the next start. The device's own settings file names the new roles from its next save on.
 - **Refused:** moving a role's own path by matching names; leaving out of the drive an empty folder that only looks like an old one.
 - **Status / owner:** decided and built 2026-12-24, asked for by the graph-modules initiative; the owner.
+
+## D-101 — File and node metadata live on standard `keeper:` properties (OKF profile version 6)
+
+Owner, 2026-12-24: rather than storing inferred file metadata (MIME type, creation and modification timestamps, byte size,
+author, and structured media/document attributes) under ad-hoc unreserved keys, promote them to official names in OKF
+profile version 6 so every client, query, and server check validates them uniformly.
+
+- **Six optional node properties added in profile version 6** (`syncular/okf-profile.json`, `keeper-graph-protocol::okf`):
+  `keeper:mime` (`Resource`, canonical lowercase RFC 6838 `type/subtype`, ≤ 128 bytes), `keeper:created_at` and
+  `keeper:modified_at` (any kind, strict RFC 3339 with uppercase `T`/`Z` and valid calendar date, ≤ 64 bytes),
+  `keeper:size` (`Resource`, safe non-negative integer bytes), `keeper:author` (any kind, non-empty trimmed UTF-8 string
+  without control, BOM, or line/paragraph separator characters, ≤ 512 bytes), and `keeper:meta` (`Resource` or
+  `Collection`, KG1-valid JSON object that is not a `$ref` wrapper, ≤ 16,384 canonical bytes, for additional structured
+  metadata).
+- **Backward compatibility:** every version 1–5 name stays in its exact order and definition (differing only in
+  `schema.version`), so upgrading a domain from profile version 5 to 6 appends only the six new `Vocabulary` nodes.
+- **Note dates:** `graph.notes` prefers a valid `keeper:created_at` when present and falls back to `okf:extra.created`
+  and file history, preserving existing vaults and notes without rewriting a byte of any Markdown file.
+- **Pure contract validation:** `keeper-graph-protocol` keeps zero extra crate dependencies (`check:graph-protocol-lean`);
+  RFC 3339 date/leap-year validation is pure standard Rust mirrored identically in server TypeScript and pinned by
+  `syncular/okf-profile.vectors.json`.
+- **Refused:** arbitrary parameters on `keeper:mime` (such as `; charset=utf-8`), timestamps without an explicit timezone
+  or with invalid calendar dates, negative or fractional `keeper:size`, control-character, BOM, line-separator, or padded
+  `keeper:author`, and non-object, `$ref`-wrapped, KG1-invalid, or oversized `keeper:meta`.
+- **Status / owner:** decided and built 2026-12-24; the owner.

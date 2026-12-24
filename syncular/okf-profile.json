@@ -1,6 +1,6 @@
 {
   "profile": "okf",
-  "version": 5,
+  "version": 6,
   "namespace": "okf",
   "reservedNamespaces": ["okf", "keeper"],
   "grammar": {
@@ -68,6 +68,31 @@
     "property": "keeper:versions",
     "maxNames": 50,
     "maxNameChars": 60
+  },
+  "mime": {
+    "property": "keeper:mime",
+    "maxBytes": 128
+  },
+  "createdAt": {
+    "property": "keeper:created_at",
+    "maxBytes": 64
+  },
+  "modifiedAt": {
+    "property": "keeper:modified_at",
+    "maxBytes": 64
+  },
+  "size": {
+    "property": "keeper:size",
+    "min": 0,
+    "max": 9007199254740991
+  },
+  "author": {
+    "property": "keeper:author",
+    "maxBytes": 512
+  },
+  "meta": {
+    "property": "keeper:meta",
+    "maxBytes": 16384
   },
   "names": [
     {
@@ -359,6 +384,45 @@
       "of": "property",
       "on": "node",
       "meaning": "The address of what a node is about, in a text the grammar of $locator admits: of what a page describes, as its frontmatter's resource writes it, or of the source a connection's folder follows. A page's own file stays in $locator."
+    },
+    {
+      "name": "keeper:mime",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Resource"],
+      "meaning": "On a Resource, the canonical lowercase RFC 6838 media type (type/subtype, no parameters, at most 128 bytes) of its file."
+    },
+    {
+      "name": "keeper:created_at",
+      "of": "property",
+      "on": "node",
+      "meaning": "On any node, when its subject was created, as a strict RFC 3339 date-time string with an explicit timezone (at most 64 bytes)."
+    },
+    {
+      "name": "keeper:modified_at",
+      "of": "property",
+      "on": "node",
+      "meaning": "On any node, when its subject was last modified, as a strict RFC 3339 date-time string with an explicit timezone (at most 64 bytes)."
+    },
+    {
+      "name": "keeper:size",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Resource"],
+      "meaning": "On a Resource, the size of its file in bytes as a non-negative safe integer."
+    },
+    {
+      "name": "keeper:author",
+      "of": "property",
+      "on": "node",
+      "meaning": "On any node, the author or creator of its subject: a non-empty trimmed UTF-8 string of at most 512 bytes with no control characters."
+    },
+    {
+      "name": "keeper:meta",
+      "of": "property",
+      "on": "node",
+      "kinds": ["Resource", "Collection"],
+      "meaning": "On a Resource or Collection, a JSON object holding structured extracted or inferred metadata beyond the named properties (at most 16,384 canonical bytes)."
     }
   ],
   "modelText": {

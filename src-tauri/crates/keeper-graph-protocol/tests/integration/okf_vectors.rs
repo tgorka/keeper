@@ -5,10 +5,11 @@
 //! vectors. keeper-hq's server tests read the same two files.
 
 use keeper_graph_protocol::okf::{
-    self, admits_importance, admits_mark, admits_module, admits_name, admits_names,
-    admits_priority, admits_resource, admits_source_kind, admits_status, admits_tag,
-    admits_versions, admits_written, between, insert_at, is_name, is_order_key, later_key,
-    seed_keys, sets_mark, shadows_reserved, takes_name, title, Member, Of, On, Profile, Sender,
+    self, admits_author, admits_importance, admits_mark, admits_meta, admits_mime, admits_module,
+    admits_name, admits_names, admits_priority, admits_resource, admits_size, admits_source_kind,
+    admits_status, admits_tag, admits_timestamp, admits_versions, admits_written, between,
+    insert_at, is_name, is_order_key, later_key, seed_keys, sets_mark, shadows_reserved,
+    takes_name, title, Member, Of, On, Profile, Sender,
 };
 use keeper_graph_protocol::value::{check_node_properties, digest};
 use keeper_graph_protocol::vocabulary::{check_definition, RESERVED_KINDS, RESERVED_RELATIONS};
@@ -107,6 +108,18 @@ fn the_profile_file_and_the_crate_agree() {
     assert_eq!(p.versions.property, okf::VERSIONS);
     assert_eq!(p.versions.max_names, okf::MAX_VERSION_NAMES);
     assert_eq!(p.versions.max_name_chars, okf::MAX_VERSION_NAME_CHARS);
+    assert_eq!(p.mime.property, okf::MIME);
+    assert_eq!(p.mime.max_bytes, okf::MAX_MIME_BYTES);
+    assert_eq!(p.created_at.property, okf::CREATED_AT);
+    assert_eq!(p.created_at.max_bytes, okf::MAX_TIMESTAMP_BYTES);
+    assert_eq!(p.modified_at.property, okf::MODIFIED_AT);
+    assert_eq!(p.modified_at.max_bytes, okf::MAX_TIMESTAMP_BYTES);
+    assert_eq!(p.size.property, okf::SIZE);
+    assert_eq!((p.size.min, p.size.max), (okf::SIZE_MIN, okf::SIZE_MAX));
+    assert_eq!(p.author.property, okf::AUTHOR);
+    assert_eq!(p.author.max_bytes, okf::MAX_AUTHOR_BYTES);
+    assert_eq!(p.meta.property, okf::META);
+    assert_eq!(p.meta.max_bytes, okf::MAX_META_BYTES);
     // The alphabet is in ASCII order, so a key's order is its byte order.
     assert!(okf::ALPHABET.windows(2).all(|pair| pair[0] < pair[1]));
 }
@@ -242,10 +255,10 @@ fn importance_is_an_integer_from_0_to_100() {
     }
 }
 
-/// E01-REQ-01, E02-REQ-21, E04-REQ-11: the ten `keeper:` names, each with what
-/// it defines, where it sits and the kinds that carry or join it.
+/// E01-REQ-01, E02-REQ-21, E04-REQ-11, D-101: the sixteen `keeper:` names, each
+/// with what it defines, where it sits and the kinds that carry or join it.
 #[test]
-fn the_profile_defines_the_ten_keeper_names() {
+fn the_profile_defines_the_keeper_names() {
     type Kinds = Option<&'static [&'static str]>;
     /// Name, what it defines, its place, then its kinds, `from` and `to`.
     type Row = (&'static str, Of, Option<On>, Kinds, Kinds, Kinds);
@@ -253,7 +266,7 @@ fn the_profile_defines_the_ten_keeper_names() {
     const COLLECTION: &[&str] = &["Collection"];
     const RESOURCE: &[&str] = &["Resource"];
     let node = Some(On::Node);
-    let expected: [Row; 10] = [
+    let expected: [Row; 16] = [
         (
             okf::MODULE,
             Of::Property,
@@ -306,6 +319,12 @@ fn the_profile_defines_the_ten_keeper_names() {
             None,
         ),
         (okf::WRITTEN, Of::Property, node, Some(RESOURCE), None, None),
+        (okf::MIME, Of::Property, node, Some(RESOURCE), None, None),
+        (okf::CREATED_AT, Of::Property, node, None, None, None),
+        (okf::MODIFIED_AT, Of::Property, node, None, None, None),
+        (okf::SIZE, Of::Property, node, Some(RESOURCE), None, None),
+        (okf::AUTHOR, Of::Property, node, None, None, None),
+        (okf::META, Of::Property, node, Some(EITHER), None, None),
     ];
     let p = profile();
     let keeper: Vec<_> = p
@@ -333,19 +352,51 @@ fn the_profile_defines_the_ten_keeper_names() {
 #[test]
 fn the_profile_defines_the_three_names_of_okf_0_3() {
     let p = profile();
-    assert_eq!(p.version, 5);
-    let added: Vec<_> = p.names.iter().rev().take(3).rev().collect();
+    let added = &p.names[42..45];
     let expected = [
         (okf::SUPERSEDED_BY, Of::Relation, None),
         (okf::STALE_AFTER, Of::Property, Some(On::Node)),
         (okf::RESOURCE, Of::Property, Some(On::Node)),
     ];
-    for (entry, name) in added.into_iter().zip(expected) {
+    for (entry, name) in added.iter().zip(expected) {
         assert_eq!((entry.name.as_str(), entry.of, entry.on), name);
         assert_eq!(entry.kinds, None);
         let page = (entry.of == Of::Relation).then(|| vec!["Resource".to_owned()]);
         assert_eq!((&entry.from, &entry.to), (&page, &page), "{}", entry.name);
     }
+}
+
+/// D-101: the six file and node metadata properties added in profile version 6.
+#[test]
+fn the_profile_defines_the_six_metadata_names_of_version_6() {
+    let p = profile();
+    assert_eq!(p.version, 6);
+    let added: Vec<_> = p.names.iter().rev().take(6).rev().collect();
+    let expected = [
+        okf::MIME,
+        okf::CREATED_AT,
+        okf::MODIFIED_AT,
+        okf::SIZE,
+        okf::AUTHOR,
+        okf::META,
+    ];
+    assert!(added.iter().map(|e| e.name.as_str()).eq(expected));
+    // Exact byte-length boundaries for mime, author, and meta.
+    let exact_mime = serde_json::json!(format!("text/{}", "a".repeat(okf::MAX_MIME_BYTES - 5)));
+    let over_mime = serde_json::json!(format!("text/{}", "a".repeat(okf::MAX_MIME_BYTES - 4)));
+    assert!(admits_mime(&exact_mime));
+    assert!(!admits_mime(&over_mime));
+
+    let exact_author = serde_json::json!("a".repeat(okf::MAX_AUTHOR_BYTES));
+    let over_author = serde_json::json!("a".repeat(okf::MAX_AUTHOR_BYTES + 1));
+    assert!(admits_author(&exact_author));
+    assert!(!admits_author(&over_author));
+
+    // `{"k":"..."}` has 8 bytes of framing around the value string.
+    let exact_meta = serde_json::json!({"k": "a".repeat(okf::MAX_META_BYTES - 8)});
+    let over_meta = serde_json::json!({"k": "a".repeat(okf::MAX_META_BYTES - 7)});
+    assert!(admits_meta(&exact_meta));
+    assert!(!admits_meta(&over_meta));
 }
 
 fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
@@ -354,13 +405,13 @@ fn list<'a>(value: &'a Value, what: &str) -> &'a Vec<Value> {
     list
 }
 
-/// E01-REQ-01, E01-REQ-02, E02-REQ-21, E06-REQ-01, E09-REQ-07: the values of the
-/// properties that have a rule.
+/// E01-REQ-01, E01-REQ-02, E02-REQ-21, E06-REQ-01, E09-REQ-07, D-101: the values
+/// of the properties that have a rule.
 #[test]
 fn values_are_accepted_and_refused_as_the_vectors_say() {
     let v = vectors();
     type Rule = (&'static str, fn(&Value) -> bool);
-    let rules: [Rule; 8] = [
+    let rules: [Rule; 13] = [
         ("priority", admits_priority),
         ("module", admits_module),
         ("status", admits_status),
@@ -369,6 +420,11 @@ fn values_are_accepted_and_refused_as_the_vectors_say() {
         ("written", admits_written),
         ("resource", admits_resource),
         ("versions", admits_versions),
+        ("mime", admits_mime),
+        ("timestamp", admits_timestamp),
+        ("size", admits_size),
+        ("author", admits_author),
+        ("meta", admits_meta),
     ];
     for (rule, admits) in rules {
         for value in list(&v[rule]["accepted"], rule) {
@@ -476,7 +532,12 @@ fn only_a_person_takes_a_versions_name_away() {
 fn every_earlier_definition_stays_as_it_was() {
     let p = profile();
     let v = vectors();
-    for (version, block) in [(2, "version2"), (3, "version3"), (4, "version4")] {
+    for (version, block) in [
+        (2, "version2"),
+        (3, "version3"),
+        (4, "version4"),
+        (5, "version5"),
+    ] {
         let before = &v[block];
         let names = texts(&before["names"]);
         assert!(!names.is_empty());
