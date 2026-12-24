@@ -4441,6 +4441,7 @@ dependencies = [
 name = "keeper-companion"
 version = "0.14.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "hex",

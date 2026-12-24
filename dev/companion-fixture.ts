@@ -805,6 +805,33 @@ export function companionFake(scene: string, now = Date.now()) {
         });
         return { sequence: seq };
       }
+      case "companion.speech_status": {
+        need();
+        return {
+          ready: true,
+          model: "Whisper Large V3 Turbo",
+          languages: ["en", "pl"],
+          maxDurationSecs: 60,
+          reason: null,
+          sentence: null,
+        };
+      }
+      case "companion.transcribe": {
+        need();
+        const raw = input as { audioPcm16B64?: string; language?: string };
+        if (!raw.audioPcm16B64 || raw.audioPcm16B64.trim().length === 0) {
+          throw refused(
+            "REFUSED",
+            "speech_nothing_heard",
+            "Nothing was heard — speak a bit louder or check your microphone and try again.",
+          );
+        }
+        const text =
+          raw.language === "pl"
+            ? "Sprawdź status budowania i ostatnie zmiany."
+            : "Check the build status and latest changes.";
+        return { text };
+      }
       default:
         throw refused("NOT_FOUND", "unknown_operation", "no such operation, domain or entity");
     }

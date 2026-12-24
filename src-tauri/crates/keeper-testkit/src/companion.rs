@@ -22,9 +22,9 @@ use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
     ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, Organize,
     Page, ProjectRecord, Refusal, RunPhase, SecretError, Secrets, ServerFacts, SessionFile,
-    Snapshot, StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot,
-    ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
-    Written,
+    Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
+    ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
+    WindowPlace, WindowSession, WindowTarget, Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -69,6 +69,10 @@ pub struct Script {
     pub transcripts_loop: bool,
     /// Per-environment errors for `WindowTarget::LinkedThread` (C2-REQ-08).
     pub linked_errors: BTreeMap<String, CompanionError>,
+    /// What `speech_status` answers (CV/AD-14).
+    pub speech_status: Result<SpeechStatus, SpeechFault>,
+    /// What `transcribe_local` answers (CV/AD-14).
+    pub speech_result: Result<String, SpeechFault>,
     /// When set, every call answers this error.
     pub error: Option<CompanionError>,
 }
@@ -94,6 +98,16 @@ impl Default for Script {
             thread_snapshots: BTreeMap::new(),
             transcripts_loop: false,
             linked_errors: BTreeMap::new(),
+            speech_status: Ok(SpeechStatus {
+                supported: true,
+                unsupported_reason: None,
+                state: Some("ready".to_owned()),
+                model: Some("Whisper Large V3 Turbo".to_owned()),
+                model_id: Some("handy-computer/whisper-large-v3-turbo-gguf".to_owned()),
+                languages: Some(vec!["en".to_owned(), "pl".to_owned()]),
+                supports_language_detection: Some(true),
+            }),
+            speech_result: Ok("dictated text".to_owned()),
             error: None,
         }
     }
@@ -128,6 +142,10 @@ pub enum Command {
     Stop {
         thread_id: String,
         command_id: String,
+    },
+    Transcribe {
+        pcm16_len: usize,
+        language: Option<String>,
     },
     Issue,
     Revoke,
@@ -970,6 +988,35 @@ impl CompanionServer for FakeCompanionServer {
         self.answer("window_revoke", |script| {
             script.window = WindowSession::Never;
             Ok(())
+        })
+    }
+
+    fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
+        let answer = self.answer("speech_status", |script| Ok(script.speech_status.clone()));
+        Box::pin(async move {
+            match answer.await {
+                Ok(inner) => inner,
+                Err(error) => Err(SpeechFault::Companion(error)),
+            }
+        })
+    }
+
+    fn transcribe_local(
+        &self,
+        request: SpeechRequest,
+    ) -> BoxFuture<'_, Result<String, SpeechFault>> {
+        self.command(Command::Transcribe {
+            pcm16_len: request.pcm16.len(),
+            language: request.language,
+        });
+        let answer = self.answer("transcribe_local", |script| {
+            Ok(script.speech_result.clone())
+        });
+        Box::pin(async move {
+            match answer.await {
+                Ok(inner) => inner,
+                Err(error) => Err(SpeechFault::Companion(error)),
+            }
         })
     }
 }

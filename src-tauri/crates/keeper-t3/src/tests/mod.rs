@@ -17,6 +17,7 @@ mod fake;
 mod far_end;
 mod hostile;
 mod inv;
+mod speech;
 mod watching;
 
 use fake::{at, body, fixture, me, Owners, Resp, Scene, ENVIRONMENT, SESSION, TOKEN};

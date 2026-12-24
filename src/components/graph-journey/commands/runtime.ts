@@ -4,6 +4,8 @@
  */
 import { createElement, type KeyboardEvent, type ReactNode } from "react";
 import { nextIndex } from "@/components/slash-menu/slash-menu";
+import { insertDictatedText } from "@/components/voice/dictation-insert";
+import { DictationMic } from "@/components/voice/dictation-mic";
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
 import type { JourneyCommandsShell } from "../shell-port";
 import { CommandMenu } from "./command-menu";
@@ -49,6 +51,7 @@ export function deriveCommands(
 export interface CommandActions {
   shell?: JourneyCommandsShell;
   onText(text: string): void;
+  getInput?(): HTMLInputElement | null;
   onOpenCypher(): void;
   onOpenPlace?(id: string): void;
   onDone(): void;
@@ -191,6 +194,54 @@ export function renderCommandMenu(
       highlight: snap.highlight,
       message: snap.message,
       accept: (item) => acceptSuggestion(item, actions),
+    },
+  });
+}
+
+/** Whether the river bar currently holds a `/nixi` draft (story 2.7, CV/AD-14). */
+function isNixiDraft(text: string, snap: CommandRuntimeSnapshot): boolean {
+  if (
+    snap.parsed.kind === "run" &&
+    snap.parsed.command.module === "app" &&
+    snap.parsed.command.action === "nixi"
+  ) {
+    return true;
+  }
+  return /^\/nixi(?:\s|$)/i.test(text.trimStart());
+}
+
+/**
+ * Render Linux local dictation inside the river bar's unfolded panel whenever
+ * the person is drafting `/nixi` text. Lives inside the lazy `runtime` chunk so
+ * the river map's initial chunk stays under budget (`check:journey-chunks`).
+ */
+export function renderNixiDictation(
+  unfolded: boolean,
+  text: string,
+  snap: CommandRuntimeSnapshot,
+  actions: CommandActions,
+): ReactNode {
+  if (!unfolded || !isNixiDraft(text, snap)) return null;
+  return createElement(DictationMic, {
+    compact: true,
+    className: "px-1 py-1",
+    onDictated: (spoken: string) => {
+      const el = actions.getInput?.() ?? null;
+      const current = el ? el.value : text;
+      const selection = el
+        ? {
+            start: el.selectionStart ?? current.length,
+            end: el.selectionEnd ?? current.length,
+          }
+        : null;
+      const { value, cursor } = insertDictatedText(current, spoken, selection);
+      actions.onText(value);
+      requestAnimationFrame(() => {
+        const target = actions.getInput?.() ?? null;
+        if (!target) return;
+        target.focus();
+        target.setSelectionRange(cursor, cursor);
+      });
     },
   });
 }

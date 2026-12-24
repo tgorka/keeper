@@ -3,6 +3,7 @@
 
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
+import type { CompanionSpeechStatusVm } from "@/lib/ipc/gen/CompanionSpeechStatusVm";
 import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { CompanionTranscriptVm } from "@/lib/ipc/gen/CompanionTranscriptVm";
 import type { KeepInput } from "@/lib/ipc/gen/KeepInput";
@@ -25,17 +26,20 @@ import type { StopInput } from "@/lib/ipc/gen/StopInput";
 import type { StoppedVm } from "@/lib/ipc/gen/StoppedVm";
 import type { ThreadsInput } from "@/lib/ipc/gen/ThreadsInput";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
+import type { TranscribeInput } from "@/lib/ipc/gen/TranscribeInput";
 import type { TranscriptInput } from "@/lib/ipc/gen/TranscriptInput";
+import type { TranscriptTextVm } from "@/lib/ipc/gen/TranscriptTextVm";
 import type { WindowInput } from "@/lib/ipc/gen/WindowInput";
 import type { WindowPlaceVm } from "@/lib/ipc/gen/WindowPlaceVm";
 import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "a4bbe1a23ef267309f9a7d981d749f9109ac3bfde8371952ab1823ebe6e44535";
+export const CATALOGUE_DIGEST = "fece64a357902f5255666074004ac556451514033206cc6334d71a04088e5c4c";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
+export type { CompanionSpeechStatusVm };
 export type { CompanionStatusVm };
 export type { CompanionTranscriptVm };
 export type { KeepInput };
@@ -58,7 +62,9 @@ export type { StopInput };
 export type { StoppedVm };
 export type { ThreadsInput };
 export type { ThreadsPageVm };
+export type { TranscribeInput };
 export type { TranscriptInput };
+export type { TranscriptTextVm };
 export type { WindowInput };
 export type { WindowPlaceVm };
 export type { WindowSignInInput };
@@ -6127,6 +6133,12 @@ export interface CoreOperations {
     input: CompanionNoInput;
     output: CompanionSettingsVm;
   };
+  "companion.speech_status": {
+    kind: "query";
+    effect: "secret";
+    input: CompanionNoInput;
+    output: CompanionSpeechStatusVm;
+  };
   "companion.status": {
     kind: "query";
     effect: "read";
@@ -6144,6 +6156,12 @@ export interface CoreOperations {
     effect: "secret";
     input: ThreadsInput;
     output: ThreadsPageVm;
+  };
+  "companion.transcribe": {
+    kind: "command";
+    effect: "decide";
+    input: TranscribeInput;
+    output: TranscriptTextVm;
   };
   "companion.transcript": {
     kind: "query";

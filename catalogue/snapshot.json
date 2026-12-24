@@ -5156,6 +5156,82 @@
         "positional": [],
         "words": [
           "companion",
+          "speech-status"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.speech_status",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "CompanionNoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.speech_status`'s answer (CV/AD-14): whether T3 on this device\ncan run local dictation right now, its active model, supported languages,\nand any refusal sentence.",
+        "properties": {
+          "languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maxDurationSecs": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sentence": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ready",
+          "languages",
+          "maxDurationSecs"
+        ],
+        "title": "CompanionSpeechStatusVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "whether the companion server's local speech transcriber on this device is ready, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "status"
         ]
       },
@@ -5721,6 +5797,66 @@
       "proposal": "none",
       "scope": "app",
       "summary": "one shelf's conversations (active, settled or archived), paged by an opaque cursor",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "transcribe"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.transcribe",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.transcribe`'s input (CV/AD-14, C2-REQ-19..C2-REQ-21): bounded\n16 kHz mono signed 16-bit little-endian PCM audio (base64) and an optional\nlanguage tag (`\"pl\"`, `\"en\"`, `\"auto\"`). Audio bytes never print in `Debug`.",
+        "properties": {
+          "audioPcm16B64": {
+            "type": "string"
+          },
+          "language": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "audioPcm16B64"
+        ],
+        "title": "TranscribeInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.transcribe`'s answer (CV/AD-14, C2-REQ-20): the draft text from\nT3's local transcriber. Transcribed text never prints in `Debug`.",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "TranscriptTextVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "transcribe bounded local dictation audio through the companion server's local route alone, for keeper's own windows alone",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
