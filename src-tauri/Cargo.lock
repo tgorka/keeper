@@ -4495,6 +4495,8 @@ dependencies = [
  "keeper-files-api",
  "keeper-graph",
  "keeper-graph-protocol",
+ "keeper-jobs",
+ "keeper-jobs-api",
  "keeper-kce",
  "keeper-llm",
  "keeper-paths",
@@ -5064,7 +5066,9 @@ version = "0.14.4"
 dependencies = [
  "hex",
  "keeper-app-api",
+ "keeper-files-api",
  "keeper-graph-api",
+ "keeper-jobs-api",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",

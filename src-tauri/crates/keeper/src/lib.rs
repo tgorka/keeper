@@ -246,6 +246,8 @@ mod wire;
 // (E02). The desktop only.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod a2ui_store;
+// What a drive follows outside keeper, and its runs (D-88): every target.
+mod connections_ipc;
 // The webview's door to the Core API (KD/AD-2, E01 S2): `core_call`,
 // `core_watch`, `core_cancel` and `core_describe` over the live runtime's
 // local dispatcher, on every target.
@@ -1370,6 +1372,11 @@ pub fn run_with(mode: Mode) {
                 // What a drive leaves out of the search (D-60), seen and changed.
                 left_out_ipc::search_left_out,
                 left_out_ipc::search_leave_out,
+                // What a drive follows outside keeper, and its runs (D-88).
+                connections_ipc::connections_subscribe,
+                connections_ipc::connections_unsubscribe,
+                connections_ipc::connection_change,
+                connections_ipc::connection_sync_now,
                 // A fenced drive's read-only root (118.4).
                 files_readonly_ipc::files_readonly_roots,
                 files_readonly_ipc::files_readonly_list,

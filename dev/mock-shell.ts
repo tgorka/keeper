@@ -191,6 +191,7 @@ import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
 import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
+import { connectionsMockHandlers } from "./connections-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import { leftOutMockHandlers } from "./left-out-fixture";
@@ -10768,6 +10769,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...placesMockHandlers(),
   ...leftOutMockHandlers,
   ...proposedTextsMockHandlers(riverParam, () => riverFake.emit()),
+  ...connectionsMockHandlers,
   ...sessionHandlers,
   ...peopleHandlers,
   ...messengerHandlers,

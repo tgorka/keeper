@@ -50,6 +50,7 @@
 pub mod approvals;
 pub mod attachments;
 pub mod commands;
+pub mod connections;
 pub mod context;
 pub mod databases;
 pub mod default_agent;
@@ -1061,11 +1062,13 @@ impl Hq {
                     hq.on_link(database, &watched, state.link, generation);
                     // A refusal of a note's focus may have arrived (§ 9.1a):
                     // its message goes again without it, off this task. A
-                    // settings document that waited for the link goes too.
+                    // settings document and a run of a connection that waited
+                    // for the link go too.
                     let (hq, database) = (Arc::clone(&hq), database.clone());
                     tokio::task::spawn_blocking(move || {
                         hq.resend_withheld(&database);
                         hq.send_waiting_settings(&database);
+                        hq.send_asked_runs(&database);
                     });
                 }
                 hq.publish();

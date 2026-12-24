@@ -11,22 +11,15 @@ use ts_rs::TS;
 
 use crate::queue::{Entry, EntryState};
 
-/// Node placement is off in every domain at this contract: 122.2's submit
-/// refuses a `node:` job (`hq.job.node_placement_off`) and the switch that
-/// turns it on is 122.5's. A `node:` job that is listed waits on it.
-pub const NODE_PLACEMENT: bool = false;
-
 /// What a job waits on that no claimant can take now (122.4-AC5).
 pub const WAITS_FOR_SERVER_WORKER: &str = "waits for a server worker";
 
-/// The waiting sentence of a `node:<capability>` job.
+/// The waiting sentence of a `node:<capability>` job. One that is listed was
+/// taken by a domain whose node placement is on: any other refuses its submit
+/// (`hq.job.node_placement_off`).
 #[must_use]
 pub fn waits_for_node(capability: &str) -> String {
-    if NODE_PLACEMENT {
-        format!("waits for a node with {capability}")
-    } else {
-        format!("waits for a node with {capability}; node placement is off")
-    }
+    format!("waits for a node with {capability}")
 }
 
 /// A claimed job whose cancel the server recorded (122.4-AC4).
@@ -217,7 +210,7 @@ pub fn waiting(job: &Job) -> Option<String> {
     }
     Some(match &job.runs_on {
         RunsOn::Node(capability) => waits_for_node(capability),
-        // While node placement is off only a server worker takes an `any` job.
+        // No node of this device takes an `any` job: a server worker does.
         RunsOn::Server | RunsOn::Any => WAITS_FOR_SERVER_WORKER.to_owned(),
     })
 }

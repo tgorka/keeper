@@ -14,6 +14,7 @@ export const FAILED_SAID_MS = DAY_MS;
 const JOB_NAME: Readonly<Record<string, string>> = {
   "files.extract": "Reading files",
   "okf.describe": "Describing documents",
+  "connection.sync": "Following a source",
 };
 
 /** A kind this keeper has no name for is said in its own words: `files.import` → `Files import`. */

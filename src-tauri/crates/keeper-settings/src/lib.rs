@@ -19,6 +19,9 @@
 //!   read from the `config_values` rows of every domain this device opens.
 //! - [`journey_places`]: the flags, the kept searches and the seen notices of
 //!   the river map: the one document of them, and every rule of its changes.
+//! - [`connections`]: what a drive follows outside keeper: its documents and
+//!   their runs in one view model, and a change of one written to its domain's
+//!   `config_values` row (D-88).
 //! - [`left_out`]: what a drive leaves out of the search, with how many files
 //!   each line leaves out, and a change of it written to its domain's
 //!   `config_values` row.
@@ -52,6 +55,7 @@ use keeper_ports::ReplicaError;
 use keeper_settings_api::Refusal;
 
 pub mod bridge;
+pub mod connections;
 pub mod device;
 pub mod home;
 pub mod identity;
