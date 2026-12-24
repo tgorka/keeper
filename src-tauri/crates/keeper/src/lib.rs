@@ -184,11 +184,11 @@ mod voice_android;
 mod voice_ios;
 // The island (Story 65.5, AD-194): the Live Activity that shows the phone's
 // ear on the lock screen and in the Dynamic Island. iOS-only, like the port
-// it mirrors; the decision is `keeper_core::voice::island`.
+// it mirrors; the decision is `keeper_recordings::voice::island`.
 #[cfg(target_os = "ios")]
 mod voice_island;
 // The lock-screen banner (Story 67.2, AD-207): the local notification every
-// free-team build has; decision in keeper_core::voice::banner.
+// free-team build has; decision in keeper_recordings::voice::banner.
 #[cfg(target_os = "macos")]
 mod voice_macos;
 #[cfg(target_os = "ios")]
@@ -1347,7 +1347,7 @@ pub fn run_with(mode: Mode) {
                 // Keeper back in front is one of the things that clear a
                 // refusal to listen for the phrase (Epic 65, AD-190): the
                 // person allowed the microphone in System Settings and came
-                // back. The rule is `keeper_core::voice::should_rearm`; an
+                // back. The rule is `keeper_recordings::voice::should_rearm`; an
                 // armed or switched-off phrase costs one probe and nothing
                 // else, and the probe runs off this thread.
                 WindowEvent::Focused(true) => {

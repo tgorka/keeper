@@ -25,7 +25,7 @@
 
 #![cfg(any(target_os = "ios", target_os = "macos"))]
 
-use keeper_core::voice::EventSink;
+use keeper_recordings::voice::EventSink;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer};
@@ -36,7 +36,7 @@ use objc2_avf_audio::{AVSpeechBoundary, AVSpeechSynthesizer};
 /// `web_auth_apple.rs` precedent).
 #[allow(unsafe_code)]
 mod class {
-    use keeper_core::voice::{EventSink, TurnEvent};
+    use keeper_recordings::voice::{EventSink, TurnEvent};
     use objc2::rc::Retained;
     use objc2::runtime::{NSObject, NSObjectProtocol};
     use objc2::{define_class, msg_send, AnyThread, DefinedClass};

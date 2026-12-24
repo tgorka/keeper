@@ -1614,7 +1614,7 @@ async fn recording_tag_seed(app: &AppHandle) -> BTreeMap<String, Vec<String>> {
         let Ok(conn) = keeper_core::archive::db::open_readonly_archive_db(&data_dir) else {
             return BTreeMap::new();
         };
-        match keeper_core::archive::recordings::indexed_tags(&conn) {
+        match keeper_recordings::archive_recordings::recordings::indexed_tags(&conn) {
             Ok(rows) => rows.into_iter().collect(),
             Err(error) => {
                 tracing::warn!(

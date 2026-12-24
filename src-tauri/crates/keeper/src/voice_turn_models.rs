@@ -4,7 +4,7 @@
 //!
 //! Whether they may be loaded, which load is published, what a turn does with
 //! them and what the person is told about them is
-//! `keeper_core::voice::turn_models`'s; this file reads the facts that rule
+//! `keeper_recordings::voice::turn_models`'s; this file reads the facts that rule
 //! is applied to, opens the two files it is told to, and answers numbers.
 //! The files arrive through the models fetch (`transcribe_ipc::
 //! spawn_models_fetch`, the turn group); nothing here asks anyone for a
@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_core::registry;
-use keeper_core::transcription::models::{self as model_files, TURN_GROUP};
-use keeper_core::transcription::vm::ModelsStateVm;
-use keeper_core::voice::end_of_turn::Ear;
-use keeper_core::voice::turn_models::{
+use keeper_recordings::transcription::models::{self as model_files, TURN_GROUP};
+use keeper_recordings::transcription::vm::ModelsStateVm;
+use keeper_recordings::voice::end_of_turn::Ear;
+use keeper_recordings::voice::turn_models::{
     turn_models_state, LoadSlot, Ticket, TurnDisk, TurnGeneration, TurnLoad, TurnModelsFacts,
 };
 
@@ -101,10 +101,10 @@ fn follow_published() {
 /// none. Blocking: it reads the settings and hashes the turn group's plain
 /// files in the account's clone. On Android, which runs voice but links no
 /// runtime for the models (98.4 #7), the line says the pause decides
-/// (`keeper_core::voice::android::turn_models`).
+/// (`keeper_recordings::voice::android::turn_models`).
 pub fn state_vm(data_dir: &Path) -> Option<ModelsStateVm> {
     if cfg!(target_os = "android") {
-        return Some(keeper_core::voice::android::turn_models().vm());
+        return Some(keeper_recordings::voice::android::turn_models().vm());
     }
     if !supported() {
         return None;
@@ -251,7 +251,7 @@ mod runtime {
     use std::path::Path;
     use std::sync::Arc;
 
-    use keeper_core::voice::turn_models::TurnModels;
+    use keeper_recordings::voice::turn_models::TurnModels;
 
     /// No runtime is linked here, so nothing is ever loaded.
     pub type Models = std::convert::Infallible;
@@ -272,7 +272,7 @@ mod runtime {
 mod runtime {
     use std::path::Path;
 
-    use keeper_core::voice::turn_models::{
+    use keeper_recordings::voice::turn_models::{
         spawn_turn_models, TurnGraph, TurnInference, TurnModelError, WorkerTurnModels,
         TURN_MEL_BINS, TURN_MEL_FRAMES, TURN_MODEL_RATE,
     };
@@ -284,7 +284,7 @@ mod runtime {
     /// Another handle on the loaded models' worker, for the ear's listener.
     pub fn share(
         models: &Models,
-    ) -> std::sync::Arc<dyn keeper_core::voice::turn_models::TurnModels> {
+    ) -> std::sync::Arc<dyn keeper_recordings::voice::turn_models::TurnModels> {
         std::sync::Arc::new(models.clone())
     }
 
@@ -406,7 +406,7 @@ mod runtime {
     mod tests {
         use std::path::PathBuf;
 
-        use keeper_core::voice::turn_models::{TurnModels, TURN_FEATURES, VAD_FRAME};
+        use keeper_recordings::voice::turn_models::{TurnModels, TURN_FEATURES, VAD_FRAME};
 
         use super::*;
 
@@ -427,8 +427,8 @@ mod runtime {
                 std::fs::read(std::env::var("KEEPER_TEST_SPEECH").expect("KEEPER_TEST_SPEECH"))
                     .expect("the recording");
             let speech =
-                keeper_core::transcription::wav_samples(&speech).expect("16 kHz mono PCM16");
-            let set = keeper_core::transcription::models::ModelSet::from_toml(
+                keeper_recordings::transcription::wav_samples(&speech).expect("16 kHz mono PCM16");
+            let set = keeper_recordings::transcription::models::ModelSet::from_toml(
                 &std::fs::read_to_string(root.join("models.toml")).expect("models.toml"),
             )
             .expect("parses");

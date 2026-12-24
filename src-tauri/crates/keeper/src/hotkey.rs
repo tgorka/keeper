@@ -364,7 +364,7 @@ pub(crate) fn on_voice_shortcut_event<R: Runtime>(
     event: ShortcutEvent,
 ) {
     if event.state == ShortcutState::Pressed {
-        crate::voice_reach::reach(keeper_core::voice_reach::ReachAsk::Talk);
+        crate::voice_reach::reach(keeper_recordings::voice_reach::ReachAsk::Talk);
     }
 }
 

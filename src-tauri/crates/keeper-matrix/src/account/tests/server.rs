@@ -95,6 +95,7 @@ fn no_span_takes_down_every_argument() {
     for sibling in [
         "keeper-core",
         "keeper-notes",
+        "keeper-recordings",
         "keeper-hq-client",
         "keeper-oidc",
         "keeper-telemetry",

@@ -619,7 +619,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use keeper_core::recording::{
+    use keeper_recordings::recording::{
         notify_recording_fault, notify_recording_stopped, notify_recording_warning,
     };
 

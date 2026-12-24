@@ -1944,12 +1944,12 @@ fn send_spoken_relayed(question: u64, agent: String, text: String) {
                     SpokenItem::Sentence { text, end } => {
                         crate::voice_ipc::answer_sentence(
                             question,
-                            keeper_core::voice::speech::Sentence { text, end },
+                            keeper_recordings::voice::speech::Sentence { text, end },
                         );
                     }
                     SpokenItem::Complete { rest } => crate::voice_ipc::answer_complete(
                         question,
-                        rest.map(|rest| keeper_core::voice::speech::Sentence {
+                        rest.map(|rest| keeper_recordings::voice::speech::Sentence {
                             text: rest.text,
                             end: rest.end,
                         }),

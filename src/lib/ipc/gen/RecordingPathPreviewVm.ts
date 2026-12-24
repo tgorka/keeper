@@ -7,7 +7,7 @@
  * The live preview under the template field IS the documentation for the
  * template language, so everything printed there is composed in Rust and
  * rendered verbatim: the path comes from the one renderer
- * ([`PathTemplate::render`](crate::recording::path_template::PathTemplate::render))
+ * (`PathTemplate::render`)
  * and the refusal comes from the one parser, so what the preview promises and
  * what `recording_start` will do cannot drift. A second renderer in TypeScript
  * is exactly what AD-65 forbids, and it could not produce these sentences.

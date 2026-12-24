@@ -42,26 +42,29 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_core::platform::Platform;
-use keeper_core::recording::SessionManifest;
 use keeper_core::registry;
-use keeper_core::transcription::dictionary::{
+use keeper_core::vm::{IpcError, IpcErrorCode};
+use keeper_files_api::recording::{DOCUMENT, MANIFEST};
+use keeper_hq_client::arrivals::Ended;
+use keeper_recordings::recording::SessionManifest;
+use keeper_recordings::transcription::dictionary::{
     plan_accept_suggestion, plan_delete_term, plan_save_term,
 };
-use keeper_core::transcription::media::transcript_media as media_of;
-use keeper_core::transcription::model::SELF_SPEAKER_ID;
-use keeper_core::transcription::models::{self as model_files, MODELS_TOML};
-use keeper_core::transcription::plan::{
+use keeper_recordings::transcription::media::transcript_media as media_of;
+use keeper_recordings::transcription::model::SELF_SPEAKER_ID;
+use keeper_recordings::transcription::models::{self as model_files, MODELS_TOML};
+use keeper_recordings::transcription::plan::{
     existing_transcript, is_session_folder, SESSION_TRANSCRIPT_JSON, SESSION_TRANSCRIPT_MD,
 };
-use keeper_core::transcription::progress::{Estimate, PartLoad};
-use keeper_core::transcription::render;
-use keeper_core::transcription::vm::{
+use keeper_recordings::transcription::progress::{Estimate, PartLoad};
+use keeper_recordings::transcription::render;
+use keeper_recordings::transcription::vm::{
     CorrectionResultVm, DictionaryTermVm, ModelChoiceVm, ModelDefaultsVm, ModelsState,
     ModelsStateVm, PersonVm, TranscriptMediaVm, TranscriptVm, TranscriptWrittenVm,
     TranscriptionModelsVm, TranscriptionPhase, TranscriptionProgressVm, TranscriptionStatusVm,
     VoicesDriveVm,
 };
-use keeper_core::transcription::{
+use keeper_recordings::transcription::{
     add_speaker, assemble, assign_speaker, edit_utterance, insert_utterance_after, merge_speakers,
     plan_for_file, plan_for_session, reassign_utterance, rename_speaker_label, split_utterance,
     transcript_source, wav_bytes, wav_samples, AsrOutput, AssembleContext, AudioTrackInfo, Bank,
@@ -70,10 +73,7 @@ use keeper_core::transcription::{
     TrackSelect, Transcript, TranscriptSource, TranscriptionLanguage, TranscriptionPlan,
     VoiceSample,
 };
-use keeper_core::vm::{IpcError, IpcErrorCode};
-use keeper_core::voice::turn_models::TurnFetch;
-use keeper_files_api::recording::{DOCUMENT, MANIFEST};
-use keeper_hq_client::arrivals::Ended;
+use keeper_recordings::voice::turn_models::TurnFetch;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
@@ -707,7 +707,7 @@ async fn announce_turn_models() {
 }
 
 /// What the last fetch of the turn group left behind, for the voice
-/// settings' line (`keeper_core::voice::turn_models::turn_models_state`).
+/// settings' line (`keeper_recordings::voice::turn_models::turn_models_state`).
 pub fn turn_fetch() -> TurnFetch {
     lock(&TURN_FETCH).clone()
 }
@@ -2114,7 +2114,7 @@ fn cut_sample(
     platform: &Arc<dyn Platform>,
     drive: &VoicesDrive,
     transcript_path: &Path,
-    speaker: &keeper_core::transcription::Speaker,
+    speaker: &keeper_recordings::transcription::Speaker,
 ) -> Option<VoiceSample> {
     let Some(clip) = speaker.clip.as_ref() else {
         tracing::info!(speaker = %speaker.id, "transcription: no clip long enough to keep for this speaker");
@@ -2777,7 +2777,7 @@ mod tests {
         let root = dir.join("voices");
         std::fs::create_dir_all(root.join("embeddings")).expect("dir");
         std::fs::write(root.join("embeddings/a.json"), "theirs").expect("theirs");
-        let write = |rel: &str| keeper_core::transcription::BankWrite {
+        let write = |rel: &str| keeper_recordings::transcription::BankWrite {
             rel_path: rel.to_owned(),
             bytes: b"ours".to_vec(),
         };

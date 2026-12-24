@@ -16,13 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use keeper_core::archive::KnownRoot;
-use keeper_core::transcription::vm::{ArrivalsDriveVm, ArrivalsVm};
 use keeper_core::vm::{IpcError, RecordingHitVm};
 use keeper_files::recordings::{Arrival, Holding};
 use keeper_hq_client::arrivals::{
     due, on_mains, only_ours, DriveArrivals, Due, Ended, Ledger, Moment, Step, Wrote,
 };
+use keeper_recordings::archive_recordings::KnownRoot;
+use keeper_recordings::transcription::vm::{ArrivalsDriveVm, ArrivalsVm};
 use keeper_settings::transcriber::{self, Word};
 use sha2::{Digest as _, Sha256};
 use tauri::{AppHandle, Manager, State};
@@ -257,7 +257,7 @@ mod drives {
         _transcribes: bool,
         _now_ms: i64,
     ) -> Result<(), String> {
-        Err(keeper_core::transcription::EngineUnavailable::Unsupported.sentence())
+        Err(keeper_recordings::transcription::EngineUnavailable::Unsupported.sentence())
     }
 }
 

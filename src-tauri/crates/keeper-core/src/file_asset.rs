@@ -108,7 +108,7 @@ const SERVABLE_EXTENSIONS: [&str; 1] = ["pdf"];
 /// work happens.
 pub fn is_servable_path(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    if is_servable_kind(crate::archive::recordings_fts::kind_for_file_name(name)) {
+    if is_servable_kind(keeper_notes::file_kind::kind_for_file_name(name)) {
         return true;
     }
     let Some(extension) = std::path::Path::new(name)
@@ -372,9 +372,7 @@ mod tests {
         // Driven through the classifier's own tables rather than a list retyped
         // here: a table retyped in a second place is a table that drifts, which
         // is the whole of AD-73.
-        use crate::archive::recordings_fts::{
-            AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
-        };
+        use keeper_notes::file_kind::{AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS};
         for extension in VIDEO_EXTENSIONS
             .iter()
             .chain(IMAGE_EXTENSIONS.iter())

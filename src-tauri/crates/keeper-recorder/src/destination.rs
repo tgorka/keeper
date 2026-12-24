@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use keeper_core::error::{CoreError, RecordingError};
-use keeper_core::recording::path_template::{PathTemplate, DEFAULT_TEMPLATE};
 use keeper_core::vm::{
     IpcError, IpcErrorCode, RecordingCaptureSourcesPatchVm, RecordingCaptureSourcesVm,
     RecordingDestinationKind, RecordingProfileVm, RecordingSettingsVm,
 };
+use keeper_recordings::recording::path_template::{PathTemplate, DEFAULT_TEMPLATE};
 
 use crate::error::recording_core_error_to_ipc;
 
@@ -792,7 +792,7 @@ mod tests {
     use super::*;
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     use crate::session::tests::scan_temp_dir;
-    use keeper_core::recording::MicSelection;
+    use keeper_recordings::recording::MicSelection;
 
     #[test]
     fn resolve_destination_dir_honors_absolute_and_falls_back_otherwise() {
@@ -1018,9 +1018,9 @@ mod tests {
             });
 
             let wire: serde_json::Value =
-                serde_json::from_str(&keeper_core::recording::start_recording_request(
+                serde_json::from_str(&keeper_recordings::recording::start_recording_request(
                     1,
-                    &keeper_core::recording::SessionParams {
+                    &keeper_recordings::recording::SessionParams {
                         output_path: "/tmp/keeper-rec/screen-0000.mov".to_owned(),
                         display_id: None,
                         application: None,
@@ -1041,9 +1041,9 @@ mod tests {
 
         // A mic-off session carries no echo key at all, whatever is stored.
         let wire: serde_json::Value =
-            serde_json::from_str(&keeper_core::recording::start_recording_request(
+            serde_json::from_str(&keeper_recordings::recording::start_recording_request(
                 2,
-                &keeper_core::recording::SessionParams {
+                &keeper_recordings::recording::SessionParams {
                     output_path: "/tmp/keeper-rec/screen-0000.mov".to_owned(),
                     display_id: None,
                     application: None,

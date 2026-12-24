@@ -30,12 +30,12 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 
 use keeper_core::error::{CoreError, RecordingError};
-use keeper_core::recording::{
-    resolve_partial_segments, PartialSegmentOutcome, Recorder, RecordingEvent, SessionParams,
-    PARTIAL_SEGMENT_SUFFIX,
-};
 use keeper_core::vm::{
     RecordingCapabilitiesVm, RecordingDeviceVm, RecordingSourcesVm, TccPermission,
+};
+use keeper_recordings::recording::{
+    resolve_partial_segments, PartialSegmentOutcome, Recorder, RecordingEvent, SessionParams,
+    PARTIAL_SEGMENT_SUFFIX,
 };
 use tokio::sync::mpsc;
 
@@ -1367,7 +1367,7 @@ async fn discard(mut run: Run) {
 fn index_of(partial: &Path) -> Option<u32> {
     let name = partial.file_name()?.to_str()?;
     let stem = name.split('.').next()?;
-    keeper_core::recording::segment_index_from_stem(stem)
+    keeper_recordings::recording::segment_index_from_stem(stem)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //!
 //! **No decisions live here.** Whether a surface exists, what a press does
 //! against the turn's current face, and which `keeper://voice/…` link asks
-//! for what are all [`keeper_core::voice_reach`]. This module has the three
+//! for what are all [`keeper_recordings::voice_reach`]. This module has the three
 //! things a call site needs: the one gate every surface reads ([`present`]),
 //! the one act every surface performs ([`reach`]), and the deep-link and
 //! hotkey plumbing that hands the OS's event to them.
@@ -22,7 +22,7 @@
 //! webview either.
 
 use keeper_core::vm::{HotkeyVm, IpcError};
-use keeper_core::voice_reach::{reach_present, reach_verb, ReachAsk, ReachVerb, VoiceFace};
+use keeper_recordings::voice_reach::{reach_present, reach_verb, ReachAsk, ReachVerb, VoiceFace};
 use tauri::AppHandle;
 #[cfg(desktop)]
 use tauri::State;
@@ -87,7 +87,7 @@ pub fn reach(ask: ReachAsk) {
 /// idempotent against an open turn — so a Shortcut that fires twice, or a
 /// person who double-clicks it, starts one turn.
 pub fn open_voice_link<'a>(urls: impl IntoIterator<Item = &'a str>) -> bool {
-    let Some(ask) = keeper_core::voice_reach::voice_link_ask(urls) else {
+    let Some(ask) = keeper_recordings::voice_reach::voice_link_ask(urls) else {
         return false;
     };
     reach(ask);
@@ -484,7 +484,7 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     use super::{route, Route};
-    use keeper_core::voice_reach::{voice_link_ask, ReachAsk};
+    use keeper_recordings::voice_reach::{voice_link_ask, ReachAsk};
     use serde_json::Value;
 
     const VECTORS: &str = include_str!("../../../../syncular/link.vectors.json");

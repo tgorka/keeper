@@ -111,10 +111,10 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-/** iOS's `VoicePlatform::limits` as `keeper-core` holds it, so the fixture is the real sentence. */
+/** iOS's `VoicePlatform::limits` as `keeper-recordings` holds it, so the fixture is the real sentence. */
 function rustLimits(): string {
   const source = readFileSync(
-    path.resolve(__dirname, "../../../src-tauri/crates/keeper-core/src/voice/platform.rs"),
+    path.resolve(__dirname, "../../../src-tauri/crates/keeper-recordings/src/voice/platform.rs"),
     "utf8",
   );
   // The iOS constant, which is the one this fixture stands for; the Mac has

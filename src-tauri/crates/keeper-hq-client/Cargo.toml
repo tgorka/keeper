@@ -11,7 +11,9 @@ edition.workspace = true
 workspace = true
 
 [features]
+default = ["spoken"]
 native-kce = ["dep:keeper-kce", "dep:anyhow"]
+spoken = ["dep:keeper-recordings"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies.keeper-kce]
 path = "../keeper-kce"
@@ -21,6 +23,7 @@ optional = true
 anyhow = { version = "1", optional = true }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
+keeper-recordings = { path = "../keeper-recordings", optional = true }
 keeper-oidc = { path = "../keeper-oidc" }
 keeper-ports = { path = "../keeper-ports" }
 # The accounts module (story 114.5): `Hq` asks keeper-accounts what to do with

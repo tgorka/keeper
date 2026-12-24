@@ -20,7 +20,7 @@ crate-type = ["staticlib", "lib"]
 # `bun run check:nse-lean` asserts it over `cargo tree`.
 [dependencies]
 keeper-core = { path = "../keeper-core" }
-keeper-hq-client = { path = "../keeper-hq-client" }
+keeper-hq-client = { path = "../keeper-hq-client", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

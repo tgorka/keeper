@@ -846,12 +846,15 @@ pub fn is_ask(metadata: &Value) -> bool {
     metadata.get("kind").and_then(Value::as_str) == Some("ask")
 }
 
+/// Message metadata `kind` for a person's heard row (R-HQ-68, AD-411).
+pub const HEARD_KIND: &str = "heard";
+
 /// Whether a message's metadata makes it a person's heard row (R-HQ-68,
 /// AD-411): where the person stopped hearing a spoken answer, written for
 /// the claim holder to copy into `sessions.heard_until`. It is no message:
 /// the Agents window draws none, and it answers no ask.
 pub fn is_heard(metadata: &Value) -> bool {
-    metadata.get("kind").and_then(Value::as_str) == Some(crate::spoken::HEARD_KIND)
+    metadata.get("kind").and_then(Value::as_str) == Some(HEARD_KIND)
 }
 
 /// Every database's rows in one list: the most recent activity first, then

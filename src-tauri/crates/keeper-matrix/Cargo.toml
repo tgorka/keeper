@@ -33,6 +33,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+keeper-recordings = { path = "../keeper-recordings" }
 # The timeline tests' event-cache store that can pause a page under the
 # cache's lock: the `EventCacheStore` trait and its in-memory store, which
 # `matrix-sdk` does not re-export. Already in the tree through it.

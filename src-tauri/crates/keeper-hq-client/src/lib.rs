@@ -81,6 +81,7 @@ pub mod session_label;
 pub mod sessions;
 pub mod settings;
 pub mod signin;
+#[cfg(feature = "spoken")]
 pub mod spoken;
 #[cfg(test)]
 pub(crate) mod testing;

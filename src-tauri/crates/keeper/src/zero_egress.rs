@@ -8,7 +8,7 @@
 //! scans the checked-in Swift sources at test time and fails loudly — naming
 //! the offending file and token — if a network affordance ever appears.
 //!
-//! Mirrors `keeper_core::recording::tests::dependency_firewall_holds` (AD-33):
+//! Mirrors `keeper_recordings::recording::tests::dependency_firewall_holds` (AD-33):
 //! forbidden tokens are built by string concatenation so this scan file never
 //! self-matches, and the path is anchored on `CARGO_MANIFEST_DIR` (never the
 //! process CWD, which varies across nextest/IDE runners).

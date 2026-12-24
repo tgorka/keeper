@@ -7,13 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::DateTime;
-use keeper_core::archive::recordings::{RecordingRow, RecordingSegmentRow};
 use keeper_core::error::CoreError;
 use keeper_core::platform::Platform;
-use keeper_core::recording::{
-    CaptureTarget, ManifestStatus, RecordingEvent, RecordingSession, SessionDevices,
-    SessionManifest,
-};
 use keeper_core::vm::{
     IpcErrorCode, NotifyTarget, RecordingDestinationKind, RecordingDurabilityState,
     RecordingDurabilityVm, RecordingStatusVm, RecordingUiState,
@@ -29,6 +24,11 @@ use keeper_recorder::error::{plain_lock, status_lock};
 use keeper_recorder::session::scan_recovered_sessions;
 use keeper_recorder::status::LiveFolderReservation;
 use keeper_recorder::PauseControl;
+use keeper_recordings::archive_recordings::recordings::{RecordingRow, RecordingSegmentRow};
+use keeper_recordings::recording::{
+    CaptureTarget, ManifestStatus, RecordingEvent, RecordingSession, SessionDevices,
+    SessionManifest,
+};
 use keeper_telemetry::MicLossCause;
 
 use super::super::recording::{
@@ -228,7 +228,7 @@ fn write_session_with_id(
             microphone: false,
             camera: false,
         },
-        Some(keeper_core::recording::SessionMeta {
+        Some(keeper_recordings::recording::SessionMeta {
             session_id: Some(session_id.to_owned()),
             ..Default::default()
         }),
@@ -1592,14 +1592,14 @@ const INDEXED_STARTED_AT: &str = "2026-01-02T10:00:00+02:00";
 /// The metadata an indexed test session carries, covering every column the
 /// completion row is supposed to fill: two plain-text fields, a free-text
 /// one, a tag list and a custom pair.
-fn indexed_meta() -> keeper_core::recording::SessionMeta {
-    keeper_core::recording::SessionMeta {
+fn indexed_meta() -> keeper_recordings::recording::SessionMeta {
+    keeper_recordings::recording::SessionMeta {
         session_id: Some(INDEXED_SESSION_ID.to_owned()),
         title: Some("Weekly sync".to_owned()),
         participants: Some("Ada, Grace".to_owned()),
         note: Some("recorded for the archive".to_owned()),
         tags: Some(vec!["standup".to_owned(), "eng".to_owned()]),
-        custom: Some(vec![keeper_core::recording::SessionMetaField {
+        custom: Some(vec![keeper_recordings::recording::SessionMetaField {
             name: "room".to_owned(),
             value: "Blue".to_owned(),
         }]),
@@ -1950,7 +1950,7 @@ fn finalize_sends_one_completion_and_a_repeat_is_the_same_upsert() {
     assert_eq!(row.height, None);
     assert_eq!(
         row.manifest_version,
-        keeper_core::recording::MANIFEST_VERSION
+        keeper_recordings::recording::MANIFEST_VERSION
     );
     // Unwrapped rather than compared as `Option`s: `Some(_) >= None` is
     // true, so an `Option` comparison here would still pass if the start
@@ -2009,7 +2009,7 @@ fn note_stub_sink(folder: &Path, session_id: &str, title: Option<&str>) -> Recor
             microphone: false,
             camera: false,
         },
-        Some(keeper_core::recording::SessionMeta {
+        Some(keeper_recordings::recording::SessionMeta {
             session_id: Some(session_id.to_owned()),
             title: title.map(str::to_owned),
             participants: Some("Ada, Grace".to_owned()),

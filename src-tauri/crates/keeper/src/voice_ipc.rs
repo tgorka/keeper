@@ -2,7 +2,7 @@
 //!
 //! **No decisions live here.** The turn's state machine, the silence budget,
 //! the phrase's normalisation and length rules, the barge-in order and the
-//! re-arm rule are all [`keeper_core::voice`]. This module holds one
+//! re-arm rule are all [`keeper_recordings::voice`]. This module holds one
 //! [`Turn`], one port, and one channel; a command translates its arguments
 //! into a [`TurnEvent`] or a [`WakePhrase`], hands it to
 //! [`Turn::drive`], and streams the resulting [`VoiceStateVm`] to the
@@ -15,7 +15,7 @@
 //! locked the webview does not run, so the turn parked in `Heard` until
 //! somebody opened keeper. Now [`transition`] performs [`Effect::SendText`]
 //! itself — [`send_spoken`] resolves the target chosen under *Speak to*
-//! (`keeper_core::voice::target`) and hands the text to the agent send —
+//! (`keeper_recordings::voice::target`) and hands the text to the agent send —
 //! and the answer's close calls back into [`answer_complete`] (or
 //! [`answer_failed`]), which drives the `Speak`. The webview observes the
 //! turn through the snapshots it already watches; it drives nothing.
@@ -50,10 +50,10 @@
 //!
 //! # The clock
 //!
-//! `Listening` has a silence budget ([`keeper_core::voice::silence_budget`]),
+//! `Listening` has a silence budget ([`keeper_recordings::voice::silence_budget`]),
 //! and so has `Finishing`, the wait for the recogniser's last words; this
 //! module owns the timer that spends it. Every move core says restarts the
-//! clock ([`keeper_core::voice::restarts_budget`]) gives the turn a new
+//! clock ([`keeper_recordings::voice::restarts_budget`]) gives the turn a new
 //! [`Turn::budget`] and, where the new state has a budget, arms one sleep
 //! stamped with it. A sleep that wakes to find the budget replaced does
 //! nothing — the person spoke, or stopped, before it mattered — and the
@@ -75,20 +75,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use keeper_core::failure::FailureOperation;
 use keeper_core::registry;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceStateVm, VoiceUnavailableVm, VoiceWakeVm};
-use keeper_core::voice::end_of_turn::Heard;
-use keeper_core::voice::events::VoiceEventKind;
-use keeper_core::voice::speech::Sentence;
-use keeper_core::voice::timings::TurnClock;
+use keeper_hq_client::sessions::AgentSessionRef;
+use keeper_hq_client::spoken::{HeardMark, HEARD_MARK_WAIT};
+use keeper_recordings::voice::end_of_turn::Heard;
+use keeper_recordings::voice::events::VoiceEventKind;
+use keeper_recordings::voice::speech::Sentence;
+use keeper_recordings::voice::timings::TurnClock;
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
-use keeper_core::voice::EventSink;
-use keeper_core::voice::{
+use keeper_recordings::voice::EventSink;
+use keeper_recordings::voice::{
     locale, should_rearm, silence_budget, ConsentPort, Effect, Turn, TurnEvent, TurnState,
     VoicePort, WakePhrase,
 };
 #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
-use keeper_core::voice::{VoicePlatform, VoiceUnavailable};
-use keeper_hq_client::sessions::AgentSessionRef;
-use keeper_hq_client::spoken::{HeardMark, HEARD_MARK_WAIT};
+use keeper_recordings::voice::{VoicePlatform, VoiceUnavailable};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
 
@@ -279,11 +279,11 @@ impl VoicePort for AbsentPort {
 
 #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
 impl ConsentPort for AbsentPort {
-    fn consent(&self) -> Result<keeper_core::voice::Consent, VoiceUnavailable> {
+    fn consent(&self) -> Result<keeper_recordings::voice::Consent, VoiceUnavailable> {
         Err(VoiceUnavailable::Unsupported)
     }
-    fn ask(&self, _ask: keeper_core::voice::Ask) -> keeper_core::voice::Permission {
-        keeper_core::voice::Permission::Denied
+    fn ask(&self, _ask: keeper_recordings::voice::Ask) -> keeper_recordings::voice::Permission {
+        keeper_recordings::voice::Permission::Denied
     }
 }
 
@@ -298,7 +298,7 @@ fn sink() -> EventSink {
 /// thread.
 ///
 /// A [`TurnEvent::Level`] arrives at most ~25 times a second — the port's
-/// `keeper_core::voice::level::Meter` is the limiter, so one spawned task
+/// `keeper_recordings::voice::level::Meter` is the limiter, so one spawned task
 /// per reading is the whole cost here and no coalescing is needed. Every
 /// other event is a transition.
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
@@ -471,7 +471,7 @@ fn transition_locked(mut voice: MutexGuard<'static, Voice>, event: TurnEvent) {
 
 /// Send what the voice turn heard as `question` to the agent chosen under
 /// *Speak to* (AD-206, AD-384; 108.2): `voice.target` resolved by
-/// `keeper_core::voice::target` against the agents of the databases this
+/// `keeper_recordings::voice::target` against the agents of the databases this
 /// device holds, then `hq_ipc::send_spoken`, which writes the question into
 /// that agent's main conversation through `Hq::spoken_send` and reports back
 /// to the turn as the answer grows. Every refusal ends the turn on its
@@ -502,7 +502,7 @@ async fn send_spoken(dir: &Path, question: u64, text: String) {
 /// is none. The agents are read only when the choice names one: an unset
 /// choice is refused without opening the databases.
 async fn spoken_agent(dir: &Path) -> Result<String, String> {
-    use keeper_core::voice::target;
+    use keeper_recordings::voice::target;
     let chosen = registry::get_voice_target(dir).map_err(|error| error.to_string())?;
     let agents = match chosen
         .as_deref()
@@ -690,7 +690,7 @@ fn after_change(state: &mut Voice, restarts: bool) {
 
 /// What the end-of-turn listener heard in listening `generation` (AD-411),
 /// on its own thread, one event at a time in the order heard: core's
-/// [`keeper_core::voice::end_of_turn::Ear::admit`] decides, under the
+/// [`keeper_recordings::voice::end_of_turn::Ear::admit`] decides, under the
 /// lock, whether that listening is still the turn's, writes the clock
 /// points to the turn's record, and names the move a finished sentence
 /// makes, which is made in the same hold. An unfinished sentence or a
@@ -808,8 +808,8 @@ pub(crate) fn availability_now() -> Result<Option<VoiceUnavailableVm>, IpcError>
 /// the device), a retriable error, so the surface keeps the question
 /// unanswered and draws nothing on it (AD-179).
 fn refusal_vm(
-    why: &keeper_core::voice::VoiceUnavailable,
-    platform: &keeper_core::voice::VoicePlatform,
+    why: &keeper_recordings::voice::VoiceUnavailable,
+    platform: &keeper_recordings::voice::VoicePlatform,
 ) -> Result<VoiceUnavailableVm, IpcError> {
     if why.answered() {
         return Ok(why.vm(platform));
@@ -877,7 +877,7 @@ pub fn voice_stop() -> Result<(), IpcError> {
 /// Once at boot from `lib.rs` — the port is process-wide and
 /// `voice_availability` takes no state. Hands the persisted locale choice
 /// to the port (Epic 63), so its next availability probe and request run
-/// `keeper_core::voice::locale::choose` over it — [`voice_locale_set`] does
+/// `keeper_recordings::voice::locale::choose` over it — [`voice_locale_set`] does
 /// the same after a change — gives the turn its stop phrase (Epic 67,
 /// AD-208), and keeps `data_dir` for [`voice_rearm`] and the spoken send,
 /// and `app` for the wake event. No decision here: the port asks core which locale the
@@ -989,7 +989,7 @@ pub fn voice_wake_get(state: State<'_, AppState>) -> Result<VoiceWakeVm, IpcErro
 pub const VOICE_WAKE_EVENT: &str = "keeper://voice-wake";
 
 /// Send the wake VM as it reads now on [`VOICE_WAKE_EVENT`]. What the line
-/// says is `keeper_core::voice::turn_models`'s; this only says it may have
+/// says is `keeper_recordings::voice::turn_models`'s; this only says it may have
 /// moved — and so may the port's languages and its sentence beside the
 /// switch, which Android reads off the device after launch (98.4). Blocking
 /// — the line hashes the turn group's files — so a caller on the async
@@ -1022,7 +1022,7 @@ pub fn announce_wake() {
 fn arm(voice: &mut Voice, wake: Option<WakePhrase>) {
     let effects = voice.turn.set_wake(wake);
     let port = Arc::clone(&voice.port);
-    match keeper_core::voice::perform(&effects, port.as_ref(), voice.turn.wake(), &mut None) {
+    match keeper_recordings::voice::perform(&effects, port.as_ref(), voice.turn.wake(), &mut None) {
         Ok(()) => crate::voice_log::armed(voice.turn.wake()),
         Err(why) => {
             let message = why.message(&port.platform());
@@ -1073,7 +1073,7 @@ pub fn voice_wake_set(
 /// person's agents as `agent:<agent>` (as `voice_agent_targets` lists it,
 /// 108.2), or `None` for nothing chosen. Persisted as given under
 /// `voice.target`; where a turn actually goes is
-/// `keeper_core::voice::target::resolve`'s answer at send time, so an agent
+/// `keeper_recordings::voice::target::resolve`'s answer at send time, so an agent
 /// no database this device holds names is refused.
 /// Returns the wake VM, whose `voice_target` is what was stored.
 #[tauri::command]
@@ -1142,13 +1142,13 @@ pub fn port_present() -> bool {
     let port = Arc::clone(&voice().port);
     !matches!(
         port.availability(),
-        Err(keeper_core::voice::VoiceUnavailable::Unsupported)
+        Err(keeper_recordings::voice::VoiceUnavailable::Unsupported)
     )
 }
 
 /// Choose the recogniser's language (Epic 63): `None` is "choose for me".
 /// Persisted as given and handed to the port, which asks
-/// `keeper_core::voice::locale::choose` whether it can run here — a
+/// `keeper_recordings::voice::locale::choose` whether it can run here — a
 /// language that cannot is recorded and refused, never silently replaced
 /// by one that can, and the refusal names the ones that can. While the
 /// phrase is listening, it is re-armed so the new language takes effect on
@@ -1190,7 +1190,7 @@ pub fn voice_locale_set(
 /// so (Epic 65, Story 65.2): the switch is on, nothing is listening for it,
 /// and the port no longer refuses. The three facts are gathered here — the
 /// registry's `voice.wake_enabled`, [`Turn::armed`], the port's availability
-/// — and `keeper_core::voice::should_rearm` decides. Returns whether an arm
+/// — and `keeper_recordings::voice::should_rearm` decides. Returns whether an arm
 /// was run; a refused arm is reported through the turn as ever.
 fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
     let intent = registry::get_voice_wake_enabled(data_dir).map_err(to_ipc_error)?;
@@ -1242,12 +1242,12 @@ pub fn voice_rearm() {
 /// draws its permission dialog there — the first-boot hang `lib.rs` records
 /// for the notification prompt. `spawn_blocking` keeps the wait off it while
 /// the port's worker blocks on the answer. When to ask, and in which order,
-/// is `keeper_core::voice::authorization`; this is the call site.
+/// is `keeper_recordings::voice::authorization`; this is the call site.
 #[tauri::command]
 pub async fn voice_authorize() -> Result<Option<VoiceUnavailableVm>, IpcError> {
     let consent = platform_consent();
     let verdict = tauri::async_runtime::spawn_blocking(move || {
-        keeper_core::voice::authorize(consent.as_ref())
+        keeper_recordings::voice::authorize(consent.as_ref())
     })
     .await
     .map_err(|error| IpcError {
@@ -1281,8 +1281,8 @@ pub async fn voice_authorize() -> Result<Option<VoiceUnavailableVm>, IpcError> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use keeper_core::voice::{VoicePlatform, VoiceUnavailable};
-    use keeper_core::voice_reach::ReachAsk;
+    use keeper_recordings::voice::{VoicePlatform, VoiceUnavailable};
+    use keeper_recordings::voice_reach::ReachAsk;
 
     use super::*;
 
@@ -1425,7 +1425,7 @@ mod tests {
         note_answer_chunk(question, 2_000);
         // The answer, as a segmenter cuts it: three chunks close two
         // sentences and leave a tail for the close.
-        let mut segmenter = keeper_core::voice::speech::Segmenter::new();
+        let mut segmenter = keeper_recordings::voice::speech::Segmenter::new();
         for chunk in ["The sky is", " blue. The grass", " is green. And"] {
             for sentence in segmenter.push(chunk) {
                 answer_sentence(question, sentence);

@@ -6,9 +6,6 @@
 
 use thiserror::Error;
 
-use crate::recording::path_template::TemplateError;
-use crate::recording::SessionState;
-
 /// Errors originating in a [`crate::platform::Platform`] port implementation.
 ///
 /// This is the first module-level enum rolling up into [`CoreError`]; later
@@ -511,9 +508,140 @@ pub enum BridgeError {
     Bbctl(String),
 }
 
+/// Maximum folder depth a recording path template and recovery walk descend
+/// (Epic 40, Story 40.1). Re-exported as `keeper_recordings::recording::RECOVERY_MAX_DEPTH`.
+pub const RECORDING_RECOVERY_MAX_DEPTH: usize = 8;
+
+/// The states a screen-recording session walks through (Story 16.2, AD-33).
+///
+/// Terminal states are [`SessionState::Finalized`], [`SessionState::Recovered`], and
+/// [`SessionState::Failed`] — no transition leaves them. Re-exported as
+/// `keeper_recordings::recording::SessionState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// No capture in progress — the initial state.
+    Idle,
+    /// The sidecar is running its pre-flight (permission / source checks) before
+    /// capture starts.
+    Preflight,
+    /// Capture is live, writing the current segment.
+    Recording,
+    /// A segment rotation is in progress (closing the current fragment, opening the
+    /// next).
+    Rotating,
+    /// The person paused: every segment so far is closed and on disk, and nothing is
+    /// captured until capture starts again or the session is stopped. Only a recorder
+    /// that can pause gets here (Linux's; `keeper-rec` has no pause).
+    Paused,
+    /// A stop was requested; the sidecar is finalizing the output.
+    Stopping,
+    /// Terminal — the recording finalized cleanly into a playable file.
+    Finalized,
+    /// Terminal — a partial recording was salvaged/finalized after an interruption.
+    Recovered,
+    /// Terminal — the session failed.
+    Failed,
+}
+
+/// Why a recording path template was refused (Epic 40, Story 40.1).
+///
+/// Re-exported as `keeper_recordings::recording::path_template::TemplateError`.
+/// Each message stands alone as a sentence and names the offending character or
+/// token: the settings field prints it inline, next to the input, with no
+/// heading and no modal around it.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TemplateError {
+    /// A `.` or `..` component — a template must not be able to walk out of the
+    /// destination root.
+    #[error("a template cannot contain a \".\" or \"..\" folder")]
+    ParentComponent,
+    /// A folder with nothing in it: a doubled `/`, a trailing `/`, or a folder
+    /// written out of characters that a folder name may not begin or end with.
+    #[error(
+        "a folder in a template cannot be empty: look for a doubled \"/\", a \"/\" at the end, or a folder made only of spaces and dots"
+    )]
+    EmptyComponent,
+    /// A folder that begins or ends in text the user typed, whose leading or
+    /// trailing spaces and dots a folder name cannot keep.
+    #[error(
+        "the folder \"{0}\" starts or ends with a space or a \".\", which a folder name cannot: write it without them"
+    )]
+    PaddedComponent(
+        /// The offending component, exactly as the user wrote it.
+        String,
+    ),
+    /// A folder whose name owes nothing to the title, longer than a directory
+    /// entry may be.
+    #[error(
+        "the folder \"{0}\" is longer than a folder name can be: a name holds at most 255 bytes, and the last folder keeps a few of them back for a collision ordinal"
+    )]
+    OverlongComponent(
+        /// The offending component, exactly as the user wrote it.
+        String,
+    ),
+    /// A folder whose name owes nothing to the title, spelling a name MS-DOS
+    /// took first.
+    #[error(
+        "the folder \"{0}\" is a device name Windows keeps for itself (con, prn, aux, nul, com1-com9, lpt1-lpt9), so no folder can be called that"
+    )]
+    ReservedComponent(
+        /// The offending component, exactly as the user wrote it.
+        String,
+    ),
+    /// The template starts at the filesystem root.
+    #[error("a template is a path inside the destination folder, so it cannot start with \"/\"")]
+    Absolute,
+    /// A character no folder name may contain on macOS, Windows or a FAT
+    /// pendrive.
+    #[error("the character {ch:?} cannot be used in a folder name")]
+    IllegalCharacter {
+        /// The offending character.
+        ch: char,
+    },
+    /// A `{…}` that is not one of the documented tokens.
+    #[error("{{{0}}} is not one of the tokens a template understands")]
+    UnknownToken(String),
+    /// A `{` with no closing `}`.
+    #[error("a token is missing its closing \"}}\"")]
+    Unterminated,
+    /// Nothing, or nothing but whitespace.
+    #[error("a template cannot be empty")]
+    Empty,
+    /// Every folder in the template is optional, so an untitled recording would
+    /// have nowhere to go.
+    #[error(
+        "this template can render to nothing at all: at least one folder must contain a date or time token, or some text"
+    )]
+    MayRenderEmpty,
+    /// The *last* folder is built only from tokens that may collapse.
+    #[error(
+        "the last folder, \"{0}\", can render to nothing, which would put the recording in its parent folder: give it a date or time token, or some text of its own"
+    )]
+    OptionalLeaf(
+        /// The offending component, exactly as the user wrote it.
+        String,
+    ),
+    /// A `{seq}` above the last folder.
+    #[error(
+        "the folder \"{0}\" uses {{seq}}, which belongs in the last folder only: a second recording has to become a folder beside the first, not a rename of the folder they share"
+    )]
+    SeqOutsideLeaf(
+        /// The offending component, exactly as the user wrote it.
+        String,
+    ),
+    /// More folders than a recovery walk descends.
+    #[error(
+        "a template can be at most {max} folders deep, and this one is {0}: a recording nested any deeper is one keeper could not find again after a crash",
+        max = RECORDING_RECOVERY_MAX_DEPTH
+    )]
+    TooDeep(
+        /// How many folders the template writes.
+        usize,
+    ),
+}
+
 /// Errors originating in the platform-free recording session machine and its
-/// [`Recorder`](crate::recording::Recorder) port (Story 16.2, Epic 16, AD-33,
-/// AD-21).
+/// `Recorder` port (Story 16.2, Epic 16, AD-33, AD-21).
 ///
 /// A secret-free taxonomy: no message ever contains a captured-media path, media
 /// bytes, token, or session material — only a non-secret description of a state or
@@ -529,7 +657,7 @@ pub enum BridgeError {
 /// simply not be mounted yet. Both say what is wrong with the submitted value.
 #[derive(Debug, Error)]
 pub enum RecordingError {
-    /// A [`RecordingEvent`](crate::recording::RecordingEvent) was applied in a state
+    /// A `RecordingEvent` was applied in a state
     /// where it is not a legal transition — rejected, never silently adopted. `from`
     /// is the state the session was in; `event` is a stable, secret-free event label.
     #[error("illegal recording transition: {event} is not allowed from {from:?}")]
@@ -565,9 +693,9 @@ pub enum RecordingError {
     ManifestIo(String),
 
     /// The session folder the shell asked for already exists (Story 40.3):
-    /// [`SessionManifest::create`](crate::recording::SessionManifest::create)
-    /// creates the leaf with `create_dir`, never `create_dir_all`, so a prior
-    /// session's folder is refused rather than adopted and cross-written.
+    /// `SessionManifest::create` creates the leaf with `create_dir`, never
+    /// `create_dir_all`, so a prior session's folder is refused rather than
+    /// adopted and cross-written.
     ///
     /// Typed rather than folded into [`Self::ManifestIo`] because it is the one
     /// creation failure the caller ACTS on: `recording_start` renders the path
@@ -583,10 +711,10 @@ pub enum RecordingError {
 
     /// The destination folder failed the validate-on-Start pre-flight (Story
     /// 19.5): `recording_start` probed the chosen folder, the pure
-    /// [`evaluate_destination`](crate::recording::evaluate_destination) decision
-    /// rejected it, and no capture began — no session folder, no sidecar. The
-    /// `reason` carries the actionable, secret-free cause (the message never
-    /// leaks a raw path beyond the folder the user already chose and sees).
+    /// `evaluate_destination` decision rejected it, and no capture began — no
+    /// session folder, no sidecar. The `reason` carries the actionable,
+    /// secret-free cause (the message never leaks a raw path beyond the folder
+    /// the user already chose and sees).
     #[error("{reason}")]
     DestinationInvalid {
         /// The actionable, secret-free rejection cause.
@@ -594,13 +722,12 @@ pub enum RecordingError {
     },
 
     /// A submitted recording path template did not parse (Story 40.2): the
-    /// settings command ran it through
-    /// [`PathTemplate::parse`](crate::recording::path_template::PathTemplate::parse)
-    /// and refused it BEFORE writing anything, so the stored settings are
-    /// unchanged. `reason` is 40.1's own rejection, whose `Display` is written
-    /// as a standalone sentence for exactly this: the settings field prints it
-    /// inline, beside the input, with no heading and no modal around it.
-    /// Secret-free — it quotes only the template the user just typed.
+    /// settings command ran it through `PathTemplate::parse` and refused it
+    /// BEFORE writing anything, so the stored settings are unchanged. `reason`
+    /// is 40.1's own rejection, whose `Display` is written as a standalone
+    /// sentence for exactly this: the settings field prints it inline, beside
+    /// the input, with no heading and no modal around it. Secret-free — it
+    /// quotes only the template the user just typed.
     #[error("{reason}")]
     TemplateInvalid {
         /// The parse failure, rendered verbatim as the user-facing sentence.
@@ -610,11 +737,10 @@ pub enum RecordingError {
 
 /// Why the recording destination folder was rejected by the validate-on-Start
 /// pre-flight (Story 19.5, Epic 19). Produced by the pure, platform-free
-/// [`evaluate_destination`](crate::recording::evaluate_destination) decision
-/// from already-probed facts — the shell gathers exists-or-creatable, writable,
-/// and free-space; core only decides. Every `Display` is actionable and
-/// secret-free: it names what is wrong and what the user can do, never a raw
-/// filesystem path, token, or media bytes.
+/// `evaluate_destination` decision from already-probed facts — the shell
+/// gathers exists-or-creatable, writable, and free-space; core only decides.
+/// Every `Display` is actionable and secret-free: it names what is wrong and
+/// what the user can do, never a raw filesystem path, token, or media bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DestinationRejection {
     /// The destination does not exist and could not be created (or exists but
@@ -630,8 +756,8 @@ pub enum DestinationRejection {
     NotWritable,
 
     /// The destination volume has less free space than the shared hard floor
-    /// ([`RECORDING_MIN_FREE_BYTES`](crate::recording::RECORDING_MIN_FREE_BYTES)).
-    /// Carries the probed figures so the message can name the shortfall.
+    /// (`RECORDING_MIN_FREE_BYTES`). Carries the probed figures so the message
+    /// can name the shortfall.
     #[error(
         "not enough free space to record: {} free, at least {} needed — free up space or choose another folder",
         format_gb(*free_bytes),
@@ -647,9 +773,7 @@ pub enum DestinationRejection {
 
 /// Format a byte count as a short decimal-GB figure for user-facing rejection
 /// messages ("1.5 GB"). One decimal place; secret-free (a number, never a path).
-/// `pub(crate)` since Story 18.5: the live disk-guard's warn copy names the
-/// probed free space with the same formatting the pre-start rejection uses.
-pub(crate) fn format_gb(bytes: u64) -> String {
+pub fn format_gb(bytes: u64) -> String {
     let gb = bytes as f64 / 1_000_000_000.0;
     format!("{gb:.1} GB")
 }

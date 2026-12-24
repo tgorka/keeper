@@ -8,17 +8,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use keeper_core::archive::recordings::DurabilityProbe;
 use keeper_core::error::CoreError;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-use keeper_core::recording::path_template::PathTemplate;
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-use keeper_core::recording::SessionManifest;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use keeper_core::vm::IpcErrorCode;
 use keeper_core::vm::{
     IpcError, RecordingDestinationKind, RecordingFilterVm, RecordingNoteTargetVm, RecordingSearchVm,
 };
+use keeper_recordings::archive_recordings::recordings::DurabilityProbe;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use keeper_recordings::recording::path_template::PathTemplate;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use keeper_recordings::recording::SessionManifest;
 
 use crate::destination::{DestinationProfileTable, RecordingDestination};
 use crate::error::{plain_lock, recording_core_error_to_ipc};
@@ -29,7 +29,7 @@ use crate::session::{retitle_session_folder, session_relative_key};
 /// place it is, and whose profile it is (the archive follows every recordings
 /// root).
 ///
-/// The plain shape of one [`keeper_core::archive::RebuildRequest`] short of
+/// The plain shape of one [`keeper_recordings::archive_recordings::RebuildRequest`] short of
 /// its probe, its skip set and its neighbours, so the ENUMERATION — which
 /// roots, and which are left alone — is a pure function the matrix can be
 /// asserted against without an engine, a `git` or a drive.
@@ -54,8 +54,8 @@ impl RecordingsRootPlan {
     }
 
     /// This root as the rebuild of another root knows it.
-    pub fn known(&self) -> keeper_core::archive::KnownRoot {
-        keeper_core::archive::KnownRoot {
+    pub fn known(&self) -> keeper_recordings::archive_recordings::KnownRoot {
+        keeper_recordings::archive_recordings::KnownRoot {
             root: self.root.clone(),
             root_kind: self.root_kind(),
             profile_id: self.profile_id.clone(),
@@ -364,7 +364,7 @@ impl Default for RecordingsIndexGate {
 /// ever actually tested. Returns the resolved path to open.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn contained_recording_path(
-    roots: &[keeper_core::archive::KnownRoot],
+    roots: &[keeper_recordings::archive_recordings::KnownRoot],
     path: &str,
 ) -> Result<PathBuf, IpcError> {
     contained_in_root(roots, Path::new(path)).map(|(_, resolved)| resolved)
@@ -374,7 +374,7 @@ pub fn contained_recording_path(
 /// with every link resolved.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn contained_in_root<'a>(
-    roots: &'a [keeper_core::archive::KnownRoot],
+    roots: &'a [keeper_recordings::archive_recordings::KnownRoot],
     target: &Path,
 ) -> Result<(&'a Path, PathBuf), IpcError> {
     let refuse = |reason: &str| {
@@ -408,7 +408,7 @@ pub fn contained_in_root<'a>(
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn retitle_where_it_is(
     reserved: &Arc<Mutex<HashSet<PathBuf>>>,
-    roots: &[keeper_core::archive::KnownRoot],
+    roots: &[keeper_recordings::archive_recordings::KnownRoot],
     template: &PathTemplate,
     folder: &Path,
     title: Option<&str>,
@@ -424,7 +424,7 @@ pub fn retitle_where_it_is(
 /// exactly the machine that has neither.
 pub fn search_recordings_in(
     data_dir: &Path,
-    roots: &[keeper_core::archive::KnownRoot],
+    roots: &[keeper_recordings::archive_recordings::KnownRoot],
     filter: RecordingFilterVm,
 ) -> Result<RecordingSearchVm, IpcError> {
     if !keeper_core::archive::db::db_path(data_dir).exists() {
@@ -437,10 +437,14 @@ pub fn search_recordings_in(
     let conn = keeper_core::archive::db::open_readonly_archive_db(data_dir)
         .map_err(CoreError::from)
         .map_err(recording_core_error_to_ipc)?;
-    let domain_filter = keeper_core::archive::RecordingFilter::from(filter);
-    keeper_core::archive::recordings_fts::search_recording_vms(&conn, &domain_filter, roots)
-        .map_err(CoreError::from)
-        .map_err(recording_core_error_to_ipc)
+    let domain_filter = keeper_recordings::archive_recordings::RecordingFilter::from(filter);
+    keeper_recordings::archive_recordings::recordings_fts::search_recording_vms(
+        &conn,
+        &domain_filter,
+        roots,
+    )
+    .map_err(CoreError::from)
+    .map_err(recording_core_error_to_ipc)
 }
 
 /// The whole of [`recording_note_targets`] except the two answers only the app
@@ -454,7 +458,7 @@ pub fn search_recordings_in(
 /// and its embedded player would drift apart after a Story 40.4 retitle.
 pub fn recording_note_targets_in(
     data_dir: &Path,
-    roots: &[keeper_core::archive::KnownRoot],
+    roots: &[keeper_recordings::archive_recordings::KnownRoot],
     session_id: &str,
 ) -> Result<Option<Vec<RecordingNoteTargetVm>>, IpcError> {
     if !keeper_core::archive::db::db_path(data_dir).exists() {
@@ -463,9 +467,11 @@ pub fn recording_note_targets_in(
     let conn = keeper_core::archive::db::open_readonly_archive_db(data_dir)
         .map_err(CoreError::from)
         .map_err(recording_core_error_to_ipc)?;
-    keeper_core::archive::recordings_fts::session_note_targets(&conn, session_id, roots)
-        .map_err(CoreError::from)
-        .map_err(recording_core_error_to_ipc)
+    keeper_recordings::archive_recordings::recordings_fts::session_note_targets(
+        &conn, session_id, roots,
+    )
+    .map_err(CoreError::from)
+    .map_err(recording_core_error_to_ipc)
 }
 
 #[cfg(test)]
@@ -475,11 +481,11 @@ mod tests {
     use crate::session::tests::scan_temp_dir;
     #[cfg(all(not(any(target_os = "ios", target_os = "android")), unix))]
     use crate::session::tests::{local_at, parsed, reserved_set, seed_session, RETITLE_ID};
-    #[cfg(all(not(any(target_os = "ios", target_os = "android")), unix))]
-    use keeper_core::recording::path_template::DEFAULT_TEMPLATE;
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    use keeper_core::recording::{CaptureTarget, SessionDevices, SessionManifest};
     use keeper_core::vm::RecordingDurabilityState;
+    #[cfg(all(not(any(target_os = "ios", target_os = "android")), unix))]
+    use keeper_recordings::recording::path_template::DEFAULT_TEMPLATE;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    use keeper_recordings::recording::{CaptureTarget, SessionDevices, SessionManifest};
 
     fn flagged_row(id: &str, name: &str, local: &str) -> DestinationProfileRow {
         let local_path = PathBuf::from(local);
@@ -823,12 +829,14 @@ mod tests {
     /// Index one session, with one 4 KiB screen segment, into a real
     /// `archive.db` under `data_dir`.
     fn index_browsable_session(data_dir: &Path, session_id: &str, title: &str) {
-        let conn = keeper_core::archive::db::open_archive_db(data_dir).expect("open the archive");
+        let conn = keeper_recordings::archive_recordings::open_recordings_archive_db(data_dir)
+            .expect("open the archive");
         let row = browsable_row(session_id, title);
-        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
-        keeper_core::archive::recordings::upsert_segment(
+        keeper_recordings::archive_recordings::recordings::upsert_recording(&conn, &row)
+            .expect("index the session");
+        keeper_recordings::archive_recordings::recordings::upsert_segment(
             &conn,
-            &keeper_core::archive::RecordingSegmentRow {
+            &keeper_recordings::archive_recordings::RecordingSegmentRow {
                 session_id: session_id.to_owned(),
                 index: 0,
                 track: "screen".to_owned(),
@@ -842,8 +850,11 @@ mod tests {
         .expect("index the segment");
     }
 
-    fn browsable_row(session_id: &str, title: &str) -> keeper_core::archive::RecordingRow {
-        keeper_core::archive::RecordingRow {
+    fn browsable_row(
+        session_id: &str,
+        title: &str,
+    ) -> keeper_recordings::archive_recordings::RecordingRow {
+        keeper_recordings::archive_recordings::RecordingRow {
             session_id: session_id.to_owned(),
             device_id: None,
             relative_path: format!("2026/{title}"),
@@ -867,7 +878,7 @@ mod tests {
     }
 
     /// A plain folder as the one root keeper follows.
-    fn only_folder(root: &Path) -> [keeper_core::archive::KnownRoot; 1] {
+    fn only_folder(root: &Path) -> [keeper_recordings::archive_recordings::KnownRoot; 1] {
         [folder_plan(&root.to_string_lossy()).known()]
     }
 
@@ -1121,13 +1132,15 @@ mod tests {
         let segment = monday.join("2026/call/screen-0000.mov");
         std::fs::write(&segment, b"sound").expect("a segment");
         index_browsable_session(&data, "01DEVICE-01CALL", "call");
-        let conn = keeper_core::archive::db::open_archive_db(&data).expect("archive");
-        let mut row = keeper_core::archive::RecordingRow {
+        let conn = keeper_recordings::archive_recordings::open_recordings_archive_db(&data)
+            .expect("archive");
+        let mut row = keeper_recordings::archive_recordings::RecordingRow {
             root_kind: "profile".to_owned(),
             profile_id: Some("files-tg".to_owned()),
             ..browsable_row("01DEVICE-01CALL", "call")
         };
-        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a drive's");
+        keeper_recordings::archive_recordings::recordings::upsert_recording(&conn, &row)
+            .expect("a drive's");
         let roots = [
             profile_plan("files-neura", &tuesday.to_string_lossy()).known(),
             profile_plan("files-tg", &monday.to_string_lossy()).known(),
@@ -1151,7 +1164,8 @@ mod tests {
         // recordings go into now is another recording.
         row.root_kind = "folder".to_owned();
         row.profile_id = None;
-        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("a folder's");
+        keeper_recordings::archive_recordings::recordings::upsert_recording(&conn, &row)
+            .expect("a folder's");
         assert_eq!(targets("01DEVICE-01CALL"), None);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1226,7 +1240,7 @@ mod tests {
                 microphone: true,
                 camera: false,
             },
-            Some(keeper_core::recording::SessionMeta {
+            Some(keeper_recordings::recording::SessionMeta {
                 session_id: Some("01DEVICE-02OTHER".to_owned()),
                 ..Default::default()
             }),

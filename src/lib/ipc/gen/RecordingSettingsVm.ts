@@ -122,7 +122,7 @@ echoCancellation: boolean,
 /**
  * The EFFECTIVE recording path template (Story 40.2, AD-65): the persisted
  * user choice when one exists and still parses, otherwise
- * [`DEFAULT_TEMPLATE`](crate::recording::path_template::DEFAULT_TEMPLATE).
+ * `keeper_recordings::recording::path_template::DEFAULT_TEMPLATE`.
  * Always a concrete, parseable template — never empty and never the unset
  * sentinel, so the "unset vs default" ambiguity never reaches the UI, and
  * a hand-edited `config.json` row that does not parse degrades here rather

@@ -10,19 +10,8 @@ use std::time::Duration;
 #[cfg(desktop)]
 use chrono::DateTime;
 use chrono::Local;
-#[cfg(desktop)]
-use keeper_core::archive::recordings::relative_session_path;
-use keeper_core::archive::recordings::DurabilityProbe;
 use keeper_core::error::{CoreError, RecordingError};
 use keeper_core::platform::Platform;
-use keeper_core::recording::path_template::PathTemplate;
-use keeper_core::recording::{
-    evaluate_destination, plan_disk_guard_action, recover_orphaned_sessions,
-    resolve_recording_permission, resolve_screen_recording_access, resolve_source_access,
-    CameraSelection, DiskGuardLatch, ManifestStatus, MicSelection, Recorder, RecordingEvent,
-    RecordingSession, SessionDevices, SessionManifest, SessionParams, SessionState,
-    RECORDING_MIN_FREE_BYTES, RECORDING_WARN_FREE_BYTES,
-};
 #[cfg(desktop)]
 use keeper_core::vm::RecordingDestinationKind;
 use keeper_core::vm::{
@@ -79,6 +68,18 @@ use keeper_recorder::status::{
     QUIT_FINALIZE_TIMEOUT, QUIT_KILL_JOIN_TIMEOUT,
 };
 use keeper_recorder::PauseControl;
+use keeper_recordings::archive_recordings::recordings::relative_session_path;
+use keeper_recordings::archive_recordings::recordings::DurabilityProbe;
+#[cfg(desktop)]
+use keeper_recordings::archive_recordings::RecordingsArchiveExt as _;
+use keeper_recordings::recording::path_template::PathTemplate;
+use keeper_recordings::recording::{
+    evaluate_destination, plan_disk_guard_action, recover_orphaned_sessions,
+    resolve_recording_permission, resolve_screen_recording_access, resolve_source_access,
+    CameraSelection, DiskGuardLatch, ManifestStatus, MicSelection, Recorder, RecordingEvent,
+    RecordingSession, SessionDevices, SessionManifest, SessionParams, SessionState,
+    RECORDING_MIN_FREE_BYTES, RECORDING_WARN_FREE_BYTES,
+};
 use keeper_telemetry::MicLossCause;
 use serde::Serialize;
 use tauri::State;
@@ -146,7 +147,7 @@ pub fn search_recordings(
 pub(crate) fn followed_recordings_roots(
     data_dir: &Path,
     platform: &Arc<dyn Platform>,
-) -> Vec<keeper_core::archive::KnownRoot> {
+) -> Vec<keeper_recordings::archive_recordings::KnownRoot> {
     let table = destination_profile_table(platform);
     let destination = effective_recording_destination(data_dir, &|| table.clone());
     let mut plans = recordings_roots(&destination, &table);
@@ -242,7 +243,7 @@ pub struct RecordingRemovedVm {
 /// and the synced folder it is in, by name.
 #[cfg(desktop)]
 struct RemovableSession {
-    session: keeper_core::recording::removal::SessionFolder,
+    session: keeper_recordings::recording::removal::SessionFolder,
     display: String,
     drive: Option<String>,
 }
@@ -256,7 +257,7 @@ fn removable_session(
     data_dir: &Path,
     session_id: &str,
 ) -> Result<RemovableSession, IpcError> {
-    use keeper_core::recording::removal::{session_folder, RemovalRefusal};
+    use keeper_recordings::recording::removal::{session_folder, RemovalRefusal};
 
     let refusal = |refusal: RemovalRefusal| crate::transcribe_ipc::refused(refusal.to_string());
     if !keeper_core::archive::db::db_path(data_dir).exists() {
@@ -309,7 +310,7 @@ pub async fn recording_remove_preview(
     off_async_runtime(move || -> Result<RecordingRemovalPreviewVm, IpcError> {
         let data_dir = platform.data_dir().map_err(to_ipc_error)?;
         let removable = removable_session(&platform, &data_dir, &session_id)?;
-        let size = keeper_core::recording::removal::measure(&removable.session.folder);
+        let size = keeper_recordings::recording::removal::measure(&removable.session.folder);
         Ok(RecordingRemovalPreviewVm {
             folder: removable.display,
             drive: removable.drive,
@@ -351,7 +352,7 @@ pub async fn recording_remove(
         let data_dir = resolving.data_dir().map_err(to_ipc_error)?;
         let removable = removable_session(&resolving, &data_dir, &id)?;
         let claim = claim_for_removal(&reserved, &removable.session.folder, &id)?;
-        let size = keeper_core::recording::removal::remove(&removable.session)
+        let size = keeper_recordings::recording::removal::remove(&removable.session)
             .map_err(|refusal| crate::transcribe_ipc::refused(refusal.to_string()))?;
         drop(claim);
         Ok((removable, size))
@@ -1483,11 +1484,11 @@ pub async fn recording_start(
     // and the trim again here, which made the frontend a second place that
     // decided what a tag is; both now happen once, in `tags::split_list`.
     meta_tags: Option<String>,
-    meta_custom: Option<Vec<keeper_core::recording::SessionMetaField>>,
+    meta_custom: Option<Vec<keeper_recordings::recording::SessionMetaField>>,
     // Story 88.9: the note whose `record = "new"` block pressed Start. The
     // session is linked to it and the note is tagged while it records; the
     // block names the session itself, from the webview, once this answers.
-    note: Option<keeper_core::recording::LinkedNote>,
+    note: Option<keeper_recordings::recording::LinkedNote>,
 ) -> Result<RecordingStatusVm, IpcError> {
     let start = SessionStart {
         target,
@@ -1523,8 +1524,8 @@ pub(crate) struct SessionStart {
     pub meta_participants: Option<String>,
     pub meta_note: Option<String>,
     pub meta_tags: Option<String>,
-    pub meta_custom: Option<Vec<keeper_core::recording::SessionMetaField>>,
-    pub note: Option<keeper_core::recording::LinkedNote>,
+    pub meta_custom: Option<Vec<keeper_recordings::recording::SessionMetaField>>,
+    pub note: Option<keeper_recordings::recording::LinkedNote>,
     /// Where this one session goes; `None` is the destination in force.
     pub destination: Option<RecordingDestination>,
     /// The container an audio-only session's recorder writes.
@@ -1771,11 +1772,11 @@ pub(crate) fn start_recording_session<R: Recorder + Send + Sync + 'static>(
     // blank" and "where does one tag end" is how a field starts round-tripping
     // differently depending on which surface last saved it.
     let session_id = mint_session_id(&data_dir)?;
-    let session_meta = keeper_core::recording::SessionMeta {
+    let session_meta = keeper_recordings::recording::SessionMeta {
         linked_note: note.clone(),
-        ..keeper_core::recording::SessionMeta::from_input(
+        ..keeper_recordings::recording::SessionMeta::from_input(
             Some(session_id.clone()),
-            &keeper_core::recording::SessionMetaInput {
+            &keeper_recordings::recording::SessionMetaInput {
                 title: meta_title.as_deref(),
                 participants: meta_participants.as_deref(),
                 note: meta_note.as_deref(),
@@ -2499,7 +2500,7 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
             "archive rebuild: following every recordings root"
         );
         let skip: HashSet<PathBuf> = plain_lock(&handles.reserved).clone();
-        let followed: Vec<keeper_core::archive::KnownRoot> =
+        let followed: Vec<keeper_recordings::archive_recordings::KnownRoot> =
             plans.iter().map(RecordingsRootPlan::known).collect();
         // A refresh that walked no root, or could not rebuild one, has not
         // matched the index to the folders, so it must not count as the day's
@@ -2507,7 +2508,7 @@ fn run_recordings_index_rebuild(handles: &RecordingsIndexHandles, trigger: Recor
         let walked = !plans.is_empty();
         let sink = |step: RecordingsIndexStep| match step {
             RecordingsIndexStep::Rebuild { plan, probe } => {
-                let mut request = keeper_core::archive::RebuildRequest::new(
+                let mut request = keeper_recordings::archive_recordings::RebuildRequest::new(
                     plan.root.clone(),
                     &plan.root_kind(),
                     plan.profile_id.as_deref(),
@@ -2609,7 +2610,7 @@ static RECONCILE_CLOCK: Mutex<ReconcileClock> = Mutex::new(ReconcileClock {
 /// last matched the folders, one refresh of every recordings root — the same
 /// [`spawn_recordings_index_rebuild`] every other trigger takes, so it defers
 /// while a session records and folds into a refresh already running. The
-/// policy is [`keeper_core::archive::reconcile_due`].
+/// policy is [`keeper_recordings::archive_recordings::reconcile_due`].
 ///
 /// The first tick seeds the last ask with now: this launch's own pass
 /// ([`recover_orphaned_recordings`]) is the launch reconcile, whatever the
@@ -2636,7 +2637,8 @@ pub(crate) fn recordings_reconcile_tick(app: &tauri::AppHandle) {
                 .flatten();
             clock.last_ms = clock.last_ms.max(stored);
         }
-        if !keeper_core::archive::reconcile_due(clock.last_ms, clock.asked_ms, now) {
+        if !keeper_recordings::archive_recordings::reconcile_due(clock.last_ms, clock.asked_ms, now)
+        {
             return;
         }
         clock.asked_ms = Some(now);
@@ -3606,7 +3608,7 @@ pub async fn recording_session_meta(
 /// over them, and the row is keyed on the identity this edit never touches. The
 /// consequence is honest and bounded — the recordings browser keeps searching
 /// the tags the session was STARTED with until the index is rebuilt from disk
-/// ([`keeper_core::archive::recordings::rebuild_from_disk`]), which reads the
+/// ([`keeper_recordings::archive_recordings::recordings::rebuild_from_disk`]), which reads the
 /// manifests.
 #[cfg(desktop)]
 #[tauri::command]
@@ -3616,7 +3618,7 @@ pub async fn recording_meta_update(
     participants: Option<String>,
     note: Option<String>,
     tags: Option<String>,
-    custom: Option<Vec<keeper_core::recording::SessionMetaField>>,
+    custom: Option<Vec<keeper_recordings::recording::SessionMetaField>>,
 ) -> Result<RecordingSessionMetaVm, IpcError> {
     let reserved = Arc::clone(&state.reserved_recording_folders);
     // The whole edit goes to the blocking pool as one unit (AD-34-5): a manifest
@@ -3634,7 +3636,7 @@ pub async fn recording_meta_update(
             return Err(recording_session_live_error());
         }
         let mut manifest = SessionManifest::load(&path).map_err(|err| to_ipc_error(err.into()))?;
-        manifest.edit_details(&keeper_core::recording::SessionMetaInput {
+        manifest.edit_details(&keeper_recordings::recording::SessionMetaInput {
             // Not sent, and not defaulted from the form either: `edit_details`
             // carries the manifest's own title through untouched.
             title: None,
@@ -3672,7 +3674,7 @@ pub async fn recording_meta_update(
     participants: Option<String>,
     note: Option<String>,
     tags: Option<String>,
-    custom: Option<Vec<keeper_core::recording::SessionMetaField>>,
+    custom: Option<Vec<keeper_recordings::recording::SessionMetaField>>,
 ) -> Result<RecordingSessionMetaVm, IpcError> {
     let _ = (folder, participants, note, tags, custom);
     Err(to_ipc_error(CoreError::Unsupported(

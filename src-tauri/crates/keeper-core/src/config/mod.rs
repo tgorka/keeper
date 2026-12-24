@@ -2753,9 +2753,5 @@ mod tests {
             descriptor.message
         );
         assert_eq!(descriptor.line, Some(2), "the line of the key named");
-        let models = crate::transcription::models::ModelSet::from_toml(two)
-            .map(|_| ())
-            .expect_err("refused");
-        assert!(format!("{models:?}").contains("`alpha`"), "{models:?}");
     }
 }

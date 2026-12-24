@@ -3,16 +3,18 @@
 use std::fs;
 use std::slice;
 
-use keeper_core::archive::db::open_archive_db;
-use keeper_core::archive::recordings::rebuild_from_disk;
-use keeper_core::archive::recordings_fts::search_recording_vms;
-use keeper_core::archive::{search_recordings, KnownRoot, RebuildRequest, RecordingFilter};
-use keeper_core::recording::{
-    CaptureTarget, ManifestStatus, SegmentEntry, SessionDevices, SessionManifest, SessionMeta,
-};
-use keeper_core::transcription::{wav_bytes, Bank, Naming, SampleSource, VoiceSample};
 use keeper_files::recordings::PAGE;
 use keeper_files_api::roles::{DeviceUse, RECORDINGS};
+use keeper_recordings::archive_recordings::open_recordings_archive_db as open_archive_db;
+use keeper_recordings::archive_recordings::recordings::rebuild_from_disk;
+use keeper_recordings::archive_recordings::recordings_fts::search_recording_vms;
+use keeper_recordings::archive_recordings::{
+    search_recordings, KnownRoot, RebuildRequest, RecordingFilter,
+};
+use keeper_recordings::recording::{
+    CaptureTarget, ManifestStatus, SegmentEntry, SessionDevices, SessionManifest, SessionMeta,
+};
+use keeper_recordings::transcription::{wav_bytes, Bank, Naming, SampleSource, VoiceSample};
 use tempfile::TempDir;
 
 use crate::files_drives::tests::{device, device_using, wb, World, DRIVE};

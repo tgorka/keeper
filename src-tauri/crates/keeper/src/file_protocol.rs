@@ -131,7 +131,7 @@ mod tests {
         // free to disagree, which shows up as a file that resolves and is then
         // 404'd for having no `Content-Type` — a refusal with no reason a reader
         // could act on.
-        use keeper_core::archive::recordings_fts::{
+        use keeper_recordings::archive_recordings::recordings_fts::{
             AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
         };
         for extension in VIDEO_EXTENSIONS

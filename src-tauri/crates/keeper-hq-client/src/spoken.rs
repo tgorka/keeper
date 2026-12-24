@@ -55,16 +55,16 @@ use crate::sessions::{
 use crate::{Hq, HqError};
 use keeper_core::agents::log::HeardReason;
 use keeper_core::vm::VoiceAgentTargetVm;
-use keeper_core::voice::backchannel::Utterance;
-use keeper_core::voice::speech::{AnswerFollower, Sentence};
-use keeper_core::voice::{Effect, TurnEvent, TurnState};
 use keeper_ports::RowOp;
 use keeper_ports::Source;
+use keeper_recordings::voice::backchannel::Utterance;
+use keeper_recordings::voice::speech::{AnswerFollower, Sentence};
+use keeper_recordings::voice::{Effect, TurnEvent, TurnState};
 
 /// The `kind` of a person's heard row's metadata (R-HQ-68).
-pub const HEARD_KIND: &str = "heard";
+pub use crate::sessions::HEARD_KIND;
 
-pub use keeper_core::voice::target::{
+pub use keeper_recordings::voice::target::{
     agent_target, is_old_room_target, target_agent, AGENT_GONE_SENTENCE, AGENT_TARGET_PREFIX,
     OLD_ROOM_TARGET_NOTICE,
 };

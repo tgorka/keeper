@@ -26,6 +26,7 @@ keeper-paths = { path = "../keeper-paths" }
 keeper-logfile = { path = "../keeper-logfile" }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
+keeper-recordings = { path = "../keeper-recordings" }
 keeper-recorder = { path = "../keeper-recorder" }
 keeper-document = { path = "../keeper-document" }
 keeper-oidc = { path = "../keeper-oidc" }
