@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use keeper_core::org_account::descriptor::{self, AccountDescriptor};
-use keeper_core::org_account::oidc;
 use keeper_hq_client::vm::{HqPhase, HqSignInState, HqStatusVm};
+use keeper_oidc::oidc;
 use keeper_wire_api::DataLock;
 use serde_json::{json, Value};
 

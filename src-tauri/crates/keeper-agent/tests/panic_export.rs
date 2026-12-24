@@ -8,9 +8,7 @@
 //! (keeper-core's `LogExport` and `Telemetry`). One test in its own binary:
 //! a panic hook is process-global.
 
-use keeper_core::telemetry::{
-    log_subscriber, LogExport, PublicConfig, Telemetry, TelemetryConsentVm,
-};
+use keeper_telemetry::{log_subscriber, LogExport, PublicConfig, Telemetry, TelemetryConsentVm};
 
 #[test]
 fn a_panic_cut_through_a_secret_leaves_no_fragment_of_it() {

@@ -448,7 +448,7 @@ fn transition_locked(mut voice: MutexGuard<'static, Voice>, event: TurnEvent) {
                 }
                 Err(error) => {
                     tracing::warn!(
-                        target: keeper_core::telemetry::SHELL_AGENTS_TARGET,
+                        target: keeper_telemetry::SHELL_AGENTS_TARGET,
                         message = %error.message,
                         "voice: could not tell the agent where the person stopped listening"
                     );
@@ -489,7 +489,7 @@ async fn send_spoken(dir: &Path, question: u64, text: String) {
         Ok(agent) => crate::hq_ipc::send_spoken(question, agent, text),
         Err(sentence) => {
             tracing::warn!(
-                target: keeper_core::telemetry::SHELL_AGENTS_TARGET,
+                target: keeper_telemetry::SHELL_AGENTS_TARGET,
                 message = %sentence,
                 "voice: a spoken question was refused"
             );

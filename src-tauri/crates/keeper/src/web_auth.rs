@@ -1,6 +1,6 @@
 //! The browser leg of an account sign-in (Epic 82, AD-311).
 //!
-//! `keeper_core::org_account::oidc` builds the authorization URL, registers
+//! `keeper_oidc::oidc` builds the authorization URL, registers
 //! its `state` in the [`OAuthFlowRegistry`] and asks the platform to show the
 //! URL through [`Platform::start_web_auth`]. On iOS that is
 //! `ASWebAuthenticationSession` (`web_auth_apple.rs`): a sheet inside the app
@@ -37,9 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use keeper_core::error::CoreError;
-use keeper_core::oauth::OAuthFlowRegistry;
 use keeper_core::platform::Platform;
 use keeper_core::vm::NotifyTarget;
+use keeper_oidc::oauth::OAuthFlowRegistry;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 
 /// Why a flow ends when its sheet hands back a callback that is not its own.
@@ -240,7 +240,7 @@ pub fn start(url: &str, callback_scheme: &str) -> Result<(), CoreError> {
 /// window is not ready yet — the keyboard still up from a pasted setup link,
 /// the previous sheet still going away, an alert, a return from another app —
 /// it is looked at again every `sign_in_sheet::POLL`, for as long as
-/// `keeper_core::sign_in_sheet::SheetWait` says to. A forge sign-in's second
+/// `keeper_oidc::sign_in_sheet::SheetWait` says to. A forge sign-in's second
 /// sheet used to get three seconds of that and fall back to the link with
 /// keeper in front the whole time (kalypso, 2026-10-17 to 10-28).
 #[cfg(target_os = "ios")]
@@ -256,7 +256,7 @@ pub fn start_in(
         scheme: callback_scheme.to_owned(),
         state,
         flows,
-        wait: keeper_core::sign_in_sheet::SheetWait::new(),
+        wait: keeper_oidc::sign_in_sheet::SheetWait::new(),
         started: std::time::Instant::now(),
     })
 }
@@ -268,7 +268,7 @@ struct Attempt {
     scheme: String,
     state: String,
     flows: Arc<OAuthFlowRegistry>,
-    wait: keeper_core::sign_in_sheet::SheetWait,
+    wait: keeper_oidc::sign_in_sheet::SheetWait,
     /// When the first look was taken: the wait's clock.
     started: std::time::Instant,
 }
@@ -279,7 +279,7 @@ struct Attempt {
 #[cfg(target_os = "ios")]
 fn attempt(mut this: Attempt) -> Result<(), CoreError> {
     use crate::web_auth_apple::Refusal;
-    use keeper_core::sign_in_sheet::{Look, Step};
+    use keeper_oidc::sign_in_sheet::{Look, Step};
     use tauri::Manager;
 
     let (app, _) = HOST.get().ok_or_else(not_up)?;
@@ -448,7 +448,7 @@ impl Platform for MatrixSignIn<'_> {
     }
     fn open_url(&self, url: &str) -> Result<(), CoreError> {
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        if let (Some(_), Ok(redirect)) = (state_of(url), keeper_core::oauth::redirect_uri()) {
+        if let (Some(_), Ok(redirect)) = (state_of(url), keeper_oidc::oauth::redirect_uri()) {
             if sheet_can_deliver(redirect.scheme()) {
                 match start_in(url, redirect.scheme(), Arc::clone(&self.flows)) {
                     Ok(()) => return Ok(()),
@@ -480,7 +480,7 @@ impl Platform for MatrixSignIn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keeper_core::oauth::OAuthCallback;
+    use keeper_oidc::oauth::OAuthCallback;
 
     #[test]
     fn the_state_is_read_from_the_query_and_decoded() {

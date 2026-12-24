@@ -171,7 +171,7 @@ ordinary sign-in status remains in Agents server.
 
 **Signing in** (Story 109.6; Q109-01 … Q109-06 a, S-ID-1 … S-ID-9; the server half is keeper-hq's
 109.5). A device whose person is signed in to the organisation account gets its credential by
-signing in, with no code (`keeper-core/src/hq/signin.rs`):
+signing in, with no code (`keeper-hq-client/src/signin.rs`):
 
 - **When.** With `agents.server_url` set and the account signed in, keeper enrols on its own after
   every start, every settings change and every sign-in (`Hq::consider_sign_in`). A device with no

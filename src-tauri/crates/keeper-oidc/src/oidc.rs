@@ -48,16 +48,22 @@ use openidconnect::{
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::descriptor::{AccountDescriptor, Endpoints, ForgeOauth, RepoAuthConfig};
-use super::loopback::{self, Listener};
-use super::session::{
-    self, forge_key, hold, load_bound_forge, load_bound_session, load_forge, load_session,
-    session_key, store_forge, store_session, Binding, DeviceApp, Identity, StoredForge,
-    StoredSession,
+use keeper_core::org_account::descriptor::{
+    AccountDescriptor, Endpoints, ForgeOauth, RepoAuthConfig,
 };
-use super::{claims, AccountError};
+use keeper_core::org_account::session::{
+    self, hold, load_bound_session, load_session, session_key, store_session, Binding, Identity,
+    SessionDraft, StoredSession,
+};
+use keeper_core::org_account::AccountError;
+use keeper_core::platform::Platform;
+
+use crate::claims;
+use crate::loopback::{self, Listener};
 use crate::oauth::{address_of, within_reach, OAuthCallback, OAuthFlowRegistry};
-use crate::platform::Platform;
+use crate::session::{
+    forge_key, load_bound_forge, load_forge, store_forge, DeviceApp, StoredForge,
+};
 
 /// How long a sign-in waits for the browser to come back.
 pub const FLOW_TIMEOUT: Duration = Duration::from_secs(300);
@@ -550,7 +556,7 @@ const SIGNIN_VALUE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANU
 /// puts it in the query (`…/user/oauth2/<source>?redirect_to={…}`), where an
 /// unencoded `&` hands the forge `client_id`, `state` and the rest as its
 /// own parameters and keeps only `…/authorize?response_type=code` — which
-/// Forgejo then answers with "Client ID not registered" (electra, 2026-10-28).
+/// Forgejo then answers with "Client ID not registered".
 /// The same encoding is also a valid path segment and a valid fragment, so a
 /// template that put it there would get one segment or one fragment, never
 /// a path that walks elsewhere. A space is `%20`, not form encoding's `+`:
@@ -563,7 +569,10 @@ fn fill_signin_url(signin_url: &str, authorize: &Url) -> String {
         path_and_query.push_str(query);
     }
     let encoded = percent_encoding::utf8_percent_encode(&path_and_query, SIGNIN_VALUE).to_string();
-    signin_url.replace(super::descriptor::AUTHORIZE_PLACEHOLDER, &encoded)
+    signin_url.replace(
+        keeper_core::org_account::descriptor::AUTHORIZE_PLACEHOLDER,
+        &encoded,
+    )
 }
 
 /// Check a callback against the attempt it answers and return its code.
@@ -669,7 +678,7 @@ async fn authorize(
     // queued — leaves it on screen with a sentence, and the sign-in keeps
     // waiting for the callback the pasted link brings (R470, R480).
     let loopback = listener.is_some();
-    let shown = crate::sign_in_link::offer(platform, &open, || {
+    let shown = keeper_core::sign_in_link::offer(platform, &open, || {
         if loopback {
             platform.open_url(&open)
         } else {
@@ -1095,21 +1104,23 @@ async fn sign_in_within(
         .unwrap_or_default();
     claims::require_role(&roles, d.auth.required_role.as_deref(), &d.name)?;
 
-    let session = StoredSession {
-        binding: Binding::session(d),
-        iss: string_claim(&claims, "iss").unwrap_or_else(|| d.auth.issuer.clone()),
-        sub: string_claim(&claims, "sub")
-            .ok_or_else(|| AccountError::Refused(format!("{} named nobody.", provider.host)))?,
-        refresh_token: tokens.refresh_token().map(|t| t.secret().clone()),
-        access_token: tokens.access_token().secret().clone(),
-        access_expires_ms: expiry_ms(tokens.expires_in()),
-        id_token: id_token.to_string(),
-        display_name: string_claim(&claims, "name").unwrap_or_else(|| login.clone()),
-        email: string_claim(&claims, "email"),
-        login,
-        roles,
-        sign_in: Some(ulid::Ulid::new().to_string()),
-    };
+    let session = StoredSession::new(
+        d,
+        SessionDraft {
+            iss: string_claim(&claims, "iss").unwrap_or_else(|| d.auth.issuer.clone()),
+            sub: string_claim(&claims, "sub")
+                .ok_or_else(|| AccountError::Refused(format!("{} named nobody.", provider.host)))?,
+            refresh_token: tokens.refresh_token().map(|t| t.secret().clone()),
+            access_token: tokens.access_token().secret().clone(),
+            access_expires_ms: expiry_ms(tokens.expires_in()),
+            id_token: id_token.to_string(),
+            display_name: string_claim(&claims, "name").unwrap_or_else(|| login.clone()),
+            email: string_claim(&claims, "email"),
+            login,
+            roles,
+            sign_in: Some(ulid::Ulid::new().to_string()),
+        },
+    );
     {
         let _held = hold(platform, &session_key(&d.id)).await;
         // The forge token belongs to whoever signed in before. Another person
@@ -1150,8 +1161,7 @@ fn still_fresh(expires_ms: Option<i64>) -> bool {
 /// with a counter every sign-in and every refresh advances: a token issued to
 /// one device retires every other device's refresh token ("refresh token for
 /// grant_id = 2 was used twice!"), and the person's devices take turns being
-/// signed out of the repository (hesperia and kalypso, 2026-10-05 and
-/// 2026-10-18). So the first flow, under the descriptor's shared client, is
+/// signed out of the repository (a laptop and a phone sharing one client). So the first flow, under the descriptor's shared client, is
 /// a bootstrap: its token registers this device's own application (named
 /// after `device`, so the person can tell it apart and revoke it in the
 /// forge's settings), and a second flow under that application yields the
@@ -1722,8 +1732,8 @@ async fn forge_token_with(
             // other device's sign-in kills this one ("refresh token ... was
             // used twice"). Kept in the keychain, the dead item read as
             // "connected", so the next sign-in skipped the forge leg and the
-            // account asked to sign in again for ever — hesperia after
-            // kalypso signed in, 2026-10-05 and again 2026-10-18. Forgotten,
+            // account asked to sign in again for ever — e.g. a laptop after a
+            // phone signed in under a shared client. Forgotten,
             // the next sign-in connects the repository anew.
             let dead = matches!(error, RequestTokenError::ServerResponse(_));
             let answer = refresh_error(&provider.host, error, "Reconnect the repository.");
@@ -1827,7 +1837,7 @@ pub async fn sign_out(
     let stored = load_session(platform, &d.id)
         .ok()
         .flatten()
-        .filter(|s| s.binding == Binding::session(d));
+        .filter(|s| s.matches_binding(&Binding::session(d)));
     let forge = match &d.config.auth {
         RepoAuthConfig::Oauth(forge_config) => load_forge(platform, &d.id)
             .ok()
@@ -1927,9 +1937,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::error::CoreError;
-    use crate::org_account::descriptor;
-    use crate::vm::NotifyTarget;
+    use keeper_core::error::CoreError;
+    use keeper_core::org_account::descriptor;
+    use keeper_core::vm::NotifyTarget;
 
     /// One RSA key per test binary, generated on first use. A key in the tree
     /// would be refused by the pre-commit secret scan, and `*.pem` is ignored.
@@ -2018,7 +2028,7 @@ mod tests {
             "iat": now,
             "exp": now + 3600,
             "auth_time": 1_000,
-            "preferred_username": "tgorka",
+            "preferred_username": "alice",
         })
     }
 
@@ -2156,7 +2166,7 @@ mod tests {
             now + TimeDelta::hours(1),
             now,
             StandardClaims::new(SubjectIdentifier::new("sub-1".to_owned()))
-                .set_preferred_username(Some(EndUserUsername::new("tgorka".to_owned()))),
+                .set_preferred_username(Some(EndUserUsername::new("alice".to_owned()))),
             EmptyAdditionalClaims {},
         )
         .set_nonce(Some(Nonce::new(nonce.to_owned())));
@@ -2314,7 +2324,7 @@ mod tests {
                 reply(&mut stream, "200 OK", "{}");
             }
             ("GET", "/api/v1/user") => {
-                let login = behaviour.forge_login.unwrap_or_else(|| "tgorka".to_owned());
+                let login = behaviour.forge_login.unwrap_or_else(|| "alice".to_owned());
                 reply(
                     &mut stream,
                     "200 OK",
@@ -2446,7 +2456,7 @@ mod tests {
         shown: Mutex<Vec<(String, Option<String>)>>,
         /// Every link the sign-in screen was given (R470), in order; `None`
         /// where it was taken away.
-        links: Mutex<Vec<Option<crate::sign_in_link::SignInLinkVm>>>,
+        links: Mutex<Vec<Option<keeper_core::sign_in_link::SignInLinkVm>>>,
     }
 
     fn query(url: &Url, key: &str) -> Vec<String> {
@@ -2625,7 +2635,11 @@ mod tests {
             }
             Ok(())
         }
-        fn show_sign_in_link(&self, _: u64, link: Option<&crate::sign_in_link::SignInLinkVm>) {
+        fn show_sign_in_link(
+            &self,
+            _: u64,
+            link: Option<&keeper_core::sign_in_link::SignInLinkVm>,
+        ) {
             self.links.lock().expect("links").push(link.cloned());
         }
         fn notify(&self, _: &str, _: &str, _: &NotifyTarget) -> Result<(), CoreError> {
@@ -2678,20 +2692,22 @@ mod tests {
     fn seed_session(p: &FakePlatform, d: &AccountDescriptor, roles: Vec<String>, expires_ms: i64) {
         let mut original = base_claims(&d.auth.issuer);
         original["nonce"] = "n0".into();
-        let session = StoredSession {
-            binding: Binding::session(d),
-            iss: d.auth.issuer.clone(),
-            sub: "sub-1".to_owned(),
-            refresh_token: Some("refresh-1".to_owned()),
-            access_token: "access-1".to_owned(),
-            access_expires_ms: Some(expires_ms),
-            id_token: jwt("k1", &original),
-            login: "tgorka".to_owned(),
-            display_name: "tgorka".to_owned(),
-            email: None,
-            roles,
-            sign_in: Some("seeded".to_owned()),
-        };
+        let session = StoredSession::new(
+            d,
+            SessionDraft {
+                iss: d.auth.issuer.clone(),
+                sub: "sub-1".to_owned(),
+                refresh_token: Some("refresh-1".to_owned()),
+                access_token: "access-1".to_owned(),
+                access_expires_ms: Some(expires_ms),
+                id_token: jwt("k1", &original),
+                login: "alice".to_owned(),
+                display_name: "alice".to_owned(),
+                email: None,
+                roles,
+                sign_in: Some("seeded".to_owned()),
+            },
+        );
         store_session(p, &d.id, &session).expect("seed session");
     }
 
@@ -2738,7 +2754,7 @@ mod tests {
 
         let (identity, ()) = tokio::join!(sign_in_at_fake(&p, &d), paste_the_unopened_link(&p));
 
-        assert_eq!(identity.expect("signed in by hand").login, "tgorka");
+        assert_eq!(identity.expect("signed in by hand").login, "alice");
         let links = p.links.lock().expect("links").clone();
         let shown = p.shown.lock().expect("shown").clone();
         assert_eq!(links.len(), 3, "{links:?}");
@@ -2752,7 +2768,7 @@ mod tests {
         assert_eq!(second.url, first.url);
         assert_eq!(
             second.not_opened.as_deref(),
-            Some(crate::sign_in_link::NOT_OPENED)
+            Some(keeper_core::sign_in_link::NOT_OPENED)
         );
         assert_eq!(links[2], None, "the finished sign-in's link is gone");
     }
@@ -2769,7 +2785,7 @@ mod tests {
 
         let (identity, ()) = tokio::join!(sign_in_at_fake(&p, &d), paste_the_unopened_link(&p));
 
-        assert_eq!(identity.expect("signed in by hand").login, "tgorka");
+        assert_eq!(identity.expect("signed in by hand").login, "alice");
         assert_eq!(
             p.shown.lock().expect("shown").len(),
             1,
@@ -2817,7 +2833,7 @@ mod tests {
         sign_in_at_fake(&p, &d).await.expect("second sign-in");
 
         assert_eq!(identity.sub, "sub-1");
-        assert_eq!(identity.login, "tgorka");
+        assert_eq!(identity.login, "alice");
         let shown = p.shown.lock().expect("shown").clone();
         assert_eq!(shown.len(), 2);
         let urls: Vec<Url> = shown
@@ -3045,8 +3061,8 @@ mod tests {
         let error = sign_in_at_fake(&p, &d)
             .await
             .expect_err("the provider refused");
-        let problem = crate::org_account::state::step_failed(
-            crate::org_account::state::AccountStep::SignIn,
+        let problem = keeper_core::org_account::state::step_failed(
+            keeper_core::org_account::state::AccountStep::SignIn,
             &d.id,
             error,
         );
@@ -3054,7 +3070,7 @@ mod tests {
         assert!(
             matches!(
                 &problem,
-                Some(crate::org_account::state::AccountProblem::SignInDenied { .. })
+                Some(keeper_core::org_account::state::AccountProblem::SignInDenied { .. })
             ),
             "{problem:?}"
         );
@@ -3089,7 +3105,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_during_actual_discovery_opens_no_obsolete_sign_in_sheet() {
-        use crate::org_account::attempt::{Attempts, Run};
+        use crate::attempt::{Attempts, Run};
 
         let (release, held) = std::sync::mpsc::channel();
         let discovery = Arc::new(DiscoveryHold {
@@ -3131,11 +3147,11 @@ mod tests {
     /// the shell's converge runs its sign-in step: `Done` past the sign-in,
     /// or however the step ended the attempt.
     async fn re_setup(
-        attempts: &crate::org_account::attempt::Attempts,
+        attempts: &crate::attempt::Attempts,
         p: &FakePlatform,
         d: &AccountDescriptor,
-    ) -> crate::org_account::attempt::Run<crate::org_account::state::AccountAttemptVm> {
-        use crate::org_account::state::{AccountAttemptVm, AccountStep};
+    ) -> crate::attempt::Run<keeper_core::org_account::state::AccountAttemptVm> {
+        use keeper_core::org_account::state::{AccountAttemptVm, AccountStep};
         let queued_at = attempts.epoch();
         attempts
             .run(queued_at, Some(d.id.as_str()), async {
@@ -3162,8 +3178,8 @@ mod tests {
     /// was.
     #[tokio::test]
     async fn closing_the_sheet_of_a_re_setup_closes_the_attempt_with_one_warning() {
-        use crate::org_account::attempt::Attempts;
-        use crate::org_account::state::AccountAttemptVm;
+        use crate::attempt::Attempts;
+        use keeper_core::org_account::state::AccountAttemptVm;
         let captured = Captured::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -3206,8 +3222,8 @@ mod tests {
     /// person cancels never starts, logs nothing, and is closed too.
     #[tokio::test]
     async fn cancel_in_keeper_closes_a_re_setup_at_its_step_with_one_warning() {
-        use crate::org_account::attempt::{Attempts, Run};
-        use crate::org_account::state::AccountAttemptVm;
+        use crate::attempt::{Attempts, Run};
+        use keeper_core::org_account::state::AccountAttemptVm;
         let captured = Captured::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -3504,7 +3520,7 @@ mod tests {
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account(&fake, "forge");
 
-        forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES)
+        forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES)
             .await
             .expect("connected");
 
@@ -3552,12 +3568,12 @@ mod tests {
         let d = forge_account(&fake, "forge-ana");
 
         let result =
-            forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES).await;
+            forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES).await;
 
         match result {
             Err(AccountError::Refused(sentence)) => assert_eq!(
                 sentence,
-                "The forge signed you in as ana, but your keeper account is tgorka."
+                "The forge signed you in as ana, but your keeper account is alice."
             ),
             other => panic!("expected a refusal, got {other:?}"),
         }
@@ -3605,12 +3621,12 @@ mod tests {
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = account(&fake, "providers", None);
         sign_in_at_fake(&p, &d).await.expect("sign in");
-        crate::providers::save_provider_token(&p, "prov", "keychain-token").expect("save");
+        keeper_core::providers::save_provider_token(&p, "prov", "keychain-token").expect("save");
 
         let before = crate::providers::resolve_credential(&p, &http(), Some(&d), "prov").await;
         assert_eq!(before.expect("keychain"), Some("keychain-token".to_owned()));
 
-        crate::registry::set_bots_provider_credential_source(
+        keeper_core::registry::set_bots_provider_credential_source(
             &p.data_dir,
             "prov",
             Some("account"),
@@ -3633,7 +3649,7 @@ mod tests {
     async fn no_account_resolves_a_bot_credential_without_touching_the_database() {
         let fake = start_fake(Behaviour::default());
         let mut p = FakePlatform::new(&fake, Browser::Honest);
-        crate::providers::save_provider_token(&p, "prov", "keychain-token").expect("save");
+        keeper_core::providers::save_provider_token(&p, "prov", "keychain-token").expect("save");
         // A data dir no database can open: any registry read would fail.
         let file = p.data_dir.join("not-a-dir");
         std::fs::write(&file, "x").expect("file");
@@ -3692,7 +3708,7 @@ mod tests {
         let fake = start_fake(Behaviour::default());
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account(&fake, "forge-moved");
-        forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES)
+        forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES)
             .await
             .expect("connected");
         let mut moved = d.clone();
@@ -3716,7 +3732,7 @@ mod tests {
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account(&fake, "handover");
         sign_in_at_fake(&p, &d).await.expect("sign in");
-        forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES)
+        forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES)
             .await
             .expect("connected");
 
@@ -3949,7 +3965,7 @@ mod tests {
 
         let error = tokio::time::timeout(
             Duration::from_secs(60),
-            forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES),
+            forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES),
         )
         .await
         .expect("the connection ended on its own budget")
@@ -4089,7 +4105,7 @@ mod tests {
         let fake = start_fake(Behaviour::default());
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account(&fake, "forge-forced");
-        forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES)
+        forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES)
             .await
             .expect("connected");
         assert_eq!(
@@ -4120,7 +4136,7 @@ mod tests {
         });
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account(&fake, "forge-dead");
-        forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES)
+        forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES)
             .await
             .expect("connected");
         assert!(
@@ -4153,7 +4169,7 @@ mod tests {
     }
 
     async fn connect_as(p: &FakePlatform, d: &AccountDescriptor, device: &str) {
-        forge_connect_within(p, &p.flows, &http(), d, "tgorka", device, ARRIVES)
+        forge_connect_within(p, &p.flows, &http(), d, "alice", device, ARRIVES)
             .await
             .unwrap_or_else(|e| panic!("{device} connected: {e:?}"));
     }
@@ -4169,19 +4185,19 @@ mod tests {
     /// Two devices of one person, each with its own keychain, against one
     /// Forgejo: each holds a grant of its own application, so neither's
     /// sign-in nor refresh retires the other's refresh token — under one
-    /// shared grant, kalypso's sign-in would have ended hesperia's.
+    /// shared grant, the phone's sign-in would have ended the laptop's.
     #[tokio::test]
     async fn two_devices_hold_working_forge_credentials_at_once() {
         let fake = forgejo();
-        let hesperia = FakePlatform::new(&fake, Browser::Honest);
-        let kalypso = FakePlatform::new(&fake, Browser::Honest);
+        let laptop = FakePlatform::new(&fake, Browser::Honest);
+        let phone = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account_scoped(&fake, "two-devices", DEVICE_SCOPE);
 
-        connect_as(&hesperia, &d, "hesperia").await;
-        connect_as(&kalypso, &d, "kalypso").await;
+        connect_as(&laptop, &d, "laptop").await;
+        connect_as(&phone, &d, "phone").await;
 
         for round in 0..3 {
-            for (name, p) in [("hesperia", &hesperia), ("kalypso", &kalypso)] {
+            for (name, p) in [("laptop", &laptop), ("phone", &phone)] {
                 let token = forge_token_refreshed(p, &http(), &d).await;
                 assert!(token.is_ok(), "{name}, round {round}: {token:?}");
                 assert!(session::forge_connected(p, &d), "{name}, round {round}");
@@ -4190,8 +4206,8 @@ mod tests {
 
         let names = app_names(&fake);
         assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names[0].starts_with("keeper (hesperia, "), "{names:?}");
-        assert!(names[1].starts_with("keeper (kalypso, "), "{names:?}");
+        assert!(names[0].starts_with("keeper (laptop, "), "{names:?}");
+        assert!(names[1].starts_with("keeper (phone, "), "{names:?}");
         for app in &fake.seen.lock().expect("seen").apps {
             assert_eq!(
                 app["redirect_uris"],
@@ -4205,8 +4221,8 @@ mod tests {
                 .and_then(|f| f.device_app)
                 .map(|app| app.client_id)
         };
-        assert_eq!(client(&hesperia).as_deref(), Some("device-1"));
-        assert_eq!(client(&kalypso).as_deref(), Some("device-2"));
+        assert_eq!(client(&laptop).as_deref(), Some("device-1"));
+        assert_eq!(client(&phone).as_deref(), Some("device-2"));
         for refresh in fake
             .token_requests()
             .iter()
@@ -4231,7 +4247,7 @@ mod tests {
         let p = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account_scoped(&fake, "scopes", DEVICE_SCOPE);
 
-        connect_as(&p, &d, "hesperia").await;
+        connect_as(&p, &d, "laptop").await;
 
         let authorizations: Vec<(String, String)> = p
             .shown
@@ -4265,28 +4281,28 @@ mod tests {
     #[tokio::test]
     async fn without_write_user_the_devices_share_one_grant_and_the_loser_can_reconnect() {
         let fake = forgejo();
-        let hesperia = FakePlatform::new(&fake, Browser::Honest);
-        let kalypso = FakePlatform::new(&fake, Browser::Honest);
+        let laptop = FakePlatform::new(&fake, Browser::Honest);
+        let phone = FakePlatform::new(&fake, Browser::Honest);
         let d = forge_account(&fake, "shared-grant");
 
-        connect_as(&hesperia, &d, "hesperia").await;
-        connect_as(&kalypso, &d, "kalypso").await;
+        connect_as(&laptop, &d, "laptop").await;
+        connect_as(&phone, &d, "phone").await;
 
         assert!(app_names(&fake).is_empty());
-        let stored = load_forge(&hesperia, &d.id).expect("read").expect("item");
+        let stored = load_forge(&laptop, &d.id).expect("read").expect("item");
         assert!(stored.device_app.is_none());
-        let lost = forge_token_refreshed(&hesperia, &http(), &d).await;
+        let lost = forge_token_refreshed(&laptop, &http(), &d).await;
         assert!(
             matches!(lost, Err(AccountError::NeedsSignIn(_))),
             "{lost:?}"
         );
-        assert!(!session::forge_connected(&hesperia, &d));
-        forge_token_refreshed(&kalypso, &http(), &d)
+        assert!(!session::forge_connected(&laptop, &d));
+        forge_token_refreshed(&phone, &http(), &d)
             .await
             .expect("the last device to sign in holds the grant");
 
-        connect_as(&hesperia, &d, "hesperia").await;
-        assert!(forge_token_refreshed(&hesperia, &http(), &d).await.is_ok());
+        connect_as(&laptop, &d, "laptop").await;
+        assert!(forge_token_refreshed(&laptop, &http(), &d).await.is_ok());
     }
 
     /// A person who closes the second sheet ends the connection, and the
@@ -4298,7 +4314,7 @@ mod tests {
         let d = forge_account_scoped(&fake, "closed-second", DEVICE_SCOPE);
 
         let result =
-            forge_connect_within(&p, &p.flows, &http(), &d, "tgorka", "hesperia", ARRIVES).await;
+            forge_connect_within(&p, &p.flows, &http(), &d, "alice", "laptop", ARRIVES).await;
 
         assert!(matches!(result, Err(AccountError::Cancelled)), "{result:?}");
         assert_eq!(app_names(&fake).len(), 1);
@@ -4330,9 +4346,9 @@ mod tests {
 
     // ---- pure helpers ----------------------------------------------------
 
-    /// makistack's descriptor's `signin_url`, as published to the devices.
-    const MAKISTACK_SIGNIN: &str =
-        "https://electra.siren-alsephina.ts.net/git/user/oauth2/zitadel?redirect_to={authorize_path_and_query}";
+    /// An organisation descriptor's `signin_url`, as published to devices.
+    const ACME_SIGNIN: &str =
+        "https://git.acme.dev/git/user/oauth2/zitadel?redirect_to={authorize_path_and_query}";
 
     /// The query of a filled `signin_url`, split the way a forge splits it:
     /// as a form (Go's `url.ParseQuery`, which Forgejo uses).
@@ -4343,26 +4359,25 @@ mod tests {
             .collect()
     }
 
-    /// The request kalypso sent at 08:22:28Z on 2026-10-28 (Forgejo's router
-    /// log; `state`, `code_challenge` and `nonce` replaced). Unencoded, the
-    /// forge kept `redirect_to=/git/login/oauth/authorize?response_type=code`
-    /// and answered the callback with "Client ID not registered". Built by
-    /// keeper from the same template, it is one `redirect_to` carrying the
-    /// whole authorization request.
+    /// A real Forgejo authorize request (`state`, `code_challenge` and `nonce`
+    /// synthetic). Unencoded, the forge kept
+    /// `redirect_to=/git/login/oauth/authorize?response_type=code` and answered
+    /// the callback with "Client ID not registered". Built by keeper from the
+    /// same template, it is one `redirect_to` carrying the whole authorization
+    /// request.
     #[test]
     fn the_request_from_the_forge_log_comes_out_as_one_encoded_redirect_to() {
         let inner = "/git/login/oauth/authorize?response_type=code\
              &client_id=232f4981-7dcc-4d3c-9ded-39af2a8a851c&state=S7a-_b&code_challenge=C9x-_y\
              &code_challenge_method=S256&redirect_uri=keeper%3A%2F%2Foauth%2Fforgejo%2Fcallback\
              &scope=openid+profile+write%3Arepository&nonce=N3c-_d";
-        let authorize =
-            Url::parse(&format!("https://electra.siren-alsephina.ts.net{inner}")).expect("url");
+        let authorize = Url::parse(&format!("https://git.acme.dev{inner}")).expect("url");
 
-        let filled = fill_signin_url(MAKISTACK_SIGNIN, &authorize);
+        let filled = fill_signin_url(ACME_SIGNIN, &authorize);
 
         assert_eq!(
             filled,
-            "https://electra.siren-alsephina.ts.net/git/user/oauth2/zitadel?redirect_to=\
+            "https://git.acme.dev/git/user/oauth2/zitadel?redirect_to=\
              %2Fgit%2Flogin%2Foauth%2Fauthorize%3Fresponse_type%3Dcode\
              %26client_id%3D232f4981-7dcc-4d3c-9ded-39af2a8a851c%26state%3DS7a-_b\
              %26code_challenge%3DC9x-_y%26code_challenge_method%3DS256\

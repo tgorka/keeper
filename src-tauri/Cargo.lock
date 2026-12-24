@@ -4171,6 +4171,7 @@ name = "keeper"
 version = "0.14.4"
 dependencies = [
  "block2",
+ "chacha20poly1305 0.10.1",
  "chrono",
  "dbus-secret-service",
  "dirs 6.0.0",
@@ -4192,6 +4193,7 @@ dependencies = [
  "keeper-core-adapter",
  "keeper-daemon",
  "keeper-daemon-api",
+ "keeper-document",
  "keeper-files",
  "keeper-files-api",
  "keeper-folder",
@@ -4204,6 +4206,7 @@ dependencies = [
  "keeper-matrix",
  "keeper-messages-api",
  "keeper-notes-api",
+ "keeper-oidc",
  "keeper-paths",
  "keeper-ports",
  "keeper-replica",
@@ -4211,6 +4214,7 @@ dependencies = [
  "keeper-runtime-api",
  "keeper-settings",
  "keeper-settings-api",
+ "keeper-telemetry",
  "keeper-testkit",
  "keeper-wire-api",
  "keyring",
@@ -4330,6 +4334,7 @@ dependencies = [
  "keeper-folder",
  "keeper-logfile",
  "keeper-paths",
+ "keeper-telemetry",
  "rustix",
  "serde",
  "serde_json",
@@ -4510,10 +4515,7 @@ version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",
- "chacha20poly1305 0.10.1",
  "chrono",
- "flate2",
- "futures-util",
  "globset",
  "hex",
  "image",
@@ -4526,17 +4528,11 @@ dependencies = [
  "keeper-ports",
  "keeper-settings-api",
  "keeper-testkit",
- "oauth2-reqwest",
- "openidconnect",
  "percent-encoding",
- "prost",
- "qrcode",
- "quick-xml",
  "rand 0.8.6",
  "rcgen",
  "regex",
  "reqwest",
- "rsa",
  "rusqlite",
  "rustls",
  "semver",
@@ -4555,7 +4551,6 @@ dependencies = [
  "ulid 1.2.1",
  "unicode-normalization",
  "url",
- "zip 9.7.0",
 ]
 
 [[package]]
@@ -4629,6 +4624,7 @@ dependencies = [
  "keeper-messages",
  "keeper-messages-api",
  "keeper-notes-api",
+ "keeper-oidc",
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
@@ -4666,6 +4662,18 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "keeper-document"
+version = "0.14.4"
+dependencies = [
+ "flate2",
+ "keeper-core",
+ "quick-xml",
+ "serde",
+ "ts-rs",
+ "zip 9.7.0",
 ]
 
 [[package]]
@@ -4839,6 +4847,7 @@ dependencies = [
  "keeper-jobs",
  "keeper-jobs-api",
  "keeper-kce",
+ "keeper-oidc",
  "keeper-ports",
  "keeper-replica",
  "keeper-settings",
@@ -4964,6 +4973,7 @@ version = "0.14.4"
 dependencies = [
  "futures-util",
  "keeper-core",
+ "keeper-oidc",
  "matrix-sdk",
  "matrix-sdk-base",
  "matrix-sdk-crypto",
@@ -5030,6 +5040,31 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "keeper-oidc"
+version = "0.14.4"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "keeper-core",
+ "oauth2-reqwest",
+ "openidconnect",
+ "percent-encoding",
+ "qrcode",
+ "rand 0.8.6",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ulid 1.2.1",
+ "url",
 ]
 
 [[package]]
@@ -5224,6 +5259,26 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "keeper-telemetry"
+version = "0.14.4"
+dependencies = [
+ "chrono",
+ "keeper-core",
+ "prost",
+ "rand 0.8.6",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ts-rs",
+ "url",
 ]
 
 [[package]]

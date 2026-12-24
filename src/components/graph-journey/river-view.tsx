@@ -4502,6 +4502,7 @@ export default function RiverView({
           inboxPlace={places.byId.get("inbox")}
           modalOpen={modalOpen}
           filesShell={shell?.files}
+          connectionsShell={shell?.connections}
           onRefuse={(sentence) => setRefusal(sentence)}
           onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
           onDone={refresh}

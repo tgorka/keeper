@@ -19,8 +19,8 @@ use std::sync::{Mutex, PoisonError};
 
 use tokio::sync::Notify;
 
-use super::state::{step_failed, AccountAttemptVm, AccountProblem, AccountStep};
-use super::AccountError;
+use keeper_core::org_account::state::{step_failed, AccountAttemptVm, AccountProblem, AccountStep};
+use keeper_core::org_account::AccountError;
 
 /// How a run under [`Attempts::run`] ended.
 #[derive(Debug, PartialEq, Eq)]

@@ -47,11 +47,10 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
 
-use crate::error::{CoreError, PlatformError};
+use keeper_core::error::{CoreError, PlatformError};
 
 /// The first four bytes of every secret file.
 pub const MAGIC: &[u8; 4] = b"KSEC";
@@ -155,14 +154,13 @@ impl<P: KeyProvider> SecretFile<P> {
 
 /// Encrypt `plaintext` into the file's bytes under a fresh random nonce.
 pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<Vec<u8>, CoreError> {
-    let mut nonce = [0u8; NONCE_LEN];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
     let mut sealed = Vec::with_capacity(HEADER_LEN + NONCE_LEN + plaintext.len() + 16);
     sealed.extend_from_slice(MAGIC);
     sealed.push(VERSION);
     let ciphertext = XChaCha20Poly1305::new(key.into())
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &nonce,
             Payload {
                 msg: plaintext,
                 aad: &sealed[..HEADER_LEN],
@@ -271,3 +269,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
 }
+
+#[cfg(test)]
+mod tests;

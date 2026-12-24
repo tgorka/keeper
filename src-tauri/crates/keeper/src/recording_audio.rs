@@ -17,11 +17,11 @@ use std::time::Instant;
 
 use keeper_core::error::CoreError;
 use keeper_core::recording::{RecordingClock, RecordingEvent};
-use keeper_core::telemetry::Telemetry;
 use keeper_core::vm::{
     IpcError, RecordingAudioDestinationVm, RecordingAudioSetupVm, RecordingAudioSourceVm,
     RecordingAudioStartVm, RecordingClockVm, RecordingStatusVm, RecordingTargetVm, TccPermission,
 };
+use keeper_telemetry::Telemetry;
 use tauri::State;
 use tokio::sync::{mpsc, oneshot};
 

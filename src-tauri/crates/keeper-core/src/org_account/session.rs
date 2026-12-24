@@ -39,7 +39,7 @@ pub struct Identity {
 /// account `id` but names another issuer, client, token endpoint or
 /// repository must not receive the old tokens.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Binding {
+pub struct Binding {
     issuer: Option<String>,
     client_id: String,
     token_endpoint: Option<String>,
@@ -48,7 +48,7 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn session(d: &AccountDescriptor) -> Self {
+    pub fn session(d: &AccountDescriptor) -> Self {
         Binding {
             issuer: Some(d.auth.issuer.clone()),
             client_id: d.auth.client_id.clone(),
@@ -57,7 +57,7 @@ impl Binding {
         }
     }
 
-    pub(crate) fn forge(d: &AccountDescriptor, forge: &ForgeOauth) -> Self {
+    pub fn forge(d: &AccountDescriptor, forge: &ForgeOauth) -> Self {
         Binding {
             issuer: forge.issuer.clone(),
             client_id: forge.client_id.clone(),
@@ -67,10 +67,27 @@ impl Binding {
     }
 }
 
+/// Inputs to construct a [`StoredSession`] bound to an [`AccountDescriptor`].
+/// Keeping [`StoredSession`]'s binding private guarantees external crates
+/// cannot construct an unbound session or mutate its binding after load.
+pub struct SessionDraft {
+    pub iss: String,
+    pub sub: String,
+    pub refresh_token: Option<String>,
+    pub access_token: String,
+    pub access_expires_ms: Option<i64>,
+    pub id_token: String,
+    pub login: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub roles: Vec<String>,
+    pub sign_in: Option<String>,
+}
+
 /// The `account/<id>/session` keychain item.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredSession {
-    pub(crate) binding: Binding,
+    binding: Binding,
     pub iss: String,
     pub sub: String,
     pub refresh_token: Option<String>,
@@ -92,7 +109,30 @@ pub struct StoredSession {
 }
 
 impl StoredSession {
-    pub(crate) fn identity(&self) -> Identity {
+    /// Construct a session bound to `d`'s sign-in setup.
+    pub fn new(d: &AccountDescriptor, draft: SessionDraft) -> Self {
+        Self {
+            binding: Binding::session(d),
+            iss: draft.iss,
+            sub: draft.sub,
+            refresh_token: draft.refresh_token,
+            access_token: draft.access_token,
+            access_expires_ms: draft.access_expires_ms,
+            id_token: draft.id_token,
+            login: draft.login,
+            display_name: draft.display_name,
+            email: draft.email,
+            roles: draft.roles,
+            sign_in: draft.sign_in,
+        }
+    }
+
+    /// Whether this session was issued under `expected`.
+    pub fn matches_binding(&self, expected: &Binding) -> bool {
+        &self.binding == expected
+    }
+
+    pub fn identity(&self) -> Identity {
         Identity {
             iss: self.iss.clone(),
             sub: self.sub.clone(),
@@ -105,47 +145,31 @@ impl StoredSession {
 
     /// The descriptor's current `required_role` against the stored roles.
     pub fn check_roles(&self, d: &AccountDescriptor) -> Result<(), AccountError> {
-        super::claims::require_role(&self.roles, d.auth.required_role.as_deref(), &d.name)
+        require_role(&self.roles, d.auth.required_role.as_deref(), &d.name)
     }
 }
 
-/// The `account/<id>/forge` keychain item (`oauth` mode only).
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct StoredForge {
-    pub binding: Binding,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-    pub expires_ms: Option<i64>,
-    pub login: String,
-    /// The OAuth application this device registered on the forge for itself,
-    /// whose client the tokens above were issued to and are refreshed with.
-    /// `None`: the descriptor's shared client — an item from before
-    /// per-device applications, or a forge that would not register one.
-    #[serde(default)]
-    pub device_app: Option<DeviceApp>,
-}
-
-impl StoredForge {
-    /// The client these tokens belong to: a refresh under any other client
-    /// is refused by the forge.
-    pub(crate) fn client_id<'a>(&'a self, forge: &'a ForgeOauth) -> &'a str {
-        self.device_app
-            .as_ref()
-            .map_or(forge.client_id.as_str(), |app| app.client_id.as_str())
+/// The descriptor's `required_role` gate, as a sentence the person can act on.
+pub fn require_role(
+    roles: &[String],
+    required: Option<&str>,
+    account_name: &str,
+) -> Result<(), AccountError> {
+    match required {
+        Some(role) if !roles.iter().any(|held| held == role) => {
+            Err(AccountError::Refused(format!(
+                "Your {account_name} account does not have the {role} role. Ask your administrator."
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
-/// A forge OAuth application one device registered for itself (Forgejo and
-/// Gitea keep one grant per person *and application*, so each device needs
-/// its own application to hold a refresh token another device's sign-in does
-/// not kill). A public client: it has no secret keeper keeps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DeviceApp {
-    /// The forge's id, for deleting it at sign-out.
-    pub id: i64,
-    pub client_id: String,
-    /// What the person sees in the forge's list of applications.
-    pub name: String,
+/// Minimal reader for `account/<id>/forge` so [`forge_connected`] can check
+/// binding validity without exposing forge token fields outside `keeper-oidc`.
+#[derive(Deserialize)]
+struct ForgeBindingOnly {
+    binding: Binding,
 }
 
 /// What every keychain item of an account begins with.
@@ -159,7 +183,7 @@ pub fn is_item(key: &str) -> bool {
     key.starts_with(ITEMS)
 }
 
-pub(crate) fn session_key(account_id: &str) -> String {
+pub fn session_key(account_id: &str) -> String {
     format!("{ITEMS}{account_id}/session")
 }
 
@@ -194,14 +218,14 @@ fn write_item<T: Serialize>(
     platform.keychain_set(key, &raw).map_err(keychain_error)
 }
 
-pub(crate) fn load_session(
+pub fn load_session(
     platform: &dyn Platform,
     account_id: &str,
 ) -> Result<Option<StoredSession>, AccountError> {
     read_item(platform, &session_key(account_id))
 }
 
-pub(crate) fn store_session(
+pub fn store_session(
     platform: &dyn Platform,
     account_id: &str,
     session: &StoredSession,
@@ -209,24 +233,9 @@ pub(crate) fn store_session(
     write_item(platform, &session_key(account_id), session)
 }
 
-pub(crate) fn load_forge(
-    platform: &dyn Platform,
-    account_id: &str,
-) -> Result<Option<StoredForge>, AccountError> {
-    read_item(platform, &forge_key(account_id))
-}
-
-pub(crate) fn store_forge(
-    platform: &dyn Platform,
-    account_id: &str,
-    forge: &StoredForge,
-) -> Result<(), AccountError> {
-    write_item(platform, &forge_key(account_id), forge)
-}
-
 /// Delete both keychain items. Every delete is attempted; the first failure is
 /// reported after the second has run.
-pub(crate) fn delete_all(platform: &dyn Platform, account_id: &str) -> Result<(), AccountError> {
+pub fn delete_all(platform: &dyn Platform, account_id: &str) -> Result<(), AccountError> {
     let session = platform.keychain_delete(&session_key(account_id));
     let forge = platform.keychain_delete(&forge_key(account_id));
     session.and(forge).map_err(keychain_error)
@@ -247,7 +256,7 @@ pub fn forget_forge(platform: &dyn Platform, account_id: &str) -> Result<(), Acc
 /// read once more first: what another keeper stored meanwhile is a sign-in.
 /// While somebody does, it stays for the next read; it is used either way
 /// under no setup but its own.
-fn bound<T: for<'de> Deserialize<'de>>(
+pub fn bound<T: for<'de> Deserialize<'de>>(
     platform: &dyn Platform,
     key: &str,
     item: Option<T>,
@@ -285,29 +294,24 @@ pub fn load_bound_session(
     )
 }
 
-/// The forge item, when it was issued under `d`'s forge and repository.
-pub(crate) fn load_bound_forge(
-    platform: &dyn Platform,
-    d: &AccountDescriptor,
-) -> Result<Option<StoredForge>, AccountError> {
-    let RepoAuthConfig::Oauth(forge) = &d.config.auth else {
-        return Ok(None);
-    };
-    bound(
-        platform,
-        &forge_key(&d.id),
-        load_forge(platform, &d.id)?,
-        |f| &f.binding,
-        &Binding::forge(d, forge),
-        "Reconnect the repository.",
-    )
-}
-
 /// Whether the forge leg (`oauth` mode) holds a token issued for `d`'s forge
 /// and repository, without the network. Anything else reads as not
 /// connected (a mismatched item is deleted).
 pub fn forge_connected(platform: &dyn Platform, d: &AccountDescriptor) -> bool {
-    matches!(load_bound_forge(platform, d), Ok(Some(_)))
+    let RepoAuthConfig::Oauth(forge) = &d.config.auth else {
+        return false;
+    };
+    let checked = read_item::<ForgeBindingOnly>(platform, &forge_key(&d.id)).and_then(|item| {
+        bound(
+            platform,
+            &forge_key(&d.id),
+            item,
+            |f| &f.binding,
+            &Binding::forge(d, forge),
+            "Reconnect the repository.",
+        )
+    });
+    matches!(checked, Ok(Some(_)))
 }
 
 /// The signed-in identity from the stored session, without the network.
@@ -423,7 +427,7 @@ pub async fn settle() {
 
 /// One keychain item, held: nobody else refreshes, replaces or deletes it
 /// until this drops, in this process or in another keeper beside it.
-pub(crate) struct Held {
+pub struct Held {
     // Dropped in this order: the other process may go on before the next
     // caller here does, never the other way round.
     beside: Beside,
@@ -445,7 +449,7 @@ impl Held {
     /// This hold, for spending a refresh token: refused while the other
     /// keeper may still be spending the same one. A sign-in and a sign-out go
     /// on without it, for they replace what is stored whatever it is.
-    pub(crate) fn alone(self) -> Result<Self, AccountError> {
+    pub fn alone(self) -> Result<Self, AccountError> {
         match self.beside {
             Beside::Taken => Err(AccountError::Unreachable(
                 "Another keeper on this computer is still renewing your sign-in. Try again later."
@@ -472,7 +476,7 @@ impl Held {
 ///
 /// Where keeper is one process ([`BESIDE`]), or on a file system without
 /// locks, this process's own lock is what there is.
-pub(crate) async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
+pub async fn hold(platform: &dyn Platform, item_key: &str) -> Held {
     let under_way = UnderWay::begin();
     let here = lock_here(item_key).lock_owned().await;
     let beside = match platform.data_dir() {
@@ -609,38 +613,6 @@ mod tests {
             git_credential(&descriptor_with(r#"{"mode":"none"}"#), "t"),
             GitAuth::None
         );
-    }
-
-    /// A forge item written before per-device applications reads on, and
-    /// is refreshed under the descriptor's shared client.
-    #[test]
-    fn a_forge_item_from_before_device_apps_uses_the_shared_client() {
-        let d = descriptor_with(
-            r#"{"mode":"oauth","client_id":"shared","scope":"openid profile",
-                "authorize_url":"https://git.acme.dev/login/oauth/authorize",
-                "token_url":"https://git.acme.dev/login/oauth/access_token"}"#,
-        );
-        let RepoAuthConfig::Oauth(forge) = &d.config.auth else {
-            panic!("an oauth descriptor");
-        };
-        let old = serde_json::json!({
-            "binding": Binding::forge(&d, forge),
-            "access_token": "a",
-            "refresh_token": "r",
-            "expires_ms": null,
-            "login": "tgorka",
-        });
-        let item: StoredForge = serde_json::from_value(old).expect("an old item reads");
-        assert!(item.device_app.is_none());
-        assert_eq!(item.client_id(forge), "shared");
-
-        let mut mine = item.clone();
-        mine.device_app = Some(DeviceApp {
-            id: 7,
-            client_id: "device-7".to_owned(),
-            name: "keeper (hesperia, 2026-10-18)".to_owned(),
-        });
-        assert_eq!(mine.client_id(forge), "device-7");
     }
 
     /// Another process's hold, as the operating system sees one: the same

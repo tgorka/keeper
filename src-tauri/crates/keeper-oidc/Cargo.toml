@@ -1,0 +1,42 @@
+[package]
+name = "keeper-oidc"
+description = "Keeper OIDC/OAuth client, flow registry, loopback listener, sign-in sheet state machine, and setup QR renderer (tauri-free, matrix-free)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+keeper-core = { path = "../keeper-core" }
+base64 = { workspace = true }
+chrono = { workspace = true }
+# The organisation account's OIDC client (Epic 82, AD-310). See the workspace
+# manifest for why default features are off; `oauth2-reqwest` runs it on the
+# reqwest below, so no second HTTP or TLS stack enters the tree.
+openidconnect = { workspace = true }
+oauth2-reqwest = { workspace = true }
+percent-encoding = { workspace = true }
+# QR-code SVG rendering for setup/pairing links (`setup_qr`).
+qrcode = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+# `rsa = "0.9"` requires `rand_core` 0.6 (`rand = "0.8"`) to generate test keys.
+rand = "0.8"
+# OIDC tests sign ID tokens with an RSA key generated per test run
+# (no private key is checked in).
+rsa = "0.9"
+tokio = { workspace = true, features = ["net", "test-util"] }
+tracing-subscriber = { workspace = true }

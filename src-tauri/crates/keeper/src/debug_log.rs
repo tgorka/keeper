@@ -123,11 +123,11 @@ impl Write for GatedWriter {
 /// The layer that forwards every WARN/ERROR event to PostHog under
 /// diagnostics consent (R461). Installed with the subscriber in [`init`],
 /// before telemetry exists; [`attach_telemetry`] points it there once it does.
-static PROBLEM_EXPORT: std::sync::LazyLock<keeper_core::telemetry::LogExport> =
-    std::sync::LazyLock::new(keeper_core::telemetry::LogExport::new);
+static PROBLEM_EXPORT: std::sync::LazyLock<keeper_telemetry::LogExport> =
+    std::sync::LazyLock::new(keeper_telemetry::LogExport::new);
 
 /// Point the WARN/ERROR export layer at the process's telemetry (R461).
-pub fn attach_telemetry(telemetry: &std::sync::Arc<keeper_core::telemetry::Telemetry>) {
+pub fn attach_telemetry(telemetry: &std::sync::Arc<keeper_telemetry::Telemetry>) {
     PROBLEM_EXPORT.attach(telemetry);
 }
 
@@ -153,7 +153,7 @@ pub fn init(data_dir: &Path) {
     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(keeper_logfile::default_filter("info")));
     // `filter` is `keeper.log`'s alone; the export layer keeps its own
     // WARN-and-above policy whatever `RUST_LOG` says (R495 08).
-    let _ = keeper_core::telemetry::log_subscriber(filter, GatedMakeWriter, PROBLEM_EXPORT.clone())
+    let _ = keeper_telemetry::log_subscriber(filter, GatedMakeWriter, PROBLEM_EXPORT.clone())
         .try_init();
     static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
     PANIC_HOOK.call_once(|| {

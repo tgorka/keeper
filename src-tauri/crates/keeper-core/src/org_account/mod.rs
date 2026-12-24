@@ -4,30 +4,22 @@
 //!
 //! Named `org_account` because `keeper_matrix::account` is the Matrix account
 //! supervisor. Everything here is platform-free: the descriptor and its store
-//! ([`descriptor`]), the claim rules ([`claims`]), the repository layout plans
-//! ([`layout`]), the synced preferences ([`settings_sync`]) and offers
-//! ([`manifest`]), the status the UI renders ([`state`]), the setup link's QR
-//! code ([`setup_qr`]), the OIDC client ([`oidc`], [`session`],
-//! [`loopback`]), and the boundary a sign-in or sync run is cancelled at
-//! ([`attempt`]). The shell joins these to `keeper-sync`, which moves the git
-//! bytes; this module never depends on it (AD-40, AD-312).
+//! ([`descriptor`]), the stored session ([`session`]), the repository layout
+//! plans ([`layout`]), the synced preferences ([`settings_sync`]) and offers
+//! ([`manifest`]), and the status the UI renders ([`state`]). The OIDC client,
+//! claim rules, setup QR, loopback listener, and attempt cancellation live in
+//! `keeper-oidc`.
 
 use std::time::Duration;
 
-pub mod claims;
 pub mod descriptor;
 pub mod device_state;
 pub mod layout;
 pub mod log_upload;
 pub mod manifest;
-pub mod settings_sync;
-pub mod setup_qr;
-pub mod state;
-
-pub mod attempt;
-pub mod loopback;
-pub mod oidc;
 pub mod session;
+pub mod settings_sync;
+pub mod state;
 
 /// The account's HTTP client: discovery, token, UserInfo and the descriptor's
 /// fetch. It follows no redirects — a descriptor or token endpoint that

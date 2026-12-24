@@ -351,7 +351,10 @@ export function inboxVm(
   const face: PlaceFace = filingAsks
     ? { ...baseFace, ...asking(filing.ask as FilingAsk, filing.do), empty: "", rows: [] }
     : intakeAsks && intake?.ask != null
-      ? { ...baseFace, ...intakeFace(intake.ask, readyInboxes(drives), intake.do) }
+      ? {
+          ...baseFace,
+          ...intakeFace(intake.ask, readyInboxes(drives), intake.do, intake.connections),
+        }
       : baseFace;
   return {
     ...INBOX_SIGN,

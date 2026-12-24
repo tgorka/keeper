@@ -141,3 +141,5 @@ tracing-subscriber = { workspace = true }
 keeper-notes-api = { path = "../keeper-notes-api" }
 # The in-memory server a window's Save is published to.
 keeper-testkit = { path = "../keeper-testkit" }
+# The account's refresh, run by two processes at once (`tests_signin.rs`).
+keeper-oidc = { path = "../keeper-oidc" }

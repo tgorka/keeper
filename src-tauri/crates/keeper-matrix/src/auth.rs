@@ -38,12 +38,12 @@ use matrix_sdk::Client;
 use ulid::Ulid;
 
 use keeper_core::error::{AuthError, CoreError};
-use keeper_core::oauth::{
-    address_of, redirect_uri, within_reach, CancelLatch, OAuthCallback, OAuthFlowRegistry,
-};
 use keeper_core::platform::Platform;
 use keeper_core::registry;
 use keeper_core::vm::{AccountVm, Provider};
+use keeper_oidc::oauth::{
+    address_of, redirect_uri, within_reach, CancelLatch, OAuthCallback, OAuthFlowRegistry,
+};
 
 /// The client's home-page URL, advertised during dynamic client registration.
 const CLIENT_URI: &str = "https://keeper.tgorka.dev/";
@@ -267,7 +267,7 @@ impl AuthProvider for OidcAuthProvider {
             within_reach(
                 &homeserver,
                 oauth
-                    .login(keeper_core::oauth::redirect_uri()?, None, None, None)
+                    .login(keeper_oidc::oauth::redirect_uri()?, None, None, None)
                     .build(),
             )
             .await
@@ -1054,7 +1054,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keeper_core::oauth::{no_answer, REACH_TIMEOUT};
+    use keeper_oidc::oauth::{no_answer, REACH_TIMEOUT};
     use std::future::Future;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -2021,10 +2021,11 @@ mod tests {
             })
         };
 
-        let attempt = facts
-            .lock()
-            .expect("facts")
-            .begin_matrix_sign_in(&url, &flows);
+        let attempt = keeper_oidc::restore::begin_matrix_sign_in(
+            &mut facts.lock().expect("facts"),
+            &url,
+            &flows,
+        );
         let cancel = attempt.cancel();
         let run = attempt.run(Arc::clone(&access), |links| {
             let (platform, url, flows) = (&platform, url.clone(), Arc::clone(&flows));
@@ -2242,10 +2243,11 @@ mod tests {
                 change(&mut facts.lock().expect("facts"));
             })
         };
-        let attempt = facts
-            .lock()
-            .expect("facts")
-            .begin_matrix_sign_in(&url, &flows);
+        let attempt = keeper_oidc::restore::begin_matrix_sign_in(
+            &mut facts.lock().expect("facts"),
+            &url,
+            &flows,
+        );
         let cancel = attempt.cancel();
         let run = attempt.run(Arc::clone(&access), |links| {
             let (platform, url, flows) = (&platform, url.clone(), Arc::clone(&flows));
@@ -2414,7 +2416,7 @@ mod tests {
         assert_eq!(redirects.len(), 1);
         assert_eq!(
             redirects[0].as_str(),
-            Some(keeper_core::oauth::REDIRECT_URI)
+            Some(keeper_oidc::oauth::REDIRECT_URI)
         );
         assert_eq!(
             json.get("token_endpoint_auth_method")
