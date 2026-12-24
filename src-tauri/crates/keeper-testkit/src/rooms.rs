@@ -49,6 +49,11 @@ struct ServerState {
     replicas: Vec<std::sync::Weak<RoomsReplica>>,
     /// Optional forced refusal for the next commit matching `(table, needle)`.
     forced_refusals: Vec<(String, String, Rejection)>,
+    /// When true, `room.members` reactions are queued instead of running inline,
+    /// simulating the real async durable-reaction lag between a room create/invite
+    /// commit and its `room_members` materialization.
+    defer_member_reactions: bool,
+    pending_member_reactions: Vec<(String, Vec<String>, String)>,
 }
 
 /// In-memory multi-replica rooms server implementing the rooms contract.
@@ -76,6 +81,27 @@ impl RoomsServer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .now_ms = now_ms;
+    }
+
+    /// Defer `room.members` reactions until [`Self::flush_member_reactions`] is called.
+    pub fn set_defer_member_reactions(&self, defer: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .defer_member_reactions = defer;
+    }
+
+    /// Run all deferred `room.members` reactions and notify connected replicas.
+    pub fn flush_member_reactions(&self) {
+        let replicas = {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let pending = std::mem::take(&mut s.pending_member_reactions);
+            materialize_member_reactions(&mut s, pending);
+            live_replicas(&mut s)
+        };
+        for replica in replicas {
+            replica.pull_only();
+        }
     }
 
     /// Register a person in this domain's `actors` directory.
@@ -106,16 +132,28 @@ impl RoomsServer {
 
     /// Register a live file entry in this domain's `files_entries`.
     pub fn add_file(&self, entry_id: &str, drive_key: &str, name: &str) {
+        self.add_entry(entry_id, drive_key, "", name, "file");
+    }
+
+    /// Register a live file or folder entry with an explicit parent id.
+    pub fn add_entry(
+        &self,
+        entry_id: &str,
+        drive_key: &str,
+        parent_id: &str,
+        name: &str,
+        kind: &str,
+    ) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let domain = s.domain.clone();
         let row = json_obj(json!({
             "id": entry_id,
             "domain": domain,
             "drive_key": drive_key,
-            "parent_id": "",
+            "parent_id": parent_id,
             "name": name,
             "name_fold": name.to_lowercase(),
-            "kind": "file",
+            "kind": kind,
             "lifecycle": "live",
         }));
         s.files.insert(entry_id.to_owned(), row);
@@ -176,6 +214,7 @@ impl RoomsServer {
             revoked_rooms: BTreeSet::new(),
             revoked_pages: BTreeSet::new(),
             granted_rooms: BTreeSet::new(),
+            recorded_queries: Vec::new(),
         };
         let (watch_tx, _) = watch::channel(local.snapshot());
         let replica = Arc::new(RoomsReplica {
@@ -262,6 +301,7 @@ struct LocalState {
     revoked_rooms: BTreeSet<String>,
     revoked_pages: BTreeSet<String>,
     granted_rooms: BTreeSet<String>,
+    recorded_queries: Vec<(String, Vec<Value>)>,
 }
 
 impl LocalState {
@@ -321,6 +361,25 @@ impl RoomsReplica {
         self.drop_next_command_reply.store(true, Ordering::SeqCst);
     }
 
+    /// Queries issued against this replica since the last [`Self::clear_recorded_queries`].
+    #[must_use]
+    pub fn recorded_queries(&self) -> Vec<(String, Vec<Value>)> {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorded_queries
+            .clone()
+    }
+
+    /// Clear the recorded SQL query log on this replica.
+    pub fn clear_recorded_queries(&self) {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recorded_queries
+            .clear();
+    }
+
     fn pull_only(&self) {
         let state = {
             let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
@@ -375,7 +434,7 @@ impl Replica for RoomsReplica {
         Ok(commit_id)
     }
 
-    fn query(&self, sql: &str, _params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
         let table = extract_table(sql)?;
         let alias = sql
             .split_once("_sync_version AS ")
@@ -383,7 +442,10 @@ impl Replica for RoomsReplica {
             .filter(|a| !a.is_empty())
             .unwrap_or("version");
 
-        let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+        local
+            .recorded_queries
+            .push((sql.to_owned(), params.to_vec()));
         let mut view: BTreeMap<String, Map<String, Value>> = local
             .pulled
             .iter()
@@ -417,7 +479,7 @@ impl Replica for RoomsReplica {
             }
         }
 
-        let rows = view
+        let mut rows: Vec<Map<String, Value>> = view
             .into_iter()
             .map(|(id, mut row)| {
                 let version = local
@@ -428,6 +490,63 @@ impl Replica for RoomsReplica {
                 row
             })
             .collect();
+
+        if sql.contains("WHERE id = ?1") {
+            if let Some(id) = params.first().and_then(Value::as_str) {
+                rows.retain(|r| text(r, "id") == id);
+            }
+        } else if sql.contains("WHERE room_id = ?1") {
+            if let Some(room_id) = params.first().and_then(Value::as_str) {
+                rows.retain(|r| text(r, "room_id") == room_id);
+            }
+            if sql.contains("created_at_ms < ?2") {
+                if let (Some(before_ms), Some(before_id)) = (
+                    params.get(1).and_then(Value::as_i64),
+                    params.get(2).and_then(Value::as_str),
+                ) {
+                    rows.retain(|r| {
+                        let ms = int(r, "created_at_ms").unwrap_or(0);
+                        let id = text(r, "id");
+                        ms < before_ms || (ms == before_ms && id < before_id)
+                    });
+                }
+            }
+        }
+
+        if sql.contains("ORDER BY created_at_ms DESC") {
+            rows.sort_by(|a, b| {
+                int(b, "created_at_ms")
+                    .unwrap_or(0)
+                    .cmp(&int(a, "created_at_ms").unwrap_or(0))
+                    .then_with(|| text(b, "id").cmp(text(a, "id")))
+            });
+        } else if sql.contains("ORDER BY created_at_ms ASC") {
+            rows.sort_by(|a, b| {
+                int(a, "created_at_ms")
+                    .unwrap_or(0)
+                    .cmp(&int(b, "created_at_ms").unwrap_or(0))
+                    .then_with(|| text(a, "id").cmp(text(b, "id")))
+            });
+        }
+
+        if let Some((_, tail)) = sql.rsplit_once("LIMIT ") {
+            let token = tail.split_whitespace().next().unwrap_or("");
+            let limit = if let Some(idx_str) = token.strip_prefix('?') {
+                idx_str
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| idx.checked_sub(1))
+                    .and_then(|idx| params.get(idx))
+                    .and_then(Value::as_i64)
+                    .and_then(|n| usize::try_from(n).ok())
+            } else {
+                token.parse::<usize>().ok()
+            };
+            if let Some(limit) = limit {
+                rows.truncate(limit);
+            }
+        }
+
         Ok(rows)
     }
 
@@ -1041,8 +1160,9 @@ fn validate_and_apply_commit(
     let caller_actor_rec = s.actors.get(caller_actor);
     let caller_kind = caller_actor_rec.map(|a| a.kind.as_str()).unwrap_or("tool");
 
-    // Pre-scan rooms inserted in this commit.
+    // Pre-scan rooms inserted or updated in this commit.
     let mut inserted_rooms: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut upserted_rooms: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for op in ops {
         if let RowOp::Upsert { table, values, .. } = op {
             if table == "rooms" {
@@ -1050,6 +1170,7 @@ fn validate_and_apply_commit(
                 if !s.rooms.contains_key(id) {
                     inserted_rooms.insert(id.to_owned(), values.clone());
                 }
+                upserted_rooms.insert(id.to_owned(), values.clone());
             }
         }
     }
@@ -1070,6 +1191,7 @@ fn validate_and_apply_commit(
                 s,
                 op,
                 &inserted_rooms,
+                &upserted_rooms,
                 caller_actor,
                 caller_client,
                 caller_kind,
@@ -1141,46 +1263,10 @@ fn validate_and_apply_commit(
     }
 
     // Reaction: room.members (materialize invited members with strictly monotonic added_at_ms).
-    for (room_id, actors, added_by) in invited_reactions {
-        for actor_id in actors {
-            let member_id = format!("{room_id}/{actor_id}");
-            if s.members.contains_key(&member_id) {
-                continue;
-            }
-            let Some(actor) = s.actors.get(&actor_id) else {
-                continue;
-            };
-            let role = if actor.kind == "agent" {
-                "agent"
-            } else {
-                "person"
-            };
-            let floor = s.added_at_floor.get(&member_id).copied();
-            let added_at_ms = match floor {
-                Some(prev) => s.now_ms.max(prev + 1),
-                None => s.now_ms,
-            };
-            s.added_at_floor.insert(member_id.clone(), added_at_ms);
-            s.seq += 1;
-            let ver = s.seq;
-            s.members.insert(
-                member_id.clone(),
-                (
-                    json_obj(json!({
-                        "id": member_id,
-                        "room_id": room_id,
-                        "actor_id": actor_id,
-                        "role": role,
-                        "added_by_actor": added_by,
-                        "added_at_ms": added_at_ms,
-                        "read_until": null,
-                        "author_actor": SERVICE_ACTOR,
-                        "author_client": SERVICE_CLIENT,
-                    })),
-                    ver,
-                ),
-            );
-        }
+    if s.defer_member_reactions {
+        s.pending_member_reactions.extend(invited_reactions);
+    } else {
+        materialize_member_reactions(s, invited_reactions);
     }
 
     // Reaction: room.leave (strip departed member from rooms.invite).
@@ -1499,6 +1585,7 @@ fn check_room_message_op(
     s: &ServerState,
     op: &RowOp,
     inserted_rooms: &BTreeMap<String, Map<String, Value>>,
+    upserted_rooms: &BTreeMap<String, Map<String, Value>>,
     caller_actor: &str,
     caller_client: &str,
     caller_kind: &str,
@@ -1526,7 +1613,7 @@ fn check_room_message_op(
         return Err(Rejection::new("rooms.invalid_id", "rooms.invalid_id"));
     }
     let room_id = text(row, "room_id");
-    let room = inserted_rooms
+    let room = upserted_rooms
         .get(room_id)
         .or_else(|| s.rooms.get(room_id).map(|(r, _)| r))
         .ok_or_else(|| Rejection::new("rooms.not_member", "rooms.not_member"))?;
@@ -1539,24 +1626,29 @@ fn check_room_message_op(
         .collect();
     if inserted_rooms.contains_key(room_id) {
         member_roles.insert(caller_actor.to_owned(), "owner".to_owned());
-        for invited in parse_string_array(room, "invite").unwrap_or_default() {
-            let role = s.actors.get(&invited).map_or("person", |a| {
-                if a.kind == "agent" {
-                    "agent"
-                } else {
-                    "person"
-                }
-            });
-            member_roles
-                .entry(invited)
-                .or_insert_with(|| role.to_owned());
-        }
     }
+    // The author must still be a current member (not merely listed in rooms.invite).
     if !member_roles.contains_key(caller_actor) {
         return Err(Rejection::new("rooms.not_member", "rooms.not_member"));
     }
     if room.get("archived") == Some(&Value::Bool(true)) {
         return Err(Rejection::new("rooms.archived", "rooms.archived"));
+    }
+
+    // Addressees may be current members or stand in the room's `rooms.invite` in the
+    // commit's candidate state (their `room_members` row is written a moment after).
+    let mut addressee_roles = member_roles;
+    for invited in parse_string_array(room, "invite").unwrap_or_default() {
+        let role = s.actors.get(&invited).map_or("person", |a| {
+            if a.kind == "agent" {
+                "agent"
+            } else {
+                "person"
+            }
+        });
+        addressee_roles
+            .entry(invited)
+            .or_insert_with(|| role.to_owned());
     }
 
     let (Some(created_at), Some(room_created_at)) =
@@ -1595,7 +1687,7 @@ fn check_room_message_op(
         ));
     }
     for target in &to_actors {
-        let Some(role) = member_roles.get(target) else {
+        let Some(role) = addressee_roles.get(target) else {
             return Err(Rejection::new(
                 "rooms.addressee_not_member",
                 "rooms.addressee_not_member",
@@ -1862,4 +1954,56 @@ fn extract_table(sql: &str) -> Result<&str, ReplicaError> {
         )));
     }
     Ok(table)
+}
+
+fn live_replicas(s: &mut ServerState) -> Vec<Arc<RoomsReplica>> {
+    s.replicas.retain(|w| w.strong_count() > 0);
+    s.replicas.iter().filter_map(|w| w.upgrade()).collect()
+}
+
+fn materialize_member_reactions(
+    s: &mut ServerState,
+    invited_reactions: Vec<(String, Vec<String>, String)>,
+) {
+    for (room_id, actors, added_by) in invited_reactions {
+        for actor_id in actors {
+            let member_id = format!("{room_id}/{actor_id}");
+            if s.members.contains_key(&member_id) {
+                continue;
+            }
+            let Some(actor) = s.actors.get(&actor_id) else {
+                continue;
+            };
+            let role = if actor.kind == "agent" {
+                "agent"
+            } else {
+                "person"
+            };
+            let floor = s.added_at_floor.get(&member_id).copied();
+            let added_at_ms = match floor {
+                Some(prev) => s.now_ms.max(prev + 1),
+                None => s.now_ms,
+            };
+            s.added_at_floor.insert(member_id.clone(), added_at_ms);
+            s.seq += 1;
+            let ver = s.seq;
+            s.members.insert(
+                member_id.clone(),
+                (
+                    json_obj(json!({
+                        "id": member_id,
+                        "room_id": room_id,
+                        "actor_id": actor_id,
+                        "role": role,
+                        "added_by_actor": added_by,
+                        "added_at_ms": added_at_ms,
+                        "read_until": null,
+                        "author_actor": SERVICE_ACTOR,
+                        "author_client": SERVICE_CLIENT,
+                    })),
+                    ver,
+                ),
+            );
+        }
+    }
 }

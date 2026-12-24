@@ -27070,6 +27070,16 @@
           "body": {
             "type": "string"
           },
+          "expected_to_actors": {
+            "description": "Addressees shown to the person before pressing Send (C6-REQ-08).\nWhen present and current CV/AD-10 resolution differs, `rooms.send`\nrefuses with `rooms.addressees_changed` without writing a message.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "mentions": {
             "default": [],
             "items": {

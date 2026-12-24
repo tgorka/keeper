@@ -67,6 +67,9 @@ pub fn known_refusal_sentence(code: &str) -> Option<&'static str> {
         "rooms.addressee_not_member" => {
             "Someone addressed in this message is no longer a member of the room. Your text was kept."
         }
+        "rooms.addressees_changed" => {
+            "Who this message will address changed while you were writing. Review the updated recipients and send again — your text was kept."
+        }
         "rooms.agent_cannot_address_agent" => "An agent cannot address another agent in a room.",
         "rooms.invalid_reply_target" => {
             "The message you replied to could not be found in this room."

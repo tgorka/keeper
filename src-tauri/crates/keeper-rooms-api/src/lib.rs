@@ -136,4 +136,13 @@ mod tests {
             limits["roomUnusedIdsWindow"].as_u64().expect("window")
         );
     }
+
+    #[test]
+    fn the_room_page_id_is_the_contracts() {
+        let generated = include_str!("../../../../syncular/syncular.queries.ts");
+        assert!(
+            generated.contains(&format!("id: '{ROOM_PAGE_QUERY_ID}'")),
+            "syncular.queries.ts names another roomPage id; update ROOM_PAGE_QUERY_ID"
+        );
+    }
 }

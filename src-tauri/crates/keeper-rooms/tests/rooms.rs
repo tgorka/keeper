@@ -156,6 +156,7 @@ fn two_replicas_create_invite_chat_rename_archive_presence_and_read_marks() {
                 speech_to_agent: false,
                 metadata: None,
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             t1,
         )
@@ -193,6 +194,7 @@ fn two_replicas_create_invite_chat_rename_archive_presence_and_read_marks() {
                 speech_to_agent: false,
                 metadata: None,
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             t1 + 2_000,
         )
@@ -214,6 +216,7 @@ fn two_replicas_create_invite_chat_rename_archive_presence_and_read_marks() {
             speech_to_agent: false,
             metadata: None,
             supersede_commit_id: None,
+            expected_to_actors: None,
         },
         t1 + 4_000,
     )
@@ -398,6 +401,7 @@ async fn removal_while_connected_evicts_room_and_blocks_new_messages() {
             speech_to_agent: false,
             metadata: None,
             supersede_commit_id: None,
+            expected_to_actors: None,
         },
         T0 + 2_000,
     )
@@ -610,6 +614,7 @@ fn server_refusal_keeps_draft_text_in_human_words_and_retry_supersedes_it() {
                 speech_to_agent: false,
                 metadata: None,
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             T0 + 1_000,
         )
@@ -652,6 +657,7 @@ fn server_refusal_keeps_draft_text_in_human_words_and_retry_supersedes_it() {
             speech_to_agent: false,
             metadata: None,
             supersede_commit_id: Some(refused_commit),
+            expected_to_actors: None,
         },
         T0 + 3_000,
     )
@@ -802,6 +808,7 @@ fn all_refusal_codes_a_client_can_meet() {
                 speech_to_agent: false,
                 metadata: None,
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             T0,
         ),
@@ -818,6 +825,7 @@ fn all_refusal_codes_a_client_can_meet() {
                 speech_to_agent: false,
                 metadata: None,
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             T0,
         ),
@@ -834,6 +842,7 @@ fn all_refusal_codes_a_client_can_meet() {
                 speech_to_agent: false,
                 metadata: None,
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             T0,
         ),
@@ -850,6 +859,7 @@ fn all_refusal_codes_a_client_can_meet() {
                 speech_to_agent: false,
                 metadata: Some(json!([1, 2, 3])),
                 supersede_commit_id: None,
+                expected_to_actors: None,
             },
             T0,
         ),
@@ -902,6 +912,7 @@ fn all_refusal_codes_a_client_can_meet() {
             speech_to_agent: false,
             metadata: None,
             supersede_commit_id: None,
+            expected_to_actors: None,
         },
         T0 + 2_500,
     )
@@ -1174,4 +1185,451 @@ fn real_sqlite_schema_20_replica_round_trip_and_journal_refusal() {
 
     replica.close();
     replica.join();
+}
+
+#[test]
+fn send_refuses_when_addressees_differ_from_expected_without_writing() {
+    let server = seed_alpha();
+    let (ana_src, _) = server.device("ana", "dev-ana");
+    let (ben_src, _) = server.device("ben", "dev-ben");
+
+    let ana = Rooms::new(ana_src);
+    let ben = Rooms::new(ben_src);
+    ana.subscribe(T0).expect("ana subscribe");
+    ben.subscribe(T0).expect("ben subscribe");
+    server.sync_all_online();
+
+    // Room with Ana, Ben, and Helper: default addressees for Ana are ["ben"].
+    let created = ana
+        .create(
+            &RoomCreateInput {
+                target: target("alpha"),
+                title: "Addressee confirmation".to_owned(),
+                entry_id: None,
+                invite: vec!["ben".to_owned(), "helper".to_owned()],
+                opening_message: None,
+                opening_mentions: vec![],
+            },
+            T0,
+        )
+        .expect("create");
+    server.sync_all_online();
+    ben.sync_windows(T0).expect("ben windows");
+    server.sync_all_online();
+
+    let preview = ana
+        .preview_addressees(&created.room_id, &[], None, false)
+        .expect("preview before change");
+    assert_eq!(preview.to_actors, vec!["ben".to_owned()]);
+
+    // Ben leaves while Ana is composing: now Ana is the only person + Helper, so CV/AD-10
+    // switches default addressees from ["ben"] to ["helper"].
+    ben.leave(&created.room_id, T0 + 1_000).expect("ben leaves");
+    server.sync_all_online();
+
+    let err = ana
+        .send(
+            &RoomSendInput {
+                target: target("alpha"),
+                room_id: created.room_id.clone(),
+                body: "Do not silently wake Helper.".to_owned(),
+                mentions: vec![],
+                reply_to_id: None,
+                speech_to_agent: false,
+                metadata: None,
+                supersede_commit_id: None,
+                expected_to_actors: Some(preview.to_actors.clone()),
+            },
+            T0 + 2_000,
+        )
+        .expect_err("stale expected_to_actors must be refused");
+    assert!(
+        matches!(err, RoomsError::Refused { ref code, .. } if code == "rooms.addressees_changed"),
+        "expected rooms.addressees_changed, got {err:?}"
+    );
+    assert!(
+        keeper_rooms_api::refusal::known_refusal_sentence("rooms.addressees_changed").is_some(),
+        "rooms.addressees_changed needs a dedicated plain-English sentence"
+    );
+
+    // Nothing was written locally or on the server.
+    let after_refusal = ana
+        .read(&created.room_id, None, T0 + 2_000)
+        .expect("read after refusal");
+    assert!(
+        after_refusal.messages.is_empty(),
+        "refused expected_to_actors mismatch must not write any message row"
+    );
+
+    // Re-preview sees ["helper"]; sending with the updated confirmation succeeds.
+    let updated_preview = ana
+        .preview_addressees(&created.room_id, &[], None, false)
+        .expect("updated preview");
+    assert_eq!(updated_preview.to_actors, vec!["helper".to_owned()]);
+    let sent = ana
+        .send(
+            &RoomSendInput {
+                target: target("alpha"),
+                room_id: created.room_id.clone(),
+                body: "Confirmed for Helper.".to_owned(),
+                mentions: vec![],
+                reply_to_id: None,
+                speech_to_agent: false,
+                metadata: None,
+                supersede_commit_id: None,
+                expected_to_actors: Some(updated_preview.to_actors),
+            },
+            T0 + 3_000,
+        )
+        .expect("send with confirmed addressees");
+    assert_eq!(sent.to_actors, vec!["helper".to_owned()]);
+}
+
+#[test]
+fn file_link_walks_by_id_and_messages_limit_in_sql() {
+    let server = seed_alpha();
+    // Seed 50 unrelated files plus a 3-level chain root -> docs -> spec.md.
+    for i in 0..50u32 {
+        server.add_entry(
+            &format!("01J0000000000000000001{i:04}"),
+            "alpha/docs",
+            "",
+            &format!("unrelated-{i}.md"),
+            "file",
+        );
+    }
+    let root_id = "01J00000000000000000020001";
+    let dir_id = "01J00000000000000000020002";
+    let file_id = "01J00000000000000000020003";
+    server.add_entry(root_id, "alpha/notes", "", "work", "folder");
+    server.add_entry(dir_id, "alpha/notes", root_id, "specs", "folder");
+    server.add_entry(file_id, "alpha/notes", dir_id, "plan.md", "file");
+
+    let (ana_src, ana_rep) = server.device("ana", "dev-ana");
+    let ana = Rooms::new(ana_src);
+    ana.subscribe(T0).expect("subscribe");
+    server.sync_all_online();
+
+    let created = ana
+        .create(
+            &RoomCreateInput {
+                target: target("alpha"),
+                title: "Linked plan".to_owned(),
+                entry_id: Some(file_id.to_owned()),
+                invite: vec!["ben".to_owned()],
+                opening_message: None,
+                opening_mentions: vec![],
+            },
+            T0,
+        )
+        .expect("create");
+
+    for i in 0..25i64 {
+        server.seed_message(json_obj(json!({
+            "id": format!("01J0000000000000000003{:04}", i),
+            "room_id": created.room_id,
+            "page_key": format!("{}/2026-10", created.room_id),
+            "author_kind": "person",
+            "to_actors": "[\"ben\"]",
+            "reply_to_id": null,
+            "body": format!("Message {i:02}"),
+            "metadata": null,
+            "created_at_ms": T0 + (i + 1) * 1_000,
+            "author_actor": "ana",
+            "author_client": "dev-ana",
+        })));
+    }
+    server.sync_all_online();
+
+    // Check file_link resolution and SQL query patterns on list() and read(limit = 5).
+    ana_rep.clear_recorded_queries();
+    let listed = ana.list(None, true, T0 + 30_000).expect("list");
+    let link = listed.rooms[0]
+        .file_link
+        .as_ref()
+        .expect("file link on list");
+    assert_eq!(link.path.as_deref(), Some("notes/work/specs/plan.md"));
+    assert_eq!(
+        link.link.as_deref(),
+        Some("keeper://d/alpha/path/notes/work/specs/plan.md")
+    );
+
+    let view = ana
+        .read(&created.room_id, Some(5), T0 + 30_000)
+        .expect("read");
+    assert_eq!(view.messages.len(), 5);
+    assert_eq!(view.messages[0].body, "Message 20");
+    assert_eq!(view.messages[4].body, "Message 24");
+    assert!(view.has_more);
+
+    let queries = ana_rep.recorded_queries();
+    let file_queries: Vec<&str> = queries
+        .iter()
+        .map(|(sql, _)| sql.as_str())
+        .filter(|sql| sql.contains("files_entries"))
+        .collect();
+    assert!(
+        !file_queries.is_empty(),
+        "expected point queries on files_entries"
+    );
+    for sql in &file_queries {
+        assert!(
+            sql.contains("WHERE id ="),
+            "resolve_file_link must look up by id instead of full-scanning files_entries: {sql}"
+        );
+    }
+
+    let msg_queries: Vec<&str> = queries
+        .iter()
+        .map(|(sql, _)| sql.as_str())
+        .filter(|sql| sql.contains("FROM room_messages") && sql.contains("room_id ="))
+        .collect();
+    assert!(!msg_queries.is_empty(), "expected room_messages query");
+    for sql in &msg_queries {
+        assert!(
+            sql.contains("LIMIT") && sql.contains("ORDER BY created_at_ms DESC"),
+            "room_messages query must let SQL apply ORDER BY DESC + LIMIT: {sql}"
+        );
+    }
+
+    // Offline local_page_fallback must also let SQL apply cursor + LIMIT.
+    ana_rep.set_online(false);
+    ana_rep.clear_recorded_queries();
+    let older = ana
+        .page(
+            &created.room_id,
+            None,
+            view.oldest_ms,
+            view.oldest_id.as_deref(),
+            Some(5),
+            T0 + 30_000,
+        )
+        .expect("offline page fallback");
+    assert_eq!(older.messages.len(), 5);
+    assert_eq!(older.messages[0].body, "Message 15");
+    assert_eq!(older.messages[4].body, "Message 19");
+    assert!(older.has_more);
+    let fallback_queries: Vec<String> = ana_rep
+        .recorded_queries()
+        .into_iter()
+        .map(|(sql, _)| sql)
+        .filter(|sql| sql.contains("FROM room_messages") && sql.contains("room_id ="))
+        .collect();
+    assert!(
+        fallback_queries
+            .iter()
+            .all(|sql| sql.contains("LIMIT") && sql.contains("ORDER BY created_at_ms DESC")),
+        "local_page_fallback must apply cursor and LIMIT in SQL: {fallback_queries:?}"
+    );
+}
+
+#[test]
+fn offline_room_with_invite_and_followup_messages_before_reconnect() {
+    let server = seed_alpha();
+    server.add_agent("helper2", "Helper Two");
+    // Hold room.members reactions so subsequent commits arrive before the invitee's
+    // room_members row is materialized (the real server's async reaction window).
+    server.set_defer_member_reactions(true);
+
+    let (ana_src, ana_rep) = server.device("ana", "dev-ana");
+    let (ben_src, _) = server.device("ben", "dev-ben");
+    let ana = Rooms::new(ana_src);
+    let ben = Rooms::new(ben_src);
+    ana.subscribe(T0).expect("ana subscribe");
+    ben.subscribe(T0).expect("ben subscribe");
+    server.sync_all_online();
+
+    // Ana goes offline, creates a room inviting Ben + Helper, and posts 3 more messages.
+    ana_rep.set_online(false);
+    let created = ana
+        .create(
+            &RoomCreateInput {
+                target: target("alpha"),
+                title: "Offline burst".to_owned(),
+                entry_id: None,
+                invite: vec!["ben".to_owned(), "helper".to_owned()],
+                opening_message: Some("Opening offline note".to_owned()),
+                opening_mentions: vec![],
+            },
+            T0,
+        )
+        .expect("offline create");
+    assert_eq!(created.to_actors, vec!["ben".to_owned()]);
+
+    for (idx, (body, mentions, expected)) in [
+        ("Follow-up 1 for Ben", vec![], vec!["ben".to_owned()]),
+        (
+            "Follow-up 2 for Helper",
+            vec!["helper".to_owned()],
+            vec!["helper".to_owned()],
+        ),
+        (
+            "Follow-up 3 for both",
+            vec!["ben".to_owned(), "helper".to_owned()],
+            vec!["ben".to_owned(), "helper".to_owned()],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sent = ana
+            .send(
+                &RoomSendInput {
+                    target: target("alpha"),
+                    room_id: created.room_id.clone(),
+                    body: body.to_owned(),
+                    mentions,
+                    reply_to_id: None,
+                    speech_to_agent: false,
+                    metadata: None,
+                    supersede_commit_id: None,
+                    expected_to_actors: Some(expected.clone()),
+                },
+                T0 + (idx as i64 + 1) * 1_000,
+            )
+            .expect("queued follow-up");
+        assert_eq!(sent.delivery, RoomDelivery::Waiting);
+        assert_eq!(sent.to_actors, expected);
+    }
+
+    // Reconnect while room.members reaction is still deferred: all 4 commits must be accepted.
+    ana_rep.set_online(true);
+    let view_before_flush = ana
+        .read(&created.room_id, None, T0 + 5_000)
+        .expect("read after reconnect");
+    assert!(
+        view_before_flush
+            .messages
+            .iter()
+            .all(|m| m.delivery == RoomDelivery::Confirmed),
+        "all 4 offline commits must confirm even before room.members materializes: {:?}",
+        view_before_flush
+            .messages
+            .iter()
+            .map(|m| (&m.body, m.delivery, &m.refusal_code))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(view_before_flush.messages.len(), 4);
+
+    // Materialize helper + ben, then invite helper2 (deferred) and verify an agent still
+    // cannot address an unmaterialized invited agent (rooms.agent_cannot_address_agent).
+    server.flush_member_reactions();
+    server.sync_all_online();
+    ben.sync_windows(T0 + 5_000).expect("ben windows");
+    server.sync_all_online();
+
+    ana.invite(&created.room_id, &["helper2".to_owned()], None)
+        .expect("invite helper2");
+    let (_, helper_rep) = server.device("helper", "bridge-helper");
+    let agent_commit = helper_rep
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "room_messages".to_owned(),
+            values: json_obj(json!({
+                "id": "01J00000000000000000090001",
+                "room_id": created.room_id,
+                "page_key": format!("{}/2026-10", created.room_id),
+                "author_kind": "agent",
+                "to_actors": "[\"helper2\"]",
+                "reply_to_id": null,
+                "body": "Agent addressing invited agent.",
+                "metadata": null,
+                "created_at_ms": T0 + 6_000,
+                "author_actor": "helper",
+                "author_client": "bridge-helper",
+            })),
+            base_version: None,
+        }])
+        .expect("agent commit queued");
+    helper_rep.sync_now();
+    assert!(matches!(
+        helper_rep.delivery(&agent_commit).expect("delivery"),
+        keeper_ports::Delivery::Refused(ref r) if r.code == "rooms.agent_cannot_address_agent"
+    ));
+
+    // An invited actor whose membership row is not materialized yet cannot author a message.
+    let (_, helper2_rep) = server.device("helper2", "bridge-helper2");
+    let unmaterialized_author = helper2_rep
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "room_messages".to_owned(),
+            values: json_obj(json!({
+                "id": "01J00000000000000000090004",
+                "room_id": created.room_id,
+                "page_key": format!("{}/2026-10", created.room_id),
+                "author_kind": "agent",
+                "to_actors": "[\"ana\"]",
+                "reply_to_id": null,
+                "body": "Not yet a member.",
+                "metadata": null,
+                "created_at_ms": T0 + 6_500,
+                "author_actor": "helper2",
+                "author_client": "bridge-helper2",
+            })),
+            base_version: None,
+        }])
+        .expect("unmaterialized author queued");
+    helper2_rep.sync_now();
+    assert!(matches!(
+        helper2_rep.delivery(&unmaterialized_author).expect("delivery"),
+        keeper_ports::Delivery::Refused(ref r) if r.code == "rooms.not_member"
+    ));
+
+    // A leave still ends addressing eligibility for Ben.
+    server.set_defer_member_reactions(false);
+    server.flush_member_reactions();
+    server.sync_all_online();
+    ben.leave(&created.room_id, T0 + 7_000).expect("ben leaves");
+    server.sync_all_online();
+    let msg_after_leave = ana_rep
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "room_messages".to_owned(),
+            values: json_obj(json!({
+                "id": "01J00000000000000000090002",
+                "room_id": created.room_id,
+                "page_key": format!("{}/2026-10", created.room_id),
+                "author_kind": "person",
+                "to_actors": "[\"ben\"]",
+                "reply_to_id": null,
+                "body": "After leave.",
+                "metadata": null,
+                "created_at_ms": T0 + 8_000,
+                "author_actor": "ana",
+                "author_client": "dev-ana",
+            })),
+            base_version: None,
+        }])
+        .expect("msg after leave");
+    ana_rep.sync_now();
+    assert!(matches!(
+        ana_rep.delivery(&msg_after_leave).expect("delivery"),
+        keeper_ports::Delivery::Refused(ref r) if r.code == "rooms.addressee_not_member"
+    ));
+
+    // A removal still ends addressing eligibility for helper2.
+    ana.remove_member(&created.room_id, "helper2", T0 + 9_000)
+        .expect("remove helper2");
+    server.sync_all_online();
+    let msg_after_remove = ana_rep
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "room_messages".to_owned(),
+            values: json_obj(json!({
+                "id": "01J00000000000000000090003",
+                "room_id": created.room_id,
+                "page_key": format!("{}/2026-10", created.room_id),
+                "author_kind": "person",
+                "to_actors": "[\"helper2\"]",
+                "reply_to_id": null,
+                "body": "After remove.",
+                "metadata": null,
+                "created_at_ms": T0 + 10_000,
+                "author_actor": "ana",
+                "author_client": "dev-ana",
+            })),
+            base_version: None,
+        }])
+        .expect("msg after remove");
+    ana_rep.sync_now();
+    assert!(matches!(
+        ana_rep.delivery(&msg_after_remove).expect("delivery"),
+        keeper_ports::Delivery::Refused(ref r) if r.code == "rooms.addressee_not_member"
+    ));
 }

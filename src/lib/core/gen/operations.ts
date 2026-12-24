@@ -32,7 +32,7 @@ import type { WindowSignInInput } from "@/lib/ipc/gen/WindowSignInInput";
 import type { WindowSignInVm } from "@/lib/ipc/gen/WindowSignInVm";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "497191f4804b9a10b4da6c1b71083377d893b1416ad71d66a3487c8fff2cbc6a";
+export const CATALOGUE_DIGEST = "16aef90b95505855c41f0e29bc3e0f3cef346e1c48261f3b4aab94e5e2b41154";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -5053,6 +5053,12 @@ export type RoomSendAnswer = {
  */
 export type RoomSendInput = {
   body: string;
+  /**
+   * Addressees shown to the person before pressing Send (C6-REQ-08).
+   * When present and current CV/AD-10 resolution differs, `rooms.send`
+   * refuses with `rooms.addressees_changed` without writing a message.
+   */
+  expected_to_actors?: Array<string> | null;
   mentions?: Array<string>;
   metadata?: unknown;
   reply_to_id?: string | null;

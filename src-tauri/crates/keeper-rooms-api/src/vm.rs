@@ -355,6 +355,11 @@ pub struct RoomSendInput {
     /// Optional refused commit id superseded by this retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersede_commit_id: Option<String>,
+    /// Addressees shown to the person before pressing Send (C6-REQ-08).
+    /// When present and current CV/AD-10 resolution differs, `rooms.send`
+    /// refuses with `rooms.addressees_changed` without writing a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_to_actors: Option<Vec<String>>,
 }
 
 /// `rooms.send` answer.

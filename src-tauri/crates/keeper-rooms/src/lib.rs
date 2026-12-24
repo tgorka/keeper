@@ -471,10 +471,8 @@ impl Rooms {
 
         // Build local + waiting + refused messages for this room.
         let page_limit = limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE) as usize;
-        let raw_messages = self.room_messages(room_id)?;
-        let total_local = raw_messages.len();
-        let slice_start = total_local.saturating_sub(page_limit);
-        let mut messages: Vec<RoomMessageVm> = raw_messages[slice_start..]
+        let (raw_messages, has_more_local) = self.room_messages_tail(room_id, page_limit)?;
+        let mut messages: Vec<RoomMessageVm> = raw_messages
             .iter()
             .map(|row| self.message_vm(row, &directory, true))
             .collect();
@@ -496,7 +494,7 @@ impl Rooms {
             .as_deref()
             .is_some_and(|m| m > room_start_month.as_str())
             || (oldest_confirmed.is_none() && utc_month(now_ms) > room_start_month);
-        let has_more = slice_start > 0 || has_earlier_month || total_local >= page_limit;
+        let has_more = has_more_local || has_earlier_month || raw_messages.len() >= page_limit;
 
         let addressing_members = members_for_addressing(&members);
         let default_to_actors = resolve_addressees(&AddressingInput {
@@ -698,17 +696,8 @@ impl Rooms {
         page_size: usize,
         directory: &HashMap<String, RoomActorVm>,
     ) -> Result<RoomPageAnswer, RoomsError> {
-        let mut older: Vec<MessageRow> = self
-            .room_messages(room_id)?
-            .into_iter()
-            .filter(|m| {
-                m.created_at_ms < before_ms
-                    || (m.created_at_ms == before_ms && m.id.as_str() < before_id)
-            })
-            .collect();
-        let has_more = older.len() > page_size;
-        let start = older.len().saturating_sub(page_size);
-        let slice = older.split_off(start);
+        let (slice, has_more) =
+            self.room_messages_before(room_id, before_ms, before_id, page_size)?;
         let messages: Vec<RoomMessageVm> = slice
             .iter()
             .map(|row| self.message_vm(row, directory, true))
@@ -1003,6 +992,15 @@ impl Rooms {
             reply_to_author,
             speech_to_agent: input.speech_to_agent,
         });
+
+        if let Some(expected) = &input.expected_to_actors {
+            let mut normalized = expected.clone();
+            normalized.sort();
+            normalized.dedup();
+            if normalized != to_actors {
+                return Err(RoomsError::refused("rooms.addressees_changed", None));
+            }
+        }
 
         let message_id = ulid::Ulid::new().to_string();
         let pk = page_key(&input.room_id, now_ms);
@@ -1498,12 +1496,17 @@ impl Rooms {
         Ok(out)
     }
 
-    fn room_messages(&self, room_id: &str) -> Result<Vec<MessageRow>, RoomsError> {
+    fn room_messages_tail(
+        &self,
+        room_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MessageRow>, bool), RoomsError> {
+        let ask = limit.saturating_add(1) as i64;
         let rows = self.source.replica.query(
             "SELECT id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, \
              created_at_ms, author_actor, author_client FROM room_messages \
-             WHERE room_id = ?1 ORDER BY created_at_ms ASC, id ASC",
-            &[Value::from(room_id)],
+             WHERE room_id = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT ?2",
+            &[Value::from(room_id), Value::from(ask)],
         )?;
         let mut out: Vec<MessageRow> = rows
             .iter()
@@ -1511,11 +1514,54 @@ impl Rooms {
             .filter(|m| m.room_id == room_id)
             .collect();
         out.sort_by(|a, b| {
-            a.created_at_ms
-                .cmp(&b.created_at_ms)
-                .then_with(|| a.id.cmp(&b.id))
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
         });
-        Ok(out)
+        let has_more = out.len() > limit;
+        out.truncate(limit);
+        out.reverse();
+        Ok((out, has_more))
+    }
+
+    fn room_messages_before(
+        &self,
+        room_id: &str,
+        before_ms: i64,
+        before_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MessageRow>, bool), RoomsError> {
+        let ask = limit.saturating_add(1) as i64;
+        let rows = self.source.replica.query(
+            "SELECT id, room_id, page_key, author_kind, to_actors, reply_to_id, body, metadata, \
+             created_at_ms, author_actor, author_client FROM room_messages \
+             WHERE room_id = ?1 AND (created_at_ms < ?2 OR (created_at_ms = ?2 AND id < ?3)) \
+             ORDER BY created_at_ms DESC, id DESC LIMIT ?4",
+            &[
+                Value::from(room_id),
+                Value::from(before_ms),
+                Value::from(before_id),
+                Value::from(ask),
+            ],
+        )?;
+        let mut out: Vec<MessageRow> = rows
+            .iter()
+            .filter_map(parse_message_row)
+            .filter(|m| {
+                m.room_id == room_id
+                    && (m.created_at_ms < before_ms
+                        || (m.created_at_ms == before_ms && m.id.as_str() < before_id))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let has_more = out.len() > limit;
+        out.truncate(limit);
+        out.reverse();
+        Ok((out, has_more))
     }
 
     fn message_author(
@@ -1759,41 +1805,37 @@ impl Rooms {
             .collect()
     }
 
-    fn resolve_file_link(&self, entry_id: &str) -> RoomFileLinkVm {
-        let Ok(rows) = self.source.replica.query(
-            "SELECT id, domain, drive_key, parent_id, name, kind, lifecycle FROM files_entries",
-            &[],
-        ) else {
-            return RoomFileLinkVm {
-                entry_id: entry_id.to_owned(),
-                name: None,
-                path: None,
-                link: None,
-            };
-        };
-
-        let mut by_id: HashMap<String, FileEntryRow> = HashMap::new();
+    fn file_entry_by_id(&self, entry_id: &str) -> Option<FileEntryRow> {
+        let rows = self
+            .source
+            .replica
+            .query(
+                "SELECT id, domain, drive_key, parent_id, name, kind, lifecycle \
+                 FROM files_entries WHERE id = ?1 LIMIT 1",
+                &[Value::from(entry_id)],
+            )
+            .ok()?;
         for row in rows {
+            let id = text(&row, "id");
+            if id != entry_id {
+                continue;
+            }
             let domain = text(&row, "domain");
             if !domain.is_empty() && domain != self.source.database {
                 continue;
             }
-            let id = text(&row, "id").to_owned();
-            if id.is_empty() {
-                continue;
-            }
-            by_id.insert(
-                id.clone(),
-                FileEntryRow {
-                    id,
-                    drive_key: text(&row, "drive_key").to_owned(),
-                    parent_id: text(&row, "parent_id").to_owned(),
-                    name: text(&row, "name").to_owned(),
-                },
-            );
+            return Some(FileEntryRow {
+                id: id.to_owned(),
+                drive_key: text(&row, "drive_key").to_owned(),
+                parent_id: text(&row, "parent_id").to_owned(),
+                name: text(&row, "name").to_owned(),
+            });
         }
+        None
+    }
 
-        let Some(entry) = by_id.get(entry_id) else {
+    fn resolve_file_link(&self, entry_id: &str) -> RoomFileLinkVm {
+        let Some(entry) = self.file_entry_by_id(entry_id) else {
             return RoomFileLinkVm {
                 entry_id: entry_id.to_owned(),
                 name: None,
@@ -1803,20 +1845,21 @@ impl Rooms {
         };
 
         let mut segments = vec![entry.name.clone()];
-        let mut cursor = entry.parent_id.as_str();
+        let mut seen: HashSet<String> = HashSet::from([entry.id.clone()]);
+        let mut cursor = entry.parent_id.clone();
         let mut depth = 0usize;
         while !cursor.is_empty() && depth < 64 {
             depth += 1;
-            let Some(parent) = by_id.get(cursor) else {
-                break;
-            };
-            if parent.id == parent.parent_id {
+            if !seen.insert(cursor.clone()) {
                 break;
             }
+            let Some(parent) = self.file_entry_by_id(&cursor) else {
+                break;
+            };
             if !parent.name.is_empty() {
                 segments.push(parent.name.clone());
             }
-            cursor = parent.parent_id.as_str();
+            cursor = parent.parent_id;
         }
         segments.reverse();
 
