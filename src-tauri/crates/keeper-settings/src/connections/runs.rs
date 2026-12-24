@@ -82,7 +82,8 @@ impl Run {
     }
 }
 
-/// What the runs of the connection `name` come to.
+/// What the runs of the connection `name` come to. At a `now_ms` of 0 every
+/// claim still holds: as it was when this device last heard of it.
 #[must_use]
 pub fn runs_of(runs: &[Run], name: &str, document: &Document, now_ms: u64) -> Runs {
     Runs {

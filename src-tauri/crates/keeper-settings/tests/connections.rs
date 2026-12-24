@@ -7,9 +7,9 @@ use std::path::Path;
 use keeper_jobs_api::model::{Job, JobClaim};
 use keeper_ports::{Rejection, Source, Unit};
 use keeper_settings::connections::{
-    change, is_saving, read, refused_of, Ask, ConnectionChange as Change, ConnectionDocumentVm,
-    ConnectionEnd, ConnectionOpenState as Open, ConnectionRefusedVm, ConnectionRunsVm,
-    ConnectionVm, DriveConnectionsVm, Known, Run,
+    change, is_saving, read, refused_before, refused_since, Ask, ConnectionChange as Change,
+    ConnectionDocumentVm, ConnectionEnd, ConnectionOpenState as Open, ConnectionRefusedVm,
+    ConnectionRunsVm, ConnectionVm, DriveConnectionsVm, Known, Run,
 };
 use keeper_settings::publish::{send_waiting, Target};
 use keeper_settings_api::connections::{key_of, Direction, Every, Provider};
@@ -303,9 +303,10 @@ fn an_editor_sees_the_list_read_only_once_the_server_said_so() {
             target: "files/more".to_owned(),
             ..github()
         };
+        let nothing = refused_before(target).expect("reads");
         assert_eq!(made(target, &add("more", theirs)), None);
         assert!(!is_saving(target, "more"));
-        let said = refused_of(target, "more").expect("reads");
+        let said = refused_since(target, "more", &nothing).expect("reads");
         assert!(said.is_some_and(|said| said.contains("Only an owner")));
         assert_eq!(stored(hub), before);
         let vm = seen(target, Known::default(), NOW);
@@ -418,7 +419,10 @@ fn a_kind_this_keeper_does_not_know_is_shown_and_never_rewritten() {
         let notion = document("").replace("github", "notion");
         let newer = document("order = \"newest\"\n");
         let secret = document("").replace("\"ada\"", &format!("\"ghp_{}\"", "a".repeat(36)));
+        // Of no known shape, under a key that says what it is.
+        let plain = document("").replace("github", "google") + "secret = \"correct horse\"\n";
         put(hub, "newer", &newer, 5);
+        put(hub, "plain", &plain, 5);
         put(hub, "notion", &notion, 5);
         put(hub, "secret", &secret, 5);
         source.replica.sync_now();
@@ -441,6 +445,10 @@ fn a_kind_this_keeper_does_not_know_is_shown_and_never_rewritten() {
                     Some(notion.as_str())
                 ),
                 (
+                    "secret: it must be a reference, op://<vault>/<item>, never the secret.",
+                    None
+                ),
+                (
                     "account: it looks like a credential; name where the secret is kept instead.",
                     None
                 ),
@@ -451,7 +459,7 @@ fn a_kind_this_keeper_does_not_know_is_shown_and_never_rewritten() {
         assert!(made(target, &add("notion", google())).is_some());
         assert_eq!(stored(hub), before);
         assert_eq!(made(target, &remove("notion")), None);
-        assert_eq!(stored(hub).len(), 2);
+        assert_eq!(stored(hub).len(), 3);
     });
 }
 
@@ -510,6 +518,7 @@ fn said_of(text: &str, written_ms: u64, runs: &[Run], now: u64) -> (ConnectionRu
     let target = target(&source, DomainKind::Personal, dir.path());
     let known = Known {
         runs: Some(runs),
+        since_ms: Some(0),
         asks: &[],
     };
     let (vm, turn) = read(&target, "Mine", known, now).expect("reads");
@@ -629,11 +638,23 @@ fn an_ask_is_said_before_its_job_is_here() {
             at_ms: NOW,
             refused: refused.map(|code| (Some(code.to_owned()), code.to_owned())),
         }];
-        let known = Known {
-            runs: Some(&[]),
-            asks: &asks,
-        };
-        only(seen(&target, known, NOW)).runs.expect("they are here")
+        // The same while the drive's other runs are not here: one is enough.
+        let [here, not_here] = [Some(&[] as &[Run]), None].map(|runs| {
+            let known = Known {
+                runs,
+                since_ms: None,
+                asks: &asks,
+            };
+            let said = only(seen(&target, known, NOW))
+                .runs
+                .expect("an ask is known");
+            assert_eq!(said.ask_off.is_some(), refused.is_none());
+            said
+        });
+        assert_eq!(here.open, not_here.open);
+        assert_eq!(here.ask_refused, not_here.ask_refused);
+        assert_eq!((not_here.no_run, not_here.due_ms), (None, None));
+        here
     };
     let sent = ask(None);
     assert_eq!(sent.open.map(|open| open.state), Some(Open::Sending));
@@ -707,6 +728,7 @@ fn what_the_last_run_found_stands_until_another_one_looked() {
     ];
     let known = Known {
         runs: Some(&runs),
+        since_ms: Some(1),
         asks: &[],
     };
     let one = only(seen(&target, known, NOW));
@@ -765,6 +787,67 @@ fn what_the_last_run_found_stands_until_another_one_looked() {
     assert!(!only(seen(&target, known, NOW)).target_missing);
 }
 
+/// A run that ended before the rows here begin is not among them: that there was
+/// none is said only of a younger document, and since when it is late only as far
+/// back as is known.
+#[test]
+fn what_the_rows_do_not_reach_is_not_claimed() {
+    let since = NOW - 40 * DAY;
+    let said = |written: u64, revision: u64| {
+        let hub = Hub::new();
+        put(&hub, "code", &document(""), written);
+        let mut row = hub.rows("config_values").remove(0);
+        row.insert("revision".to_owned(), json!(revision));
+        hub.put("config_values", row);
+        let (source, _) = hub.source("own", "ana", "ana.1");
+        source.replica.sync_now();
+        let dir = tempfile::tempdir().expect("a directory");
+        let target = target(&source, DomainKind::Personal, dir.path());
+        let known = Known {
+            runs: Some(&[]),
+            since_ms: Some(since),
+            asks: &[],
+        };
+        let said = only(seen(&target, known, NOW)).runs.expect("they are here");
+        (said.no_run.expect("no run"), said.late_since_ms)
+    };
+    let new = "It has not run yet.".to_owned();
+    let none = "No run this month or the last.".to_owned();
+    assert_eq!(said(NOW - HOUR, 1), (new.clone(), None));
+    assert_eq!(said(NOW - 3 * DAY, 1), (new, Some(NOW - 2 * DAY)));
+    // Changed an hour ago, and it may well have run before.
+    assert_eq!(said(NOW - HOUR, 4), (none.clone(), None));
+    assert_eq!(said(NOW - 300 * DAY, 1), (none, Some(since + DAY)));
+}
+
+/// A change that waits is not answered with the refusal of the one before it.
+#[test]
+fn an_older_refusal_is_no_answer_to_a_change_that_waits() {
+    let hub = Hub::new();
+    let (source, replica) = hub.source("own", "ana", "ana.1");
+    let dir = tempfile::tempdir().expect("a directory");
+    let target = target(&source, DomainKind::Personal, dir.path());
+    let malformed = Rejection::new("config.malformed", "config.malformed");
+    hub.refuse_writes("config_values", "runner-9", malformed);
+    assert_eq!(made(&target, &add("code", github())), None);
+    let other = ConnectionDocumentVm {
+        runner: "runner-9".to_owned(),
+        ..github()
+    };
+    let nothing = refused_before(&target).expect("reads");
+    assert_eq!(made(&target, &replace("code", github(), other)), None);
+    let said = refused_since(&target, "code", &nothing).expect("reads");
+    assert!(said.is_some_and(|said| said.contains("did not accept")));
+
+    replica.set_online(false);
+    let before = refused_before(&target).expect("reads");
+    assert_eq!(made(&target, &remove("code")), None);
+    let said = refused_since(&target, "code", &before).expect("reads");
+    assert_eq!(said, None);
+    let one = only(seen(&target, Known::default(), NOW));
+    assert!(one.said.is_some_and(|said| said.starts_with("Waiting")));
+}
+
 /// A device that does not hear the drive calls nobody late, and one without the
 /// rows says nothing of the runs.
 #[test]
@@ -780,11 +863,31 @@ fn a_device_out_of_reach_calls_nobody_late() {
     let runs = [run(job(1, "succeeded", NOW - 51 * HOUR, ended))];
     let known = Known {
         runs: Some(&runs),
+        since_ms: None,
         asks: &[],
     };
-    let vm = seen(&target, known, NOW);
+    let (vm, turn) = read(&target, "Mine", known, NOW).expect("reads");
     assert!(!vm.current);
     let said = only(vm).runs.expect("they are here");
-    assert_eq!((said.due, said.late_since_ms), (true, None));
+    // When the next one was to be is known; that it did not come is not.
+    assert_eq!((said.due, said.due_ms), (false, Some(NOW - 26 * HOUR)));
+    assert_eq!((said.late_since_ms, turn), (None, None));
+
+    // Its lease is long over, and what was heard is that it was running.
+    let claimed = job(1, "claimed", NOW - 9 * HOUR, json!({}));
+    let runs = [held(claimed, NOW - 8 * HOUR)];
+    let known = Known {
+        runs: Some(&runs),
+        ..known
+    };
+    let said = only(seen(&target, known, NOW)).runs.expect("they are here");
+    assert_eq!(said.open.map(|open| open.state), Some(Open::Running));
+    let none = Known {
+        runs: Some(&[]),
+        ..known
+    };
+    let said = only(seen(&target, none, NOW)).runs.expect("they are here");
+    let unknown = "No run is known on this device.";
+    assert_eq!((said.no_run.as_deref(), said.due_ms), (Some(unknown), None));
     assert_eq!(only(seen(&target, Known::default(), NOW)).runs, None);
 }

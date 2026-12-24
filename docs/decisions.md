@@ -3966,14 +3966,22 @@ it looks: [connections.md](connections.md#in-keeper).
   it. A role in the domain's entry of `GET /databases` would say it at once: that is a change of the contract.
 - **A token stops in the window.** The shapes of a credential come from Rust with the view model, so there is one list of
   them. A text one of them fits is not put in its field, and a secret that is no `op://` reference is not sent. Rust and
-  the server refuse both again. A document that holds one all the same is not shown, only that it does.
+  the server refuse both again. A document that does not read is shown without its text where that has such a shape, or
+  something under a key that says it is a secret.
 - **What a run found stands until another one looked**, though a run failed after it: a conflict is not settled by a
   runner that is signed out.
 - **Nobody is late from out of reach.** A device that does not hear the drive cannot tell a runner that is away from a
-  link that is down.
-- **Sync now is one job.** It is refused while a run is open or on its way, on this device or by the rows. It goes through
-  the queue every reader of a domain's jobs here shares, whose file is now written under one lock for all of them: two
-  readers could write over each other's command before.
+  link that is down, and a run it last heard of as running is said so.
+- **Late says that the runner has not started it**, not that the machine is gone: a runner does one run at a time, and one
+  named a minute ago finds what its forerunner left.
+- **What the rows do not reach is not claimed.** A device holds the jobs of this month and the one before. That a
+  connection never ran is said only of a document younger than those, and a run is late since then at the earliest.
+- **Sync now is one job.** It is refused while a run is open or on its way, also while the drive's other runs are not on
+  this device. One asked for without a link goes out with it, with no window open. It goes through the queue every reader of
+  a domain's jobs here shares, whose file is now read and written under one lock for all of them, which is let go while a
+  command is sent: two readers could write over each other's command before.
+- **A page of jobs is asked for once** for as long as a replica is open. A stream that asked at each reading would start a
+  round in every drive with every change, and would wake itself where the server refuses a page.
 - **The rows are a chunk of their own**, loaded once the map has drawn, and so is the section of Settings. A connection's
   row always has its drive's mark, and says the drive's name too where several follow something: the map draws no mark for a
   drive that is not on it.

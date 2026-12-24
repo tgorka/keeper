@@ -187,6 +187,17 @@ export function ConnectionForm({ of, shapes, send, onClose }: ConnectionFormProp
   useEffect(() => {
     form.current?.querySelector<HTMLElement>("input")?.focus();
   }, []);
+  // Settings can be a dialog, which hears Escape on the document before the form does and closes with all
+  // that was typed. The key is the form's own while it is aimed at it, and is claimed first.
+  useEffect(() => {
+    const claim = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && form.current?.contains(event.target as Node)) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("keydown", claim, true);
+    return () => window.removeEventListener("keydown", claim, true);
+  }, []);
   const at = refused?.key ?? null;
   useEffect(() => {
     if (at !== null) form.current?.querySelector<HTMLElement>(`[data-key="${at}"]`)?.focus();
@@ -303,11 +314,10 @@ export function ConnectionForm({ of, shapes, send, onClose }: ConnectionFormProp
       aria-label={began === null ? "New connection" : `Change ${began.name}`}
       className="flex min-w-0 flex-col gap-3 rounded-md border p-3"
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || busy) return;
-        // The form's own: Settings stays open.
+        // A list that is open over the form takes the key for itself, though React hands it on.
+        if (event.key !== "Escape" || !event.currentTarget.contains(event.target as Node)) return;
         event.stopPropagation();
-        event.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
     >
       <div className="grid min-w-0 gap-3 sm:grid-cols-2">

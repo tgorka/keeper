@@ -587,6 +587,39 @@ pub fn is_credential(text: &str) -> bool {
     credential_shaped(text).is_some() || COMPILED.iter().any(|shape| shape.is_match(text))
 }
 
+/// Words in a key's name that say a secret stands under it.
+const SECRET_WORDS: [&str; 5] = ["secret", "token", "password", "credential", "key"];
+
+/// Whether the text of a document, one that was refused too, can be shown as it
+/// stands: nothing in it has the shape of a credential, and what a key calls a
+/// secret is a reference to one. In a text that is no TOML at all such a key
+/// alone is reason enough.
+#[must_use]
+pub fn may_show(text: &str) -> bool {
+    fn plain_secret(table: &Table) -> bool {
+        table.iter().any(|(key, value)| {
+            let named = names_a_secret(key);
+            match value {
+                Value::Table(table) => named || plain_secret(table),
+                Value::String(text) => named && !is_reference(text),
+                _ => named,
+            }
+        })
+    }
+    if is_credential(text) || crate::home::too_deep(text) {
+        return false;
+    }
+    match toml::from_str::<Table>(text) {
+        Ok(table) => !plain_secret(&table),
+        Err(_) => !names_a_secret(text),
+    }
+}
+
+fn names_a_secret(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SECRET_WORDS.iter().any(|word| key.contains(word))
+}
+
 /// Whether any text in `value` has the shape of a credential.
 fn looks_like_a_credential(value: &Value) -> bool {
     match value {

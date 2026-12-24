@@ -256,14 +256,15 @@ async fn a_press_without_a_link_goes_out_later() {
     assert_eq!(again.as_deref(), Some("A run was asked for already."));
     assert_eq!(server.jobs("own").len(), 0);
 
+    // With no window that asks: the drive is heard again, and it goes.
     server.device("own").set_online(true);
     until("it went out", || {
-        let sent = state(&hq) == Some(Open::Waiting);
         server.device("own").sync_now();
-        sent
+        server.jobs("own").len() == 1
     })
     .await;
-    assert_eq!(server.jobs("own").len(), 1);
+    server.device("own").sync_now();
+    assert_eq!(state(&hq), Some(Open::Waiting));
 }
 
 /// Who may not start a run is told so, and nothing waits.

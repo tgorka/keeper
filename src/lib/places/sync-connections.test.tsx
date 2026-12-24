@@ -112,12 +112,14 @@ describe("a drive's connections under Sync (E11-REQ-25)", () => {
     expect(filesTargetStore.getState().target).toMatchObject({ domain: "alpha", ...at });
   });
 
-  it("list the first twenty of many", () => {
-    const conflicts = Array.from({ length: 23 }, (_, n) => findFixture(`f${n}.md`));
-    const found = { endedMs: NOON, conflicts, skipped: [], offered: [], more: 0 };
-    const rows = said(vmOf(one({ found })));
-    expect(rows).toHaveLength(2 + 20 + 1);
-    expect(rows[rows.length - 1][0]).toBe("- 3 more changed on two sides");
+  it("list every conflict, which waits for the person, and the first twenty of what was not brought", () => {
+    const many = Array.from({ length: 23 }, (_, n) => findFixture(`f${n}.md`));
+    const found = { endedMs: NOON, conflicts: many, skipped: many, offered: [], more: 0 };
+    const vm = vmOf(one({ found }));
+    expect(vm.face.rows.filter(({ icon }) => icon === "conflict")).toHaveLength(23);
+    const rows = said(vm);
+    expect(rows).toHaveLength(2 + 23 + 20 + 1);
+    expect(rows[rows.length - 1][0]).toBe("- 3 more not brought");
   });
 
   it("say why a run failed, and that its folder is not there", () => {
@@ -165,7 +167,7 @@ describe("a drive's connections under Sync (E11-REQ-25)", () => {
   });
 });
 
-describe("a runner that is away (E11-REQ-26)", () => {
+describe("a runner that does not come (E11-REQ-26)", () => {
   const late = connectionsFixture(
     followingFixture("alpha", [connectionFixture({ runs: lateFixture() })]),
   );
@@ -174,7 +176,7 @@ describe("a runner that is away (E11-REQ-26)", () => {
     const vm = vmOf(late);
     expect(said(vm)[0]).toEqual([
       "code",
-      `runner-1 is away: late since ${momentWords(NOON - 2 * HOUR)}`,
+      `Late since ${momentWords(NOON - 2 * HOUR)}: runner-1 has not started it`,
     ]);
     expect(vm.reading).toMatchObject({ tone: "warn", text: "code late" });
   });

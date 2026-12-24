@@ -80,7 +80,8 @@ export function connectionState(
     };
   }
   if (lateSinceMs !== null) {
-    const words = `${document.runner} is away: late since ${momentWords(lateSinceMs)}`;
+    // What is known is that it did not start: it may be gone, or at another connection for hours.
+    const words = `Late since ${momentWords(lateSinceMs)}: ${document.runner} has not started it`;
     return { kind: "late", words };
   }
   if (open !== null) {

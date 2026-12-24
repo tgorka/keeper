@@ -18,7 +18,7 @@
 mod places;
 mod runs;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use keeper_ports::{Source, CONFLICT};
 use keeper_settings_api::connections::{
@@ -191,7 +191,7 @@ pub struct ConnectionUnreadVm {
 pub struct ConnectionRunsVm {
     pub open: Option<ConnectionOpenVm>,
     pub last: Option<ConnectionLastVm>,
-    /// What stands for `last` where there is none.
+    /// What stands for `last` where there is none that is known.
     pub no_run: Option<String>,
     pub found: Option<ConnectionFoundVm>,
     /// When the next run is due, or since when one is; `null` while one is under
@@ -316,14 +316,13 @@ pub struct Ask {
 /// What this device knows of a domain's runs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Known<'a> {
-    /// Every run of this month and the last and each that is open; `None` while
-    /// those rows are not all here.
+    /// The runs that are here; `None` while nobody can say which are missing.
     pub runs: Option<&'a [Run]>,
+    /// `runs` are each that is open and every one that ended since this time;
+    /// `None`: some of those may be missing.
+    pub since_ms: Option<u64>,
     pub asks: &'a [Ask],
 }
-
-/// The pages of jobs [`Known::runs`] speaks of reach back at least this far.
-const REACH_MS: u64 = 28 * 24 * 3_600 * 1_000;
 
 /// The params of a run a person asks for.
 #[must_use]
@@ -354,12 +353,14 @@ struct Shown {
     /// `None` where it is not on this device.
     text: Option<String>,
     written_ms: Option<u64>,
+    /// Nothing stood under this name before.
+    is_first: bool,
 }
 
 /// Every connection of `target`'s drive.
 fn shown(target: &Target<'_>) -> Result<BTreeMap<String, Shown>, SettingsError> {
     let rows = target.source.replica.query(
-        "SELECT key, value, value_blob, updated_at_ms FROM config_values \
+        "SELECT key, value, value_blob, revision, updated_at_ms FROM config_values \
          WHERE key LIKE 'connections/%'",
         &[],
     )?;
@@ -370,6 +371,7 @@ fn shown(target: &Target<'_>) -> Result<BTreeMap<String, Shown>, SettingsError> 
             let shown = Shown {
                 text: text_of(target.source, row),
                 written_ms: row.get("updated_at_ms").and_then(Value::as_u64),
+                is_first: row.get("revision").and_then(Value::as_u64) == Some(1),
             };
             Some((name.to_owned(), shown))
         })
@@ -384,6 +386,7 @@ fn shown(target: &Target<'_>) -> Result<BTreeMap<String, Shown>, SettingsError> 
             let shown = Shown {
                 text: Some(waiting.text),
                 written_ms: None,
+                is_first: !all.contains_key(name),
             };
             all.insert(name.to_owned(), shown);
         }
@@ -423,13 +426,17 @@ pub fn read(
     for (name, one) in &shown {
         let judged = documents.remove(name);
         let document = judged.as_ref().and_then(|judged| judged.as_ref().ok());
-        let runs = known.runs.map(|runs| {
+        // What was asked for here is known, also while nothing else is.
+        let asked = known.asks.iter().any(|ask| ask.connection == *name);
+        let runs = known.runs.or(asked.then_some(&[])).map(|runs| {
             let (vm, next) = RunsOf {
                 name,
                 document,
                 runs,
+                known: known.runs.is_some(),
+                since_ms: known.since_ms,
                 asks: known.asks,
-                written_ms: one.written_ms,
+                written: one,
                 current,
                 places: &places,
                 now_ms,
@@ -448,10 +455,7 @@ pub fn read(
                         "provider" => "This keeper does not know this kind of source.".to_owned(),
                         key => format!("{key}: {}.", why.sentence),
                     },
-                    text: one
-                        .text
-                        .clone()
-                        .filter(|text| !contract::is_credential(text)),
+                    text: one.text.clone().filter(|text| contract::may_show(text)),
                 }),
                 None => Some(ConnectionUnreadVm {
                     sentence: "Its text is not on this device.".to_owned(),
@@ -492,8 +496,11 @@ struct RunsOf<'a> {
     name: &'a str,
     document: Option<&'a Document>,
     runs: &'a [Run],
+    /// `runs` are more than nothing because nobody knows.
+    known: bool,
+    since_ms: Option<u64>,
     asks: &'a [Ask],
-    written_ms: Option<u64>,
+    written: &'a Shown,
     current: bool,
     places: &'a Places<'a>,
     now_ms: u64,
@@ -502,7 +509,9 @@ struct RunsOf<'a> {
 impl RunsOf<'_> {
     /// The runs, and when what is said of them changes by itself.
     fn read(&self) -> (ConnectionRunsVm, Option<u64>) {
-        let now = self.now_ms;
+        // Out of reach the clock says nothing of a runner: a claim is as it was
+        // last heard of, nothing is due since then, and nobody is late.
+        let now = if self.current { self.now_ms } else { 0 };
         let last = last_run(self.runs, self.name);
         let standing = self
             .document
@@ -531,27 +540,26 @@ impl RunsOf<'_> {
             .is_some_and(|open| open.state == ConnectionOpenState::Sending);
         let mut turns: Vec<u64> = standing.and_then(Run::held_until_ms).into_iter().collect();
         let (mut due_ms, mut late_since_ms) = (None, None);
-        if let Some(document) = self.document.filter(|_| !sending) {
+        if let Some(document) = self.document.filter(|_| self.known && !sending) {
             let every = document.every;
             let state = runs_of(self.runs, self.name, document, now);
+            // A run that ended before the rows here begin is not among them, so a
+            // document older than they are says only that it is due since then.
+            let written = match (self.written.written_ms, self.since_ms) {
+                (Some(written), Some(since)) => Some(written.max(since)),
+                _ => None,
+            };
             // 0 stands for a time nobody can tell.
-            due_ms = contract::due_ms(every, &state, self.written_ms).filter(|due| *due > 0);
+            due_ms = contract::due_ms(every, &state, written).filter(|due| *due > 0);
             if self.current {
-                late_since_ms = contract::late_since_ms(every, &state, self.written_ms, now);
+                late_since_ms = contract::late_since_ms(every, &state, written, now);
             }
             if let (Some(due), Some(every)) = (due_ms, every.ms()) {
                 turns.extend([due, due.saturating_add(every).saturating_add(1)]);
             }
         }
         let vm = ConnectionRunsVm {
-            no_run: last.is_none().then(|| {
-                let since = now.saturating_sub(REACH_MS);
-                match self.written_ms {
-                    Some(written) if written < since => "No run this month or the last.",
-                    _ => "It has not run yet.",
-                }
-                .to_owned()
-            }),
+            no_run: (self.known && last.is_none()).then(|| self.no_run().to_owned()),
             last: last.and_then(|run| {
                 ConnectionLastVm::of(run, self.document.map(|document| document.target.as_str()))
             }),
@@ -563,7 +571,24 @@ impl RunsOf<'_> {
             ask_refused,
             open,
         };
-        (vm, turns.into_iter().filter(|turn| *turn > now).min())
+        let next = turns.into_iter().filter(|turn| self.current && *turn > now);
+        (vm, next.min())
+    }
+
+    /// What is known where no run is: that there was none is said only of a
+    /// document younger than the rows here.
+    fn no_run(&self) -> &'static str {
+        let Shown {
+            written_ms,
+            is_first,
+            ..
+        } = self.written;
+        match (self.since_ms, written_ms) {
+            (_, None) if *is_first => "It has not run yet.",
+            (Some(since), Some(written)) if *is_first && *written >= since => "It has not run yet.",
+            (Some(_), _) => "No run this month or the last.",
+            (None, _) => "No run is known on this device.",
+        }
     }
 
     fn found(&self, run: &Run) -> Option<ConnectionFoundVm> {
@@ -715,15 +740,32 @@ pub fn is_saving(target: &Target<'_>, name: &str) -> bool {
     matches!(became(target, name), Ok(Some((_, true))))
 }
 
-/// Why the server did not take the last change of `name`; `None` while it may
-/// still, and where it did.
+/// The changes of the drive's connections the server refused so far, for
+/// [`refused_since`].
 ///
 /// # Errors
 ///
 /// This device's own copy does not read.
-pub fn refused_of(target: &Target<'_>, name: &str) -> Result<Option<String>, SettingsError> {
+pub fn refused_before(target: &Target<'_>) -> Result<BTreeSet<String>, SettingsError> {
     let refused = refused(target.source)?;
-    let mine = refused.iter().find(|write| write.name == name);
+    Ok(refused.into_iter().map(|write| write.commit_id).collect())
+}
+
+/// Why the server did not take the change of `name` that was made after
+/// `before` was read; `None` while it may still, and where it did.
+///
+/// # Errors
+///
+/// This device's own copy does not read.
+pub fn refused_since(
+    target: &Target<'_>,
+    name: &str,
+    before: &BTreeSet<String>,
+) -> Result<Option<String>, SettingsError> {
+    let refused = refused(target.source)?;
+    let mine = refused
+        .iter()
+        .find(|write| write.name == name && !before.contains(&write.commit_id));
     Ok(mine.map(|write| match write.is_not_owner() {
         true => NOT_OWNER.to_owned(),
         false => sentence(&write.why()).to_owned(),

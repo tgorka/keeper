@@ -23,7 +23,7 @@ source there, changes it and takes it away; the form writes the whole document b
   change waits and goes out with the link, as for every document of a drive.
 
 **Sync, on the map**, has a row for each connection with its drive's mark: when the next run is, or since when it is due,
-waits, runs or is late, with the name of the runner that has not come. Under it stand the last run with what it did or
+waits, runs or is late, with the name of the runner that has not started it. Under it stand the last run with what it did or
 why it failed, the files changed on two sides, what is gone at the source and kept here, and what was not brought. A
 file leads to its place on the map, or to Files. What a run found stands until another one looked, also after one that
 failed. A device out of reach of its server says what it heard last and calls nobody late.

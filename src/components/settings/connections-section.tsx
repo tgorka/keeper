@@ -60,14 +60,26 @@ function Connection({ one, drive, open, shapes, send, onGone }: ConnectionProps)
   const [doing, setDoing] = useState<"change" | "remove" | null>(null);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
-  const change = useRef<HTMLButtonElement>(null);
+  const buttons = useRef<HTMLSpanElement>(null);
+  const question = useRef<HTMLDivElement>(null);
   const state = connectionState(one, drive.current);
   const trouble = state.kind === "late" || state.kind === "failed";
 
+  useEffect(() => {
+    // The button that was pressed is gone: the question is heard, and its answers are next.
+    if (doing === "remove") question.current?.focus();
+  }, [doing]);
+  const begin = (what: "change" | "remove") => {
+    setRefused(null);
+    setDoing(what);
+  };
   const close = () => {
+    const was = doing;
     setDoing(null);
-    // What had the focus goes: it comes back to where the person was.
-    requestAnimationFrame(() => change.current?.focus());
+    // What had the focus goes: it comes back to the button the person came from.
+    requestAnimationFrame(() =>
+      buttons.current?.querySelector<HTMLElement>(`[data-does="${was}"]`)?.focus(),
+    );
   };
   const remove = async () => {
     setBusy(true);
@@ -102,25 +114,26 @@ function Connection({ one, drive, open, shapes, send, onGone }: ConnectionProps)
           )}
         </div>
         {open && doing === null && (
-          <span className="flex shrink-0 gap-1">
+          <span ref={buttons} className="flex shrink-0 gap-1">
             {document !== null && (
               <Button
-                ref={change}
+                data-does="change"
                 type="button"
                 size="sm"
                 variant="ghost"
                 aria-label={`Change ${name}`}
-                onClick={() => setDoing("change")}
+                onClick={() => begin("change")}
               >
                 Change
               </Button>
             )}
             <Button
+              data-does="remove"
               type="button"
               size="sm"
               variant="ghost"
               aria-label={`Remove ${name}`}
-              onClick={() => setDoing("remove")}
+              onClick={() => begin("remove")}
             >
               Remove
             </Button>
@@ -154,8 +167,15 @@ function Connection({ one, drive, open, shapes, send, onGone }: ConnectionProps)
       )}
       {doing === "remove" && (
         // biome-ignore lint/a11y/useSemanticElements: a question in its row, not a set of fields.
-        <div role="group" aria-label={`Remove ${name}?`} className="flex flex-col gap-2 text-xs">
-          <p>
+        <div
+          ref={question}
+          role="group"
+          tabIndex={-1}
+          aria-label={`Remove ${name}?`}
+          aria-describedby={`${id}-ends`}
+          className="flex flex-col gap-2 text-xs outline-none"
+        >
+          <p id={`${id}-ends`}>
             {document === null
               ? "Its text goes and cannot be put back from here. The files it brought stay."
               : `Its runs end. The files it brought stay in ${document.target}.`}
@@ -213,7 +233,10 @@ function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly 
   const putBack = async ({ name, document }: Gone) => {
     if (document === null) return;
     const why = await send({ kind: "add", name, document });
-    setFailed(why?.sentence ?? null);
+    if (why === null) return;
+    // What it said is kept nowhere else.
+    setGone({ name, document });
+    setFailed(why.sentence);
   };
 
   return (
@@ -267,7 +290,8 @@ function Drive({ drive, shapes }: { drive: DriveConnectionsVm; shapes: readonly 
           {failed ?? said}
         </p>
       )}
-      {open && adding && (
+      {adding && (
+        // Also once the server said that they are no owner: what they typed is not thrown away.
         <ConnectionForm
           of={null}
           shapes={shapes}

@@ -8,7 +8,7 @@ import type { ConnectionOpenVm } from "./ConnectionOpenVm";
  */
 export type ConnectionRunsVm = { open: ConnectionOpenVm | null, last: ConnectionLastVm | null, 
 /**
- * What stands for `last` where there is none.
+ * What stands for `last` where there is none that is known.
  */
 noRun: string | null, found: ConnectionFoundVm | null, 
 /**

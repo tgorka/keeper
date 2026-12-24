@@ -7,17 +7,19 @@
 //! As with a home document, only keeper's own window reaches it: no operation of
 //! the catalogue changes a connection or starts a run of one.
 
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Datelike as _, Months};
 use keeper_jobs::queue::EntryState;
 use keeper_jobs::{Jobs, Outcome, SubmitRequest, PAGE_VARIABLE};
 use keeper_jobs_api::command::JobInput;
 use keeper_jobs_api::model::RunsOn;
-use keeper_ports::{LinkState, Unit};
+use keeper_ports::{LinkState, Replica, Unit};
 use keeper_settings::connections::{
-    ask_refusal, asked_params, change, is_saving, read, refused_of, Ask, ConnectionChange,
-    ConnectionRefusedVm, ConnectionsVm, Known, Run,
+    ask_refusal, asked_params, change, is_saving, read, refused_before, refused_since, Ask,
+    ConnectionChange, ConnectionRefusedVm, ConnectionsVm, Known, Run,
 };
 use keeper_settings_api::connections::{CAPABILITY, JOB_KIND, MAX_ATTEMPTS};
 
@@ -41,9 +43,49 @@ fn now_ms() -> u64 {
     u64::try_from(sessions::now_ms()).unwrap_or(0)
 }
 
+/// When the pages of jobs [`Jobs::pages`] names at `now` begin: with the month
+/// before this one, of UTC.
+fn pages_begin_ms(now: u64) -> Option<u64> {
+    let at = DateTime::from_timestamp_millis(i64::try_from(now).ok()?)?;
+    let first = at.date_naive().with_day(1)?;
+    let before = first.checked_sub_months(Months::new(1))?;
+    u64::try_from(before.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis()).ok()
+}
+
+/// Ask `replica` for a page of jobs, once for as long as it is open: asking is a
+/// round of the network, and a page the server does not give would be asked for
+/// again by the very change its refusal makes. What was granted once stays asked
+/// for in the replica's own file.
+fn ask_for_page(replica: &Arc<dyn Replica>, page: &str) {
+    static ASKED: Mutex<Vec<(Weak<dyn Replica>, String)>> = Mutex::new(Vec::new());
+    let mut asked = lock(&ASKED);
+    asked.retain(|(open, _)| open.strong_count() > 0);
+    let mine = Arc::as_ptr(replica).cast::<()>();
+    if asked
+        .iter()
+        .any(|(open, asked)| open.as_ptr().cast::<()>() == mine && asked == page)
+    {
+        return;
+    }
+    asked.push((Arc::downgrade(replica), page.to_owned()));
+    // The replica's own thread answers, which may be in a round.
+    drop(asked);
+    if let Err(error) = replica.subscribe(Unit::of(PAGE_VARIABLE, page)) {
+        tracing::info!(page, %error, "a domain's runs are not subscribed");
+        lock(&ASKED).retain(|(open, asked)| open.as_ptr().cast::<()>() != mine || asked != page);
+    }
+}
+
+/// Held while a run of a drive of `domain` is asked for.
+fn asking(domain: &str) -> Arc<Mutex<()>> {
+    static ASKING: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    Arc::clone(lock(&ASKING).entry(domain.to_owned()).or_default())
+}
+
 /// A domain's runs as this device knows them.
 struct Seen {
     runs: Option<Vec<Run>>,
+    since_ms: Option<u64>,
     asks: Vec<Ask>,
 }
 
@@ -51,6 +93,7 @@ impl Seen {
     fn known(&self) -> Known<'_> {
         Known {
             runs: self.runs.as_deref(),
+            since_ms: self.since_ms,
             asks: &self.asks,
         }
     }
@@ -101,9 +144,12 @@ impl Hq {
         if !held.is_here() && !held.removed {
             return Some(ConnectionRefusedVm::of(NOT_HERE));
         }
-        let made = {
+        let (before, made) = {
             let _one = lock(&self.publishing);
-            held.with(|target| change(target, one, sessions::now_ms()))
+            held.with(|target| {
+                let before = refused_before(target);
+                (before, change(target, one, sessions::now_ms()))
+            })
         };
         // What waits for the link is in no row that would say so.
         self.tell_connections();
@@ -119,7 +165,10 @@ impl Hq {
         while held.with(|target| is_saving(target, one.name())) && began.elapsed() < ANSWER {
             std::thread::sleep(LOOK);
         }
-        held.with(|target| refused_of(target, one.name()))
+        // What stood refused before is no word on this one, which may only wait.
+        let refused = before
+            .and_then(|before| held.with(|target| refused_since(target, one.name(), &before)));
+        refused
             .ok()
             .flatten()
             .map(|sentence| ConnectionRefusedVm::of(&sentence))
@@ -130,8 +179,8 @@ impl Hq {
     #[must_use]
     pub fn sync_connection(&self, domain: &str, name: &str) -> Option<String> {
         // Two presses are one run: the second sees what the first asked for.
-        static ASKING: Mutex<()> = Mutex::new(());
-        let _one = lock(&ASKING);
+        let one = asking(domain);
+        let _one = lock(&one);
         let no = |sentence: &str| Some(sentence.to_owned());
         let Some(held) = self.domains_held(Some(domain)).pop() else {
             return no("This drive is no longer on this device.");
@@ -192,6 +241,30 @@ impl Hq {
             .send_modify(|tick| *tick = tick.wrapping_add(1));
     }
 
+    /// Send the runs that were asked for while `database` was out of reach, now
+    /// that something of it was heard: also with no window that follows them.
+    pub(super) fn send_asked_runs(&self, database: &str) {
+        let Some(held) = self.domains_held(Some(database)).pop() else {
+            return;
+        };
+        if held.source.replica.state().link != LinkState::Connected {
+            return;
+        }
+        let Some(jobs) = self.jobs_of(&held) else {
+            return;
+        };
+        let waits = jobs
+            .submits(JOB_KIND)
+            .is_ok_and(|submits| submits.iter().any(|entry| entry.is_pending()));
+        if !waits {
+            return;
+        }
+        if let Err(error) = jobs.flush(now_ms()) {
+            tracing::info!(database, %error, "a run asked for here was not sent");
+        }
+        self.tell_connections();
+    }
+
     /// The jobs of a domain, with the queue every reader of them here has.
     fn jobs_of(&self, held: &Held) -> Option<Jobs> {
         let (_, state_dir) = self.files_state(&held.source.database)?;
@@ -203,6 +276,7 @@ impl Hq {
     fn runs_seen(&self, held: &Held, now: u64) -> Seen {
         let mut seen = Seen {
             runs: None,
+            since_ms: None,
             asks: Vec::new(),
         };
         let domain = &held.source.database;
@@ -212,12 +286,10 @@ impl Hq {
         let replica = &held.source.replica;
         let link = replica.state().link;
         let pages = Jobs::pages(domain, now);
-        if link != LinkState::Local {
-            for page in &pages {
-                if let Err(error) = replica.subscribe(Unit::of(PAGE_VARIABLE, page)) {
-                    tracing::info!(%domain, %error, "a domain's runs are not subscribed");
-                }
-            }
+        let granted = replica.granted("jobs", PAGE_VARIABLE).unwrap_or_default();
+        let missing = pages.iter().filter(|page| !granted.contains(page));
+        for page in missing.filter(|_| link != LinkState::Local) {
+            ask_for_page(replica, page);
         }
         let asked = |jobs: &Jobs| {
             jobs.submits(JOB_KIND).unwrap_or_else(|error| {
@@ -251,8 +323,9 @@ impl Hq {
             LinkState::Connected => pages.as_slice(),
             _ => &pages[..1],
         };
-        let granted = replica.granted("jobs", PAGE_VARIABLE).unwrap_or_default();
         if needed.iter().all(|page| granted.contains(page)) {
+            let all = pages.iter().all(|page| granted.contains(page));
+            seen.since_ms = pages_begin_ms(now).filter(|_| all);
             seen.runs = match jobs.jobs_of(JOB_KIND) {
                 Ok(rows) => Some(
                     rows.into_iter()

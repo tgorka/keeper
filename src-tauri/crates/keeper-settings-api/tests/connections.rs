@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use keeper_settings_api::connections::{
-    check, due, due_ms, is_name, keep_days, key_of, late_since_ms, name_of, parse, read_all,
-    untrusted, Document, Every, Runs, DOCUMENT, KEYS, NAME, PATTERNS,
+    check, due, due_ms, is_name, keep_days, key_of, late_since_ms, may_show, name_of, parse,
+    read_all, untrusted, Document, Every, Runs, DOCUMENT, KEYS, NAME, PATTERNS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -179,4 +179,28 @@ fn a_connection_s_key_is_its_name_in_a_folder() {
         assert_eq!(name_of(other), None, "{other}");
     }
     assert!(!is_name(name_of("connections/a/b.toml").expect("a name")));
+}
+
+/// What is shown of a document that is refused holds no secret, of a known shape
+/// or of none.
+#[test]
+fn a_refused_document_is_shown_only_without_a_secret() {
+    let token = format!("ghp_{}", "a".repeat(36));
+    for (text, shown) in [
+        (
+            "provider = \"notebook\"\nsecret = \"op://runners/ada\"\n",
+            true,
+        ),
+        ("provider = \"notebook\"\nkeep_days = 7\n", true),
+        ("secret = \"correct horse\"\n", false),
+        ("api_key = \"correct horse\"\n", false),
+        ("Password = 1234\n", false),
+        ("[more]\naccess_token = \"x\"\n", false),
+        ("[secrets]\none = \"x\"\n", false),
+        (token.as_str(), false),
+        ("not a document", true),
+        ("not a document, secret = x", false),
+    ] {
+        assert_eq!(may_show(text), shown, "{text}");
+    }
 }

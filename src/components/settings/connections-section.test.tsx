@@ -90,7 +90,7 @@ describe("connections in Settings (E11-REQ-24)", () => {
     const crew = drive("Crew").getByRole("listitem");
     expect(crew).toHaveTextContent("Google, ada: 2 sources into files/ada, every day, by runner-2");
     expect(crew).toHaveTextContent("Its secret is at op://connections/ada");
-    expect(crew).toHaveTextContent("runner-2 is away: late since");
+    expect(crew).toHaveTextContent("runner-2 has not started it");
   });
 
   it("adds one: the whole document goes, and the form closes", async () => {
@@ -162,6 +162,63 @@ describe("connections in Settings (E11-REQ-24)", () => {
         document: documentFixture(),
       }),
     );
+  });
+
+  it("keeps what was removed until it is back, and what was typed until it is taken", async () => {
+    show(mine());
+    fireEvent.click(drive().getByRole("button", { name: "Remove code" }));
+    expect(drive().getByRole("group", { name: "Remove code?" })).toHaveFocus();
+    fireEvent.click(drive().getByRole("button", { name: "Keep it" }));
+    await waitFor(() => expect(drive().getByRole("button", { name: "Remove code" })).toHaveFocus());
+    fireEvent.click(drive().getByRole("button", { name: "Remove code" }));
+    fireEvent.click(drive().getByRole("button", { name: "Remove it" }));
+    act(() => hear(connectionsFixture(mine([]))));
+    await drive().findByText("code was removed.");
+    ipc.connectionChange.mockResolvedValue({ key: null, sentence: "Not now." });
+    fireEvent.click(drive().getByRole("button", { name: "Put it back" }));
+    expect(await drive().findByText("Not now.")).toBeVisible();
+    expect(drive().getByRole("button", { name: "Put it back" })).toBeEnabled();
+
+    // The server says that they are no owner while they are at a new one.
+    fireEvent.click(drive().getByRole("button", { name: "Connect a source to Mine" }));
+    type("Account", "ada");
+    act(() => hear(connectionsFixture(mine([], { fixed: "Only an owner.", again: true }))));
+    expect(screen.getByLabelText("Account")).toHaveValue("ada");
+  });
+
+  it("does not say an older refusal of what was changed since", async () => {
+    show(mine());
+    ipc.connectionChange.mockResolvedValueOnce({ key: null, sentence: "Not saved." });
+    fireEvent.click(drive().getByRole("button", { name: "Remove code" }));
+    fireEvent.click(drive().getByRole("button", { name: "Remove it" }));
+    expect(await drive().findByText("Not saved.")).toBeVisible();
+    fireEvent.click(drive().getByRole("button", { name: "Change code" }));
+    fireEvent.click(drive().getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("form")).toBeNull());
+    expect(drive().queryByText("Not saved.")).toBeNull();
+  });
+
+  it("takes Escape for the form alone, before a dialog around it hears it", () => {
+    show(mine());
+    fireEvent.click(drive().getByRole("button", { name: "Change code" }));
+    // As Radix hears it: on the document, on its way down.
+    const claimed: boolean[] = [];
+    const dialog = (event: KeyboardEvent) => claimed.push(event.defaultPrevented);
+    document.addEventListener("keydown", dialog, true);
+    fireEvent.keyDown(screen.getByLabelText("Runner"), { key: "Escape" });
+    expect(screen.queryByRole("form")).toBeNull();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    document.removeEventListener("keydown", dialog, true);
+    expect(claimed).toEqual([true, false]);
+  });
+
+  it("leaves Escape to a list that is open over the form", async () => {
+    show(mine());
+    fireEvent.click(drive().getByRole("button", { name: "Change code" }));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "How often" }), { key: "ArrowDown" });
+    const option = await screen.findByRole("option", { name: "Every hour" });
+    fireEvent.keyDown(option, { key: "Escape" });
+    expect(screen.getByLabelText("Runner")).toBeInTheDocument();
   });
 
   it("says at its field what Rust refuses, and keeps what was typed", async () => {

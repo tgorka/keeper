@@ -43,11 +43,14 @@ const LOOK: Record<ConnectionState["kind"], { tone: PlaceTone; icon: PlaceRow["i
 
 const THINGS = { one: "more", many: "more" };
 
-/** What a run told of, the first of many, each leading to its file where that is here. */
+/**
+ * What a run told of, each leading to its file where that is here: every conflict, since each waits for
+ * the person, and the first of many others.
+ */
 function findRows(
   { domain }: DriveConnectionsVm,
   { name, document }: ConnectionVm,
-  of: "conflicts" | "skipped" | "offered",
+  of: "conflicts" | keyof typeof WORDS,
   finds: readonly ConnectionFindVm[],
   words: (find: ConnectionFindVm) => string,
   look: Pick<PlaceRow, "icon" | "tone">,
@@ -55,7 +58,8 @@ function findRows(
   const base = { ...look, inset: true, drive: { domain } };
   const id = `${of}:${domain}/${name}`;
   const target = document?.target ?? "";
-  const rows = finds.slice(0, CONFLICTS_LISTED).map((find): PlaceRow => {
+  const listed = of === "conflicts" ? finds : finds.slice(0, CONFLICTS_LISTED);
+  const rows = listed.map((find): PlaceRow => {
     const { path, entryId, file } = find;
     const below = folderOf(path);
     const folder = file?.folder ?? (below === "" ? target : `${target}/${below}`);
@@ -82,14 +86,13 @@ function findRows(
     };
   });
   const left = finds.length - rows.length;
-  if (left > 0) {
+  if (left > 0 && of !== "conflicts") {
     rows.push({ ...base, id: `${id}/more`, title: `${countLabel(left, THINGS)} ${WORDS[of]}` });
   }
   return rows;
 }
 
 const WORDS = {
-  conflicts: "changed on two sides",
   skipped: "not brought",
   offered: "gone at the source",
 };
