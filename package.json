@@ -90,6 +90,7 @@
   "dependencies": {
     "@a2ui/react": "0.17.1",
     "@a2ui/web_core": "0.18.0",
+    "@ag-ui/core": "^1.0.7",
     "@codemirror/autocomplete": "^6.18.4",
     "@codemirror/commands": "^6.8.1",
     "@codemirror/lang-markdown": "^6.3.2",
