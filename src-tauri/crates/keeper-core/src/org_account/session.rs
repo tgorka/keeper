@@ -594,7 +594,7 @@ fn open_lock(path: &Path) -> Option<File> {
                 .write(true)
                 .open(path)
         })
-        .inspect_err(|error| no_lock(error))
+        .inspect_err(no_lock)
         .ok()
 }
 
