@@ -111,6 +111,9 @@ export const RESTORED_UNDER_EDIT =
 /** Over unsaved text that came back to a file someone else changed meanwhile (INV-3). */
 export const CHANGED_MEANWHILE =
   "This file changed while you were away. Here is your unsaved text, not the file's: save again to replace the file, or reload to see the newer version.";
+/** Over unsaved text when the open file changed on disk or by an agent (story 1.5, C1-REQ-18). */
+export const CHANGED_ON_DISK =
+  "This file changed while you have unsaved edits. Your edits are still here.";
 
 /** The extension a locator's format or MIME type reads as, when the name has none. */
 const FORMAT_EXTENSIONS: Record<string, string> = {
@@ -695,6 +698,7 @@ export function LeafViewer({
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
+  const [diskConflict, setDiskConflict] = useState<{ text: string; open: boolean } | null>(null);
   const [passageSelection, setPassageSelection] = useState<PassageSelection | null>(null);
   const [comments, setComments] = useState<readonly PassageComment[]>([]);
   const [commentsOpen, setCommentsOpen] = useState(false);
@@ -711,12 +715,16 @@ export function LeafViewer({
   const embeddedRef = useRef<HTMLElement>(null);
   const discardBarRef = useRef<HTMLDivElement>(null);
   const savingRef = useRef(false);
+  const refreshingRef = useRef(false);
   const loadGenRef = useRef(0);
   const dirtyRef = useRef(false);
   const draftRef = useRef("");
+  const savedTextRef = useRef("");
   const baseTextRef = useRef("");
   const overChangedRef = useRef(false);
   const openedEntryRef = useRef<string | null>(null);
+  const shownRef = useRef<Shown>(shown);
+  shownRef.current = shown;
   const nameRef = useRef(node.title);
   const nodeRef = useRef(node);
   nodeRef.current = node;
@@ -740,6 +748,7 @@ export function LeafViewer({
     setDisplayNameOverride(null);
     setVersionsOpen(false);
     setBothOpen(false);
+    setDiskConflict(null);
     setPassageSelection(null);
     setComments([]);
     setCommentsOpen(false);
@@ -783,6 +792,7 @@ export function LeafViewer({
     setShown({ kind: "loading", phase: "resolving" });
     setSaveMessage(null);
     setSaveError(null);
+    setDiskConflict(null);
     setPendingNav(null);
     read(client, { server: domain.server, domain: domain.domain }, nodeRef.current, (phase) => {
       if (live) setShown({ kind: "loading", phase });
@@ -806,6 +816,7 @@ export function LeafViewer({
             baseTextRef.current = kept.baseText;
             overChangedRef.current = kept.baseText !== next.text;
             draftRef.current = kept.draft;
+            savedTextRef.current = next.text;
             setDraft(kept.draft);
             setSavedText(next.text);
             if (overChangedRef.current) setSaveError(CHANGED_MEANWHILE);
@@ -816,6 +827,7 @@ export function LeafViewer({
             baseTextRef.current = next.text;
             overChangedRef.current = false;
             draftRef.current = next.text;
+            savedTextRef.current = next.text;
             setDraft(next.text);
             setSavedText(next.text);
           }
@@ -834,6 +846,7 @@ export function LeafViewer({
           baseTextRef.current = "";
           overChangedRef.current = false;
           draftRef.current = "";
+          savedTextRef.current = "";
           setDraft("");
           setSavedText("");
         }
@@ -852,6 +865,91 @@ export function LeafViewer({
   useEffect(() => {
     if (!standalone) (embedded ? embeddedRef.current : containerRef.current)?.focus();
   }, [standalone, embedded]);
+
+  // Silent in-place refresh when the open file changes on disk or by an agent (story 1.5, C1-REQ-18).
+  const refreshInPlace = useCallback(async () => {
+    const current = shownRef.current;
+    if (current.kind !== "text" || savingRef.current || refreshingRef.current) return;
+    const gen = loadGenRef.current;
+    refreshingRef.current = true;
+    try {
+      let entryId = current.entryId;
+      try {
+        await filesReadonlyGet(domain.domain, entryId);
+      } catch (err: unknown) {
+        if (isCoreError(err) && err.code === "NOT_FOUND") {
+          const answer = await client.call("graph.view_node", {
+            target: { server: domain.server, domain: domain.domain },
+            node: nodeId(),
+          });
+          if (answer.locator?.entry_id) {
+            entryId = answer.locator.entry_id;
+            await filesReadonlyGet(domain.domain, entryId);
+          }
+        } else {
+          throw err;
+        }
+      }
+      const { text: nextText } = await filesReadonlyText(domain.domain, entryId);
+      if (loadGenRef.current !== gen) return;
+      if (nextText === savedTextRef.current) return;
+
+      if (entryId !== current.entryId) {
+        openedEntryRef.current = entryId;
+        setShown((prev) => (prev.kind === "text" ? { ...prev, entryId } : prev));
+      }
+
+      if (dirtyRef.current && draftRef.current !== nextText) {
+        overChangedRef.current = true;
+        savedTextRef.current = nextText;
+        setSavedText(nextText);
+        setSaveError(CHANGED_ON_DISK);
+        setDiskConflict((prev) => ({ text: nextText, open: prev?.open ?? false }));
+        return;
+      }
+
+      savedTextRef.current = nextText;
+      baseTextRef.current = nextText;
+      overChangedRef.current = false;
+      draftRef.current = nextText;
+      setDiskConflict(null);
+      setSaveError(null);
+      setSavedText(nextText);
+      setDraft(nextText);
+      setShown((prev) => (prev.kind === "text" ? { ...prev, text: nextText } : prev));
+    } catch (error: unknown) {
+      logLeafFailure(error);
+    } finally {
+      refreshingRef.current = false;
+    }
+  }, [client, domain.domain, domain.server, nodeId]);
+
+  useEffect(() => {
+    let live = true;
+    const watch = client.watch(
+      "graph.watch",
+      { target: { server: domain.server, domain: domain.domain } },
+      {
+        onEvent: (event) => {
+          if (!live) return;
+          if (
+            event.more ||
+            event.changed.length === 0 ||
+            event.changed.includes(nodeId()) ||
+            event.changed.includes(nodeRef.current.id)
+          ) {
+            void refreshInPlace();
+          }
+        },
+        onEnd: () => {},
+      },
+    );
+    watch.started.catch(logLeafFailure);
+    return () => {
+      live = false;
+      watch.stop();
+    };
+  }, [client, domain.server, domain.domain, nodeId, refreshInPlace]);
 
   const savable =
     shown.kind === "text" && shown.entry.writable && !isOversizeForEditing(shown.text);
@@ -945,7 +1043,9 @@ export function LeafViewer({
         setSaves((n) => n + 1);
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
         baseTextRef.current = nextText;
+        savedTextRef.current = nextText;
         overChangedRef.current = false;
+        setDiskConflict(null);
         setSavedText(nextText);
         if (!standalone) {
           if (draftRef.current === nextText) {
@@ -1101,6 +1201,12 @@ export function LeafViewer({
       event.preventDefault();
       event.stopPropagation();
       setBothOpen(false);
+      return;
+    }
+    if (diskConflict?.open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setDiskConflict((prev) => (prev === null ? null : { ...prev, open: false }));
       return;
     }
     if (commentsOpen) {
@@ -1427,6 +1533,18 @@ export function LeafViewer({
           inert={modalLocked}
         >
           <span>{saveError ?? saveMessage}</span>
+          {diskConflict !== null && (
+            <button
+              type="button"
+              className="journey-viewer-button ml-auto"
+              aria-expanded={diskConflict.open}
+              onClick={() =>
+                setDiskConflict((prev) => (prev === null ? null : { ...prev, open: !prev.open }))
+              }
+            >
+              {diskConflict.open ? "Back to the file" : "Show both texts"}
+            </button>
+          )}
         </div>
       )}
       {publication !== null && (
@@ -1509,9 +1627,91 @@ export function LeafViewer({
           />
         </div>
       )}
+      {diskConflict?.open && (
+        <section
+          aria-label="Two texts of one file"
+          data-testid="unsaved-both-texts"
+          className="flex min-h-0 flex-1 flex-col bg-background text-foreground"
+          inert={modalLocked}
+        >
+          <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2 text-xs">
+            <span className="font-medium">Compare your unsaved edits with the newer file</span>
+            <span className="ml-auto flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                className="journey-viewer-button"
+                onClick={() => {
+                  overChangedRef.current = false;
+                  setDiskConflict(null);
+                  setSaveError(null);
+                }}
+              >
+                Keep my edits
+              </button>
+              <button
+                type="button"
+                className="journey-viewer-button"
+                onClick={() => {
+                  const newer = diskConflict.text;
+                  if (!standalone && openedEntryRef.current !== null) {
+                    leafDraftsStore.getState().clearDraft(domain.domain, openedEntryRef.current);
+                  }
+                  savedTextRef.current = newer;
+                  baseTextRef.current = newer;
+                  overChangedRef.current = false;
+                  draftRef.current = newer;
+                  setDiskConflict(null);
+                  setSaveError(null);
+                  setSavedText(newer);
+                  setDraft(newer);
+                  setShown((prev) => (prev.kind === "text" ? { ...prev, text: newer } : prev));
+                }}
+              >
+                Use the newer file
+              </button>
+              <button
+                type="button"
+                className="journey-viewer-button"
+                onClick={() =>
+                  setDiskConflict((prev) => (prev === null ? null : { ...prev, open: false }))
+                }
+              >
+                Back to the file
+              </button>
+            </span>
+          </div>
+          <div className="grid min-h-0 flex-1 grid-cols-1 divide-y overflow-hidden md:grid-cols-2 md:divide-x md:divide-y-0">
+            <div className="flex min-h-0 flex-col overflow-hidden">
+              <div className="shrink-0 border-b bg-muted/40 px-3 py-1.5 font-medium text-xs">
+                Your unsaved text
+              </div>
+              <pre
+                data-testid="unsaved-both-yours"
+                className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-xs"
+              >
+                {draft}
+              </pre>
+            </div>
+            <div className="flex min-h-0 flex-col overflow-hidden">
+              <div className="shrink-0 border-b bg-muted/40 px-3 py-1.5 font-medium text-xs">
+                Newer file on disk
+              </div>
+              <pre
+                data-testid="unsaved-both-disk"
+                className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-3 font-mono text-xs"
+              >
+                {diskConflict.text}
+              </pre>
+            </div>
+          </div>
+        </section>
+      )}
       <div
         // The file keeps its text and its place while both texts stand there.
-        className={cn("min-h-0 flex-1 flex-col", bothShown === null ? "flex" : "hidden")}
+        className={cn(
+          "min-h-0 flex-1 flex-col",
+          bothShown === null && !diskConflict?.open ? "flex" : "hidden",
+        )}
         inert={modalLocked}
         onClickCapture={onLinkClick}
         onAuxClickCapture={onLinkClick}
@@ -1553,7 +1753,13 @@ export function LeafViewer({
                   draftRef.current = next;
                   setDraft(next);
                   setSaveMessage(null);
-                  setSaveError(overChangedRef.current ? CHANGED_MEANWHILE : null);
+                  setSaveError(
+                    diskConflict !== null
+                      ? CHANGED_ON_DISK
+                      : overChangedRef.current
+                        ? CHANGED_MEANWHILE
+                        : null,
+                  );
                   if (!standalone && shown.kind === "text") {
                     if (next !== savedText) {
                       leafDraftsStore.getState().setDraft({

@@ -170,10 +170,29 @@ pub async fn companion_open_pinned(
     }
 }
 
+/// Handle the outcome of a global shortcut or `keeper://companion/pinned` open:
+/// on refusal, reveal the main window first so the refusal sentence is seen even
+/// when keeper was hidden, then emit the sentence to the window.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn report_shortcut_outcome(
+    outcome: Result<bool, CoreError>,
+    show_main: impl FnOnce(),
+    emit_failure: impl FnOnce(String),
+) {
+    if let Err(error) = outcome {
+        tracing::warn!(
+            reason = %error.reason,
+            "pinned companion: shortcut/link could not open"
+        );
+        show_main();
+        emit_failure(error.message);
+    }
+}
+
 /// Open the pinned companion conversation from a global shortcut or
 /// `keeper://companion/pinned` deep link (no webview caller). On refusal,
-/// emits [`PINNED_OPEN_FAILED_EVENT`] so the main window tells the person why
-/// and what to do.
+/// shows the main window and emits [`PINNED_OPEN_FAILED_EVENT`] so the person
+/// sees why and what to do even while keeper is hidden.
 pub fn open_from_shortcut(app: AppHandle) {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -217,13 +236,13 @@ pub fn open_from_shortcut(app: AppHandle) {
                 .await
             }
             .await;
-            if let Err(error) = outcome {
-                tracing::warn!(
-                    reason = %error.reason,
-                    "pinned companion: shortcut/link could not open"
-                );
-                let _ = app.emit(PINNED_OPEN_FAILED_EVENT, error.message);
-            }
+            report_shortcut_outcome(
+                outcome,
+                || crate::tray::show_main_window(&app),
+                |message| {
+                    let _ = app.emit(PINNED_OPEN_FAILED_EVENT, message);
+                },
+            );
         });
     }
 }
@@ -476,5 +495,32 @@ mod tests {
         assert!(validate_pinned_hotkey("").is_err());
         assert!(validate_pinned_hotkey("BadKey+").is_err());
         assert!(validate_pinned_hotkey("Control+Alt+P").is_ok());
+    }
+
+    #[test]
+    fn refused_shortcut_shows_main_window_before_emitting_sentence() {
+        let steps = std::cell::RefCell::new(Vec::<String>::new());
+        report_shortcut_outcome(
+            Err(CoreError {
+                code: "NOT_FOUND".to_owned(),
+                reason: NOT_PINNED_REASON.to_owned(),
+                message: NOT_PINNED_MESSAGE.to_owned(),
+                retryable: false,
+            }),
+            || steps.borrow_mut().push("show".to_owned()),
+            |msg| steps.borrow_mut().push(format!("emit:{msg}")),
+        );
+        assert_eq!(
+            *steps.borrow(),
+            vec!["show".to_owned(), format!("emit:{NOT_PINNED_MESSAGE}")]
+        );
+
+        let ok_steps = std::cell::RefCell::new(Vec::<&'static str>::new());
+        report_shortcut_outcome(
+            Ok(true),
+            || ok_steps.borrow_mut().push("show"),
+            |_| ok_steps.borrow_mut().push("emit"),
+        );
+        assert!(ok_steps.borrow().is_empty());
     }
 }

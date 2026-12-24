@@ -214,6 +214,12 @@ export function AppShell() {
   const view = presentViews(shellRegistry, capabilityState, hidden).find(
     (entry) => entry.id === primaryView && entry.component !== null,
   );
+  // The River view and its file workspace have no PhoneShell surface, so narrowing a desktop
+  // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
+  // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
+  // still always use PhoneShell (AD-189).
+  const phoneLayout =
+    phone && (isReducedCapabilityPlatform(capabilityState) || view?.id !== "journey");
   // Whether ANY panel is holding something (Story 59.13).
   //
   // It decides whether the strip is mounted at all beside a view whose
@@ -357,14 +363,14 @@ export function AppShell() {
             area every phone header pads for, so the status bar covered it and
             its Verify could not be tapped (kalypso, 2026-10-18). The phone
             renders it inside the Inbox level, under its header. */}
-        {!phone && <VerifyBanner />}
+        {!phoneLayout && <VerifyBanner />}
         {/* A recording still running when Recording was hidden: its pane is
             gone, so its banner, with Stop, is here until it ends. */}
         {capabilityState.capabilities.recording && hidden.includes("recording") && (
           <HiddenRecordingBanner />
         )}
         <div className="flex min-h-0 min-w-0 flex-1">
-          {phone ? (
+          {phoneLayout ? (
             // The single-pane stack replaces the sidebar + panes row (Story
             // 13.1) — on a reduced-capability platform at every width, and
             // elsewhere below 768px (AD-189); the global overlays/dialogs/

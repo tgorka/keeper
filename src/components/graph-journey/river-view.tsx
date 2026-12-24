@@ -59,6 +59,7 @@ import {
 } from "lucide-react";
 import {
   type KeyboardEvent,
+  lazy,
   type MouseEvent,
   type ReactNode,
   type RefObject,
@@ -79,7 +80,6 @@ import {
   ShareSelection,
   type ViewPairing,
 } from "@/components/context-view/share-selection";
-import { FileWorkspace } from "@/components/workspace/file-workspace";
 import { type CoreClient, coreClient } from "@/lib/core";
 import type {
   DomainVm,
@@ -231,6 +231,8 @@ const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
 /** What takes focus on whatever stands in the river: the stone's name. */
 const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
+/** In-app file workspace + docked conversation slot, loaded only when a file opens (story 1.5). */
+const LazyOpenFileWorkspace = lazy(() => import("@/components/workspace/open-file-workspace"));
 /** How long a row that is come back to may take to be listed. */
 const REVEAL_MS = 1_200;
 
@@ -2763,10 +2765,20 @@ export default function RiverView({
         : holder !== null
           ? pathTo(frame, holder)
           : frame.path;
-    const returnTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const fromMap =
+      active !== null &&
+      mapRef.current?.contains(active) === true &&
+      active.closest('[role="menu"], .journey-menu') === null
+        ? active
+        : beforeMenu.current instanceof HTMLElement &&
+            beforeMenu.current.isConnected &&
+            mapRef.current?.contains(beforeMenu.current) === true
+          ? beforeMenu.current
+          : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ?? null);
     const opened = { node: { ...node, id: place.id }, place, path: resolvedPath };
     if (!detached) leafDraftsStore.getState().setOpenLeaf(opened);
-    setOpenLeaf({ ...opened, returnTo });
+    setOpenLeaf({ ...opened, returnTo: fromMap });
   };
 
   /**
@@ -4076,16 +4088,26 @@ export default function RiverView({
           />
         )}
         {refusal !== null && (
-          <div role="alert" className="journey-error" inert={modalOpen}>
+          <div
+            role="alert"
+            className="journey-error"
+            inert={modalOpen}
+            aria-hidden={modalOpen || undefined}
+          >
             <p>{refusal}</p>
             <button type="button" className="journey-error-retry" onClick={() => setRefusal(null)}>
               Dismiss
             </button>
           </div>
         )}
-        {/* While the mobile leaf dialog is open, the view behind it is inert (review H1-R). */}
+        {/* While the file workspace or a modal stands over the map, the map behind it is inert. */}
         {error !== null && (
-          <div role="alert" className="journey-error" inert={modalOpen}>
+          <div
+            role="alert"
+            className="journey-error"
+            inert={modalOpen}
+            aria-hidden={modalOpen || undefined}
+          >
             <p>{error}</p>
             <button type="button" className="journey-error-retry" onClick={retryRead}>
               Retry
@@ -4101,7 +4123,7 @@ export default function RiverView({
             onRefused={setRefusal}
           />
         )}
-        <div className="journey-body" inert={modalOpen}>
+        <div className="journey-body" inert={modalOpen} aria-hidden={modalOpen || undefined}>
           <div className="journey-map-shell">
             <nav
               ref={mapRef}
@@ -4499,68 +4521,91 @@ export default function RiverView({
           <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
         )}
         {openLeaf !== null && atlas !== null && shell !== undefined && (
-          <FileWorkspace label={openLeaf.node.title}>
-            <Suspense fallback={null}>
-              <shell.LeafViewer
-                domain={openLeaf.place.drive}
-                node={openLeaf.node}
-                path={openLeaf.path}
-                embedded
-                onOpenInWindow={
-                  fileWindowsOpen
-                    ? () => {
-                        const target = openLeaf.node;
-                        const returnTo = openLeaf.returnTo;
-                        if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                        setOpenLeaf(null);
-                        void openFileWindow(target, shell.openWindow);
-                        if (returnTo !== null) {
-                          requestAnimationFrame(() => returnTo.focus());
-                        }
-                      }
-                    : undefined
-                }
-                onMutated={(outcome) => {
-                  if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
-                  const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
-                  settleOutcome({ ...outcome, nodeId });
-                  refresh();
-                }}
-                onClose={() => {
-                  const target = openLeaf.returnTo;
-                  if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                  setOpenLeaf(null);
-                  if (target !== null) {
-                    requestAnimationFrame(() => target.focus());
-                  }
-                }}
-                onJump={(node, targetDepth) => {
-                  if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                  setOpenLeaf(null);
-                  walk.leave();
-                  walk.toMap(node.id);
-                  setSelection(null);
-                  river.travel(node.id, targetDepth);
-                }}
-                onKeeperLink={(link) => {
-                  if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                  setOpenLeaf(null);
-                  void coreClient()
-                    .call("link.resolve", { link })
-                    .then((resolved) => {
-                      const target =
-                        resolved.kind === "node" &&
-                        resolved.domain !== undefined &&
-                        resolved.node !== undefined
-                          ? { domain: resolved.domain, node: resolved.node }
-                          : journeyFocusOf(resolved);
-                      if (target !== null) goTo(target);
-                    })
-                    .catch(logRiverFailure);
-                }}
-              />
-            </Suspense>
-          </FileWorkspace>
+          <Suspense fallback={null}>
+            <LazyOpenFileWorkspace
+              label={openLeaf.node.title}
+              fileLink={openLeaf.node.link}
+              openCompanion={shell.commands?.openCompanion}
+              readPinnedCompanion={shell.commands?.pinnedCompanion}
+            >
+              {({ commentThreadId, onPutCommentsInChat }) => (
+                <Suspense fallback={null}>
+                  <shell.LeafViewer
+                    domain={openLeaf.place.drive}
+                    node={openLeaf.node}
+                    path={openLeaf.path}
+                    embedded
+                    commentThreadId={commentThreadId}
+                    onPutCommentsInChat={onPutCommentsInChat}
+                    onOpenInWindow={
+                      fileWindowsOpen
+                        ? () => {
+                            const target = openLeaf.node;
+                            const returnTo = openLeaf.returnTo;
+                            if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
+                            setOpenLeaf(null);
+                            void openFileWindow(target, shell.openWindow);
+                            requestAnimationFrame(() => {
+                              const dest = returnTo?.isConnected
+                                ? returnTo
+                                : (mapRef.current?.querySelector<HTMLElement>(
+                                    '[aria-current="true"]',
+                                  ) ??
+                                  mapRef.current?.querySelector<HTMLElement>(RIVER_HOME) ??
+                                  null);
+                              dest?.focus();
+                            });
+                          }
+                        : undefined
+                    }
+                    onMutated={(outcome) => {
+                      if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
+                      const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
+                      settleOutcome({ ...outcome, nodeId });
+                      refresh();
+                    }}
+                    onClose={() => {
+                      const target = openLeaf.returnTo;
+                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
+                      setOpenLeaf(null);
+                      requestAnimationFrame(() => {
+                        const dest = target?.isConnected
+                          ? target
+                          : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ??
+                            mapRef.current?.querySelector<HTMLElement>(RIVER_HOME) ??
+                            null);
+                        dest?.focus();
+                      });
+                    }}
+                    onJump={(node, targetDepth) => {
+                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
+                      setOpenLeaf(null);
+                      walk.leave();
+                      walk.toMap(node.id);
+                      setSelection(null);
+                      river.travel(node.id, targetDepth);
+                    }}
+                    onKeeperLink={(link) => {
+                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
+                      setOpenLeaf(null);
+                      void coreClient()
+                        .call("link.resolve", { link })
+                        .then((resolved) => {
+                          const target =
+                            resolved.kind === "node" &&
+                            resolved.domain !== undefined &&
+                            resolved.node !== undefined
+                              ? { domain: resolved.domain, node: resolved.node }
+                              : journeyFocusOf(resolved);
+                          if (target !== null) goTo(target);
+                        })
+                        .catch(logRiverFailure);
+                    }}
+                  />
+                </Suspense>
+              )}
+            </LazyOpenFileWorkspace>
+          </Suspense>
         )}
       </section>
     </DriveLookContext>

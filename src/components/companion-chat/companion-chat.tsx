@@ -55,6 +55,7 @@ import {
   INITIAL_CHAT_STATE,
   reduceAgUiEvents,
 } from "./agui-reducer";
+import { DEFAULT_CHAT_AUDIENCE } from "./audience";
 import {
   clearChatDraft,
   clearPendingSend,
@@ -71,8 +72,7 @@ import {
 } from "./draft-storage";
 import { Protocol2ToAgUiAdapter } from "./protocol-to-agui";
 
-export const DEFAULT_CHAT_AUDIENCE =
-  "Private on this device — only you and T3 Code read this conversation.";
+export { DEFAULT_CHAT_AUDIENCE };
 
 const RETRY_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000];
 const BOTTOM_THRESHOLD_PX = 24;

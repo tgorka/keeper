@@ -6,6 +6,9 @@
  */
 import { lazy } from "react";
 
+export { DEFAULT_CHAT_AUDIENCE } from "./audience";
+export type { CompanionChatHandle, DraftHandover } from "./companion-chat";
+
 export const LazyCompanionChat = lazy(() =>
   import("./companion-chat").then((mod) => ({ default: mod.CompanionChat })),
 );
