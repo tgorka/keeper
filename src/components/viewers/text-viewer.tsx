@@ -27,6 +27,7 @@
  * round trip — keystroke, `onChange`, parent state, prop back in — a no-op, and
  * an outside write (45.4's CSV cell edit, a reload) a single minimal dispatch.
  */
+import type { EditorView } from "@codemirror/view";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
 import { FormatToolbar } from "@/components/notes/format-toolbar";
@@ -91,6 +92,8 @@ export interface TextEditorSurfaceProps {
    * plain editor it had before this story.
    */
   writingTools?: boolean;
+  /** Optional selection listener for passage comments (story 1.4). */
+  onSelection?: (view: EditorView) => void;
 }
 
 /**
@@ -116,6 +119,7 @@ export function TextEditorSurface({
   vault,
   loadedFrom,
   writingTools = false,
+  onSelection,
 }: TextEditorSurfaceProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<TextEditorMount | null>(null);
@@ -134,11 +138,11 @@ export function TextEditorSurface({
   // Held in a ref rather than closed over at construction because the editor
   // outlives every render: a handler captured in the boot effect would report
   // edits to the first render's parent forever.
-  const latest = useRef({ content, onChange, onSave, readOnly: false });
+  const latest = useRef({ content, onChange, onSave, onSelection, readOnly: false });
 
   const oversize = isOversizeForEditing(content);
   const locked = readOnly || oversize;
-  latest.current = { content, onChange, onSave, readOnly: locked };
+  latest.current = { content, onChange, onSave, onSelection, readOnly: locked };
 
   // One value feeds both the extensions and the toolbar, so the control and the
   // commands behind it cannot come to disagree. `locked` is in it because a
@@ -199,6 +203,9 @@ export function TextEditorSurface({
             return;
           }
           void latest.current.onSave?.(latest.current.content);
+        },
+        onSelection: (view) => {
+          latest.current.onSelection?.(view);
         },
       });
       if (disposed) {
