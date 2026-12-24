@@ -14,5 +14,6 @@ mod phone;
 mod readers;
 mod review;
 mod sync_view;
+mod text;
 mod versions;
 mod writeback;
