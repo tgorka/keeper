@@ -286,6 +286,10 @@ fn check_token<'a>(field: &'static str, value: &'a str) -> Result<&'a str, Fault
     {
         return Err(invalid(field, "must be a non-empty identifier"));
     }
+    // `start` hands these to T3's command line, where a leading dash is an option.
+    if trimmed.starts_with('-') {
+        return Err(invalid(field, "must not begin with a dash"));
+    }
     Ok(trimmed)
 }
 

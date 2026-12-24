@@ -2023,6 +2023,20 @@ async fn workflows_redact_answer_once_cancel_start_and_linked_window() {
         }
     ));
 
+    // Neither a name nor a key can become an option of T3's command line.
+    for (workflow, key) in [("--base-dir=/elsewhere", "k-2"), ("inbox-triage", "--json")] {
+        let as_option = workflows::start(
+            &bench.companion,
+            WorkflowStartInput {
+                workflow: workflow.to_owned(),
+                idempotency_key: key.to_owned(),
+                input_json: "{}".to_owned(),
+            },
+        )
+        .await;
+        assert!(matches!(as_option, Err(Fault::Invalid { .. })));
+    }
+
     let started = workflows::start(
         &bench.companion,
         WorkflowStartInput {

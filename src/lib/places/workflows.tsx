@@ -6,6 +6,7 @@
  * visible) with domain `workflow.run` jobs (`jobsSignal`) and domain placement preflight
  * (`jobsPlacement`), publishing a single {@link PlaceVm}.
  */
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { coreClient, isCoreError } from "@/lib/core";
@@ -332,7 +333,9 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
             setMode((prev) => (prev.kind === "start" ? { ...prev, error: checked.error } : prev));
             return checked.error;
           }
-          const keySlot = `${target}:${workflow}`;
+          // A retry of the same input takes up the run it may have started; another input is
+          // another run.
+          const keySlot = `${target}:${workflow}:${checked.json}`;
           let idempotencyKey = startKeys.current.get(keySlot);
           if (!idempotencyKey) {
             idempotencyKey = makeId();
@@ -477,7 +480,7 @@ export function WorkflowsPlace({ schemas }: WorkflowsPlaceProps = {}) {
         }
         if (isSafeWebLink(href)) {
           try {
-            window.open(href, "_blank", "noopener,noreferrer");
+            await openUrl(href);
             return null;
           } catch (raw: unknown) {
             return errorSentence(raw, "Could not open this link.");

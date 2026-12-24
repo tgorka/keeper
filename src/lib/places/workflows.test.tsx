@@ -926,4 +926,50 @@ describe("WorkflowsPlace integration: idempotent answer retry, remote refusal, a
       },
     });
   });
+
+  it("takes the same local run up again only for the same input", async () => {
+    render(<WorkflowsPlace />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const keys: string[] = [];
+    callMock.mockImplementation(async (op: string, input: Record<string, unknown>) => {
+      if (op === "companion.workflow_start") {
+        keys.push(String(input.idempotencyKey));
+        throw { code: "UNAVAILABLE", reason: "x", message: "Lost.", retryable: true };
+      }
+      return await new Promise(() => {});
+    });
+    const face = () => place("workflows")?.face;
+    act(
+      () =>
+        void face()
+          ?.acts.find((a) => a.id === "start")
+          ?.run(),
+    );
+    act(() =>
+      face()
+        ?.choices?.find((c) => c.id === "workflow-start-target")
+        ?.choose("local"),
+    );
+    const send = async (text: string) => {
+      act(() =>
+        face()
+          ?.fields?.find((f) => f.id === "workflow-input-json")
+          ?.change(text),
+      );
+      await act(async () => {
+        await face()
+          ?.acts.find((a) => a.id === "submit-start")
+          ?.run();
+      });
+    };
+    await send('{"drive":"alpha"}');
+    await send('{"drive":"alpha"}');
+    await send('{"drive":"beta"}');
+    expect(keys).toHaveLength(3);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
 });
