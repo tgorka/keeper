@@ -55,8 +55,11 @@ const UPLOADS: usize = 4;
 /// How often a list is planned again when the drive moved under it and
 /// nothing of it went through.
 const STALLS: u32 = 4;
-/// How often a change whose answer did not come is sent again.
+/// How often in a row a change is sent again that did not reach the server.
 const RESENDS: u32 = 4;
+/// How often a change that did reach it is asked about, each time for the wait
+/// of a receipt: five minutes, in which a busy server ends any batch.
+const LOOKS: u32 = 24;
 /// The waits before a large file's placement is asked for again.
 const PLACEMENT_WAITS_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 /// What a refused grant is told as, whatever it was refused for.
@@ -582,19 +585,21 @@ impl Files {
         // The server reads every upload of a batch back before it answers,
         // which may take longer than one request waits: the same request is
         // asked about again, and is applied once.
-        let mut resends = 0;
+        let (mut unreached, mut unseen) = (0, 0);
         let receipt = loop {
-            let unheard = match self.deliver("files.change", &request_id, payload.clone())? {
+            match self.deliver("files.change", &request_id, payload.clone())? {
                 Delivered::Receipt(receipt) => break receipt,
-                Delivered::Unseen => FilesError::Unanswered(request_id.clone()),
-                Delivered::Unreached => FilesError::Offline(
-                    "the server is not reached; the same list continues".to_owned(),
-                ),
-            };
-            if resends == RESENDS {
-                return Err(unheard);
+                Delivered::Unseen if unseen == LOOKS => {
+                    return Err(FilesError::Unanswered(request_id));
+                }
+                Delivered::Unseen => (unreached, unseen) = (0, unseen + 1),
+                Delivered::Unreached if unreached == RESENDS => {
+                    return Err(FilesError::Offline(
+                        "the server is not reached; the same list continues".to_owned(),
+                    ));
+                }
+                Delivered::Unreached => unreached += 1,
             }
-            resends += 1;
             std::thread::sleep(self.receipt_wait / 4);
         };
         match receipt.outcome {
