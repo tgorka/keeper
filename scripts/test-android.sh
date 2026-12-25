@@ -32,32 +32,51 @@ if [ ${#CASES[@]} -eq 0 ]; then
 fi
 [ ${#CASES[@]} -gt 0 ] || { echo "no cases found" >&2; exit 1; }
 
-# How Android says keeper's process ended last, as `reason=… status=…`.
-ended() {
-  "$ADB" shell dumpsys activity exit-info dev.tgorka.keeper </dev/null | tr -d '\r' |
-    sed -n 's/.*\(reason=[0-9]* ([^)]*)\).*\(status=-*[0-9]*\).*/\1 \2/p' | head -n 1
+# keeper's process ends with its last window: rightly at once and by itself, never
+# with an ordinary exit's destructors under Android's running threads. That is a
+# race, so it runs four times.
+last_window() {
+  local round codes how
+  "$ADB" shell rm -f /sdcard/Android/data/dev.tgorka.keeper/files/device-test/switch </dev/null
+  "$ADB" logcat -b crash -c </dev/null
+  for round in 1 2 3 4; do
+    "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+    codes="$("$ADB" shell timeout 40 am instrument -w -r -e class "$CLASS#$1" "$RUNNER" </dev/null |
+      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' | tr '\n' ' ')"
+    sleep 1
+    how="$("$ADB" shell dumpsys activity exit-info dev.tgorka.keeper </dev/null | tr -d '\r' |
+      sed -n 's/.*process=dev\.tgorka\.keeper \(reason=[0-9]*\) .*\(status=-*[0-9]*\).*/\1 \2/p' | head -n 1)"
+    # 2 is "ended by a signal", 9 the signal: what `Process.killProcess` leaves.
+    if [ "$codes" != "1 " ] || [ "$how" != "reason=2 status=9" ]; then
+      echo "round $round: codes $codes, $how"
+      return 1
+    fi
+  done
+  if "$ADB" logcat -b crash -d </dev/null | grep -q "destroyed mutex"; then
+    echo "a system library ran on after its end"
+    return 1
+  fi
 }
 
 FAILED=0
 for name in "${CASES[@]}"; do
-  "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
   started=$SECONDS
+  if [ "$name" = closingTheLastWindowEndsTheProcess ]; then
+    if why="$(last_window "$name")"; then
+      echo "ok    $name ($((SECONDS - started)) s)"
+    else
+      FAILED=$((FAILED + 1))
+      echo "FAIL  $name ($((SECONDS - started)) s): $why"
+    fi
+    continue
+  fi
+  "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
   answer="$("$ADB" shell timeout 90 am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
   # closes keeper's window, and keeper's process ends with its last window, often
   # before the runner's closing words. A case that dies has no verdict, and fails.
   codes="$(sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' <<<"$answer" | tr '\n' ' ')"
-  if [ "$name" = closingTheLastWindowEndsTheProcess ]; then
-    # This one ends with the process: rightly by itself, never by a crash.
-    sleep 1
-    how="$(ended)"
-    if [ "$codes" = "1 " ] && [ "$how" = "reason=1 (EXIT_SELF) status=0" ]; then
-      echo "ok    $name ($((SECONDS - started)) s)"
-    else
-      FAILED=$((FAILED + 1))
-      echo "FAIL  $name: codes $codes, $how"
-    fi
-  elif [ "$codes" = "1 0 " ]; then
+  if [ "$codes" = "1 0 " ]; then
     echo "ok    $name ($((SECONDS - started)) s)"
   else
     FAILED=$((FAILED + 1))

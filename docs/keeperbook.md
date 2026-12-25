@@ -72,7 +72,14 @@ A merge can leave traces, and none may cost a stroke:
 - Two lines with one id: the higher `data-r` counts, then the later line. The next change of a stroke or picture removes the other; the other line of a text box
   becomes a hidden copy (`class="v"`), because its words count.
 - The words of a box are those of its line, joined with what only its copies hold, then with what its husks hold.
-- Loose characters around an element are ignored, and every element of a line is read. A line with no readable element is kept in the file and not drawn.
+- Every element of a line is read, whatever stands around it. What is left between the elements is one of three things:
+  - **A remnant**: attributes without their tag, in the form keeper writes them (`class`, `data-r`, `id`, `style` with places and sizes). One person changed
+    a text box while another removed it. It is nobody's work: it is not told, and the next act that changes an element of that band takes it away.
+    Attributes inside a tag that another program wrote over several lines are no remnant.
+  - **Words**: letters outside every tag, one is enough. Somebody typed them into a box that another person removed at that moment; the removal took the box as
+    the other saw it, not what was typed meanwhile. They have no place of their own any more, so they are not drawn, but they stay in the file, through
+    every change of the elements around them, their band is not closed, and the page says that some parts of it can't be shown.
+  - **A piece of an element**: the beginning of a tag with something in it, or a value such as `d`. It stays and is told like words.
 - An element outside any band belongs to the band before it, or to the first. Two bands with one id: the second counts as a band of its own.
 
 What a page shows follows from its text alone: people with the same text see the same page.
@@ -82,4 +89,11 @@ What a page shows follows from its text alone: people with the same text see the
 Never compare pages letter by letter. Two strokes look alike, so such a comparison tells "one removed, another written" as an edit of the first,
 and somebody who removes the first at the same moment takes letters out of the second.
 `pageSplices` (`page-diff.ts`) compares each line with itself only, and letters only inside a text box.
+
+- A closing line belongs to its band: who replaces or closes a band takes its end with it.
+- Of several boxes with one id a line is first itself, then the one with the same attributes, then the next in order.
+- Beyond any limit of the letter comparison, what both texts have in common is still kept. Replacing the whole words instead would bring back what
+  somebody else deleted.
+- Both sides may put in the same line; it can then stand in the file twice, and the reader counts it once.
+
 `src/lib/keeperbook/testdata/page-diff.vectors.json` holds the cases for every implementation.

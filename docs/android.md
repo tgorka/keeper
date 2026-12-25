@@ -17,7 +17,7 @@ Play Store or F-Droid build (DW-407).
   for it (below) and uploads the APK as an artifact. The macOS job and the iOS
   compile check must stay green on the same change.
 - **In an emulator** (2026-12-25, Android 17 with WebView 145, x86_64, 2560×1600 at 320 dpi):
-  keeper installs, starts and draws its first page, and the eleven
+  keeper installs, starts and draws its first page, and the
   [device tests](#device-tests) pass — both icons cold and warm, the pen's button, the wet
   stroke. Nobody was signed in, so nothing behind the first page has been seen there.
 - **On Linux:** the secret file's format (`keeper_core::secret_file`, the
@@ -463,6 +463,24 @@ It goes live once the server was reached.
 
 No device has run this yet.
 
+## How keeper ends
+
+keeper's process ends with its last window. First it stops every account's sync (at most three
+seconds) and settles the sign-in (at most five), as on every other system. Then it ends itself
+with the signal Android's own `Process.killProcess` sends (`android::end_process`), not with an
+ordinary `exit`: that runs the C++ destructors of every library in the process, Android's
+`libhwui.so` and `libjavacore.so` among them, while Android's UI thread still runs in them, and
+four of ten closings ended in "pthread_mutex_lock called on a destroyed mutex" (Android 17,
+2026-12-25). The `exit` is `tao`'s (`EventLoop::run`, `platform_impl/android/mod.rs`).
+
+**What is on disk then.** Everything keeper has answered for: rows committed to `keeper.db`,
+`archive.db`, the Matrix stores and the drives' replicas (SQLite's log is the system's once
+written, and the next start reads it), the secret file (replaced whole), and files in the drives'
+folders. A Keeperbook page saves when the window is hidden, which comes before it closes. An ordinary
+note saves 400 ms after the last key and not on hiding, so what was typed in that moment before the
+last window closes is lost, as it was with the ordinary `exit`: neither end saves what the page has
+not yet handed over.
+
 ## Limitations
 
 These are the lines keeper shows in-app under **Settings → About → "On this
@@ -470,7 +488,7 @@ tablet"** (on an Android phone the same lines say "phone"):
 
 - No agent runs on this tablet: your agents run on the agents server you run, and keeper here talks to them.
 - Each drive lives in a folder inside keeper's private files directory on this tablet (no backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing.
-- Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on this tablet — when this tablet and another device both change a file, the other version is kept as a conflict copy beside it.
+- Drives sync only while keeper is in front (when you open it, return to it, save a note or pull to refresh), never in the background. A Keeperbook page you have open is merged with what others write on it, as on a computer; of any other file nothing is merged — when this tablet and another device both change it, the other version is kept as a conflict copy beside it.
 - The sessions board is here: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac.
 - No screen recording and no transcription on this tablet.
 - keeper syncs and notifies about messages only while it is open. With a UnifiedPush distributor whose server is also a Matrix push gateway, your agents' approval requests and your own agent's answers reach this tablet while keeper runs in the background, read on this tablet (nothing else shows, and only ids pass through that server, never words); once Android has stopped keeper, a push only says that something arrived.

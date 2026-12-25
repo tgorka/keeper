@@ -1,5 +1,5 @@
 {
-  "about": "Texts are lists of lines to be joined. Offsets are UTF-16 code units of the text before. In a merge `mine` is late: its change from `base` is carried over the change from `base` to `theirs`; what both put in at one place stands mine first when `map(..., true)` of CodeMirror says so.",
+  "about": "Texts are lists of lines to be joined. Offsets are UTF-16 code units of the text before. In a merge `mine` is late: its change from `base` is carried over the change from `base` to `theirs`; what both put in at one place stands mine first when `map(..., true)` of CodeMirror says so. With `twins`, what both sides put in may be left standing twice, line for line: the reader counts it once; `merged` has it once. A case of `large` is a text of at least `bytes` letters made of `line`, `{i}` being the number of the line from 0; in the text after, every line with an even number is `changed`. Its splices must be exact, no more than `most`, and take no long time.",
   "diffs": [
     {
       "name": "nothing changed",
@@ -257,6 +257,49 @@
           "from": 99,
           "to": 99,
           "insert": "c"
+        }
+      ]
+    },
+    {
+      "name": "a band is replaced by another: its end goes with it",
+      "before": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandc00004\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandx00005\">\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 37,
+          "to": 74,
+          "insert": "<section id=\"bandx00005\">\n</section>\n"
+        }
+      ]
+    },
+    {
+      "name": "the first of two boxes with one id is removed: the second is not taken for it",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ONE</div>\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 26,
+          "to": 106,
+          "insert": ""
         }
       ]
     }
@@ -528,6 +571,437 @@
         "</section>\n",
         "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n"
       ]
+    },
+    {
+      "name": "two boxes with one id: I type in the second while they remove the first",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ONE</div>\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ONE</div>\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two!</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two!</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "two boxes with one id: I remove the first while they type in the second",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ONE</div>\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ONE</div>\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two!</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:80px;top:10px;width:420px\">two!</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I delete a letter while they write 128 letters before and 128 behind: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I delete a letter while they write 129 letters before and 129 behind: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I delete a letter while they write 200 letters before and 200 behind: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I delete a letter while they write 201 letters before and 201 behind: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I write 201 letters before and 201 behind while they delete a letter: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I delete a letter while they write 1100 letters before and 1100 behind: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I write 1100 letters before and 1100 behind while they delete a letter: it stays deleted",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I put another empty band in the place of one they close: it has an end of its own",
+      "base": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandc00004\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandx00005\">\n",
+        "</section>\n"
+      ],
+      "theirs": ["<section id=\"bandb00002\">\n", "</section>\n"],
+      "merged": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandx00005\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I close an empty band they put another in the place of: that one has an end of its own",
+      "base": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandc00004\">\n",
+        "</section>\n"
+      ],
+      "mine": ["<section id=\"bandb00002\">\n", "</section>\n"],
+      "theirs": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandx00005\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandx00005\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I put another empty band in the place of the first while they close the second",
+      "base": [
+        "<section id=\"bandb00002\">\n",
+        "</section>\n",
+        "<section id=\"bandc00004\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"bandx00005\">\n",
+        "</section>\n",
+        "<section id=\"bandc00004\">\n",
+        "</section>\n"
+      ],
+      "theirs": ["<section id=\"bandb00002\">\n", "</section>\n"],
+      "merged": ["<section id=\"bandx00005\">\n", "</section>\n"]
+    },
+    {
+      "name": "both change the order of two strokes and they write a third",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokec003\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokec003\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "twins": true
+    },
+    {
+      "name": "both change the order of two strokes and I write a third",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokec003\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokeb002\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokea001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokec003\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "twins": true
+    },
+    {
+      "name": "I type in a box while its band comes back on its other side: the letters stay in the box",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "the band of a box comes back on its other side while they type in it: the letters stay in the box",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    }
+  ],
+  "large": [
+    {
+      "name": "many short lines",
+      "line": "{i}\n",
+      "changed": "n{i}\n",
+      "bytes": 524288,
+      "most": 10000
+    },
+    {
+      "name": "one line over and over",
+      "line": "x\n",
+      "changed": "y\n",
+      "bytes": 524288,
+      "most": 10000
+    },
+    {
+      "name": "bands",
+      "line": "<section id=\"b{i}\">\n</section>\n",
+      "changed": "<section id=\"c{i}\">\n</section>\n",
+      "bytes": 524288,
+      "most": 10000
+    },
+    {
+      "name": "one band over and over",
+      "line": "<section id=\"b\">\n</section>\n",
+      "changed": "<section id=\"c\">\n</section>\n",
+      "bytes": 524288,
+      "most": 10000
+    },
+    {
+      "name": "one box over and over",
+      "line": "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">ab</div>\n",
+      "changed": "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">axb</div>\n",
+      "bytes": 524288,
+      "most": 10000
     }
   ]
 }

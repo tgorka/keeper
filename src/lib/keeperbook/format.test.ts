@@ -10,6 +10,7 @@ import {
   writeElement,
 } from "./format";
 import { createPageModel } from "./page-model";
+import { growsWithLength } from "./page-model-harness";
 import { TEMPLATE_IDS } from "./templates";
 import type { ImageElement, StrokeElement, TextElement } from "./types";
 
@@ -180,6 +181,31 @@ describe("reading what a merge left", () => {
     expect(parsePage(page(copy, now)).elements.get(text.id)).toMatchObject({ html: "one big two" });
   });
 
+  it.each([
+    [
+      "attributes that lost their tag",
+      ' class="t" data-r="3" style="left:80px;top:10px;width:420px"',
+      false,
+    ],
+    ["two sets of them", ' class="t green" style="left:8.5px" class="u"', false],
+    ["the signs of a torn tag", '">', false],
+    ["empty formatting", "<b></b><br>", false],
+    ["a typed word", "milk", true],
+    ["one typed letter", "x", true],
+    ["a typed number", "42", true],
+    ["a word between attributes", ' class="t" style="left:80px"milk class="u"', true],
+    ["a formatted word", "<b>milk</b>", true],
+    ["an attribute keeper does not write itself", ' title="call Ada"', true],
+    ["the beginning of a stroke", '<svg id="a1" class="s" style="left:1px', true],
+    ["a stroke without its beginning and its place", 'd="m0 0 5 5 9-3"/></svg>', true],
+  ])("%s: %s, told as unread: %s", (_, left, told) => {
+    for (const lines of [[`${left}\n`, line], [left + line]]) {
+      const doc = parsePage(page(...lines));
+      expect(doc.elements.get(stroke.id)).toMatchObject({ points: stroke.points });
+      expect([...doc.unread]).toEqual(told ? ["b1"] : []);
+    }
+  });
+
   it("draws nothing it cannot trust and counts what it cannot show", () => {
     const foreign = writeElement(image).replace("assets/4f1c0d2e.png", "https://example.org/x.png");
     expect(ids(page(foreign))).toEqual([]);
@@ -188,26 +214,21 @@ describe("reading what a merge left", () => {
     expect(unreadLines(newPageText({ title: "x" }))).toBe(0);
   });
 
-  it("needs no long time for a hostile file", () => {
-    const start = performance.now();
-    for (const part of [
-      'a" class="s ',
-      '<svg id="a" class="s"',
-      "<svg id=",
-      '<div id="a" class="t">',
-      '<section id="a">\n',
-      "<section ",
-      " a",
-      "a",
-      '<div id="a" class="t">x</div>\n',
-      '" class="t',
-      "</section>",
-    ]) {
-      for (const lead of ["", "<svg id=x", '<div id="a" class="t">']) {
-        parsePage(lead + part.repeat(100_000 / part.length));
-      }
-    }
-    expect(performance.now() - start).toBeLessThan(8000);
+  it.each([
+    'a" class="s ',
+    '<svg id="a" class="s"',
+    "<svg id=",
+    '<div id="a" class="t">',
+    '<section id="a">\n',
+    "<section ",
+    " a",
+    "a",
+    '<div id="a" class="t">x</div>\n',
+    '" class="t',
+    "</section>",
+  ])("takes no longer than its length for a hostile file of %j", (part) => {
+    for (const lead of ["", "<svg id=x", '<div id="a" class="t">'])
+      growsWithLength(parsePage, part, lead);
   });
 
   it("never fails, whatever is cut out of a page", () => {

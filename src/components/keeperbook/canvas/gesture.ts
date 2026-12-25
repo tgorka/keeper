@@ -90,6 +90,8 @@ export class Frame {
 export abstract class Gesture {
   /** What it did stays when something overtakes it: ink, and what was rubbed out (INV-1). */
   readonly lasting: boolean = false;
+  /** It lays ink on the paper: the bars go out of its way. */
+  readonly writes: boolean = false;
   /** It moves the view by its own hand; every other gesture leaves the view alone. */
   readonly movesView: boolean = false;
   private over = false;
@@ -102,8 +104,11 @@ export abstract class Gesture {
 
   abstract get kind(): SurfaceGesture;
 
-  /** It is the stage's now and may show itself. */
+  /** It is the stage's now and may show itself. Like everything here but its result it tells nobody outside. */
   open(): void {}
+
+  /** The native layer, which may have drawn for it, draws no more. */
+  nativeGone(): void {}
 
   /** All readings since the last call, none left out, and where the browser expects the pointer next. */
   move(readings: readonly Reading[], predicted: readonly Reading[] = []): void {

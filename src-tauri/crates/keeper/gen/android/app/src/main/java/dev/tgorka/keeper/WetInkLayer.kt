@@ -425,10 +425,18 @@ class WetInkLayer(
 
   /** Nothing wet is left: the app left the front, the window changed, the page closed. */
   fun clear() {
+    val cut = current != null
     current = null
     if (strokes.isNotEmpty()) {
       strokes.clear()
       render(null)
+    }
+    // The pen may still be down, and no more of its stroke is drawn here. The
+    // page hears that the layer went, draws the rest itself, and hears that it
+    // is back for the next one.
+    if (cut && up) {
+      up = false
+      up = true
     }
   }
 

@@ -44,6 +44,7 @@ import { ContentsPanel } from "./contents-panel";
 import { FloatingBar } from "./floating-bar";
 import { PageHistory } from "./history";
 import { Icon } from "./icons";
+import { LeaveDialog } from "./leave-dialog";
 import { LinksPanel, openAddress } from "./links-panel";
 import { PageLookProvider, pageColor, usePaperTheme } from "./look";
 import { MorePanel } from "./more-panel";
@@ -89,7 +90,8 @@ import { type EditedBox, TextEditor } from "./text-editor";
 import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useFold } from "./use-fold";
 import { useHoles } from "./use-holes";
-import { PressingProvider, usePress, useSteady } from "./use-press";
+import { useLeaving } from "./use-leaving";
+import { PressingProvider, usePress } from "./use-press";
 import { usePageDoc, useSessionState } from "./use-session";
 import { linksIn } from "./words";
 import { ZoomStrip, zoomBy } from "./zoom-strip";
@@ -196,7 +198,9 @@ function OpenPage(props: KeeperbookPageProps) {
   const held = useStore(tools);
   const { tool, preferences, fingerDraws } = held;
   const toolState = useMemo(() => toolStateOf(held), [held]);
-  const { writable } = state;
+  /** A copy is being made: what was written meanwhile would be in neither page for sure. */
+  const [copying, setCopying] = useState(false);
+  const writable = state.writable && !copying;
 
   const [root, setRoot] = useState<HTMLElement | null>(null);
   const surface = useRef<SurfaceHandle>(null);
@@ -215,7 +219,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const room = headerRoom(width);
   const railSide = preferences.leftHanded ? "right" : "left";
   const otherSide = preferences.leftHanded ? "left" : "right";
-  const { pressing, onDown } = usePress();
+  const { pressed, onDown } = usePress();
   const fold = useFold(preferences.hideWhileWriting && board === null);
 
   const say = useCallback((words: string) => {
@@ -246,6 +250,9 @@ function OpenPage(props: KeeperbookPageProps) {
   useEffect(() => steps.follow(), [steps]);
 
   const commitText = useRef<(() => void) | null>(null);
+  const { asked, stay, busyWith, leave } = useLeaving(session, () => commitText.current?.());
+  /** Counts what the person did by hand; what ends later may ask whether they have gone on. */
+  const doings = useRef(0);
   const undo = useCallback(
     (back: boolean) => {
       commitText.current?.();
@@ -346,6 +353,15 @@ function OpenPage(props: KeeperbookPageProps) {
         y: (area?.y ?? 0) + (area?.height ?? 0) / 2,
       };
       const middle = surface.current?.toPage(from.x, from.y) ?? { x: PAGE_WIDTH / 2, y: 300 };
+      // The place is remembered by its row: others may make room above it before the picture is there.
+      const row = placeAt(model.doc, middle.y);
+      const boxNow = (size: { readonly width: number; readonly height: number }) => {
+        const { doc: page } = model;
+        const known = page.bands.some((band) => band.id === row.band);
+        const y = known ? topOf(page, row) : middle.y;
+        return pictureBox(size, { x: middle.x, y }, page.meta.width);
+      };
+      const before = doings.current;
       if (!isPicture(file)) {
         tell("Couldn’t open this picture.");
         return;
@@ -363,12 +379,12 @@ function OpenPage(props: KeeperbookPageProps) {
         return;
       }
       openedUrls.current.push(picture.url);
-      const box = pictureBox(picture, middle, model.doc.meta.width);
       const key = newElementId();
-      setPending((all) => [...all, { key, box }]);
+      setPending((all) => [...all, { key, box: boxNow(picture) }]);
       try {
         const src = await session.addImage(file, file.name);
         if (!here.current) return;
+        const box = boxNow(picture);
         const element: ImageElement = {
           type: "image",
           id: newElementId(),
@@ -381,9 +397,20 @@ function OpenPage(props: KeeperbookPageProps) {
           alt: "",
         };
         setOpened((all) => new Map(all).set(src, picture.url));
-        model.apply([{ kind: "add", elements: [element] }, ...growthFor(model.doc, box.y + box.h)]);
-        tools.getState().choose("lasso");
+        const added = session.state.writable
+          ? model.apply([
+              { kind: "add", elements: [element] },
+              ...growthFor(model.doc, box.y + box.h),
+            ])
+          : [];
+        if (added.length === 0) {
+          tell("Couldn’t add this picture.");
+          return;
+        }
         touch(element.id);
+        // Somebody who went on writing keeps the pen; the picture waits to be chosen.
+        if (doings.current !== before || commitText.current !== null) return;
+        tools.getState().choose("lasso");
         surface.current?.select([element.id]);
       } catch (error) {
         logFailure("keeperbook.picture.add")(error);
@@ -407,11 +434,11 @@ function OpenPage(props: KeeperbookPageProps) {
       if (isTyping(target) && event.clipboardData?.getData("text/plain")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      void addPicture(file, null);
+      void busyWith(addPicture(file, null));
     };
     window.addEventListener("paste", onPaste, true);
     return () => window.removeEventListener("paste", onPaste, true);
-  }, [root, addPicture]);
+  }, [root, addPicture, busyWith]);
 
   // --- menus and tools -------------------------------------------------------------------------------------------
 
@@ -424,6 +451,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   const chooseTool = useCallback(
     (next: ToolId, button: HTMLElement | null) => {
+      doings.current += 1;
       if (next === "picture") {
         closeMenu();
         filePicker.current?.click();
@@ -446,6 +474,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   const choosePen = useCallback(
     (slot: number) => {
+      doings.current += 1;
       commitText.current?.();
       closeMenu();
       surface.current?.select([]);
@@ -500,16 +529,13 @@ function OpenPage(props: KeeperbookPageProps) {
     },
     [root],
   );
-  /** The pointer that came down on the paper last, and whether it does something there but move the page. */
-  const nib = useRef<{ readonly id: number; y: number } | null>(null);
-  const drawing = useRef(false);
-
   const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
-      drawing.current = gesture !== null && gesture !== "pan" && gesture !== "zoom";
-      if (drawing.current && nib.current !== null) clearNotice(nib.current.y);
-      if (gesture !== null) closeMenu();
+      if (gesture !== null) {
+        doings.current += 1;
+        closeMenu();
+      }
       // The tools fold when something was done, not under it.
       const last = lastGesture.current;
       if (gesture === null && last !== null && last !== "pan" && last !== "zoom") {
@@ -517,13 +543,16 @@ function OpenPage(props: KeeperbookPageProps) {
       }
       lastGesture.current = gesture;
     },
-    [closeMenu, clearNotice],
+    [closeMenu],
   );
-  // A box that was opened by a tap is where words are about to stand.
-  const tapped = edited !== null && (edited.isNew || edited.at !== null) ? edited.key : null;
-  useEffect(() => {
-    if (tapped !== null && nib.current !== null) clearNotice(nib.current.y);
-  }, [tapped, clearNotice]);
+  // The surface tells where a new box is put; a box that is there already is opened here.
+  const openTapped = useCallback(
+    (id: string, at: { readonly x: number; readonly y: number }) => {
+      clearNotice(at.y);
+      openBox(id, at);
+    },
+    [clearNotice, openBox],
+  );
 
   const changeRows = useCallback(
     (rows: number) => {
@@ -596,18 +625,32 @@ function OpenPage(props: KeeperbookPageProps) {
       tell("That did not work. Your page is still open here.");
     }
   };
+  const goOn = (title: (page: string) => string | null) =>
+    leave(async () => {
+      // Read now: the page may have another name or paper than when this was asked for.
+      const { meta } = model.doc;
+      await onNewPage({ template: meta.template, title: title(meta.title) });
+    });
+  const copy = async () => {
+    commitText.current?.();
+    setCopying(true);
+    try {
+      await props.onSaveCopy?.();
+    } finally {
+      if (here.current) setCopying(false);
+    }
+  };
   /** `shown`: the notice the button stood in, which may not be the newest any more. */
   const act = (action: NoticeAction, shown: Notice["kind"]) => {
     if (action === "keep" || action === "close") {
       setDismissed(shown);
       return;
     }
-    const { template, title } = model.doc.meta;
     setBusy((all) => new Set(all).add(action));
     void attempt(() => {
-      if (action === "copy") return props.onSaveCopy?.();
+      if (action === "copy") return copy();
       if (action === "retry") return session.retry();
-      return onNewPage({ template, title: continuedTitle(title) });
+      return goOn(continuedTitle);
     }).then(() =>
       setBusy((all) => {
         const next = new Set(all);
@@ -621,10 +664,13 @@ function OpenPage(props: KeeperbookPageProps) {
   const stays = useRef<Notice["kind"] | null>(null);
   if (!fold.writing) stays.current = notice?.kind ?? null;
   // A fault in sight stays in sight; everything else waits until the pen is up.
-  const shownNotice = useSteady(
-    !fold.writing || (notice?.tone === "fault" && stays.current === notice.kind) ? notice : null,
-    pressing,
-  );
+  const shownNotice =
+    !fold.writing || (notice?.tone === "fault" && stays.current === notice.kind) ? notice : null;
+  // A notice whose button is held down keeps that button and what it means; what the strip says is the newest.
+  const buttonsOf = useRef<Notice | null>(null);
+  const heldStrip = pressed !== null && strip.current?.contains(pressed) === true;
+  if (!heldStrip) buttonsOf.current = shownNotice;
+  const buttons = buttonsOf.current;
 
   // --- keys ------------------------------------------------------------------------------------------------------
 
@@ -637,12 +683,23 @@ function OpenPage(props: KeeperbookPageProps) {
     else return false;
     return true;
   }, [menu, selection, board, closeMenu, leaveBoard]);
-  useImperativeHandle(ref, () => ({ back }), [back]);
 
   const close = useCallback(() => {
-    commitText.current?.();
-    onClose?.();
-  }, [onClose]);
+    if (onClose !== undefined) void leave(onClose);
+  }, [onClose, leave]);
+  useImperativeHandle(
+    ref,
+    () => ({
+      back: () => {
+        if (back()) return true;
+        if (onClose === undefined) return false;
+        // The page goes by itself, once it knows that everything is kept.
+        close();
+        return true;
+      },
+    }),
+    [back, close, onClose],
+  );
 
   const button = useCallback(
     (id: ToolId) => root?.querySelector<HTMLElement>(`[data-tool="${id}"]`) ?? null,
@@ -723,6 +780,21 @@ function OpenPage(props: KeeperbookPageProps) {
     if (root !== null && !root.contains(document.activeElement)) focusPage();
   }, [root]);
 
+  /** The name this page gave its file last, for as long as the page itself is not called so. */
+  const fileName = useRef<string | null>(null);
+  /** The file first, then the page's own title, if nobody has given it another one meanwhile. */
+  const rename = async (title: string, over: string): Promise<string | null> => {
+    if (fileName.current !== title) {
+      await props.onRename?.(title);
+      fileName.current = title;
+    }
+    const now = model.doc.meta.title;
+    if (now !== title && now !== over) return now;
+    if (now !== title) model.apply({ kind: "meta", meta: { title } });
+    fileName.current = null;
+    return null;
+  };
+
   // --- the list of the page --------------------------------------------------------------------------------------
 
   const [linksOf, setLinksOf] = useState<string | null>(null);
@@ -759,8 +831,6 @@ function OpenPage(props: KeeperbookPageProps) {
   const single = selection.length === 1 ? doc.elements.get(selection[0]) : undefined;
   const hidden = fold.folded;
   const boardOn = board !== null;
-  // What others change does not move a button away from under a press.
-  const steady = useSteady({ doc, save, people, known }, pressing);
   // A menu whose button went away hangs from More.
   useLayoutEffect(() => {
     if (menu === null || menuAnchor.current?.isConnected) return;
@@ -780,7 +850,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   return (
     <PageLookProvider value={look}>
-      <PressingProvider value={pressing}>
+      <PressingProvider value={pressed !== null}>
         {/* biome-ignore lint/a11y/noStaticElementInteractions: drops anywhere on the page end here */}
         <div
           ref={setRoot}
@@ -798,20 +868,11 @@ function OpenPage(props: KeeperbookPageProps) {
             onDown(event.target);
             const { target } = event;
             if (!(target instanceof Element)) return;
-            const paper = target.closest('[aria-label="Writing area"]') !== null;
-            if (paper && target.closest('button, [role="textbox"]') === null) {
-              nib.current = { id: event.pointerId, y: event.clientY };
-            }
             if (!editing || !root?.contains(target)) return;
             const own = target.closest(
               '[data-text-bar], [data-keeperbook-stays], [role="textbox"]',
             );
             if (own === null) commitText.current?.();
-          }}
-          onPointerMoveCapture={(event) => {
-            if (nib.current?.id !== event.pointerId) return;
-            nib.current.y = event.clientY;
-            if (drawing.current) clearNotice(event.clientY);
           }}
           onPointerMove={(event) => {
             if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
@@ -832,22 +893,23 @@ function OpenPage(props: KeeperbookPageProps) {
             if (file === undefined && isTyping(event.target)) return;
             event.preventDefault();
             event.stopPropagation();
-            if (file !== undefined) void addPicture(file, { x: event.clientX, y: event.clientY });
+            if (file !== undefined)
+              void busyWith(addPicture(file, { x: event.clientX, y: event.clientY }));
           }}
         >
           {!boardOn && (
             <PageHeader
               room={room}
               hidden={hidden}
-              title={steady.doc.meta.title}
+              title={doc.meta.title}
               notebookName={notebookName}
-              paper={TEMPLATES[steady.doc.meta.template].name}
+              paper={TEMPLATES[doc.meta.template].name}
               dark={look.dark}
               writable={writable}
               canUndo={writable && model.canUndo}
               canRedo={writable && model.canRedo}
-              save={steady.save}
-              people={steady.people}
+              save={save}
+              people={people}
               menu={menu}
               onShelf={onClose === undefined ? undefined : close}
               onMenu={openMenu}
@@ -892,6 +954,7 @@ function OpenPage(props: KeeperbookPageProps) {
                 onSelectionBounds={setSelectionBox}
                 onSelectionLost={() => tell("This selection changed. Select it again.")}
                 onSay={tell}
+                onNib={({ y }) => clearNotice(y)}
                 onGesture={onGesture}
                 onRoom={(rows) => say(rowsWords(rows))}
                 onView={setView}
@@ -963,7 +1026,7 @@ function OpenPage(props: KeeperbookPageProps) {
                       element={element}
                       top={topOf(doc, element)}
                       opens={tool === "text" && writable}
-                      onOpen={openBox}
+                      onOpen={openTapped}
                       onHeight={onHeight}
                     />
                   ),
@@ -1033,16 +1096,18 @@ function OpenPage(props: KeeperbookPageProps) {
             </FloatingBar>
           )}
 
-          {shownNotice !== null && (
+          {buttons !== null && (
             <NoticeStrip
               ref={strip}
-              notice={shownNotice}
+              tone={shownNotice?.tone ?? null}
+              words={shownNotice?.words ?? save.words}
+              actions={buttons.actions}
               writing={fold.writing}
               atTop={noticeAtTop}
               board={boardOn}
               railSide={railSide}
               busy={busy}
-              onAction={(action) => act(action, shownNotice.kind)}
+              onAction={(action) => act(action, buttons.kind)}
             />
           )}
 
@@ -1072,9 +1137,20 @@ function OpenPage(props: KeeperbookPageProps) {
             onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = "";
-              if (file !== undefined) void addPicture(file, null);
+              if (file !== undefined) void busyWith(addPicture(file, null));
             }}
           />
+
+          {asked !== null && (
+            <LeaveDialog
+              why={asked.why}
+              onStay={stay}
+              onLeave={() => {
+                stay();
+                void attempt(asked.go);
+              }}
+            />
+          )}
 
           {menu !== null && (
             <ChromePopover
@@ -1104,19 +1180,18 @@ function OpenPage(props: KeeperbookPageProps) {
               )}
               {menu === "room" && <RoomPanel onRows={changeRows} />}
               {menu === "paper" && <PaperPanel template={doc.meta.template} onChoose={setPaper} />}
-              {menu === "people" && (
-                <PeoplePanel people={steady.people} known={steady.known} onGoTo={goTo} />
-              )}
+              {menu === "people" && <PeoplePanel people={people} known={known} onGoTo={goTo} />}
               {menu === "rename" && (
                 <RenamePanel
                   title={doc.meta.title}
                   present={() => model.doc.meta.title}
                   onDone={closeMenu}
-                  onRename={async (title) => {
-                    await props.onRename?.(title);
-                    if (model.doc.meta.title !== title) {
-                      model.apply({ kind: "meta", meta: { title } });
-                    }
+                  onRename={(title, over) => busyWith(rename(title, over))}
+                  onKeep={(theirs) => {
+                    if (fileName.current === null || fileName.current === theirs) return;
+                    fileName.current = null;
+                    const back = Promise.resolve(props.onRename?.(theirs));
+                    void busyWith(back).catch(logFailure("keeperbook.rename.back"));
                   }}
                 />
               )}
@@ -1133,7 +1208,7 @@ function OpenPage(props: KeeperbookPageProps) {
                   onContents={() => openMenu("contents", null)}
                   onNewPage={() => {
                     closeMenu();
-                    void attempt(() => onNewPage({ template: doc.meta.template, title: null }));
+                    void attempt(() => goOn(() => null));
                   }}
                   onRedo={() => {
                     closeMenu();
@@ -1159,15 +1234,18 @@ function OpenPage(props: KeeperbookPageProps) {
                   addresses={addresses}
                   onOpen={(address) => {
                     closeMenu();
-                    void openAddress(address).then((refusal) => {
+                    const open = async () => {
+                      const refusal = await openAddress(address);
                       if (refusal !== null && here.current) tell(refusal);
-                    });
+                    };
+                    // A keeper address leads to another view, and away from this page.
+                    void (/^keeper:/i.test(address) ? leave(open) : open());
                   }}
                 />
               )}
               {menu === "contents" && (
                 <ContentsPanel
-                  doc={steady.doc}
+                  doc={doc}
                   model={model}
                   onLost={() => {
                     surface.current?.select([]);

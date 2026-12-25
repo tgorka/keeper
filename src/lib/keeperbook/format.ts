@@ -91,8 +91,10 @@ export interface Line {
   /** With its line break, when it has one. */
   readonly text: string;
   readonly tokens: readonly LineToken[];
-  /** Something stands here that is neither read nor blank. */
+  /** Something stands here that is not shown and may be somebody's work: words, or a piece of an element. */
   readonly unread: boolean;
+  /** Attributes without their tag: what is left when one person changes a text box and another removes it. */
+  readonly remnants: readonly Range[];
 }
 
 /** What an element's line says beyond the model: a foreign ink name, `data-text` and the like (KB/AD-12). */
@@ -160,7 +162,7 @@ function withBeginning(text: string, at: number, beginning: string): number {
 }
 
 export function readLine(text: string): Line {
-  if (text === "</section>\n") return { text, tokens: CLOSE, unread: false };
+  if (text === "</section>\n") return { text, tokens: CLOSE, unread: false, remnants: [] };
   if (text.startsWith("<svg")) {
     const m = STROKE_LINE.exec(text);
     if (m !== null) {
@@ -177,7 +179,7 @@ export function readLine(text: string): Line {
         0,
         lineEnd(text),
       );
-      if (token !== null) return { text, tokens: [token], unread: false };
+      if (token !== null) return { text, tokens: [token], unread: false, remnants: [] };
     }
   }
   const band = OPEN_LINE.exec(text);
@@ -186,6 +188,7 @@ export function readLine(text: string): Line {
       text,
       tokens: [{ t: "open", from: 0, to: lineEnd(text), value: band[1] }],
       unread: false,
+      remnants: [],
     };
   }
   return readMixedLine(text);
@@ -198,12 +201,13 @@ function lineEnd(text: string): number {
 
 /** The slow way: finds every whole element and what is left of torn ones, wherever they stand. */
 function readMixedLine(text: string): Line {
-  if (/^\s*$/.test(text)) return { text, tokens: [], unread: false };
+  if (/^\s*$/.test(text)) return { text, tokens: [], unread: false, remnants: [] };
   if (/^\s*<(?:style|!doctype|html|\/html|head|\/head|meta|\/?body)\b/i.test(text)) {
-    return { text, tokens: [], unread: false };
+    return { text, tokens: [], unread: false, remnants: [] };
   }
   const end = lineEnd(text);
   const tokens: LineToken[] = [];
+  const remnants: Range[] = [];
   let read = 0;
   let unread = false;
   START.lastIndex = 0;
@@ -212,19 +216,64 @@ function readMixedLine(text: string): Line {
     const token = readToken(text, start, end);
     if (token !== null) {
       const from = Math.max(read, token.from);
-      if (hasWorth(text.slice(read, from))) unread = true;
+      if (looseIn(text, read, from, remnants)) unread = true;
       tokens.push(token);
       read = token.to;
     }
     START.lastIndex = Math.max(read, behind);
   }
-  if (hasWorth(text.slice(read))) unread = true;
-  return { text, tokens, unread };
+  if (looseIn(text, read, text.length, remnants)) unread = true;
+  return { text, tokens, unread, remnants };
 }
 
-/** Letters a merge left loose are worth nothing; a filled attribute or a long text may be somebody's work. */
-function hasWorth(rest: string): boolean {
-  return /="[^"]{4}/.test(rest) || rest.trim().length > 40;
+/** A tag or the beginning of one, or a comment. */
+const TAG_PIECE = /<!--[\s\S]*?(?:-->|$)|<\/?([a-zA-Z][a-zA-Z0-9]*)[^<>]*>?/g;
+/** Only what keeper itself writes behind the id of a box, and in the form it writes it. */
+const REMNANT =
+  /\s*(?:class="[a-z0-9 -]*"|data-r="\d*"|id="[\w.-]*"|style="(?:(?:left|top|width|height):-?[\d.]*px;?)*")/g;
+const WORD_TAG = /^(?:b|i|u|s|mark|code|a|br|ul|ol|li)$/i;
+
+/**
+ * What stands between the elements of a line. Attributes that lost their tag are nobody's work. Letters are: somebody typed
+ * them into a box that another person removed at that moment. A piece of a tag counts when there is something in it.
+ */
+function looseIn(text: string, from: number, to: number, remnants: Range[]): boolean {
+  const rest = text.slice(from, to);
+  if (rest.trim() === "") return false;
+  let unread = false;
+  let words = "";
+  let at = 0;
+  const between = (end: number) => {
+    const piece = rest.slice(at, end);
+    for (const m of piece.matchAll(REMNANT)) {
+      remnants.push([from + at + m.index, from + at + m.index + m[0].length]);
+    }
+    words += piece.replace(REMNANT, "");
+  };
+  for (const m of rest.matchAll(TAG_PIECE)) {
+    between(m.index);
+    at = m.index + m[0].length;
+    const formats = m[1] !== undefined && WORD_TAG.test(m[1]);
+    if (!formats && (/="[^"]{4}/.test(m[0]) || m[0].length > 40)) unread = true;
+  }
+  between(rest.length);
+  // The signs of a torn tag are no words.
+  return unread || /[^\s<>"=/]/.test(words);
+}
+
+/** What stays together when what stands around elements is compared: a tag, an attribute that lost its tag, a letter. */
+export function looseTokens(text: string): string[] {
+  return text.split(/(<[^<>]*>)/).flatMap((part, i) => {
+    if (i % 2 === 1) return [part];
+    const out: string[] = [];
+    let at = 0;
+    for (const m of part.matchAll(REMNANT)) {
+      for (const token of htmlTokens(part.slice(at, m.index))) out.push(token);
+      out.push(m[0]);
+      at = m.index + m[0].length;
+    }
+    return [...out, ...htmlTokens(part.slice(at))];
+  });
 }
 
 function readToken(text: string, start: RegExpExecArray, end: number): LineToken | null {
@@ -999,7 +1048,7 @@ export function parsePage(text: string): PageDoc {
 
 /** Lines of the page's body that hold something keeper cannot show ("Some parts of this page can't be shown"). */
 export function unreadLines(text: string): number {
-  return readLines(text).filter((line) => line.unread && /<\/?[a-z]/i.test(line.text)).length;
+  return readLines(text).filter((line) => line.unread).length;
 }
 
 /** The page as plain text for a later search: the title, then the words from top to bottom. */

@@ -503,6 +503,8 @@ answer!(
 /// `files.put`'s answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
+// It says what an answer looks like; nobody keeps many of them.
+#[allow(clippy::large_enum_variant)]
 pub enum PutOrProposedAnswer {
     Put(PutAnswer),
     Proposed(ProposedAnswer),

@@ -1,6 +1,6 @@
 import { ELEMENT_ATTRIBUTE } from "@/lib/keeperbook/tools";
 import { BAND_HEIGHT } from "@/lib/keeperbook/types";
-import type { Ending, Gesture, Holder, Reading } from "./gesture";
+import type { Ending, Frame, Gesture, Holder, Reading } from "./gesture";
 import {
   CarryGesture,
   EraseGesture,
@@ -172,6 +172,20 @@ export class PointerInput {
     return new Kind(this.stage, ...args);
   }
 
+  /** Takes hold of something the pointer works at, which is anything but the page itself. */
+  private take<G extends Gesture>(at: Reading, make: (frame: Frame) => G): void {
+    this.tellNib(at);
+    this.stage.hold(at, make);
+  }
+
+  private tellNib(at: Reading): void {
+    const { input, dom } = this.stage;
+    if (input.onNib) {
+      const box = dom.root.getBoundingClientRect();
+      input.onNib({ x: box.left + at.x, y: box.top + at.y });
+    }
+  }
+
   private takeRoomHandle(e: PointerEvent): void {
     const held = this.stage.gesture !== null && this.stage.gesture.holder.by !== "keys";
     if (held || (e.pointerType === "touch" && this.silent()) || e.button === 2) {
@@ -180,7 +194,7 @@ export class PointerInput {
     e.preventDefault();
     this.capture(e);
     const at = this.reading(e);
-    this.stage.hold(at, (frame) => this.make(RoomGesture, this.contactOf(e, false), frame, at));
+    this.take(at, (frame) => this.make(RoomGesture, this.contactOf(e, false), frame, at));
   }
 
   /** Whether a press belongs to a text box, a button or anything else that knows what to do with it. */
@@ -221,7 +235,7 @@ export class PointerInput {
       const around = frameAt(stage);
       const corner = around ? grip(around, stage.view.scale, page.x, page.y) : null;
       if (corner !== null && !e.shiftKey) {
-        stage.hold(at, (frame) => this.make(CarryGesture, by, frame, at, corner));
+        this.take(at, (frame) => this.make(CarryGesture, by, frame, at, corner));
         return true;
       }
     }
@@ -231,21 +245,26 @@ export class PointerInput {
       return false;
     }
     if (erasing || tool === "eraser") {
-      stage.hold(at, (frame) => this.make(EraseGesture, by, frame, at));
+      this.take(at, (frame) => this.make(EraseGesture, by, frame, at));
     } else if (tool === "pen" || tool === "marker") {
       const native = e.pointerType === "pen" && stage.input.native !== null;
       const drawing = native && stage.nativeDraws();
       const marker = tool === "marker";
-      stage.hold(at, (frame) => this.make(StrokeGesture, by, frame, at, marker, native, drawing));
+      stage.select([]);
+      this.take(at, (frame) => this.make(StrokeGesture, by, frame, at, marker, native, drawing));
     } else if (tool === "lasso") {
-      stage.hold(at, (frame) => this.make(LassoGesture, by, frame, at, e.shiftKey));
+      if (!e.shiftKey) {
+        stage.select([]);
+      }
+      this.take(at, (frame) => this.make(LassoGesture, by, frame, at, e.shiftKey));
     } else if (tool === "room") {
-      stage.hold(at, (frame) => this.make(RoomGesture, by, frame, at));
+      this.take(at, (frame) => this.make(RoomGesture, by, frame, at));
     } else if (tool === "pointer") {
-      stage.hold(at, (frame) => this.make(PointerDisc, by, frame, at));
+      this.take(at, (frame) => this.make(PointerDisc, by, frame, at));
     } else {
       stage.select([]);
       if (tool === "text") {
+        this.tellNib(at);
         stage.input.onPlaceText?.(page);
       }
       return false;
@@ -278,12 +297,15 @@ export class PointerInput {
     if (e.pointerType === "touch") {
       this.touchMove(e);
     }
-    const held = this.heldBy(e);
-    if (!held) {
-      if (hovers && !this.stage.gesture) {
+    if (hovers) {
+      if (!this.stage.gesture) {
         const { x, y } = this.reading(e);
         this.stage.roomHandle.hover(e.pointerType, x, y);
       }
+      return;
+    }
+    const held = this.heldBy(e);
+    if (!held) {
       return;
     }
     const works = !(held instanceof RoomGesture || held instanceof PageDrag);
@@ -295,11 +317,14 @@ export class PointerInput {
       return;
     }
     const merged = e.getCoalescedEvents?.() ?? [];
-    const events = merged.length > 0 ? merged : [e];
+    const readings = (merged.length > 0 ? merged : [e]).map((one) => this.reading(one));
     held.move(
-      events.map((one) => this.reading(one)),
+      readings,
       (e.getPredictedEvents?.() ?? []).slice(0, 4).map((one) => this.reading(one)),
     );
+    if (!(held instanceof PageDrag)) {
+      this.tellNib(readings[readings.length - 1]);
+    }
   }
 
   up(e: PointerEvent): void {
@@ -450,7 +475,7 @@ export class PointerInput {
     const points = this.gripped();
     if (stage.gesture instanceof PageDrag) {
       stage.gesture.regrip(points);
-      stage.input.onGesture?.(stage.gesture.kind);
+      stage.tellHeld();
       return;
     }
     const since = performance.now();
@@ -483,7 +508,7 @@ export class PointerInput {
     }
     this.touches.delete(id);
     const { gesture } = this.stage;
-    if (gesture?.holder.by !== "touches") {
+    if (!(gesture instanceof PageDrag) || gesture.holder.by !== "touches") {
       return;
     }
     if (this.touches.size > 0) {
@@ -491,7 +516,7 @@ export class PointerInput {
       return;
     }
     const now = performance.now();
-    const tap = !touch.moved && now - touch.since < TAP_MS && gesture.kind === "pan";
+    const tap = !touch.moved && now - touch.since < TAP_MS && gesture.single;
     // What the system takes away soon after it came was a palm.
     const palm = how === "overtaken" && now - gesture.holder.since < YOUNG_MS;
     this.stage.endGesture(palm || tap ? "cancel" : how);

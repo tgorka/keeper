@@ -219,7 +219,7 @@ describe("the page's bars", () => {
     });
   });
 
-  it("unwinds one thing at a time with Escape, and the page last", () => {
+  it("unwinds one thing at a time with Escape, and the page last", async () => {
     const { onClose } = open([textOn(3, "words")]);
     press("More");
     press("Show as board");
@@ -234,7 +234,7 @@ describe("the page's bars", () => {
     expect(screen.queryByRole("button", { name: "Leave board" })).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
     key("Escape");
-    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
   it("offers nothing that writes on a page that may only be read", () => {

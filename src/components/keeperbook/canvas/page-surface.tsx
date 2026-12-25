@@ -84,6 +84,7 @@ export function PageSurface(
     onSelectionBounds: props.onSelectionBounds,
     onSelectionLost: props.onSelectionLost,
     onGesture: props.onGesture,
+    onNib: props.onNib,
     onRoom: props.onRoom,
     onSay: props.onSay,
     onView: props.onView,
@@ -105,9 +106,8 @@ export function PageSurface(
     stage.current = own;
     pointers.current = pointer;
     return () => {
-      // What is under the pen is written down before the page goes.
-      pointer.finishAll();
       detach();
+      // What is under the pen is written down before the page goes.
       own.close();
       stage.current = null;
       pointers.current = null;
@@ -116,8 +116,8 @@ export function PageSurface(
 
   useLayoutEffect(() => {
     if (stage.current && stage.current.page !== model) {
-      pointers.current?.finishAll();
       stage.current.setModel(model);
+      pointers.current?.finishAll();
     }
     firstModel.current = model;
   }, [model]);

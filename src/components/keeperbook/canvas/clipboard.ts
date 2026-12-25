@@ -89,15 +89,17 @@ export type Pasted =
       /**
        * Asks before every step whether the page is still there to take it; `null` when it is not, and nothing more is stored.
        */
-      readonly bring: (
-        open: () => boolean,
-      ) => Promise<{ loose: readonly LooseElement[]; missing: number } | null>;
+      readonly bring: () => Promise<{ loose: readonly LooseElement[]; missing: number } | null>;
+      /** The same question, for the last step, whenever that comes. */
+      readonly still: () => boolean;
     };
 
 export function readClip(
   data: DataTransfer | null,
   page: PageModel,
   clipboard: PageClipboard | null,
+  /** Whether the page is still there to take something. */
+  open: () => boolean,
 ): Pasted {
   const token = data?.getData(TYPE) ?? "";
   if (token === "") {
@@ -112,10 +114,8 @@ export function readClip(
     return { kind: "beside", loose: kept.loose, times: kept.pasted };
   }
   const began = generation;
-  return {
-    kind: "foreign",
-    bring: (open) => bring(kept, clipboard, () => generation === began && open()),
-  };
+  const still = () => generation === began && open();
+  return { kind: "foreign", still, bring: () => bring(kept, clipboard, still) };
 }
 
 async function bring(kept: Clip, clipboard: PageClipboard | null, open: () => boolean) {

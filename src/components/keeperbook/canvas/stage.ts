@@ -1,7 +1,12 @@
 import { toast } from "sonner";
 import { type Box, EMPTY_BOX, isEmptyBox, moveBox, unionBox } from "@/lib/keeperbook/ink/geometry";
 import { GridIndex } from "@/lib/keeperbook/ink/grid-index";
-import { ELEMENT_ATTRIBUTE, type SurfaceEvents, type ToolState } from "@/lib/keeperbook/tools";
+import {
+  ELEMENT_ATTRIBUTE,
+  type SurfaceEvents,
+  type SurfaceGesture,
+  type ToolState,
+} from "@/lib/keeperbook/tools";
 import {
   BAND_HEIGHT,
   BOARD_WIDTH,
@@ -131,7 +136,10 @@ export class Stage {
   private wetClear = 0;
   private resizeWaits = false;
   private fitWaits = false;
-  private waiting: (() => void)[] = [];
+  private waiting: { readonly act: () => void; readonly still: () => boolean }[] = [];
+  private toldKind: SurfaceGesture | null = null;
+  private toldWriting = false;
+  private leaveNative: (() => void) | undefined;
   private drawnOverlay = false;
   private toldView = "";
   private toldBounds = "";
@@ -155,15 +163,22 @@ export class Stage {
     this.roomHandle = new RoomHandle(this);
     this.keyboard = new KeyboardRoom(this);
     this.reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
-    this.leaveModel = model.subscribe((change) => this.changed(change));
+    this.leaveModel = this.follows(model);
+    this.leaveNative = input.native?.subscribe(() => this.nativeChanged());
     this.indexAll();
     this.resize();
+  }
+
+  /** Always told of the page as it is by now: somebody who heard of a change earlier may have made another one at once. */
+  private follows(model: PageModel): () => void {
+    return model.subscribe((change) => this.changed({ ...change, doc: model.doc }));
   }
 
   close(): void {
     this.waiting = [];
     this.endGesture("overtaken");
     this.leaveModel();
+    this.leaveNative?.();
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.wetClear);
     window.clearTimeout(this.zoomRest);
@@ -182,12 +197,13 @@ export class Stage {
     if (model === this.model) {
       return;
     }
-    // Ink under the pen is the page's it was begun on.
+    // What was to come onto the page left behind does not; ink under the pen is that page's still.
+    this.waiting = [];
     this.endGesture("overtaken");
     this.keyboard.forget();
     this.leaveModel();
     this.model = model;
-    this.leaveModel = model.subscribe((change) => this.changed(change));
+    this.leaveModel = this.follows(model);
     this.layout = new PageLayout(model.doc);
     this.stopMotion();
     this.indexAll();
@@ -208,9 +224,16 @@ export class Stage {
   setInput(input: StageInput): void {
     const before = this.input;
     this.input = input;
+    if (before.clipboard?.scope !== input.clipboard?.scope) {
+      // Another account has the page: what was asked for under the one before is not for it (INV-2).
+      this.waiting = [];
+    }
     if (before.native !== input.native) {
+      this.leaveNative?.();
       before.native?.release();
+      this.leaveNative = input.native?.subscribe(() => this.nativeChanged());
       this.toldNative = "";
+      this.held?.nativeGone();
     }
     const other = before.tools.tool !== input.tools.tool;
     if (this.held?.holder.by === "keys" && (other || !input.writable)) {
@@ -498,12 +521,25 @@ export class Stage {
     return this.held;
   }
 
-  /** Does something that must not happen under the hand: now, or when it lets go. */
-  whenFree(act: () => void): void {
-    if (this.held) {
-      this.waiting.push(act);
-    } else {
-      act();
+  /**
+   * Does something that must not happen under the hand: now, or when it lets go. `still` is asked at that very moment, and it
+   * is dropped with the page or the account it was meant for.
+   */
+  whenFree(act: () => void, still: () => boolean): void {
+    this.waiting.push({ act, still });
+    this.runWaiting();
+  }
+
+  private runWaiting(): void {
+    // One of them may let somebody begin a gesture: the rest waits for that one.
+    while (!this.held) {
+      const next = this.waiting.shift();
+      if (!next) {
+        return;
+      }
+      if (next.still()) {
+        next.act();
+      }
     }
   }
 
@@ -515,64 +551,87 @@ export class Stage {
     at: { readonly x: number; readonly y: number },
     make: (frame: Frame) => G,
   ): G {
-    this.endGesture("overtaken");
+    // Somebody who hears of the end may begin another at once; that one is overtaken as well.
+    while (this.held) {
+      this.endGesture("overtaken");
+    }
     this.stopMotion();
     this.keyboard.forget();
     this.roomHandle.hide();
     const { y } = this.toPage(at.x, at.y);
     const gesture = make(new Frame(this.view, this.layout.doc.meta.width, this.layout, y));
     this.held = gesture;
-    this.input.onGesture?.(gesture.kind);
     gesture.open();
     this.redrawOverlay();
+    this.tellHeld();
     return gesture;
   }
 
   /**
-   * The one way a gesture ends, whoever ends it. From the first line on nobody reaches it any more; what it showed, lifted or
-   * rubbed out on the screen is put back before its result, if there is one, goes onto the page. Answers whether there was one.
+   * The one way a gesture ends, whoever ends it. First nobody holds it any more, then everything it showed, lifted or rubbed out
+   * on the screen is put back and the view is where it belongs. Only then does its result, if there is one, go onto the page and
+   * is anybody told: whoever does something at that word finds a stage at rest. Answers whether there was a gesture.
    */
   endGesture(how: Ending): boolean {
     const gesture = this.held;
     if (!gesture) {
       return false;
     }
+    this.held = null;
     const counts = how === "commit" || (how === "overtaken" && gesture.lasting);
+    let act: (() => void) | null = null;
     try {
-      const act = gesture.close(counts);
-      this.held = null;
-      this.drop();
-      this.clearRests();
-      if (gesture.movesView && !counts) {
-        if (how === "cancel") {
-          this.motion = null;
-          this.setView(clampView(gesture.frame.before, this.extent()));
-        } else {
+      act = gesture.close(counts);
+    } finally {
+      this.putBack(gesture, how, counts);
+      try {
+        act?.();
+      } finally {
+        gesture.done();
+        this.tellHeld();
+        this.runWaiting();
+        if (!this.held && !this.motion) {
+          // Rows may have gone while the view was held.
           this.settleView();
         }
+        this.redrawOverlay();
       }
-      this.input.onGesture?.(null);
-      act?.();
-    } finally {
-      this.held = null;
-      gesture.done();
-      // What waited for the hand to let go.
-      if (this.resizeWaits) {
-        this.resize();
-      }
-      if (this.fitWaits) {
-        this.fitPaper();
-      }
-      for (const act of this.waiting.splice(0)) {
-        act();
-      }
-      if (!this.motion) {
-        // Rows may have gone while the view was held.
-        this.settleView();
-      }
-      this.redrawOverlay();
     }
     return true;
+  }
+
+  private putBack(gesture: Gesture, how: Ending, counts: boolean): void {
+    this.drop();
+    this.clearRests();
+    if (gesture.movesView && !counts) {
+      if (how === "cancel") {
+        this.motion = null;
+        this.setView(clampView(gesture.frame.before, this.extent()));
+      } else {
+        this.settleView();
+      }
+    }
+    // What waited for the hand to let go.
+    if (this.resizeWaits) {
+      this.resize();
+    }
+    if (this.fitWaits) {
+      this.fitPaper();
+    }
+  }
+
+  /** Tells what is held now, if that is news. Whoever hears it may change it, so each word is of that very moment. */
+  tellHeld(): void {
+    const kind = this.held?.kind ?? null;
+    if (kind !== this.toldKind) {
+      this.toldKind = kind;
+      this.input.onGesture?.(kind);
+    }
+    const writing = this.held?.writes ?? false;
+    if (writing !== this.toldWriting) {
+      this.toldWriting = writing;
+      this.input.onWriting?.(writing);
+    }
   }
 
   /** Another width of paper: fitted once, at the same height (design §3). */
@@ -1349,20 +1408,29 @@ export class Stage {
 
   // --- the wet stroke -----------------------------------------------------------------------------------------
 
+  /** Counts the strokes the canvas was opened for: only the last of them may clear it. */
+  wetTurn = 0;
+
   /** The canvas for a stroke under way, cleared. */
   openWet(marker: boolean): Ctx | null {
+    this.wetTurn += 1;
     cancelAnimationFrame(this.wetClear);
     clearCanvas(this.dom.wet, this.wetCtx);
+    this.dom.wet.style.visibility = "";
     // A highlight lies on top until its place under the ink is drawn: only then translucent (design §2).
     this.dom.wet.style.opacity = marker ? "0.65" : "";
     return this.wetCtx;
   }
 
   /** The dry stroke is drawn: the wet one goes once that is on the screen, or both would miss one frame. */
-  closeWet(native: boolean, atOnce = false): void {
+  closeWet(turn: number, native: boolean, atOnce = false): void {
     if (native) {
       this.input.native?.dried();
     }
+    if (turn !== this.wetTurn) {
+      return;
+    }
+    this.dom.wet.style.visibility = "";
     cancelAnimationFrame(this.wetClear);
     if (atOnce) {
       clearCanvas(this.dom.wet, this.wetCtx);
@@ -1371,6 +1439,13 @@ export class Stage {
     this.wetClear = requestAnimationFrame(() => {
       this.wetClear = requestAnimationFrame(() => clearCanvas(this.dom.wet, this.wetCtx));
     });
+  }
+
+  /** The layer said something of itself, or lost its page: a stroke it was drawing goes on here (INV-4). */
+  private nativeChanged(): void {
+    if (this.input.native?.drawing !== true) {
+      this.held?.nativeGone();
+    }
   }
 
   private nativeStyle(): WetInkStyle {
