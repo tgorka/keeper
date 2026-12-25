@@ -48,6 +48,7 @@ export const TOOLS: ToolState = {
   marker: { ink: "mark", width: 32 },
   eraser: { mode: "stroke", width: 20 },
   fingerDraws: false,
+  penOnly: false,
   shapeHold: true,
   follow: true,
 };

@@ -28,6 +28,7 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
   ) => root.addEventListener(name, listener, { signal, passive: false });
 
   on("pointerdown", (e) => pointers.down(e));
+  on("touchstart", (e) => pointers.touchStart(e));
   on("pointermove", (e) => pointers.move(e));
   on("pointerup", (e) => pointers.up(e));
   on("pointercancel", (e) => pointers.cancel(e));

@@ -1,6 +1,7 @@
 import type { PagePreferences } from "@/lib/keeperbook/ui/preferences";
 import { PanelItem } from "./chrome-popover";
 import type { HeaderRoom } from "./page-header";
+import { PEN_ONLY, PEN_ONLY_WORDS } from "./rail";
 
 export interface MorePanelProps {
   readonly room: HeaderRoom;
@@ -8,6 +9,8 @@ export interface MorePanelProps {
   readonly writable: boolean;
   readonly canRedo: boolean;
   readonly fingerDraws: boolean;
+  /** A pen or a finger was seen on this device. */
+  readonly hands: boolean;
   readonly preferences: PagePreferences;
   onBoard(): void;
   onPeople(): void;
@@ -16,6 +19,7 @@ export interface MorePanelProps {
   onRedo(): void;
   onTheme(): void;
   onFingerDraws(on: boolean): void;
+  onPenOnly(on: boolean): void;
   onPrefer(change: Partial<PagePreferences>): void;
 }
 
@@ -39,6 +43,14 @@ export function MorePanel(props: MorePanelProps) {
           label="Draw with finger"
           on={fingerDraws}
           onPress={() => props.onFingerDraws(!fingerDraws)}
+        />
+      )}
+      {props.hands && (
+        <PanelItem
+          label={PEN_ONLY}
+          words={PEN_ONLY_WORDS}
+          on={preferences.penOnly}
+          onPress={() => props.onPenOnly(!preferences.penOnly)}
         />
       )}
       <PanelItem

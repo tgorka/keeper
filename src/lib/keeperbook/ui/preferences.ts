@@ -15,6 +15,8 @@ export interface PagePreferences {
   readonly shapeHold: boolean;
   readonly leftHanded: boolean;
   readonly hideWhileWriting: boolean;
+  /** Fingers do nothing on the paper. */
+  readonly penOnly: boolean;
   /** Off with "Disable automatic scrolling". */
   readonly follow: boolean;
 }
@@ -30,6 +32,7 @@ export const DEFAULT_PREFERENCES: PagePreferences = {
   shapeHold: true,
   leftHanded: false,
   hideWhileWriting: true,
+  penOnly: false,
   follow: true,
 };
 
@@ -59,7 +62,7 @@ export function parsePreferences(text: string | null): PagePreferences {
   const base = DEFAULT_PREFERENCES;
   if (!isRecord(value)) return base;
   const pens: readonly unknown[] = Array.isArray(value.pens) ? value.pens : [];
-  const flag = (name: "shapeHold" | "leftHanded" | "hideWhileWriting" | "follow") =>
+  const flag = (name: "shapeHold" | "leftHanded" | "hideWhileWriting" | "penOnly" | "follow") =>
     typeof value[name] === "boolean" ? (value[name] as boolean) : base[name];
   return {
     pens: [
@@ -72,6 +75,7 @@ export function parsePreferences(text: string | null): PagePreferences {
     shapeHold: flag("shapeHold"),
     leftHanded: flag("leftHanded"),
     hideWhileWriting: flag("hideWhileWriting"),
+    penOnly: flag("penOnly"),
     follow: flag("follow"),
   };
 }

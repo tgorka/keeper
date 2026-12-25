@@ -89,6 +89,8 @@ export interface PanelItemProps {
   readonly label: string;
   /** `undefined`: an action, not a choice. */
   readonly on?: boolean;
+  /** What it does, where its name alone does not say so. */
+  readonly words?: string;
   readonly children?: ReactNode;
   readonly className?: string;
   readonly disabled?: boolean;
@@ -96,17 +98,35 @@ export interface PanelItemProps {
 }
 
 /** A row of a menu; a choice shows its check and never only a colour. */
-export function PanelItem({ label, on, children, className, disabled, onPress }: PanelItemProps) {
+export function PanelItem({
+  label,
+  on,
+  words,
+  children,
+  className,
+  disabled,
+  onPress,
+}: PanelItemProps) {
   return (
     <ChromeButton
       label={label}
       pressed={on}
       disabled={disabled}
-      className={cn("w-full justify-start whitespace-normal text-left", className)}
+      aria-description={words}
+      className={cn(
+        "w-full justify-start whitespace-normal text-left",
+        words !== undefined && "py-1.5",
+        className,
+      )}
       onClick={onPress}
     >
       {children}
-      <span className="min-w-0 grow">{label}</span>
+      <span className="min-w-0 grow">
+        {label}
+        {words !== undefined && (
+          <span className="block text-meta text-muted-foreground">{words}</span>
+        )}
+      </span>
       {on && <Icon name="check" />}
     </ChromeButton>
   );

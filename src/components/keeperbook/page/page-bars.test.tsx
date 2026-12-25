@@ -94,6 +94,89 @@ describe("the page's bars", () => {
     expect(rail).not.toHaveClass("opacity-0");
   });
 
+  /** A finger somewhere on the window: jsdom has no pointer events of its own. */
+  const finger = (pointerType = "touch", on: Element = document.body) => {
+    const event = new MouseEvent("pointerdown", { bubbles: true });
+    Object.defineProperty(event, "pointerType", { value: pointerType });
+    fireEvent(on, event);
+  };
+  const penOnly = () => screen.queryByRole("button", { name: "Pen only" });
+
+  it("offers Pen only where a pen or a finger was seen, and not to a mouse", () => {
+    open();
+    finger("mouse");
+    expect(penOnly()).toBeNull();
+    press("More");
+    expect(
+      within(screen.getByRole("dialog")).queryByRole("button", { name: "Pen only" }),
+    ).toBeNull();
+    key("Escape");
+    finger();
+    expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("Pen only is one press away, gives the pen a way to move the page, and stays on this device", () => {
+    const { unmount } = open();
+    finger("pen");
+    expect(screen.queryByRole("button", { name: "Move page" })).toBeNull();
+    press("Pen only");
+    expect(screen.getByText("Pen only on")).toBeVisible();
+    expect(surface.props?.tools).toMatchObject({ penOnly: true, tool: "pen" });
+    press("Move page");
+    expect(surface.props?.tools.tool).toBe("hand");
+    press("Eraser");
+    expect(surface.props?.tools.tool).toBe("eraser");
+    unmount();
+    // Another start: nothing was touched yet, and the way to switch it off is there.
+    open();
+    expect(surface.props?.tools.penOnly).toBe(true);
+    press("Highlighter");
+    press("Move page");
+    press("Pen only");
+    expect(screen.getByText("Pen only off")).toBeVisible();
+    // Its button is gone: the tool before it is in hand again.
+    expect(screen.queryByRole("button", { name: "Move page" })).toBeNull();
+    expect(surface.props?.tools).toMatchObject({ penOnly: false, tool: "marker" });
+  });
+
+  it("with Pen only a palm on the paper closes no open text box; the pen does", () => {
+    open();
+    finger();
+    press("Pen only");
+    key("t");
+    const paper = screen.getByTestId("surface");
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    finger("touch", paper);
+    expect(screen.getByRole("textbox")).toBeVisible();
+    finger("pen", paper);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    press("Pen only");
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    finger("touch", paper);
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("Pen only and Draw with finger switch each other off", () => {
+    open();
+    finger();
+    const choose = (name: string) => {
+      press("More");
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name }));
+    };
+    choose("Draw with finger");
+    expect(surface.props?.tools).toMatchObject({ fingerDraws: true, penOnly: false });
+    press("More");
+    const item = within(screen.getByRole("dialog")).getByRole("button", { name: "Pen only" });
+    expect(item).toHaveAccessibleDescription(
+      "Fingers do nothing on the page. Use the pen, or Move page.",
+    );
+    fireEvent.click(item);
+    expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: true });
+    choose("Draw with finger");
+    expect(surface.props?.tools).toMatchObject({ fingerDraws: true, penOnly: false });
+    expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+  });
+
   it("keeps nothing of one page over another", () => {
     const { rerender } = open([textOn(5, "ab")]);
     key("t");
