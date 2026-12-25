@@ -410,7 +410,7 @@ impl Secrets for Kept {
 }
 
 async fn paired(dir: &Path, server: &str, code: &str) -> Arc<Hq> {
-    let hq = DaemonHq::open_with(dir, Arc::<Kept>::default()).hq();
+    let hq = DaemonHq::open_with(dir, Arc::<Kept>::default(), dir.join("account.toml")).hq();
     hq.start().await.expect("starts");
     hq.set_server(server).await.expect("the server");
     hq.pair_redeem(code).await.expect("pairs");

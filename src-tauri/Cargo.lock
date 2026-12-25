@@ -4690,6 +4690,7 @@ dependencies = [
  "keeper-messages-api",
  "keeper-notes",
  "keeper-notes-api",
+ "keeper-oidc",
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",

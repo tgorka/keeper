@@ -171,7 +171,7 @@ ordinary sign-in status remains in Agents server.
 
 **Signing in** (Story 109.6; Q109-01 … Q109-06 a, S-ID-1 … S-ID-9; the server half is keeper-hq's
 109.5). A device whose person is signed in to the organisation account gets its credential by
-signing in, with no code (`keeper-core/src/hq/signin.rs`):
+signing in, with no code (`keeper-hq-client/src/signin.rs`):
 
 - **When.** With `agents.server_url` set and the account signed in, keeper enrols on its own after
   every start, every settings change and every sign-in (`Hq::consider_sign_in`). A device with no
@@ -186,6 +186,13 @@ signing in, with no code (`keeper-core/src/hq/signin.rs`):
   knows (`hq.device_unknown`) is never replaced by a new client id on its own. An account that
   moves under three attempts in a row before any could send waits for the next change of the
   account or the setting, so it is never a loop against the provider and the server.
+  An attempt that decided nothing — the server or the sign-in server out of reach, a keyring that
+  did not answer, a refusal for now — is also tried again by itself, after half a minute, doubling
+  up to six hours. Only a new device whose answer never came is not: the server may have made it.
+- **Who signs in.** Whoever holds the agents server: keeper's window, or keeper's background
+  service while it runs, with the same rules and the same session (D-102). The person signs in and
+  out in the window either way, and the window tells the service, which considers it at once.
+  Window and service refresh the one session under one lock ([account.md](account.md) § *Security notes*).
 - **One attempt, one account, one server.** An attempt holds the account it checked — its id,
   issuer, client, scopes and sign-in — and the token is minted from that very account
   (`OrgAccount::fresh_token` refuses another one, `TokenError::Changed`). Before the request is
@@ -204,12 +211,15 @@ signing in, with no code (`keeper-core/src/hq/signin.rs`):
   scope the account's sign-in does not ask for (S-ID-2, `signin::trusts`). It goes only to
   `POST /devices/enroll` and `POST /clients/self/attest`, as a bearer, never in a URL (S-ID-1).
   Each presentation mints a new token (`oidc::minted_access_token`): the server spends its `jti`
-  and refuses one issued more than five minutes before. Neither token is ever logged.
+  and refuses one issued more than five minutes before. Neither token is ever logged. How an
+  attempt ended is, once: the server's code for a refusal, or that nobody is signed in, that there
+  is no account, or why it could not be decided now.
 - **What is kept.** The device token goes to the keychain item a pairing's lives in
   (`agents-server/<base URL>`), replacing it, with when it was last attested.
 - **Attestation** (Q109-03 a). A credential that came from a sign-in is re-attested six days into
   the server's seven-day window (`signin::Bound::due_at_ms`), with a freshly minted token. A
   signed-out account does not attest; the credential lapses, and the next sign-in adopts it back.
+  Somebody signing in while the renewal waits has it made at once.
   Attesting stops only on an answer about the device itself: the server no longer knows it (401
   `hq.device_unknown`: discovery then marks it removed), it never came from a sign-in (409
   `hq.attest.not_enrolled`: an enrolment adopts it), or it is another person's (403

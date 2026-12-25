@@ -42,6 +42,10 @@ struct FakeSignIn {
     hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// A held mint was dropped before it finished: its attempt was cancelled.
     dropped: Arc<AtomicBool>,
+    /// The secret store does not answer (a locked keyring).
+    locked: AtomicBool,
+    /// No account is set up any more (*Forget this account*).
+    gone: AtomicBool,
 }
 
 impl FakeSignIn {
@@ -58,6 +62,8 @@ impl FakeSignIn {
             moves_on_mint: AtomicBool::new(false),
             hold: Mutex::new(None),
             dropped: Arc::new(AtomicBool::new(false)),
+            locked: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
         })
     }
 
@@ -109,7 +115,11 @@ impl Drop for DropGuard {
 impl SignIn for FakeSignIn {
     fn account(&self) -> AccountState {
         let now = lock(&self.now).clone();
-        if now.signed_in {
+        if self.gone.load(Ordering::SeqCst) {
+            AccountState::NoAccount
+        } else if self.locked.load(Ordering::SeqCst) {
+            AccountState::Unread(snapshot(&now))
+        } else if now.signed_in {
             AccountState::SignedIn(snapshot(&now))
         } else {
             AccountState::SignedOut(snapshot(&now))
@@ -888,6 +898,195 @@ async fn a_new_sign_in_after_a_refused_refresh_enrols() {
     hq.reconcile().await.expect("reconciles");
     status_until(&hq, "enrolled", enrolled).await;
     assert_eq!(world.asked("/devices/enroll").len(), 1);
+}
+
+// ---- D-102: a sign-in that decided nothing, and one that waits ----------
+
+/// A service that starts before the network, or before the keyring is
+/// unlocked, has nobody to ask it again: it tries again by itself, on a
+/// growing wait. A keyring that does not answer is never "signed out", and
+/// nobody is asked for a code meanwhile.
+#[tokio::test]
+async fn a_sign_in_that_decided_nothing_is_tried_again_by_itself() {
+    let world = World::new(true);
+    world.holds("device-token-a", "ana.1", Some(due()), true);
+    world.sign_in.locked.store(true, Ordering::SeqCst);
+    lock(&world.state).enroll_refusals = vec![refusal(503, "hq.busy")];
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    let said = |s: &HqStatusVm, word: &str| {
+        s.sign_in
+            .sentence
+            .as_deref()
+            .is_some_and(|sentence| sentence.contains(word))
+    };
+    let status = status_until(&hq, "not read", |s| said(s, "keyring")).await;
+    assert_eq!(status.sign_in.state, HqSignInState::Enrolling, "no code");
+    assert_eq!(world.asked("/auth/config").len(), 1);
+
+    // Unlocked: the first wait is half a minute, and the server is busy.
+    world.sign_in.locked.store(false, Ordering::SeqCst);
+    let half = Duration::from_secs(31);
+    pass(&hq, half, half).await;
+    world.until_asked("/devices/enroll", 1).await;
+    status_until(&hq, "busy", |s| said(s, "hq.busy")).await;
+    // Another account state began the waits anew: half a minute again, then
+    // it is adopted under its client id.
+    pass(&hq, half, half).await;
+    let status = status_until(&hq, "adopted", enrolled).await;
+    assert_eq!(status.device.expect("device").client_id, "ana.1");
+    assert_eq!(world.asked("/devices/enroll").len(), 2);
+}
+
+/// Whatever asks in between neither waits longer nor makes the next wait
+/// longer: only a wait that passed does.
+#[tokio::test]
+async fn asking_in_between_does_not_stretch_the_wait() {
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    lock(&world.state).enroll_refusals = vec![refusal(503, "hq.busy"); 6];
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    for asked in 1..=5 {
+        world.until_asked("/devices/enroll", asked).await;
+        status_until(&hq, "busy", |s| s.sign_in.state == HqSignInState::Refused).await;
+        if asked < 5 {
+            hq.reconcile().await.expect("reconciles");
+        }
+    }
+    let half = Duration::from_secs(31);
+    pass(&hq, half, half).await;
+    world.until_asked("/devices/enroll", 6).await;
+}
+
+/// A new device whose answer never came may be one the server already has:
+/// it is not asked for again by itself, as a known device is.
+#[tokio::test]
+async fn a_new_device_that_got_no_answer_is_not_asked_for_again_by_itself() {
+    let world = World::new(true);
+    lock(&world.state).enroll_refusals = vec![(200, "not an answer".to_owned())];
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    // Nobody refused it, so nobody is asked for a code.
+    let unsure = |s: &HqStatusVm| {
+        s.sign_in.state == HqSignInState::Enrolling
+            && s.sign_in.sentence.as_deref().is_some_and(|sentence| {
+                sentence.contains(". Whether ") && sentence.ends_with("restart keeper.")
+            })
+    };
+    status_until(&hq, "unsure", unsure).await;
+    let hour = Duration::from_secs(3600);
+    pass(&hq, hour, hour).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    // The person, or a setting, asks.
+    hq.reconcile().await.expect("reconciles");
+    status_until(&hq, "enrolled", enrolled).await;
+}
+
+/// The person signs in and changes their mind while the server is slow: what
+/// was shown of the attempt goes with it, signed out or with no account.
+#[tokio::test]
+async fn a_cancelled_attempt_leaves_nothing_on_screen() {
+    let world = World::new(false);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    let state = |state| move |s: &HqStatusVm| s.sign_in.state == state;
+    status_until(&hq, "signed out", state(HqSignInState::SignedOut)).await;
+    for gone in [false, true] {
+        let release = world.hold("before", "/auth/config");
+        world.sign_in.set(|account| account.signed_in = true);
+        hq.reconcile().await.expect("reconciles");
+        status_until(&hq, "signing in", state(HqSignInState::Enrolling)).await;
+        world.sign_in.set(|account| account.signed_in = false);
+        world.sign_in.gone.store(gone, Ordering::SeqCst);
+        hq.reconcile().await.expect("reconciles");
+        let left = if gone {
+            HqSignInState::Unavailable
+        } else {
+            HqSignInState::SignedOut
+        };
+        status_until(&hq, "it went", state(left)).await;
+        drop(release);
+    }
+    assert!(world.asked("/devices/enroll").is_empty());
+}
+
+/// Somebody else signs in while the first one's enrolment is on its way: when
+/// that one is refused, the new one is tried, with nobody asking again.
+#[tokio::test]
+async fn who_signed_in_meanwhile_is_tried_when_the_first_is_refused() {
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    lock(&world.state).enroll_refusals = vec![refusal(403, "hq.adopt.other_person")];
+    let release = world.hold("before", "/devices/enroll");
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    world.until_asked("/devices/enroll", 1).await;
+    world.sign_in.set(|account| account.sign_in = 2);
+    hq.reconcile().await.expect("reconciles");
+    drop(release);
+    let status = status_until(&hq, "the second", enrolled).await;
+    assert_eq!(status.device.expect("device").client_id, "ana.1");
+    assert_eq!(world.asked("/devices/enroll").len(), 2);
+}
+
+/// A process that ends while an attempt still waits for its token: the token
+/// may come, but nothing is sent with it, for nobody would keep the answer.
+/// And the end waits for no lock of the service's, which a keychain's question
+/// may hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ending_process_sends_no_enrolment() {
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let mint = world.sign_in.hold_next();
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    world.until_asked("/auth/config", 1).await;
+
+    let (taken, is_taken) = mpsc::channel();
+    let (free, freed) = mpsc::channel::<()>();
+    let asked = {
+        let hq = Arc::clone(&hq);
+        std::thread::spawn(move || {
+            let _inner = lock(&hq.inner);
+            taken.send(()).expect("told");
+            let _ = freed.recv();
+        })
+    };
+    is_taken.recv().expect("taken");
+    tokio::time::timeout(Duration::from_secs(2), hq.settle())
+        .await
+        .expect("the end waits for no lock");
+    free.send(()).expect("free");
+    asked.join().expect("ends");
+
+    mint.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.sign_in.minted.load(Ordering::SeqCst), 1, "it came");
+    assert!(world.asked("/devices/enroll").is_empty());
+}
+
+/// Nobody was signed in when the renewal came due: it waits, and somebody
+/// signing in ends the wait at once instead of after up to six hours.
+#[tokio::test]
+async fn somebody_signing_in_renews_a_waiting_sign_in_at_once() {
+    let world = World::new(false);
+    world.holds("device-token-a", "ana.1", Some(due()), false);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    status_until(&hq, "linked", |s| !s.databases.is_empty()).await;
+    // Nothing changed: asked again, it goes on waiting.
+    hq.reconcile().await.expect("reconciles");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(world.asked("/clients/self/attest").is_empty());
+
+    world.sign_in.set(|account| account.signed_in = true);
+    hq.reconcile().await.expect("reconciles");
+    world.until_asked("/clients/self/attest", 1).await;
+    assert!(world.asked("/devices/enroll").is_empty(), "never lapsed");
 }
 
 // ---- R1096-04: a refused sign-in proof is retried; a gone device is not ---
