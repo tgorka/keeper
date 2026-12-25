@@ -390,7 +390,6 @@ describe("the Inspector (E01-REQ-05)", () => {
     await outside();
     const panel = () => screen.getByRole("complementary", { name: "Inspector" });
     fireEvent.click(row("s-page") as HTMLElement);
-    fireEvent.keyDown(row("s-page") as HTMLElement, { key: "i" });
     await screen.findByRole("complementary", { name: "Inspector" });
     for (const [id, destination] of [
       ["s-page", "https://example.org/a?b=c#d"],
