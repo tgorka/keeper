@@ -2425,7 +2425,8 @@ impl LiveSession {
             let there = old
                 .as_ref()
                 .is_some_and(|old| took_over_empty(&draft.synced_text, old, &self.doc));
-            let steps = draft.texts();
+            let mut steps = draft.texts();
+            steps.push(draft.text.clone());
             let current = self.doc.text();
             let arrived = last_arrived(self.page, &draft.synced_text, &steps, &current);
             if !there && self.merge_text(arrived, &draft.text).is_err() {
@@ -2446,6 +2447,12 @@ impl LiveSession {
         // The refusals of its old commits are answered by this.
         self.handled_refused_commits
             .extend(draft.commits.iter().cloned());
+        if !same_opening {
+            // From here it is a draft of this opening, on the disk before anything is sent. Taken
+            // over once more as one of the old, it would be compared with what others have made of
+            // the text by then.
+            self.keep_owed(true);
+        }
         let _ = self.push(standing);
         self.keep_owed(false);
     }
@@ -3911,7 +3918,7 @@ impl LiveSession {
             let arrived = last_arrived(
                 self.page,
                 &self.last_synced_text,
-                self.sent.iter().map(|sent| &sent.text),
+                self.sent.iter().map(|sent| &sent.text).chain([&local_text]),
                 &reopened_text,
             );
             merge_texts(self.page, arrived, &local_text, &reopened_text)

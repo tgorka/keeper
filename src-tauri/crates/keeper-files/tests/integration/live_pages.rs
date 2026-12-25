@@ -842,6 +842,79 @@ fn an_edit_that_arrived_before_the_close_is_not_brought_again() {
     }
 }
 
+/// A draft was brought into the next opening, and the process killed before that was heard of. By
+/// the next start another person has moved the line it is about: nothing is brought a second time.
+#[test]
+fn a_draft_is_taken_over_into_another_opening_once() {
+    let line = |id: &str, class: &str, words: &str| {
+        format!("<div id=\"{id}\" class=\"{class}\">{words}</div>\n")
+    };
+    let a_page = format!(
+        "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n{}</section>\n",
+        line("box0000001", "t", "two")
+    );
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, &a_page);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let change = |page: &SharedSession, old: &str, new: &str, holds: &BTreeMap<String, u64>| {
+        let mut open = page.lock().expect("session");
+        let at = open.text().find(old).expect("there");
+        let from = u32::try_from(at).expect("length");
+        let to = from + u32::try_from(old.len()).expect("length");
+        let insert = new.to_owned();
+        let edit = [LiveTextSplice { from, to, insert }];
+        let answer = open.edit_holding(Some("w"), None, 1, &edit, holds, true);
+        assert!(answer.accepted);
+    };
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    let acts = BTreeMap::from([("w1".to_owned(), 1)]);
+    change(&page, ">two<", ">Qtwo<", &acts);
+    page.lock().expect("session").suspend();
+    kill(page, files);
+    reap(&server);
+    let theirs_files = other.start(&server);
+    let theirs = open(&theirs_files);
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let page = open(&files);
+    once(&text(&page), "Q");
+    until("the server has it", || {
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains('Q'))
+    });
+    assert!(tablet.keeps_a_draft(), "the session has not looked since");
+    kill(page, files);
+    server.set_offline(&tablet.token, true);
+
+    // The line goes somewhere else.
+    until("theirs has it", || {
+        tick(&theirs);
+        text(&theirs).contains('Q')
+    });
+    let old = line("box0000001", "t", "Qtwo");
+    let moved = line("box0000001.moved1", "t", "Qtwo") + &line("box0000001", "u", "");
+    change(&theirs, &old, &moved, &BTreeMap::new());
+    until("theirs is there", || {
+        tick(&theirs);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("moved1"))
+    });
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let (answer, page) = join(&files);
+    let said = answer.text.expect("a text");
+    once(&said, "Q");
+    once(&said, "two");
+    until("nothing is owed", || {
+        tick(&page);
+        !tablet.keeps_a_draft()
+    });
+    once(&server.live_text(PAGE).expect("open"), "Q");
+}
+
 /// Killed without a draft, and started without a connection: what waits in the outbox is over the
 /// text the server sent, and all of it is there.
 #[test]
