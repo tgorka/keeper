@@ -20,11 +20,6 @@ export function settle<T extends PageElement>(layout: PageLayout, element: T, y:
   return { ...element, band: layout.doc.bands[row].id, y: tenth(y - row * BAND_HEIGHT) };
 }
 
-/** Lowest row that must exist for these elements to stand in the band they begin in. */
-export function lastRowOf(loose: readonly LooseElement[]): number {
-  return loose.reduce((row, { y }) => Math.max(row, Math.floor(y / BAND_HEIGHT)), 0);
-}
-
 export function moved(loose: readonly LooseElement[], dx: number, dy: number): LooseElement[] {
   return loose.map(({ element, y }) => ({
     element: { ...element, x: tenth(element.x + dx) },

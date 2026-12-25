@@ -106,8 +106,13 @@ export interface PageMeta {
 export interface PageDoc {
   readonly meta: PageMeta;
   readonly bands: readonly Band[];
-  /** In drawing order: pictures, markers, text, ink; within each as they stand in the file. */
+  /** In drawing order: highlights, pictures, text, ink; within each as they stand in the file. */
   readonly elements: ReadonlyMap<string, PageElement>;
+  /**
+   * Bands with something in them that keeper cannot read. It is kept, may be somebody's work, and is not shown: when
+   * this is not empty, the page says "Some parts of this page can’t be shown."
+   */
+  readonly unread: ReadonlySet<string>;
 }
 
 /** An element without what the model fills in itself. */
@@ -116,7 +121,10 @@ export type NewElement =
   | Omit<TextElement, "id" | "rev">
   | Omit<ImageElement, "id" | "rev">;
 
-/** One act of a person; all its parts are applied and undone together. */
+/**
+ * One act of a person; all its parts are applied and undone together. An element may be given with its last known band and a
+ * `y` beyond it: it stands where that place is, also in rows that the same act puts at the end of the page.
+ */
 export type PageOp =
   | { readonly kind: "add"; readonly elements: readonly PageElement[] }
   | { readonly kind: "remove"; readonly ids: readonly string[] }
@@ -157,6 +165,11 @@ export interface PageModel {
   /** Applies one act of this person. Returns the splices (sorted, not overlapping), `[]` for none. */
   apply(op: PageOp | readonly PageOp[]): readonly TextSplice[];
   /** Undoes this person's last act by element id; never another person's work (KB/AD-9). */
+  /**
+   * For what was begun while this person could still write, when `apply` takes nothing any more (INV-1): it stands on the
+   * page here and in this device's draft, so "Save a copy" holds it, and goes to nobody. Absent where nothing is kept.
+   */
+  keep?(op: PageOp | readonly PageOp[]): readonly TextSplice[];
   undo(): readonly TextSplice[];
   redo(): readonly TextSplice[];
   /** Takes the text as others changed it. Never fails: a line it cannot read is kept as it is. */
@@ -181,6 +194,30 @@ export type PageSaveState =
   | "full"
   | "failed";
 
+/** What the page must tell the person beside its lamp; `message` says it in words. */
+export type PageNotice =
+  /** Back after a lost connection, with changes on their way. */
+  | "syncing"
+  /** From {@link PAGE_ROOMY_BYTES} on: offer a new page. */
+  | "nearly_full"
+  /** Over the live limit: one person at a time. */
+  | "full"
+  /** Over the live limit, and somebody else wrote meanwhile. */
+  | "busy"
+  /** Too large for any save: only this device has the last changes. */
+  | "too_large"
+  | "role_lost"
+  /** Nobody on the page may save it now. */
+  | "no_writer"
+  /** Two versions could not be brought together. */
+  | "conflict"
+  | "deleted"
+  /** This device cannot save to this drive. */
+  | "not_held"
+  /** Not even this device keeps the changes: the page must stay open. */
+  | "device_failed"
+  | "failed";
+
 /** A page open in this window: the model plus where its text is kept (live or alone). */
 export interface PageSession {
   readonly model: PageModel;
@@ -194,6 +231,8 @@ export interface PageSession {
   addImage(file: Blob, name: string): Promise<string>;
   /** Sends what is waiting now: pen up, page hidden, page closed. */
   flush(): Promise<void>;
+  /** "Try again" of a notice: saves on the device and on the drive once more. */
+  retry(): Promise<void>;
   /** Leaves the page; what could not be sent stays on this device. */
   close(): Promise<void>;
 }
@@ -205,6 +244,8 @@ export interface PageSessionState {
   readonly writable: boolean;
   readonly peers: readonly PagePeer[];
   readonly bytes: number;
-  /** A sentence for the person, when there is something to say. */
+  /** What there is to tell, `null` for nothing. */
+  readonly notice: PageNotice | null;
+  /** The sentence of `notice`. */
   readonly message: string | null;
 }

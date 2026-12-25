@@ -404,6 +404,37 @@ describe("LeafViewer live co-editing integration", () => {
     expect(screen.queryByTestId("live-status-banner")).toBeNull();
   });
 
+  it("joins nothing for a text in a window of its own: keeper's windows share one session of a file", async () => {
+    const asked: string[] = [];
+    const client = {
+      async call(op: string, input: unknown) {
+        asked.push(op);
+        if (op === "graph.view_node") return riverViewNode(input as never);
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={year().path}
+        standalone
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    await waitFor(() => expect(filesReadonlyText).toHaveBeenCalled());
+    await screen.findByRole("button", { name: "Save" });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(asked).toContain("graph.view_node");
+    expect(asked).not.toContain("files.live_join");
+  });
+
   it("keeps unsaved text as a draft when leave() fails and allows local editing after role loss (Findings 4 & 5)", async () => {
     const entryId = leafEntryId("f-2026-0");
     const initialText = riverLeafText(entryId) ?? "# Initial\n";

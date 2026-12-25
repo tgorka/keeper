@@ -2,6 +2,7 @@
 
 A Keeperbook page is a note one can write on anywhere: with a pen, a finger, a mouse or a keyboard.
 It is one file, `<name>.page.html`, on a drive, with its pictures in `assets/` beside it.
+The code is in `src/lib/keeperbook/`: `format.ts` reads and writes the file, `page-model.ts` holds an open page.
 
 ## The file
 
@@ -14,15 +15,17 @@ network. **One element, one line** — bands, strokes, text boxes and pictures e
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';img-src 'self' file: data:">
+<meta name="referrer" content="no-referrer">
 <title>Tuesday</title>
-<style>/* keeper page style 1: inks for light and dark paper, templates, elements — on one line */</style>
+<style>/* keeper page style 1 */ … inks for light and dark paper, templates, elements, on one line …</style>
 </head>
 <body>
 <main class="page ruled" data-template="ruled" style="width:1200px">
 <section id="b4k2m9x7qa">
-<svg class="s pen blue" id="e8f3a1c0dz" data-r="1" data-p="3467875" style="left:120px;top:3.2px"><path style="stroke-width:24" d="m0 0 12 8 9 -3 …"/></svg>
-<div class="t body ink" id="k0c7r5m2ab" data-r="3" style="left:80px;top:10px;width:420px">Words with <b>weight</b>.<br>Second line.</div>
-<img class="i" id="p1q8w3e6ty" data-r="1" style="left:600px;top:0px;width:320px;height:200px" src="assets/4f1c0d2e.png" alt="">
+<svg id="e8f3a1c0dz" class="s blue" style="left:120px;top:3px" data-p="346"><path d="m4 2 12 8 9-3"/></svg>
+<div id="k0c7r5m2ab" class="t" data-r="3" style="left:80px;top:10px;width:420px">Words with <b>weight</b>.<br>Second line.</div>
+<img id="p1q8w3e6ty" class="i" style="left:600px;top:0px;width:320px;height:200px" src="assets/4f1c0d2e.png" alt="">
 </section>
 </main>
 </body>
@@ -33,15 +36,50 @@ network. **One element, one line** — bands, strokes, text boxes and pictures e
   Making room inserts empty bands (`<section id="…">` and `</section>`, two lines); what is below moves by itself.
 - An **element** stands in the band where it begins: a stroke where the nib first touched, a text box or a picture at its top edge.
   `left` counts from the page, `top` from the band. It may reach over other bands.
-- A **stroke** is a centre line: `d` is one relative move and relative lines in whole tenths of a unit; the style scales the path by 0.1.
+- A **stroke** (`s`) is a centre line: `d` is one relative move and relative lines in whole tenths of a unit; the style scales the path by 0.1.
+  The first move is the part of a unit that `left` and `top` leave out. A tap is `m4 2h0`.
   `data-p` holds the pressure of each point, one character of `0-9a-zA-Z` for 0..1; without it the line is even.
-- `data-r` is the revision. A change of a stroke or a picture replaces its whole line with a higher one.
-- `data-text` is reserved for recognised handwriting.
+  The class also names the kind (`marker`, `shape`; none for a pen), the ink (none for `ink`) and the width in tenths:
+  `w12 w18 w32 w50 w80 w320`, none for 24. Any other width is `stroke-width` on the path.
+- A **text box** (`t`) is `small`, `large` or neither, and names its ink like a stroke. Its words are the HTML of the next section.
+- `data-r` is the revision; without it, 1. A change of a stroke or a picture replaces its whole line with a higher one.
+- `data-text` is reserved for recognised handwriting. A foreign `data-…` attribute, a foreign ink and a title stay with their element when keeper changes it;
+  `data-…` attributes go when the shape of the stroke changes.
+- Colours are names. `<html data-theme="light">` or `"dark"` overrides the reader's own setting.
+
+keeper writes attributes in the order shown, `id` first: a merge that tears the common beginning off a line then leaves all that is needed to read it.
+**Reading takes any order**, any quotes, and attributes keeper does not know. An element that is spread over several lines is kept in the file and not drawn.
+
+### Words
+
+`b i u s mark code br ul ol li`, and `a` with an `http`, `https`, `mailto` or `keeper` address. A list to tick off is `<ul class="todo">` with
+`<li>` and `<li class="done">`. Everything else becomes plain text; what stands in `script`, `style` and the like is dropped (`sanitize.ts`).
+A picture is `assets/<name>` with a plain name; any other address is not shown.
+
+## Changing a page
+
+- A new element is one new line at the end of its band. A changed stroke or picture is one whole new line for the old one.
+- Words are changed letter by letter where they stand; no tag and no entity is cut. `data-r` stays.
+- A text box that changes its look or moves within its band has only its attributes replaced. When it moves to another band, a new line is written there,
+  with an id of its own behind a dot (`id="k0c7r5m2ab.x3f9a1"`), and the old line stays as an empty **husk** (`class="u"`, not shown):
+  what somebody types into the old line at that moment lands in the husk and belongs to the box.
+- Only a band without an element and without an unread line is closed. The last band stays.
 
 ## Reading a merged file
 
 A merge can leave traces, and none may cost a stroke:
 
-- Two lines with one id: the higher `data-r` counts, then the later line. The next change of that element removes the other.
-- Loose characters around an element on its line are ignored. A line with no readable element is kept in the file and not drawn.
-- An element outside any band belongs to the band before it. Two bands with one id: the second counts as a band of its own.
+- Two lines with one id: the higher `data-r` counts, then the later line. The next change of a stroke or picture removes the other; the other line of a text box
+  becomes a hidden copy (`class="v"`), because its words count.
+- The words of a box are those of its line, joined with what only its copies hold, then with what its husks hold.
+- Loose characters around an element are ignored, and every element of a line is read. A line with no readable element is kept in the file and not drawn.
+- An element outside any band belongs to the band before it, or to the first. Two bands with one id: the second counts as a band of its own.
+
+What a page shows follows from its text alone: people with the same text see the same page.
+
+## Comparing two versions
+
+Never compare pages letter by letter. Two strokes look alike, so such a comparison tells "one removed, another written" as an edit of the first,
+and somebody who removes the first at the same moment takes letters out of the second.
+`pageSplices` (`page-diff.ts`) compares each line with itself only, and letters only inside a text box.
+`src/lib/keeperbook/testdata/page-diff.vectors.json` holds the cases for every implementation.

@@ -1,0 +1,151 @@
+/** Keeperbook as a whole over the fake drive: shelf, page, what the page asks of the shelf, and Back. */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { CoreClient } from "@/lib/core";
+import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+
+const shell = vi.hoisted(() => ({ drive: null as unknown, phone: false }));
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+vi.mock("@/hooks/use-shell-layout", () => ({
+  useShellLayout: () => ({ phone: shell.phone, split: false, tablet: false }),
+}));
+vi.mock("@/lib/ipc/client", async (importOriginal) => {
+  const reads = () => (shell.drive as FakeDrive).reads;
+  return {
+    ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+    filesReadonlyGet: (domain: string, id: string) => reads().get(domain, id),
+    filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
+    filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
+    filesReadonlyRoots: async () => [
+      { domain: "alpha", drive: "main", write: { writable: true, reason: null } },
+    ],
+  };
+});
+// jsdom has no IndexedDB; the store itself is looked at in a browser.
+vi.mock("@/lib/keeperbook/session/drafts", async (importOriginal) => {
+  const { memoryDrafts } = await import("@/lib/keeperbook/session/fake-drive");
+  const drafts = memoryDrafts();
+  return {
+    ...(await importOriginal<typeof import("@/lib/keeperbook/session/drafts")>()),
+    pageDrafts: () => drafts,
+  };
+});
+// Thumbnails need a canvas; their own tests have one.
+vi.mock("@/lib/keeperbook/thumbnail", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/keeperbook/thumbnail")>()),
+  pageThumbnail: async () => null,
+}));
+
+const WORK = "wiki/notebooks/Work";
+let drive: FakeDrive;
+let KeeperbookView: React.ComponentType;
+
+beforeEach(async () => {
+  // The window's one shelf is made anew for each drive.
+  vi.resetModules();
+  shell.phone = false;
+  drive = new FakeDrive();
+  shell.drive = drive;
+  for (const at of ["wiki", "wiki/notebooks", WORK]) drive.folders.add(at);
+  drive.file("p1", `${WORK}/One.page.html`, page([band("b1", words("t1", "Words on it"))], "One"));
+});
+afterEach(cleanup);
+
+/** The modules of this test: the reset above made them new. */
+async function show() {
+  const core = await import("@/lib/core");
+  const { client } = drive;
+  const call = client.call as (id: string, input: unknown) => Promise<unknown>;
+  core.resetCoreClientForTest({
+    ...client,
+    call: async (id: string, input: unknown) =>
+      id === "app.domains" ? { domains: [TARGET] } : call(id, input),
+  } as unknown as CoreClient);
+  KeeperbookView = (await import("./keeperbook-view")).default;
+  const stores = await import("@/lib/stores/keeperbook");
+  const views = await import("@/lib/stores/primary-view");
+  act(() => stores.keeperbookStore.getState().closePage());
+  render(<KeeperbookView />);
+  return { book: stores.keeperbookStore, view: views.primaryViewStore };
+}
+const openOne = async () => {
+  fireEvent.click(await screen.findByRole("button", { name: /^One/ }));
+  await screen.findByText("Words on it");
+};
+const paths = () => [...drive.files.values()].map((file) => file.path).sort();
+
+it("opens a page from the shelf and goes back to it", async () => {
+  const { book } = await show();
+  await openOne();
+  expect(screen.getByText("Work")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Shelf" }));
+  expect(book.getState().page).toBeNull();
+  expect(await screen.findByRole("button", { name: /^One/ })).toBeInTheDocument();
+});
+
+it("renames the page's file from the page", async () => {
+  await show();
+  await openOne();
+  fireEvent.click(screen.getByRole("button", { name: /^Rename page/ }));
+  const name = await screen.findByRole("textbox", { name: "Name" });
+  fireEvent.change(name, { target: { value: "Tuesday" } });
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(paths()).toEqual([`${WORK}/Tuesday.page.html`]));
+});
+
+it("a person who lost their role saves a copy with what was not sent, and is in it", async () => {
+  const { book } = await show();
+  await openOne();
+  await waitFor(() => expect(drive.live.has("p1")).toBe(true));
+  const { openPageSession } = await import("@/lib/keeperbook/session");
+  const { coreClient } = await import("@/lib/core");
+  const { strokeElement, stroke } = await import("@/lib/keeperbook/session/page-fixture");
+  const mine = await openPageSession({ client: coreClient(), target: TARGET, entryId: "p1" });
+  await waitFor(() => expect(mine.state.live).toBe(true));
+  act(() => {
+    mine.model.apply({ kind: "add", elements: [strokeElement("unsent")] });
+    drive.follow("p1", { kind: "role_lost", role: "none" });
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Save a copy" }));
+  await waitFor(() => expect(paths()).toContain(`${WORK}/One 2.page.html`));
+  const copy = [...drive.files.values()].find((file) => file.path.endsWith("One 2.page.html"));
+  expect(copy?.text).toContain(stroke("unsent"));
+  expect(copy?.text).toContain("Words on it");
+  expect(book.getState().page?.title).toBe("One 2");
+  await mine.close();
+});
+
+it("Android's Back closes what the page has open, then the page, then Keeperbook", async () => {
+  shell.phone = true;
+  const { book, view } = await show();
+  act(() => view.getState().setView("keeperbook"));
+  await openOne();
+  /** The webview's own: one step back in its history. */
+  const back = async () => {
+    const popped = new Promise((resolve) =>
+      window.addEventListener("popstate", resolve, { once: true }),
+    );
+    window.history.back();
+    await act(async () => void (await popped));
+  };
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  expect(await screen.findByText("Page contents")).toBeInTheDocument();
+  await back();
+  expect(screen.queryByText("Page contents")).toBeNull();
+  expect(book.getState().page).not.toBeNull();
+  await back();
+  expect(book.getState().page).toBeNull();
+  expect(view.getState().view).toBe("keeperbook");
+  await back();
+  expect(view.getState().view).toBe("inbox");
+});
+
+it("goes on to a new page beside this one, ready to be written on", async () => {
+  const { book } = await show();
+  await openOne();
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+  await waitFor(() => expect(book.getState().page?.title).toBe("Untitled 1"));
+  await waitFor(() => expect(paths()).toContain(`${WORK}/Untitled 1.page.html`));
+});

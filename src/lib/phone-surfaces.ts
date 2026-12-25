@@ -29,7 +29,14 @@ import type { PrimaryView } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 /** The full-screen level-1 surfaces the phone stack renders. */
-export type PhoneSurface = "settings" | "approval" | "bridges" | "sync" | "files" | "notes";
+export type PhoneSurface =
+  | "settings"
+  | "approval"
+  | "bridges"
+  | "sync"
+  | "files"
+  | "notes"
+  | "keeperbook";
 
 /**
  * The surface a view opens on the phone, or `null` where the phone has none
@@ -37,7 +44,8 @@ export type PhoneSurface = "settings" | "approval" | "bridges" | "sync" | "files
  * the shell registry for these capabilities and not hidden by this device's
  * home — absent, never a dead level, where the build cannot do the thing. Sync
  * is the drives' sync with the server and Files their browser (both present on
- * every tier since git folder sync ended, 121.4). Notes rides `notes`. Sessions
+ * every tier since git folder sync ended, 121.4). Notes and
+ * Keeperbook ride `notes`. Sessions
  * rides `sessions`, which on a phone is true only while a folder there has a
  * sessions zone (98.2, `sessions_capability_of`).
  */
@@ -49,6 +57,7 @@ export function phoneSurfaceFor(
     case "sync":
     case "files":
     case "notes":
+    case "keeperbook":
     case "approval":
     case "bridges":
     case "settings":

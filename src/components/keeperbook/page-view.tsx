@@ -1,0 +1,187 @@
+/**
+ * The host of one page, wherever it is opened: Keeperbook itself, a viewer in Files, a file on the map
+ * or in a window of its own. It has the page's session, and does for it what is the shelf's: a new page,
+ * another name, a copy.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import type { OpenedPage } from "@/lib/keeperbook/session";
+import { NOTEBOOKS_FOLDER, type PageEntry, ShelfFailure } from "@/lib/keeperbook/shelf";
+import type { PageSession } from "@/lib/keeperbook/types";
+import { useAccountStore } from "@/lib/stores/account";
+import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
+import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
+import { NativeInkProvider } from "./native-ink-provider";
+import { KeeperbookPage, type PageHandle } from "./page";
+import { keeperbookShelf, placeOfEntry } from "./shelf-host";
+import { usePageSession } from "./use-page-session";
+
+export type PageViewProps = {
+  /** Back to where the page was opened from; absent where the surface around it has a way out. */
+  readonly onBack?: () => void;
+  /** Shows another page: a new one, or a copy. Without it this host shows it itself. */
+  readonly onOpen?: (place: PagePlace) => void;
+} & ({ readonly session: PageSession } | { readonly location: PagePlace });
+
+export function PageView(props: PageViewProps) {
+  const given = "location" in props ? props.location : null;
+  const [other, setOther] = useState<PagePlace | null>(null);
+  const location = other ?? given;
+  const { opening, retry } = usePageSession(location);
+  if (location === null) {
+    const { session } = props as { session: PageSession };
+    return <Page session={session} location={null} onBack={props.onBack} onOpen={setOther} />;
+  }
+  if (opening.kind === "open") {
+    return (
+      <Page
+        session={opening.session}
+        location={location}
+        onBack={props.onBack}
+        onOpen={props.onOpen ?? setOther}
+      />
+    );
+  }
+  return (
+    <section
+      aria-label={location.title}
+      className="flex min-h-0 min-w-0 flex-1 flex-col items-start gap-3 bg-background p-4 pt-[calc(1rem+var(--safe-top,0px))] text-foreground text-sm"
+    >
+      {opening.kind === "opening" ? (
+        <p role="status" className="text-muted-foreground">
+          Opening the page…
+        </p>
+      ) : (
+        <p role="alert">{opening.sentence}</p>
+      )}
+      <div className="flex gap-2">
+        {opening.kind === "failed" && (
+          <Button type="button" variant="outline" className="min-h-11" onClick={retry}>
+            Try again
+          </Button>
+        )}
+        {props.onBack !== undefined && (
+          <Button type="button" variant="ghost" className="min-h-11" onClick={props.onBack}>
+            Shelf
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** The notebook a path lies in, by its folder; `null` for a page elsewhere in a drive. */
+function notebookOf(path: string): string | null {
+  const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+  const name = folder.startsWith(`${NOTEBOOKS_FOLDER}/`)
+    ? folder.slice(NOTEBOOKS_FOLDER.length + 1)
+    : "";
+  return name === "" || name.includes("/") ? null : name;
+}
+
+function Page({
+  session,
+  location,
+  onBack,
+  onOpen,
+}: {
+  session: PageSession;
+  /** `null` for a page that is only shown: an older version of a file. */
+  location: PagePlace | null;
+  onBack?: () => void;
+  onOpen: (place: PagePlace) => void;
+}) {
+  const account = useAccountStore((state) => state.vm.id);
+  const handle = useRef<PageHandle | null>(null);
+  /** Where it lies now: a renamed page has another path. */
+  const lies = () => (session as Partial<OpenedPage>).place ?? null;
+  const at = lies();
+  const { server, domain } = location ?? {};
+  const place =
+    server === undefined || domain === undefined || at === null
+      ? null
+      : { server, domain, drive: at.drive };
+
+  // A copy may go to another page of the same account and domain, and nowhere else (INV-2).
+  const clipboard = useMemo((): PageClipboard | null => {
+    if (server === undefined || domain === undefined) return null;
+    const { picture } = session as Partial<OpenedPage>;
+    return {
+      scope: [account ?? "", server, domain].join("\n"),
+      picture: async (src) => (await picture?.(src)) ?? null,
+      addPicture: (file) => session.addImage(file, "picture"),
+    };
+  }, [session, account, server, domain]);
+
+  useEffect(() => {
+    if (onBack === undefined) return;
+    const { setWithin } = keeperbookStore.getState();
+    setWithin(() => handle.current?.back() ?? false);
+    return () => setWithin(null);
+  }, [onBack]);
+
+  const show = useCallback((made: PageEntry) => onOpen(placeOfEntry(made)), [onOpen]);
+  const nowhere = () =>
+    Promise.reject(new ShelfFailure("no_drive", "Choose a drive to start writing."));
+
+  return (
+    <NativeInkProvider>
+      <PageClipboardContext value={clipboard}>
+        <KeeperbookPage
+          ref={handle}
+          session={session}
+          notebookName={at === null ? null : notebookOf(at.path)}
+          account={account ?? undefined}
+          onClose={onBack}
+          onNewPage={async ({ template, title }) => {
+            const path = lies()?.path;
+            if (place === null || path === undefined) return nowhere();
+            const shelf = keeperbookShelf();
+            const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+            const books = await shelf.notebooks(place);
+            const notebook = books.find((one) => one.path === folder) ?? null;
+            show(await shelf.createPage(place, notebook, template, title ?? undefined));
+          }}
+          onRename={
+            place === null || at === null
+              ? undefined
+              : (title) =>
+                  keeperbookShelf().rename(
+                    entryAt(session as OpenedPage, place, lies()?.path ?? at.path),
+                    title,
+                  )
+          }
+          onSaveCopy={
+            place === null
+              ? undefined
+              : async () => {
+                  const { title } = session.model.doc.meta;
+                  const copy = await keeperbookShelf().saveCopy(session, place, title);
+                  if (copy === null) return nowhere();
+                  show(copy);
+                }
+          }
+        />
+      </PageClipboardContext>
+    </NativeInkProvider>
+  );
+}
+
+/** The open page as the shelf knows its pages. */
+function entryAt(
+  session: OpenedPage,
+  place: { server: string; domain: string; drive: string },
+  path: string,
+): PageEntry {
+  return {
+    ...place,
+    id: session.entryId,
+    title: session.model.doc.meta.title,
+    notebook: null,
+    path,
+    changedMs: 0,
+    revision: "",
+    state: session.state.save,
+    conflictCopy: false,
+  };
+}

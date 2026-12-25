@@ -157,7 +157,7 @@ async fn a_changed_row_is_sent_and_an_equal_home_is_not() {
     ticked(&hq, || makidrive.replicate(notes("off"))).await;
     for subscriber in [&mut one, &mut two] {
         let home = subscriber.next().await;
-        assert_eq!(home.hidden_views, ["notes"]);
+        assert_eq!(home.hidden_views, ["notes", "keeperbook"]);
         assert_eq!(stage(&home, "notes"), Stage::Off);
     }
     ticked(&hq, || makidrive.replicate(notes("off"))).await;
@@ -179,7 +179,7 @@ async fn a_failed_read_keeps_the_last_home_and_is_tried_again() {
     makidrive.replicate(notes("off"));
     let mut subscriber = Subscriber::of(&hq);
     subscriber
-        .until(|home| home.hidden_views == ["notes"])
+        .until(|home| home.hidden_views == ["notes", "keeperbook"])
         .await;
 
     // The fake answers an error while its rows are poisoned.
@@ -435,7 +435,7 @@ async fn a_device_is_named_by_its_id_else_by_its_name() {
     )]);
     let by_id = hq.home(DeviceClass::Desktop).expect("open");
     assert!(by_id.faults.is_empty(), "{:?}", by_id.faults);
-    assert_eq!(by_id.hidden_views, ["notes", "graph"]);
+    assert_eq!(by_id.hidden_views, ["notes", "keeperbook", "graph"]);
 
     let file = world
         .data_dir()

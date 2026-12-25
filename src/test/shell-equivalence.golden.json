@@ -370,6 +370,10 @@
             "text": ""
           },
           {
+            "label": "Keeperbook",
+            "text": ""
+          },
+          {
             "label": "Graph",
             "text": ""
           },
@@ -424,6 +428,10 @@
           {
             "label": "Notes",
             "text": "Notes"
+          },
+          {
+            "label": "Keeperbook",
+            "text": "Keeperbook"
           },
           {
             "label": "Graph",
@@ -492,6 +500,10 @@
             "text": ""
           },
           {
+            "label": "Keeperbook",
+            "text": ""
+          },
+          {
             "label": "Graph",
             "text": ""
           },
@@ -554,6 +566,10 @@
           {
             "label": "Notes",
             "text": "Notes"
+          },
+          {
+            "label": "Keeperbook",
+            "text": "Keeperbook"
           },
           {
             "label": "Graph",
@@ -663,6 +679,10 @@
           "text": "Notes"
         },
         {
+          "label": "Keeperbook",
+          "text": "Keeperbook"
+        },
+        {
           "label": "Settings",
           "text": "Settings"
         }
@@ -761,6 +781,10 @@
         {
           "label": "Notes",
           "text": "Notes"
+        },
+        {
+          "label": "Keeperbook",
+          "text": "Keeperbook"
         },
         {
           "label": "Settings",

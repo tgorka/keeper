@@ -1,10 +1,20 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { watchedModel } from "@/lib/keeperbook/session/watched-model";
 import type { SurfaceEvents, SurfaceHandle, ToolState } from "@/lib/keeperbook/tools";
-import type { PagePeer, StrokeElement, TextElement } from "@/lib/keeperbook/types";
+import type {
+  ImageElement,
+  PageElement,
+  PageModel,
+  PagePeer,
+  StrokeElement,
+  TextElement,
+} from "@/lib/keeperbook/types";
 import type { NativeWetInk } from "@/lib/keeperbook/wet-ink";
+import { type PageClipboard, PageClipboardContext } from "./clipboard";
 import { PageSurface } from "./page-surface";
+import { Stage } from "./stage";
 import { MemoryModel } from "./test/memory-model";
 import { WetInkContext } from "./wet-ink-context";
 
@@ -49,6 +59,8 @@ const TOOLS: ToolState = {
 type Kind = "pen" | "mouse" | "touch";
 type Spot = readonly [number, number, number?];
 
+/** What the browser calls when the surface has another size. */
+let resized: () => void = () => {};
 let node: HTMLElement;
 let handle: SurfaceHandle;
 
@@ -100,28 +112,32 @@ const line = (x0: number, y0: number, x1: number, y1: number, steps = 12): Spot[
   ]);
 
 function mount(
-  model: MemoryModel,
+  model: PageModel,
   tools: Partial<ToolState> = {},
   more: SurfaceEvents & {
     writable?: boolean;
     peers?: PagePeer[];
     native?: NativeWetInk;
+    clipboard?: PageClipboard;
     children?: React.ReactNode;
+    front?: React.ReactNode;
   } = {},
 ) {
   const ref = createRef<SurfaceHandle>();
-  const { native, writable = true, ...props } = more;
+  const { native, clipboard, writable = true, ...props } = more;
   const ui = (now: Partial<ToolState>, extra = {}) => (
-    <WetInkContext.Provider value={native ?? null}>
-      <PageSurface
-        ref={ref}
-        model={model}
-        writable={writable}
-        tools={{ ...TOOLS, ...now }}
-        {...props}
-        {...extra}
-      />
-    </WetInkContext.Provider>
+    <PageClipboardContext value={clipboard ?? null}>
+      <WetInkContext.Provider value={native ?? null}>
+        <PageSurface
+          ref={ref}
+          model={model}
+          writable={writable}
+          tools={{ ...TOOLS, ...now }}
+          {...props}
+          {...extra}
+        />
+      </WetInkContext.Provider>
+    </PageClipboardContext>
   );
   const view = render(ui(tools));
   node = view.getByRole("region", { name: "Writing area" });
@@ -130,9 +146,9 @@ function mount(
   return { ...view, with: (now: Partial<ToolState>, extra = {}) => view.rerender(ui(now, extra)) };
 }
 
-const strokes = (model: MemoryModel) =>
+const strokes = (model: PageModel) =>
   [...model.doc.elements.values()].filter((e): e is StrokeElement => e.type === "stroke");
-const pageY = (model: MemoryModel, e: StrokeElement) =>
+const pageY = (model: PageModel, e: PageElement) =>
   model.doc.bands.findIndex((b) => b.id === e.band) * 40 + e.y;
 /** Page units at the surface's corner; a page of 1200 in a window of 1200 at scale 1 less the desk. */
 const corner = () => handle.toPage(0, 0);
@@ -153,6 +169,16 @@ beforeEach(() => {
   ) {
     return fakeContext(this) as unknown as null;
   });
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(told: () => void) {
+        resized = told;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1280);
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800);
   calls.fill = 0;
@@ -378,17 +404,22 @@ describe("the hand beside the pen", () => {
     expect(model.acts).toEqual([]);
   });
 
-  it("keeps a finger's stroke when another finger lands late", () => {
+  it("moves the page with a second finger that lands late, and keeps what the first drew", () => {
     const model = new MemoryModel();
     mount(model, { fingerDraws: true });
-    down("touch", 5, [100, 100]);
-    move("touch", 5, [200, 100]);
+    down("touch", 5, [100, 400]);
+    move("touch", 5, [200, 400]);
     wait(400);
-    down("touch", 6, [700, 600]);
-    move("touch", 5, [300, 100]);
-    up("touch", 6, [700, 600]);
-    up("touch", 5, [300, 100]);
-    expect(strokes(model)[0].points.slice(-2)).toEqual([2000, 0]);
+    down("touch", 6, [600, 400]);
+    expect(strokes(model)[0].points.slice(-2)).toEqual([1000, 0]);
+    move("touch", 5, [100, 400]);
+    move("touch", 6, [700, 400]);
+    // 400 pixels between the fingers became 600.
+    expect(100 / (handle.toPage(100, 0).x - handle.toPage(0, 0).x)).toBeCloseTo(1.5);
+    up("touch", 6, [700, 400]);
+    up("touch", 5, [100, 400]);
+    expect(strokes(model)).toHaveLength(1);
+    expect(model.acts).toHaveLength(1);
   });
 });
 
@@ -620,6 +651,8 @@ describe("choosing and moving", () => {
     for (const type of data.keys()) {
       data.set(type, "not ours");
     }
+    clipboard("paste");
+    data.clear();
     expect(clipboard("paste").defaultPrevented).toBe(false);
     expect(strokes(model)).toHaveLength(3);
   });
@@ -918,7 +951,7 @@ describe("the page and the view", () => {
 
 describe("the native layer", () => {
   it("gets the style before the pen comes and is told when the ink is dry", () => {
-    const native = { setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
+    const native = { drawing: true, setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
     const model = new MemoryModel();
     const view = mount(model, {}, { native });
     expect(native.setStyle.mock.lastCall?.[0].pen).toMatchObject({ width: 2.4, opacity: 1 });
@@ -1044,6 +1077,494 @@ it("fits a board once when the paper becomes one", () => {
   wait(50);
   expect(handle.toPage(1280 - 16, 0).x).toBeCloseTo(2400, 0);
   expect(handle.toPage(16, 0).x).toBeCloseTo(0, 0);
+});
+
+describe("the right to write goes while the pen is down", () => {
+  it("keeps the stroke here, tells nobody of it, and sends nothing", () => {
+    const inner = new MemoryModel();
+    const sent = vi.fn();
+    const kept = vi.fn();
+    let may = true;
+    const model = watchedModel(inner, sent, () => may, kept);
+    const onTouch = vi.fn();
+    mount(model, {}, { onTouch });
+    down("pen", 1, [100, 100]);
+    move("pen", 1, [200, 100]);
+    may = false;
+    up("pen", 1, [200, 100]);
+    expect(strokes(model)[0].points.slice(-2)).toEqual([1000, 0]);
+    expect(kept).toHaveBeenCalledTimes(1);
+    expect(sent).not.toHaveBeenCalled();
+    expect(onTouch).not.toHaveBeenCalled();
+  });
+
+  it("says nothing of an act that nobody took", () => {
+    const inner = new MemoryModel();
+    let may = true;
+    const model = watchedModel(inner, vi.fn(), () => may);
+    const onTouch = vi.fn();
+    const onRoom = vi.fn();
+    const view = mount(model, {}, { onTouch, onRoom });
+    draw("pen", 1, line(100, 100, 200, 100));
+    onTouch.mockClear();
+    may = false;
+    view.with({ tool: "eraser" });
+    draw("pen", 1, line(150, 60, 150, 130));
+    view.with({ tool: "room" });
+    draw("pen", 1, [[600, 300]]);
+    expect(strokes(model)).toHaveLength(1);
+    expect(onTouch).not.toHaveBeenCalled();
+    expect(onRoom).not.toHaveBeenCalled();
+  });
+});
+
+describe("nothing but the nib decides where ink lies", () => {
+  const start = () => {
+    const model = new MemoryModel();
+    const view = mount(model);
+    down("pen", 1, [300, 150]);
+    move("pen", 1, [350, 250]);
+    return { model, view, band: model.doc.bands[3].id };
+  };
+  const landed = (model: MemoryModel, band: string) => {
+    up("pen", 1, [400, 260]);
+    expect(strokes(model)[0]).toMatchObject({ band, x: 260, y: 30 });
+    expect(strokes(model)[0].points.slice(-2)).toEqual([1000, 1100]);
+  };
+
+  it("stays in the band of the first touch when rows come in between that and the pen", () => {
+    const { model, band } = start();
+    act(() => model.remote({ kind: "room", before: model.doc.bands[5].id, count: 2 }));
+    landed(model, band);
+  });
+
+  it("is not moved by a turned device, whose new view waits for the pen", () => {
+    const { model, band } = start();
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(1280);
+    act(() => resized());
+    landed(model, band);
+    expect(handle.toPage(800, 0).x).toBeCloseTo(1200);
+  });
+
+  it("is not moved by a zoom, a scroll or another paper meanwhile", () => {
+    const { model, band } = start();
+    act(() => {
+      handle.zoomTo(1.25);
+      handle.fitWidth();
+      handle.scrollToElement("none");
+    });
+    act(() => model.remote({ kind: "meta", meta: { template: "board", width: 2400 } }));
+    act(() => handle.fitWidth());
+    landed(model, band);
+    // Then the wider paper is shown whole.
+    wait(50);
+    expect(handle.toPage(1264, 0).x).toBeCloseTo(2400, 0);
+  });
+
+  it("ends a stroke whose capture is lost with its last reading, not with that event's place", () => {
+    const { model } = start();
+    send("lostpointercapture", "pen", 1, [0, 0, 0], { buttons: 0 });
+    expect(strokes(model)[0].points.slice(-2)).toEqual([500, 1000]);
+  });
+
+  it("ends a stroke whose pen went up unheard before the pen moves on above the paper", () => {
+    const { model } = start();
+    hover([900, 600]);
+    expect(strokes(model)[0].points.slice(-2)).toEqual([500, 1000]);
+    draw("pen", 1, line(900, 600, 950, 600));
+    expect(strokes(model)).toHaveLength(2);
+  });
+
+  it("rubs out nothing on the way of a pen that no longer touches", () => {
+    const model = new MemoryModel();
+    const view = mount(model);
+    draw("pen", 1, line(300, 100, 340, 100));
+    draw("pen", 1, line(700, 100, 740, 100));
+    view.with({ tool: "eraser" });
+    down("pen", 1, [320, 80]);
+    move("pen", 1, [320, 100]);
+    hover([720, 100]);
+    down("pen", 1, [900, 500]);
+    up("pen", 1, [900, 500]);
+    expect(strokes(model).map((s) => s.x)).toEqual([660]);
+  });
+});
+
+describe("below the page's last row", () => {
+  it("writes, grows and undoes in one act, each thing in the band where it stands", () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(1280);
+    const model = new MemoryModel();
+    mount(model);
+    // Scale 2/3: 1600 units of page end at pixel 1067, the paper goes on to the end of the window.
+    draw("pen", 1, line(200, 1200, 300, 1200));
+    expect(model.acts).toHaveLength(1);
+    const [stroke] = strokes(model);
+    expect(stroke.band).toBe(model.doc.bands[45].id);
+    expect(stroke.y).toBe(0);
+    act(() => void model.undo());
+    expect(model.doc.bands).toHaveLength(40);
+    expect(model.canUndo).toBe(false);
+  });
+});
+
+it("reads the heights of text boxes once for an act, and not at all for ink alone", () => {
+  const model = new MemoryModel();
+  const bands = model.doc.bands;
+  const elements: PageElement[] = Array.from({ length: 300 }, (_, i) => ({
+    type: "stroke",
+    id: `s${String(i).padStart(9, "0")}`,
+    rev: 1,
+    band: bands[2 + (i % 10)].id,
+    x: 100 + i,
+    y: 5,
+    kind: "pen",
+    ink: "ink",
+    width: 2,
+    points: [0, 0, 50, 50],
+    pressure: null,
+  }));
+  model.remote({ kind: "add", elements });
+  mount(model, { tool: "lasso" });
+  const heights = vi.spyOn(Stage.prototype, "heights");
+  act(() => handle.select(elements.map((e) => e.id)));
+  down("pen", 1, [300, 200]);
+  move("pen", 1, [320, 220]);
+  up("pen", 1, [320, 220]);
+  wait(50);
+  expect(model.acts).toHaveLength(1);
+  expect(heights).not.toHaveBeenCalled();
+  act(() =>
+    model.remote({
+      kind: "add",
+      elements: [
+        {
+          type: "text",
+          id: "t000000001",
+          rev: 1,
+          band: bands[3].id,
+          x: 100,
+          y: 0,
+          w: 200,
+          ink: "ink",
+          size: "body",
+          html: "Words",
+        },
+      ],
+    }),
+  );
+  act(() => handle.select(["t000000001", ...elements.map((e) => e.id)]));
+  down("pen", 1, [300, 200]);
+  move("pen", 1, [320, 220]);
+  heights.mockClear();
+  up("pen", 1, [320, 220]);
+  // Once to put them down, once to show the frame around them.
+  expect(heights.mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+describe("a selection somebody else changes", () => {
+  it("is given up and told, so that nothing deletes their work", () => {
+    const model = new MemoryModel();
+    const onSelection = vi.fn();
+    const onSelectionLost = vi.fn();
+    const view = mount(model, {}, { onSelection, onSelectionLost });
+    draw("pen", 1, line(140, 100, 240, 100));
+    draw("pen", 1, line(140, 300, 240, 300));
+    view.with({ tool: "lasso" });
+    const [mine, other] = strokes(model);
+    act(() => handle.select([mine.id]));
+    act(() => model.remote({ kind: "replace", elements: [{ ...other, x: 500 }] }));
+    act(() => model.remote({ kind: "room", before: model.doc.bands[1].id, count: 1 }));
+    expect(onSelectionLost).not.toHaveBeenCalled();
+    act(() => model.remote({ kind: "replace", elements: [{ ...mine, x: 500 }] }));
+    expect(onSelectionLost).toHaveBeenCalledTimes(1);
+    expect(onSelection).toHaveBeenLastCalledWith([]);
+    act(() => handle.deleteSelection());
+    expect(strokes(model)).toHaveLength(2);
+  });
+
+  it("stays through one's own undo", () => {
+    const model = new MemoryModel();
+    const onSelectionLost = vi.fn();
+    const view = mount(model, {}, { onSelectionLost });
+    draw("pen", 1, line(140, 100, 240, 100));
+    view.with({ tool: "lasso" });
+    act(() => handle.select([strokes(model)[0].id]));
+    act(() => handle.recolourSelection("red"));
+    act(() => void model.undo());
+    expect(onSelectionLost).not.toHaveBeenCalled();
+  });
+});
+
+describe("copies between pages", () => {
+  const picture: ImageElement = {
+    type: "image",
+    id: "i000000001",
+    rev: 1,
+    band: "",
+    x: 100,
+    y: 0,
+    w: 200,
+    h: 100,
+    src: "assets/one.png",
+    alt: "Lake",
+  };
+  const clipboardOf = (scope: string, files: Record<string, Blob> = {}) => ({
+    scope,
+    picture: vi.fn(async (src: string) => files[src] ?? null),
+    addPicture: vi.fn(async (file: Blob) => `assets/stored${file.size}.png`),
+  });
+  const data = new Map<string, string>();
+  const clip = async (name: "copy" | "paste") => {
+    const event = new Event(name, { bubbles: true, cancelable: true });
+    const clipboardData = {
+      setData: (type: string, value: string) => data.set(type, value),
+      getData: (type: string) => data.get(type) ?? "",
+    };
+    Object.defineProperty(event, "clipboardData", { value: clipboardData });
+    await act(async () => {
+      node.dispatchEvent(event);
+      for (let i = 0; i < 12; i += 1) {
+        await Promise.resolve();
+      }
+    });
+  };
+  /** A page with a stroke, words and a picture, all of it copied; then closed. */
+  const copied = async (from: PageClipboard) => {
+    const model = new MemoryModel();
+    const view = mount(model, { tool: "lasso" }, { clipboard: from });
+    act(() =>
+      model.remote({
+        kind: "add",
+        elements: [
+          { ...picture, band: model.doc.bands[30].id },
+          { ...picture, id: "i000000002", src: "assets/gone.png", band: model.doc.bands[31].id },
+          {
+            type: "text",
+            id: "t000000001",
+            rev: 1,
+            band: model.doc.bands[30].id,
+            x: 400,
+            y: 0,
+            w: 200,
+            ink: "ink",
+            size: "body",
+            html: "Words",
+          },
+        ],
+      }),
+    );
+    act(() => handle.select([...model.doc.elements.keys()]));
+    await clip("copy");
+    view.unmount();
+  };
+
+  it("bring their pictures to the other page's own folder, and say which stayed behind", async () => {
+    await copied(clipboardOf("me|hq|alpha", { "assets/one.png": new Blob(["12345"]) }));
+    const onSay = vi.fn();
+    const there = clipboardOf("me|hq|alpha");
+    const model = new MemoryModel();
+    mount(model, { tool: "lasso" }, { clipboard: there, onSay });
+    await clip("paste");
+    const now = [...model.doc.elements.values()];
+    expect(now.map((e) => (e.type === "image" ? e.src : e.type))).toEqual([
+      "assets/stored5.png",
+      "text",
+    ]);
+    expect(there.addPicture).toHaveBeenCalledTimes(1);
+    expect(onSay).toHaveBeenCalledWith("A picture could not be copied.");
+    // Where one looks, not 1,200 units down where it stood.
+    expect(pageY(model, now[0])).toBe(80);
+    expect(model.acts).toHaveLength(1);
+  });
+
+  it.each([
+    ["another domain", "me|hq|beta"],
+    ["another account", "you|hq|alpha"],
+    ["a page without a place", null],
+  ])("never reach %s, not even on the way back", async (_, scope) => {
+    await copied(clipboardOf("me|hq|alpha", { "assets/one.png": new Blob(["12345"]) }));
+    const onSay = vi.fn();
+    const model = new MemoryModel();
+    const clipboard = scope === null ? undefined : clipboardOf(scope);
+    const view = mount(model, { tool: "lasso" }, { clipboard, onSay });
+    await clip("paste");
+    expect(model.doc.elements.size).toBe(0);
+    expect(onSay).toHaveBeenCalledWith("This was copied somewhere else and can’t be pasted here.");
+    view.unmount();
+    const back = new MemoryModel();
+    mount(back, { tool: "lasso" }, { clipboard: clipboardOf("me|hq|alpha"), onSay });
+    await clip("paste");
+    expect(back.doc.elements.size).toBe(0);
+  });
+});
+
+describe("rows with something keeper cannot read", () => {
+  const strange = '<aside data-future="7">someone\'s work, a new kind of thing</aside>\n';
+  const page = (onRoom = vi.fn(), onSay = vi.fn()) => {
+    const model = new MemoryModel();
+    const text = model.text.replace("</section>\n", `${strange}</section>\n`);
+    model.acceptRemote(text);
+    mount(model, { tool: "room" }, { onRoom, onSay });
+    return { model, onRoom, onSay };
+  };
+
+  it("are full: the gesture stops there and tells what really went", () => {
+    const { model, onRoom } = page();
+    down("pen", 1, [600, 160]);
+    move("pen", 1, [600, -20]);
+    wait(20);
+    expect(node.textContent).toContain("Only empty rows can be removed.");
+    up("pen", 1, [600, -20]);
+    expect(onRoom).toHaveBeenCalledExactlyOnceWith(-3);
+    expect(model.doc.bands).toHaveLength(37);
+    expect(model.text).toContain(strange);
+  });
+
+  it("say so when nothing went, instead of a row that is still there", () => {
+    const { model, onRoom, onSay } = page();
+    draw("pen", 1, [
+      [600, 40],
+      [600, 0],
+    ]);
+    expect(model.doc.bands).toHaveLength(40);
+    expect(onRoom).not.toHaveBeenCalled();
+    expect(onSay).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("making room by keys", () => {
+  const press = (key: string) => {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    act(() => void node.dispatchEvent(event));
+    return event.defaultPrevented;
+  };
+  const page = () => {
+    const model = new MemoryModel();
+    const onRoom = vi.fn();
+    const view = mount(model, {}, { onRoom });
+    draw("pen", 1, line(140, 300, 240, 300));
+    draw("pen", 1, line(140, 500, 240, 500));
+    model.acts.length = 0;
+    view.with({ tool: "room" });
+    const heights = () =>
+      strokes(model)
+        .map((s) => pageY(model, s))
+        .sort((a, b) => a - b);
+    return { model, view, onRoom, heights };
+  };
+
+  it("chooses the row by arrows and the number by plus and minus, and Enter does it", () => {
+    const { model, onRoom, heights } = page();
+    // It begins in the middle of what is seen: 800 pixels, row 10.
+    expect(press("ArrowDown")).toBe(true);
+    expect(node.textContent).toContain("Row 11. Add 1 row");
+    press("ArrowDown");
+    press("+");
+    press("+");
+    expect(node.textContent).toContain("Row 12. Add 3 rows");
+    expect(model.acts).toEqual([]);
+    expect(corner()).toEqual({ x: -40, y: 0 });
+    press("Enter");
+    expect(heights()).toEqual([300, 620]);
+    expect(onRoom).toHaveBeenCalledExactlyOnceWith(3);
+    expect(model.acts).toHaveLength(1);
+    expect(node.textContent).not.toContain("Row");
+  });
+
+  it("takes empty rows out, no more than there are", () => {
+    const { heights, onRoom } = page();
+    press("-");
+    expect(node.textContent).toContain("Remove 1 row");
+    press("ArrowDown");
+    press("-");
+    press("-");
+    press("-");
+    expect(node.textContent).toContain("Only empty rows can be removed.");
+    press("Enter");
+    // Rows 9 to 11, after the row of the first stroke and before the line at row 12.
+    expect(onRoom).toHaveBeenCalledExactlyOnceWith(-3);
+    expect(heights()).toEqual([300, 380]);
+  });
+
+  it("is given up by Escape, a press, or another tool, and leaves the keys alone with those", () => {
+    const { model, view } = page();
+    press("ArrowDown");
+    expect(press("Escape")).toBe(true);
+    press("ArrowDown");
+    act(() => expect(handle.cancelGesture()).toBe(true));
+    press("ArrowDown");
+    view.with({ tool: "pen" });
+    expect(node.textContent).not.toContain("Row");
+    expect(press("Enter")).toBe(false);
+    expect(press("ArrowDown")).toBe(true);
+    expect(corner().y).toBe(60);
+    expect(model.acts).toEqual([]);
+  });
+
+  it("shows the row it is at", () => {
+    page();
+    for (let i = 0; i < 25; i += 1) {
+      press("ArrowDown");
+    }
+    // Row 35 at 1,400 of 1,600.
+    expect(corner().y).toBeGreaterThan(600);
+  });
+});
+
+describe("a native layer that is not there after all", () => {
+  it("draws the wet stroke itself, and still tells the layer when the ink is dry", () => {
+    const native = { drawing: false, setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
+    const model = new MemoryModel();
+    mount(model, {}, { native });
+    const drawn = calls.fill;
+    draw("pen", 1, line(100, 100, 200, 100));
+    expect(calls.fill).toBeGreaterThan(drawn + 5);
+    expect(native.dried).toHaveBeenCalledTimes(1);
+    native.drawing = true;
+    const now = calls.fill;
+    down("pen", 1, [100, 200]);
+    move("pen", 1, [200, 200]);
+    expect(calls.fill).toBe(now);
+    up("pen", 1, [200, 200]);
+  });
+});
+
+it("keeps the caret in sight by its own view, at the person's own typing only", () => {
+  const front = (
+    // biome-ignore lint/a11y/useSemanticElements: the page's own editor is one of these.
+    <div
+      role="textbox"
+      tabIndex={0}
+      aria-label="Words"
+      contentEditable
+      suppressContentEditableWarning
+    >
+      Words
+    </div>
+  );
+  const view = mount(new MemoryModel(), { tool: "text" }, { front });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 1280, 800),
+  );
+  Range.prototype.getClientRects = () => [new DOMRect(300, 760, 1, 40)] as unknown as DOMRectList;
+  const box = view.getByLabelText("Words");
+  document.getSelection()?.collapse(box.firstChild, 3);
+  wait(50);
+  expect(corner().y).toBe(0);
+  act(() => void box.dispatchEvent(new Event("input", { bubbles: true })));
+  wait(50);
+  // Its line ends at 800 and belongs 48 above the end of what is seen.
+  expect(corner().y).toBe(48);
+});
+
+it("never lets the browser scroll the box under the ink", () => {
+  mount(new MemoryModel());
+  expect(node.className).toContain("overflow-clip");
+  node.scrollTop = 567;
+  act(() => void node.dispatchEvent(new Event("scroll")));
+  expect(node.scrollTop).toBe(0);
 });
 
 it("shows the others by name where they worked last, for a while", () => {

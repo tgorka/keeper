@@ -11,6 +11,8 @@ import {
 import type { PageSurfaceProps, SurfaceHandle } from "@/lib/keeperbook/tools";
 import { BAND_HEIGHT, type PagePeer } from "@/lib/keeperbook/types";
 import { cn } from "@/lib/utils";
+import { forgetForeignClip, PageClipboardContext } from "./clipboard";
+import { changeRoom } from "./gestures";
 import { Paper } from "./paper";
 import { PointerInput } from "./pointer-input";
 import { freeAbove, nearestCut } from "./room";
@@ -33,17 +35,14 @@ function changeRows(stage: Stage, rows: number): number {
   const bands = stage.doc.bands;
   const cut = nearestCut(Math.ceil(stage.view.y / BAND_HEIGHT) * BAND_HEIGHT, bands.length, placed);
   if (rows > 0) {
-    stage.apply({ kind: "room", before: bands[cut]?.id ?? null, count: rows });
-    stage.input.onRoom?.(rows);
-    return rows;
+    return changeRoom(stage, { kind: "room", before: bands[cut]?.id ?? null, count: rows });
   }
   // The first free rows from there on, so that something below comes nearer.
   for (let end = Math.min(bands.length, cut - rows); end > cut; end -= 1) {
     const free = Math.min(end - cut, freeAbove(end, bands.length, placed));
     if (free > 0) {
-      stage.apply({ kind: "close", bands: bands.slice(end - free, end).map((b) => b.id) });
-      stage.input.onRoom?.(-free);
-      return -free;
+      const empty = bands.slice(end - free, end).map((b) => b.id);
+      return changeRoom(stage, { kind: "close", bands: empty });
     }
   }
   return 0;
@@ -59,6 +58,7 @@ export function PageSurface(
   const { model, writable, tools, children, front, className, ref } = props;
   const native = useContext(WetInkContext);
   const holes = useContext(WetInkHolesContext);
+  const clipboard = useContext(PageClipboardContext);
   const doc = useSyncExternalStore(
     (listener) => model.subscribe(listener),
     () => model.doc,
@@ -74,6 +74,7 @@ export function PageSurface(
     tools,
     native,
     holes,
+    clipboard,
     peers: props.peers ?? NOBODY,
     railSide: props.railSide ?? "left",
     onSheet: setSheet,
@@ -84,6 +85,7 @@ export function PageSurface(
     onSelectionLost: props.onSelectionLost,
     onGesture: props.onGesture,
     onRoom: props.onRoom,
+    onSay: props.onSay,
     onView: props.onView,
     onTouch: props.onTouch,
     onPlaceText: props.onPlaceText,
@@ -113,7 +115,7 @@ export function PageSurface(
   }, []);
 
   useLayoutEffect(() => {
-    if (stage.current && stage.current.modelIs(model) === false) {
+    if (stage.current && stage.current.page !== model) {
       pointers.current?.finishAll();
       stage.current.setModel(model);
     }
@@ -121,9 +123,14 @@ export function PageSurface(
   }, [model]);
 
   useLayoutEffect(() => {
+    if (firstInput.current.tools.tool !== tools.tool) {
+      pointers.current?.dropKeyed();
+    }
     firstInput.current = input;
     stage.current?.setInput(input);
   });
+
+  useLayoutEffect(() => forgetForeignClip(model, clipboard), [model, clipboard]);
 
   useImperativeHandle(
     ref,
@@ -162,7 +169,7 @@ export function PageSurface(
       // biome-ignore lint/a11y/noNoninteractiveTabindex: the page scrolls, zooms and undoes by keys.
       tabIndex={0}
       className={cn(
-        "touch-callout-none relative size-full select-none overflow-hidden overscroll-contain outline-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2",
+        "touch-callout-none relative size-full select-none overflow-clip overscroll-contain outline-none focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2",
         className,
       )}
       style={{ touchAction: "none" }}
@@ -193,6 +200,7 @@ export function PageSurface(
       </div>
       <canvas ref={layer("overlay")} style={GLASS} />
       <div ref={layer("notes")} aria-hidden="true" style={FILL} />
+      <div ref={layer("spoken")} aria-live="polite" className="sr-only" />
     </div>
   );
 }
