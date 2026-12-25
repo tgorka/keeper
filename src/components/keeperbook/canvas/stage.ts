@@ -1,0 +1,1185 @@
+import { type Box, EMPTY_BOX, isEmptyBox, unionBox } from "@/lib/keeperbook/ink/geometry";
+import { GridIndex } from "@/lib/keeperbook/ink/grid-index";
+import {
+  ELEMENT_ATTRIBUTE,
+  type SurfaceEvents,
+  type SurfaceGesture,
+  type ToolState,
+} from "@/lib/keeperbook/tools";
+import {
+  BAND_HEIGHT,
+  type InkName,
+  type PageChange,
+  type PageElement,
+  type PageModel,
+  type PageOp,
+  type PagePeer,
+  type StrokeElement,
+} from "@/lib/keeperbook/types";
+import type { NativeWetInk, WetInkRect } from "@/lib/keeperbook/wet-ink";
+import { InkLayer, type InkSource, type PlacedStroke, type Viewport } from "./ink-layer";
+import { type Anchor, anchorAt, findAnchor, PageLayout } from "./layout";
+import type { Ctx } from "./paint";
+import { PeerNotes } from "./peer-notes";
+import type { Placed } from "./room";
+import { RoomHandle } from "./room-handle";
+import {
+  cornersOf,
+  frameOf,
+  type LooseElement,
+  lastRowOf,
+  loosen,
+  moved,
+  recoloured,
+  renewed,
+  settle,
+} from "./selection-ops";
+import {
+  clampScale,
+  clampView,
+  type Extent,
+  FOLLOW_MOVE_MS,
+  FOLLOW_REST_MS,
+  fitScale,
+  followBy,
+  growthFor,
+  sheetHeight,
+  type View,
+  zoomAbout,
+} from "./view";
+import { clearCanvas } from "./wet-stroke";
+
+export interface StageDom {
+  readonly root: HTMLElement;
+  readonly sheet: HTMLElement;
+  readonly marks: HTMLElement;
+  readonly world: HTMLElement;
+  readonly inks: HTMLElement;
+  readonly wet: HTMLCanvasElement;
+  readonly front: HTMLElement;
+  readonly overlay: HTMLCanvasElement;
+  readonly notes: HTMLElement;
+}
+
+export interface StageInput extends SurfaceEvents {
+  readonly writable: boolean;
+  readonly tools: ToolState;
+  readonly peers: readonly PagePeer[];
+  readonly railSide: "left" | "right";
+  readonly native: NativeWetInk | null;
+  readonly holes: readonly WetInkRect[];
+  /** The paper drawn: at least down to the end of the window. */
+  readonly onSheet: (height: number) => void;
+}
+
+/** What a gesture under way adds to the stage. */
+export interface ActiveGesture {
+  readonly kind: SurfaceGesture;
+  /** Page height at which the pointer works: what is there stays there when others move rows. */
+  readonly at?: () => number;
+  /** Draws on the overlay, in page units. `px` is one screen pixel. */
+  readonly paint?: (ctx: Ctx, px: number) => void;
+  /** The page changed under the gesture. */
+  readonly changed?: (touched: ReadonlySet<string> | null) => void;
+}
+
+interface Motion {
+  /** Moves the view; answers whether it goes on. */
+  step(now: number): boolean;
+}
+
+const ZOOM_REST_MS = 140;
+/** Time in a frame for tiles nobody sees yet. */
+const SPARE_MS = 5;
+const FAR = 1e7;
+
+const easeOut = (t: number) => 1 - (1 - t) ** 3;
+
+/**
+ * Everything on the screen of a page: the view, the ink in its layers, the selection. It draws, keeps up with the
+ * model and applies acts to it; what pointers mean is decided in `pointer-input.ts`.
+ */
+export class Stage {
+  view: View = { scale: 1, x: 0, y: 0 };
+  width = 0;
+  height = 0;
+  ratio = 1;
+  layout: PageLayout;
+  /** Boxes of the strokes on the page. */
+  readonly strokes = new GridIndex();
+  selected: ReadonlySet<string> = new Set();
+  gesture: ActiveGesture | null = null;
+  /** Whether a pen hovers: answered by the pointer input. */
+  penNear: () => boolean = () => false;
+
+  readonly roomHandle: RoomHandle;
+
+  private model: PageModel;
+  private leaveModel: () => void;
+  private readonly inkLayer: InkLayer;
+  private readonly markLayer: InkLayer;
+  private readonly wetCtx: Ctx | null;
+  private readonly overlayCtx: Ctx | null;
+  private readonly peerNotes: PeerNotes;
+  /** What stands for a stroke while the eraser is down. */
+  private rests = new Map<string, readonly PlacedStroke[]>();
+  private lifted: ReadonlySet<string> = new Set();
+  private liftedLayers: InkLayer[] = [];
+  private liftedWidths = new Map<HTMLElement, string>();
+  private colours = new Map<string, string>();
+  private frame = 0;
+  private motion: Motion | null = null;
+  private zoomRest = 0;
+  private zooming = false;
+  private stillTimer = 0;
+  private followTimer = 0;
+  private followFrom: number | null = null;
+  private wetClear = 0;
+  private resizeWaits = false;
+  private drawnOverlay = false;
+  private toldView = "";
+  private toldBounds = "";
+  private toldSheet = 0;
+  private toldNative = "";
+  private readonly reduced: MediaQueryList | null;
+
+  constructor(
+    readonly dom: StageDom,
+    model: PageModel,
+    public input: StageInput,
+  ) {
+    this.model = model;
+    this.layout = new PageLayout(model.doc);
+    this.markLayer = new InkLayer(dom.marks, this.source(true, false));
+    this.inkLayer = new InkLayer(dom.inks, this.source(false, false));
+    // The browser may show this canvas ahead of the page (KB/AD-7).
+    this.wetCtx = dom.wet.getContext("2d", { desynchronized: true });
+    this.overlayCtx = dom.overlay.getContext("2d");
+    this.peerNotes = new PeerNotes(dom.notes, this);
+    this.roomHandle = new RoomHandle(this);
+    this.reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+    this.leaveModel = model.subscribe((change) => this.changed(change));
+    this.indexAll();
+    this.resize();
+  }
+
+  close(): void {
+    this.leaveModel();
+    cancelAnimationFrame(this.frame);
+    cancelAnimationFrame(this.wetClear);
+    window.clearTimeout(this.zoomRest);
+    window.clearTimeout(this.stillTimer);
+    window.clearTimeout(this.followTimer);
+    this.peerNotes.close();
+    this.roomHandle.remove();
+    this.drop();
+    this.inkLayer.remove();
+    this.markLayer.remove();
+    this.input.native?.release();
+  }
+
+  // --- what the host gives -------------------------------------------------------------------
+
+  setModel(model: PageModel): void {
+    if (model === this.model) {
+      return;
+    }
+    this.leaveModel();
+    this.model = model;
+    this.leaveModel = model.subscribe((change) => this.changed(change));
+    this.layout = new PageLayout(model.doc);
+    this.stopMotion();
+    this.drop();
+    this.rests.clear();
+    this.indexAll();
+    this.select([]);
+    this.invalidateAll();
+    this.view = clampView(
+      { scale: fitScale(this.width, model.doc.meta.width), x: 0, y: 0 },
+      this.extent(),
+    );
+    this.schedule();
+  }
+
+  modelIs(model: PageModel): boolean {
+    return this.model === model;
+  }
+
+  setInput(input: StageInput): void {
+    const before = this.input;
+    this.input = input;
+    if (before.native !== input.native) {
+      before.native?.release();
+      this.toldNative = "";
+    }
+    if (before.tools.tool !== input.tools.tool) {
+      this.stopFollow();
+      const keeps = ["lasso", "text", "picture"].includes(input.tools.tool);
+      if (!keeps && this.selected.size > 0) {
+        this.select([]);
+      }
+    }
+    if (before.peers !== input.peers) {
+      this.peerNotes.update(input.peers);
+    }
+    this.schedule();
+  }
+
+  /** The paper changed between light and dark, or the inks did. */
+  recolour(): void {
+    const before = [...this.colours];
+    this.colours.clear();
+    if (before.some(([name, value]) => this.colour(name) !== value)) {
+      this.invalidateAll();
+    }
+    this.schedule();
+  }
+
+  resize(): void {
+    if (this.gesture) {
+      // Nothing may move under a touching pen; the stroke is put right after it (design §1).
+      this.resizeWaits = true;
+      return;
+    }
+    this.resizeWaits = false;
+    const { root, wet, overlay } = this.dom;
+    const width = root.clientWidth;
+    const height = root.clientHeight;
+    const ratio = Math.min(3, window.devicePixelRatio || 1);
+    if (width === this.width && height === this.height && ratio === this.ratio) {
+      return;
+    }
+    const first = this.width === 0;
+    const before = this.extent();
+    const percent = first ? 1 : this.view.scale / fitScale(before.width, before.pageWidth);
+    const seen = before.width / this.view.scale;
+    const room = before.pageWidth - seen;
+    const across = room > 0 ? this.view.x / room : 0;
+    this.width = width;
+    this.height = height;
+    this.ratio = ratio;
+    for (const canvas of [wet, overlay]) {
+      canvas.width = Math.round(width * ratio);
+      canvas.height = Math.round(height * ratio);
+    }
+    const extent = this.extent();
+    const scale = clampScale(fitScale(width, extent.pageWidth) * percent, extent);
+    const x = (extent.pageWidth - width / scale) * across;
+    this.view = clampView({ scale, x, y: this.view.y }, extent);
+    this.drawnOverlay = true;
+    this.schedule();
+  }
+
+  // --- the view ------------------------------------------------------------------------------
+
+  get fit(): number {
+    return fitScale(this.width, this.layout.doc.meta.width);
+  }
+
+  extent(): Extent {
+    return {
+      width: this.width,
+      height: this.height,
+      pageWidth: this.layout.doc.meta.width,
+      pageHeight: this.layout.height,
+    };
+  }
+
+  toPage(px: number, py: number): { x: number; y: number } {
+    return { x: this.view.x + px / this.view.scale, y: this.view.y + py / this.view.scale };
+  }
+
+  local(clientX: number, clientY: number): { x: number; y: number } {
+    const box = this.dom.root.getBoundingClientRect();
+    return { x: clientX - box.left, y: clientY - box.top };
+  }
+
+  setView(view: View): void {
+    if (view.scale !== this.view.scale) {
+      this.zooming = true;
+      window.clearTimeout(this.zoomRest);
+      this.zoomRest = window.setTimeout(() => {
+        this.zooming = false;
+        this.schedule();
+      }, ZOOM_REST_MS);
+    }
+    this.view = view;
+    this.schedule();
+  }
+
+  /** Puts the view where it may rest, with a short move unless the person wants none. */
+  settleView(ms = 200): void {
+    this.moveTo(clampView(this.view, this.extent()), ms);
+  }
+
+  zoomTo(scale: number, px = this.width / 2, py = this.height / 2): void {
+    this.stopMotion();
+    const extent = this.extent();
+    this.setView(clampView(zoomAbout(this.view, clampScale(scale, extent), px, py), extent));
+  }
+
+  fitWidth(): void {
+    this.zoomTo(this.fit);
+  }
+
+  scrollBy(dx: number, dy: number): void {
+    this.stopMotion();
+    const { scale, x, y } = this.view;
+    this.setView(clampView({ scale, x: x + dx / scale, y: y + dy / scale }, this.extent()));
+  }
+
+  scrollToElement(id: string): void {
+    const box = this.boxOf(id);
+    if (!box) {
+      return;
+    }
+    const middle = (box.y0 + box.y1) / 2 - this.height / 2 / this.view.scale;
+    const across = (box.x0 + box.x1) / 2 - this.width / 2 / this.view.scale;
+    this.stopFollow();
+    this.moveTo(clampView({ scale: this.view.scale, x: across, y: middle }, this.extent()), 200);
+  }
+
+  moveTo(to: View, ms: number): void {
+    const from = this.view;
+    this.motion = null;
+    if (ms === 0 || this.reduced?.matches) {
+      this.setView(to);
+      return;
+    }
+    if (to.x === from.x && to.y === from.y && to.scale === from.scale) {
+      return;
+    }
+    const start = performance.now();
+    this.motion = {
+      step: (now) => {
+        const t = Math.min(1, Math.max(0, (now - start) / ms));
+        const k = easeOut(t);
+        this.setView({
+          scale: from.scale + (to.scale - from.scale) * k,
+          x: from.x + (to.x - from.x) * k,
+          y: from.y + (to.y - from.y) * k,
+        });
+        return t < 1;
+      },
+    };
+    this.schedule();
+  }
+
+  /** Lets the page run on after a finger let go, `vx`, `vy` in pixels per millisecond. */
+  coast(vx: number, vy: number): void {
+    if (this.reduced?.matches || Math.hypot(vx, vy) < 0.08) {
+      this.settleView();
+      return;
+    }
+    let last = performance.now();
+    let speedX = vx;
+    let speedY = vy;
+    this.motion = {
+      step: (now) => {
+        const ms = Math.min(48, Math.max(0, now - last));
+        last = now;
+        const { scale, x, y } = this.view;
+        const next = { scale, x: x - (speedX * ms) / scale, y: y - (speedY * ms) / scale };
+        const held = clampView(next, this.extent());
+        this.setView(held);
+        const slower = Math.exp(-ms / 325);
+        speedX = Math.abs(held.x - next.x) > 1e-6 ? 0 : speedX * slower;
+        speedY = Math.abs(held.y - next.y) > 1e-6 ? 0 : speedY * slower;
+        return Math.hypot(speedX, speedY) > 0.02;
+      },
+    };
+    this.schedule();
+  }
+
+  /** Any input stops what moves by itself, where it is. */
+  stopMotion(): void {
+    this.motion = null;
+    this.stopFollow();
+  }
+
+  // --- moving up at the bottom -----------------------------------------------------------------
+
+  /** After writing that reached down to page height `y`. */
+  followAfter(y: number): void {
+    this.followFrom = this.input.tools.follow ? y : null;
+    this.restartFollow();
+  }
+
+  /** The pen left: from now on it rests. */
+  restartFollow(): void {
+    window.clearTimeout(this.followTimer);
+    if (this.followFrom !== null) {
+      this.followTimer = window.setTimeout(() => this.follow(), FOLLOW_REST_MS);
+    }
+  }
+
+  private follow(): void {
+    if (this.followFrom === null || this.gesture || this.penNear()) {
+      // A hovering pen is about to write; `restartFollow` comes when it leaves.
+      return;
+    }
+    const by = followBy(this.view, this.height, this.followFrom);
+    this.followFrom = null;
+    if (by > 0) {
+      const { scale, x, y } = this.view;
+      this.moveTo(clampView({ scale, x, y: y + by }, this.extent()), FOLLOW_MOVE_MS);
+    }
+  }
+
+  stopFollow(): void {
+    window.clearTimeout(this.followTimer);
+    this.followFrom = null;
+  }
+
+  // --- gestures --------------------------------------------------------------------------------
+
+  begin(gesture: ActiveGesture): void {
+    this.stopMotion();
+    this.gesture = gesture;
+    this.roomHandle.hide();
+    this.input.onGesture?.(gesture.kind);
+    this.redrawOverlay();
+  }
+
+  end(gesture: ActiveGesture): void {
+    if (this.gesture !== gesture) {
+      return;
+    }
+    this.gesture = null;
+    this.input.onGesture?.(null);
+    if (this.resizeWaits) {
+      this.resize();
+    }
+    this.redrawOverlay();
+  }
+
+  // --- the model -------------------------------------------------------------------------------
+
+  get doc() {
+    return this.layout.doc;
+  }
+
+  apply(ops: PageOp | readonly PageOp[]): void {
+    this.model.apply(ops);
+    if (this.model.doc !== this.layout.doc) {
+      this.changed({
+        doc: this.model.doc,
+        touched: null,
+        bandsChanged: true,
+        origin: "local",
+      });
+    }
+  }
+
+  undo(): void {
+    if (!this.gesture && this.model.canUndo) {
+      this.stopMotion();
+      this.model.undo();
+    }
+  }
+
+  redo(): void {
+    if (!this.gesture && this.model.canRedo) {
+      this.stopMotion();
+      this.model.redo();
+    }
+  }
+
+  /** The paper shown may be longer than the page. Whoever writes there makes it real first. */
+  private needRow(row: number): void {
+    const missing = row + 1 - this.layout.doc.bands.length;
+    if (missing > 0) {
+      this.apply({ kind: "room", before: null, count: missing });
+    }
+  }
+
+  private growthOps(bottom: number): PageOp[] {
+    const more = growthFor(bottom, this.layout.doc.bands.length);
+    return more > 0 ? [{ kind: "room", before: null, count: more }] : [];
+  }
+
+  /** Puts elements on the page as one act; the page grows with them. */
+  put(loose: readonly LooseElement[], kind: "add" | "replace"): PageElement[] {
+    this.needRow(lastRowOf(loose));
+    const elements = loose.map(({ element, y }) => settle(this.layout, element, y));
+    let bottom = 0;
+    for (const element of elements) {
+      bottom = Math.max(bottom, this.layout.box(element, this.heights().get(element.id)).y1);
+    }
+    this.apply([{ kind, elements }, ...this.growthOps(bottom)]);
+    return elements;
+  }
+
+  private changed(change: PageChange): void {
+    const before = this.layout;
+    const now = new PageLayout(change.doc, before);
+    this.layout = now;
+    const old = before.doc.bands;
+    const bands = change.doc.bands;
+    let first = 0;
+    if (old === bands) {
+      first = bands.length;
+    } else {
+      while (first < bands.length && first < old.length && bands[first].id === old[first].id) {
+        first += 1;
+      }
+      if (first < old.length) {
+        this.keepInPlace(before, now, first, change.origin);
+      }
+    }
+    if (change.touched === null) {
+      this.indexAll();
+      this.invalidateAll();
+    } else {
+      if (old !== bands && first < old.length) {
+        this.moveRows(first, before);
+      }
+      this.takeTouched(change.touched);
+    }
+    this.selectionChanged(change.touched);
+    this.gesture?.changed?.(change.touched);
+    this.peerNotes.changed(change.touched);
+    if (!this.gesture) {
+      this.view = this.motion ? this.view : clampView(this.view, this.extent());
+    }
+    this.redrawOverlay();
+  }
+
+  /** Rows that came or went above keep what one looks at, or writes at, where it is. */
+  private keepInPlace(
+    before: PageLayout,
+    now: PageLayout,
+    first: number,
+    origin: PageChange["origin"],
+  ): void {
+    const seen = this.gesture?.at?.() ?? this.view.y;
+    const own = origin === "local" || origin === "undo";
+    if (own && first * BAND_HEIGHT >= this.view.y) {
+      return;
+    }
+    const anchor: Anchor | null = anchorAt(before, seen);
+    if (!anchor) {
+      return;
+    }
+    const by = findAnchor(anchor, before, now) - seen;
+    if (by !== 0) {
+      this.view = { ...this.view, y: this.view.y + by };
+      this.motion = null;
+    }
+  }
+
+  private moveRows(first: number, before: PageLayout): void {
+    let top = FAR;
+    for (const element of this.layout.doc.elements.values()) {
+      if (element.type !== "stroke" || before.top(element.band) === this.layout.top(element.band)) {
+        continue;
+      }
+      const old = this.strokes.box(element.id);
+      const box = this.layout.box(element);
+      top = Math.min(top, box.y0, old?.y0 ?? FAR);
+      this.strokes.set(element.id, box);
+    }
+    if (top < FAR) {
+      this.invalidate({ x0: -FAR, y0: Math.min(top, first * BAND_HEIGHT), x1: FAR, y1: FAR });
+    }
+  }
+
+  private takeTouched(touched: ReadonlySet<string>): void {
+    for (const id of touched) {
+      const old = this.strokes.box(id);
+      const element = this.layout.doc.elements.get(id);
+      if (element?.type !== "stroke") {
+        if (old) {
+          this.strokes.delete(id);
+          this.invalidate(old);
+        }
+        continue;
+      }
+      const box = this.layout.box(element);
+      this.strokes.set(id, box);
+      if (old) {
+        this.invalidate(unionBox(old, box));
+        continue;
+      }
+      if (this.onTop(element, box)) {
+        // The common case, a new stroke: only it is drawn.
+        this.layerOf(element).add(this.placedStroke(element, box));
+      } else {
+        this.invalidate(box);
+      }
+    }
+  }
+
+  private layerOf(stroke: StrokeElement): InkLayer {
+    return stroke.kind === "marker" ? this.markLayer : this.inkLayer;
+  }
+
+  /** Whether nothing of another colour that lies later in the file crosses this stroke. */
+  private onTop(stroke: StrokeElement, box: Box): boolean {
+    for (const id of this.strokes.query(box)) {
+      const other = this.layout.doc.elements.get(id);
+      if (
+        other?.type === "stroke" &&
+        other.ink !== stroke.ink &&
+        (other.kind === "marker") === (stroke.kind === "marker") &&
+        this.layout.place(id) > this.layout.place(stroke.id)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private placedStroke(stroke: StrokeElement, box: Box): PlacedStroke {
+    return { stroke, x: stroke.x, y: this.layout.top(stroke.band) + stroke.y, box };
+  }
+
+  private indexAll(): void {
+    this.strokes.clear();
+    for (const element of this.layout.doc.elements.values()) {
+      if (element.type === "stroke") {
+        this.strokes.set(element.id, this.layout.box(element));
+      }
+    }
+  }
+
+  private source(marks: boolean, lifted: boolean): InkSource {
+    return {
+      colour: (ink) => this.colour(ink),
+      strokesIn: (area) => {
+        const found: { place: number; placed: PlacedStroke }[] = [];
+        for (const id of this.strokes.query(area)) {
+          const element = this.layout.doc.elements.get(id);
+          if (
+            element?.type !== "stroke" ||
+            (element.kind === "marker") !== marks ||
+            this.lifted.has(id) !== lifted
+          ) {
+            continue;
+          }
+          const place = this.layout.place(id);
+          const rests = this.rests.get(id);
+          if (rests) {
+            for (const placed of rests) {
+              found.push({ place, placed });
+            }
+            continue;
+          }
+          const box = this.strokes.box(id) ?? EMPTY_BOX;
+          found.push({ place, placed: this.placedStroke(element, box) });
+        }
+        return found.sort((a, b) => a.place - b.place).map((f) => f.placed);
+      },
+    };
+  }
+
+  // --- strokes under the eraser ------------------------------------------------------------------
+
+  restsOf(id: string): readonly PlacedStroke[] | undefined {
+    return this.rests.get(id);
+  }
+
+  setRests(id: string, rests: readonly PlacedStroke[], stale: Box): void {
+    this.rests.set(id, rests);
+    this.invalidate(stale);
+  }
+
+  clearRest(id: string): void {
+    const box = this.strokes.box(id);
+    if (this.rests.delete(id) && box) {
+      this.invalidate(box);
+    }
+  }
+
+  clearRests(): void {
+    for (const id of this.rests.keys()) {
+      const box = this.strokes.box(id);
+      if (box) {
+        this.invalidate(box);
+      }
+    }
+    this.rests.clear();
+  }
+
+  // --- things being dragged ------------------------------------------------------------------------
+
+  /** Takes elements off the page into layers of their own, so that dragging them only moves these. */
+  lift(ids: ReadonlySet<string>): void {
+    this.drop();
+    this.lifted = ids;
+    this.invalidateIds(ids);
+    this.liftedLayers = [
+      new InkLayer(this.dom.marks, this.source(true, true)),
+      new InkLayer(this.dom.inks, this.source(false, true)),
+    ];
+    this.schedule();
+  }
+
+  /** Shows the lifted elements scaled about `ox`, `oy` and moved by `dx`, `dy`. */
+  carry(dx: number, dy: number, by = 1, ox = 0, oy = 0): void {
+    for (const layer of this.liftedLayers) {
+      layer.displace(ox * (1 - by) + dx, oy * (1 - by) + dy, by);
+    }
+    for (const [id, node] of this.nodes()) {
+      const element = this.layout.doc.elements.get(id);
+      if (!this.lifted.has(id) || !element || element.type === "stroke") {
+        continue;
+      }
+      const y = this.layout.top(element.band) + element.y;
+      const tx = (ox - element.x) * (1 - by) + dx;
+      const ty = (oy - y) * (1 - by) + dy;
+      if (!this.liftedWidths.has(node)) {
+        this.liftedWidths.set(node, node.style.width);
+      }
+      node.style.transformOrigin = "0 0";
+      if (element.type === "text") {
+        // Words keep their size.
+        node.style.transform = `translate(${tx}px, ${ty}px)`;
+        if (by !== 1) {
+          node.style.width = `${element.w * by}px`;
+        }
+      } else {
+        node.style.transform = `translate(${tx}px, ${ty}px) scale(${by})`;
+      }
+    }
+    this.redrawOverlay();
+  }
+
+  /** Puts lifted elements back where the page has them. */
+  drop(): void {
+    if (this.lifted.size === 0 && this.liftedLayers.length === 0) {
+      return;
+    }
+    const ids = this.lifted;
+    this.lifted = new Set();
+    for (const layer of this.liftedLayers) {
+      layer.remove();
+    }
+    this.liftedLayers = [];
+    for (const [node, width] of this.liftedWidths) {
+      node.style.transform = "";
+      node.style.transformOrigin = "";
+      node.style.width = width;
+    }
+    this.liftedWidths.clear();
+    this.invalidateIds(ids);
+    this.schedule();
+  }
+
+  private invalidateIds(ids: ReadonlySet<string>): void {
+    let area = EMPTY_BOX;
+    for (const id of ids) {
+      area = unionBox(area, this.strokes.box(id) ?? EMPTY_BOX);
+    }
+    if (!isEmptyBox(area)) {
+      this.invalidate(area);
+    }
+  }
+
+  // --- text and pictures -----------------------------------------------------------------------------
+
+  private nodes(): Map<string, HTMLElement> {
+    const nodes = new Map<string, HTMLElement>();
+    for (const layer of [this.dom.world, this.dom.front]) {
+      for (const node of layer.querySelectorAll<HTMLElement>(`[${ELEMENT_ATTRIBUTE}]`)) {
+        nodes.set(node.getAttribute(ELEMENT_ATTRIBUTE) ?? "", node);
+      }
+    }
+    return nodes;
+  }
+
+  /** Heights of the text boxes as they are drawn. */
+  heights(): ReadonlyMap<string, number> {
+    const heights = new Map<string, number>();
+    for (const [id, node] of this.nodes()) {
+      if (node.offsetHeight > 0) {
+        heights.set(id, node.offsetHeight);
+      }
+    }
+    return heights;
+  }
+
+  boxOf(id: string, heights?: ReadonlyMap<string, number>): Box | null {
+    const element = this.layout.doc.elements.get(id);
+    if (!element) {
+      return null;
+    }
+    return element.type === "stroke"
+      ? (this.strokes.box(id) ?? null)
+      : this.layout.box(element, (heights ?? this.heights()).get(id));
+  }
+
+  /** Text boxes and pictures, in drawing order. */
+  others(): { element: PageElement; box: Box }[] {
+    const heights = this.heights();
+    const found: { element: PageElement; box: Box }[] = [];
+    for (const element of this.layout.doc.elements.values()) {
+      if (element.type !== "stroke") {
+        found.push({ element, box: this.layout.box(element, heights.get(element.id)) });
+      }
+    }
+    return found;
+  }
+
+  placed(): Placed[] {
+    const heights = this.heights();
+    const all: Placed[] = [];
+    for (const element of this.layout.doc.elements.values()) {
+      const box = this.boxOf(element.id, heights);
+      if (box) {
+        all.push({ id: element.id, row: this.layout.row(element.band) ?? 0, box });
+      }
+    }
+    return all;
+  }
+
+  // --- the selection -----------------------------------------------------------------------------------
+
+  select(ids: Iterable<string>): void {
+    const next = new Set([...ids].filter((id) => this.layout.doc.elements.has(id)));
+    if (next.size === this.selected.size && [...next].every((id) => this.selected.has(id))) {
+      return;
+    }
+    this.selected = next;
+    this.input.onSelection?.([...next]);
+    this.redrawOverlay();
+  }
+
+  private selectionChanged(touched: ReadonlySet<string> | null): void {
+    if ([...this.selected].some((id) => !this.layout.doc.elements.has(id))) {
+      this.select(this.selected);
+    } else if (touched === null || [...this.selected].some((id) => touched.has(id))) {
+      this.redrawOverlay();
+    }
+  }
+
+  selectionBox(): Box | null {
+    if (this.selected.size === 0) {
+      return null;
+    }
+    const heights = this.heights();
+    let box = EMPTY_BOX;
+    for (const id of this.selected) {
+      box = unionBox(box, this.boxOf(id, heights) ?? EMPTY_BOX);
+    }
+    return isEmptyBox(box) ? null : box;
+  }
+
+  selectedLoose(): LooseElement[] {
+    return [...this.layout.doc.elements.values()]
+      .filter((element) => this.selected.has(element.id))
+      .map((element) => loosen(this.layout, element));
+  }
+
+  deleteSelection(): void {
+    if (this.selected.size > 0 && this.input.writable && !this.gesture) {
+      this.apply({ kind: "remove", ids: [...this.selected] });
+      this.select([]);
+      this.input.onTouch?.(null);
+    }
+  }
+
+  recolourSelection(ink: InkName): void {
+    const elements = recoloured(
+      this.selectedLoose().map((l) => l.element),
+      ink,
+    );
+    if (elements.length > 0 && this.input.writable && !this.gesture) {
+      this.apply({ kind: "replace", elements });
+      this.input.onTouch?.(elements[0].id);
+    }
+  }
+
+  duplicateSelection(): void {
+    this.paste(this.selectedLoose(), 1);
+  }
+
+  /** Puts copies `times` steps beside the originals and selects them. */
+  paste(loose: readonly LooseElement[], times: number): void {
+    if (loose.length === 0 || !this.input.writable || this.gesture) {
+      return;
+    }
+    const heights = this.heights();
+    let box = EMPTY_BOX;
+    for (const { element, y } of loose) {
+      const own = this.layout.box(element, heights.get(element.id));
+      const at = this.layout.top(element.band) + element.y;
+      box = unionBox(box, { ...own, y0: own.y0 - at + y, y1: own.y1 - at + y });
+    }
+    const right = Math.max(0, this.layout.doc.meta.width - box.x1);
+    const copies = this.put(renewed(moved(loose, Math.min(right, 20 * times), 40 * times)), "add");
+    this.select(copies.map((c) => c.id));
+    this.input.onTouch?.(copies[0].id);
+  }
+
+  // --- drawing --------------------------------------------------------------------------------------------
+
+  /** Value of an ink on the paper as it is now; an ink nobody defined is drawn as `ink`. */
+  colour(ink: string): string {
+    const known = this.colours.get(ink);
+    if (known !== undefined) {
+      return known;
+    }
+    const style = getComputedStyle(this.dom.root);
+    const read = (name: string) => style.getPropertyValue(`--kb-ink-${name}`).trim();
+    const value = read(ink) || read("ink") || style.color || "currentColor";
+    this.colours.set(ink, value);
+    return value;
+  }
+
+  /** A colour of the paper's own, or keeper's token for it. */
+  private paperColour(own: string, token: string): string {
+    const style = getComputedStyle(this.dom.root);
+    return style.getPropertyValue(own).trim() || style.getPropertyValue(token).trim() || "canvas";
+  }
+
+  get paper(): string {
+    return this.paperColour("--kb-paper", "--background");
+  }
+
+  get warning(): string {
+    return this.paperColour("--kb-warn", "--held");
+  }
+
+  private layers(): InkLayer[] {
+    return [this.markLayer, this.inkLayer, ...this.liftedLayers];
+  }
+
+  private invalidate(area: Box): void {
+    this.markLayer.invalidate(area);
+    this.inkLayer.invalidate(area);
+    this.schedule();
+  }
+
+  private invalidateAll(): void {
+    for (const layer of this.layers()) {
+      layer.invalidate(null);
+    }
+    this.schedule();
+  }
+
+  redrawOverlay(): void {
+    this.drawnOverlay = true;
+    this.schedule();
+  }
+
+  schedule(): void {
+    if (this.frame === 0) {
+      this.frame = requestAnimationFrame((now) => {
+        this.frame = 0;
+        this.draw(now);
+      });
+    }
+  }
+
+  private draw(now: number): void {
+    if (this.motion && !this.motion.step(now)) {
+      this.motion = null;
+    }
+    this.place();
+    const port: Viewport = {
+      view: this.view,
+      width: this.width,
+      height: this.height,
+      ratio: this.ratio,
+    };
+    let left = false;
+    const until = performance.now() + SPARE_MS;
+    for (const layer of this.layers()) {
+      layer.show(port, !this.zooming);
+      left = layer.flush(until) || left;
+    }
+    if (this.drawnOverlay) {
+      this.drawnOverlay = false;
+      this.drawOverlay();
+    }
+    this.tell();
+    if (left || this.motion) {
+      this.schedule();
+    }
+  }
+
+  /** Draws stale tiles in sight now, before the wet stroke goes. */
+  flushNow(): void {
+    for (const layer of this.layers()) {
+      layer.flush();
+    }
+  }
+
+  private place(): void {
+    const { view, dom } = this;
+    const key = `${view.scale}|${view.x}|${view.y}|${this.ratio}`;
+    const height = sheetHeight(this.extent(), view.scale);
+    if (height !== this.toldSheet) {
+      this.toldSheet = height;
+      dom.sheet.style.height = `${height}px`;
+      this.input.onSheet(height);
+    }
+    dom.sheet.style.width = `${this.layout.doc.meta.width}px`;
+    if (dom.sheet.dataset.place === key) {
+      return;
+    }
+    dom.sheet.dataset.place = key;
+    const snap = (v: number) => Math.round(v * this.ratio) / this.ratio;
+    const transform = `translate(${snap(-view.x * view.scale)}px,${snap(-view.y * view.scale)}px) scale(${view.scale})`;
+    for (const node of [dom.sheet, dom.world, dom.front]) {
+      node.style.transform = transform;
+      // While it moves the page is a layer of its own; at rest it is drawn sharp again.
+      node.style.willChange = "transform";
+    }
+    window.clearTimeout(this.stillTimer);
+    this.stillTimer = window.setTimeout(() => {
+      for (const node of [dom.sheet, dom.world, dom.front]) {
+        node.style.willChange = "";
+      }
+      dom.sheet.style.setProperty("--kb-scale", String(this.view.scale));
+    }, ZOOM_REST_MS);
+    this.drawnOverlay = true;
+  }
+
+  private drawOverlay(): void {
+    const ctx = this.overlayCtx;
+    this.peerNotes.place();
+    if (!ctx) {
+      return;
+    }
+    clearCanvas(this.dom.overlay, ctx);
+    const { view, ratio } = this;
+    const s = view.scale * ratio;
+    ctx.setTransform(s, 0, 0, s, -view.x * s, -view.y * s);
+    const px = 1 / view.scale;
+    ctx.save();
+    if (this.gesture?.paint) {
+      this.gesture.paint(ctx, px);
+    } else {
+      const box = this.selectionBox();
+      if (box) {
+        this.paintFrame(ctx, px, box);
+      }
+    }
+    ctx.restore();
+  }
+
+  paintFrame(ctx: Ctx, px: number, box: Box): void {
+    const frame = frameOf(box, this.view.scale);
+    ctx.strokeStyle = this.colour("blue");
+    ctx.lineWidth = 1.5 * px;
+    ctx.setLineDash([5 * px, 4 * px]);
+    ctx.strokeRect(frame.x0, frame.y0, frame.x1 - frame.x0, frame.y1 - frame.y0);
+    ctx.setLineDash([]);
+    if (!this.input.writable) {
+      return;
+    }
+    ctx.fillStyle = this.paper;
+    for (const [x, y] of cornersOf(frame)) {
+      ctx.beginPath();
+      ctx.arc(x, y, 6 * px, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
+  private tell(): void {
+    const { view } = this;
+    const fit = this.fit;
+    const key = `${view.scale}|${view.x}|${view.y}|${fit}`;
+    if (key !== this.toldView) {
+      this.toldView = key;
+      this.input.onView?.({ ...view, fit });
+    }
+    const box = this.gesture ? null : this.selectionBox();
+    let bounds = null;
+    if (box) {
+      const frame = frameOf(box, view.scale);
+      const root = this.dom.root.getBoundingClientRect();
+      bounds = {
+        x: root.left + (frame.x0 - view.x) * view.scale,
+        y: root.top + (frame.y0 - view.y) * view.scale,
+        width: (frame.x1 - frame.x0) * view.scale,
+        height: (frame.y1 - frame.y0) * view.scale,
+      };
+    }
+    const boundsKey = JSON.stringify(bounds);
+    if (boundsKey !== this.toldBounds) {
+      const first = this.toldBounds === "";
+      this.toldBounds = boundsKey;
+      if (!first || bounds) {
+        this.input.onSelectionBounds?.(bounds);
+      }
+    }
+    this.tellNative();
+  }
+
+  // --- the wet stroke -----------------------------------------------------------------------------------------
+
+  /** The canvas for a stroke under way, cleared. */
+  openWet(marker: boolean): Ctx | null {
+    cancelAnimationFrame(this.wetClear);
+    clearCanvas(this.dom.wet, this.wetCtx);
+    // A highlight lies on top until its place under the ink is drawn: only then translucent (design §2).
+    this.dom.wet.style.opacity = marker ? "0.65" : "";
+    return this.wetCtx;
+  }
+
+  /** The dry stroke is drawn: the wet one goes once that is on the screen, or both would miss one frame. */
+  closeWet(native: boolean): void {
+    if (native) {
+      this.input.native?.dried();
+    }
+    cancelAnimationFrame(this.wetClear);
+    this.wetClear = requestAnimationFrame(() => {
+      this.wetClear = requestAnimationFrame(() => clearCanvas(this.dom.wet, this.wetCtx));
+    });
+  }
+
+  /** Tells the native layer what the pen draws; never while it draws. */
+  private tellNative(): void {
+    const { native, tools, writable, holes } = this.input;
+    if (!native || this.gesture || document.visibilityState === "hidden") {
+      return;
+    }
+    const root = this.dom.root.getBoundingClientRect();
+    const marker = tools.tool === "marker";
+    const preset = marker ? tools.marker : tools.pen;
+    const style = {
+      pen:
+        writable && (marker || tools.tool === "pen")
+          ? {
+              color: this.hex(this.colour(preset.ink)),
+              width: preset.width * this.view.scale,
+              opacity: marker ? 0.65 : 1,
+            }
+          : null,
+      area: { x: root.left, y: root.top, width: root.width, height: root.height },
+      holes,
+    };
+    const key = JSON.stringify(style);
+    if (key !== this.toldNative) {
+      this.toldNative = key;
+      native.setStyle(style);
+    }
+  }
+
+  /** The page is hidden: the native layer goes, and comes back with the page. */
+  setHidden(hidden: boolean): void {
+    if (hidden) {
+      this.input.native?.release();
+      this.toldNative = "";
+    } else {
+      this.schedule();
+    }
+  }
+
+  /** Any CSS colour as `#rrggbb`: a canvas answers opaque colours in that form. */
+  private hex(colour: string): string {
+    const ctx = this.overlayCtx;
+    if (!ctx || /^#[0-9a-f]{6}$/i.test(colour)) {
+      return colour;
+    }
+    ctx.save();
+    ctx.fillStyle = colour;
+    const value = String(ctx.fillStyle);
+    ctx.restore();
+    return value;
+  }
+}

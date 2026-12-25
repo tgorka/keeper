@@ -267,6 +267,30 @@ describe("erasing and choosing", () => {
     expect(cutLine(dot, { x: 2, y: 0 }, { x: 2, y: 0 }, 5)).toEqual([]);
   });
 
+  it("never loses a rest, however often its cut end is touched again", () => {
+    const next = random(77);
+    for (let round = 0; round < 400; round += 1) {
+      let rests: InkPoint[][] = [
+        [
+          { x: 0, y: 0, r: 1.2 },
+          { x: 200, y: 0, r: 1.2 },
+        ],
+      ];
+      const x = 60 + next() * 80;
+      let y = -20;
+      for (let i = 0; i < 12; i += 1) {
+        const to = y + 40 / 12;
+        rests = rests.flatMap((rest) => cutLine(rest, { x, y }, { x, y: to }, 10) ?? [rest]);
+        // Saved points are whole tenths: a cut end lies a little inside or outside the edge.
+        rests = rests.map((rest) => rest.map((p) => ({ ...p, x: Math.round(p.x * 10) / 10 })));
+        y = to;
+      }
+      expect(rests).toHaveLength(2);
+      expect(rests[0][0].x).toBe(0);
+      expect(rests[1][rests[1].length - 1].x).toBe(200);
+    }
+  });
+
   it("hits a line crossed between two of its points", () => {
     const long: InkPoint[] = [
       { x: 0, y: 0, r: 1 },

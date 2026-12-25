@@ -79,7 +79,10 @@ export function cutLine(
         low += third;
       }
     }
-    const nearest = (low + high) / 2;
+    // The search comes close to an end but never quite there, and an end may be the only place that is touched.
+    const nearest = [(low + high) / 2, 0, 1].reduce((best, t) =>
+      clear(between(p, q, t)) < clear(between(p, q, best)) ? t : best,
+    );
     if (clear(between(p, q, nearest)) > 0) {
       rest.push(q);
       continue;
