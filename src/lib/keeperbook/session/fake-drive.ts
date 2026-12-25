@@ -127,6 +127,8 @@ export class FakeDrive {
   /** Whether the core takes `expected_revision` and `create`, and a `writer`. */
   relies = true;
   knowsWriters = true;
+  /** What every live edit is refused with. */
+  refuses: string | null = null;
   /** Whether this device's core keeps with a live text which acts it holds. */
   knowsHolds = true;
   private openings = 0;
@@ -766,6 +768,11 @@ export class FakeDrive {
       : [];
     const news = named.filter(([, last]) => last > 0);
     const splices = input.splices as { from: number; to: number; insert: string }[];
+    if (this.refuses !== null) {
+      const { text } = local;
+      const refused_code = this.refuses;
+      return { ...this.liveState(id, local), accepted: false, text, flushed: false, refused_code };
+    }
     const editId = Number(input.client_edit_id);
     if (
       splices.length > 0 &&
