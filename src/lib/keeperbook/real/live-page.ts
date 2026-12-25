@@ -25,7 +25,7 @@ import type {
   TextSplice,
 } from "../types";
 import { BAND_HEIGHT } from "../types";
-import { type RealCore, until } from "./real-core";
+import { type RealCore, sleep, until } from "./real-core";
 
 /** Letters of this block are written once in a trial, so each can be looked for. */
 const GLYPHS_FROM = 0x4e00;
@@ -127,6 +127,8 @@ function lettersOf(doc: PageDoc): Map<string, string> {
 
 /** One person at the page, however its text reaches the core. */
 export abstract class Someone {
+  /** What this person is at, for a trial that does not go on. */
+  step = "";
   /** A new one each time the page is opened again. */
   model: PageModel = createPageModel("");
   constructor(
@@ -334,7 +336,7 @@ export class SessionPage extends Someone {
       read: (id) => (window.alive ? disk.read(id) : never()),
       pictures: (owner) => (window.alive ? disk.pictures(owner) : never()),
     };
-    this.session = await openPageSession({
+    const opening = openPageSession({
       client: mine,
       target,
       entryId: this.entryId,
@@ -343,6 +345,12 @@ export class SessionPage extends Someone {
       principal: this.core.actor,
       reads,
     });
+    // It never waits for a connection, so it is soon there or refused.
+    const late = sleep(45_000).then(() => {
+      throw new Error(`not in 45000 ms: ${this.core.actor}'s page is open`);
+    });
+    late.catch(() => {});
+    this.session = await Promise.race([opening, late]);
     this.model = this.session.model;
     await until(`${this.core.actor} is live`, () => this.session?.state.live !== false, 20_000);
   }

@@ -13,7 +13,7 @@
  * The domain is a throwaway one with a drive `main` and its people `ann`, `ben`, `cid` (who write) and `rea`
  * (who reads). `KEEPER_HQ_LIVE_CONTROL`, optional, is a URL whose `/down` and `/up` stop and start the server.
  */
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -66,6 +66,16 @@ export async function until(
 export async function control(what: "down" | "up"): Promise<void> {
   const answer = await fetch(`${process.env.KEEPER_HQ_LIVE_CONTROL}/${what}`, { method: "POST" });
   if (!answer.ok) throw new Error(`the server's control: ${answer.status}`);
+}
+
+/** What the server and its database wait for, where the control tells it. */
+export async function serverWaits(): Promise<string> {
+  const { KEEPER_HQ_LIVE_CONTROL } = process.env;
+  if (!KEEPER_HQ_LIVE_CONTROL) return "no control";
+  const answer = await fetch(`${KEEPER_HQ_LIVE_CONTROL}/waits`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  return answer.text();
 }
 
 /** The way from one device to the server: cut, it is a device without a network. */
@@ -211,6 +221,20 @@ class Process {
     this.write({ id, stop: true });
   }
 
+  /** What its threads do, by gdb; where there is none, or it is gone, that. */
+  stacks(): Promise<string> {
+    const { pid, exitCode, signalCode } = this.child;
+    if (exitCode !== null || signalCode !== null) {
+      return Promise.resolve(`ended: ${exitCode ?? signalCode}`);
+    }
+    const args = ["-p", String(pid), "-batch", "-ex", "thread apply all backtrace 30"];
+    return new Promise((resolve) => {
+      execFile("gdb", args, { timeout: 30_000, maxBuffer: 1e8 }, (error, out) =>
+        resolve(out || String(error)),
+      );
+    });
+  }
+
   async end(signal: "SIGKILL" | null): Promise<void> {
     if (signal === null) this.child.stdin.end();
     else this.child.kill(signal);
@@ -310,6 +334,15 @@ export class RealCore {
 
   async state(): Promise<{ link: string; pending: number }> {
     return (await this.process.ask({ state: true })) as { link: string; pending: number };
+  }
+
+  /** What this core waits for, for a trial that does not go on. */
+  async inside(): Promise<string> {
+    const late = sleep(3_000).then(() => "does not answer");
+    const state = await Promise.race([this.state().then(JSON.stringify), late]).catch(String);
+    const { said } = this.process;
+    const waits = this.unanswered.join(", ") || "nothing";
+    return `replica ${state}; not answered: ${waits}; said: ${said.slice(-2_000)}\n${await this.process.stacks()}`;
   }
 
   /** Until the replica is linked and holds the drive. */

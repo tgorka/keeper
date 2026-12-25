@@ -31,17 +31,22 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
       away = 4 + Math.floor(random() * 12);
       page.core.offline();
     }
+    page.step = `act ${i}`;
     randomAct(trial, page, random);
     // The app ends as when the system kills it: what its journal had written down is all that is left here.
     if (random() < KILLS) {
       // Without a journal only what the core was given is anybody's to bring back.
       await (THROUGH === "session" ? sleep(30) : page.flush());
+      page.step = `killed after act ${i}`;
       page.drop();
       await page.core.kill();
       away = 0;
       page.core.online();
+      page.step = `starts again after act ${i}`;
       await page.core.startAgain();
+      page.step = `connects after act ${i}`;
       await page.core.connected();
+      page.step = `opens the page after act ${i}`;
       await page.join();
       trial.ledger.acts.killed = (trial.ledger.acts.killed ?? 0) + 1;
     }
@@ -49,6 +54,7 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
     await sleep(random() * 60);
   }
   page.core.online();
+  page.step = "through";
 }
 
 describe.skipIf(missing !== null)(

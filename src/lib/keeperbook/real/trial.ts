@@ -4,7 +4,7 @@ import { expect } from "vitest";
 import { newPageText, parsePage } from "../format";
 import type { PageTemplate } from "../types";
 import { Ledger, type Someone, sitDown } from "./live-page";
-import { RealCore, until } from "./real-core";
+import { RealCore, serverWaits, until } from "./real-core";
 
 let pages = 0;
 const run = Date.now().toString(36);
@@ -73,33 +73,37 @@ export async function told(
   trial: Trial,
   run: () => Promise<void>,
   people = trial.people,
-  withinMs = 90_000,
+  withinMs = 60_000,
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      const open = trial.people.map(({ core, told: how }) => {
-        return `${core.actor}: waits for ${core.unanswered.join(", ") || "nothing"}; ${how}`;
-      });
-      reject(new Error(`not over in ${withinMs} ms\n${open.join("\n")}`));
-    }, withinMs);
+    timer = setTimeout(() => reject(new Error(`not in ${withinMs} ms: the whole case`)), withinMs);
   });
   try {
     await Promise.race([run(), late]);
   } catch (error) {
     const dir = process.env.KEEPERBOOK_TRACE;
     if (dir && !existsSync(`${dir}/${trial.entryId}.json`)) {
+      // At once: a run that is cut off tells its reasons nowhere else.
+      const lost = people.map((page) => trial.ledger.losses(page.text).join("\n"));
+      const waits = String(error).includes("not in ") ? await everybodyWaits(trial) : "";
+      const why = `${String(error)}\n${lost.join("\n--\n")}\n${waits}`;
+      writeFileSync(`${dir}/${trial.entryId}.txt`, why);
       const all = trial.people.flatMap(({ core }) => core.trace).sort((a, b) => a.ms - b.ms);
       writeFileSync(`${dir}/${trial.entryId}.json`, JSON.stringify(all));
-      // At once: a run that is cut off tells its reasons nowhere else.
-      const lost = people.map((page) => trial.ledger.losses(page.text));
-      const why = `${String(error)}\n${lost.map((one) => one.join("\n")).join("\n--\n")}\n`;
-      writeFileSync(`${dir}/${trial.entryId}.txt`, why);
     }
     throw error;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** What every page, its core and the server wait for. */
+async function everybodyWaits(trial: Trial): Promise<string> {
+  const each = trial.people.map(async ({ core, step, told: how }) => {
+    return `== ${core.actor}, at: ${step}; the page: ${how}\n${await core.inside()}`;
+  });
+  return (await Promise.all([...each, serverWaits().catch(String)])).join("\n");
 }
 
 async function proveNow(trial: Trial, people: readonly Someone[]): Promise<void> {

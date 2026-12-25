@@ -234,6 +234,11 @@ async fn serve(core: Core) -> Result<(), Failure> {
 }
 
 fn main() -> Result<(), Failure> {
+    // Whoever looks into a trial that hangs may read this process's stacks.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("KEEPERBOOK_TRACE").is_some() {
+        rustix::process::set_ptracer(rustix::process::PTracer::Any)?;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let core = open(&args)?;
     tokio::runtime::Builder::new_multi_thread()
