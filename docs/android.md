@@ -17,7 +17,7 @@ Play Store or F-Droid build (DW-407).
   for it (below) and uploads the APK as an artifact. The macOS job and the iOS
   compile check must stay green on the same change.
 - **In an emulator** (2026-12-25, Android 17 with WebView 145, x86_64, 2560×1600 at 320 dpi):
-  keeper installs, starts and draws its first page, and the eleven
+  keeper installs, starts and draws its first page, and the
   [device tests](#device-tests) pass — both icons cold and warm, the pen's button, the wet
   stroke. Nobody was signed in, so nothing behind the first page has been seen there.
 - **On Linux:** the secret file's format (`keeper_core::secret_file`, the
@@ -462,6 +462,23 @@ nobody has open live keeps the rule below: a conflict copy.
 It goes live once the server was reached.
 
 No device has run this yet.
+
+## How keeper ends
+
+keeper's process ends with its last window. First it stops every account's sync (at most three
+seconds) and settles the sign-in (at most five), as on every other system. Then it ends itself
+with the signal Android's own `Process.killProcess` sends (`android::end_process`), not with an
+ordinary `exit`: that runs the C++ destructors of every library in the process, Android's
+`libhwui.so` and `libjavacore.so` among them, while Android's UI thread still runs in them, and
+four of ten closings ended in "pthread_mutex_lock called on a destroyed mutex" (Android 17,
+2026-12-25). The `exit` is `tao`'s (`EventLoop::run`, `platform_impl/android/mod.rs`).
+
+**What is on disk then.** Everything keeper has answered for: rows committed to `keeper.db`,
+`archive.db`, the Matrix stores and the drives' replicas (SQLite's log is the system's once
+written, and the next start reads it), the secret file (replaced whole), and files in the drives'
+folders. A page or a note hands over its last words when the window is hidden, which comes before
+it closes. What a program loses at any end is lost here too: a call that was not answered yet. An
+ordinary `exit` would save none of it.
 
 ## Limitations
 

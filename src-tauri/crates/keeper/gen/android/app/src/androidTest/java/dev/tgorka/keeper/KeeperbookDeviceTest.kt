@@ -141,13 +141,25 @@ class KeeperbookDeviceTest {
 
   /**
    * keeper's process ends with its last window, so this case never answers:
-   * `scripts/test-android.sh` asks Android how the process ended.
+   * `scripts/test-android.sh` runs it four times and asks Android how the
+   * process ended. What was saved a moment before must be there the next time: each
+   * run finds the switch the last one turned, and turns it again just before the
+   * end. After four runs it stands as it stood.
    */
   @Test
   fun closingTheLastWindowEndsTheProcess() {
     tap(KEEPER)
     val last = page()
     SystemClock.sleep(1_000)
+    val note = File(app.getExternalFilesDir(null), "device-test/switch")
+    val stands = ask("dnd_get_global", "{}")
+    if (note.exists()) {
+      assertEquals("what the last process saved at its end", note.readText(), stands)
+    }
+    val turned = (stands != "true").toString()
+    note.parentFile?.mkdirs()
+    note.writeText(turned)
+    ask("dnd_set_global", "{enabled:$turned}")
     instrumentation.runOnMainSync { last.finish() }
     SystemClock.sleep(15_000)
     throw AssertionError("keeper's process outlived its last window by 15 s")

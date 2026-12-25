@@ -1528,7 +1528,13 @@ pub fn run_with(mode: Mode) {
         }
         // The last of every end: after the exit above, and by itself for a
         // Mac's own Quit (⌘Q, the menu, the dock), which asks for no exit.
-        tauri::RunEvent::Exit => hq_ipc::settle_for_quit(),
+        tauri::RunEvent::Exit => {
+            hq_ipc::settle_for_quit();
+            // Android's own libraries do not survive an ordinary exit beside
+            // the UI thread that still runs in them.
+            #[cfg(target_os = "android")]
+            android::end_process();
+        }
         // macOS dock-icon click while the window is hidden re-shows + focuses it.
         // Following a notification click (which activates the app), this is the
         // coarse click-through seam (Story 10.4, Option B): summon+focus, then emit a
