@@ -12,6 +12,8 @@ export interface WetInkStyle {
     /** Width in CSS pixels at the present zoom, at full pressure factor 1. */
     readonly width: number;
     readonly opacity: number;
+    /** Whether pressure changes the width; `false` for the highlighter, an even line. */
+    readonly pressed: boolean;
   } | null;
   /** Where the layer may draw, in CSS pixels of the window. */
   readonly area: WetInkRect;

@@ -1,4 +1,4 @@
-import { type Box, EMPTY_BOX, isEmptyBox, unionBox } from "@/lib/keeperbook/ink/geometry";
+import { type Box, EMPTY_BOX, isEmptyBox, moveBox, unionBox } from "@/lib/keeperbook/ink/geometry";
 import { GridIndex } from "@/lib/keeperbook/ink/grid-index";
 import {
   ELEMENT_ATTRIBUTE,
@@ -231,8 +231,8 @@ export class Stage {
     this.colours.clear();
     if (before.some(([name, value]) => this.colour(name) !== value)) {
       this.invalidateAll();
+      this.redrawOverlay();
     }
-    this.schedule();
   }
 
   resize(): void {
@@ -261,6 +261,9 @@ export class Stage {
     for (const canvas of [wet, overlay]) {
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
+      // Its own size, not the box's: that may end between two pixels, and the ink would be stretched.
+      canvas.style.width = `${canvas.width / ratio}px`;
+      canvas.style.height = `${canvas.height / ratio}px`;
     }
     const extent = this.extent();
     const scale = clampScale(fitScale(width, extent.pageWidth) * percent, extent);
@@ -391,6 +394,11 @@ export class Stage {
     this.schedule();
   }
 
+  /** The person wants nothing to move by itself. */
+  get calm(): boolean {
+    return this.reduced?.matches ?? false;
+  }
+
   /** Any input stops what moves by itself, where it is. */
   stopMotion(): void {
     this.motion = null;
@@ -414,8 +422,12 @@ export class Stage {
   }
 
   private follow(): void {
-    if (this.followFrom === null || this.gesture || this.penNear()) {
-      // A hovering pen is about to write; `restartFollow` comes when it leaves.
+    if (this.followFrom === null || this.gesture) {
+      return;
+    }
+    if (this.penNear()) {
+      // A hovering pen is about to write. Not every device says when it leaves, so ask again.
+      this.restartFollow();
       return;
     }
     const by = followBy(this.view, this.height, this.followFrom);
@@ -526,6 +538,15 @@ export class Stage {
       if (first < old.length) {
         this.keepInPlace(before, now, first, change.origin);
       }
+    }
+    if (old !== bands) {
+      this.shiftRests(before);
+    }
+    if (change.doc.meta.width !== before.doc.meta.width) {
+      // Another width of paper: fitted once, at the same height (design §3).
+      const { y } = this.view;
+      this.motion = null;
+      this.setView(clampView({ scale: this.fit, x: 0, y }, this.extent()));
     }
     if (change.touched === null) {
       this.indexAll();
@@ -677,6 +698,20 @@ export class Stage {
 
   restsOf(id: string): readonly PlacedStroke[] | undefined {
     return this.rests.get(id);
+  }
+
+  /** Rests are counted from the top of the page, so they move with their stroke's band. */
+  private shiftRests(before: PageLayout): void {
+    for (const [id, rests] of this.rests) {
+      const stroke = this.layout.doc.elements.get(id);
+      const by = stroke ? this.layout.top(stroke.band) - before.top(stroke.band) : 0;
+      if (by !== 0) {
+        this.rests.set(
+          id,
+          rests.map((r) => ({ ...r, y: r.y + by, box: moveBox(r.box, 0, by) })),
+        );
+      }
+    }
   }
 
   setRests(id: string, rests: readonly PlacedStroke[], stale: Box): void {
@@ -1122,11 +1157,15 @@ export class Stage {
   }
 
   /** The dry stroke is drawn: the wet one goes once that is on the screen, or both would miss one frame. */
-  closeWet(native: boolean): void {
+  closeWet(native: boolean, atOnce = false): void {
     if (native) {
       this.input.native?.dried();
     }
     cancelAnimationFrame(this.wetClear);
+    if (atOnce) {
+      clearCanvas(this.dom.wet, this.wetCtx);
+      return;
+    }
     this.wetClear = requestAnimationFrame(() => {
       this.wetClear = requestAnimationFrame(() => clearCanvas(this.dom.wet, this.wetCtx));
     });
@@ -1148,6 +1187,7 @@ export class Stage {
               color: this.hex(this.colour(preset.ink)),
               width: preset.width * this.view.scale,
               opacity: marker ? 0.65 : 1,
+              pressed: !marker,
             }
           : null,
       area: { x: root.left, y: root.top, width: root.width, height: root.height },

@@ -34,8 +34,8 @@ const FINEST = 0.55;
 const MARGIN = 1;
 
 interface Tile {
-  readonly canvas: HTMLCanvasElement;
-  readonly ctx: Ctx | null;
+  /** Only where there is ink: most of a page, and nearly all of its highlights, is empty. */
+  sheet: { readonly canvas: HTMLCanvasElement; readonly ctx: Ctx } | null;
   readonly column: number;
   readonly row: number;
   readonly area: Box;
@@ -47,6 +47,7 @@ interface Tile {
 class TileSet {
   readonly host: HTMLDivElement;
   readonly tiles = new Map<string, Tile>();
+  private ratio = 1;
 
   constructor(
     /** Device pixels for one page unit. */
@@ -63,6 +64,7 @@ class TileSet {
   /** Moves the tiles under the view and makes those that are missing. Whole device pixels keep them sharp. */
   place(port: Viewport, dx: number, dy: number, by: number): void {
     const { view, ratio } = port;
+    this.ratio = ratio;
     const own = (view.scale * ratio * by) / this.raster;
     const snap = (v: number) => (own === 1 ? Math.round(v * ratio) / ratio : v);
     const left = snap((dx - view.x) * view.scale);
@@ -82,8 +84,7 @@ class TileSet {
         tile.row < r0 - MARGIN - 1 ||
         tile.row > r1 + MARGIN + 1
       ) {
-        tile.canvas.remove();
-        this.spare.push(tile.canvas);
+        this.release(tile);
         this.tiles.delete(key);
       }
     }
@@ -91,20 +92,13 @@ class TileSet {
       for (let column = c0 - MARGIN; column <= c1 + MARGIN; column += 1) {
         const key = `${column}:${row}`;
         if (!this.tiles.has(key)) {
-          this.tiles.set(key, this.make(column, row, ratio));
+          this.tiles.set(key, this.make(column, row));
         }
       }
     }
   }
 
-  private make(column: number, row: number, ratio: number): Tile {
-    const canvas = this.spare.pop() ?? this.host.ownerDocument.createElement("canvas");
-    // Setting the size clears a used one.
-    canvas.width = TILE;
-    canvas.height = TILE;
-    const edge = TILE / ratio;
-    canvas.style.cssText = `position:absolute;left:${column * edge}px;top:${row * edge}px;width:${edge}px;height:${edge}px;display:none`;
-    this.host.append(canvas);
+  private make(column: number, row: number): Tile {
     const size = TILE / this.raster;
     const area = {
       x0: column * size,
@@ -112,19 +106,52 @@ class TileSet {
       x1: (column + 1) * size,
       y1: (row + 1) * size,
     };
-    return { canvas, ctx: canvas.getContext("2d"), column, row, area, stale: area };
+    return { sheet: null, column, row, area, stale: area };
+  }
+
+  /** The tile's canvas, empty when it is new. */
+  private open(tile: Tile): Ctx | null {
+    if (tile.sheet) {
+      return tile.sheet.ctx;
+    }
+    const canvas = this.spare.pop() ?? this.host.ownerDocument.createElement("canvas");
+    // Setting the size clears a used one.
+    canvas.width = TILE;
+    canvas.height = TILE;
+    const edge = TILE / this.ratio;
+    canvas.style.cssText = `position:absolute;left:${tile.column * edge}px;top:${tile.row * edge}px;width:${edge}px;height:${edge}px`;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return null;
+    }
+    this.host.append(canvas);
+    tile.sheet = { canvas, ctx };
+    return ctx;
+  }
+
+  private release(tile: Tile): void {
+    if (tile.sheet) {
+      tile.sheet.canvas.remove();
+      this.spare.push(tile.sheet.canvas);
+      tile.sheet = null;
+    }
   }
 
   /** Draws a stroke on top of what is there. Tiles waiting to be drawn will take it with the rest. */
   add(placed: PlacedStroke): void {
     const colour = this.source.colour(placed.stroke.ink);
     for (const tile of this.tiles.values()) {
-      if (tile.ctx && tile.stale === null && boxesTouch(tile.area, placed.box)) {
-        this.at(tile, tile.ctx, placed);
-        drawStroke(tile.ctx, placed.stroke, colour);
-        tile.canvas.style.display = "";
-      } else if (tile.stale !== null && boxesTouch(tile.area, placed.box)) {
+      if (!boxesTouch(tile.area, placed.box)) {
+        continue;
+      }
+      if (tile.stale !== null) {
         tile.stale = unionBox(tile.stale, placed.box);
+        continue;
+      }
+      const ctx = this.open(tile);
+      if (ctx) {
+        this.at(tile, ctx, placed);
+        drawStroke(ctx, placed.stroke, colour);
       }
     }
   }
@@ -163,10 +190,9 @@ class TileSet {
   }
 
   private draw(tile: Tile): void {
-    const { ctx } = tile;
     const stale = tile.stale;
     tile.stale = null;
-    if (!ctx || !stale) {
+    if (!stale) {
       return;
     }
     // Whole pixels, one more all round: the edge of the cut must not show.
@@ -179,6 +205,21 @@ class TileSet {
       return;
     }
     const whole = x0 === 0 && y0 === 0 && x1 === TILE && y1 === TILE;
+    const area = {
+      x0: (x0 + tile.column * TILE) / this.raster,
+      y0: (y0 + tile.row * TILE) / this.raster,
+      x1: (x1 + tile.column * TILE) / this.raster,
+      y1: (y1 + tile.row * TILE) / this.raster,
+    };
+    const strokes = this.source.strokesIn(area);
+    if (strokes.length === 0 && (whole || !tile.sheet)) {
+      this.release(tile);
+      return;
+    }
+    const ctx = this.open(tile);
+    if (!ctx) {
+      return;
+    }
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (!whole) {
@@ -187,26 +228,16 @@ class TileSet {
       ctx.clip();
     }
     ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
-    const area = {
-      x0: (x0 + tile.column * TILE) / this.raster,
-      y0: (y0 + tile.row * TILE) / this.raster,
-      x1: (x1 + tile.column * TILE) / this.raster,
-      y1: (y1 + tile.row * TILE) / this.raster,
-    };
-    const strokes = this.source.strokesIn(area);
     for (const placed of strokes) {
       this.at(tile, ctx, placed);
       drawStroke(ctx, placed.stroke, this.source.colour(placed.stroke.ink));
     }
     ctx.restore();
-    // An empty tile costs the screen nothing.
-    tile.canvas.style.display = strokes.length > 0 || !whole ? "" : "none";
   }
 
   remove(): void {
     for (const tile of this.tiles.values()) {
-      this.spare.push(tile.canvas);
-      tile.canvas.remove();
+      this.release(tile);
     }
     this.tiles.clear();
     this.host.remove();

@@ -177,12 +177,20 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     stage.paste(clip.loose, clip.pasted);
   });
 
-  window.addEventListener("blur", () => pointers.finishAll(), { signal });
+  // A stroke goes on without the focus; only keys are lost with it.
+  window.addEventListener(
+    "blur",
+    () => {
+      pointers.space = false;
+    },
+    { signal },
+  );
   document.addEventListener(
     "visibilitychange",
     () => {
       const hidden = document.visibilityState === "hidden";
       if (hidden) {
+        pointers.space = false;
         pointers.finishAll();
       }
       stage.setHidden(hidden);
