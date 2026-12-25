@@ -49,6 +49,8 @@ import {
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
+import { openInKeeperbook } from "@/lib/keeperbook/open-place";
+import { isPageName } from "@/lib/keeperbook/page-name";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { filesTargetStore, useFilesTarget } from "@/lib/stores/files-target";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -109,6 +111,7 @@ export function readOnlyViewerFile(
     writeCaveatShort: null,
     writeRefusal: write.writable ? null : write.reason,
     assetUrl: readOnlyFileUrl(root.domain, entry.id),
+    drive: { domain: root.domain, entryId: entry.id },
   };
 }
 
@@ -531,6 +534,12 @@ export function ReadOnlyRootBrowser({
     setNotice(null);
     setOpening(entry.id);
     try {
+      // A page has Keeperbook's whole screen on a phone or a tablet: this pane's pull strip and the
+      // level's swipe zone would take the pen (KB/AD-8).
+      if (phone && isPageName(entry.name)) {
+        if (await openInKeeperbook(root.domain, entry.id, entry.name)) return;
+        if (openTokenRef.current !== token) return;
+      }
       await filesReadonlyGet(root.domain, entry.id);
       if (openTokenRef.current !== token) return;
       setOpen(entry);

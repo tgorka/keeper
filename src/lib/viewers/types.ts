@@ -44,7 +44,8 @@ export type ViewerId =
   | "document"
   | "folder"
   | "unknown"
-  | "transcript";
+  | "transcript"
+  | "keeperbook-page";
 
 /**
  * The format a row names, one per row, stable across releases.
@@ -76,6 +77,7 @@ export type ViewerFormat =
   | "csv"
   | "json"
   | "transcript"
+  | "keeperbook-page"
   | "jsonl"
   | "plain"
   | "source"
@@ -369,6 +371,22 @@ export interface ViewerFile extends ViewerSubject {
    * it as they mount a `keeper-file://` URL.
    */
   readonly assetUrl?: string | null;
+  /**
+   * Which entry of which domain this file is, where the surface opened it by that: what a viewer
+   * needs that edits together with others (Keeperbook, KB/AD-1). Absent for a file known only by its
+   * folder on this device; {@link ViewerFile.profileId} finds the entry then.
+   */
+  readonly drive?: ViewerFileEntry | null;
+}
+
+/** An entry of a drive, as {@link ViewerFile.drive} names it. */
+export interface ViewerFileEntry {
+  /** The agents server, where the surface knows it. */
+  readonly server?: string;
+  readonly domain: string;
+  readonly entryId: string;
+  /** Set for an older version of the file, which nobody writes in: its content id. */
+  readonly contentId?: string;
 }
 
 /**
