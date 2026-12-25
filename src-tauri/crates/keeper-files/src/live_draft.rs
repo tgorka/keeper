@@ -23,7 +23,7 @@ use sha2::{Digest as _, Sha256};
 
 use keeper_files_api::live_file::LiveTextSplice;
 
-use crate::live_editor::{apply_splices_to_str, diff_texts, splices_of_ops};
+use crate::live_editor::{apply_splices_to_str, diff_texts, splices_of_ops, Sent};
 use crate::{FilesError, Layout};
 
 /// One live file's unsent work.
@@ -37,10 +37,10 @@ pub(crate) struct LiveDraft {
     pub opened_by_actor: String,
     /// The text the server and this device last agreed on.
     pub synced_text: String,
-    /// What each edit on its way changed, oldest first: the text after one is the ground of the
-    /// next. Some may have arrived before the opening ended.
+    /// The edits on their way, oldest first: the text after one is the ground of the next. Some
+    /// may have arrived before the opening ended.
     #[serde(default)]
-    pub steps: Vec<Vec<LiveTextSplice>>,
+    pub sent: Vec<DraftStep>,
     /// The text as the person left it.
     pub text: String,
     /// The whole Yjs-v1 document, hex.
@@ -49,32 +49,48 @@ pub(crate) struct LiveDraft {
     pub commits: Vec<String>,
 }
 
+/// One edit on its way ([`Sent`]), as what it changed.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DraftStep {
+    commit: String,
+    client: u64,
+    clock: u32,
+    splices: Vec<LiveTextSplice>,
+}
+
 impl LiveDraft {
-    pub(crate) fn steps_of<'a>(
-        synced: &'a str,
-        texts: impl Iterator<Item = &'a str>,
-    ) -> Vec<Vec<LiveTextSplice>> {
+    pub(crate) fn steps_of(synced: &str, sent: &[Sent]) -> Vec<DraftStep> {
         let mut before = synced;
-        texts
-            .map(|text| {
-                let step = splices_of_ops(&diff_texts(false, before, text));
-                before = text;
-                step
+        sent.iter()
+            .map(|sent| {
+                let splices = splices_of_ops(&diff_texts(false, before, &sent.text));
+                before = &sent.text;
+                DraftStep {
+                    commit: sent.commit.clone(),
+                    client: sent.client,
+                    clock: sent.clock,
+                    splices,
+                }
             })
             .collect()
     }
 
-    /// The text after each of the `steps`.
-    pub(crate) fn texts(&self) -> Vec<String> {
-        let mut texts: Vec<String> = Vec::new();
-        for step in &self.steps {
-            let before = texts.last().unwrap_or(&self.synced_text);
-            let Ok(text) = apply_splices_to_str(before, step) else {
+    /// The edits that were on their way, each with the text after it.
+    pub(crate) fn sent(&self) -> Vec<Sent> {
+        let mut sent: Vec<Sent> = Vec::new();
+        for step in &self.sent {
+            let before = sent.last().map_or(&self.synced_text, |sent| &sent.text);
+            let Ok(text) = apply_splices_to_str(before, &step.splices) else {
                 break;
             };
-            texts.push(text);
+            sent.push(Sent {
+                commit: step.commit.clone(),
+                client: step.client,
+                clock: step.clock,
+                text,
+            });
         }
-        texts
+        sent
     }
 }
 
@@ -189,7 +205,7 @@ mod tests {
             opened_at_ms: 1,
             opened_by_actor: "ana".to_owned(),
             synced_text: "one\n".to_owned(),
-            steps: Vec::new(),
+            sent: Vec::new(),
             text: "one\ntwo\n".to_owned(),
             crdt: "00".to_owned(),
             commits: vec!["c1".to_owned()],

@@ -275,9 +275,9 @@ pub struct ServedRow {
     /// The server's values; bytes as `{"$bytes": hex}`.
     pub values: Map<String, Value>,
     pub version: Option<i64>,
-    /// The values of each write that has not come back with the row, oldest
-    /// first. One that comes back at this moment may be in both.
-    pub waiting: Vec<Map<String, Value>>,
+    /// The commit and the values of each write that has not come back with the
+    /// row, oldest first. One that comes back at this moment may be in both.
+    pub waiting: Vec<(String, Map<String, Value>)>,
 }
 
 /// A commit written here that the server refused, its refusal still

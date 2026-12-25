@@ -697,10 +697,10 @@ const ROW_UNHEARD: &str = "SELECT commit_id FROM _syncular_acked_rows \
 /// the outbox first and then what the server took. In the order a commit goes,
 /// for one that moves on between the two is met twice and never missed.
 const ROW_WAITING_OUTBOX: &str =
-    "SELECT op.value AS operation FROM _syncular_outbox o, json_each(o.ops_json) op \
+    "SELECT o.commit_id AS commit_id, op.value AS operation FROM _syncular_outbox o, json_each(o.ops_json) op \
      WHERE json_extract(op.value, '$.table') = ?1 AND json_extract(op.value, '$.rowId') = ?2 \
      ORDER BY o.seq, op.key";
-const ROW_WAITING_TAKEN: &str = "SELECT op_json AS operation FROM _syncular_acked_rows \
+const ROW_WAITING_TAKEN: &str = "SELECT commit_id, op_json AS operation FROM _syncular_acked_rows \
      WHERE tbl = ?1 AND id = ?2 ORDER BY commit_seq, idx";
 
 /// The standing refusals of commits written here that wrote a row of one
@@ -2602,8 +2602,11 @@ impl Replica for SyncularReplica {
         let mut waiting = Vec::new();
         for row in taken.iter().chain(&sent) {
             let mut operation = json_column::<Map<String, Value>>(row, "operation")?;
-            if let Some(Value::Object(written)) = operation.remove("values") {
-                waiting.push(written);
+            let commit = row.get("commit_id").and_then(Value::as_str);
+            if let (Some(commit), Some(Value::Object(written))) =
+                (commit, operation.remove("values"))
+            {
+                waiting.push((commit.to_owned(), written));
             }
         }
         Ok(Some(ServedRow {
