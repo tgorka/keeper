@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use keeper_files_api::live_file::LiveTextSplice;
+
+use crate::live_editor::{apply_splices_to_str, diff_texts, splices_of_ops};
 use crate::{FilesError, Layout};
 
 /// One live file's unsent work.
@@ -34,12 +37,45 @@ pub(crate) struct LiveDraft {
     pub opened_by_actor: String,
     /// The text the server and this device last agreed on.
     pub synced_text: String,
+    /// What each edit on its way changed, oldest first: the text after one is the ground of the
+    /// next. Some may have arrived before the opening ended.
+    #[serde(default)]
+    pub steps: Vec<Vec<LiveTextSplice>>,
     /// The text as the person left it.
     pub text: String,
     /// The whole Yjs-v1 document, hex.
     pub crdt: String,
     /// The outbox commits that carried it, as far as they had not arrived.
     pub commits: Vec<String>,
+}
+
+impl LiveDraft {
+    pub(crate) fn steps_of<'a>(
+        synced: &'a str,
+        texts: impl Iterator<Item = &'a str>,
+    ) -> Vec<Vec<LiveTextSplice>> {
+        let mut before = synced;
+        texts
+            .map(|text| {
+                let step = splices_of_ops(&diff_texts(false, before, text));
+                before = text;
+                step
+            })
+            .collect()
+    }
+
+    /// The text after each of the `steps`.
+    pub(crate) fn texts(&self) -> Vec<String> {
+        let mut texts: Vec<String> = Vec::new();
+        for step in &self.steps {
+            let before = texts.last().unwrap_or(&self.synced_text);
+            let Ok(text) = apply_splices_to_str(before, step) else {
+                break;
+            };
+            texts.push(text);
+        }
+        texts
+    }
 }
 
 /// The drafts of one domain on this device.
@@ -153,6 +189,7 @@ mod tests {
             opened_at_ms: 1,
             opened_by_actor: "ana".to_owned(),
             synced_text: "one\n".to_owned(),
+            steps: Vec::new(),
             text: "one\ntwo\n".to_owned(),
             crdt: "00".to_owned(),
             commits: vec!["c1".to_owned()],
