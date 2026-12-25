@@ -3,7 +3,7 @@
  * back from the page's journal, from the core's own draft, from its outbox or from the server: once.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { THROUGH } from "./live-page";
+import { SessionPage, THROUGH } from "./live-page";
 import { endAll, missing, sleep, until } from "./real-core";
 import { begin, prove, together } from "./trial";
 
@@ -78,6 +78,8 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
       { what: "a stroke and a letter", how: "offline, and the app goes on" },
       { what: "letters alone", how: "offline" },
       { what: "letters alone", how: "offline, and the app goes on" },
+      { what: "a stroke and a letter", how: "offline, left and opened again there" },
+      { what: "letters alone", how: "offline, left and opened again there" },
     ])("$what, $how, while the other closes the page and opens it again", async ({ what, how }) => {
       const trial = await begin(["ann", "ben"]);
       const [ann, ben] = trial.people;
@@ -94,6 +96,14 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
       if (how === "offline") {
         ann.drop();
         await ann.core.kill();
+      }
+      if (how === "offline, left and opened again there") {
+        await ann.leave();
+        // Nobody can say whether it is live there.
+        if (ann instanceof SessionPage) ann.mustBeLive = false;
+        await ann.join();
+        ann.type(id, trial.ledger.fresh(1));
+        await sleep(1_000);
       }
       const opening = async (close_if_alone: boolean) => {
         const told = await ben.core.call("files.live_join", { entry_id: trial.entryId });
