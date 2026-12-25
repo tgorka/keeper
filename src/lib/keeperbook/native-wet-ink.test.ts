@@ -175,6 +175,27 @@ describe("nativeWetInk", () => {
     expect(seen).toHaveLength(count);
   });
 
+  it("tells a page under whose pen the layer went and is back at once", async () => {
+    const page = await nativeWetInk();
+    page?.setStyle(STYLE);
+    await settle();
+    // What the surface does: a stroke the layer drops is drawn on by the page, and hidden there.
+    let takenOver = 0;
+    page?.subscribe(() => {
+      if (!page.drawing) {
+        takenOver += 1;
+        page.hide();
+      }
+    });
+    tell(next(false));
+    tell(next(true));
+    await settle();
+    expect(takenOver).toBe(1);
+    expect(kinds()).toEqual(["start", "look", "hide"]);
+    // The next stroke is the layer's again.
+    expect(page?.drawing).toBe(true);
+  });
+
   it("is not drawing while the surface is away, and again when it is back", async () => {
     const page = await nativeWetInk();
     page?.setStyle(STYLE);

@@ -143,7 +143,7 @@ export function patch(
     pieces.push(text.slice(doneText, from), changed);
     for (let k = doneLines; k < first; k += 1) next.push(lines[k]);
     const fresh = splitLines(changed).map(readLine);
-    next.push(...fresh);
+    for (const line of fresh) next.push(line);
     touch(touched, fresh);
     touch(touched, lines.slice(first, last + 1));
     doneText = starts[last + 1];
@@ -294,13 +294,13 @@ function insertIntoBand(
   return insertBefore(state, starts, end, sound ? lines : lines + CLOSING);
 }
 
-/** Takes a token out: with its whole line when nothing else of worth stands on it. */
+/** Takes a token out: with its whole line when nothing else of worth stands on it. Loose words stay behind. */
 function cut(state: PageState, starts: readonly number[], place: Place, insert = ""): TextSplice[] {
   const line = state.lines[place.line];
   const start = starts[place.line];
   const { token } = place;
   const around = line.text.slice(0, token.from) + line.text.slice(token.to);
-  if (line.tokens.length === 1 && !/[<>]/.test(around)) {
+  if (line.tokens.length === 1 && !line.unread && !/[<>]/.test(around)) {
     return [{ from: start, to: start + line.text.length, insert }];
   }
   return [
@@ -677,6 +677,33 @@ function metaSplices(state: PageState, change: Partial<PageMeta>): TextSplice[] 
     out.push(...rewrite(marks("main"), writeMain(next.template, next.width)));
   }
   return out;
+}
+
+/**
+ * Takes away what merges left of attributes in the bands somebody has just changed. Words and pieces of a tag stay, and so
+ * do attributes on a line of their own inside a tag: another program may write an element over several lines.
+ */
+export function sweepSplices(state: PageState, bands: ReadonlySet<string>): TextSplice[] {
+  const out: TextSplice[] = [];
+  let index = -1;
+  let start = 0;
+  for (const line of state.lines) {
+    for (const token of line.tokens) if (token.t === "open") index += 1;
+    const band = state.doc.bands[Math.max(0, index)].id;
+    if (line.remnants.length > 0 && bands.has(band)) {
+      const before = state.text.slice(0, start + line.remnants[0][0]);
+      if (before.lastIndexOf("<") <= before.lastIndexOf(">")) {
+        let left = line.text;
+        for (const [from, to] of [...line.remnants].reverse()) {
+          left = left.slice(0, from) + left.slice(to);
+          out.push({ from: start + from, to: start + to, insert: "" });
+        }
+        if (left.trim() === "") out.push({ from: start, to: start + line.text.length, insert: "" });
+      }
+    }
+    start += line.text.length;
+  }
+  return tidy(out);
 }
 
 /** A page without any band gets one, so that there is a place to write. */

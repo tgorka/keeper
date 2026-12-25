@@ -47,6 +47,9 @@ class KeeperbookDeviceTest {
 
   @Volatile private var front: MainActivity? = null
 
+  /** How often keeper's window has been stopped: only then does Android take its surfaces. */
+  @Volatile private var stops = 0
+
   @Before
   fun follow() {
     if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -71,7 +74,9 @@ class KeeperbookDeviceTest {
 
         override fun onActivityStarted(activity: Activity) {}
 
-        override fun onActivityStopped(activity: Activity) {}
+        override fun onActivityStopped(activity: Activity) {
+          if (activity is MainActivity) stops++
+        }
 
         override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
 
@@ -141,13 +146,25 @@ class KeeperbookDeviceTest {
 
   /**
    * keeper's process ends with its last window, so this case never answers:
-   * `scripts/test-android.sh` asks Android how the process ended.
+   * `scripts/test-android.sh` runs it four times and asks Android how the
+   * process ended. What was saved a moment before must be there the next time: each
+   * run finds the switch the last one turned, and turns it again just before the
+   * end. After four runs it stands as it stood.
    */
   @Test
   fun closingTheLastWindowEndsTheProcess() {
     tap(KEEPER)
     val last = page()
     SystemClock.sleep(1_000)
+    val note = File(app.getExternalFilesDir(null), "device-test/switch")
+    val stands = ask("dnd_get_global", "{}")
+    if (note.exists()) {
+      assertEquals("what the last process saved at its end", note.readText(), stands)
+    }
+    val turned = (stands != "true").toString()
+    note.parentFile?.mkdirs()
+    note.writeText(turned)
+    ask("dnd_set_global", "{enabled:$turned}")
     instrumentation.runOnMainSync { last.finish() }
     SystemClock.sleep(15_000)
     throw AssertionError("keeper's process outlived its last window by 15 s")
@@ -261,8 +278,8 @@ class KeeperbookDeviceTest {
         .addCategory(Intent.CATEGORY_HOME)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     )
-    until("keeper is behind") { front == null }
-    SystemClock.sleep(1_000)
+    until("keeper is behind and stopped") { stops == 1 }
+    SystemClock.sleep(500)
     tap(KEEPER)
     until("the layer went and is back") {
       js("states.map((s) => s.on).join()") == "\"false,true\""
@@ -293,6 +310,35 @@ class KeeperbookDeviceTest {
     ask("wet_ink", "{step:{kind:'dried'}}")
     stroke(PEN, 0, 400f to 1_000f, 1_100f to 1_000f)
     assertTrue("the next stroke", isInk(800, 1_000))
+  }
+
+  /** The page grows or shrinks under the pen, as when a keyboard opens: Android cancels nothing. */
+  @Test
+  fun aStrokeCutByAResizeIsToldToThePage() {
+    wetPage()
+    js("window.states = []")
+    ask(
+      "plugin:event|listen",
+      "{event:'wet-ink://state',target:{kind:'Any'}," +
+        "handler:window.__TAURI_INTERNALS__.transformCallback((e) => states.push(e.payload))}",
+    )
+    val pen = Pen(PEN)
+    pen.down(400f, 800f)
+    pen.to(1_200f, 800f)
+    until("wet ink") { isInk(800, 800) }
+    instrumentation.runOnMainSync {
+      val page = web()!!
+      page.layoutParams = page.layoutParams.also { it.height = page.height - 400 }
+    }
+    until("the page hears that its stroke was cut") {
+      js("states.map((s) => s.on).join()") == "\"false,true\""
+    }
+    until("the cut stroke is gone", 500) { !isInk(800, 800) }
+    pen.to(1_200f, 1_000f)
+    assertTrue("the layer draws no more of it", !isInk(1_200, 900))
+    pen.up()
+    stroke(PEN, 0, 400f to 600f, 1_200f to 600f)
+    assertTrue("the next stroke", isInk(800, 600))
   }
 
   @Test

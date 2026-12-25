@@ -30,8 +30,9 @@ const SILENT = new Set(
 const SAFE_LINK = /^(?:https?:\/\/|mailto:|keeper:\/\/)/i;
 const MAX_DEPTH = 24;
 
-const TOKEN = /<!--[\s\S]*?-->|<\/?([a-zA-Z][a-zA-Z0-9]*)((?:"[^"]*"|'[^']*'|[^"'<>])*)>/g;
+const TOKEN = /<!--|<\/?([a-zA-Z][a-zA-Z0-9]*)((?:"[^"]*"|'[^']*'|[^"'<>])*)>/g;
 const ENTITY = /&(?:#(\d{1,7})|#[xX]([\da-fA-F]{1,6})|([a-zA-Z][a-zA-Z\d]{1,31}));/g;
+const NAMED_ENTITY = /(&[a-zA-Z][a-zA-Z\d]{1,31};)/;
 const NAMED: ReadonlyMap<string, string> = new Map([
   ["amp", "&"],
   ["lt", "<"],
@@ -109,18 +110,30 @@ export function sanitizeHtml(html: string): string {
       out += "<br>";
       breakBefore = false;
     }
-    out += escapeText(decodeText(raw)).replace(
-      /&amp;([a-zA-Z][a-zA-Z\d]{1,31};)/g,
-      (whole, name) =>
-        raw.includes(`&${name}`) && !raw.includes(`&amp;${name}`) ? `&${name}` : whole,
-    );
+    // An entity this module does not know stays as written; everything else is read and written anew.
+    out += raw
+      .split(NAMED_ENTITY)
+      .map((part, i) =>
+        i % 2 === 1 && !NAMED.has(part.slice(1, -1)) ? part : escapeText(decodeText(part)),
+      )
+      .join("");
   };
   let at = 0;
+  let unended = false;
   TOKEN.lastIndex = 0;
   for (let token = TOKEN.exec(html); token !== null; token = TOKEN.exec(html)) {
+    if (token[1] === undefined) {
+      // A comment nobody ends is text. Known once, or each one would look for its end through the whole rest.
+      const end: number = unended ? -1 : html.indexOf("-->", TOKEN.lastIndex);
+      unended = end < 0;
+      if (unended) continue;
+      text(html.slice(at, token.index));
+      at = end + 3;
+      TOKEN.lastIndex = at;
+      continue;
+    }
     text(html.slice(at, token.index));
     at = TOKEN.lastIndex;
-    if (token[1] === undefined) continue;
     const ending = token[0].startsWith("</");
     const lower = token[1].toLowerCase();
     const name = SAME_AS.get(lower) ?? lower;

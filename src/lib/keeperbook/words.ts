@@ -7,11 +7,21 @@ export interface TokenEdit {
   readonly insert: readonly string[];
 }
 
-/** Above this many differences the middle is replaced as a whole. */
+/** Up to this many differences the smallest edits are looked for; beyond it, see {@link farApart}. */
 const MAX_DIFFERENCES = 400;
+/** Largest table for two texts that are far apart: one byte for each pair of tokens. */
+const MAX_TABLE = 1_000_000;
+/** One token more in common counts more than any number of neighbours: no text in the table has as many. */
+const KEPT = 1_024;
+/** Lengths of the runs by which two long texts are laid beside each other. */
+const RUNS = [16, 6, 3, 1] as const;
 
 /** The smallest edits that turn `a` into `b` (Myers), sorted and not touching each other. */
 export function diffTokens(a: readonly string[], b: readonly string[]): TokenEdit[] {
+  return diffFrom(a, b, 0);
+}
+
+function diffFrom(a: readonly string[], b: readonly string[], run: number): TokenEdit[] {
   let head = 0;
   while (head < a.length && head < b.length && a[head] === b[head]) head += 1;
   let tail = 0;
@@ -45,7 +55,121 @@ export function diffTokens(a: readonly string[], b: readonly string[]): TokenEdi
       return backtrack(trace, max, n, m, head, b);
     }
   }
-  return whole;
+  const found = farApart(a.slice(head, head + n), b.slice(head, head + m), run);
+  return (
+    found?.map((it) => ({ from: it.from + head, to: it.to + head, insert: it.insert })) ?? whole
+  );
+}
+
+/**
+ * Two texts with many differences. To replace the whole of it would take out what others deleted meanwhile and put it in
+ * anew, so what both have in common is kept here as well: by a table when one of them is short, else by the runs that stand
+ * once in each. `null` when nothing holds them together.
+ */
+function farApart(a: readonly string[], b: readonly string[], run: number): TokenEdit[] | null {
+  if (a.length * b.length <= MAX_TABLE) return byTable(a, b);
+  for (let i = run; i < RUNS.length; i += 1) {
+    const kept = longestRun(onlyOnce(a, RUNS[i]), new Map(onlyOnce(b, RUNS[i])));
+    if (kept.length === 0) continue;
+    const out: TokenEdit[] = [];
+    let [at, next] = [0, 0];
+    for (const [from, to] of [...kept, [a.length, b.length] as const]) {
+      for (const it of diffFrom(a.slice(at, from), b.slice(next, to), i + 1)) {
+        out.push({ from: it.from + at, to: it.to + at, insert: it.insert });
+      }
+      [at, next] = [from + 1, to + 1];
+    }
+    return out;
+  }
+  return null;
+}
+
+/** Runs of `length` tokens that stand in the text exactly once, with their place, in order. */
+function onlyOnce(tokens: readonly string[], length: number): [string, number][] {
+  const places = new Map<string, number>();
+  for (let i = 0; i + length <= tokens.length; i += 1) {
+    const key = length === 1 ? tokens[i] : tokens.slice(i, i + length).join("\n");
+    places.set(key, places.has(key) ? -1 : i);
+  }
+  return [...places].filter(([, place]) => place >= 0);
+}
+
+/** As many common tokens as there are, and of those choices the one that keeps most of them side by side. */
+function byTable(a: readonly string[], b: readonly string[]): TokenEdit[] {
+  const width = b.length + 1;
+  /** Bit 1: the pair is kept; bit 2: and the one before it as well. Bits 4 and 8: skip in `a`, in `b`. */
+  const steps = new Uint8Array((a.length + 1) * width);
+  let best = new Int32Array(width);
+  let kept = new Int32Array(width).fill(-1);
+  for (let i = 1; i <= a.length; i += 1) {
+    const [bestNow, keptNow] = [new Int32Array(width), new Int32Array(width).fill(-1)];
+    for (let k = 1; k < width; k += 1) {
+      let step = best[k] >= bestNow[k - 1] ? 4 : 8;
+      let score = Math.max(best[k], bestNow[k - 1]);
+      if (a[i - 1] === b[k - 1]) {
+        const alone = best[k - 1] + KEPT;
+        const beside = kept[k - 1] < 0 ? -1 : kept[k - 1] + KEPT + 1;
+        const value = Math.max(alone, beside);
+        keptNow[k] = value;
+        if (beside >= alone) step |= 2;
+        if (value >= score) {
+          score = value;
+          step |= 1;
+        }
+      }
+      bestNow[k] = score;
+      steps[i * width + k] = step;
+    }
+    [best, kept] = [bestNow, keptNow];
+  }
+  const pairs: [number, number][] = [];
+  let [i, k] = [a.length, b.length];
+  let beside = false;
+  while (i > 0 && k > 0) {
+    const step = steps[i * width + k];
+    if (beside || (step & 1) !== 0) {
+      pairs.push([i - 1, k - 1]);
+      beside = (step & 2) !== 0;
+      i -= 1;
+      k -= 1;
+    } else if ((step & 4) !== 0) i -= 1;
+    else k -= 1;
+  }
+  const out: TokenEdit[] = [];
+  let [at, next] = [0, 0];
+  for (const [from, to] of [...pairs.reverse(), [a.length, b.length] as const]) {
+    if (from > at || to > next) out.push({ from: at, to: from, insert: b.slice(next, to) });
+    [at, next] = [from + 1, to + 1];
+  }
+  return out;
+}
+
+export type Pair = readonly [old: number, next: number];
+
+/** The longest run of names that stand in both parts in the same order, as pairs of their places. */
+export function longestRun(
+  old: readonly (readonly [name: string, place: number])[],
+  next: ReadonlyMap<string, number>,
+): Pair[] {
+  /** For each length the pair with which the best run of that length ends, and what comes before it. */
+  const ends: { readonly pair: Pair; readonly before: number }[] = [];
+  const best: number[] = [];
+  for (const [name, i] of old) {
+    const place = next.get(name);
+    if (place === undefined) continue;
+    let low = 0;
+    let high = best.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (ends[best[mid]].pair[1] < place) low = mid + 1;
+      else high = mid;
+    }
+    ends.push({ pair: [i, place], before: low === 0 ? -1 : best[low - 1] });
+    best[low] = ends.length - 1;
+  }
+  const out: Pair[] = [];
+  for (let at = best[best.length - 1] ?? -1; at >= 0; at = ends[at].before) out.push(ends[at].pair);
+  return out.reverse();
 }
 
 function backtrack(
@@ -115,7 +239,7 @@ export function carryOver(
   }
   const out: string[] = [];
   for (let i = 0; i <= theirs.length; i += 1) {
-    out.push(...(added.get(i) ?? []));
+    for (const token of added.get(i) ?? []) out.push(token);
     if (i < theirs.length && !gone.has(i)) out.push(theirs[i]);
   }
   return out;

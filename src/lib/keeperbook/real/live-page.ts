@@ -71,10 +71,12 @@ export class Ledger {
   losses(text: string): string[] {
     const doc = parsePage(text);
     const out: string[] = [];
-    if (doc.unread.size > 0) {
-      const torn = text.slice(text.indexOf("<main")).split("\n").slice(1);
-      const odd = torn.filter((line) => line !== "" && !WHOLE.test(line));
-      out.push(`${doc.unread.size} rows hold something unreadable: ${odd.join("\n")}`);
+    // What a merge may leave (`docs/keeperbook.md`): attributes without their tag, and what was typed into a box that somebody
+    // removed at that moment. Every other loose letter is a piece of something torn.
+    for (const line of text.slice(text.indexOf("<main")).split("\n").slice(1)) {
+      const loose = line.replace(WHOLE, "").replace(REMNANT, "");
+      const known = [...loose].every((it) => this.removed.has(this.letters.get(it) ?? ""));
+      if (!known) out.push(`torn: ${line}`);
     }
     for (const [id, versions] of this.versions) {
       if (this.removed.has(id)) continue;
@@ -99,9 +101,10 @@ export class Ledger {
   }
 }
 
-/** A line as keeper writes one. */
+/** What keeper writes on a line, whole. */
 const WHOLE =
-  /^(<section id="[^"]+">|<\/(section|main|body|html)>|<svg [^>]*><path [^>]*><\/svg>|<div [^>]*>.*<\/div>|<img [^>]*>)$/;
+  /<section id="[^"]+">|<\/(section|main|body|html)>|<svg [^>]*><path [^>]*><\/svg>|<div [^>]*>.*?<\/div>|<img [^>]*>/g;
+const REMNANT = / (class|data-r|style)="[^"<>]*"/g;
 /** What stood in a row that is gone stands in the one above, so many rows lower: the same place. */
 const content = (element: PageElement) => {
   const y = Math.round((((element.y % BAND_HEIGHT) + BAND_HEIGHT) % BAND_HEIGHT) * 10);

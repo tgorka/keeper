@@ -86,7 +86,7 @@ it("opens a page from the shelf and goes back to it", async () => {
   await openOne();
   expect(screen.getByText("Work")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Shelf" }));
-  expect(book.getState().page).toBeNull();
+  await waitFor(() => expect(book.getState().page).toBeNull());
   expect(await screen.findByRole("button", { name: /^One/ })).toBeInTheDocument();
 });
 

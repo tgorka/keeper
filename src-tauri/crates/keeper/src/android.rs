@@ -122,6 +122,29 @@ impl KeyProvider for KeystoreKey {
     }
 }
 
+/// End the process, as Android ends its own: at once, without the C and C++
+/// cleanup of an ordinary exit.
+///
+/// Called last, when keeper's last window has closed and everything keeper does
+/// before an end is done (`RunEvent::ExitRequested` stops the accounts' sync,
+/// `RunEvent::Exit` settles the sign-in). `tao` would then call
+/// `std::process::exit` from its own thread, which destroys the C++ globals of
+/// every library in the process, Android's among them, while Android's UI
+/// thread still uses them: "pthread_mutex_lock called on a destroyed mutex", in
+/// `libhwui.so` or `libjavacore.so`, in four of ten closings (Android 17,
+/// 2026-12-25). Android's `Process.killProcess` is this same signal.
+///
+/// Nothing is lost by it that an ordinary exit would keep: no Rust static is
+/// dropped by either, and what was written to a file or committed to a database
+/// is the system's already, not the process's.
+pub fn end_process() {
+    use rustix::process::{getpid, kill_process, Signal};
+    if let Err(error) = kill_process(getpid(), Signal::KILL) {
+        // The ordinary exit follows.
+        tracing::warn!(%error, "android: the process could not end itself at once");
+    }
+}
+
 /// The registered `AuthTabPlugin`, set once by [`auth_tab_plugin`]'s setup.
 static AUTH_TAB: OnceLock<PluginHandle<Wry>> = OnceLock::new();
 
