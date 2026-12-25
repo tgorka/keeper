@@ -94,7 +94,7 @@ export function CaptureDocument({
         </p>
       ))}
       <div className="min-h-0 flex-1">
-        <NoteEditor vaultId={vaultId} noteId={noteId} frame={frame} titleBar={titleBar} />
+        <NoteEditor vaultId={vaultId} noteId={noteId} frame={frame} titleBar={titleBar} capture />
       </div>
     </div>
   );

@@ -1653,6 +1653,18 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
         }
     };
 
+    // keeperd subscribes to a drive's entries only once it knows the drive, and
+    // the test's replica, unlike a real one, pulls nothing for that by itself.
+    assert!(
+        eventually(Duration::from_secs(10), || {
+            sync_alpha();
+            crate::ports::open_files_here(&hq, "alpha")
+                .is_ok_and(|files| matches!(files.entry(&settings_dir), Ok(Some(_))))
+        })
+        .await,
+        "the drive's folders are here"
+    );
+
     // 1. Add settings/keeper.toml setting `agents.view_mode = "thinking"`.
     let text1 = "[settings]\n\"agents.view_mode\" = \"thinking\"\n";
     let cid1 = write_body(text1);

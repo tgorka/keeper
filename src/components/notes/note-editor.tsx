@@ -473,6 +473,11 @@ export interface NoteEditorProps {
    * that implements them. The notes pane and a panel pass nothing.
    */
   titleBar?: PaneHeaderTitleBar | null;
+  /**
+   * In a quick-capture window. It is given only what taking a note down needs, and offering a
+   * template's change to the notes made from it is not that: keeper refuses the question there.
+   */
+  capture?: boolean;
 }
 
 /**
@@ -499,6 +504,7 @@ export function NoteEditor({
   frame,
   panelId,
   titleBar = null,
+  capture = false,
 }: NoteEditorProps) {
   const body = useNotesBody(vaultId, noteId);
   // Story 46.12: every one of these names the note THIS editor is showing.
@@ -1763,7 +1769,9 @@ export function NoteEditor({
           consequence of editing THIS note, and it has no meaning while the pane
           is showing history or a conflict. It renders nothing at all unless the
           note is a template whose text changed in this session. */}
-      {mode === "edit" ? <TemplateUpdateOffer vaultId={vaultId} noteId={noteId} rev={rev} /> : null}
+      {mode === "edit" && !capture ? (
+        <TemplateUpdateOffer vaultId={vaultId} noteId={noteId} rev={rev} />
+      ) : null}
 
       {/* `display: contents` on the wrappers: the id is what the header control
           points `aria-controls` at, and a wrapper that generated a box would put
