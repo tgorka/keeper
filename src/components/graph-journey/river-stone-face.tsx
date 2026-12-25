@@ -92,6 +92,7 @@ export interface RiverStoneFaceProps {
   cutout: string;
   root: boolean;
   hasChildren: boolean;
+  reading?: boolean;
   selectedRow: string | null;
   finder: Finder;
   filterOpen: boolean;
@@ -132,6 +133,7 @@ export function RiverStoneFace({
   cutout,
   root,
   hasChildren,
+  reading,
   selectedRow,
   finder,
   filterOpen,
@@ -423,6 +425,7 @@ export function RiverStoneFace({
         ) : (
           <List
             key={key}
+            reading={reading && !filtering && !topic}
             width={bounds.width}
             items={results.hits}
             total={results.count}

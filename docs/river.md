@@ -8,6 +8,16 @@ a place there too: a feature stands on a stone, and what a person uses most stan
 **A stone owns what can be done there. A flag keeps a stone in reach. Back remembers where you were.** Three separate
 things: pinning opens nothing, opening pins nothing, and Back works without a pin.
 
+On a wide map the current folder fills the **writing stone**. Point at a row or use the Up and Down keys to see
+its preview on the right without leaving the folder. A folder shows a count and its sentence or a few of its names.
+A file shows its kind, date and sentence when known. Use **Open** to go there, or **Inspect** for a file’s details.
+The arrows under the preview step through collections. **Reveal** includes the ones hidden by priority. Incoming
+links, a search answer and a place use that same bank for their neighbours.
+
+The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
+The button by the house cycles through the same lights as **L**. On smaller maps the collections still stand
+together on the right bank.
+
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; its settings, each with whose value it is |

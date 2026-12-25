@@ -1,0 +1,190 @@
+/* The menu and the painting share a dark ground while the River is the primary view. */
+nav[data-river-menu] {
+  --foreground: var(--river-edge-contains);
+  --muted-foreground: color-mix(in srgb, var(--foreground) 80%, var(--river-jade));
+  --background: color-mix(in srgb, var(--river-jade-deep) 25%, black);
+  --accent: color-mix(in srgb, var(--river-jade-deep) 58%, var(--river-pill));
+  --accent-foreground: var(--river-lantern-pane);
+  --border: color-mix(in srgb, var(--foreground) 18%, transparent);
+  --sidebar: var(--background);
+  --sidebar-foreground: var(--foreground);
+  color: var(--foreground);
+  background: linear-gradient(
+    color-mix(in srgb, var(--river-jade-deep) 42%, black),
+    var(--background)
+  );
+}
+nav[data-river-menu] [aria-current="page"] {
+  color: var(--river-lantern-pane);
+  background: var(--accent);
+}
+
+[data-writing] .journey-face {
+  --face-text: 15.5px;
+  inset: 13.5% 10% 11% 14%;
+}
+[data-writing] .journey-face::before {
+  filter: blur(7px);
+}
+[data-writing] .journey-face-title-button {
+  font-size: 26px;
+}
+[data-writing] .journey-stone-expanded .journey-face-summary {
+  gap: 3px;
+  padding-bottom: 7px;
+}
+[data-writing] .journey-stone-expanded .journey-face-topbar {
+  min-height: 32px;
+}
+[data-writing] .journey-expanded-flag {
+  height: clamp(40px, 8%, 57px);
+}
+[data-writing][data-inspecting] .journey-face {
+  inset-block: 12% 10%;
+}
+[data-writing] .journey-face-more {
+  min-height: 24px;
+  font-size: 12px;
+  padding-inline: 10px;
+}
+[data-writing] .journey-face-row:focus-within {
+  background: var(--river-row-selected);
+}
+.writing-list .journey-face-scroller {
+  /* The virtual list measures its own viewport. Keep the last row whole as the
+     available height changes, even when the overview unfolds above it. */
+  flex: none;
+  width: 100%;
+  min-height: min(56px, 100%);
+  height: calc(round(down, 100% - 20px, 36px) + 20px);
+}
+.journey-map-shell:has([data-writing]) .journey-water-inner {
+  max-height: min(28cqh, 100cqh - 500px);
+}
+[data-writing] .place-flag[data-form="compact"] .place-name {
+  font-size: clamp(14px, 1.2cqw, 16px);
+}
+[data-writing] .place-flag[data-form="compact"] .place-words {
+  bottom: calc(var(--flag-h) * 0.15);
+  gap: 2px;
+}
+[data-writing] .place-flag[data-form="compact"] .place-words::before {
+  background: linear-gradient(var(--river-scrim), var(--river-scrim)), var(--river-scrim-strong);
+}
+[data-writing] .place-reading::before {
+  inset-block-start: 0;
+}
+.writing-light {
+  position: absolute;
+  z-index: 4;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 24px;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--journey-ink);
+  background: var(--river-pill);
+  border: 1px solid var(--river-row-selected);
+}
+.writing-light svg,
+.writing-light:hover,
+.writing-kind svg {
+  color: var(--river-lantern);
+}
+.writing-preview {
+  isolation: isolate;
+  container-type: size;
+  cursor: default;
+  color: var(--journey-ink);
+}
+.writing-preview picture + picture {
+  inset: auto -3% 0;
+  width: 106%;
+  height: 25%;
+}
+.writing-caption {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 76%;
+  max-height: 82%;
+  gap: clamp(5px, 3cqh, 12px);
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  font-size: clamp(13px, 4.1cqw, 16px);
+}
+.writing-caption::before {
+  position: absolute;
+  content: "";
+  inset: -24px -12%;
+  z-index: -1;
+  background: radial-gradient(
+    ellipse at center,
+    var(--river-pill) 14%,
+    var(--river-scrim-strong) 56%,
+    transparent 74%
+  );
+}
+.writing-kind,
+.writing-actions,
+.writing-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.writing-kind {
+  font-size: 12px;
+  font-weight: 550;
+  color: color-mix(in srgb, var(--journey-ink) 85%, var(--river-jade));
+}
+.writing-caption h3 {
+  font-size: clamp(17px, 6.75cqw, 26px);
+  letter-spacing: -0.03em;
+  font-weight: 650;
+  line-height: 1.12;
+  flex-shrink: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.writing-names,
+[data-writing] .writing-caption .journey-said {
+  min-height: 0;
+  line-height: 1.4;
+  overflow: hidden;
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.writing-actions button {
+  min-height: 32px;
+  padding: 3px 9px;
+  font-size: 13px;
+  background: var(--river-pill);
+  border: 1px solid var(--river-row-selected);
+  border-radius: 9px;
+}
+.writing-actions button:first-child,
+.writing-actions button:hover {
+  color: var(--river-lantern-pane);
+  border-color: color-mix(in srgb, var(--river-lantern) 48%, transparent);
+}
+@container (max-height: 220px) {
+  .writing-caption h3 {
+    -webkit-line-clamp: 2;
+  }
+  .writing-names,
+  [data-writing] .writing-caption .journey-said {
+    -webkit-line-clamp: 2;
+  }
+}
