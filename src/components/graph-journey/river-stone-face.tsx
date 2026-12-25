@@ -323,7 +323,7 @@ export function RiverStoneFace({
               {filtering && finder.text.trim() !== "" ? (
                 <Highlighted title={title} text={finder.text} />
               ) : (
-                node.title
+                title
               )}
             </span>
             {badge !== null && <span className="journey-face-ext">{badge}</span>}

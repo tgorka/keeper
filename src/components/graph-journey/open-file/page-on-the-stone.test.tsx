@@ -16,7 +16,7 @@ import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { rig, settle, shellWith } from "@/test/river-map-rig";
 import { entryName, mapStrings, pagesOnTheRiver } from "../../../../dev/keeperbook-river-fixture";
-import { TEAM_IDS } from "../../../../dev/river-fixture";
+import { growRiver, TEAM_IDS } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import { LeafViewer } from "../leaf-viewer";
 import RiverView from "../river-view";
@@ -402,6 +402,21 @@ describe("a notebook on the river", () => {
     expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
     fireEvent.click(document.querySelector('[data-place="parent"] [data-stone-button]') as Element);
     await waitFor(() => expect(river()).toBe(TEAM_IDS.wiki));
+  });
+
+  it("calls a page by its title in the list, also where the map still knows its file's name", async () => {
+    const { transport } = await atBook();
+    const id = `old-${tests}`;
+    growRiver.file(bookNode(), `kbn-${id}`, "Harbour walk.page.html", "2026-09-01", {
+      extension: "html",
+    });
+    act(() => transport.emit());
+    const old = await waitFor(() => {
+      expect(row(id)).not.toBeNull();
+      return row(id) as HTMLElement;
+    });
+    expect(old.querySelector(".journey-face-name")).toHaveTextContent(/^Harbour walk$/);
+    expect(old).toHaveTextContent("PAGE");
   });
 
   it("shows a page's top on the preview stone, and its paper in the Inspector", async () => {
