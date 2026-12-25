@@ -207,6 +207,8 @@ export class Page {
 
   /** The version of the file that is in the page. */
   private revision: string | null;
+  /** The newest version this page has met, when its live text was behind that. */
+  private met: string | null = null;
   /** The page holds what that version lacks though nobody wrote it here: its live text ran ahead of it. */
   private ahead: boolean;
   /** What went from the page, whoever took it: it does not come back out of a text that is older. */
@@ -283,7 +285,7 @@ export class Page {
         else if (was !== undefined) gone[id] = was.rev;
       }
       Object.assign(this.erased, gone);
-      if (change.origin === "remote" && Object.keys(gone).length > 0) this.journal.saw(gone);
+      if (change.origin === "remote") this.journal.saw(gone, change.doc.elements);
       doc = change.doc;
     });
     this.at = opening.place;
@@ -592,27 +594,6 @@ export class Page {
     else this.saveSoon();
   }
 
-  /**
-   * Somebody erased what this person put on the page and the file does not have yet: written down with the acts that wait
-   * for it, or whoever finds them after a crash would put it there again.
-   */
-  private seeErased(was: PageDoc): void {
-    const { doc } = this.inner;
-    const { unsent, latest } = this.journal;
-    if (unsent.length === 0 || doc === was) return;
-    const elements: PageAct["elements"][number][] = [];
-    for (const id of new Set(unsent.flatMap(({ act }) => act.elements.map((one) => one.id)))) {
-      const before = was.elements.get(id);
-      if (before === undefined || doc.elements.has(id)) continue;
-      const stood = { band: before.band, line: writeElement(before) };
-      elements.push({ id, before: stood, after: null });
-    }
-    if (elements.length === 0) return;
-    this.journal.act({ elements }, this.stand(this.inner.text));
-    // It is so in the live text already.
-    if (this.withOthers === latest) this.withOthers = this.journal.latest;
-  }
-
   private watch(act: PageAct): void {
     const now = performance.now();
     this.recent = this.recent.filter(({ at }) => now - at < TIMES.watch).slice(1 - WATCHED);
@@ -750,7 +731,8 @@ export class Page {
   private enter(answer: RawLiveJoinAnswer, Session: typeof LiveFileSession): void {
     const theirs = answer.text ?? "";
     const base = answer.base_revision ?? null;
-    // It has not taken in yet what the file has, or nobody says: what it lacks is not erased.
+    // It has not taken in yet what the file has, or nobody says. The server brings that there, and not this page: of a file
+    // that was saved from this very text it would be a second time.
     const behind = this.isBehind(base);
     const { unsent } = this.journal;
     const acts = unsent.length > 0;
@@ -764,7 +746,6 @@ export class Page {
     const holds = unsent.every((one) => this.journal.known(one, told) === "there")
       ? {}
       : this.journal.holds();
-    const next = behind ? together(known, this.inner.text, this.erased) : known;
     let live: Live | null = null;
     const attached = Session.attach(
       this.client,
@@ -781,7 +762,7 @@ export class Page {
       },
       {
         typedBaseText: theirs,
-        currentViewText: next,
+        currentViewText: known,
         diff: pageChangeSet,
         // The page may be open in another window too: the core tells what arrived by this name.
         holds,
@@ -799,11 +780,18 @@ export class Page {
     this.offline = attached.state.linkState === "offline";
     this.unheard = 0;
     // A reader's own work stays on the page and out of the live file.
-    this.aside = live.view === next ? [] : unsent.map(({ act }) => act);
-    this.accept(next);
+    this.aside = live.view === known ? [] : unsent.map(({ act }) => act);
+    const before = { ...this.erased };
+    this.accept(known);
+    if (behind) {
+      this.notErased(Object.keys(this.erased).filter((id) => !(id in before)));
+      // It has no more of the file than the live text: put over that later, it would take away what is in between.
+      this.met = this.newest;
+      this.revision = base;
+    }
     // Found again after a crash it must say that it may stand in the live file already.
     if (acts) void this.journal.keepText(this.stand(this.inner.text));
-    if (acts || next !== theirs) this.settleSoon();
+    if (acts || known !== theirs) this.settleSoon();
     this.onLiveState(live, live.session.currentState);
   }
 
@@ -823,9 +811,21 @@ export class Page {
     return [...put].every((id) => text.includes(id));
   }
 
+  /** These went from the page and from nowhere else. */
+  private notErased(ids: readonly string[]): void {
+    for (const id of ids) delete this.erased[id];
+    this.journal.saw({}, new Set(ids));
+  }
+
   /** Whether a live text that has taken in version `base` of the file lacks what this page has of it. */
   private isBehind(base: string | null): boolean {
-    return this.revision !== null && (base === null || isLater(this.revision, base));
+    const { newest } = this;
+    return newest !== null && (base === null || isLater(newest, base));
+  }
+
+  private get newest(): string | null {
+    if (this.met === null || this.revision === null) return this.revision ?? this.met;
+    return isLater(this.met, this.revision) ? this.met : this.revision;
   }
 
   private onRemote(live: Live, change: ChangeSet, next: string): void {
@@ -835,7 +835,6 @@ export class Page {
     if (same) this.accept(next, splicesOf(change));
     else this.accept(replay(next, this.aside));
     this.mend(doc);
-    this.seeErased(doc);
     this.tell();
   }
 

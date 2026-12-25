@@ -172,6 +172,75 @@ describe("words", () => {
     expect(again.model.text).toBe(liveText());
   });
 
+  it.each([
+    ["the page goes on", false],
+    ["the page is killed", true],
+  ])("a text that shows less for a moment makes nobody take out what others wrote (%s)", async (_, killed) => {
+    drive.live.clear();
+    const session = await window.open();
+    await pass(1_000);
+    write(session, "mine");
+    await pass(1_000);
+    drive.liveEdit("p1", saying("red", "theirs", "mine"));
+    await pass(100);
+    const whole = liveText();
+    drive.liveEdit("p1", saying(""));
+    await pass(100);
+    // Who writes on takes the moment along: what is sent next names all that was done here.
+    write(session, "more");
+    await pass(1_000);
+    expect(session.model.text).not.toContain(stroke("mine"));
+    if (killed) device.kill();
+    drive.liveEdit("p1", whole);
+    await pass(100);
+    const now = killed ? await reopened() : session;
+    await pass(2_000);
+    for (const text of [liveText(), now.model.text]) {
+      expect(text).toContain(stroke("mine"));
+      expect(text).toContain(stroke("theirs"));
+      expect(said(text)).toBe("red");
+    }
+  });
+
+  it("a live text behind its own file gets nothing out of that file, and nothing of it counts as erased", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    type(session, "red ink");
+    await pass(1_000);
+    void session.close();
+    await pass(5_000);
+    drive.live.clear();
+    await reopened();
+    await pass(1_000);
+    // Saved from this very text, while the row still names the version before; and written on since.
+    drive.write("p1", liveText());
+    const row = drive.live.get("p1");
+    if (row === undefined) throw new Error("not live");
+    drive.liveEdit("p1", saying("red oinxk", "theirs"));
+    expect(row.base.revision).toBeLessThan(drive.files.get("p1")?.revision ?? 0);
+    device.kill();
+    const again = await reopened();
+    await pass(2_000);
+    expect(said(liveText())).toBe("red oinxk");
+    expect(again.model.text).toBe(liveText());
+  });
+
+  it("what this person erased and somebody put back is not erased again", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    write(session, "mine");
+    await pass(1_000);
+    const whole = liveText();
+    session.model.apply({ kind: "remove", ids: [pid("mine")] });
+    await pass(1_000);
+    expect(liveText()).not.toContain(stroke("mine"));
+    device.kill();
+    drive.liveEdit("p1", whole);
+    await reopened();
+    await pass(2_000);
+    expect(liveText()).toContain(stroke("mine"));
+  });
+
   it("F3: a live text that names a stroke it does not have is not believed, and gets it once", async () => {
     const session = await window.open();
     await pass(1_000);

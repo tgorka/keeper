@@ -516,7 +516,10 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
   let meta = start.doc.meta;
   const words = wordsThere(start, acts, how);
   acts.forEach((act, index) => {
+    const there = how.isThere?.(index) === true;
     for (const { id, before, after } of act.elements) {
+      // Taken away once already: whoever put it there again since meant it.
+      if (there && after === null) continue;
       const known = now.get(id);
       const present = known === undefined ? (start.doc.elements.get(id) ?? null) : known;
       now.set(id, again(read(before), read(after), present, words.has(`${index} ${id}`)));
@@ -527,7 +530,7 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
         added.add(id);
         removed.delete(id);
       }
-      for (const id of act.rows.removed) {
+      for (const id of there ? [] : act.rows.removed) {
         removed.add(id);
         added.delete(id);
       }

@@ -425,10 +425,17 @@ export class Journal {
     void this.writeHead();
   }
 
-  /** These were seen to go from the page, each at its revision. */
-  saw(erased: Erased): void {
+  /**
+   * These were seen to go from the page, each at its revision, and `here` is what is on it now. It says what is not to be put
+   * there again, and never that anything be taken away: a text may show less for a moment.
+   */
+  saw(gone: Erased, here: { has(id: string): boolean }): void {
     if (!this.holdsWork) return;
-    this.now = { ...this.now, erased: { ...this.now.erased, ...erased } };
+    const { erased } = this.now;
+    const back = Object.keys(erased).some((id) => here.has(id));
+    if (!back && Object.keys(gone).length === 0) return;
+    const still = Object.entries({ ...erased, ...gone }).filter(([id]) => !here.has(id));
+    this.now = { ...this.now, erased: Object.fromEntries(still) };
     void this.writeHead();
   }
 
