@@ -49,7 +49,7 @@ import {
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { ReadOnlyListingVm } from "@/lib/ipc/gen/ReadOnlyListingVm";
 import type { ReadOnlyRootVm } from "@/lib/ipc/gen/ReadOnlyRootVm";
-import { openInKeeperbook } from "@/lib/keeperbook/open-place";
+import { openInKeeperbook } from "@/lib/keeperbook/open-in-keeperbook";
 import { isPageName } from "@/lib/keeperbook/page-name";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { filesTargetStore, useFilesTarget } from "@/lib/stores/files-target";

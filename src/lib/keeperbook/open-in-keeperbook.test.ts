@@ -6,7 +6,7 @@ import { homeStore } from "@/lib/stores/home";
 import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
-import { openInKeeperbook } from "./open-place";
+import { openInKeeperbook } from "./open-in-keeperbook";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
