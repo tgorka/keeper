@@ -36,6 +36,12 @@ class MainActivity : TauriActivity() {
     if (opensKeeperbook(intent)) {
       intent = if (savedInstanceState == null) shelf(intent) else Intent(Intent.ACTION_MAIN)
     }
+    // A pairing link is asked about once: Android hands it over again when the
+    // person comes back to a closed keeper from the recent apps.
+    val again = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+    if ((again || savedInstanceState != null) && intent.dataString?.startsWith(PAIRING) == true) {
+      intent = Intent(Intent.ACTION_MAIN)
+    }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
   }
@@ -106,6 +112,7 @@ class MainActivity : TauriActivity() {
   private companion object {
     const val KEEPERBOOK_ICON = "dev.tgorka.keeper.KeeperbookLauncher"
     const val SHELF = "keeper://view/keeperbook"
+    const val PAIRING = "keeper://agents/pair"
     /** `Intent.ACTION_CREATE_NOTE`, public since Android 14. */
     const val ACTION_CREATE_NOTE = "android.intent.action.CREATE_NOTE"
   }

@@ -167,7 +167,7 @@ function App() {
   // back into focus — Rust runs no timer, so focus is the cadence.
   useAccountMirror();
   // A scanned agents-server pairing QR: open Settings on its confirmation.
-  useHqPairOffer();
+  const pairingAsked = useHqPairOffer();
   // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
   useKeeperLink();
   // Handwriting an earlier run could not send goes now, whatever view is shown (INV-1).
@@ -339,7 +339,7 @@ function App() {
     if (!firstRunAtBoot) {
       return;
     }
-    if (setupSkipped) {
+    if (setupSkipped || pairingAsked.current) {
       // A persisted skip stands in for a skip this session: `finish()` already
       // closes the wizard and sets `dismissed` iff there are zero accounts,
       // which lands this boot in the shell's empty inbox — exactly where the
@@ -348,12 +348,13 @@ function App() {
       // exactly one writer (`src/lib/stores/wizard.ts`). The landing does not
       // depend on this effect having run, though: `renderContent` reads
       // `setupSkipped` directly, so no frame can paint the login screen while
-      // this is still pending.
+      // this is still pending. A pairing link that started keeper lands there too, on
+      // its question, for this session.
       wizardStore.getState().finish();
     } else {
       wizardStore.getState().start();
     }
-  }, [firstRunAtBoot, setupSkipped, postureChosen]);
+  }, [firstRunAtBoot, setupSkipped, postureChosen, pairingAsked]);
 
   // Decide the shell/login/splash content, then render it alongside a single
   // always-mounted <Toaster />. The Toaster lives ABOVE the hasAccount gate so a

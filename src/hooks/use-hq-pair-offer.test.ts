@@ -8,6 +8,7 @@ import { useHqPairOffer } from "./use-hq-pair-offer";
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
   listenHqPairOffer: vi.fn(),
+  hqStatusSubscribe: vi.fn(() => new Promise(() => {})),
 }));
 
 let offer: () => void = () => {};

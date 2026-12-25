@@ -1,6 +1,6 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm, HomeVm } from "@/lib/ipc/client";
+import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -32,6 +32,8 @@ const mockHomeSubscribe = vi.hoisted(() =>
 const mockCoreWatch = vi.hoisted(() =>
   vi.fn((..._args: unknown[]) => new Promise<number>(() => {})),
 );
+// The agents server's status: `offer` names the server of a pairing link that waits.
+const mockHqStatusSubscribe = vi.hoisted(() => vi.fn());
 const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
 const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
 
@@ -50,11 +52,15 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     // Drives the first-run at-rest-encryption gate (Story 2.6); each test sets
     // the resolved value. Defaults to "chosen off" so unrelated tests see login.
     encryptionPosture: mockEncryptionPosture,
+    setEncryptionPosture: vi.fn(async () => {}),
     listenNotesOpenNote: mockListenNotesOpenNote,
     capabilities: mockCapabilities,
     telemetryStudyStop: vi.fn(async () => {}),
     firstRunSetupDone: mockFirstRunSetupDone,
     firstRunSetupSkippedSet: vi.fn(async () => {}),
+    listenHqPairOffer: vi.fn(async () => () => {}),
+    hqStatusSubscribe: mockHqStatusSubscribe,
+    hqStatusUnsubscribe: vi.fn(async () => {}),
     coreWatch: mockCoreWatch,
     homeSubscribe: mockHomeSubscribe,
     uiStartViewGet: mockStartViewGet,
@@ -63,6 +69,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 });
 
 import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
+import { firstRunSetupSkippedSet } from "@/lib/ipc/client";
 import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import { readersStore } from "@/lib/people/readers";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
@@ -72,6 +79,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/home";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
 import App from "./App";
@@ -85,6 +93,27 @@ const account: AccountVm = {
 };
 
 const originalMatchMedia = window.matchMedia;
+
+const NO_SERVER: HqStatusVm = {
+  server: null,
+  phase: "noServer",
+  sentence: "No server is set. What you write to your agents waits on this device.",
+  device: null,
+  databases: [],
+  waitingHere: 0,
+  devices: [],
+  offer: null,
+  signIn: { state: "unavailable", sentence: null, namePending: false },
+};
+
+/** What the agents server's status says when it is first asked. */
+function hqOffers(offer: string | null) {
+  mockHqStatusSubscribe.mockReset();
+  mockHqStatusSubscribe.mockImplementation(async (heard: (status: HqStatusVm) => void) => {
+    heard({ ...NO_SERVER, offer });
+    return "hq-status";
+  });
+}
 
 describe("App", () => {
   beforeEach(() => {
@@ -100,6 +129,7 @@ describe("App", () => {
     mockFirstRunSetupDone.mockReset();
     // Default: nobody has silenced setup, so first run still opens the wizard.
     mockFirstRunSetupDone.mockResolvedValue(false);
+    hqOffers(null);
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
     leadingDrawerStore.getState().close();
@@ -300,6 +330,64 @@ describe("App", () => {
       act(() => void openLinkTarget(shelf));
       await act(async () => {});
       expect(wizardStore.getState().active).toBe(true);
+    });
+  });
+
+  describe("a pairing link that started keeper", () => {
+    // The whole of Settings is drawn behind the question.
+    const SLOW = { timeout: 4_000 };
+    const setup = () => screen.queryByRole("region", { name: "First-run setup" });
+    beforeEach(() => {
+      settingsUiStore.getState().clearReveal();
+      mockEncryptionPosture.mockResolvedValue(false);
+      hqOffers("https://hq.example.org");
+    });
+
+    function start() {
+      accountsStore.getState().markHydrated();
+      return render(<App />).unmount;
+    }
+
+    async function expectTheQuestion() {
+      const button = { selector: "button" };
+      expect(await screen.findByText("Pair this device", button, SLOW)).toBeInTheDocument();
+      expect(primaryViewStore.getState().view).toBe("settings");
+      expect(setup()).toBeNull();
+    }
+
+    it("ends at its question once this device is set up", async () => {
+      mockFirstRunSetupDone.mockResolvedValue(true);
+      start();
+      await expectTheQuestion();
+    });
+
+    it("ends at its question before the setup, which it does not count as done", async () => {
+      start();
+      await expectTheQuestion();
+      expect(firstRunSetupSkippedSet).not.toHaveBeenCalled();
+    });
+
+    it("waits behind the encryption choice, and the setup does not cover it after", async () => {
+      mockEncryptionPosture.mockResolvedValue(null);
+      accountsStore.getState().markHydrated();
+      render(<App />);
+      expect(await screen.findByText(CHOICE_TITLE)).toBeInTheDocument();
+      await waitFor(() => expect(primaryViewStore.getState().view).toBe("settings"));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await expectTheQuestion();
+    });
+
+    it("is not asked about again after a no and a restart: the setup is back", async () => {
+      const close = start();
+      await expectTheQuestion();
+      close();
+      // Rust forgot the link with the "Not now", and holds it in memory alone.
+      hqOffers(null);
+      primaryViewStore.getState().setView("inbox");
+      wizardStore.setState({ active: false, dismissed: false, step: "welcome", accountId: null });
+      render(<App />);
+      await waitFor(() => expect(setup()).toBeInTheDocument());
+      expect(primaryViewStore.getState().view).toBe("inbox");
     });
   });
 
