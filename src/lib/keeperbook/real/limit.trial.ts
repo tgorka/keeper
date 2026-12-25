@@ -4,6 +4,7 @@
  * domain, so it runs by itself and only when asked for: `KEEPERBOOK_LIMIT=1`.
  */
 import { afterAll, describe, expect, it } from "vitest";
+import type { CoreWatch } from "@/lib/core/client";
 import limits from "../../../../syncular/limits.json";
 import { Ledger, SessionPage } from "./live-page";
 import { endAll, missingWithout, RealCore, sleep, until } from "./real-core";
@@ -23,7 +24,7 @@ describe.skipIf(why !== null)(`no live place is left${why ? ` (${why})` : ""}`, 
       return { entry: String(made.entry_id), path };
     };
     const page = await make("page", emptyPage());
-    const taken: string[] = [];
+    const taken = new Map<string, CoreWatch>();
     const answers: Record<string, number> = {};
     // Some places may be taken already.
     for (let i = 0; i <= PLACES && answers.too_many_open === undefined; i += 8) {
@@ -31,7 +32,10 @@ describe.skipIf(why !== null)(`no live place is left${why ? ` (${why})` : ""}`, 
         const { entry } = await make(`filler-${i + n}`, `filler ${i + n}\n`);
         const { status } = await filler.call("files.live_join", { entry_id: entry });
         answers[String(status)] = (answers[String(status)] ?? 0) + 1;
-        if (status === "live") taken.push(entry);
+        if (status !== "live") return;
+        // A window that never follows what it opened is forgotten, and its place is free.
+        const input = { target: filler.target, entry_id: entry };
+        taken.set(entry, filler.client.watch("files.live_follow", input, { onEvent: () => {} }));
       });
       await Promise.all(eight);
     }
@@ -75,7 +79,8 @@ describe.skipIf(why !== null)(`no live place is left${why ? ` (${why})` : ""}`, 
     await until("saved", () => ann.sent && ben.sent, 30_000);
     await fresh(trial, ann.text);
 
-    const entry_id = taken[0];
+    const [[entry_id, follows]] = taken;
+    follows.stop();
     const left = await filler.call("files.live_leave", { entry_id, close_if_alone: true });
     expect(left.closed).toBe(true);
     const took = await until("both are live", () => ann.isLive && ben.isLive, 60_000);

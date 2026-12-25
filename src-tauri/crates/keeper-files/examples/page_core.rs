@@ -5,7 +5,12 @@
 //! - `{"id", "call", "input"}` is answered with `{"id", "value"}` or `{"id", "error"}`;
 //! - `{"id", "watch", "input"}` with any number of `{"id", "event"}` and one `{"id", "end"}`;
 //! - `{"id", "stop"}` ends the watch of that id;
-//! - `{"id", "state"}` tells how the replica stands.
+//! - `{"id", "state"}` tells how the replica stands;
+//! - `{"id", "close"}` has the server close the live file of that entry, whoever is on it: a core that
+//!   has not heard of the others yet does so, which no trial can time.
+//!
+//! As keeper does in the background, it brings home what an earlier process still owed its live pages,
+//! unless `KEEPERBOOK_SETTLE=0`.
 //!
 //! The first line it writes is `{"ready": true}`. It ends when its input ends. Nothing of keeper is
 //! replaced: whoever kills this process kills a core.
@@ -23,10 +28,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_core::Stream as _;
+use keeper_files::live_draft::any_kept;
 use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::{units, Files, Layout};
 use keeper_ports::transfer::{ScopedFileTransfer, StoreSlot};
-use keeper_ports::{Link, Replica, ReplicaSpec, Source};
+use keeper_ports::{Link, LinkState, Replica, ReplicaSpec, Source};
 use keeper_replica::transfer::{announced_store, HttpGrants, StoreTransfer, TransferConfig};
 use keeper_replica::SyncularReplica;
 use keeper_runtime::{LocalDispatcher, Runtime};
@@ -39,9 +45,26 @@ type Failure = Box<dyn Error + Send + Sync>;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The least time between two looks for unsent work of live pages, as in keeper-daemon.
+const DRAFTS_EVERY: Duration = Duration::from_secs(2);
+
 struct Core {
     local: LocalDispatcher,
     replica: Arc<dyn Replica>,
+}
+
+/// What keeper-daemon's `settle_drafts` does for the domains it holds.
+fn settle_drafts(replica: Arc<dyn Replica>, layout: Layout, open: Opener) {
+    std::thread::spawn(move || loop {
+        if any_kept(&layout) && replica.state().link == LinkState::Connected {
+            let settled =
+                open().and_then(|files| files.settle_live_drafts().map_err(|e| e.to_string()));
+            if let Err(error) = settled {
+                eprintln!("unsent work of live pages was not sent: {error}");
+            }
+        }
+        std::thread::sleep(DRAFTS_EVERY);
+    });
 }
 
 /// The transfer to the domain's store, made when the server first says where that is.
@@ -113,6 +136,7 @@ fn open(args: &[String]) -> Result<Core, Failure> {
         made: std::sync::Mutex::default(),
     };
     let at = server.clone();
+    let drafts = layout.clone();
     let open: Opener = Arc::new(move || {
         let files = Files::new(&at, source.clone(), transfers.get()?, &layout)
             .map_err(|error| error.to_string())?;
@@ -121,6 +145,9 @@ fn open(args: &[String]) -> Result<Core, Failure> {
             .map_err(|error| error.to_string())?;
         Ok(files)
     });
+    if std::env::var("KEEPERBOOK_SETTLE").as_deref() != Ok("0") {
+        settle_drafts(Arc::clone(&replica), drafts, Arc::clone(&open));
+    }
     let module = FilesModule::new(vec![FilesBinding {
         server: server.clone(),
         domain: domain.clone(),
@@ -224,6 +251,21 @@ async fn serve(core: Core) -> Result<(), Failure> {
             if let Some(watch) = watches.remove(&id.to_string()) {
                 watch.abort();
             }
+        } else if let Some(entry) = ask["close"].as_str().map(str::to_owned) {
+            let replica = Arc::clone(&core.replica);
+            tokio::task::spawn_blocking(move || {
+                let request = ulid::Ulid::new().to_string();
+                let command = json!({
+                    "version": 1,
+                    "request_id": request,
+                    "context_id": null,
+                    "payload": {"entry_id": entry},
+                });
+                let _ = out.send(match replica.remote_command("files.live_close", &request, command) {
+                    Ok(_) => json!({"id": id, "value": true}),
+                    Err(error) => json!({"id": id, "error": {"code": "close", "message": error.to_string()}}),
+                });
+            });
         } else {
             let state = core.replica.state();
             let told = json!({"link": format!("{:?}", state.link), "pending": state.outbox});

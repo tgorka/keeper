@@ -16,6 +16,7 @@
  * - `KEEPER_PAGE_CORE`: another `page_core` than the one cargo builds here.
  * - `KEEPERBOOK_THROUGH=live`: the live session alone, without the page's own session and its journal.
  * - `KEEPERBOOK_SEEDS`, `KEEPERBOOK_ACTS`, `KEEPERBOOK_KILLS`: which random runs (`random.trial.ts`).
+ * - `KEEPERBOOK_SETTLE=0`: the cores do not bring home in the background what a killed one still owed, as keeper does;
  * - `KEEPERBOOK_TRACE=<directory>`: for a case that fails, all that page and core said, what was in the journals, and, where
  *   something did not come in time, what every page, core and the server waited for.
  * - `KEEPER_HQ_LIVE_CONTROL`: a URL whose `/down` and `/up` stop and start the server and whose `/waits` tells what it waits for.
@@ -354,6 +355,11 @@ export class RealCore {
 
   async state(): Promise<{ link: string; pending: number }> {
     return (await this.process.ask({ state: true })) as { link: string; pending: number };
+  }
+
+  /** Has the server close the live file, whoever is on it. */
+  async closeLive(entry: string): Promise<void> {
+    await this.process.ask({ close: entry });
   }
 
   /** What this core waits for, for a trial that does not go on. */
