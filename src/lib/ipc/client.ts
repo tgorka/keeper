@@ -5130,8 +5130,12 @@ export async function filesReadonlyList(
   domain: string,
   drive: string,
   path: string,
+  page?: { after?: string; limit?: number },
 ): Promise<ReadOnlyListingVm> {
-  return await invoke<ReadOnlyListingVm>("files_readonly_list", { domain, drive, path });
+  const args: Record<string, unknown> = { domain, drive, path };
+  if (page?.after !== undefined) args.after = page.after;
+  if (page?.limit !== undefined) args.limit = page.limit;
+  return await invoke<ReadOnlyListingVm>("files_readonly_list", args);
 }
 
 /**

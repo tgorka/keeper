@@ -22,14 +22,34 @@ const LOOKED_INTO: usize = 5;
 
 impl Files {
     /// The texts from outside among `children`, the live entries of `folder`.
+    /// When `paginated` is true, `children` is only one page of `folder`, so a
+    /// companion text may sit on another page; check `folder` in SQL before
+    /// short-circuiting.
     pub(crate) fn besides(
         &self,
         folder: &str,
         children: &[Entry],
+        paginated: bool,
     ) -> Result<Vec<Beside>, FilesError> {
         // Hardly any folder has a file of such a name, and then nothing is asked.
         if !children.iter().any(|one| original(&one.name).is_some()) {
-            return Ok(Vec::new());
+            if !paginated {
+                return Ok(Vec::new());
+            }
+            let has_mark = !self
+                .source
+                .replica
+                .query(
+                    &format!(
+                        "SELECT 1 FROM files_entries WHERE parent_id = ? AND id <> parent_id \
+                         AND lifecycle = 'live' AND instr(name, '{MARK}') > 0 LIMIT 1"
+                    ),
+                    &[json!(folder)],
+                )?
+                .is_empty();
+            if !has_mark {
+                return Ok(Vec::new());
+            }
         }
         let replica = self.source.replica.as_ref();
         let kept = outside::folders(replica, both_ways)?;

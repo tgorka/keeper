@@ -106,6 +106,17 @@ pub fn probe_open_file_report(path: &Path) -> OpenFileReport {
     })
 }
 
+/// Captures one snapshot of every readable process's open `(dev, ino)` pairs
+/// across `/proc` for a whole sweep (e.g. a `release()` pass), applying the
+/// same AD-125 fail-closed rules as [`probe_open_file_report`].
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn snapshot_open_probe() -> std::sync::Arc<dyn Fn(&Path) -> OpenFileState + Send + Sync> {
+    snapshot_open_probe_under_proc_with(Path::new(PROC_ROOT), |descriptor| {
+        std::fs::metadata(descriptor)
+    })
+}
+
 /// Whether anything on this machine currently has `path` open — `Unknown` in
 /// `keeper-folder` on every non-Linux target.
 ///
@@ -275,9 +286,79 @@ fn open_file_report_under_proc_with(
     };
     let (dev, ino) = (target.dev(), target.ino());
 
-    // Who this walk is, in the procfs it is about to read. See this function's
-    // doc: a numeric comparison against `std::process::id()` would be answering
-    // about a different namespace's process table.
+    let (matched, blind_spots) =
+        walk_proc_descriptors_with(proc_root, stat_descriptor, |open_dev, open_ino| {
+            if open_ino == ino && open_dev == dev {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+    if matched {
+        return OpenFileReport {
+            state: OpenFileState::Open,
+            blind_spots,
+        };
+    }
+    if blind_spots.is_empty() {
+        OpenFileReport {
+            state: OpenFileState::Closed,
+            blind_spots,
+        }
+    } else {
+        // A blind spot and no opener: this walk never established that it saw
+        // everything it may claim to have seen, so it claims nothing.
+        OpenFileReport {
+            state: OpenFileState::Unknown,
+            blind_spots,
+        }
+    }
+}
+
+/// [`snapshot_open_probe`] with `proc_root` and the descriptor `stat` passed in,
+/// so unit tests can stand in the window and prove `/proc` is walked once.
+#[cfg(target_os = "linux")]
+fn snapshot_open_probe_under_proc_with(
+    proc_root: &Path,
+    stat_descriptor: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> std::sync::Arc<dyn Fn(&Path) -> OpenFileState + Send + Sync> {
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut open_inodes = HashSet::new();
+    let (_, blind_spots) = walk_proc_descriptors_with(proc_root, stat_descriptor, |dev, ino| {
+        open_inodes.insert((dev, ino));
+        std::ops::ControlFlow::Continue(())
+    });
+    let blind = !blind_spots.is_empty();
+    std::sync::Arc::new(move |path: &Path| {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return OpenFileState::Unknown;
+        };
+        if open_inodes.contains(&(meta.dev(), meta.ino())) {
+            OpenFileState::Open
+        } else if blind {
+            OpenFileState::Unknown
+        } else {
+            OpenFileState::Closed
+        }
+    })
+}
+
+/// Walk `proc_root` once, passing each readable descriptor's `(dev, ino)` to
+/// `on_open` under the AD-125 fail-closed rules. Returns `(stopped_early, blind_spots)`.
+#[cfg(target_os = "linux")]
+fn walk_proc_descriptors_with(
+    proc_root: &Path,
+    stat_descriptor: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+    mut on_open: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> (bool, Vec<BlindSpot>) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // Who this walk is, in the procfs it is about to read. See
+    // [`open_file_state_under_proc`]'s doc: a numeric comparison against
+    // `std::process::id()` would be answering about a different namespace's
+    // process table.
     let own = std::fs::read_link(proc_root.join("self"))
         .ok()
         .and_then(|link| {
@@ -286,16 +367,16 @@ fn open_file_report_under_proc_with(
                 .and_then(|name| name.parse::<u32>().ok())
         });
     let Some(own) = own else {
-        return OpenFileReport::walk_blind();
+        return (false, vec![BlindSpot::Walk]);
     };
 
     let Ok(processes) = std::fs::read_dir(proc_root) else {
-        return OpenFileReport::walk_blind();
+        return (false, vec![BlindSpot::Walk]);
     };
 
     let mut own_seen = false;
     // The blind spots met so far: the walk goes on looking for an opener, but
-    // may no longer answer `Closed`. See this function's doc.
+    // may no longer answer `Closed`.
     let mut blind_spots: Vec<BlindSpot> = Vec::new();
     // When this walk stops asking refused descriptors again: set by the first
     // refusal, shared by every one after it. See [`REFUSED_DESCRIPTORS_BUDGET`].
@@ -374,11 +455,8 @@ fn open_file_report_under_proc_with(
                             continue;
                         }
                     };
-                    if open.ino() == ino && open.dev() == dev {
-                        return OpenFileReport {
-                            state: OpenFileState::Open,
-                            blind_spots,
-                        };
+                    if on_open(open.dev(), open.ino()).is_break() {
+                        return (true, blind_spots);
                     }
                 }
                 if pid == own {
@@ -399,19 +477,7 @@ fn open_file_report_under_proc_with(
         // descriptor tables at all.
         note_blind_spot(&mut blind_spots, BlindSpot::Walk);
     }
-    if blind_spots.is_empty() {
-        OpenFileReport {
-            state: OpenFileState::Closed,
-            blind_spots,
-        }
-    } else {
-        // A blind spot and no opener: this walk never established that it saw
-        // everything it may claim to have seen, so it claims nothing.
-        OpenFileReport {
-            state: OpenFileState::Unknown,
-            blind_spots,
-        }
-    }
+    (false, blind_spots)
 }
 
 /// Record `spot` once: a process with several refused descriptors is one
@@ -1454,5 +1520,117 @@ mod tests {
             high_bit_raw,
             8,
         ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn snapshot_open_probe_walks_proc_once_for_repeated_queries() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let held = work.path().join("held.mp4");
+        let closed = work.path().join("closed.mp4");
+        std::fs::write(&held, b"held").expect("write held");
+        std::fs::write(&closed, b"closed").expect("write closed");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        let holder = root.join("1234");
+        std::fs::create_dir_all(holder.join("fd")).expect("holder pid directory");
+        std::fs::write(holder.join("stat"), "1234 (holder) S 1 1 1 0\n").expect("write stat");
+        let held_fd = holder.join("fd").join("3");
+        std::fs::write(&held_fd, b"").expect("descriptor 3");
+
+        let walks = std::cell::Cell::new(0_u32);
+        let probe = snapshot_open_probe_under_proc_with(&root, |path| {
+            walks.set(walks.get() + 1);
+            if path == held_fd {
+                std::fs::metadata(&held)
+            } else {
+                std::fs::metadata(path)
+            }
+        });
+
+        assert_eq!(walks.get(), 1, "snapshot walks /proc once on construction");
+        for _ in 0..32 {
+            assert_eq!(probe(&held), OpenFileState::Open);
+            assert_eq!(probe(&closed), OpenFileState::Closed);
+        }
+        assert_eq!(
+            walks.get(),
+            1,
+            "probing 32 times must not re-walk /proc descriptors"
+        );
+        assert_eq!(
+            probe(&work.path().join("missing.mp4")),
+            OpenFileState::Unknown,
+            "an unstatable target stays fail-closed"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn snapshot_open_probe_preserves_open_matches_and_fails_closed_on_blind_spots() {
+        let work = tempfile::tempdir().expect("temp dir");
+        let held = work.path().join("held.mp4");
+        let other = work.path().join("other.mp4");
+        std::fs::write(&held, b"held").expect("write held");
+        std::fs::write(&other, b"other").expect("write other");
+
+        let root = answerable_proc_root(&work.path().join("proc"));
+        for pid in ["1422", "5678"] {
+            std::fs::create_dir_all(root.join(pid).join("fd")).expect("a pid directory");
+            std::fs::write(
+                root.join(pid).join("stat"),
+                format!("{pid} (p) S 1 1 1 0\n"),
+            )
+            .expect("write stat");
+        }
+        let blind_fd = root.join("1422").join("fd").join("0");
+        let held_fd = root.join("5678").join("fd").join("3");
+        std::fs::write(&blind_fd, b"").expect("blind descriptor");
+        std::fs::write(&held_fd, b"").expect("held descriptor");
+
+        let probe_with_blind = snapshot_open_probe_under_proc_with(&root, |path| {
+            if path == blind_fd {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            if path == held_fd {
+                return std::fs::metadata(&held);
+            }
+            std::fs::metadata(path)
+        });
+        assert_eq!(
+            probe_with_blind(&held),
+            OpenFileState::Open,
+            "a matching (dev, ino) stays Open even when another PID had a blind spot"
+        );
+        assert_eq!(
+            probe_with_blind(&other),
+            OpenFileState::Unknown,
+            "a non-matching file is Unknown when any blind spot was encountered"
+        );
+
+        let probe_clean = snapshot_open_probe_under_proc_with(&root, |path| {
+            if path == held_fd {
+                return std::fs::metadata(&held);
+            }
+            std::fs::metadata(path)
+        });
+        assert_eq!(probe_clean(&held), OpenFileState::Open);
+        assert_eq!(
+            probe_clean(&other),
+            OpenFileState::Closed,
+            "with no blind spots and own_seen == true, a non-matching file is Closed"
+        );
+
+        let dangling = work.path().join("dangling-proc");
+        std::fs::create_dir(&dangling).expect("dangling proc root");
+        std::os::unix::fs::symlink("9999999", dangling.join("self")).expect("dangling self");
+        let probe_dangling = snapshot_open_probe_under_proc_with(&dangling, |descriptor| {
+            std::fs::metadata(descriptor)
+        });
+        assert_eq!(
+            probe_dangling(&other),
+            OpenFileState::Unknown,
+            "when own_seen is false, the snapshot fails closed"
+        );
     }
 }

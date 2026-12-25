@@ -10,12 +10,8 @@
 import { useEffect, useRef, useState } from "react";
 import { type CoreWatch, coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import {
-  filesReadonlyList,
-  filesReadonlyRoots,
-  filesRoles,
-  type ReadOnlyRootVm,
-} from "@/lib/ipc/client";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
+import { filesReadonlyRoots, filesRoles, type ReadOnlyRootVm } from "@/lib/ipc/client";
 import type { WriteVerdict } from "@/lib/ipc/gen/WriteVerdict";
 import { nodeLink } from "@/lib/links/keeper-link";
 import type { DriveHere } from "./drive-name";
@@ -61,7 +57,7 @@ async function folderIn(
   parent: string,
   is: (entry: { name: string; path: string }) => boolean,
 ): Promise<DriveFolder | null> {
-  const { entries, editId } = await filesReadonlyList(domain, drive, parent);
+  const { entries, editId } = await filesReadonlyListAll(domain, drive, parent);
   const found = entries.find((entry) => entry.kind === "folder" && is(entry));
   if (found === undefined) return null;
   return {

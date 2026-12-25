@@ -3,11 +3,11 @@
 //! `parent_id` to its drive's root, a typed path resolved segment by
 //! segment under the stored fold. Nothing here makes a request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use keeper_files_api::facts::EntryFacts;
-use keeper_files_api::local::{LocalState, PinSource};
+use keeper_files_api::local::{FileState, LocalState, PinSource};
 use keeper_files_api::names::fold;
 use keeper_files_api::rows::{Drive, Entry, Kind, Lifecycle};
 use keeper_files_api::rules::is_reserved_drive_key;
@@ -59,6 +59,40 @@ pub struct Listing {
     pub entries: Vec<Listed>,
     /// The title of the `Collection` the folder is bound to.
     pub collection: Option<String>,
+}
+
+/// One keyset-paginated page of a folder's listing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListingPage {
+    pub listing: Listing,
+    /// Cursor for the next page of entries when more entries remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// Total live entries in the folder when paginated (`next.is_some()` or `after.is_some()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
+}
+
+/// Encode a keyset listing cursor `(name_fold, id)` into an opaque ASCII token.
+#[must_use]
+pub fn encode_cursor(name_fold: &str, id: &str) -> String {
+    let bytes = serde_json::to_vec(&(name_fold, id)).unwrap_or_default();
+    hex::encode(bytes)
+}
+
+/// Decode a keyset listing cursor previously returned by [`encode_cursor`].
+/// Returns `None` for any malformed cursor.
+#[must_use]
+pub fn parse_cursor(cursor: &str) -> Option<(String, String)> {
+    if cursor.is_empty() {
+        return None;
+    }
+    let bytes = hex::decode(cursor).ok()?;
+    let (name_fold, id): (String, String) = serde_json::from_slice(&bytes).ok()?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((name_fold, id))
 }
 
 /// The fields of `files_entries` an [`Entry`] holds; a replica row carries
@@ -190,6 +224,37 @@ impl Files {
         rows.first().map(entry_of).transpose()
     }
 
+    /// Batch-read entries by id in chunks of 500, whatever their lifecycle.
+    pub(crate) fn entries_by_ids(
+        &self,
+        ids: &[&str],
+    ) -> Result<HashMap<String, Entry>, FilesError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        const CHUNK_SIZE: usize = 500;
+        let mut found = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(CHUNK_SIZE) {
+            let (sql, params): (String, Vec<Value>) = if chunk.len() == 1 {
+                (
+                    "SELECT * FROM files_entries WHERE id = ?".to_owned(),
+                    vec![json!(chunk[0])],
+                )
+            } else {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                (
+                    format!("SELECT * FROM files_entries WHERE id IN ({placeholders})"),
+                    chunk.iter().map(|id| json!(*id)).collect(),
+                )
+            };
+            for row in self.source.replica.query(&sql, &params)? {
+                let entry = entry_of(&row)?;
+                found.insert(entry.id.clone(), entry);
+            }
+        }
+        Ok(found)
+    }
+
     /// The live entries of folder `parent_id`, its own row excluded (a
     /// root's `parent_id` is itself), ordered by fold, then id.
     pub(crate) fn children(&self, parent_id: &str) -> Result<Vec<Entry>, FilesError> {
@@ -203,6 +268,46 @@ impl Files {
             .iter()
             .map(entry_of)
             .collect()
+    }
+
+    /// Up to `limit` live entries of folder `parent_id` after keyset cursor
+    /// `(name_fold, id)`, ordered by `name_fold, id`.
+    pub(crate) fn children_page(
+        &self,
+        parent_id: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Entry>, FilesError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = match after {
+            None => self.source.replica.query(
+                "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
+                 AND lifecycle = 'live' ORDER BY name_fold, id LIMIT ?",
+                &[json!(parent_id), json!(limit)],
+            )?,
+            Some((fold, id)) => self.source.replica.query(
+                "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
+                 AND lifecycle = 'live' AND (name_fold, id) > (?, ?) \
+                 ORDER BY name_fold, id LIMIT ?",
+                &[json!(parent_id), json!(fold), json!(id), json!(limit)],
+            )?,
+        };
+        rows.iter().map(entry_of).collect()
+    }
+
+    /// Total number of live entries directly inside folder `parent_id`.
+    pub(crate) fn children_count(&self, parent_id: &str) -> Result<u32, FilesError> {
+        let rows = self.source.replica.query(
+            "SELECT COUNT(*) AS count FROM files_entries WHERE parent_id = ? \
+             AND id <> parent_id AND lifecycle = 'live'",
+            &[json!(parent_id)],
+        )?;
+        let count = rows
+            .first()
+            .and_then(|row| row.get("count"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FilesError::Row("missing children count".to_owned()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     /// The live files of the domain, of every drive, that `named` names, by id.
@@ -432,6 +537,41 @@ impl Files {
         }
     }
 
+    /// Like [`Files::path_of`], also returning the drive's root [`Entry`]
+    /// reached at the top of the walk so listing does not re-query `files_head`
+    /// and the root entry.
+    fn path_and_root(&self, entry: &Entry) -> Result<(String, String, Entry), FilesError> {
+        let too_deep = || {
+            let id = &entry.id;
+            FilesError::Row(format!("entry {id} is deeper than {MAX_DEPTH}"))
+        };
+        let mut below: Vec<Entry> = Vec::new();
+        let mut current = entry.clone();
+        let root = loop {
+            if current.is_root() {
+                break current;
+            }
+            if below.len() == MAX_DEPTH {
+                return Err(too_deep());
+            }
+            let parent_id = current.parent_id.clone();
+            below.push(current);
+            current = self
+                .entry(&parent_id)?
+                .ok_or_else(|| FilesError::Row(format!("entry {} has no root", entry.id)))?;
+        };
+        let mut path = PathBuf::new();
+        for step in below.into_iter().rev() {
+            path = keeper_paths::lexical_join(&path, &step.name)
+                .map_err(|refusal| FilesError::Row(format!("{refusal:?}")))?;
+        }
+        let path = path
+            .to_str()
+            .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?
+            .to_owned();
+        Ok((root.name.clone(), path, root))
+    }
+
     /// The folder `target` names and its live entries, from the replica
     /// and this device's store alone: offline as online, no file read and
     /// no request. The folder's path is derived once; each entry's is the
@@ -439,15 +579,64 @@ impl Files {
     /// carries its state here, its graph node and tags (119.1) and its
     /// facts (122.6).
     pub fn list(&self, target: &Target) -> Result<Listing, FilesError> {
+        self.list_inner(target, None, None).map(|page| page.listing)
+    }
+
+    /// Like [`Files::list`], returning at most `limit` entries after keyset
+    /// cursor `after = Some((name_fold, id))`. When `limit` is `None`, every
+    /// live entry (after `after`, if given) is returned with `next = None`.
+    pub fn list_page(
+        &self,
+        target: &Target,
+        after: Option<(&str, &str)>,
+        limit: Option<usize>,
+    ) -> Result<ListingPage, FilesError> {
+        self.list_inner(target, after, limit)
+    }
+
+    fn list_inner(
+        &self,
+        target: &Target,
+        after: Option<(&str, &str)>,
+        limit: Option<usize>,
+    ) -> Result<ListingPage, FilesError> {
         let folder = self.resolve(target)?;
         if folder.kind != Kind::Dir {
             return Err(FilesError::NotAFolder(folder.id));
         }
-        let (drive, folder_path) = self.path_of(&folder)?;
+        let (drive, folder_path, root) = self.path_and_root(&folder)?;
         let base = PathBuf::from(&folder_path);
-        let folder_pin = self.pinned_by(&drive, &folder, &folder_path)?;
-        let pins = self.local.pins(&drive)?;
-        let children = self.children(&folder.id)?;
+        let drive_pins = self.drive_pins(&drive)?;
+        let folder_pin = self.pinned_by_one_of(&drive_pins, &folder, &folder_path)?;
+        let ttl = self.ttl(&drive)?;
+
+        let (children, has_more) = match limit {
+            Some(page_limit) => {
+                let page_limit = page_limit.max(1);
+                let mut rows =
+                    self.children_page(&folder.id, after, page_limit.saturating_add(1))?;
+                let more = rows.len() > page_limit;
+                rows.truncate(page_limit);
+                (rows, more)
+            }
+            None => match after {
+                Some(_) => (self.children_page(&folder.id, after, usize::MAX)?, false),
+                None => (self.children(&folder.id)?, false),
+            },
+        };
+        let next = if has_more {
+            children
+                .last()
+                .map(|last| encode_cursor(&last.name_fold, &last.id))
+        } else {
+            None
+        };
+        let total = if has_more || after.is_some() {
+            Some(self.children_count(&folder.id)?)
+        } else {
+            None
+        };
+
         let mut ids: Vec<&str> = children.iter().map(|entry| entry.id.as_str()).collect();
         ids.push(&folder.id);
         let mut notes = self.annotations(&ids)?;
@@ -460,49 +649,86 @@ impl Files {
                     .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))
             })
             .collect::<Result<Vec<_>, FilesError>>()?;
-        let root = self.entry(&self.drive(&drive)?.root_id)?;
-        let untrusted = root
-            .as_ref()
-            .map_or_else(crate::facts::Untrusted::defaults, |root| {
-                self.untrusted(root)
-            });
+        let untrusted = self.untrusted(&root);
         let pairs: Vec<(&Entry, &str)> = children
             .iter()
             .zip(&paths)
             .map(|(entry, path)| (entry, path.as_str()))
             .collect();
         let mut facts = self.facts_of(&pairs, &untrusted)?;
-        let besides = self.besides(&folder.id, &children)?;
+
+        let besides = self.besides(&folder.id, &children, has_more || after.is_some())?;
+        let mut outside_by_of: HashMap<&str, &str> = HashMap::with_capacity(besides.len());
+        let mut outside_of_by_text: HashMap<&str, &str> = HashMap::with_capacity(besides.len());
+        for one in &besides {
+            outside_by_of.insert(one.of.as_str(), one.text.as_str());
+            outside_of_by_text.insert(one.text.as_str(), one.of.as_str());
+        }
+
+        let file_ids: Vec<&str> = children
+            .iter()
+            .filter(|entry| entry.kind == Kind::File)
+            .map(|entry| entry.id.as_str())
+            .collect();
+        let mat_rows = self.local.rows_by_ids(&file_ids)?;
+        let mut materialized_complete: Option<HashSet<String>> = None;
+
         let entries = children
             .iter()
             .zip(paths)
             .map(|(entry, path)| {
-                let pinned = if pins.contains(&entry.id) {
+                let pinned = if drive_pins.entries.contains(&entry.id) {
                     PinSource::Entry
                 } else if folder_pin.is_pinned() && folder_pin != PinSource::Rule {
                     PinSource::Folder
                 } else {
-                    self.rule_pin_of(&drive, &path, entry.size)?
+                    drive_pins.rules.source_of(&path, entry.size)
                 };
                 let mut listed = self.listed_at(entry, drive.clone(), path);
-                listed.local = self.local_state_of(&drive, entry, pinned)?;
+                listed.local = self.local_state_of_listed(
+                    &drive,
+                    entry,
+                    pinned,
+                    mat_rows.get(&entry.id),
+                    ttl,
+                    &mut materialized_complete,
+                )?;
                 if let Some(note) = notes.remove(&entry.id) {
                     listed.node = note.node;
                     listed.tags = note.tags;
                 }
                 listed.facts = facts.remove(&entry.id);
-                for one in &besides {
-                    if one.of == entry.id {
-                        listed.outside = Some(one.text.clone());
-                    } else if one.text == entry.id {
-                        listed.outside_of = Some(one.of.clone());
-                    }
+                if let Some(&text) = outside_by_of.get(entry.id.as_str()) {
+                    listed.outside = Some(text.to_owned());
+                }
+                if let Some(&of) = outside_of_by_text.get(entry.id.as_str()) {
+                    listed.outside_of = Some(of.to_owned());
                 }
                 Ok(listed)
             })
             .collect::<Result<Vec<_>, FilesError>>()?;
         let mut folder_listed = self.listed_at(&folder, drive.clone(), folder_path);
-        folder_listed.local = self.local_state_of(&drive, &folder, folder_pin)?;
+        folder_listed.local = if !has_more
+            && after.is_none()
+            && folder_pin.is_pinned()
+            && folder_pin != PinSource::Rule
+        {
+            LocalState {
+                state: FileState::Virtual,
+                pinned: folder_pin,
+                release_at_ms: None,
+                arriving: entries.iter().any(|entry| entry.local.arriving),
+            }
+        } else {
+            self.local_state_of_listed(
+                &drive,
+                &folder,
+                folder_pin,
+                None,
+                ttl,
+                &mut materialized_complete,
+            )?
+        };
         let mut collection = None;
         if let Some(note) = notes.remove(&folder.id) {
             collection = note
@@ -513,11 +739,15 @@ impl Files {
             folder_listed.node = note.node;
             folder_listed.tags = note.tags;
         }
-        Ok(Listing {
-            at: self.at.clone(),
-            folder: folder_listed,
-            entries,
-            collection,
+        Ok(ListingPage {
+            listing: Listing {
+                at: self.at.clone(),
+                folder: folder_listed,
+                entries,
+                collection,
+            },
+            next,
+            total,
         })
     }
 }

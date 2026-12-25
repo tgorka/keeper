@@ -469,6 +469,9 @@ pub struct ReadOnlyEntryVm {
     pub outside: Option<String>,
 }
 
+/// Default page size for paginated read-only folder listings in the webview.
+pub const DEFAULT_READ_ONLY_PAGE_LIMIT: usize = 500;
+
 /// Webview view model describing a listed folder inside a read-only drive.
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -518,6 +521,14 @@ pub struct ReadOnlyListingVm {
     /// folder, empty) and no put from this device waits to be sent into it.
     /// Its confirmation is [`Files::delete_plan`] of `""`.
     pub delete_drive: bool,
+    /// Cursor for the next page of entries when the folder has more than one page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next: Option<String>,
+    /// Total live entries in the folder when paginated (`next.is_some()` or `after.is_some()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total: Option<u32>,
 }
 
 impl Files {
@@ -620,11 +631,58 @@ impl Files {
         drive: &str,
         path: &str,
     ) -> Result<ReadOnlyListingVm, FilesError> {
+        self.read_only_listing_inner(writes, drive, path, None, None)
+    }
+
+    /// Lists one keyset-paginated page of a folder for the webview.
+    ///
+    /// `limit` is clamped to `1..=2000`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::PathRefused`] if `after` is not a valid listing
+    /// cursor, or any [`FilesError`] raised while listing the requested path.
+    pub fn read_only_listing_page(
+        &self,
+        writes: Option<Writes>,
+        drive: &str,
+        path: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ReadOnlyListingVm, FilesError> {
+        let parsed_after = match after {
+            None => None,
+            Some(cursor) => Some(
+                crate::tree::parse_cursor(cursor)
+                    .ok_or_else(|| FilesError::PathRefused("invalid listing cursor".to_owned()))?,
+            ),
+        };
+        let clamped = limit.clamp(1, 2_000);
+        self.read_only_listing_inner(
+            writes,
+            drive,
+            path,
+            parsed_after
+                .as_ref()
+                .map(|(fold, id)| (fold.as_str(), id.as_str())),
+            Some(clamped),
+        )
+    }
+
+    fn read_only_listing_inner(
+        &self,
+        writes: Option<Writes>,
+        drive: &str,
+        path: &str,
+        after: Option<(&str, &str)>,
+        limit: Option<usize>,
+    ) -> Result<ReadOnlyListingVm, FilesError> {
         let target = crate::Target::Path {
             drive: drive.to_owned(),
             path: path.to_owned(),
         };
-        let listing = self.list(&target)?;
+        let page = self.list_page(&target, after, limit)?;
+        let listing = page.listing;
         let entries: Vec<ReadOnlyEntryVm> = listing
             .entries
             .into_iter()
@@ -665,7 +723,7 @@ impl Files {
             .local_store()
             .drive(drive)?
             .is_some_and(|row| row.folder.is_some());
-        let empty = entries.is_empty();
+        let empty = entries.is_empty() && after.is_none() && page.next.is_none();
         let root = listing.folder.path.is_empty();
         Ok(ReadOnlyListingVm {
             domain: self.at().domain.clone(),
@@ -683,6 +741,8 @@ impl Files {
             drop_upload: open && crate::organise::DROP_GIVES_PATHS,
             empty: empty.then(|| empty_sentence(root, writes)),
             delete_drive: open && root && empty && into_drive.is_empty(),
+            next: page.next,
+            total: page.total,
         })
     }
 }

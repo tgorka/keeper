@@ -60,6 +60,7 @@ export const READ_ONLY_ROOTS_SLOT = "files-read-only-roots";
 export const READ_ONLY_ROW_TESTID = "files-read-only-row";
 export const READ_ONLY_UP_LABEL = "Up one folder";
 export const READ_ONLY_CLOSE_LABEL = "Close file";
+export const READ_ONLY_LOAD_MORE_LABEL = "Load more";
 /** A text from outside stands beside the file until a person chooses one of the two (D-95). */
 export const TWO_TEXTS_LABEL = "two texts";
 export const READ_ONLY_VERSIONS_LABEL = "Versions";
@@ -238,6 +239,9 @@ export function ReadOnlyRootBrowser({
 }) {
   const [path, setPath] = useState("");
   const [listing, setListing] = useState<ReadOnlyListingVm | null>(null);
+  const [loadingInitial, setLoadingInitial] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const seekingPagesRef = useRef(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [opening, setOpening] = useState<string | null>(null);
   const [open, setOpen] = useState<ReadOnlyEntryVm | null>(null);
@@ -302,21 +306,62 @@ export function ReadOnlyRootBrowser({
     target.focus();
   });
 
+  const listingMatches =
+    listing !== null &&
+    listing.domain === root.domain &&
+    listing.drive === root.drive &&
+    listing.path === path;
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: `reload` asks for the same folder again after an action.
   useEffect(() => {
     const token = ++listTokenRef.current;
+    const prev = listingRef.current;
+    const preserveCount =
+      prev !== null &&
+      prev.domain === root.domain &&
+      prev.drive === root.drive &&
+      prev.path === path &&
+      prev.entries.length > 500
+        ? prev.entries.length
+        : 0;
     setNotice(null);
-    filesReadonlyList(root.domain, root.drive, path).then(
-      (result) => {
+    setLoadingInitial(true);
+    setLoadingMore(false);
+    void (async () => {
+      try {
+        const first = await filesReadonlyList(root.domain, root.drive, path);
         if (listTokenRef.current !== token) return;
-        setListing(result);
-      },
-      (raw: unknown) => {
+        if (preserveCount === 0 || first.next == null) {
+          setListing(first);
+          return;
+        }
+        const entries = [...first.entries];
+        const seen = new Set(entries.map((entry) => entry.id));
+        let cursor: string | null | undefined = first.next;
+        let total = first.total;
+        while (entries.length < preserveCount && cursor != null) {
+          const page = await filesReadonlyList(root.domain, root.drive, path, { after: cursor });
+          if (listTokenRef.current !== token) return;
+          for (const entry of page.entries) {
+            if (!seen.has(entry.id)) {
+              seen.add(entry.id);
+              entries.push(entry);
+            }
+          }
+          total = page.total ?? total;
+          cursor = page.next != null && page.next !== cursor ? page.next : undefined;
+        }
+        setListing({ ...first, entries, next: cursor ?? undefined, total });
+      } catch (raw: unknown) {
         if (listTokenRef.current !== token) return;
         logFailure("files.readOnlyList")(raw);
         setNotice(syncErrorMessage(raw));
-      },
-    );
+      } finally {
+        if (listTokenRef.current === token) {
+          setLoadingInitial(false);
+        }
+      }
+    })();
     return () => {
       listTokenRef.current += 1;
     };
@@ -331,9 +376,52 @@ export function ReadOnlyRootBrowser({
     setOpening(null);
     setOpen(null);
     setPath(target.folder);
+    seekingPagesRef.current = 0;
     setSeeking({ folder: target.folder, entryId: target.entryId });
     filesTargetStore.getState().take(target.seq);
   }, [target]);
+
+  const handleLoadMore = useCallback(async (): Promise<void> => {
+    const current = listingRef.current;
+    if (
+      loadingMore ||
+      loadingInitial ||
+      current === null ||
+      current.domain !== root.domain ||
+      current.drive !== root.drive ||
+      current.path !== path ||
+      current.next == null
+    ) {
+      return;
+    }
+    const cursor = current.next;
+    const token = listTokenRef.current;
+    setLoadingMore(true);
+    setNotice(null);
+    try {
+      const page = await filesReadonlyList(root.domain, root.drive, path, { after: cursor });
+      if (listTokenRef.current !== token) return;
+      setListing((prev) => {
+        if (prev === null || prev.path !== page.path) return page;
+        const seen = new Set(prev.entries.map((entry) => entry.id));
+        const appended = page.entries.filter((entry) => !seen.has(entry.id));
+        return {
+          ...prev,
+          entries: [...prev.entries, ...appended],
+          next: page.next,
+          total: page.total ?? prev.total,
+        };
+      });
+    } catch (raw: unknown) {
+      if (listTokenRef.current !== token) return;
+      logFailure("files.readOnlyList")(raw);
+      setNotice(syncErrorMessage(raw));
+    } finally {
+      if (listTokenRef.current === token) {
+        setLoadingMore(false);
+      }
+    }
+  }, [loadingMore, loadingInitial, root.domain, root.drive, path]);
 
   useEffect(() => {
     if (seeking === null) return;
@@ -341,12 +429,22 @@ export function ReadOnlyRootBrowser({
       setSeeking(null);
       return;
     }
-    if (listing === null || listing.path !== seeking.folder) return;
+    if (!listingMatches || loadingInitial || loadingMore) return;
     const entry = listing.entries.find((e) => e.id === seeking.entryId);
-    setSelected(entry ? entry.id : null);
-    if (entry) pendingFocusRef.current = { to: "row", path: entry.path };
+    if (entry) {
+      setSelected(entry.id);
+      pendingFocusRef.current = { to: "row", path: entry.path };
+      setSeeking(null);
+      return;
+    }
+    if (listing.next != null && seekingPagesRef.current < 50) {
+      seekingPagesRef.current += 1;
+      void handleLoadMore();
+      return;
+    }
+    setSelected(null);
     setSeeking(null);
-  }, [seeking, path, listing]);
+  }, [seeking, path, listing, listingMatches, loadingInitial, loadingMore, handleLoadMore]);
 
   async function act(what: string, call: () => Promise<unknown>): Promise<void> {
     setBusy(true);
@@ -661,6 +759,25 @@ export function ReadOnlyRootBrowser({
               ))}
             </ul>
           )}
+          {listingMatches && listing.next != null && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2">
+              <span className="text-xs text-muted-foreground">
+                {listing.total != null
+                  ? `Showing ${listing.entries.length} of ${listing.total}`
+                  : `Showing ${listing.entries.length}`}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11"
+                disabled={loadingMore || loadingInitial || busy}
+                onClick={() => void handleLoadMore()}
+              >
+                {loadingMore ? "Loading…" : READ_ONLY_LOAD_MORE_LABEL}
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </section>
@@ -788,13 +905,15 @@ function DriveEntryRow({
           }
         />
       )}
-      <EntryNodeButton
-        domain={root.domain}
-        entryId={entry.id}
-        node={entry.node}
-        held={graphHeld}
-        writable={writable}
-      />
+      {graphHeld && (entry.node !== null || writable) && (
+        <EntryNodeButton
+          domain={root.domain}
+          entryId={entry.id}
+          node={entry.node}
+          held={graphHeld}
+          writable={writable}
+        />
+      )}
       {writable && writes.more}
       {writable && writes.panel}
     </li>

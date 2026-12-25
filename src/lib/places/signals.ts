@@ -8,13 +8,13 @@ import { useMemo, useSyncExternalStore } from "react";
 import type { Live } from "@/components/graph-journey/places/contract";
 import { isLiveRecording } from "@/hooks/use-recording-session";
 import { logFailure } from "@/lib/failure";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
   type AgentApprovalVm,
   type AgentSessionRowVm,
   agentApprovalsSubscribe,
   agentApprovalsUnsubscribe,
   deviceFacts,
-  filesReadonlyList,
   filesReadonlyRoots,
   filesSyncOverview,
   graphNodeOfEntry,
@@ -317,7 +317,7 @@ async function findInFolder(
   folder: string,
   conflicts: readonly Conflict[],
 ): Promise<void> {
-  const { entries } = await filesReadonlyList(domain, drive, folder);
+  const { entries } = await filesReadonlyListAll(domain, drive, folder);
   const at = (path: string) => entries.find((entry) => entry.path === path);
   // Asked for once, and only when a file has no node of its own.
   let folderNode: Promise<{ link: string } | null> | undefined;
@@ -368,7 +368,7 @@ async function nodeOfFolder(domain: string, drive: string, folder: string) {
     );
     return root === undefined ? null : await nodeOf(domain, { id: root.rootId, node: null });
   }
-  const { entries } = await filesReadonlyList(domain, drive, folderOf(folder));
+  const { entries } = await filesReadonlyListAll(domain, drive, folderOf(folder));
   const entry = entries.find(({ path }) => path === folder);
   return entry === undefined ? null : await nodeOf(domain, entry);
 }

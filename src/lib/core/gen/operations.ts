@@ -43,7 +43,7 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/snapshot.json` these types were generated from. */
-export const CATALOGUE_DIGEST = "aa3c8544f9340e6eb710d2b49dfbfc704943b373f761127068ad153df50a9487";
+export const CATALOGUE_DIGEST = "597171ad221625c6860a09805d3502e35474e638564b2a742e897b92daeffa90";
 
 export type { A2uiBatchVm };
 export type { CompanionSettingsVm };
@@ -1705,6 +1705,10 @@ export type FilesLsAnswer = RootsAnswer | FolderAnswer;
  */
 export type FilesLsInput = {
   /**
+   * The `next` cursor from the previous page; the first page when absent.
+   */
+  after?: string | null;
+  /**
    * The drive's name.
    */
   drive?: string | null;
@@ -1717,6 +1721,10 @@ export type FilesLsInput = {
    * treated as fenced. Read only when no drive or entry is named.
    */
   files_writes?: FilesWritesInput | null;
+  /**
+   * Maximum entries to return in one page (1 to 2000).
+   */
+  limit?: number | null;
   /**
    * The drive-relative path (`""` is the drive's root).
    */
@@ -1866,8 +1874,16 @@ export type FolderAnswer = {
   flush_error?: unknown;
   flushed: Array<unknown>;
   folder: unknown;
+  /**
+   * Cursor for the next page of entries when the folder has more than one page.
+   */
+  next?: string | null;
   round?: unknown;
   round_error?: unknown;
+  /**
+   * Total live entries in the folder when paginated (`next` or `after` is set).
+   */
+  total?: number | null;
 };
 
 /**

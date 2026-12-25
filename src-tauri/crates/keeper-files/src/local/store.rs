@@ -1,6 +1,6 @@
 //! Device-local SQLite store for one `(server, domain)` of `keeper-files`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -9,7 +9,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use crate::moved::NamedPlaces;
 use crate::FilesError;
 
-const LOCAL_STORE_SCHEMA_VERSION: i64 = 1;
+const LOCAL_STORE_SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 
 const SCHEMA: &str = "
@@ -103,6 +103,9 @@ CREATE TABLE IF NOT EXISTS brought (
     unnamed_since_ms INTEGER,
     PRIMARY KEY (server, domain, content_id)
 );
+CREATE INDEX IF NOT EXISTS materialized_drive ON materialized(server, domain, drive);
+CREATE INDEX IF NOT EXISTS pins_drive ON pins(server, domain, drive);
+CREATE INDEX IF NOT EXISTS seen_drive ON seen(server, domain, drive);
 ";
 
 /// One `seen` row (119.2): the file in a drive's folder whose bytes this
@@ -235,6 +238,8 @@ impl LocalStore {
         }
         let conn = rusqlite::Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
+            .map_err(db_err)?;
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(db_err)?;
@@ -602,12 +607,17 @@ impl LocalStore {
         root_dev: u64,
     ) -> Result<HashMap<String, FolderId>, FilesError> {
         let prefix = self.folder_id_key(drive, "");
+        // `prefix` ends with `':'` (0x3A); replacing that single trailing byte with `';'` (0x3B)
+        // gives the exact exclusive upper bound for every string starting with `prefix`.
+        let upper = prefix
+            .strip_suffix(':')
+            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
         let conn = self.conn();
         let mut statement = conn
-            .prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?1) = ?2")
+            .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")
             .map_err(db_err)?;
         let rows = statement
-            .query_map(params![prefix.chars().count(), prefix], |r| {
+            .query_map(params![prefix, upper], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(db_err)?;
@@ -1357,6 +1367,93 @@ impl LocalStore {
             .query_map(params![&self.server, &self.domain, drive], map_row)
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Read `materialized` rows for `entry_ids` in chunks of 500, keyed by `entry_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn rows_by_ids(&self, entry_ids: &[&str]) -> Result<HashMap<String, Row>, FilesError> {
+        if entry_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        const CHUNK_SIZE: usize = 500;
+        let conn = self.conn();
+        let mut found = HashMap::with_capacity(entry_ids.len());
+        for chunk in entry_ids.chunks(CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, \
+                        local_origin, pinned, release_at_ms, size_bytes, fetch_tmp, fetch_done \
+                 FROM materialized WHERE server = ? AND domain = ? AND entry_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let mut bound: Vec<&str> = Vec::with_capacity(chunk.len() + 2);
+            bound.push(self.server.as_str());
+            bound.push(self.domain.as_str());
+            bound.extend_from_slice(chunk);
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bound), map_row)
+                .map_err(db_err)?;
+            for row in rows {
+                let row = row.map_err(db_err)?;
+                found.insert(row.entry_id.clone(), row);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Entry IDs of `drive` that are completely materialized (`fetch_tmp IS NULL`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn materialized_complete_ids(&self, drive: &str) -> Result<HashSet<String>, FilesError> {
+        let conn = self.conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT entry_id FROM materialized \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND fetch_tmp IS NULL",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![&self.server, &self.domain, drive], |r| r.get(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<HashSet<_>, _>>().map_err(db_err)
+    }
+
+    /// Aggregate holdings for `drive`: `(materialized_count, materialized_bytes, pinned_count)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn drive_card_stats(&self, drive: &str) -> Result<(u32, u64, u32), FilesError> {
+        let conn = self.conn();
+        let (mat_count, mat_bytes): (i64, i64) = conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM materialized \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND fetch_tmp IS NULL",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![&self.server, &self.domain, drive], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+            })
+            .map_err(db_err)?;
+        let pin_count: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM pins \
+                 WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![&self.server, &self.domain, drive], |r| r.get(0))
+            })
+            .map_err(db_err)?;
+        let materialized = u32::try_from(mat_count.max(0)).unwrap_or(u32::MAX);
+        let materialized_bytes = u64::try_from(mat_bytes.max(0)).unwrap_or(u64::MAX);
+        let pinned = u32::try_from(pin_count.max(0)).unwrap_or(u32::MAX);
+        Ok((materialized, materialized_bytes, pinned))
     }
 
     /// Insert or replace the whole `materialized` row.
@@ -2408,7 +2505,93 @@ mod tests {
             .expect("check brought");
         assert_eq!(
             brought_exists, None,
-            "already-v1 store must skip the 11-statement SCHEMA DDL batch"
+            "already-current store must skip the SCHEMA DDL batch"
+        );
+    }
+
+    #[test]
+    fn v1_store_upgrades_to_v2_with_drive_indexes_and_fast_queries() {
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("v1.sqlite");
+        {
+            let store = LocalStore::open(&db, "https://srv.example", "dom").expect("open");
+            // Simulate a v1 database without the three v2 indexes.
+            store
+                .conn()
+                .execute_batch(
+                    "DROP INDEX IF EXISTS materialized_drive;
+                     DROP INDEX IF EXISTS pins_drive;
+                     DROP INDEX IF EXISTS seen_drive;
+                     PRAGMA user_version = 1;",
+                )
+                .expect("downgrade to v1");
+        }
+        let store = LocalStore::open(&db, "https://srv.example", "dom").expect("upgrade");
+        let version: i64 = store
+            .conn()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, LOCAL_STORE_SCHEMA_VERSION);
+        for index in ["materialized_drive", "pins_drive", "seen_drive"] {
+            let exists: Option<i64> = store
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("check index");
+            assert_eq!(exists, Some(1), "missing upgraded index {index}");
+        }
+
+        let mut complete_a = sample_row("e-1", "docs");
+        complete_a.fetch_tmp = None;
+        complete_a.fetch_done = None;
+        complete_a.size_bytes = Some(100);
+        let mut complete_b = sample_row("e-2", "docs");
+        complete_b.fetch_tmp = None;
+        complete_b.fetch_done = None;
+        complete_b.size_bytes = Some(250);
+        let in_flight = sample_row("e-3", "docs");
+        let mut other = sample_row("e-4", "photos");
+        other.fetch_tmp = None;
+        other.size_bytes = Some(999);
+
+        for row in [&complete_a, &complete_b, &in_flight, &other] {
+            store.upsert(row).expect("upsert");
+        }
+        store.pin("docs", "e-1", 10).expect("pin 1");
+        store.pin("docs", "e-2", 20).expect("pin 2");
+        store.pin("photos", "e-4", 30).expect("pin 4");
+
+        let batch = store
+            .rows_by_ids(&["e-1", "e-3", "missing"])
+            .expect("rows_by_ids");
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.get("e-1"), Some(&complete_a));
+        assert_eq!(batch.get("e-3"), Some(&in_flight));
+        assert!(store.rows_by_ids(&[]).expect("empty batch").is_empty());
+
+        let complete = store
+            .materialized_complete_ids("docs")
+            .expect("complete ids");
+        assert_eq!(complete.len(), 2);
+        assert!(complete.contains("e-1"));
+        assert!(complete.contains("e-2"));
+        assert!(!complete.contains("e-3"));
+
+        assert_eq!(
+            store.drive_card_stats("docs").expect("card stats"),
+            (2, 350, 2)
+        );
+        assert_eq!(
+            store.drive_card_stats("photos").expect("card stats"),
+            (1, 999, 1)
+        );
+        assert_eq!(
+            store.drive_card_stats("empty").expect("card stats"),
+            (0, 0, 0)
         );
     }
 }

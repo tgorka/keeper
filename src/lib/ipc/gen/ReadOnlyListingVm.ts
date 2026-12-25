@@ -81,4 +81,12 @@ empty: string | null,
  * folder, empty) and no put from this device waits to be sent into it.
  * Its confirmation is [`Files::delete_plan`] of `""`.
  */
-deleteDrive: boolean, };
+deleteDrive: boolean, 
+/**
+ * Cursor for the next page of entries when the folder has more than one page.
+ */
+next?: string, 
+/**
+ * Total live entries in the folder when paginated (`next.is_some()` or `after.is_some()`).
+ */
+total?: number, };

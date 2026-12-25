@@ -12,11 +12,13 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
-use keeper_files::readonly::{CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes};
+use keeper_files::readonly::{
+    CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes, DEFAULT_READ_ONLY_PAGE_LIMIT,
+};
 use keeper_files::recordings::{self, RecordingsInDriveVm};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_hq_client::{DomainLink, Hq};
@@ -101,21 +103,79 @@ pub(crate) fn writes(hq: &Hq, domain: &str) -> Option<Writes> {
         .map(Writes::from)
 }
 
-/// `domain` opened as `keeper-files` reads it, its head and drives
-/// subscribed. `transfer` brings bytes from the store; without it a read
-/// answers from the replica and the cache alone.
-pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
-    let (link, files) = build(hq, domain, transfer)?;
-    let source = &link.source;
+struct SubscribedReplica {
+    replica: Weak<dyn keeper_ports::Replica>,
+    database: String,
+    actor: String,
+    client: String,
+    drive_keys: Vec<String>,
+}
+
+static SUBSCRIBED: LazyLock<Mutex<Vec<SubscribedReplica>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn sorted_drive_keys(domain: &str, drives: &[keeper_files_api::view::DriveVm]) -> Vec<String> {
+    let mut keys: Vec<String> = drives
+        .iter()
+        .map(|drive| keeper_files_api::ids::drive_key(domain, &drive.name))
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn ensure_subscribed(source: &keeper_ports::Source, files: &Files) -> Result<(), String> {
+    let drives = files.drives().map_err(|error| error.to_string())?;
+    let drive_keys = sorted_drive_keys(&source.database, &drives);
+    let weak = Arc::downgrade(&source.replica);
+    {
+        let mut subscribed = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+        subscribed.retain(|entry| entry.replica.strong_count() > 0);
+        if subscribed.iter().any(|entry| {
+            std::ptr::addr_eq(entry.replica.as_ptr(), weak.as_ptr())
+                && entry.database == source.database
+                && entry.actor == source.actor
+                && entry.client == source.client
+                && entry.drive_keys == drive_keys
+        }) {
+            return Ok(());
+        }
+    }
     for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
         source
             .replica
             .subscribe(unit)
             .map_err(|error| error.to_string())?;
     }
-    files
+    let subscribed_drives = files
         .subscribe_drives()
         .map_err(|error| error.to_string())?;
+    let subscribed_keys = sorted_drive_keys(&source.database, &subscribed_drives);
+    {
+        let mut subscribed = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+        subscribed.retain(|entry| {
+            entry.replica.strong_count() > 0
+                && !(std::ptr::addr_eq(entry.replica.as_ptr(), weak.as_ptr())
+                    && entry.database == source.database
+                    && entry.actor == source.actor
+                    && entry.client == source.client)
+        });
+        subscribed.push(SubscribedReplica {
+            replica: weak,
+            database: source.database.clone(),
+            actor: source.actor.clone(),
+            client: source.client.clone(),
+            drive_keys: subscribed_keys,
+        });
+    }
+    Ok(())
+}
+
+/// `domain` opened as `keeper-files` reads it, its head and drives
+/// subscribed. `transfer` brings bytes from the store; without it a read
+/// answers from the replica and the cache alone.
+pub(crate) fn open(hq: &Hq, domain: &str, transfer: bool) -> Result<Files, String> {
+    let (link, files) = build(hq, domain, transfer)?;
+    ensure_subscribed(&link.source, &files)?;
     Ok(files)
 }
 
@@ -263,22 +323,45 @@ pub async fn files_readonly_roots() -> Result<Relayed<Vec<ReadOnlyRootVm>>, IpcE
     .map_err(|error| refusal(error.to_string()))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn list_args(
+    domain: &str,
+    drive: &str,
+    path: &str,
+    after: Option<&str>,
+    limit: Option<u32>,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({"domain": domain, "drive": drive, "path": path});
+    if let Some(after) = after {
+        args["after"] = after.into();
+    }
+    if let Some(limit) = limit {
+        args["limit"] = limit.into();
+    }
+    args
+}
+
 /// One folder of a read-only root (`path` is drive-relative, `""` the root).
 #[tauri::command]
 pub async fn files_readonly_list(
     domain: String,
     drive: String,
     path: String,
+    after: Option<String>,
+    limit: Option<u32>,
 ) -> Result<Relayed<ReadOnlyListingVm>, IpcError> {
     relayed!(
         "files_readonly_list",
-        serde_json::json!({"domain": domain, "drive": drive, "path": path})
+        list_args(&domain, &drive, &path, after.as_deref(), limit)
     );
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         let files = open(&hq, &domain, false)?;
+        let limit = limit.map_or(DEFAULT_READ_ONLY_PAGE_LIMIT, |n| {
+            usize::try_from(n).unwrap_or(usize::MAX)
+        });
         let mut listing = files
-            .read_only_listing(writes(&hq, &domain), &drive, &path)
+            .read_only_listing_page(writes(&hq, &domain), &drive, &path, after.as_deref(), limit)
             .map_err(|error| error.to_string())?;
         // What write-back is doing in the drive's folder (119.2).
         listing.card.write_back = crate::files_ipc::write_back_card(&domain, &listing.card.drive);

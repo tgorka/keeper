@@ -2074,10 +2074,12 @@ impl Files {
             // and where they wait for each other, one steps aside.
             let mut rows = self.local.seen_in(&row.drive)?;
             while !rows.is_empty() {
+                let ids: Vec<&str> = rows.iter().map(|seen| seen.entry_id.as_str()).collect();
+                let entries = self.entries_by_ids(&ids)?;
                 let mut waiting_here: Vec<(Seen, Seen)> = Vec::new();
                 let mut any = false;
                 for seen in rows {
-                    let Some(entry) = self.entry(&seen.entry_id)? else {
+                    let Some(entry) = entries.get(&seen.entry_id) else {
                         continue;
                     };
                     if entry.lifecycle != Lifecycle::Live {
@@ -2114,7 +2116,7 @@ impl Files {
                         }
                         continue;
                     }
-                    let (drive, path) = match self.path_through(&entry, &mut folders) {
+                    let (drive, path) = match self.path_through(entry, &mut folders) {
                         Ok(place) => place,
                         // Rows that make no path yet: a later round looks again.
                         Err(FilesError::Row(_)) => continue,

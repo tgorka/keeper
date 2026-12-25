@@ -12,6 +12,7 @@ import type { StandaloneFileWindowProps } from "@/components/graph-journey/stand
 import { provideDictationCapture } from "@/components/voice/dictation-sound";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
   companionOpen,
   connectionChange,
@@ -20,7 +21,6 @@ import {
   filesDelete,
   filesDeletePlan,
   filesReadonlyGet,
-  filesReadonlyList,
   filesReadonlyRoots,
   filesReadonlyText,
   filesRename,
@@ -116,12 +116,12 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
   const roots = await filesReadonlyRoots();
   const listed = await Promise.allSettled(
     roots.map(async ({ domain, drive }) => {
-      const top = await filesReadonlyList(domain, drive, "");
+      const top = await filesReadonlyListAll(domain, drive, "");
       const folder = top.entries.find(
         (entry) => entry.kind === "folder" && entry.name.toLowerCase() === name,
       );
       if (folder === undefined) return [];
-      const { entries } = await filesReadonlyList(domain, drive, folder.path);
+      const { entries } = await filesReadonlyListAll(domain, drive, folder.path);
       return entries
         .filter((entry) => entry.kind !== "folder")
         .map(({ id, name, size }) => ({ domain, name, entryId: id, size }));

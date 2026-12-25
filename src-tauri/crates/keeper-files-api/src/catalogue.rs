@@ -205,6 +205,12 @@ pub struct LsInput {
     /// treated as fenced. Read only when no drive or entry is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_writes: Option<FilesWritesInput>,
+    /// The `next` cursor from the previous page; the first page when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Maximum entries to return in one page (1 to 2000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 /// `files.get`'s input: one file, by drive and path or by entry id, as it is
@@ -350,7 +356,17 @@ answer!(
 answer!(
     /// `files.ls`' answer for a folder: the folder, its entries and the
     /// collection it is.
-    FolderAnswer { folder: Value, entries: Vec<Value>, collection: Value }
+    FolderAnswer {
+        folder: Value,
+        entries: Vec<Value>,
+        collection: Value,
+        /// Cursor for the next page of entries when the folder has more than one page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+        /// Total live entries in the folder when paginated (`next` or `after` is set).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u32>,
+    }
 );
 
 /// `files.ls`' answer.
@@ -1286,7 +1302,7 @@ const VERSIONS: Option<PageSpec> = Some(PageSpec {
     next: "/next",
 });
 
-/// `files.old_versions`: the page's `next`.
+/// `files.ls` and `files.old_versions`: the page's `next`.
 const OLD: Option<PageSpec> = Some(PageSpec {
     cursor: "/after",
     limit: "/limit",
@@ -1496,18 +1512,21 @@ pub static OPERATIONS: &[OperationSpec] = &[
         },
         &[],
     ),
-    op(
-        "files.ls",
-        (Kind::Query, Effect::Read),
-        "a folder's entries from the replica, offline as online; with no drive or entry, \
-         the domain's read-only roots",
-        (ls_input, ls_answer),
-        CliHint {
-            words: &["files", "ls"],
-            positional: &["/path"],
-        },
-        &[],
-    ),
+    OperationSpec {
+        page: OLD,
+        ..op(
+            "files.ls",
+            (Kind::Query, Effect::Read),
+            "a folder's entries from the replica, offline as online; with no drive or entry, \
+             the domain's read-only roots",
+            (ls_input, ls_answer),
+            CliHint {
+                words: &["files", "ls"],
+                positional: &["/path"],
+            },
+            &[],
+        )
+    },
     op(
         "files.get",
         (Kind::Query, Effect::Read),

@@ -5,6 +5,7 @@ import {
   CHOOSE_FOLDER_LABEL,
   READ_ONLY_BADGE,
   READ_ONLY_CLOSE_LABEL,
+  READ_ONLY_LOAD_MORE_LABEL,
   READ_ONLY_ROW_TESTID,
   READ_ONLY_UP_LABEL,
   READ_ONLY_VERSIONS_LABEL,
@@ -14,6 +15,7 @@ import {
   TWO_TEXTS_LABEL,
 } from "@/components/files/read-only-root";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import type { ReadOnlyEntryVm, ReadOnlyListingVm, ReadOnlyRootVm } from "@/lib/ipc/client";
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { GraphDomainsVm } from "@/lib/ipc/gen/GraphDomainsVm";
@@ -135,8 +137,12 @@ function makeListing(domain: string, drive: string, path: string): ReadOnlyListi
 
 const filesReadonlyRoots = vi.fn(async (): Promise<ReadOnlyRootVm[]> => []);
 const filesReadonlyList = vi.fn(
-  async (domain: string, drive: string, path: string): Promise<ReadOnlyListingVm> =>
-    makeListing(domain, drive, path),
+  async (
+    domain: string,
+    drive: string,
+    path: string,
+    _page?: { after?: string; limit?: number },
+  ): Promise<ReadOnlyListingVm> => makeListing(domain, drive, path),
 );
 const filesReadonlyGet = vi.fn(async (_domain: string, _entryId: string): Promise<void> => {});
 const filesPin = vi.fn(async (_domain: string, _drive: string, _path: string): Promise<void> => {});
@@ -147,7 +153,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
   return {
     ...actual,
     filesReadonlyRoots: () => filesReadonlyRoots(),
-    filesReadonlyList: (d: string, r: string, p: string) => filesReadonlyList(d, r, p),
+    filesReadonlyList: (...asked: [string, string, string, { after?: string; limit?: number }?]) =>
+      filesReadonlyList(...asked),
     filesReadonlyGet: (...asked: [string, string]) => filesReadonlyGet(...asked),
     filesPin: (d: string, r: string, p: string) => filesPin(d, r, p),
     graphDomains: () => graphDomains(),
@@ -505,6 +512,57 @@ describe("118.4 — the read-only root (AC5, AC3)", () => {
     expect(container.innerHTML).toBe("");
     expect(filesReadonlyList).not.toHaveBeenCalled();
   });
+
+  it("loads additional pages with Load more without losing earlier entries", async () => {
+    const [, notes] = TREE[""];
+    const pageTwoEntry: ReadOnlyEntryVm = {
+      id: "e-report",
+      name: "report.pdf",
+      path: "report.pdf",
+      kind: "file",
+      size: null,
+      mediaType: "application/pdf",
+      mtimeMs: null,
+      local: VIRTUAL_LOCAL,
+      node: null,
+      tags: [],
+    };
+    filesReadonlyList.mockImplementation(async (domain, drive, path, page) => {
+      if (page?.after === "cursor-1") {
+        return {
+          ...makeListing(domain, drive, path),
+          entries: [notes, pageTwoEntry],
+          total: 1200,
+        };
+      }
+      return {
+        ...makeListing(domain, drive, path),
+        next: "cursor-1",
+        total: 1200,
+      };
+    });
+
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`);
+    expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`)).toBeTruthy();
+    expect(screen.getByText("Showing 2 of 1200")).toBeTruthy();
+    const loadMore = screen.getByRole("button", { name: READ_ONLY_LOAD_MORE_LABEL });
+    expect(loadMore).toBeTruthy();
+    expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "");
+
+    fireEvent.click(loadMore);
+
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-report`);
+    expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "", {
+      after: "cursor-1",
+    });
+    expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-photos`)).toBeTruthy();
+    expect(screen.getAllByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`)).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: READ_ONLY_LOAD_MORE_LABEL })).toBeNull();
+  });
 });
 
 describe("the graph in Files: a row's node, and Open in Files", () => {
@@ -609,5 +667,84 @@ describe("the graph in Files: a row's node, and Open in Files", () => {
     });
     expect(screen.getByTestId(`${READ_ONLY_ROW_TESTID}-e-beach`)).toBeInTheDocument();
     expect(filesReadonlyList).toHaveBeenLastCalledWith("tgdrive", "tgdrive", "Photos");
+  });
+
+  it("auto-advances pages when Open in Files targets an entry past page 1", async () => {
+    const pageTwoEntry: ReadOnlyEntryVm = {
+      id: "e-sunset",
+      name: "sunset.jpg",
+      path: "Photos/sunset.jpg",
+      kind: "image",
+      size: null,
+      mediaType: "image/jpeg",
+      mtimeMs: null,
+      local: VIRTUAL_LOCAL,
+      node: null,
+      tags: [],
+    };
+    filesReadonlyList.mockImplementation(async (domain, drive, path, page) => {
+      if (path === "Photos" && page?.after === "p-cursor-1") {
+        return {
+          ...makeListing(domain, drive, path),
+          entries: [pageTwoEntry],
+          total: 2,
+        };
+      }
+      if (path === "Photos") {
+        return {
+          ...makeListing(domain, drive, path),
+          next: "p-cursor-1",
+          total: 2,
+        };
+      }
+      return makeListing(domain, drive, path);
+    });
+
+    render(
+      <ReadOnlyRootBrowser root={root({ asOfMs: AS_OF_MS, state: "current", sentence: null })} />,
+    );
+    await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-notes`);
+    act(() => {
+      filesTargetStore
+        .getState()
+        .show({ domain: "tgdrive", drive: "tgdrive", folder: "Photos", entryId: "e-sunset" });
+    });
+
+    const row = await screen.findByTestId(`${READ_ONLY_ROW_TESTID}-e-sunset`);
+    await waitFor(() => expect(row.closest("li")).toHaveAttribute("aria-current", "true"));
+    expect(document.activeElement).toBe(row);
+    expect(filesReadonlyList).toHaveBeenCalledWith("tgdrive", "tgdrive", "Photos", {
+      after: "p-cursor-1",
+    });
+  });
+
+  it("filesReadonlyListAll walks every page and deduplicates entries", async () => {
+    const [, notes] = TREE[""];
+    const extra: ReadOnlyEntryVm = {
+      id: "e-extra",
+      name: "extra.md",
+      path: "extra.md",
+      kind: "file",
+      size: null,
+      mediaType: "text/markdown",
+      mtimeMs: null,
+      local: VIRTUAL_LOCAL,
+      node: null,
+      tags: [],
+    };
+    filesReadonlyList.mockImplementation(async (domain, drive, path, page) => {
+      if (page?.after === "c-1") {
+        return { ...makeListing(domain, drive, path), entries: [notes, extra], total: 3 };
+      }
+      return { ...makeListing(domain, drive, path), next: "c-1", total: 3 };
+    });
+
+    const all = await filesReadonlyListAll("tgdrive", "tgdrive", "");
+    expect(all.entries.map((entry) => entry.id)).toEqual(["e-photos", "e-notes", "e-extra"]);
+    expect(all.next).toBeUndefined();
+    expect(filesReadonlyList).toHaveBeenNthCalledWith(1, "tgdrive", "tgdrive", "");
+    expect(filesReadonlyList).toHaveBeenNthCalledWith(2, "tgdrive", "tgdrive", "", {
+      after: "c-1",
+    });
   });
 });

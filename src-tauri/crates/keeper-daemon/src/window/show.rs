@@ -224,29 +224,34 @@ async fn verify_path(
         let Some(drive) = drive_entry.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let Ok(listing) = local
-            .call(
-                "files.ls",
-                json!({ "target": target, "drive": drive, "path": parent }),
-            )
-            .await
-        else {
-            continue;
-        };
-        let Some(entries) = listing.get("entries").and_then(Value::as_array) else {
-            continue;
-        };
-        if let Some(found) = entries.iter().find(|entry| {
-            entry.get("name").and_then(Value::as_str) == Some(name)
-                || entry.get("path").and_then(Value::as_str) == Some(path)
-        }) {
-            let entry_id = found.get("id").and_then(Value::as_str).map(str::to_owned);
-            return Ok(WindowShowKind::Path {
-                path: path.to_owned(),
-                drive: Some(drive.to_owned()),
-                folder: Some(parent.to_owned()),
-                entry_id,
-            });
+        let mut after: Option<String> = None;
+        for _ in 0..500 {
+            let mut input = json!({ "target": target, "drive": drive, "path": parent });
+            if let Some(cursor) = after.as_deref() {
+                input["after"] = json!(cursor);
+            }
+            let Ok(listing) = local.call("files.ls", input).await else {
+                break;
+            };
+            let Some(entries) = listing.get("entries").and_then(Value::as_array) else {
+                break;
+            };
+            if let Some(found) = entries.iter().find(|entry| {
+                entry.get("name").and_then(Value::as_str) == Some(name)
+                    || entry.get("path").and_then(Value::as_str) == Some(path)
+            }) {
+                let entry_id = found.get("id").and_then(Value::as_str).map(str::to_owned);
+                return Ok(WindowShowKind::Path {
+                    path: path.to_owned(),
+                    drive: Some(drive.to_owned()),
+                    folder: Some(parent.to_owned()),
+                    entry_id,
+                });
+            }
+            match listing.get("next").and_then(Value::as_str) {
+                Some(cursor) if !cursor.is_empty() => after = Some(cursor.to_owned()),
+                _ => break,
+            }
         }
     }
     Err(not_found())

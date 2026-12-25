@@ -15,7 +15,8 @@
 import { createStore } from "zustand/vanilla";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import { filesReadonlyList, filesReadonlyRoots } from "@/lib/ipc/client";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
+import { filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { openCompanionConversations } from "@/lib/places/requested-place";
@@ -134,7 +135,7 @@ export async function findInDrives(
       continue;
     }
     try {
-      const listing = await filesReadonlyList(domain, root.drive, folder);
+      const listing = await filesReadonlyListAll(domain, root.drive, folder);
       const entry = listing.entries.find((candidate) => candidate.path === path);
       if (entry !== undefined) {
         return { domain, drive: root.drive, folder: listing.path, entryId: entry.id };

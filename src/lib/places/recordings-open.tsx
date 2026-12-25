@@ -30,10 +30,10 @@ import { Button } from "@/components/ui/button";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
   filesReadonlyBytes,
   filesReadonlyGet,
-  filesReadonlyList,
   filesReadonlyText,
   type MediaRef,
   mediaBlockResolve,
@@ -130,7 +130,7 @@ interface InDrive {
 type Kept = SavedRecording & Required<Pick<SavedRecording, "domain" | "inDrive">>;
 
 async function readFolder({ domain, inDrive, profileId, elsewhere }: Kept): Promise<InDrive> {
-  const { entries } = await filesReadonlyList(domain, inDrive.drive, inDrive.folder);
+  const { entries } = await filesReadonlyListAll(domain, inDrive.drive, inDrive.folder);
   const sounds = entries.filter(({ id }) => inDrive.media.includes(id)).sort(byNumber);
   // Of keeper's own recording its parts alone: a file somebody put beside them is not of it.
   const media = sounds.some(({ name }) => PART.test(name))

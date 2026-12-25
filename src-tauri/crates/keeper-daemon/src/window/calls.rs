@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
 use keeper_files::organise::OrganiseError;
-use keeper_files::readonly::Writes;
+use keeper_files::readonly::{Writes, DEFAULT_READ_ONLY_PAGE_LIMIT};
 use keeper_files::recordings::{self, RecordingsInDriveVm};
 use keeper_files::sync_view::{self, LinkFacts, SyncLink};
 use keeper_files::{Files, Target};
@@ -394,6 +394,17 @@ args!(DrivePath {
     drive: String,
     path: String,
 });
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriveListArgs {
+    domain: String,
+    drive: String,
+    path: String,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
 args!(MaybePath {
     domain: String,
     drive: String,
@@ -1165,16 +1176,27 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             .await
         }
         "files_readonly_list" => {
-            let DrivePath {
+            let DriveListArgs {
                 domain,
                 drive,
                 path,
+                after,
+                limit,
             } = read_args(args)?;
             let drives = Arc::clone(&host.drives);
             blocking_with(host, move |hq| {
                 let files = ports::open_files_with(&hq, &domain, false, true).map_err(retry)?;
+                let limit = limit.map_or(DEFAULT_READ_ONLY_PAGE_LIMIT, |n| {
+                    usize::try_from(n).unwrap_or(usize::MAX)
+                });
                 let mut listing = files
-                    .read_only_listing(writes(&hq, &domain), &drive, &path)
+                    .read_only_listing_page(
+                        writes(&hq, &domain),
+                        &drive,
+                        &path,
+                        after.as_deref(),
+                        limit,
+                    )
                     .map_err(|error| retry(error.to_string()))?;
                 listing.card.write_back = drives.card(&domain, &listing.card.drive);
                 Ok(listing)
@@ -1985,7 +2007,7 @@ fn read_staged(
 mod tests {
     use serde_json::json;
 
-    use super::{read_args, Agree, DriveAt, COMMANDS};
+    use super::{read_args, Agree, DriveAt, DriveListArgs, COMMANDS};
 
     /// What `drive_readers_ipc` sends over the pair is what is read here.
     #[test]
@@ -1999,6 +2021,41 @@ mod tests {
         let yes: Agree = read_args(json!({"at": at, "readers_seen": ["ana"]})).expect("the yes");
         assert_eq!(yes.at.server, "https://hq.example");
         assert_eq!(yes.readers_seen, ["ana"]);
+    }
+
+    #[test]
+    fn files_readonly_list_args_accept_optional_page_fields() {
+        let bare: DriveListArgs =
+            read_args(json!({"domain": "work", "drive": "files", "path": ""})).expect("bare");
+        assert_eq!(
+            (
+                bare.domain.as_str(),
+                bare.drive.as_str(),
+                bare.path.as_str()
+            ),
+            ("work", "files", "")
+        );
+        assert_eq!(bare.after, None);
+        assert_eq!(bare.limit, None);
+
+        let paged: DriveListArgs = read_args(json!({
+            "domain": "work",
+            "drive": "files",
+            "path": "Photos",
+            "after": "cursor-1",
+            "limit": 250,
+        }))
+        .expect("paged");
+        assert_eq!(paged.after.as_deref(), Some("cursor-1"));
+        assert_eq!(paged.limit, Some(250));
+
+        assert!(read_args::<DriveListArgs>(json!({
+            "domain": "work",
+            "drive": "files",
+            "path": "",
+            "extra": true,
+        }))
+        .is_err());
     }
 
     #[test]
