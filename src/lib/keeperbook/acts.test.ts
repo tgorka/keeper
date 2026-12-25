@@ -1,6 +1,6 @@
 /** Doing a person's acts again on another text of the page (KB/AD-2, KB/AD-9, INV-1). */
 import { describe, expect, it } from "vitest";
-import { actBetween, type PageAct, replay, together } from "./acts";
+import { actBetween, type PageAct, replay, together, without } from "./acts";
 import { pageWords, parsePage } from "./format";
 import { createPageModel } from "./page-model";
 import { randomFrom } from "./page-model-harness";
@@ -74,14 +74,18 @@ describe("acts done again", () => {
     expect(ids(replay(moved.text, mine.acts))).toContain(pid("s1"));
   });
 
-  it("change what I changed and leave what somebody else did to the same element", () => {
+  it("judge an element as a whole, as undo does: the higher revision, theirs where both are alike", () => {
     const mine = writing(red("red", stroke("s1")));
     const now = mine.model.doc.elements.get(pid("s1")) as PageElement;
     mine.act({ kind: "replace", elements: [{ ...now, ink: "red" } as PageElement] });
     const theirs = createPageModel(red("red", stroke("s1")));
     theirs.apply({ kind: "replace", elements: [strokeElement("s1", "b2")] });
-    const both = parsePage(replay(theirs.text, mine.acts)).elements.get(pid("s1"));
-    expect(both).toMatchObject({ ink: "red", band: pid("b2") });
+    const kept = () => parsePage(replay(theirs.text, mine.acts)).elements.get(pid("s1"));
+    expect(kept()).toMatchObject({ ink: "blue", band: pid("b2"), rev: 2 });
+    // Changed once more here it is the newer one, and no part of the other is picked into it.
+    const again = mine.model.doc.elements.get(pid("s1")) as PageElement;
+    mine.act({ kind: "replace", elements: [{ ...again, ink: "green" } as PageElement] });
+    expect(kept()).toMatchObject({ ink: "green", band: pid("b1"), rev: 3 });
     // Removed by them, changed by me: a change beats a removal.
     expect(ids(replay(red(), mine.acts))).toContain(pid("s1"));
   });
@@ -300,6 +304,18 @@ describe("two texts nobody can order", () => {
     expect(joined("red one", "red ocean and me")).toBe("red one ocean and me");
     expect(joined("a", "cat")).toBe("a cat");
     expect(joined("a <b>bold</b> one", "a <b>bold</b> one more")).toBe("a <b>bold</b> one more");
+  });
+
+  it("bring back nothing that was seen to go, from either side", () => {
+    const [with1, without1] = [page([band("b1", stroke("s1"))]), page([band("b1")])];
+    const erased = { [pid("s1")]: 1 };
+    expect(together(with1, without1, erased)).toBe(without1);
+    expect(together(without1, with1, erased)).toBe(without1);
+    expect(without(with1, erased)).toBe(without1);
+    // Drawn again by an undo it has another revision.
+    const back = page([band("b1", stroke("s1", 2))]);
+    expect(together(without1, back, erased)).toBe(back);
+    expect(without(back, erased)).toBe(back);
   });
 
   it("take the higher revision of an element and rows the other lacks", () => {

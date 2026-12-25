@@ -35,7 +35,7 @@ import {
   type PageOp,
   type TextSplice,
 } from "./types";
-import { carryOver, diffTokens } from "./words";
+import { diffTokens } from "./words";
 
 /** A text and the page read from it. */
 export interface PageState {
@@ -765,56 +765,4 @@ export function sameContent(a: PageElement, b: PageElement): boolean {
   return (
     b.type === "text" && a.w === b.w && a.ink === b.ink && a.size === b.size && a.html === b.html
   );
-}
-
-/**
- * The element with what I did to it taken back. Whatever somebody changed after me stays as they left it.
- * `null` when nothing of mine is left to take back.
- */
-export function takeBack(
-  before: PageElement,
-  after: PageElement,
-  now: PageElement,
-): PageElement | null {
-  let next = now;
-  if (!samePlace(before, after) && samePlace(now, after)) {
-    next = { ...next, band: before.band, x: before.x, y: before.y };
-  }
-  if (before.type === "stroke" && after.type === "stroke" && next.type === "stroke") {
-    if (before.ink !== after.ink && next.ink === after.ink) next = { ...next, ink: before.ink };
-    if (before.width !== after.width && next.width === after.width)
-      next = { ...next, width: before.width };
-    if (before.kind !== after.kind && next.kind === after.kind)
-      next = { ...next, kind: before.kind };
-    const reshaped =
-      !sameNumbers(before.points, after.points) || !sameNumbers(before.pressure, after.pressure);
-    if (
-      reshaped &&
-      sameNumbers(next.points, after.points) &&
-      sameNumbers(next.pressure, after.pressure)
-    ) {
-      next = { ...next, points: before.points, pressure: before.pressure };
-    }
-  } else if (before.type === "image" && after.type === "image" && next.type === "image") {
-    if (
-      (before.w !== after.w || before.h !== after.h) &&
-      next.w === after.w &&
-      next.h === after.h
-    ) {
-      next = { ...next, w: before.w, h: before.h };
-    }
-    if (before.src !== after.src && next.src === after.src) next = { ...next, src: before.src };
-    if (before.alt !== after.alt && next.alt === after.alt) next = { ...next, alt: before.alt };
-  } else if (before.type === "text" && after.type === "text" && next.type === "text") {
-    if (before.w !== after.w && next.w === after.w) next = { ...next, w: before.w };
-    if (before.ink !== after.ink && next.ink === after.ink) next = { ...next, ink: before.ink };
-    if (before.size !== after.size && next.size === after.size)
-      next = { ...next, size: before.size };
-    if (before.html !== after.html) {
-      const mine = htmlTokens(before.html);
-      const html = carryOver(htmlTokens(after.html), mine, htmlTokens(next.html)).join("");
-      next = { ...next, html };
-    }
-  }
-  return next === now ? null : next;
 }
