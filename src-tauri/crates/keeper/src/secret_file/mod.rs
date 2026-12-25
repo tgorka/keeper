@@ -127,7 +127,7 @@ impl<P: KeyProvider> SecretFile<P> {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => {
-                return Err(keychain(format!(
+                return Err(keystore(format!(
                     "could not read the secret store: {error}"
                 )))
             }
@@ -138,7 +138,7 @@ impl<P: KeyProvider> SecretFile<P> {
 
     fn write(&self, secrets: &BTreeMap<String, String>) -> Result<(), CoreError> {
         let plaintext = serde_json::to_vec(secrets)
-            .map_err(|error| keychain(format!("could not encode secrets: {error}")))?;
+            .map_err(|error| keystore(format!("could not encode secrets: {error}")))?;
         let sealed = seal(&self.provider.key()?, &plaintext)?;
         let mut tmp = self.path.clone().into_os_string();
         tmp.push(".tmp");
@@ -147,7 +147,7 @@ impl<P: KeyProvider> SecretFile<P> {
             .and_then(|()| fs::rename(&tmp, &self.path))
             .map_err(|error| {
                 let _ = fs::remove_file(&tmp);
-                keychain(format!("could not write the secret store: {error}"))
+                keystore(format!("could not write the secret store: {error}"))
             })
     }
 }
@@ -166,14 +166,14 @@ pub fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<Vec<u8>, CoreError>
                 aad: &sealed[..HEADER_LEN],
             },
         )
-        .map_err(|_| keychain("could not encrypt the secret store"))?;
+        .map_err(|_| keystore("could not encrypt the secret store"))?;
     sealed.extend_from_slice(&nonce);
     sealed.extend_from_slice(&ciphertext);
     Ok(sealed)
 }
 
 /// Why the store refuses a file or a key. Each is reported where a keychain's
-/// refusal would be (`PlatformError::Keychain`, through `From<Refusal> for
+/// refusal would be (`PlatformError::Keystore`, through `From<Refusal> for
 /// CoreError`), with the sentence below; callers that need the kind — the
 /// tests, a future way back (DW-1292) — match the variant, never the sentence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -201,7 +201,7 @@ pub enum Refusal {
 
 impl From<Refusal> for CoreError {
     fn from(refusal: Refusal) -> Self {
-        keychain(refusal.to_string())
+        keystore(refusal.to_string())
     }
 }
 
@@ -251,8 +251,8 @@ pub fn key_from_hex(hex: &str) -> Result<[u8; KEY_LEN], Refusal> {
 
 /// A failure of the store that is not a refusal (I/O, encoding), reported
 /// where a keychain's would be.
-fn keychain(message: impl Into<String>) -> CoreError {
-    PlatformError::Keychain(message.into()).into()
+fn keystore(message: impl Into<String>) -> CoreError {
+    PlatformError::Keystore(message.into()).into()
 }
 
 /// Create (or truncate) `path` readable by its owner only, write `bytes` and

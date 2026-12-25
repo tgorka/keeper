@@ -1,0 +1,12 @@
+{
+  "encryptionExplanation": "Your Matrix session and crypto state can be encrypted at rest with a passphrase. Turning this on generates a passphrase kept only on this tablet, locked by its Android Keystore; it applies to every Account you add.",
+  "storageHonesty": "keeper.db and archive.db are not passphrase-encrypted in this version and rely on this tablet's own encryption and your screen lock.",
+  "storesUnencrypted": "Matrix stores are not encrypted — this tablet's own encryption only.",
+  "storePassphraseNote": "The passphrase this device's Matrix stores are encrypted with: it is on this tablet, locked by its Android Keystore.",
+  "recoveryKeySave": "Save on this tablet",
+  "recoveryKeySaved": "Saved on this tablet",
+  "recoveryKeyNotSaved": "Couldn't save on this tablet. Copy the key and store it somewhere safe.",
+  "archiveBackup": "This tablet's Local Archive is excluded from Android's backup, so it is not copied off the tablet. keeper on a computer remains the durable, exportable copy this phase.",
+  "backgroundSyncTitle": "Syncing on this tablet",
+  "backgroundSync": "keeper syncs and notifies about messages only while it is open. With a UnifiedPush distributor whose server is also a Matrix push gateway, your agents' approval requests and your own agent's answers reach this tablet while keeper runs in the background, read on this tablet (nothing else shows, and only ids pass through that server, never words); once Android has stopped keeper, a push only says that something arrived."
+}

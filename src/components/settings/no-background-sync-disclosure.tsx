@@ -12,6 +12,7 @@ import { logFailure } from "@/lib/failure";
 import { iosSyncDisclosureShownGet, iosSyncDisclosureShownSet } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { ANDROID_FACTS } from "@/lib/stores/platform";
 import { useWizardStore } from "@/lib/stores/wizard";
 
 /**
@@ -30,16 +31,19 @@ import { useWizardStore } from "@/lib/stores/wizard";
  * sends it anything else. And Story 67.2 (AD-207): a voice session armed with keeper in
  * front keeps listening behind other apps and the lock screen, and what it
  * heard and answered is posted as a local notification from this phone.
+ *
+ * Android says what is true there, in Rust's words (`AndroidVm.backgroundSync`).
  */
 export const NO_BACKGROUND_SYNC_SENTENCE =
+  ANDROID_FACTS?.backgroundSync ??
   "On iPhone, keeper syncs and notifies about messages only while open. Close it and messages " +
-  "wait on your homeserver until you return — nothing is lost. Two things still reach you " +
-  "while it is closed. With a build signed by your own paid Apple team and a push gateway you " +
-  "run, set in Settings › Notifications, your agents' approval requests and your own agent's " +
-  "answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass " +
-  "through your gateway and Apple, never words. And a " +
-  "voice session you left listening keeps listening with keeper behind other apps or the " +
-  "screen locked, and posts what it heard and answered as a local banner from this phone.";
+    "wait on your homeserver until you return — nothing is lost. Two things still reach you " +
+    "while it is closed. With a build signed by your own paid Apple team and a push gateway you " +
+    "run, set in Settings › Notifications, your agents' approval requests and your own agent's " +
+    "answers arrive as notifications, read on this phone. Nothing else shows, and only ids pass " +
+    "through your gateway and Apple, never words. And a " +
+    "voice session you left listening keeps listening with keeper behind other apps or the " +
+    "screen locked, and posts what it heard and answered as a local banner from this phone.";
 
 /**
  * The badge-honesty note shown next to the canonical sentence in Settings →
@@ -54,7 +58,8 @@ export const BADGE_NOT_LIVE_SENTENCE =
  * The one-time card's title (Story 14.2, FR-61). Sentence case, no exclamation
  * marks (project voice).
  */
-export const NO_BACKGROUND_SYNC_TITLE = "Syncing on this iPhone";
+export const NO_BACKGROUND_SYNC_TITLE =
+  ANDROID_FACTS?.backgroundSyncTitle ?? "Syncing on this iPhone";
 
 /** The acknowledge button's label (Story 14.2). */
 export const NO_BACKGROUND_SYNC_ACK_LABEL = "Got it";

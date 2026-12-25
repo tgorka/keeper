@@ -22,7 +22,13 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { DesktopVm, PlatformDisclosureVm, PlatformVm, UrlForm } from "@/lib/ipc/client";
+import type {
+  AndroidVm,
+  DesktopVm,
+  PlatformDisclosureVm,
+  PlatformVm,
+  UrlForm,
+} from "@/lib/ipc/client";
 
 declare global {
   interface Window {
@@ -69,6 +75,12 @@ export const platformStore = createStore<PlatformState>()((set) => ({
  * constants may read it.
  */
 export const DESKTOP_FACTS: DesktopVm | null = initial.desktop ?? null;
+
+/**
+ * This Android device's sentences as Rust wrote them before the bundle ran;
+ * `null` on a desktop, on an iPhone, in tests and before any shell.
+ */
+export const ANDROID_FACTS: AndroidVm | null = initial.android ?? null;
 
 /**
  * The label of every "show this file in the file manager" control, as this
