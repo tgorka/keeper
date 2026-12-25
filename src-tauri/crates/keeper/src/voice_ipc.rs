@@ -988,6 +988,37 @@ pub fn voice_wake_get(state: State<'_, AppState>) -> Result<VoiceWakeVm, IpcErro
 /// forgotten. The webview's voice store mirrors it, so nothing there polls.
 pub const VOICE_WAKE_EVENT: &str = "keeper://voice-wake";
 
+/// Re-read `voice.locale` and `voice.stop_phrase` into the live voice port
+/// and turn after synced or seeded settings land, and announce the updated
+/// wake view model. Never arms listening remotely.
+pub(crate) fn settings_applied() {
+    {
+        let mut voice = voice();
+        let Some(data_dir) = voice.data_dir.clone() else {
+            return;
+        };
+        match registry::get_voice_locale(&data_dir) {
+            Ok(requested) => voice.port.set_locale(requested),
+            Err(error) => {
+                tracing::warn!(%error, "voice: could not re-read voice.locale");
+            }
+        }
+        match registry::get_voice_stop_phrase(&data_dir) {
+            Ok(phrase) => {
+                let parsed = WakePhrase::parse_stop(&phrase);
+                if let Err(why) = &parsed {
+                    tracing::warn!(%why, phrase, "voice: the stored stop phrase is refused");
+                }
+                voice.turn.set_stop(parsed.ok());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "voice: could not re-read voice.stop_phrase");
+            }
+        }
+    }
+    announce_wake();
+}
+
 /// Send the wake VM as it reads now on [`VOICE_WAKE_EVENT`]. What the line
 /// says is `keeper_recordings::voice::turn_models`'s; this only says it may have
 /// moved — and so may the port's languages and its sentence beside the
