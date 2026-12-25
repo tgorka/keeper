@@ -1,0 +1,268 @@
+/** The shelf's data over the fake drive (KB/AD-13; K3-REQ-01, K3-REQ-02, OKR-2). */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Notebook, Shelf } from "../shelf";
+import type { StrokeElement } from "../types";
+import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
+import { fakeModel } from "./fake-model";
+import { LINGER_MS } from "./open-page";
+import { band, page, stroke } from "./page-fixture";
+import { createShelf } from "./shelf-data";
+
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+
+const PLACE = { ...TARGET, drive: "main" };
+const BOOKS = "wiki/notebooks";
+let drive: FakeDrive;
+let drafts: MemoryDrafts;
+let memory: Map<string, string>;
+let pagesMade = 0;
+
+const shelfOf = (over: Partial<Parameters<typeof createShelf>[1]> = {}): Shelf => {
+  const client = drive.client;
+  const call = client.call.bind(client) as (id: string, input: unknown) => Promise<unknown>;
+  const withDomains = {
+    ...client,
+    call: async (id: string, input: unknown) =>
+      id === "app.domains" ? { domains: [TARGET] } : call(id, input),
+  } as typeof client;
+  return createShelf(withDomains, {
+    drafts,
+    reads: drive.reads,
+    createModel: fakeModel,
+    newText: ({ title }) => {
+      pagesMade += 1;
+      return page([band(`n${pagesMade}`)], title);
+    },
+    roots: async () => [{ domain: "alpha", drive: "main", writable: true }],
+    memory: {
+      getItem: (key) => memory.get(key) ?? null,
+      setItem: (key, value) => void memory.set(key, value),
+    },
+    ...over,
+  });
+};
+const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const book = async (shelf: Shelf, name: string): Promise<Notebook> => {
+  const found = (await shelf.notebooks(PLACE)).find((one) => one.name === name);
+  if (found === undefined) throw new Error(`no notebook ${name}`);
+  return found;
+};
+const paths = () => [...drive.files.values()].map((file) => file.path).sort();
+
+beforeEach(async () => {
+  vi.useFakeTimers();
+  await import("@/components/viewers/live/live-file");
+  drive = new FakeDrive();
+  drafts = memoryDrafts();
+  memory = new Map();
+  for (const folder of ["wiki", BOOKS, `${BOOKS}/Work`, `${BOOKS}/Home`]) drive.folders.add(folder);
+});
+
+afterEach(async () => {
+  await pass(LINGER_MS + 1_000);
+  vi.useRealTimers();
+});
+
+describe("what lies on the shelf", () => {
+  it("lists notebooks by name and pages latest first, conflict copies as such", async () => {
+    const at = (id: string, path: string, revision: number) => {
+      const file = drive.file(id, path, page([band(id)]));
+      file.revision = revision;
+      drive.replicate(id);
+    };
+    at("a", `${BOOKS}/Work/Old.page.html`, 1);
+    at("b", `${BOOKS}/Home/New.page.html`, 9);
+    at("c", `${BOOKS}/Work/Old.page.sync-conflict-20261225-101112-t.html`, 5);
+    at("d", `${BOOKS}/Work/plain.html`, 7);
+    at("e", `${BOOKS}/Loose.page.html`, 3);
+    const shelf = shelfOf();
+    expect((await shelf.notebooks(PLACE)).map((one) => one.name)).toEqual(["Home", "Work"]);
+    const all = await shelf.pages(PLACE, null);
+    expect(all.map((one) => [one.id, one.title, one.notebook?.name ?? null])).toEqual([
+      ["b", "New", "Home"],
+      ["c", "Old", "Work"],
+      ["e", "Loose", null],
+      ["a", "Old", "Work"],
+    ]);
+    expect(all.map((one) => one.conflictCopy)).toEqual([false, true, false, false]);
+    const work = await shelf.pages(PLACE, await book(shelf, "Work"));
+    expect(work.map((one) => one.id)).toEqual(["c", "a"]);
+  });
+
+  it("names the drives that may be written, and none where none is held", async () => {
+    const roots = async () => [
+      { domain: "alpha", drive: "main", writable: true },
+      { domain: "alpha", drive: "archive", writable: false },
+      { domain: "alpha", drive: "logs", writable: true },
+      { domain: "unknown", drive: "main", writable: true },
+    ];
+    expect(await shelfOf({ roots }).drives()).toEqual([PLACE]);
+    expect(await shelfOf({ roots: async () => [] }).drives()).toEqual([]);
+    drive.held = false;
+    await expect(shelfOf().notebooks(PLACE)).rejects.toMatchObject({ reason: "no_drive" });
+  });
+
+  it("finds ordinary notes without a map, by walking the wiki", async () => {
+    drive.folders.add("wiki/deep");
+    drive.file("n1", "wiki/One.md", "# One");
+    drive.file("n2", "wiki/deep/Two.md", "# Two");
+    drive.file("n3", "wiki/deep/picture.png", "");
+    const shelf = shelfOf();
+    const found = await shelf.notes(PLACE);
+    expect(found.map((one) => one.title).sort()).toEqual(["One", "Two"]);
+    expect(await shelf.noteText(found[0])).toMatch(/^# /);
+  });
+});
+
+describe("a new page", () => {
+  it("is there at once, before the network answers, and then on the drive", async () => {
+    const shelf = shelfOf();
+    drive.offline = true;
+    const made = await shelf.createPage(PLACE, await book(shelf, "Work"));
+    expect(made).toMatchObject({ title: "Untitled 1", notebook: { name: "Work" } });
+    const session = await shelf.open(made);
+    session.model.apply({
+      kind: "add",
+      elements: [{ id: "first", band: `n${pagesMade}` } as StrokeElement],
+    });
+    await session.flush();
+    expect(drive.files.size).toBe(0);
+    expect((await shelf.pages(PLACE, null)).map((one) => one.title)).toEqual(["Untitled 1"]);
+    expect([...drafts.kept.values()][0].text).toContain(stroke("first"));
+
+    drive.offline = false;
+    await pass(60_000 * 6);
+    expect(paths()).toEqual([`${BOOKS}/Work/Untitled 1.page.html`]);
+    const kept = drive.live.values().next().value?.text ?? [...drive.files.values()][0].text;
+    expect(kept).toContain(stroke("first"));
+    expect(session.state).toMatchObject({ save: "saved", notice: null });
+    void session.close();
+    await pass(LINGER_MS + 100);
+    expect([...drive.files.values()][0].text).toContain(stroke("first"));
+    expect(drafts.kept.size).toBe(0);
+  });
+
+  it("takes the lowest free number, counting pages that wait on this device", async () => {
+    const shelf = shelfOf();
+    drive.file("a", `${BOOKS}/Work/untitled 1.page.html`, page([band("x")]));
+    drive.file("c", `${BOOKS}/Work/Untitled 3.page.html`, page([band("y")]));
+    const work = await book(shelf, "Work");
+    expect((await shelf.createPage(PLACE, work)).title).toBe("Untitled 2");
+    expect((await shelf.createPage(PLACE, work)).title).toBe("Untitled 4");
+  });
+
+  it("goes to the notebook used last, and makes the first one with the first page", async () => {
+    const shelf = shelfOf();
+    await shelf.createPage(PLACE, await book(shelf, "Home"));
+    expect((await shelf.createPage(PLACE, null)).notebook?.name).toBe("Home");
+
+    drive.folders.clear();
+    drive.folders.add("");
+    drive.files.clear();
+    drafts.kept.clear();
+    const first = await shelf.createPage(PLACE, null);
+    expect(first.notebook?.name).toBe("My notebook");
+    await pass(3_000);
+    expect(paths()).toEqual([`${BOOKS}/My notebook/Untitled 1.page.html`]);
+  });
+
+  it("keeps to the ruling chosen last in its notebook, dots at first", async () => {
+    const asked: string[] = [];
+    const shelf = shelfOf({
+      newText: ({ title, template }) => {
+        asked.push(template);
+        return page([band("q")], title);
+      },
+    });
+    const work = await book(shelf, "Work");
+    await shelf.createPage(PLACE, work);
+    await shelf.createPage(PLACE, work, "grid");
+    await shelf.createPage(PLACE, work);
+    await shelf.createPage(PLACE, await book(shelf, "Home"));
+    expect(asked).toEqual(["dots", "grid", "grid", "dots"]);
+  });
+
+  it("never writes over a page that took its name meanwhile", async () => {
+    const shelf = shelfOf();
+    drive.offline = true;
+    // Refused outright, so that the page asks again itself.
+    drive.held = false;
+    drafts.kept.clear();
+    drive.held = true;
+    drive.mayWrite = true;
+    drive.offline = false;
+    const theirs = page([band("theirs", stroke("t"))]);
+    const made = shelf.createPage(PLACE, await book(shelf, "Work"));
+    drive.file("t1", `${BOOKS}/Work/Untitled 1.page.html`, theirs);
+    await made;
+    await pass(5_000);
+    expect(drive.files.get("t1")?.text).toBe(theirs);
+    expect(paths()).toHaveLength(2);
+  });
+
+  it("left by an earlier start is sent when the shelf opens", async () => {
+    const text = page([band("old", stroke("kept"))]);
+    const path = `${BOOKS}/Work/Untitled 7.page.html`;
+    const key = `${TARGET.server}\n${TARGET.domain}\nnew-1`;
+    const draft = { key, ...TARGET, entryId: "new-1", title: "Untitled 7", base: "", text };
+    drafts.kept.set(key, { ...draft, changedMs: 1, birth: { drive: "main", path } });
+    const stop = shelfOf().subscribe(() => {});
+    await pass(40_000);
+    expect(paths()).toEqual([path]);
+    expect([...drive.files.values()][0].text).toBe(text);
+    expect(drafts.kept.size).toBe(0);
+    stop();
+  });
+});
+
+describe("the shelf's acts", () => {
+  it("makes a notebook, refuses a blank and a taken name", async () => {
+    const shelf = shelfOf();
+    expect(await shelf.createNotebook(PLACE, " Trips/2026 ")).toMatchObject({ name: "Trips-2026" });
+    expect(drive.folders.has(`${BOOKS}/Trips-2026`)).toBe(true);
+    await expect(shelf.createNotebook(PLACE, "  ")).rejects.toMatchObject({
+      reason: "name_invalid",
+      message: "Enter a name.",
+    });
+    await expect(shelf.createNotebook(PLACE, "WORK")).rejects.toMatchObject({
+      reason: "name_taken",
+      message: "This name is already in use.",
+    });
+    drive.offline = true;
+    await expect(shelf.createNotebook(PLACE, "Later")).rejects.toMatchObject({ reason: "offline" });
+  });
+
+  it("removes a page, with what waited of it here", async () => {
+    const shelf = shelfOf();
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x")]));
+    const [one] = await shelf.pages(PLACE, null);
+    await shelf.remove(one);
+    expect(drive.files.size).toBe(0);
+    await pass(60_000);
+    expect(drive.files.size).toBe(0);
+    expect(drafts.kept.size).toBe(0);
+  });
+
+  it("saves a copy beside the page, as a page of its own, with what was not sent", async () => {
+    const shelf = shelfOf();
+    drive.knowsLive = false;
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x", stroke("s1"))]));
+    const [one] = await shelf.pages(PLACE, null);
+    const session = await shelf.open(one);
+    const elements = [{ id: "mine", band: "x" } as StrokeElement];
+    session.model.apply({ kind: "add", elements });
+    const copy = await shelf.saveCopy(session, PLACE, "One");
+    expect(copy?.title).toBe("One 2");
+    await pass(3_000);
+    const text = [...drive.files.values()].find((file) =>
+      file.path.endsWith("One 2.page.html"),
+    )?.text;
+    expect(text).toContain(stroke("mine"));
+    expect(text).toContain("<title>One 2</title>");
+    expect(text).not.toContain('<section id="x">');
+    void session.close();
+    await pass(1_000);
+    const none = shelfOf({ roots: async () => [] });
+    expect(await none.saveCopy(session, PLACE, "One")).toBeNull();
+  });
+});
