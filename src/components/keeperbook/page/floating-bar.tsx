@@ -2,6 +2,7 @@ import { type ComponentProps, type RefObject, useLayoutEffect, useRef } from "re
 import type { ScreenBox } from "@/lib/keeperbook/tools";
 import { cn } from "@/lib/utils";
 import { useRoving } from "./roving";
+import { usePressing } from "./use-press";
 
 const GAP = 12;
 
@@ -44,8 +45,11 @@ export function FloatingBar({
   const own = useRef<HTMLDivElement>(null);
   const ref = given ?? own;
   const onArrow = useRoving(ref);
+  const pressing = usePressing();
   // `follow` says when the target may have moved.
   useLayoutEffect(() => {
+    // Held while one of its buttons is pressed; it goes after its box when that is done.
+    if (pressing) return;
     const bar = ref.current;
     const area = bar?.offsetParent;
     if (!bar || !(area instanceof HTMLElement)) return;
@@ -60,7 +64,7 @@ export function FloatingBar({
     );
     bar.style.left = `${place.left}px`;
     bar.style.top = `${place.top}px`;
-  }, [ref, target, clearTop, ...follow]);
+  }, [ref, target, clearTop, pressing, ...follow]);
   return (
     <div
       ref={ref}

@@ -7,19 +7,19 @@ it reads and writes your Matrix rooms and the drive folders it syncs, it never
 runs an agent, and it is installed by sideloading a signed APK — there is no
 Play Store or F-Droid build (DW-407).
 
-**What is proved where.** Nothing Android runs on keeper's Linux dev host and
-no Android device has run keeper yet:
+**What is proved where.** No tablet or phone has run keeper yet; an emulator has:
 
 - **CI's `Android (compile and debug APK)` job** (`.github/workflows/ci.yml`,
   `ubuntu-latest`) is the gate: it type-checks `keeper`, `keeper-core`
   and `keeper-agent` for `aarch64-linux-android` with the NDK,
   builds a debug APK (signed with the runner's throwaway debug key, as every
   debug build is — not an installable release), scans what Gradle resolved
-  for it (below) and uploads the APK as an artifact. **Its first green run is
-  owed on this rung's pull request**; until then the Android half has been
-  type-checked locally only, and neither Gradle nor `tauri android build` has
-  run anywhere. The macOS job and the iOS compile check must stay green on the
-  same change.
+  for it (below) and uploads the APK as an artifact. The macOS job and the iOS
+  compile check must stay green on the same change.
+- **In an emulator** (2026-12-25, Android 17 with WebView 145, x86_64, 2560×1600 at 320 dpi):
+  keeper installs, starts and draws its first page, and the eleven
+  [device tests](#device-tests) pass — both icons cold and warm, the pen's button, the wet
+  stroke. Nobody was signed in, so nothing behind the first page has been seen there.
 - **On Linux:** the secret file's format (`keeper_core::secret_file`, the
   `android_secret_store` tests), the Android dependency graph
   (`bun run check:android-graph`) and the Gradle licence scan's rules and
@@ -29,8 +29,7 @@ no Android device has run keeper yet:
 
 ## Prerequisites
 
-On the machine that builds (not this repository's Linux container, which has no
-JDK, SDK or NDK):
+On the machine that builds:
 
 - A JDK 17 (`JAVA_HOME`).
 - The Android SDK (`ANDROID_HOME`) with `platforms;android-36`, a recent

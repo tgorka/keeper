@@ -2,7 +2,7 @@ import { act, createEvent, fireEvent, screen, waitFor, within } from "@testing-l
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type fakeSession, strokeOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
-import { ADA, atWidth, freshDevice, LEO, open, press } from "./test/open-page";
+import { ADA, freshDevice, key, LEO, open, press } from "./test/open-page";
 
 vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -116,25 +116,27 @@ describe("what is safe to leave", () => {
     expect(screen.getByRole("alert")).toBe(alert);
   });
 
-  it("moves a notice to the other edge when the pen comes near, and not before", () => {
-    atWidth(1280);
-    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(768);
+  it("holds the notice still that is pressed, and puts away that one, not one that came meanwhile", async () => {
     const { session } = open();
+    act(() => session.tell({ notice: "nearly_full" }));
+    const keep = screen.getByRole("button", { name: "Keep writing" });
+    fireEvent.pointerDown(keep);
     act(() => session.tell({ save: "failed", notice: "failed" }));
-    const edge = () => (screen.getByRole("alert").className.includes("top-[") ? "top" : "bottom");
-    const down = (clientY: number) => {
-      const event = createEvent.pointerDown(screen.getByTestId("surface"));
-      Object.defineProperty(event, "clientY", { value: clientY });
-      fireEvent(screen.getByTestId("surface"), event);
-    };
-    down(300);
-    expect(edge()).toBe("bottom");
-    down(700);
-    expect(edge()).toBe("top");
-    down(400);
-    expect(edge()).toBe("top");
-    down(90);
-    expect(edge()).toBe("bottom");
+    expect(keep).toBeInTheDocument();
+    fireEvent.pointerUp(keep);
+    fireEvent.click(keep);
+    // What came during the press is told as soon as it is over, and nobody has put it away.
+    await waitFor(() => expect(screen.getByRole("alert")).toBeVisible());
+    expect(screen.queryByText("This page is nearly full for live writing.")).toBeNull();
+  });
+
+  it("can be asked to try again while something else it was asked for has not ended", async () => {
+    const onNewPage = vi.fn(() => new Promise<void>(() => undefined));
+    const { session } = open([], { onNewPage });
+    act(() => session.tell({ save: "full", notice: "busy" }));
+    press("Continue on a new page");
+    press("Try again");
+    await waitFor(() => expect(session.retried).toBe(1));
   });
 
   it("puts a warning away while one writes and brings it back", () => {
@@ -215,6 +217,41 @@ describe("people and the board", () => {
     press("Leave board");
     expect(surface.props?.tools.tool).toBe("pen");
     expect(screen.getByRole("button", { name: "Shelf" })).toBeVisible();
+  });
+
+  it("folds the board's tools after a gesture and not under it, and never for moving the page", () => {
+    open();
+    press("More");
+    press("Show as board");
+    const shown = () => screen.queryByRole("button", { name: "Leave board" }) !== null;
+    for (const gesture of ["pan", "zoom"] as const) {
+      act(() => surface.props?.onGesture?.(gesture));
+      act(() => surface.props?.onGesture?.(null));
+      expect(shown()).toBe(true);
+    }
+    act(() => surface.props?.onGesture?.("stroke"));
+    expect(shown()).toBe(true);
+    act(() => surface.props?.onGesture?.(null));
+    expect(shown()).toBe(false);
+  });
+
+  it("does not cover the box one is about to type in with a notice", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(768);
+    const { session } = open();
+    act(() => session.tell({ save: "failed", notice: "failed" }));
+    const place = () => (screen.getByRole("alert").className.includes("top-[") ? "top" : "bottom");
+    key("t");
+    const tap = (clientY: number) => {
+      const paper = screen.getByTestId("surface");
+      const down = createEvent.pointerDown(paper);
+      Object.defineProperty(down, "clientY", { value: clientY });
+      fireEvent(paper, down);
+      act(() => surface.props?.onPlaceText?.({ x: 100, y: clientY }));
+    };
+    tap(300);
+    expect(place()).toBe("bottom");
+    tap(700);
+    expect(place()).toBe("top");
   });
 
   it("still tells a fault on the board", () => {

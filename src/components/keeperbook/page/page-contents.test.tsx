@@ -136,19 +136,77 @@ describe("the page without a pen", () => {
     expect(altOf(session)).toMatchObject({ alt: "new" });
   });
 
-  it("refuses a description that was begun before somebody's, keeps the words, and takes them when asked again", () => {
+  describe("a description two people wrote at once", () => {
+    const inConflict = () => {
+      const { session, unmount } = open([imageOn(4, "assets/map.png", "before")]);
+      const menu = contents();
+      fireEvent.click(within(menu).getByRole("button", { name: "before" }));
+      const field = within(menu).getByRole("textbox", { name: "Picture description" });
+      fireEvent.change(field, { target: { value: "mine" } });
+      describeAs(session, "theirs");
+      fireEvent.blur(field);
+      expect(altOf(session)).toMatchObject({ alt: "theirs" });
+      expect(within(menu).getByText("Somebody else described it as: theirs")).toBeVisible();
+      expect(field).toHaveValue("mine");
+      return { session, menu, field, unmount };
+    };
+
+    it.each([
+      "blur",
+      "escape",
+      "close",
+      "unmount",
+      "another tool",
+    ])("stays theirs after %s", (way) => {
+      const { session, menu, field, unmount } = inConflict();
+      if (way === "blur") for (let i = 0; i < 3; i += 1) fireEvent.blur(field);
+      if (way === "escape") fireEvent.keyDown(field, { key: "Escape" });
+      if (way === "close") fireEvent.click(within(menu).getByRole("button", { name: "Close" }));
+      if (way === "unmount") unmount();
+      if (way === "another tool") act(() => surface.props?.onGesture?.("stroke"));
+      expect(altOf(session)).toMatchObject({ alt: "theirs" });
+    });
+
+    it("is replaced by Enter or by the button, and by nothing written after what was read", () => {
+      const first = inConflict();
+      describeAs(first.session, "newer");
+      fireEvent.keyDown(first.field, { key: "Enter" });
+      expect(altOf(first.session)).toMatchObject({ alt: "newer" });
+      expect(within(first.menu).getByText("Somebody else described it as: newer")).toBeVisible();
+      fireEvent.keyDown(first.field, { key: "Enter" });
+      expect(altOf(first.session)).toMatchObject({ alt: "mine" });
+      first.unmount();
+
+      const second = inConflict();
+      fireEvent.click(within(second.menu).getByRole("button", { name: "Replace it" }));
+      expect(altOf(second.session)).toMatchObject({ alt: "mine" });
+    });
+
+    it("is left to them by the other button", () => {
+      const { session, menu, field } = inConflict();
+      fireEvent.click(within(menu).getByRole("button", { name: "Keep theirs" }));
+      expect(field).toHaveValue("theirs");
+      fireEvent.blur(field);
+      expect(altOf(session)).toMatchObject({ alt: "theirs" });
+      expect(within(menu).queryByRole("alert")).toBeNull();
+    });
+  });
+
+  it("changes only the words of a picture that somebody moved in the same moment", () => {
     const { session } = open([imageOn(4, "assets/map.png", "before")]);
     const menu = contents();
     fireEvent.click(within(menu).getByRole("button", { name: "before" }));
     const field = within(menu).getByRole("textbox", { name: "Picture description" });
     fireEvent.change(field, { target: { value: "mine" } });
-    describeAs(session, "theirs");
-    fireEvent.keyDown(field, { key: "Enter" });
-    expect(altOf(session)).toMatchObject({ alt: "theirs" });
-    expect(within(menu).getByText("Somebody else described it as: theirs")).toBeVisible();
-    expect(field).toHaveValue("mine");
-    fireEvent.keyDown(field, { key: "Enter" });
-    expect(altOf(session)).toMatchObject({ alt: "mine" });
+    act(() => {
+      session.elsewhere((other) => {
+        const picture = other.doc.elements.get("i000000001");
+        if (picture) other.apply({ kind: "replace", elements: [{ ...picture, x: 700 }] });
+      });
+      // Before anything of it is drawn here.
+      fireEvent.keyDown(field, { key: "Enter" });
+    });
+    expect(altOf(session)).toMatchObject({ x: 700, alt: "mine" });
   });
 
   it("keeps a description when the menu is closed over it", () => {

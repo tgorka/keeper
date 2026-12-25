@@ -149,6 +149,7 @@ export class StrokeGesture extends Gesture {
   private recognise(): void {
     this.shape = recognise(this.samples, this.options.scale);
     if (this.shape) {
+      // The raw stroke goes while its shape is shown. A native layer's too, once `NativeWetInk` can hide it: here.
       this.stage.dom.wet.style.visibility = "hidden";
       this.stage.redrawOverlay();
     }
