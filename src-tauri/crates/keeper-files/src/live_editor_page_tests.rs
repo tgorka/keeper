@@ -525,3 +525,252 @@ fn nothing_anybody_wrote_is_lost_between_three_people() {
         play(seed, 3, 160);
     }
 }
+
+/// The vectors the window's twin reads as well (`src/lib/keeperbook/page-diff.test.ts`).
+fn shared_vectors() -> Value {
+    let text = include_str!("../../../../src/lib/keeperbook/testdata/page-diff.vectors.json");
+    serde_json::from_str(text).expect("the vectors")
+}
+
+fn cases<'a>(vectors: &'a Value, of: &str) -> &'a [Value] {
+    let cases = vectors[of].as_array().expect("cases");
+    assert!(!cases.is_empty(), "{of}");
+    cases
+}
+
+fn text_of(lines: &Value) -> String {
+    let lines = lines.as_array().expect("lines").iter();
+    lines.map(|line| line.as_str().expect("a line")).collect()
+}
+
+/// Each line with the band it stands in, in an order of its own: two people's lines at one place
+/// may stand either way round.
+fn standing(text: &str, twins: bool) -> Vec<(String, String)> {
+    let mut band = String::new();
+    let mut lines: Vec<(String, String)> = text
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with("<section ") {
+                band = line.to_owned();
+            }
+            let there = (band.clone(), line.to_owned());
+            if line == "</section>\n" {
+                band = String::new();
+            }
+            there
+        })
+        .collect();
+    lines.sort();
+    if twins {
+        lines.dedup_by(|a, b| a == b && a.1.contains(" id="));
+    }
+    lines
+}
+
+#[test]
+fn the_shared_vectors_of_two_versions() {
+    let vectors = shared_vectors();
+    for case in cases(&vectors, "diffs") {
+        let name = &case["name"];
+        let (before, after) = (text_of(&case["before"]), text_of(&case["after"]));
+        let splices = splices_of_ops(&page_ops(&before, &after));
+        assert_eq!(applied(&before, &splices), after, "{name}");
+        // As offsets of the text before, which is how the vectors tell them.
+        let mut moved = 0_i64;
+        let told: Vec<Value> = splices
+            .iter()
+            .map(|splice| {
+                let (from, to) = (i64::from(splice.from), i64::from(splice.to));
+                let told = json!({"from": from - moved, "to": to - moved, "insert": splice.insert});
+                let put = i64::try_from(splice.insert.encode_utf16().count()).expect("length");
+                moved += put - (to - from);
+                told
+            })
+            .collect();
+        assert_eq!(json!(told), case["splices"], "{name}");
+    }
+}
+
+/// Both ways round: whoever is late, each line is there, whole, in its band and once.
+#[test]
+fn the_shared_vectors_of_three_versions() {
+    let vectors = shared_vectors();
+    for case in cases(&vectors, "merges") {
+        let twins = case["twins"] == true;
+        let [base, mine, theirs, wanted] =
+            ["base", "mine", "theirs", "merged"].map(|text| text_of(&case[text]));
+        for (late, there) in [(&mine, &theirs), (&theirs, &mine)] {
+            let merged = applied(there, &merge_texts(true, &base, late, there));
+            assert_eq!(
+                standing(&merged, twins),
+                standing(&wanted, twins),
+                "{}\n{merged}",
+                case["name"]
+            );
+        }
+    }
+}
+
+#[test]
+fn the_shared_vectors_of_large_pages() {
+    let vectors = shared_vectors();
+    for case in cases(&vectors, "large") {
+        let name = &case["name"];
+        let [line, changed] = ["line", "changed"].map(|key| case[key].as_str().expect("a line"));
+        let [bytes, most] = ["bytes", "most"]
+            .map(|key| usize::try_from(case[key].as_u64().expect("a number")).expect("small"));
+        let page = |even: &str| {
+            let mut text = String::new();
+            for i in 0.. {
+                if text.len() >= bytes {
+                    break;
+                }
+                let line = if i % 2 == 0 { even } else { line };
+                text.push_str(&line.replace("{i}", &i.to_string()));
+            }
+            text
+        };
+        let (before, after) = (page(line), page(changed));
+        let started = Instant::now();
+        let splices = merge_texts(true, &before, &after, &before);
+        assert!(splices.len() <= most, "{name}: {} splices", splices.len());
+        assert_eq!(applied(&before, &splices), after, "{name}");
+        // The document takes them too.
+        let mut doc = LiveCrdtDoc::from_seed_text(&before);
+        doc.apply_local_splices(&splices).expect("taken");
+        assert_eq!(doc.text(), after, "{name}");
+        // Generous: a debug build on a busy machine. What it is for is a step for each pair of
+        // lines, which takes minutes.
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(60), "{name}: {took:?}");
+    }
+}
+
+/// Only what is applied is told in fewer pieces. The merge knows every change by itself, so what
+/// somebody else did between two of them stays.
+#[test]
+fn a_bounded_change_loses_nobodys_work() {
+    let line = |i: usize| format!("{i}\n");
+    let before: String = (0..60_000).map(line).collect();
+    let mine: String = (0..60_000)
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("n{i}\n")
+            } else {
+                line(i)
+            }
+        })
+        .collect();
+    let theirs: String = (0..60_000)
+        .filter(|i| i % 1_000 != 1)
+        .map(|i| {
+            if i % 1_000 == 3 {
+                format!("{}theirs {i}\n", line(i))
+            } else {
+                line(i)
+            }
+        })
+        .collect();
+    let splices = merge_texts(true, &before, &mine, &theirs);
+    assert!(splices.len() <= 10_000, "{}", splices.len());
+    let wanted: String = (0..60_000)
+        .filter(|i| i % 1_000 != 1)
+        .map(|i| match i {
+            _ if i % 2 == 0 => format!("n{i}\n"),
+            _ if i % 1_000 == 3 => format!("{}theirs {i}\n", line(i)),
+            _ => line(i),
+        })
+        .collect();
+    assert!(applied(&theirs, &splices) == wanted, "not the merge");
+}
+
+/// A sentence taken out between two long texts, far apart in the other version.
+#[test]
+fn what_two_long_texts_have_in_common_is_found() {
+    let mut rng = Rng(4);
+    let mut words = |count: usize| -> String {
+        let word = |rng: &mut Rng| -> String {
+            let length = 2 + rng.below(6);
+            (0..length)
+                .map(|_| char::from(b'a' + u8::try_from(rng.below(16)).expect("a letter")))
+                .collect()
+        };
+        let words: Vec<String> = (0..count).map(|_| word(&mut rng)).collect();
+        words.join(" ")
+    };
+    let text = |words: &str| format!("<div id=\"k\" class=\"t\">{words}</div>\n");
+    let (first, second) = (words(700), words(700));
+    let base = text(&format!("{first} THE SENTENCE {second}"));
+    let mine = text(&format!("{first}{second}"));
+    let (a, b, c) = (words(900), words(900), words(900));
+    let theirs = text(&format!("{a} {first} THE SENTENCE {b} {second} {c}"));
+    let merged = applied(&theirs, &merge_texts(true, &base, &mine, &theirs));
+    // Where the letters around it are alike it may be cut a letter further on: gone it is, and
+    // nothing else with it.
+    assert!(!merged.contains("SENTENCE"));
+    assert_eq!(merged.len(), theirs.len() - " THE SENTENCE ".len());
+}
+
+#[test]
+fn a_page_is_known_by_its_name_in_any_case() {
+    use crate::page_lines::is_page_name;
+    for name in [
+        "a.page.html",
+        "Tag.PAGE.HTML",
+        "ż.Page.Html",
+        "a.page.sync-conflict-20261225-120000-tab-1.html",
+    ] {
+        assert!(is_page_name(name), "{name}");
+    }
+    for name in [
+        ".page.html",
+        "a.html",
+        "apage.html",
+        "a.page.htm",
+        "ı.page.htmł",
+    ] {
+        assert!(!is_page_name(name), "{name}");
+    }
+}
+
+/// The short way through ordered splices says what the long way says, refusals included.
+#[test]
+fn ordered_splices_are_applied_as_any_others() {
+    let mut rng = Rng(11);
+    let base = "aż😀b\nc😀😀dé";
+    let len = base.encode_utf16().count();
+    for _ in 0..4_000 {
+        let mut splices = Vec::new();
+        let mut at = 0;
+        for _ in 0..1 + rng.below(3) {
+            let from = at + rng.below(4);
+            let to = from + rng.below(3);
+            let put = ["", "x", "😀", "żó"][rng.below(4)];
+            splices.push(splice(from, to, put));
+            at = from + put.encode_utf16().count();
+        }
+        assert!(one_after_the_other(&splices));
+        // One splice at a time is always the long way's answer.
+        let slow = splices.iter().try_fold(base.to_owned(), |text, one| {
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            let (from, to) = (one.from as usize, one.to as usize);
+            let torn = |at: usize| {
+                at > 0
+                    && at < units.len()
+                    && is_high_surrogate(units[at - 1])
+                    && is_low_surrogate(units[at])
+            };
+            if to > units.len() || torn(from) || torn(to) {
+                return None;
+            }
+            units.splice(from..to, one.insert.encode_utf16());
+            String::from_utf16(&units).ok()
+        });
+        let fast = apply_splices_to_str(base, &splices).ok();
+        assert_eq!(fast, slow, "{splices:?}");
+        if let Some(slow) = slow {
+            let ops = ops_of_splices(len, &splices);
+            assert_eq!(applied(base, &splices_of_ops(&ops)), slow);
+        }
+    }
+}

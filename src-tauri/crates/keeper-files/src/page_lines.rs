@@ -11,11 +11,26 @@
 //! own splices. The window's twin is `src/lib/keeperbook/page-diff.ts`.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use crate::live_editor::{common_affix, myers_diff_u32, push_op, TextOp, TokenEdit};
 
 /// The end of a page's file name.
-pub(crate) const PAGE_SUFFIX: &str = ".page.html";
+const PAGE_SUFFIX: &str = ".page.html";
+
+/// Whether a file of this name is a page, whatever case its end is in, as the window and the
+/// server say it (`src/lib/keeperbook/page-name.ts`). A conflict copy of a page is one too.
+pub(crate) fn is_page_name(name: &str) -> bool {
+    let ends = |name: &str| {
+        name.len() > PAGE_SUFFIX.len()
+            && name.is_char_boundary(name.len() - PAGE_SUFFIX.len())
+            && name[name.len() - PAGE_SUFFIX.len()..].eq_ignore_ascii_case(PAGE_SUFFIX)
+    };
+    ends(name)
+        || keeper_paths::conflict::originals_of(name)
+            .iter()
+            .any(|name| ends(name))
+}
 
 fn units(text: &str) -> usize {
     text.encode_utf16().count()
@@ -42,55 +57,236 @@ fn attribute<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// The id of the text box a line consists of, if it is nothing else: a box, an older copy of
-/// one, or what one that moved left behind.
-fn box_of(line: &str) -> Option<&str> {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    if !body.starts_with("<div ") || !body.ends_with("</div>") || body.matches("<div").count() != 1
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A text box, an older copy of one, or what one that moved left behind.
+    Box,
+    /// A stroke, a picture, or the line that opens a band.
+    Other,
+    /// The line that closes a band.
+    Close,
+}
+
+/// The one thing that stands on a line, whatever loose letters a merge left around it.
+#[derive(Clone, Copy)]
+struct Sole<'a> {
+    kind: Kind,
+    from: usize,
+    to: usize,
+    id: &'a str,
+    /// Of a box: what stands in its opening tag behind the id.
+    look: (usize, usize),
+}
+
+/// How a thing of a page begins and, if it is no single tag, ends.
+const THINGS: [(&str, Option<&str>); 5] = [
+    ("<div ", Some("</div>")),
+    ("<svg ", Some("</svg>")),
+    ("<img ", None),
+    ("<section ", None),
+    ("</section>", None),
+];
+
+fn sole(line: &str) -> Option<Sole<'_>> {
+    let mut found = None;
+    for (from, _) in line.match_indices('<') {
+        let rest = &line[from..];
+        let Some((begins, ends)) = THINGS
+            .into_iter()
+            .find(|(begins, _)| rest.starts_with(begins))
+        else {
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((begins, ends, from));
+    }
+    let (begins, ends, from) = found?;
+    let tag = from + line[from..].find('>')?;
+    let to = match ends {
+        Some(ends) => line
+            .rfind(ends)
+            .filter(|&at| at > tag)
+            .map(|at| at + ends.len())?,
+        None => tag + 1,
+    };
+    let thing = &line[from..to];
+    if begins == "</section>" {
+        return Some(Sole {
+            kind: Kind::Close,
+            from,
+            to,
+            id: "",
+            look: (from, from),
+        });
+    }
+    let id = attribute(thing, "id")?;
+    let is_box = begins == "<div ";
+    if is_box
+        && !attribute(thing, "class")?
+            .split_ascii_whitespace()
+            .any(|kind| matches!(kind, "t" | "u" | "v"))
     {
         return None;
     }
-    let kind = attribute(body, "class")?.split(' ').next()?;
-    matches!(kind, "t" | "u" | "v")
-        .then(|| attribute(body, "id"))
-        .flatten()
+    // keeper writes the id first; from somebody else's tag all of it is the look.
+    let head = format!("<div id=\"{id}\"");
+    let behind = if thing.starts_with(&head) {
+        head.len()
+    } else {
+        begins.len() - 1
+    };
+    Some(Sole {
+        kind: if is_box { Kind::Box } else { Kind::Other },
+        from,
+        to,
+        id,
+        look: ((from + behind).min(tag), tag),
+    })
 }
 
-/// A name for each line, no name twice: a closing line belongs to its band, a box is known by
-/// its id, anything else by its text.
-fn names(lines: &[&str]) -> Vec<(usize, String)> {
-    let mut times: HashMap<String, usize> = HashMap::new();
-    let mut band = "";
+/// Names for the lines of text boxes, the same number for the same box in both texts. Where one
+/// id stands on several lines, a line is first itself, then the one with the same look and
+/// revision, and only then the next in order: the first of two may be gone, and the second is not
+/// the first because of that.
+fn box_names(
+    (old, old_found): (&[&str], &[Option<Sole<'_>>]),
+    (next, next_found): (&[&str], &[Option<Sole<'_>>]),
+) -> (HashMap<usize, usize>, HashMap<usize, usize>) {
+    fn places<'a>(lines: &[Option<Sole<'a>>]) -> (Vec<&'a str>, HashMap<&'a str, Vec<usize>>) {
+        let mut order = Vec::new();
+        let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, found) in lines.iter().enumerate() {
+            if let Some(found) = found.filter(|found| found.kind == Kind::Box) {
+                let known = places.entry(found.id).or_insert_with(|| {
+                    order.push(found.id);
+                    Vec::new()
+                });
+                known.push(i);
+            }
+        }
+        (order, places)
+    }
+    fn whole(line: &str) -> &str {
+        line
+    }
+    fn look(line: &str) -> &str {
+        sole(line).map_or("", |found| &line[found.look.0..found.look.1])
+    }
+    fn any(_: &str) -> &str {
+        ""
+    }
+    let ((order, old_places), (_, mut next_places)) = (places(old_found), places(next_found));
+    let (mut old_names, mut next_names) = (HashMap::new(), HashMap::new());
+    for id in order {
+        let mut left = old_places[id].clone();
+        let mut there = next_places.remove(id).unwrap_or_default();
+        let several = left.len() > 1 || there.len() > 1;
+        let keys: &[fn(&str) -> &str] = if several { &[whole, look, any] } else { &[any] };
+        for key in keys {
+            let mut waiting: HashMap<&str, Vec<usize>> = HashMap::new();
+            for &k in there.iter().rev() {
+                waiting.entry(key(next[k])).or_default().push(k);
+            }
+            let mut taken = HashSet::new();
+            left.retain(|&i| {
+                let Some(k) = waiting.get_mut(key(old[i])).and_then(Vec::pop) else {
+                    return true;
+                };
+                taken.insert(k);
+                old_names.insert(i, i);
+                next_names.insert(k, i);
+                false
+            });
+            there.retain(|k| !taken.contains(k));
+        }
+    }
+    (old_names, next_names)
+}
+
+/// What a line is known by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Name<'a> {
+    /// A box in both texts, by its place in the old one.
+    Box(usize),
+    /// A box, a stroke, a band or anything else that is known by what it says, and which of
+    /// several equal ones it is.
+    Says(&'a str, usize),
+    /// A closing or an empty line says nothing of its own: it belongs to the line that opened
+    /// the band before it.
+    Ends {
+        closes: bool,
+        opened: Option<usize>,
+        time: usize,
+    },
+}
+
+impl Name<'_> {
+    /// How strongly a line is held on to: a box holds letters of others.
+    fn rank(&self) -> usize {
+        match self {
+            Name::Box(_) => 0,
+            Name::Says(..) => 1,
+            Name::Ends { .. } => 2,
+        }
+    }
+}
+
+fn names<'a>(
+    lines: &[&'a str],
+    found: &[Option<Sole<'a>>],
+    boxes: &HashMap<usize, usize>,
+) -> Vec<Name<'a>> {
+    let mut said: HashMap<&str, usize> = HashMap::new();
+    let mut ended: HashMap<(bool, Option<usize>), usize> = HashMap::new();
+    let mut opened = None;
     lines
         .iter()
-        .map(|line| {
-            let name = if let Some(id) = box_of(line) {
-                format!("box {id}")
-            } else if line.trim_end() == "</section>" {
-                format!("end of {band}")
-            } else {
-                if line.starts_with("<section ") {
-                    band = attribute(line, "id").unwrap_or_default();
+        .enumerate()
+        .map(|(i, line)| {
+            let found = found[i];
+            let closes = found.is_some_and(|found| found.kind == Kind::Close);
+            let name = if let Some(&name) = boxes.get(&i) {
+                Name::Box(name)
+            } else if closes || line.trim().is_empty() {
+                let time = ended.entry((closes, opened)).or_insert(0);
+                *time += 1;
+                Name::Ends {
+                    closes,
+                    opened,
+                    time: *time,
                 }
-                (*line).to_owned()
+            } else {
+                let says = found.map_or(*line, |found| &line[found.from..found.to]);
+                let time = said.entry(says).or_insert(0);
+                *time += 1;
+                Name::Says(says, *time)
             };
-            let time = times.entry(name.clone()).or_insert(0);
-            *time += 1;
-            (*time, name)
+            // Only a line that is torn has to be looked through.
+            let opens = match found {
+                Some(found) => line[found.from..].starts_with("<section "),
+                None => line.contains("<section "),
+            };
+            if opens {
+                opened = Some(i);
+            }
+            name
         })
         .collect()
 }
 
-/// The longest run of names that stand in both versions in the same order, as pairs of indices.
-fn anchors(old: &[(usize, String)], next: &[(usize, String)]) -> Vec<(usize, usize)> {
-    let places: HashMap<&(usize, String), usize> =
-        next.iter().enumerate().map(|(i, name)| (name, i)).collect();
+/// The longest run of names that stand in both parts in the same order, as pairs of their places.
+fn longest_run<K: Eq + Hash>(
+    old: impl IntoIterator<Item = (K, usize)>,
+    next: &HashMap<K, usize>,
+) -> Vec<(usize, usize)> {
     // For each length the pair with which the best run of that length ends, and what comes
     // before it.
     let mut ends: Vec<((usize, usize), Option<usize>)> = Vec::new();
     let mut best: Vec<usize> = Vec::new();
-    for (i, name) in old.iter().enumerate() {
-        let Some(&place) = places.get(name) else {
+    for (name, i) in old {
+        let Some(&place) = next.get(&name) else {
             continue;
         };
         let low = best.partition_point(|&end| ends[end].0 .1 < place);
@@ -112,27 +308,56 @@ fn anchors(old: &[(usize, String)], next: &[(usize, String)]) -> Vec<(usize, usi
     out
 }
 
-/// The pairs of [`anchors`], and between two of them the boxes that stand on both sides: letters
-/// typed in the place a box left must find what it left there.
-fn pairs(old: &[&str], next: &[&str]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let (mut i, mut k) = (0, 0);
-    let mut runs = anchors(&names(old), &names(next));
-    runs.push((old.len(), next.len()));
-    for (old_end, next_end) in runs {
-        while i < old_end {
-            if let Some(id) = box_of(old[i]) {
-                if let Some(same) = (k..next_end).find(|&same| box_of(next[same]) == Some(id)) {
-                    out.push((i, same));
-                    k = same + 1;
-                }
+/// Which line became which, and the two ends of the texts as the last pair. Boxes are found
+/// first: their lines never change places, while a band that was closed and brought back may
+/// stand on the other side of one. Then everything with a name in between. At last closing lines,
+/// each only with that of the same band: who takes a band out takes its end out, or a new band
+/// would be left without one.
+fn pairs<'a>(old: &[&'a str], next: &[&'a str]) -> Vec<(usize, usize)> {
+    let found = |lines: &[&'a str]| -> Vec<_> { lines.iter().map(|line| sole(line)).collect() };
+    let (old_found, next_found) = (found(old), found(next));
+    let (old_boxes, next_boxes) = box_names((old, &old_found), (next, &next_found));
+    let old_names = names(old, &old_found, &old_boxes);
+    let next_names = names(next, &next_found, &next_boxes);
+    let ends = (old.len(), next.len());
+    let mut known: Vec<(usize, usize)> = Vec::new();
+    for rank in 0..3 {
+        let became: HashMap<usize, usize> = known.iter().copied().collect();
+        let mut out = Vec::new();
+        let (mut i, mut k) = (0, 0);
+        for end in known.into_iter().chain([ends]) {
+            let mine = (i..end.0).filter_map(|i| match old_names[i] {
+                name if name.rank() != rank => None,
+                // As the other text says it: by where the band's own line went.
+                Name::Ends {
+                    closes,
+                    opened: Some(opened),
+                    time,
+                } => became.get(&opened).map(|&opened| {
+                    let opened = Some(opened);
+                    let name = Name::Ends {
+                        closes,
+                        opened,
+                        time,
+                    };
+                    (name, i)
+                }),
+                name => Some((name, i)),
+            });
+            let theirs: HashMap<Name<'_>, usize> = (k..end.1)
+                .filter(|&k| next_names[k].rank() == rank)
+                .map(|k| (next_names[k], k))
+                .collect();
+            out.extend(longest_run(mine, &theirs));
+            if end != ends {
+                out.push(end);
             }
-            i += 1;
+            (i, k) = (end.0 + 1, end.1 + 1);
         }
-        out.push((old_end, next_end));
-        (i, k) = (old_end + 1, next_end + 1);
+        known = out;
     }
-    out
+    known.push(ends);
+    known
 }
 
 /// The script from `before` to `after`, in UTF-16 units.
@@ -154,7 +379,7 @@ pub(crate) fn page_ops(before: &str, after: &str) -> Vec<TextOp> {
         if old[i] == next[k] {
             push_op(&mut ops, TextOp::Equal(units(old[i])));
         } else {
-            letters(&mut ops, old[i], next[k]);
+            within_line(&mut ops, old[i], next[k]);
         }
         (from, into) = (i + 1, k + 1);
     }
@@ -209,14 +434,21 @@ pub(crate) fn without_removed(
 ) -> Option<String> {
     let lines = |text| -> HashSet<&str> { str::split_inclusive(text, '\n').collect() };
     let (kept, now) = (lines(local), lines(current));
-    let removed: HashSet<&str> = ancestor
-        .split_inclusive('\n')
-        .filter(|line| {
-            attribute(line, "id").is_some()
+    let old: Vec<&str> = ancestor.split_inclusive('\n').collect();
+    let next: Vec<&str> = local.split_inclusive('\n').collect();
+    // A box whose words changed is another line, and was not taken out.
+    let stays: HashSet<usize> = pairs(&old, &next).into_iter().map(|(i, _)| i).collect();
+    let removed: HashSet<&str> = old
+        .iter()
+        .enumerate()
+        .filter(|(i, line)| {
+            !stays.contains(i)
+                && attribute(line, "id").is_some()
                 && !line.starts_with("<section ")
-                && !kept.contains(line)
-                && now.contains(line)
+                && !kept.contains(*line)
+                && now.contains(*line)
         })
+        .map(|(_, line)| *line)
         .collect();
     let gone = |line: &&str| removed.contains(line);
     merged
@@ -230,42 +462,88 @@ pub(crate) fn without_removed(
         })
 }
 
-/// Changes inside the line of one box: its attributes as one piece, its words letter by letter.
-fn letters(ops: &mut Vec<TextOp>, before: &str, after: &str) {
-    let split = |line: &str| {
-        let to = line.find('>').unwrap_or(0);
-        let id = box_of(line).unwrap_or_default();
-        let head = format!("<div id=\"{id}\"");
-        let from = if line.starts_with(&head) {
-            head.len()
-        } else {
-            "<div".len()
-        };
-        (from.min(to), to)
+/// Changes inside one line: the loose letters around the element, a box's look as one piece, its
+/// words.
+fn within_line(ops: &mut Vec<TextOp>, before: &str, after: &str) {
+    let (Some(old), Some(next)) = (sole(before), sole(after)) else {
+        words(ops, before, after);
+        return;
     };
-    let ((old_from, old_to), (next_from, next_to)) = (split(before), split(after));
-    if before[..old_from] == after[..next_from] {
-        push_op(ops, TextOp::Equal(units(&before[..old_from])));
-        let (old, next) = (&before[old_from..old_to], &after[next_from..next_to]);
-        if old == next {
-            push_op(ops, TextOp::Equal(units(old)));
+    words(ops, &before[..old.from], &after[..next.from]);
+    if old.kind == Kind::Box && next.kind == Kind::Box {
+        words(
+            ops,
+            &before[old.from..old.look.0],
+            &after[next.from..next.look.0],
+        );
+        let (was, is) = (
+            &before[old.look.0..old.look.1],
+            &after[next.look.0..next.look.1],
+        );
+        if was == is {
+            push_op(ops, TextOp::Equal(units(was)));
         } else {
-            push_op(ops, TextOp::Delete(units(old)));
-            push_op(ops, insert(next));
+            push_op(ops, TextOp::Delete(units(was)));
+            push_op(ops, insert(is));
         }
+        words(
+            ops,
+            &before[old.look.1..old.to],
+            &after[next.look.1..next.to],
+        );
     } else {
-        push_op(ops, TextOp::Delete(units(&before[..old_to])));
-        push_op(ops, insert(&after[..next_to]));
+        words(ops, &before[old.from..old.to], &after[next.from..next.to]);
     }
-    words(ops, &before[old_to..], &after[next_to..]);
+    words(ops, &before[old.to..], &after[next.to..]);
 }
 
-/// What stays together when words are changed letter by letter: a tag, an entity, one character.
+/// The length of an attribute at the beginning of `text` that keeper itself writes, blanks before
+/// it included, 0 for none: one that lost its tag is taken out and put in as a whole.
+fn lost_attribute(text: &str) -> usize {
+    let rest = text.trim_start();
+    for (name, fits) in [
+        (
+            "class=\"",
+            (|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == ' ' || c == '-')
+                as fn(char) -> bool,
+        ),
+        ("data-r=\"", |c| c.is_ascii_digit()),
+        ("id=\"", |c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+        }),
+        ("style=\"", |c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | ';' | '.' | '-')
+        }),
+    ] {
+        let Some(value) = rest.strip_prefix(name) else {
+            continue;
+        };
+        if let Some(end) = value.find(|c| !fits(c)) {
+            if value[end..].starts_with('"') {
+                return text.len() - value.len() + end + 1;
+            }
+        }
+        return 0;
+    }
+    0
+}
+
+/// What stays together when words are changed letter by letter: a tag, an attribute that lost its
+/// tag, an entity, one character.
 fn tokens(html: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = html;
+    let mut blank = false;
     while let Some(first) = rest.chars().next() {
+        // Asked once for a run of blanks, not again at each of them.
+        let lost = if (first.is_whitespace() && !blank) || matches!(first, 'c' | 'd' | 'i' | 's') {
+            lost_attribute(rest)
+        } else {
+            0
+        };
+        blank = first.is_whitespace() && lost == 0;
         let len = match first {
+            _ if lost > 0 => lost,
             '<' => rest[1..]
                 .find(['<', '>'])
                 .filter(|&at| rest[1 + at..].starts_with('>'))
@@ -284,56 +562,244 @@ fn tokens(html: &str) -> Vec<&str> {
 }
 
 fn words<'a>(ops: &mut Vec<TextOp>, before: &'a str, after: &'a str) {
-    let (old, next) = (tokens(before), tokens(after));
-    let (head, tail) = common_affix(&old, &next);
-    for token in &old[..head] {
-        push_op(ops, TextOp::Equal(units(token)));
+    if before == after {
+        push_op(ops, TextOp::Equal(units(before)));
+        return;
     }
-    let (old_mid, next_mid) = (&old[head..old.len() - tail], &next[head..next.len() - tail]);
-    let mut ids: HashMap<&str, u32> = HashMap::new();
-    let mut texts: Vec<&str> = Vec::new();
+    let (old, next) = (tokens(before), tokens(after));
+    let mut ids: HashMap<&'a str, u32> = HashMap::new();
     let mut numbered = |tokens: &[&'a str]| -> Vec<u32> {
         tokens
             .iter()
             .map(|&token| {
                 let next = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-                *ids.entry(token).or_insert_with(|| {
-                    texts.push(token);
-                    next
-                })
+                *ids.entry(token).or_insert(next)
             })
             .collect()
     };
-    let (a, b) = (numbered(old_mid), numbered(next_mid));
-    let edits = if a.is_empty() || b.is_empty() {
-        None
-    } else {
-        myers_diff_u32(&a, &b)
-    };
-    match edits {
-        Some(edits) => {
+    let (a, b) = (numbered(&old), numbered(&next));
+    let mut kept = Vec::new();
+    in_common(&a, &b, (0, 0), 0, &mut kept);
+    kept.push((old.len(), next.len()));
+    let (mut at, mut into) = (0, 0);
+    for (i, k) in kept {
+        for token in &old[at..i] {
+            push_op(ops, TextOp::Delete(units(token)));
+        }
+        for token in &next[into..k] {
+            push_op(ops, insert(token));
+        }
+        if i < old.len() {
+            push_op(ops, TextOp::Equal(units(old[i])));
+        }
+        (at, into) = (i + 1, k + 1);
+    }
+}
+
+/// The largest table for two texts that are far apart: one byte for each pair of tokens.
+const MAX_TABLE: usize = 1_000_000;
+/// One token more in common counts more than any number of neighbours.
+const KEPT: i32 = 1_024;
+/// Lengths of the runs by which two long texts are laid beside each other.
+const RUNS: [usize; 4] = [16, 6, 3, 1];
+
+/// The tokens `a` and `b` have in common, as pairs of places counted from `start`: by the smallest
+/// change while it is small. Beyond that bound to replace the whole would take out what others
+/// deleted meanwhile and put it in anew, so what both have in common is kept there as well: by a
+/// table when one of them is short, else by the runs that stand once in each.
+fn in_common(
+    a: &[u32],
+    b: &[u32],
+    start: (usize, usize),
+    run: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let (head, tail) = common_affix(a, b);
+    out.extend((0..head).map(|i| (start.0 + i, start.1 + i)));
+    let (mid_a, mid_b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let mid = (start.0 + head, start.1 + head);
+    if !mid_a.is_empty() && !mid_b.is_empty() {
+        if let Some(edits) = myers_diff_u32(mid_a, mid_b) {
+            let (mut i, mut k) = mid;
             for edit in edits {
                 match edit {
-                    TokenEdit::Equal(id) => {
-                        push_op(ops, TextOp::Equal(units(texts[id as usize])));
+                    TokenEdit::Equal(_) => {
+                        out.push((i, k));
+                        (i, k) = (i + 1, k + 1);
                     }
-                    TokenEdit::Delete(id) => {
-                        push_op(ops, TextOp::Delete(units(texts[id as usize])));
-                    }
-                    TokenEdit::Insert(id) => push_op(ops, insert(texts[id as usize])),
+                    TokenEdit::Delete(_) => i += 1,
+                    TokenEdit::Insert(_) => k += 1,
                 }
             }
-        }
-        None => {
-            for token in old_mid {
-                push_op(ops, TextOp::Delete(units(token)));
-            }
-            for token in next_mid {
-                push_op(ops, insert(token));
-            }
+        } else if mid_a.len().saturating_mul(mid_b.len()) <= MAX_TABLE {
+            let found = by_table(mid_a, mid_b);
+            out.extend(found.into_iter().map(|(i, k)| (mid.0 + i, mid.1 + k)));
+        } else {
+            by_runs(mid_a, mid_b, mid, run, out);
         }
     }
-    for token in &old[old.len() - tail..] {
-        push_op(ops, TextOp::Equal(units(token)));
+    let ends = (start.0 + a.len() - tail, start.1 + b.len() - tail);
+    out.extend((0..tail).map(|i| (ends.0 + i, ends.1 + i)));
+}
+
+fn by_runs(a: &[u32], b: &[u32], start: (usize, usize), run: usize, out: &mut Vec<(usize, usize)>) {
+    /// Runs of `length` tokens that stand in the text exactly once, with their place, in order.
+    fn only_once(tokens: &[u32], length: usize) -> Vec<(&[u32], usize)> {
+        let mut times: HashMap<&[u32], usize> = HashMap::new();
+        for run in tokens.windows(length) {
+            *times.entry(run).or_insert(0) += 1;
+        }
+        tokens
+            .windows(length)
+            .enumerate()
+            .filter(|(_, run)| times[run] == 1)
+            .map(|(i, run)| (run, i))
+            .collect()
     }
+    for (deeper, &length) in RUNS.iter().enumerate().skip(run) {
+        let theirs: HashMap<&[u32], usize> = only_once(b, length).into_iter().collect();
+        let kept = longest_run(only_once(a, length), &theirs);
+        if kept.is_empty() {
+            continue;
+        }
+        let (mut i, mut k) = (0, 0);
+        for (to_i, to_k) in kept {
+            let at = (start.0 + i, start.1 + k);
+            in_common(&a[i..to_i], &b[k..to_k], at, deeper + 1, out);
+            out.push((start.0 + to_i, start.1 + to_k));
+            (i, k) = (to_i + 1, to_k + 1);
+        }
+        in_common(
+            &a[i..],
+            &b[k..],
+            (start.0 + i, start.1 + k),
+            deeper + 1,
+            out,
+        );
+        return;
+    }
+}
+
+/// As many common tokens as there are, and of those choices the one that keeps most of them side
+/// by side.
+fn by_table(a: &[u32], b: &[u32]) -> Vec<(usize, usize)> {
+    const TAKEN: u8 = 1;
+    const BESIDE: u8 = 2;
+    const SKIP_A: u8 = 4;
+    let width = b.len() + 1;
+    let mut steps = vec![0u8; (a.len() + 1) * width];
+    let mut best = vec![0i32; width];
+    // The best that ends with this very pair, -1 for none.
+    let mut kept = vec![-1i32; width];
+    for (i, mine) in a.iter().enumerate() {
+        let (mut best_now, mut kept_now) = (vec![0i32; width], vec![-1i32; width]);
+        for (k, theirs) in b.iter().enumerate() {
+            let k = k + 1;
+            let mut score = best[k].max(best_now[k - 1]);
+            let mut step = if best[k] >= best_now[k - 1] {
+                SKIP_A
+            } else {
+                0
+            };
+            if mine == theirs {
+                let alone = best[k - 1] + KEPT;
+                let beside = if kept[k - 1] < 0 {
+                    -1
+                } else {
+                    kept[k - 1] + KEPT + 1
+                };
+                let value = alone.max(beside);
+                kept_now[k] = value;
+                if beside >= alone {
+                    step |= BESIDE;
+                }
+                if value >= score {
+                    score = value;
+                    step |= TAKEN;
+                }
+            }
+            best_now[k] = score;
+            steps[(i + 1) * width + k] = step;
+        }
+        (best, kept) = (best_now, kept_now);
+    }
+    let mut out = Vec::new();
+    let (mut i, mut k) = (a.len(), b.len());
+    let mut beside = false;
+    while i > 0 && k > 0 {
+        let step = steps[i * width + k];
+        if beside || step & TAKEN != 0 {
+            out.push((i - 1, k - 1));
+            beside = step & BESIDE != 0;
+            (i, k) = (i - 1, k - 1);
+        } else if step & SKIP_A != 0 {
+            i -= 1;
+        } else {
+            k -= 1;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// More changes at once than any page of keeper's can need: one of 512 KiB has fewer bands and
+/// elements.
+const MAX_CHANGES: usize = 10_000;
+
+/// `ops` over `text`, in at most [`MAX_CHANGES`] pieces: of a text that is made to have more,
+/// neighbours are told as one. Only for what is applied: a merge needs the changes as they are.
+pub(crate) fn bounded(text: &str, ops: Vec<TextOp>) -> Vec<TextOp> {
+    let changes = ops
+        .iter()
+        .enumerate()
+        .filter(|(i, op)| {
+            let after_change = *i > 0 && !matches!(ops[i - 1], TextOp::Equal(_));
+            !matches!(op, TextOp::Equal(_)) && !after_change
+        })
+        .count();
+    if changes <= MAX_CHANGES {
+        return ops;
+    }
+    let together = changes.div_ceil(MAX_CHANGES);
+    let text: Vec<u16> = text.encode_utf16().collect();
+    let mut out = Vec::new();
+    // The piece that is open: what it takes out, what it puts in, how many changes it holds, and
+    // the unchanged text since the last of them.
+    let (mut taken, mut put, mut held, mut since) = (0, Vec::new(), 0, 0);
+    let mut at = 0;
+    for op in ops {
+        if let TextOp::Equal(n) = op {
+            since += n;
+            at += n;
+            continue;
+        }
+        if held > 0 && since > 0 {
+            if held == together {
+                push_op(&mut out, TextOp::Delete(taken));
+                push_op(&mut out, TextOp::Insert(std::mem::take(&mut put)));
+                (taken, held) = (0, 0);
+            } else {
+                put.extend_from_slice(&text[at - since..at]);
+                taken += since;
+                since = 0;
+                held += 1;
+            }
+        }
+        if held == 0 {
+            push_op(&mut out, TextOp::Equal(since));
+            (since, held) = (0, 1);
+        }
+        match op {
+            TextOp::Delete(n) => {
+                taken += n;
+                at += n;
+            }
+            TextOp::Insert(mut units) => put.append(&mut units),
+            TextOp::Equal(_) => {}
+        }
+    }
+    push_op(&mut out, TextOp::Delete(taken));
+    push_op(&mut out, TextOp::Insert(put));
+    push_op(&mut out, TextOp::Equal(since));
+    out
 }
