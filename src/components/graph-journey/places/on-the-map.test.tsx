@@ -123,7 +123,7 @@ describe("Pins on the near bank", () => {
     const pins = await screen.findByRole("button", { name: "Pins 6 pins" });
     const buttons = within(flags()).getAllByRole("button");
     expect(buttons.filter((button) => button.hasAttribute("aria-keyshortcuts"))).toHaveLength(5);
-    expect(buttons.at(-1)).toBe(pins);
+    expect(buttons[buttons.length - 1]).toBe(pins);
     expect(pins).not.toHaveAttribute("aria-keyshortcuts");
     fireEvent.contextMenu(pins);
     expect(screen.queryByRole("menu")).toBeNull();

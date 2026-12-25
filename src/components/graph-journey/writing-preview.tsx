@@ -92,7 +92,7 @@ export function WritingPreview({
               <span>{kind}</span>
             </>
           )}
-          {!folder && <NodeTimes times={file?.times} preview={{ date: node.date }} />}
+          {!folder && <NodeTimes times={file?.times} preview={{ date: node.date ?? null }} />}
           {count != null && (
             <span>
               · {count} {count === 1 ? "item" : "items"}
