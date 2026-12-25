@@ -10,7 +10,7 @@ import type { CoreClient } from "@/lib/core";
 import { parsePage } from "../format";
 import { createPageModel, newElementId } from "../page-model";
 import { htmlTokens } from "../sanitize";
-import type { JournalStore } from "../session/journal-store";
+import type { JournalLocks, JournalStore } from "../session/journal-store";
 import { MemoryDisk, MemoryLocks } from "../session/memory-store";
 import { changeOf, pageChangeSet, splicesOf } from "../session/page-lines";
 import type { OpenedPage } from "../session/page-session";
@@ -348,7 +348,7 @@ export class SessionPage extends Someone {
       target,
       entryId: this.entryId,
       store,
-      locks: this.locks,
+      locks: this.locksOf(window),
       principal: this.core.actor,
       reads,
     });
@@ -361,6 +361,18 @@ export class SessionPage extends Someone {
     this.model = this.session.model;
     if (!this.mustBeLive) return;
     await until(`${this.core.actor} is live`, () => this.session?.state.live !== false, 60_000);
+  }
+
+  /** The locks as one window has them: a killed one takes none any more, whatever it was in the middle of. */
+  private locksOf(window: { readonly alive: boolean }): JournalLocks {
+    const never = <T>() => new Promise<T>(() => {});
+    const { locks } = this;
+    return {
+      ...locks,
+      hold: (writer) => (window.alive ? locks.hold(writer) : never()),
+      take: (writer) => (window.alive ? locks.take(writer) : never()),
+      lives: (writer) => locks.lives(writer),
+    };
   }
 
   protected handOver(): void {

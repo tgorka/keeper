@@ -182,7 +182,8 @@ class Process {
     // Whoever was killed is written to no more.
     this.child.stdin.on("error", () => {});
     this.over = new Promise((resolve) => {
-      this.child.on("close", () => {
+      // Not "close": that waits for its pipes as well, which now and then never say that they ended.
+      this.child.on("exit", () => {
         for (const tell of [...this.waiting.values()]) {
           tell({ error: { code: "UNAVAILABLE", reason: "gone", message: "", retryable: true } });
         }
@@ -288,9 +289,15 @@ export class RealCore {
         this.note(`ask ${call}`, input);
         const asked = `${call} since ${Math.round(performance.now())}`;
         this.unanswered.push(asked);
-        const answer = await this.process.ask({ call, input }).finally(() => {
-          this.unanswered.splice(this.unanswered.indexOf(asked), 1);
-        });
+        const answer = await this.process
+          .ask({ call, input })
+          .catch((error: unknown) => {
+            this.note(`refusal ${call}`, error);
+            throw error;
+          })
+          .finally(() => {
+            this.unanswered.splice(this.unanswered.indexOf(asked), 1);
+          });
         this.note(`answer ${call}`, answer);
         return answer;
       },
