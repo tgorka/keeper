@@ -14,9 +14,19 @@ export const NOTICE_SENTENCE: Record<PageNotice, string | null> = {
   conflict: "The page changed elsewhere. Your changes are on this device.",
   deleted: "This page was deleted. Your changes are on this device.",
   not_held: "This device can’t save to this drive. Your changes are on this device.",
+  still: "This page can only be read here. This device can’t write to its drive.",
+  device_unread: "Couldn’t read what this device keeps of this page. More of it may come back.",
   device_failed: "Couldn’t save on this device. Keep this page open.",
   failed: "Couldn’t save this page. Your changes are on this device.",
 };
+
+const HERE = "Your changes are on this device.";
+
+/** The words of a notice. That this device has the changes is said only when it has them (`kept`). */
+export function noticeSentence(notice: PageNotice, kept: boolean): string | null {
+  const words = NOTICE_SENTENCE[notice];
+  return kept ? words : (words?.replace(HERE, "Keep this page open.") ?? null);
+}
 
 /** What the lamp in the header says; `null` for nothing beside a notice that says it. */
 export function lampWords(state: PageSessionState): string | null {
@@ -30,6 +40,7 @@ export function lampWords(state: PageSessionState): string | null {
     case "read_only":
       return "Read only";
     case "saved":
+      if (state.late === true) return "Saved · others’ changes come a little later";
       return state.live ? "Saved" : "Only you are editing";
     case "full":
     case "failed":

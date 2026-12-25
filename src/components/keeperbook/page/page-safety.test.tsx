@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
 import { ADA, freshDevice, key, LEO, open, press } from "./test/open-page";
+import { CALM_MS } from "./use-calm-label";
 
 vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -14,7 +15,7 @@ afterEach(() => {
 });
 
 describe("what is safe to leave", () => {
-  it("says in the header where the words are, by the design's words and a shape", () => {
+  it("says in the header where the words are, by the design's words and a shape", async () => {
     const { session } = open();
     const lamp = () => document.querySelector('[data-slot="lamp"]')?.getAttribute("data-state");
     const told: [Parameters<typeof session.tell>[0], string, string][] = [
@@ -26,9 +27,31 @@ describe("what is safe to leave", () => {
     ];
     for (const [change, words, shape] of told) {
       act(() => session.tell(change));
-      expect(screen.getAllByText(words)[0]).toBeVisible();
+      expect((await screen.findAllByText(words))[0]).toBeVisible();
       expect(lamp()).toBe(shape);
     }
+  });
+
+  it("keeps the lamp's last word while a save is quick, and never what somebody who leaves is told", () => {
+    vi.useFakeTimers();
+    const { session } = open();
+    act(() => session.tell({ save: "saved" }));
+    for (let stroke = 0; stroke < 20; stroke += 1) {
+      act(() => session.tell({ save: "saving" }));
+      act(() => vi.advanceTimersByTime(CALM_MS - 1));
+      expect(screen.getAllByText("Saved")[0]).toBeVisible();
+      expect(session.state.save).toBe("saving");
+      act(() => session.tell({ save: "saved" }));
+      act(() => vi.advanceTimersByTime(300));
+    }
+    act(() => session.tell({ save: "saving" }));
+    act(() => vi.advanceTimersByTime(CALM_MS + 1));
+    expect(screen.getAllByText("Saving…")[0]).toBeVisible();
+    // Whatever is not a save on its way is said at once.
+    act(() => session.tell({ save: "saved" }));
+    act(() => session.tell({ save: "offline" }));
+    expect(screen.getAllByText("Offline · Saved on this device")[0]).toBeVisible();
+    vi.useRealTimers();
   });
 
   it("offers a new page once when the page is nearly full, and again after it was not", async () => {

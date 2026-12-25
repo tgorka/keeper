@@ -52,6 +52,8 @@ const NOTICES: Readonly<Record<PageNotice, Pick<Notice, "tone" | "actions"> | nu
   conflict: { tone: "fault", actions: ["copy", "retry"] },
   deleted: { tone: "fault", actions: ["copy"] },
   not_held: { tone: "fault", actions: ["retry"] },
+  still: { tone: "warning", actions: [] },
+  device_unread: { tone: "fault", actions: ["retry"] },
   device_failed: { tone: "fault", actions: ["retry"] },
   failed: { tone: "fault", actions: ["retry"] },
 };

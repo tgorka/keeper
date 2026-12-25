@@ -52,12 +52,12 @@ describe("a button that is held down", () => {
     "Undo",
     "Paper, Dots",
     "Zoom in",
-  ])("holds back nothing the page has to say: %s", (name) => {
+  ])("holds back nothing the page has to say: %s", async (name) => {
     const { session } = open();
     act(() => void session.model.apply({ kind: "room", before: null, count: 1 }));
     fireEvent.pointerDown(screen.getByRole("button", { name }));
     act(() => session.tell({ save: "saving" }));
-    expect(screen.getByText("Saving…")).toBeVisible();
+    expect(await screen.findByText("Saving…")).toBeVisible();
     fail(session);
     expect(lamp()).toBe("fault");
     expect(screen.queryByText("Saved")).toBeNull();

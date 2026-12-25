@@ -216,6 +216,10 @@ export type PageNotice =
   | "deleted"
   /** This device cannot save to this drive. */
   | "not_held"
+  /** The page can be read on this device and nothing else, whoever this person is. */
+  | "still"
+  /** What this device keeps of the page cannot be read just now. */
+  | "device_unread"
   /** Not even this device keeps the changes: the page must stay open. */
   | "device_failed"
   | "failed";
@@ -250,4 +254,6 @@ export interface PageSessionState {
   readonly notice: PageNotice | null;
   /** The sentence of `notice`. */
   readonly message: string | null;
+  /** What others write comes a little later: this page has no live place, or the server has none. */
+  readonly late?: boolean;
 }

@@ -190,6 +190,8 @@ function putResult(answer: unknown): PutResult {
 
 /** The shell's reads of the device cache; a test gives its own. */
 export interface CacheReads {
+  /** What the drive calls these bytes; the browser's own SHA-256 where this is left out. */
+  digest?(bytes: Uint8Array<ArrayBuffer>): Promise<string>;
   get(domain: string, entryId: string): Promise<unknown>;
   /** The newest version this device has, or the one with content `contentId`. */
   text(domain: string, entryId: string, contentId?: string): Promise<{ text: string }>;
@@ -207,6 +209,10 @@ export interface PageFiles {
   /** The entry as this device knows it, its body brought here. */
   stat(entryId: string): Promise<FileEntry>;
   text(entryId: string): Promise<string>;
+  /** What the drive calls these bytes, reckoned here. */
+  digest(bytes: Uint8Array<ArrayBuffer>): Promise<string>;
+  /** Which of these contents the file ever had, as far as its history is told. */
+  had(entryId: string, contentIds: readonly string[]): Promise<ReadonlySet<string>>;
   /** The file as it was at `revision`; `null` where nobody can tell any more, or not now. */
   textAt(entryId: string, revision: string): Promise<string | null>;
   /** The body as it is on this device; `gone` or another refusal where it is not. Never fetches. */
@@ -283,6 +289,23 @@ export function pageFiles(
     },
     async text(entryId) {
       return (await told(reads.text(target.domain, entryId))).text;
+    },
+    async digest(bytes) {
+      if (reads.digest !== undefined) return reads.digest(bytes);
+      const sum = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      return `sha256:${[...sum].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    },
+    async had(entryId, contentIds) {
+      if (contentIds.length === 0) return new Set();
+      const answer = await told(
+        call("files.versions", { target, entry: entryId, limit: 100 }),
+      ).catch((error: unknown) => {
+        logFailure("keeperbook.versions")(error);
+        return null;
+      });
+      const versions = isBag(answer) && Array.isArray(answer.versions) ? answer.versions : [];
+      const theirs = versions.filter(isBag).map((version) => textIn(version, "content_id"));
+      return new Set(contentIds.filter((one) => theirs.includes(one)));
     },
     async textAt(entryId, revision) {
       try {
