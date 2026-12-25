@@ -767,6 +767,154 @@ fn a_file_opened_again_over_waiting_edits_does_not_stand_twice() {
     }
 }
 
+/// Of two edits the first arrived before the file was closed: a letter in a line, and then the line
+/// moved. In the next opening the letter is there once, where the line is now, and what another
+/// person wrote beside it stays. The draft was made before anybody knew what had arrived; or the
+/// file is still on the screen.
+#[test]
+fn an_edit_that_arrived_before_the_close_is_not_brought_again() {
+    const ROW: &str = "<section id=\"sec0000001\">\n";
+    let line = |id: &str, class: &str, words: &str| {
+        format!("<div id=\"{id}\" class=\"{class}\">{words}</div>\n")
+    };
+    let text = format!(
+        "<!doctype html>\n<html data-keeper-page=\"1\">\n{ROW}</section>\n<section id=\"sec0000002\">\n{}</section>\n",
+        line("box0000001", "t", "two")
+    );
+    for killed in [true, false] {
+        let server = LiveTestServer::start("alpha");
+        server.add_file(PAGE, &text);
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let other = Tablet::new(&server, "person-b", "tab-2");
+        let files = tablet.start(&server);
+        let page = open(&files);
+        let theirs_files = other.start(&server);
+        let theirs = open(&theirs_files);
+        away(&server, &tablet, &page);
+        let change = |page: &SharedSession, old: &str, new: &str| {
+            let mut open = page.lock().expect("session");
+            let at = open.text().find(old).expect("there");
+            let from = u32::try_from(at).expect("length");
+            let to = from + u32::try_from(old.len()).expect("length");
+            let insert = new.to_owned();
+            let answer = open.edit(&[LiveTextSplice { from, to, insert }], true);
+            assert!(answer.accepted);
+        };
+        change(&page, ">two<", ">Qtwo<");
+        let old = line("box0000001", "t", "Qtwo");
+        let husk = line("box0000001", "u", "");
+        let new = line("box0000001.moved1", "t", "Qtwo");
+        change(&page, &old, &husk);
+        change(&page, ROW, &format!("{ROW}{new}"));
+        page.lock().expect("session").suspend();
+        let mut going = Some((page, files));
+        if killed {
+            let (page, files) = going.take().expect("open");
+            kill(page, files);
+        }
+        // The server had the first of them, and the other person wrote on both sides of it.
+        change(&theirs, ">two<", ">Qtwo<");
+        change(&theirs, ">Qtwo<", ">RQStwo<");
+        until("theirs is there", || {
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("RQStwo"))
+        });
+        kill(theirs, theirs_files);
+        reap(&server);
+        let theirs_files = other.start(&server);
+        let theirs = open(&theirs_files);
+        server.set_offline(&tablet.token, false);
+        let (page, _files) = going.unwrap_or_else(|| {
+            let files = tablet.start(&server);
+            (open(&files), files)
+        });
+        until("the server has all", || {
+            tick(&page);
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("moved1"))
+        });
+        let live = server.live_text(PAGE).expect("open");
+        for line in [new.as_str(), "Q", "R", "S", "two", "\"box0000001\""] {
+            once(&live, line);
+        }
+    }
+}
+
+/// A draft was brought into the next opening, and the process killed before that was heard of. By
+/// the next start another person has moved the line it is about: nothing is brought a second time.
+#[test]
+fn a_draft_is_taken_over_into_another_opening_once() {
+    let line = |id: &str, class: &str, words: &str| {
+        format!("<div id=\"{id}\" class=\"{class}\">{words}</div>\n")
+    };
+    let a_page = format!(
+        "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n{}</section>\n",
+        line("box0000001", "t", "two")
+    );
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, &a_page);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let change = |page: &SharedSession, old: &str, new: &str, holds: &BTreeMap<String, u64>| {
+        let mut open = page.lock().expect("session");
+        let at = open.text().find(old).expect("there");
+        let from = u32::try_from(at).expect("length");
+        let to = from + u32::try_from(old.len()).expect("length");
+        let insert = new.to_owned();
+        let edit = [LiveTextSplice { from, to, insert }];
+        let answer = open.edit_holding(Some("w"), None, 1, &edit, holds, true);
+        assert!(answer.accepted);
+    };
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    let acts = BTreeMap::from([("w1".to_owned(), 1)]);
+    change(&page, ">two<", ">Qtwo<", &acts);
+    page.lock().expect("session").suspend();
+    kill(page, files);
+    reap(&server);
+    let theirs_files = other.start(&server);
+    let theirs = open(&theirs_files);
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let page = open(&files);
+    once(&text(&page), "Q");
+    until("the server has it", || {
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains('Q'))
+    });
+    assert!(tablet.keeps_a_draft(), "the session has not looked since");
+    kill(page, files);
+    server.set_offline(&tablet.token, true);
+
+    // The line goes somewhere else.
+    until("theirs has it", || {
+        tick(&theirs);
+        text(&theirs).contains('Q')
+    });
+    let old = line("box0000001", "t", "Qtwo");
+    let moved = line("box0000001.moved1", "t", "Qtwo") + &line("box0000001", "u", "");
+    change(&theirs, &old, &moved, &BTreeMap::new());
+    until("theirs is there", || {
+        tick(&theirs);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("moved1"))
+    });
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let (answer, page) = join(&files);
+    let said = answer.text.expect("a text");
+    once(&said, "Q");
+    once(&said, "two");
+    until("nothing is owed", || {
+        tick(&page);
+        !tablet.keeps_a_draft()
+    });
+    once(&server.live_text(PAGE).expect("open"), "Q");
+}
+
 /// Killed without a draft, and started without a connection: what waits in the outbox is over the
 /// text the server sent, and all of it is there.
 #[test]
