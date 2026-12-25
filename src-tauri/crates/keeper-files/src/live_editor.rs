@@ -1086,7 +1086,48 @@ fn merge_arrived<'a>(
     current: &str,
 ) -> Vec<LiveTextSplice> {
     let arrived = last_arrived(page, synced, steps, current);
+    if page {
+        let local = less_what_moved_on(arrived, local, current);
+        return merge_as(Same::Within, page, arrived, &local, current);
+    }
     merge_as(Same::Within, page, arrived, local, current)
+}
+
+/// `local` less the words of a box that went on with it when somebody moved it: a move leaves the
+/// box as a husk, and makes one of its id and an ending. Looked for in the husk, words that
+/// arrived before the move are missing; they are in the box that has them now.
+fn less_what_moved_on(ground: &str, local: &str, current: &str) -> String {
+    fn words(line: &str) -> Option<(&str, &str)> {
+        let (id, rest) = line
+            .trim_end_matches('\n')
+            .strip_prefix("<div id=\"")?
+            .split_once('"')?;
+        let (_, words) = rest.split_once('>')?;
+        Some((id, words.strip_suffix("</div>")?))
+    }
+    let before: BTreeMap<&str, (&str, &str)> = ground
+        .split_inclusive('\n')
+        .filter_map(|line| words(line).map(|(id, words)| (id, (line, words))))
+        .collect();
+    let now: Vec<(&str, &str)> = current.lines().filter_map(words).collect();
+    local
+        .split_inclusive('\n')
+        .map(|line| {
+            let moved_on = || {
+                let (id, mine) = words(line)?;
+                let (there, was) = before.get(id)?;
+                let went = now.iter().any(|(other, has)| {
+                    let of_this = other
+                        .strip_prefix(id)
+                        .is_some_and(|ending| ending.starts_with('.'));
+                    let mine = mine.to_owned();
+                    of_this && last_arrived(false, was, [&mine], has) == mine
+                });
+                (mine != *was && went).then_some(*there)
+            };
+            moved_on().unwrap_or(line)
+        })
+        .collect()
 }
 
 fn merge_as(
@@ -1583,6 +1624,55 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
             .unwrap_or_default(),
         checkpoint_at_ms: row.get("checkpoint_at_ms").and_then(Value::as_i64),
         row_version: served.version,
+    }))
+}
+
+/// What this device's disk says of the edits of `draft`: nobody is asked. An edit that the server
+/// took, whose row is back, while that row is still the opening it was made in, has arrived there,
+/// whatever becomes of the text. `None`: nothing new. Otherwise what is left of the draft, or
+/// nothing at all.
+pub(crate) fn less_what_arrived(
+    replica: &dyn Replica,
+    draft: &LiveDraft,
+) -> Option<Option<LiveDraft>> {
+    // What is on its way, before the row: an edit comes back with it.
+    let mut waiting = replica
+        .row_writes(LIVE_TABLE, &draft.entry_id, None)
+        .ok()?
+        .pending;
+    waiting.extend(replica.row_unheard(LIVE_TABLE, &draft.entry_id).ok()?);
+    let row = read_live_row(replica, &draft.entry_id).ok()??;
+    if row.opened_at_ms != draft.opened_at_ms || row.opened_by_actor != draft.opened_by_actor {
+        return None;
+    }
+    let arrived = |commit: &String| {
+        !waiting.contains(commit) && replica.delivery(commit) == Ok(keeper_ports::Delivery::Applied)
+    };
+    // All of it: no letter is missing there, and nothing the draft took out is there still.
+    let mut served = LiveCrdtDoc::from_crdt_bytes(&row.crdt).ok()?;
+    let has = served.state_vector();
+    let whole = hex::decode(&draft.crdt).ok()?;
+    let changes = served.apply_remote_update(&whole).ok()?;
+    let more = served
+        .state_vector()
+        .iter()
+        .any(|(client, clock)| has.get(client) < *clock);
+    if !changes && !more && draft.commits.iter().all(arrived) {
+        return Some(None);
+    }
+    let sent = draft.sent();
+    let known = sent.iter().take_while(|sent| arrived(&sent.commit)).count();
+    let last = sent[..known].last()?;
+    Some(Some(LiveDraft {
+        synced_text: last.text.clone(),
+        sent: LiveDraft::steps_of(&last.text, &sent[known..]),
+        commits: draft
+            .commits
+            .iter()
+            .filter(|commit| !arrived(commit))
+            .cloned()
+            .collect(),
+        ..draft.clone()
     }))
 }
 
@@ -2579,12 +2669,10 @@ impl LiveSession {
         // The refusals of its old commits are answered by this.
         self.handled_refused_commits
             .extend(draft.commits.iter().cloned());
-        if !same_opening {
-            // From here it is a draft of this opening, on the disk before anything is sent. Taken
-            // over once more as one of the old, it would be compared with what others have made of
-            // the text by then.
-            self.keep_owed(true);
-        }
+        // From here it is a draft of this opening and of what is known of it now, on the disk
+        // before anything is sent. Taken over once more as it was, it would be compared with what
+        // others have made of the text by then, also for what this opening's row has already.
+        self.keep_owed(true);
         let _ = self.push(standing);
         self.keep_owed(false);
     }
@@ -2966,6 +3054,8 @@ impl LiveSession {
             .count();
         if let Some(last) = self.sent.drain(..arrived).next_back() {
             self.last_synced_text = last.text;
+            // The draft on the disk does not say so yet.
+            self.draft_kept = self.draft_kept.map(|(_, at)| (0, at));
         }
     }
 
@@ -4478,6 +4568,19 @@ mod tests {
         let splices = merge_texts(true, &synced, &first, &page("oneYXZ", &c));
         let merged = apply_splices_to_str(&page("oneYXZ", &c), &splices).expect("applies");
         assert_eq!(merged.matches('X').count(), 2, "{merged}");
+
+        // Moved by an edit after it: the letter is in the box that has it now. One that is not
+        // there is brought.
+        let moved = |words: &str| {
+            page("", "").replace("class=\"t\"", "class=\"u\"")
+                + &format!("<div id=\"box0000001.abc123\" class=\"t\">{words}</div>\n")
+        };
+        for (words, times) in [("oneX", 1), ("one", 1)] {
+            let current = moved(words);
+            let splices = merge_arrived(true, &synced, [&first], &first, &current);
+            let merged = apply_splices_to_str(&current, &splices).expect("applies");
+            assert_eq!(merged.matches('X').count(), times, "{merged}");
+        }
 
         let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         for (mine, theirs, both) in [

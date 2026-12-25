@@ -292,6 +292,9 @@ pub(crate) struct LayoutLocks {
     pub(crate) follow: Mutex<()>,
     /// The live files this process has open in the domain, by entry id.
     pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
+    /// By entry id: held by whoever brings a live file's draft home, from reading it until it is
+    /// written anew or gone.
+    pub(crate) bringing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
@@ -306,6 +309,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
                 live: Mutex::new(HashMap::new()),
+                bringing: Mutex::new(HashMap::new()),
             })
         })
         .clone()

@@ -17,6 +17,7 @@
 //! domain's other files state when the person leaves the domain.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -94,6 +95,12 @@ impl LiveDraft {
     }
 }
 
+/// A draft taken by this process ([`LiveDrafts::alone`]).
+pub(crate) struct DraftHold(#[allow(dead_code)] Option<std::fs::File>);
+
+/// Another process brings the draft home.
+pub(crate) struct HeldElsewhere;
+
 /// The drafts of one domain on this device.
 #[derive(Clone)]
 pub(crate) struct LiveDrafts {
@@ -116,6 +123,41 @@ impl LiveDrafts {
     /// The draft of `entry_id`. One that cannot be read stays where it is.
     pub(crate) fn load(&self, entry_id: &str) -> Option<LiveDraft> {
         read(&self.path(entry_id)).filter(|draft| draft.entry_id == entry_id)
+    }
+
+    /// Take the draft of `entry_id` for this process alone, as long as the answer is held: a second
+    /// keeper on the same folder, which Linux has where no session bus tells them of each other,
+    /// would bring its words home as well. The system lets go of it when the process ends, however
+    /// it ends. `Err`: another process has it, and did not let go within `wait`.
+    pub(crate) fn alone(&self, entry_id: &str, wait: Duration) -> Result<DraftHold, HeldElsewhere> {
+        // Nothing to bring: nothing to take. Elsewhere keeper is one process.
+        if !cfg!(any(target_os = "linux", target_os = "macos")) || !self.path(entry_id).exists() {
+            return Ok(DraftHold(None));
+        }
+        let path = self.path(entry_id).with_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path);
+        let Ok(file) = file else {
+            return Ok(DraftHold(None));
+        };
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(DraftHold(Some(file))),
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < wait => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(HeldElsewhere),
+                // A disk that locks nothing: as before there was a lock.
+                Err(std::fs::TryLockError::Error(error)) => {
+                    tracing::warn!(%error, "files: a live draft could not be locked");
+                    return Ok(DraftHold(None));
+                }
+            }
+        }
     }
 
     pub(crate) fn all(&self) -> Vec<LiveDraft> {
