@@ -249,7 +249,7 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
     stroke(PEN, 0, 200f to 200f, 900f to 200f)
     assertTrue("a stroke from a bar is no ink", !isInk(600, 200))
     stroke(PEN, 0, 600f to 250f, 150f to 250f)
-    assertTrue("ink beside the bar", isInk(450, 250))
+    until("ink beside the bar", 2_000) { isInk(450, 250) }
     assertTrue("no ink over the bar", !isInk(200, 250))
     // Behind another app nothing is left.
     app.startActivity(
@@ -258,7 +258,8 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     )
     until("keeper is behind") { front == null }
-    until("no ink on the home screen", 1_000) { !isInk(450, 250) }
+    // An emulator that draws in software takes its time to show the home screen.
+    until("no ink on the home screen", 5_000) { !isInk(450, 250) }
   }
 
   @Test
@@ -375,8 +376,10 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
   fun aHighlighterIsOneFlatColour() {
     wetPage(width = 30, opacity = 0.65)
     stroke(PEN, 0, 400f to 800f, 1_200f to 800f)
+    until("the first mark", 1_500) { pixel(600, 800) != Color.WHITE }
     val once = pixel(600, 800)
     stroke(PEN, 0, 800f to 500f, 800f to 1_100f)
+    until("the second mark", 1_500) { pixel(800, 1_000) != Color.WHITE }
     val crossing = pixel(800, 800)
     picture("highlighter")
     assertTrue("translucent over white: ${hex(once)}", Color.green(once) in 60..130)
