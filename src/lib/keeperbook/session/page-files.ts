@@ -211,8 +211,8 @@ export interface PageFiles {
   text(entryId: string): Promise<string>;
   /** What the drive calls these bytes, reckoned here. */
   digest(bytes: Uint8Array<ArrayBuffer>): Promise<string>;
-  /** Which of these contents the file ever had, as far as its history is told. */
-  had(entryId: string, contentIds: readonly string[]): Promise<ReadonlySet<string>>;
+  /** Which of these contents the file ever had; `null` when its history could not be read, which says nothing of any. */
+  had(entryId: string, contentIds: readonly string[]): Promise<ReadonlySet<string> | null>;
   /** The file as it was at `revision`; `null` where nobody can tell any more, or not now. */
   textAt(entryId: string, revision: string): Promise<string | null>;
   /** The body as it is on this device; `gone` or another refusal where it is not. Never fetches. */
@@ -303,7 +303,8 @@ export function pageFiles(
         logFailure("keeperbook.versions")(error);
         return null;
       });
-      const versions = isBag(answer) && Array.isArray(answer.versions) ? answer.versions : [];
+      if (!isBag(answer) || !Array.isArray(answer.versions)) return null;
+      const { versions } = answer;
       const theirs = versions.filter(isBag).map((version) => textIn(version, "content_id"));
       return new Set(contentIds.filter((one) => theirs.includes(one)));
     },

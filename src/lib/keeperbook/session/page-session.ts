@@ -47,7 +47,7 @@ import {
 } from "./page-files";
 import { changeOf, elementAt, lineOfElement, pageChangeSet, splicesOf } from "./page-lines";
 import { type PagePictures, type PictureTools, pagePictures } from "./pictures";
-import { contentOf, type FileText, goneSince, recovered, unlanded } from "./recover";
+import { contentOf, type FileText, givesWords, goneSince, recovered, unlanded } from "./recover";
 import { noticeSentence } from "./sentences";
 import { watchedModel } from "./watched-model";
 
@@ -77,6 +77,8 @@ export const TIMES = {
 export const LIVE_MAX_BYTES = 512 * 1024;
 /** How often one save meets a version somebody else wrote meanwhile before it says so. */
 const MERGES = 4;
+/** How often the file's history may be asked for in vain before the person is told. */
+const UNTOLD = 6;
 /** How often the live file may fail to save the page before it is left. */
 const SAVES = 3;
 /** How many acts are watched for being torn. */
@@ -252,6 +254,8 @@ export class Page {
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
   private lookTimer: ReturnType<typeof setTimeout> | null = null;
   private dirtySince: number | null = null;
+  /** How often in a row nobody could say whether words given to the drive came. */
+  private untold = 0;
   /** How often in a row the drive, or the live file, did not say that the work arrived. */
   private unheard = 0;
   private bytes: number;
@@ -622,17 +626,33 @@ export class Page {
     if (this.again(text) === text) journal.confirmed(journal.latest);
   }
 
-  /** Bytes whose answer was lost, or that others wrote over since: the file's history has them, or nobody took them. */
-  private async confirmLanded(): Promise<void> {
+  /**
+   * Bytes whose answer was lost, or that others wrote over since: the file's history has them, or nobody took them. `false`:
+   * it could not be read, and there are words among them. Then nothing is done again and nothing sent, until it can be.
+   */
+  private async confirmLanded(present: string | null): Promise<boolean> {
     const { journal } = this;
+    const confirm = (had: ReadonlySet<string>) => {
+      for (const one of journal.head.handed) {
+        if (had.has(contentOf(one) ?? "")) journal.confirmed(one.g, one.since);
+      }
+    };
+    if (present !== null) confirm(new Set([present]));
     const { handed } = journal.head;
     const landed = await this.files.had(
       this.entryId,
       handed.flatMap((one) => contentOf(one) ?? []),
     );
-    for (const one of handed) {
-      if (landed.has(contentOf(one) ?? "")) journal.confirmed(one.g, one.since);
+    if (landed === null && givesWords(journal.head, journal.unsent)) {
+      this.untold += 1;
+      this.stillWaits();
+      if (this.untold >= UNTOLD) this.trouble = "failed";
+      return false;
     }
+    if (this.untold > 0 && this.trouble === "failed") this.trouble = null;
+    this.untold = 0;
+    if (landed !== null) confirm(landed);
+    return true;
   }
 
   // ---- Live --------------------------------------------------------------
@@ -655,6 +675,10 @@ export class Page {
     if (over || waits || this.live !== null || this.joining || this.closed) return;
     this.joining = true;
     try {
+      if (!(await this.isToldOfWords())) {
+        this.joinLater = true;
+        return;
+      }
       for (let round = 0; round < REJOINS; round += 1) {
         const { revision } = this;
         const answer = await this.askToJoin();
@@ -682,6 +706,14 @@ export class Page {
       this.joining = false;
       this.tell();
     }
+  }
+
+  /** Whether it is known what became of words given to the drive in bytes: a live text would get them a second time. */
+  private async isToldOfWords(): Promise<boolean> {
+    if (!givesWords(this.journal.head, this.journal.unsent)) return true;
+    const now = await this.files.stat(this.entryId).catch(orNull(logPage));
+    if (now === null || !this.isNews(now.revision)) return true;
+    return this.confirmLanded(now.contentId);
   }
 
   private async askToJoin(): Promise<RawLiveJoinAnswer | null> {
@@ -1132,7 +1164,7 @@ export class Page {
         if (!send || !(await this.bear())) return;
         continue;
       }
-      await this.takeOthers();
+      if ((await this.takeOthers()) === "untold") return;
       if (!send || !this.toSend || this.live !== null || this.goesLive) return this.dropStrays();
       const { text } = this.inner;
       const g = this.journal.latest;
@@ -1144,7 +1176,9 @@ export class Page {
       const place = { entry: this.entryId, expected: revision };
       const put = await this.give(g, bytes, () => this.files.put(place, bytes));
       if (put === "refused") {
-        if (await this.takeOthers()) continue;
+        const others = await this.takeOthers();
+        if (others === "untold") return;
+        if (others) continue;
         return this.stillWaits();
       }
       if (put.kind === "copy") continue;
@@ -1156,7 +1190,7 @@ export class Page {
         continue;
       }
       // Taken, and nobody says that the file holds just this: the file itself is asked.
-      await this.takeOthers();
+      if ((await this.takeOthers()) === "untold") return;
       if (this.journal.head.handed.some((one) => one.g === g)) return this.stillWaits();
     }
     if (this.toSend) this.trouble = "conflict";
@@ -1298,7 +1332,7 @@ export class Page {
    * Takes in what others made of the file since, by element id (K1-REQ-05); whether there was anything. A version
    * from before the one this page has says nothing: this device's copy of the drive is behind.
    */
-  private async takeOthers(): Promise<boolean> {
+  private async takeOthers(): Promise<boolean | "untold"> {
     const now = await this.files.stat(this.entryId);
     if (this.trouble === "not_held") this.trouble = null;
     this.lies(now);
@@ -1311,7 +1345,7 @@ export class Page {
     // Live meanwhile: the live file has it, or will.
     if (this.live !== null || this.closed) return false;
     this.busy = this.overLive && this.journal.unsent.length > 0;
-    await this.confirmLanded();
+    if (!(await this.confirmLanded(now.contentId))) return "untold";
     this.confirmFrom(text, now.contentId, this.ahead);
     const { journal } = this;
     // Bytes that waited and are not what is there now may come up beside the file yet.
@@ -1403,8 +1437,9 @@ export class Page {
     this.unread = false;
     if (found.length === 0) return;
     const orphans = await unlanded(this.files, this.entryId, found);
-    if (this.closed) {
-      for (const { release } of orphans) release();
+    // Nobody can say yet what of it is in the file: it is asked again, and stays theirs until then.
+    if (this.closed || orphans === null) {
+      for (const { release } of found) release();
       return;
     }
     const acts = orphans.flatMap((one) => one.acts.map(({ act }) => act));

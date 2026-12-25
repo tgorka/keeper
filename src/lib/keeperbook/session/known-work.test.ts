@@ -494,3 +494,94 @@ describe("a long time without a connection", () => {
     expect(said((await reopened()).model.text)).toBe("red print book");
   });
 });
+
+describe("without evidence", () => {
+  /** `red ink` was put, its answer lost, and somebody wrote on in the word; the history of the file is not to be had. */
+  const landed = async (session: OpenedPage) => {
+    drive.onAnswer = (operation) => {
+      if (operation !== "files.put") return;
+      drive.onAnswer = null;
+      lost();
+    };
+    type(session, "red ink");
+    await pass(TIMES.quiet + 100);
+    expect(said(onDrive())).toBe("red ink");
+    drive.outside("p1", saying("red inks"));
+  };
+  const unreadable = (times: number) => {
+    let left = times;
+    drive.onCall = (operation) => {
+      if (operation !== "files.versions" || left === 0) return;
+      left -= 1;
+      lost();
+    };
+  };
+
+  it("F3: a history that cannot be read is asked for again, and nothing is sent meanwhile", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(100);
+    await landed(session);
+    // The page asks twice in one look.
+    unreadable(2);
+    const puts = drive.count("files.put");
+    await session.retry();
+    expect(device.disk.work).toBe(1);
+    expect(session.state.save).not.toBe("saved");
+    expect(drive.count("files.put")).toBe(puts);
+    await pass(TIMES.look * 2);
+    expect(said(onDrive())).toBe("red inks");
+    expect(said(session.model.text)).toBe("red inks");
+    expect(session.state.save).toBe("saved");
+    expect(device.disk.work).toBe(0);
+  });
+
+  it("F3: nor by who opens the page anew", async () => {
+    drive.knowsLive = false;
+    await landed(await window.open());
+    device.kill();
+    unreadable(1);
+    const again = await reopened();
+    expect(said(again.model.text)).toBe("red ink");
+    await pass(TIMES.look * 2);
+    expect(said(onDrive())).toBe("red inks");
+    expect(said(again.model.text)).toBe("red inks");
+    expect(device.disk.work).toBe(0);
+  });
+
+  it("F3: one that stays unreadable is said, and still nothing is guessed", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(100);
+    await landed(session);
+    unreadable(Number.POSITIVE_INFINITY);
+    await pass(TIMES.look * 8);
+    expect(session.state).toMatchObject({ save: "failed", notice: "failed" });
+    expect(said(onDrive())).toBe("red inks");
+    expect(device.disk.work).toBe(1);
+    drive.onCall = null;
+    await session.retry();
+    await pass(TIMES.look);
+    expect(session.state).toMatchObject({ save: "saved", notice: null });
+    expect(said(session.model.text)).toBe("red inks");
+  });
+
+  it("F3: strokes do not wait for it, they are known by their ids", async () => {
+    drive.knowsLive = false;
+    const session = await window.open();
+    await pass(100);
+    drive.onAnswer = (operation) => {
+      if (operation !== "files.put") return;
+      drive.onAnswer = null;
+      lost();
+    };
+    write(session, "mine");
+    await pass(TIMES.quiet + 100);
+    drive.outside("p1", saying("red inks", "mine"));
+    unreadable(Number.POSITIVE_INFINITY);
+    write(session, "more");
+    await pass(TIMES.look * 2);
+    expect(onDrive().split(` id="${pid("mine")}"`)).toHaveLength(2);
+    expect(onDrive()).toContain(stroke("more"));
+  });
+});

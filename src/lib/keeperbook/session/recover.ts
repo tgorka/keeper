@@ -4,7 +4,7 @@
  */
 import { type Erased, erasedBetween, replay, together, without, withoutErased } from "../acts";
 import { wasGiven } from "./journal";
-import type { Handed, KeptJournal, Stand } from "./journal-store";
+import type { Handed, JournalAct, JournalHead, KeptJournal, Stand } from "./journal-store";
 import { isLater, type PageFiles } from "./page-files";
 
 /** The drive's file as it was read. */
@@ -51,15 +51,17 @@ export async function goneSince(
 
 /**
  * The journals without what the file is known to have had: bytes given to the drive that stand in its history. Done again,
- * those acts would bring back what somebody took out of the file since.
+ * those acts would bring back what somebody took out of the file since. `null` while nobody can say whether words came.
  */
 export async function unlanded<T extends KeptJournal>(
   files: PageFiles,
   entryId: string,
   kept: readonly T[],
-): Promise<T[]> {
+): Promise<T[] | null> {
   const named = kept.flatMap(({ head }) => head.handed.flatMap((one) => contentOf(one) ?? []));
   const landed = await files.had(entryId, named);
+  if (landed === null)
+    return kept.some(({ head, acts }) => givesWords(head, acts)) ? null : [...kept];
   if (landed.size === 0) return [...kept];
   return kept.map((one) => {
     const there = one.head.handed.filter((given) => landed.has(contentOf(given) ?? ""));
@@ -68,6 +70,22 @@ export async function unlanded<T extends KeptJournal>(
     return { ...one, head: { ...one.head, handed }, acts: one.acts.filter(left) };
   });
 }
+
+/**
+ * Whether bytes that are out hold words typed into a box. A stroke or a picture is known by its id wherever it is met; of
+ * words only the file's history can say that they came, when others wrote on in them.
+ */
+export const givesWords = (
+  { handed }: Pick<JournalHead, "handed">,
+  acts: readonly Pick<JournalAct, "g" | "act">[],
+): boolean =>
+  acts.some(
+    ({ g, act }) =>
+      handed.some((given) => g > given.since && g <= given.g) &&
+      act.elements.some(
+        ({ before, after }) => before !== null && after?.line.startsWith("<div") === true,
+      ),
+  );
 
 /** What the drive calls bytes that were given to it; `null` where neither it nor this device said. */
 export const contentOf = ({ contentId, digest }: Handed): string | null =>
