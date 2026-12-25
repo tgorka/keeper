@@ -58,6 +58,7 @@ export class Window {
       heads: (principal) => (this.alive ? disk.heads(principal) : never()),
       read: (id) => (this.alive ? disk.read(id) : never()),
       pictures: (owner) => (this.alive ? disk.pictures(owner) : never()),
+      pictureOwners: (principal) => (this.alive ? disk.pictureOwners(principal) : never()),
     };
   }
 

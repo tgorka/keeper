@@ -101,6 +101,43 @@ it("renames the page's file from the page", async () => {
   await waitFor(() => expect(paths()).toEqual([`${WORK}/Tuesday.page.html`]));
 });
 
+it("does not overwrite a name that comes while the file is being renamed, and asks again", async () => {
+  await show();
+  await openOne();
+  await waitFor(() => expect(drive.live.has("p1")).toBe(true));
+  const { createPageModel } = await import("@/lib/keeperbook/page-model");
+  const live = () => createPageModel(drive.live.get("p1")?.text ?? "");
+  const theirs = async (name: string) => {
+    const file = drive.files.get("p1");
+    if (file) file.path = `${WORK}/${name}.page.html`;
+    const model = live();
+    model.apply({ kind: "meta", meta: { title: name } });
+    act(() => drive.liveEdit("p1", model.text));
+    await screen.findByRole("button", { name: `Rename page, ${name}` });
+  };
+  fireEvent.click(screen.getByRole("button", { name: "Rename page, One" }));
+  const field = await screen.findByRole("textbox", { name: "Name" });
+  fireEvent.change(field, { target: { value: "Mine" } });
+  await theirs("Second");
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  await screen.findByText("Somebody else named it: Second");
+  // Their move and their title come while mine is on its way, and mine is the last to reach the file.
+  const release = drive.hold("files.move");
+  fireEvent.click(screen.getByRole("button", { name: "Replace it" }));
+  await act(() => drive.until(() => drive.calls.some((one) => one.operation === "files.move")));
+  await theirs("Third");
+  const file = drive.files.get("p1");
+  if (file) file.path = `${WORK}/Mine.page.html`;
+  await act(async () => release());
+  await screen.findByText("Somebody else named it: Third");
+  expect(live().doc.meta.title).toBe("Third");
+  await waitFor(() => expect(paths()).toEqual([`${WORK}/Third.page.html`]));
+  fireEvent.click(screen.getByRole("button", { name: "Replace it" }));
+  await screen.findByRole("button", { name: "Rename page, Mine" });
+  await waitFor(() => expect(paths()).toEqual([`${WORK}/Mine.page.html`]));
+  await waitFor(() => expect(live().doc.meta.title).toBe("Mine"));
+});
+
 it("a person who lost their role saves a copy with what was not sent, and is in it", async () => {
   const { book } = await show();
   await openOne();

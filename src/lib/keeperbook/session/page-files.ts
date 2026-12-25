@@ -7,7 +7,6 @@ import type { CoreClient } from "@/lib/core";
 import { isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyBytes, filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
-import { foldName } from "../page-name";
 
 export interface DomainTarget {
   readonly server: string;
@@ -43,7 +42,9 @@ export type RefusalKind =
   | "changed"
   /** The name is taken: nothing was made. */
   | "exists"
-  /** This core does not know a word of the question. */
+  /** This core is older than the window: it cannot promise to write over nothing, so it is given nothing. */
+  | "outdated"
+  /** This core did not take the question. */
   | "not_understood"
   | "other";
 
@@ -86,6 +87,16 @@ export function refusalOf(error: unknown): FileRefusal {
     return "other";
   })();
   return new FileRefusal(kind, message);
+}
+
+/** The same of a question that a file's version, or that it is new, goes with: a core from before says it knows no such word. */
+function guardedRefusal(error: unknown): FileRefusal {
+  const refusal = refusalOf(error);
+  if (refusal.kind !== "not_understood" || !isCoreError(error)) return refusal;
+  const said = `${error.reason} ${error.message}`;
+  return /does not take|expected_revision|\bcreate\b/.test(said)
+    ? new FileRefusal("outdated", "keeper's service is older than this window")
+    : refusal;
 }
 
 /** Whether revision `a` of a file came after `b`: the server counts them up. */
@@ -211,25 +222,51 @@ export interface PageFiles {
   drives(): Promise<{ name: string; rootId: string }[]>;
   /** Everything in a folder; `null` where there is no such folder. */
   list(at: { drive: string; path: string }): Promise<FileEntry[] | null>;
-  /** Refused with `changed` or `exists` rather than written over anything the caller has not read. */
+  /**
+   * Refused with `changed` or `exists` rather than written over anything the caller has not read, and with `outdated`
+   * by a core that cannot tell: never sent without that condition.
+   */
   put(at: PutPlace, bytes: Uint8Array): Promise<PutResult>;
   /** Makes the folder, and every one above it that is missing. */
   folder(drive: string, path: string): Promise<string>;
   move(entryId: string, drive: string, to: string): Promise<void>;
   /** To the drive's trash, as every file: its versions stay with the server. */
   remove(entryId: string): Promise<void>;
-  /** The same of this very version only; `changed` where it is another, or the core cannot promise it. */
+  /** The same of this very version only: `changed` where it is another, `outdated` where the core cannot promise it. */
   removeVersion(entryId: string, revision: string): Promise<void>;
 }
+
+type Ask = (operation: string, input: unknown) => Promise<unknown>;
 
 /** The most pages of one folder read: 100 of 500 entries. */
 const MOST_PAGES = 100;
 
+/**
+ * `still`: whether whoever this is asked for is at work still. It is asked before every question and once more with its
+ * answer, so that nothing is sent, and nothing made of an answer, for somebody who is not.
+ */
 export function pageFiles(
-  client: CoreClient,
+  core: Pick<CoreClient, "call">,
   target: DomainTarget,
-  reads: CacheReads = SHELL_READS,
+  cache: CacheReads = SHELL_READS,
+  still: () => boolean = () => true,
 ): PageFiles {
+  const ours =
+    <A extends unknown[], T>(ask: (...given: A) => Promise<T>) =>
+    async (...given: A): Promise<T> => {
+      if (!still()) throw new FileRefusal("other", "somebody else is at work");
+      const answer = await ask(...given);
+      if (!still()) throw new FileRefusal("other", "somebody else is at work");
+      return answer;
+    };
+  const asked: Ask = (operation, input) => (core.call as Ask).call(core, operation, input);
+  const client = { call: ours(asked) as CoreClient["call"] };
+  const reads: CacheReads = {
+    ...cache,
+    get: ours(cache.get),
+    text: ours(cache.text),
+    bytes: ours(cache.bytes),
+  };
   const told = async <T>(asked: Promise<T>): Promise<T> => {
     try {
       return await asked;
@@ -241,61 +278,7 @@ export function pageFiles(
     const outcome = isBag(answer) ? textIn(answer, "outcome") : null;
     if (outcome === "refused" || outcome === "dropped") putResult(answer);
   };
-  const call = client.call as (operation: string, input: unknown) => Promise<unknown>;
-  /** Whether the core takes `expected_revision` and `create`. */
-  let relies = true;
-
-  /**
-   * With a core that writes over whatever is there: looks before and after, and puts back what it went
-   * over, so that both versions stand in the file's history and the caller hears of the other one.
-   */
-  async function putAndLook(at: PutPlace, put: () => Promise<PutResult>): Promise<PutResult> {
-    if ("entry" in at) {
-      if ((await files.stat(at.entry)).revision !== at.expected) {
-        throw new FileRefusal("changed", "the file has another version");
-      }
-    } else {
-      const above = at.path.slice(0, Math.max(0, at.path.lastIndexOf("/")));
-      const beside = (await files.list({ drive: at.drive, path: above })) ?? [];
-      const name = foldName(at.path.slice(above === "" ? 0 : above.length + 1));
-      if (beside.some((one) => foldName(one.name) === name)) {
-        throw new FileRefusal("exists", "the name is taken");
-      }
-    }
-    const result = await put();
-    if (result.kind !== "saved") return result;
-    const answer = await told(
-      call("files.versions", { target, entry: result.entryId, limit: 2 }),
-    ).catch((error: unknown) => {
-      logFailure("keeperbook.versions")(error);
-      return null;
-    });
-    // Not told: nobody can say what it went over, so nobody says that it is safe either.
-    if (!isBag(answer) || !Array.isArray(answer.versions)) return { ...result, revision: null };
-    const [mine, under] = answer.versions.map((one: unknown) => ({
-      revision: isBag(one) ? textIn(one, "revision") : null,
-      contentId: isBag(one) ? textIn(one, "content_id") : null,
-    }));
-    if (mine?.contentId == null || mine.contentId !== result.contentId) {
-      return { ...result, revision: null };
-    }
-    // A version is named by the revision that gave the file its content; a rename since raises the file's own.
-    const known = "entry" in at && under?.revision != null && !isLater(under.revision, at.expected);
-    if (under?.revision == null || known) {
-      return { ...result, revision: mine.revision };
-    }
-    await told(
-      call("files.restore", {
-        target,
-        entry: result.entryId,
-        revision: under.revision,
-        over: mine.revision,
-      }),
-    );
-    throw "entry" in at
-      ? new FileRefusal("changed", "another version came first")
-      : new FileRefusal("exists", "another file came first");
-  }
+  const call = client.call as Ask;
 
   const files: PageFiles = {
     async stat(entryId) {
@@ -379,17 +362,12 @@ export function pageFiles(
       // Keeper's own editor, at the person's hand: the file keeps the mark that its text is theirs.
       const written = { content: toBase64(bytes), written: true };
       const place = "entry" in at ? { entry: at.entry } : { drive: at.drive, path: at.path };
-      const asked = { target, ...place, ...written };
-      if (relies) {
-        const only = "entry" in at ? { expected_revision: at.expected } : { create: true };
-        try {
-          return putResult(await told(call("files.put", { ...asked, ...only })));
-        } catch (error: unknown) {
-          if (refusalOf(error).kind !== "not_understood") throw error;
-          relies = false;
-        }
+      const only = "entry" in at ? { expected_revision: at.expected } : { create: true };
+      try {
+        return putResult(await call("files.put", { target, ...place, ...written, ...only }));
+      } catch (error: unknown) {
+        throw guardedRefusal(error);
       }
-      return putAndLook(at, async () => putResult(await told(call("files.put", asked))));
     },
     async folder(drive, path) {
       const make = async (at: string): Promise<string> => {
@@ -416,12 +394,10 @@ export function pageFiles(
     async removeVersion(entryId, revision) {
       const asked = { target, entry: entryId, expected_revision: revision };
       try {
-        if (relies) return done(await told(call("files.delete", asked)));
+        done(await call("files.delete", asked));
       } catch (error: unknown) {
-        if (refusalOf(error).kind !== "not_understood") throw error;
-        relies = false;
+        throw guardedRefusal(error);
       }
-      throw new FileRefusal("changed", "this core cannot delete one version only");
     },
   };
   return files;

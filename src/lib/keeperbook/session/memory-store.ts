@@ -110,6 +110,12 @@ export class MemoryDisk implements JournalStore {
     return [...this.picturesKept.values()].filter((one) => one.owner === owner);
   }
 
+  async pictureOwners(principal: string): Promise<readonly string[]> {
+    await this.last;
+    const owners = [...this.picturesKept.values()].map(({ owner }) => owner);
+    return [...new Set(owners)].filter((owner) => owner.startsWith(`${principal}\n`));
+  }
+
   /** How much of any page is on the disk: acts, pages without a file, pages whose file is gone. */
   get work(): number {
     const whole = [...this.headsKept.values()].filter((head) => head.unborn || head.gone);
