@@ -76,7 +76,7 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
     // is reachable from a row under the capabilities that gate it.
     const allOn = capabilityShapes()[1];
     const rows = sidebarViews(allOn).map((entry) => entry.view);
-    const surfaces: PhoneSurface[] = [
+    const surfaces: Exclude<PhoneSurface, "river">[] = [
       "approval",
       "bridges",
       "settings",
