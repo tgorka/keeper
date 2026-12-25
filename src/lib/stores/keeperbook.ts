@@ -18,15 +18,28 @@ export interface PagePlace {
 
 export interface KeeperbookState {
   readonly page: PagePlace | null;
+  /** Takes back the innermost thing the page has open; `false` when there is none. */
+  readonly within: (() => boolean) | null;
   openPage(page: PagePlace): void;
   /** Back to the shelf. */
   closePage(): void;
+  setWithin(within: (() => boolean) | null): void;
+  /** One step back: inside the page first, then to the shelf. `false` when no page is open. */
+  back(): boolean;
 }
 
-export const keeperbookStore = createStore<KeeperbookState>()((set) => ({
+export const keeperbookStore = createStore<KeeperbookState>()((set, get) => ({
   page: null,
+  within: null,
   openPage: (page) => set({ page }),
   closePage: () => set({ page: null }),
+  setWithin: (within) => set({ within }),
+  back: () => {
+    const { page, within } = get();
+    if (page === null) return false;
+    if (within?.() !== true) set({ page: null });
+    return true;
+  },
 }));
 
 export function useKeeperbook<T>(selector: (state: KeeperbookState) => T): T {

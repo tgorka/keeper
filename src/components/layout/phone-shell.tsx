@@ -429,7 +429,7 @@ export function PhoneShell() {
       return;
     }
     if (keeperbookPageOpen) {
-      keeperbookStore.getState().closePage();
+      keeperbookStore.getState().back();
       return;
     }
     goToRootView();

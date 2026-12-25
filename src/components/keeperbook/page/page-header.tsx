@@ -42,7 +42,7 @@ export interface PageHeaderProps {
   readonly save: SaveLabel;
   readonly people: readonly Person[];
   readonly menu: PageMenu | null;
-  onShelf(): void;
+  onShelf?(): void;
   onMenu(menu: PageMenu, button: HTMLElement): void;
   onUndo(): void;
   onRedo(): void;
@@ -80,9 +80,11 @@ export function PageHeader(props: PageHeaderProps) {
         hidden && "pointer-events-none border-transparent bg-(--kb-paper) [&>*]:opacity-0!",
       )}
     >
-      <ChromeButton label="Shelf" className="shrink-0" onClick={props.onShelf}>
-        <Icon name="shelf" />
-      </ChromeButton>
+      {props.onShelf !== undefined && (
+        <ChromeButton label="Shelf" className="shrink-0" onClick={props.onShelf}>
+          <Icon name="shelf" />
+        </ChromeButton>
+      )}
       {room === "wide" && notebookName !== null && (
         <span className="max-w-60 shrink truncate pl-2 text-muted-foreground">
           {notebookName}

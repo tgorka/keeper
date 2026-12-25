@@ -104,6 +104,38 @@ describe("live", () => {
     expect(session.state).toMatchObject({ save: "saved", notice: null });
   });
 
+  it("numbers its edits above those of another window, and leaves its draft alone", async () => {
+    const session = await open();
+    await pass(0);
+    // The other window's edit was the last the core applied.
+    const other = Date.now() * 1_000;
+    write(session, "mine");
+    drive.follow("p1", { last_applied_edit_id: other });
+    await pass(5);
+    write(session, "later");
+    await pass(1_000);
+    const edits = drive.calls.filter(({ operation }) => operation === "files.live_edit");
+    const ids = edits.map(({ input }) => Number(input.client_edit_id));
+    expect(Math.min(...ids)).toBeGreaterThanOrEqual(other);
+    expect(session.model.text).toContain(stroke("mine"));
+    expect(liveText()).toContain(stroke("later"));
+
+    const theirs = {
+      ...TARGET,
+      key: KEY,
+      entryId: "p1",
+      title: "One",
+      base: first,
+      text: "theirs",
+    };
+    write(session, "more");
+    await pass(300);
+    drafts.kept.set(KEY, { ...theirs, changedMs: 2, birth: null, writer: "the other window" });
+    await pass(2_000);
+    expect(drafts.kept.get(KEY)?.text).toBe("theirs");
+    drafts.kept.clear();
+  });
+
   it("two pages here are one session, closed with the last (no second writer)", async () => {
     const one = await open();
     const two = await open();
@@ -483,6 +515,7 @@ describe("opening", () => {
       text: first.replace("</section>", `${stroke("draft")}\n</section>`),
       changedMs: 1,
       birth: null,
+      writer: "an earlier start",
     });
     drive.outside("p1", first.replace("</section>", `${stroke("theirs")}\n</section>`));
     const session = await open();

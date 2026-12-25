@@ -948,7 +948,7 @@ describe("what the viewer offers when it cannot show a file", () => {
       />,
     );
     expect(await screen.findByText(/Words of the page/)).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Tuesday" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Rename page, Tuesday" })).toBeInTheDocument();
     // The page saves by itself: the viewer around it offers no Save of a text.
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });

@@ -6,7 +6,7 @@ import { goToView } from "@/lib/go-to-view";
 import { filesDriveOf } from "@/lib/ipc/client";
 import { createShelf } from "@/lib/keeperbook/session";
 import type { OrdinaryNote, PageEntry, Shelf } from "@/lib/keeperbook/shelf";
-import { keeperbookStore } from "@/lib/stores/keeperbook";
+import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
 import { ensureNotesVaultsHydrated, notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { FILE_HAS_NO_NOTE_SENTENCE, openNoteForFile } from "@/lib/vault-link";
 
@@ -18,8 +18,15 @@ export function keeperbookShelf(): Shelf {
   return shelf;
 }
 
-export const openShelfPage = ({ server, domain, id, title }: PageEntry): void =>
-  keeperbookStore.getState().openPage({ server, domain, entryId: id, title });
+export const placeOfEntry = ({ server, domain, id, title }: PageEntry): PagePlace => ({
+  server,
+  domain,
+  entryId: id,
+  title,
+});
+
+export const openShelfPage = (page: PageEntry): void =>
+  keeperbookStore.getState().openPage(placeOfEntry(page));
 
 /** Where the drives of this device are, and what is missing for one. */
 export const chooseDrive = (): void => {

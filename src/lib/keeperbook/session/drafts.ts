@@ -31,6 +31,8 @@ export interface PageDraft {
    * put before that one landed would become a conflict copy.
    */
   readonly queued?: string | null;
+  /** The window that wrote it ({@link WINDOW_ID}). */
+  readonly writer: string;
 }
 
 /** A picture that waits for its drive. */
@@ -46,11 +48,18 @@ export interface PageDrafts {
   list(): Promise<readonly PageDraft[]>;
   /** Resolves once it is on the disk; rejects when it is not. */
   put(draft: PageDraft): Promise<void>;
-  remove(key: string): Promise<void>;
+  /**
+   * Takes the draft away, if one of `writers` wrote it: a page may be open in two windows, and what
+   * the other has not sent is not this one's to forget. Without `writers`, whoever wrote it.
+   */
+  remove(key: string, writers?: ReadonlySet<string>): Promise<void>;
   pictures(page: string): Promise<readonly DraftPicture[]>;
   putPicture(picture: DraftPicture): Promise<void>;
   removePicture(page: string, src: string): Promise<void>;
 }
+
+/** This window, among those of keeper that have pages open. */
+export const WINDOW_ID: string = crypto.randomUUID();
 
 export const draftKey = (server: string, domain: string, entryId: string): string =>
   `${server}\n${domain}\n${entryId}`;
@@ -140,10 +149,14 @@ export function indexedDbDrafts(factory: IDBFactory): PageDrafts {
       await done;
       sizes.set(draft.key, own);
     },
-    async remove(key) {
+    async remove(key, writers) {
       const { transaction, store: pages } = await store(PAGES, "readwrite");
       const done = written(transaction);
-      pages.delete(key);
+      const asked = pages.get(key) as IDBRequest<PageDraft | undefined>;
+      asked.onsuccess = () => {
+        const mine = asked.result === undefined || writers?.has(asked.result.writer) !== false;
+        if (mine) pages.delete(key);
+      };
       await done;
       sizes.delete(key);
     },

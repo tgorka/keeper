@@ -206,6 +206,12 @@ export interface LiveAttachOptions {
   readonly coalesceMs?: number;
   /** How a remote change is told, for a format whose lines must stay whole (KB/AD-2). */
   readonly diff?: TextDiff;
+  /**
+   * The number of the next edit, given the last. All windows of keeper that have one file open share
+   * the core's session and its count of applied edits; a host that is open in several of them at once
+   * numbers its edits so that a later one is higher, whichever window it is from.
+   */
+  readonly nextEditId?: (last: number) => number;
 }
 
 /**
@@ -228,6 +234,7 @@ export class LiveFileSession {
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSentCursor: string | null = null;
   private nextEditId = 0;
+  private readonly numberAfter: (last: number) => number;
   private pumpPromise: Promise<void> | null = null;
   private wantImmediateFlush = false;
   private remoteChangeListeners = new Set<(change: ChangeSet) => void>();
@@ -241,6 +248,7 @@ export class LiveFileSession {
     initial: LiveFileState,
     callbacks: LiveFileSessionCallbacks,
     coalesceMs: number,
+    numberAfter: (last: number) => number,
   ) {
     this.client = client;
     this.target = target;
@@ -250,6 +258,7 @@ export class LiveFileSession {
     this.state = initial;
     this.callbacks = callbacks;
     this.coalesceMs = coalesceMs;
+    this.numberAfter = numberAfter;
   }
 
   /**
@@ -343,6 +352,7 @@ export class LiveFileSession {
       initial,
       callbacks,
       options.coalesceMs ?? LIVE_COALESCE_MS,
+      options.nextEditId ?? ((last) => last + 1),
     );
     session.startFollow();
     // If the user typed letters while `files.live_join` was in flight, push them immediately!
@@ -582,7 +592,7 @@ export class LiveFileSession {
 
     while (!this.disposed && this.state.role === "editor" && !this.state.roleLost) {
       const flushFlag = this.wantImmediateFlush;
-      const batch = this.collab.takeNextInFlight(this.nextEditId + 1);
+      const batch = this.collab.takeNextInFlight(this.numberAfter(this.nextEditId));
       if (batch === null) {
         // If caller requested an explicit flush (blur/save) with no new splices, flush Rust's
         // coalesce buffer too so pending deltas leave immediately!

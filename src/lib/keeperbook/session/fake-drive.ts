@@ -373,8 +373,8 @@ export function memoryDrafts(): MemoryDrafts {
       if (store.broken) throw new Error("the disk is full");
       kept.set(draft.key, structuredClone(draft));
     },
-    async remove(key) {
-      kept.delete(key);
+    async remove(key, writers) {
+      if (writers?.has(kept.get(key)?.writer ?? "") !== false) kept.delete(key);
     },
     pictures: async (page) => [...blobs.values()].filter((one) => one.page === page),
     async putPicture(picture) {

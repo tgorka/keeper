@@ -139,6 +139,17 @@ describe("a new page", () => {
     expect(drafts.kept.size).toBe(0);
   });
 
+  it("is live as soon as its file is there, and sends what was written meanwhile", async () => {
+    const shelf = shelfOf();
+    const made = await shelf.createPage(PLACE, await book(shelf, "Work"));
+    const session = await shelf.open(made);
+    session.model.apply({ kind: "add", elements: [strokeElement("early", `n${pagesMade}`)] });
+    await pass(1_000);
+    expect(session.state).toMatchObject({ live: true, save: "saved" });
+    expect([...drive.live.values()][0].text).toContain(stroke("early"));
+    void session.close();
+  });
+
   it("takes the lowest free number, counting pages that wait on this device", async () => {
     const shelf = shelfOf();
     drive.file("a", `${BOOKS}/Work/untitled 1.page.html`, page([band("x")]));
@@ -202,7 +213,12 @@ describe("a new page", () => {
     const path = `${BOOKS}/Work/Untitled 7.page.html`;
     const key = `${TARGET.server}\n${TARGET.domain}\nnew-1`;
     const draft = { key, ...TARGET, entryId: "new-1", title: "Untitled 7", base: "", text };
-    drafts.kept.set(key, { ...draft, changedMs: 1, birth: { drive: "main", path } });
+    drafts.kept.set(key, {
+      ...draft,
+      changedMs: 1,
+      birth: { drive: "main", path },
+      writer: "an earlier start",
+    });
     const stop = shelfOf().subscribe(() => {});
     await pass(40_000);
     expect(paths()).toEqual([path]);
@@ -254,6 +270,39 @@ describe("the shelf's acts", () => {
     expect(await shelf.pageImage?.(one, "assets/abc.webp")).toBeNull();
     expect(await shelf.pageImage?.(one, "../secret.webp")).toBeNull();
     expect(drive.count("files.get")).toBe(asked);
+  });
+
+  it("goes on from a full page under the name it is given, numbered where that is taken", async () => {
+    const shelf = shelfOf();
+    const work = await book(shelf, "Work");
+    expect((await shelf.createPage(PLACE, work, "ruled", "One · 2")).title).toBe("One · 2");
+    expect((await shelf.createPage(PLACE, work, "ruled", "One · 2")).title).toBe("One · 2 2");
+  });
+
+  it("copies to another drive of the domain where the page's own may not be written, with its pictures", async () => {
+    const roots = async () => [
+      { domain: "alpha", drive: "main", writable: false },
+      { domain: "alpha", drive: "other", writable: true },
+      { domain: "beta", drive: "main", writable: true },
+    ];
+    // The fake has one tree for all drives, so the copy goes to another notebook of it.
+    memory.set(`keeperbook.notebook.${TARGET.server}|alpha|other`, `${BOOKS}/Home`);
+    const shelf = shelfOf({ roots });
+    drive.folders.add(`${BOOKS}/Work/assets`);
+    drive.file("pic", `${BOOKS}/Work/assets/abc.webp`, "bytes");
+    const image = `<img id="${pid("pic")}" class="i" data-r="1" style="left:0px;top:0px;width:10px;height:10px" src="assets/abc.webp" alt="">`;
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x", image)]));
+    const [one] = await shelf.pages(PLACE, null);
+    const session = await shelf.open(one);
+    const copy = await shelf.saveCopy(session, PLACE, "One");
+    expect(copy).toMatchObject({ domain: "alpha", drive: "other" });
+    await pass(3_000);
+    const puts = drive.calls.filter(({ operation }) => operation === "files.put");
+    expect(puts.map(({ input }) => [input.drive, input.path])).toContainEqual([
+      "other",
+      `${BOOKS}/Home/assets/abc.webp`,
+    ]);
+    void session.close();
   });
 
   it("saves a copy beside the page, as a page of its own, with what was not sent", async () => {
