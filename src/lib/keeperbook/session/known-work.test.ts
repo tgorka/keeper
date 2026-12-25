@@ -145,6 +145,33 @@ describe("words", () => {
     expect(said(liveText()).match(/o(x?)ne/g)).toHaveLength(1);
   });
 
+  it.each([
+    ["letters", false],
+    ["letters and a stroke", true],
+  ])("F3: another opening is not believed to have what it names, and gets the %s once", async (_, drawn) => {
+    const session = await window.open();
+    await pass(1_000);
+    drive.offline = true;
+    drive.follow("p1");
+    type(session, "red ink");
+    if (drawn) write(session, "mine");
+    await pass(1_000);
+    const holds = new Map(drive.localHolds("p1"));
+    expect([...holds.values()]).toEqual([drawn ? 2 : 1]);
+    device.kill();
+    // Closed and opened anew by another. The core took its commits for arrived, and carried the numbers over.
+    const row = drive.live.get("p1");
+    if (row === undefined) throw new Error("not live");
+    drive.live.set("p1", { ...row, text: saying("red, says Ada"), holds, opening: "another" });
+    drive.back();
+    const again = await reopened();
+    await pass(2_000);
+    expect(said(liveText())).toContain("says Ada");
+    expect(said(liveText()).match(/ink/g)).toHaveLength(1);
+    if (drawn) expect(liveText().split(` id="${pid("mine")}"`)).toHaveLength(2);
+    expect(again.model.text).toBe(liveText());
+  });
+
   it("F3: a live text that names a stroke it does not have is not believed, and gets it once", async () => {
     const session = await window.open();
     await pass(1_000);
