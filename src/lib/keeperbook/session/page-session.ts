@@ -167,8 +167,6 @@ export interface Opening {
   readonly still: boolean;
   /** What this device keeps of the page could not be read: there may be more of it than is shown. */
   readonly unread: boolean;
-  /** {@link JournalHead.order} of the journal that begins here. */
-  readonly order: number;
   readonly orphans: readonly Orphan[];
 }
 
@@ -309,7 +307,6 @@ export class Page {
         unborn: opening.unborn,
         gone: opening.trouble === "gone",
         mark: opening.mark,
-        order: opening.order,
       },
       () => this.tell(),
     );

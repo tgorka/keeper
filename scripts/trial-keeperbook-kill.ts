@@ -135,6 +135,11 @@ try {
     for (const id of await Promise.all(windows.map((run) => run<string>("keeperbook.write()")))) {
       written.add(id);
     }
+    // They wrote at one moment, and neither had seen the other's journal.
+    const orders = await windows[0]<(number | null)[]>("keeperbook.orders()");
+    if (orders.length < 2 || orders.some((one) => !one) || new Set(orders).size < orders.length) {
+      failures.push(`round ${round}: the journals stand at ${JSON.stringify(orders)}`);
+    }
     await browser.kill();
   }
   const last = await Browser.start(profile);
@@ -142,7 +147,7 @@ try {
   const theirs = await (await last.window())<string[]>('keeperbook.open("you")');
   if (theirs.length > 0) failures.push("another account sees the strokes");
   console.log(
-    `killed ${ROUNDS} times: ${written.size} strokes of two windows, all said to be saved`,
+    `killed ${ROUNDS} times: ${written.size} strokes of two windows, all said to be saved, each journal at a place of its own`,
   );
 
   const run = await last.window();

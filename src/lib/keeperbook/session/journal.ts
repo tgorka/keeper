@@ -609,22 +609,6 @@ const openingsOf = ({ openings, live }: JournalHead): readonly Given[] =>
 
 const EVER = Number.MAX_SAFE_INTEGER;
 
-/** The number of the next journal of the page: later than every one there is, of living windows too. */
-export async function nextOrder(
-  store: JournalStore,
-  owner: string,
-  principal: string,
-): Promise<number> {
-  const heads = await store.heads(principal).catch((error: unknown) => {
-    logJournal(error);
-    return [];
-  });
-  return (
-    heads.reduce((most, one) => (one.owner === owner ? Math.max(most, one.order ?? 0) : most), 0) +
-    1
-  );
-}
-
 /** Whether a journal holds anything the drive may lack. */
 export const holdsWork = ({ head, acts }: KeptJournal): boolean =>
   acts.length > 0 || head.unborn || head.gone;
@@ -642,7 +626,7 @@ export async function orphansOf(
   const heads = (await store.heads(principal)).filter((head) => head.owner === owner);
   const found: Orphan[] = [];
   const place = (head: JournalHead) => head.order ?? 0;
-  for (const head of heads.sort((a, b) => place(a) - place(b) || a.changedMs - b.changedMs)) {
+  for (const head of heads.sort((a, b) => place(a) - place(b))) {
     const release = await locks.take(head.writer);
     if (release === null) continue;
     // Read only now: until the lock was ours, its window could still write.

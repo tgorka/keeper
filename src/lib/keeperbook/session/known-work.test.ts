@@ -616,4 +616,25 @@ describe("without evidence", () => {
     expect(onDrive()).toContain(stroke("mine"));
     expect(device.disk.work).toBe(0);
   });
+
+  it.each([
+    false,
+    true,
+  ])("F16: windows that were open before either wrote stand in the order they wrote in (clock set back: %s)", async (back) => {
+    drive.offline = true;
+    const [one, two] = [window, await device.window()];
+    const [first, second] = [await one.open(), await two.open()];
+    type(first, "red print");
+    await pass(50);
+    if (back) vi.setSystemTime(Date.now() - 60_000);
+    type(second, "red book");
+    await pass(50);
+    // Written whole again, a journal keeps its place.
+    write(first, "mine");
+    await pass(50);
+    const orders = device.disk.kept.map(({ head }) => head.order);
+    expect([...orders].sort()).toEqual([1, 2]);
+    device.kill();
+    expect(said((await reopened()).model.text)).toBe("red book print");
+  });
 });

@@ -1,7 +1,7 @@
 /** The pages open in this window: one session for each, found again by whoever opens the page once more. */
 import { parsePage } from "../format";
 import type { PageSessionState } from "../types";
-import { nextOrder, type Orphan, orphansOf } from "./journal";
+import { type Orphan, orphansOf } from "./journal";
 import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
 import { type DomainTarget, type FileEntry, FileRefusal, pageFiles, refusalOf } from "./page-files";
 import {
@@ -118,7 +118,6 @@ async function openPage(
       unread = true;
       return [];
     });
-    const order = await nextOrder(store, owner, principal);
     if (left !== null) orphans.push(left);
     const begun = orphans.find(({ head }) => head.unborn)?.head;
     let file: FileText | null = null;
@@ -175,7 +174,6 @@ async function openPage(
       offline: file === null && kind === "offline",
       still: still !== null,
       unread,
-      order,
       orphans,
     };
     // Somebody else is at work by now: nothing is shown, and what was found stays where it is.
