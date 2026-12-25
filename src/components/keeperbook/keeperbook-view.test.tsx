@@ -210,6 +210,8 @@ it("asks before it goes on where this device lost what was written while the new
   const { createPage } = shelf;
   shelf.createPage = async (...asked) => {
     const made = await createPage(...asked);
+    // Nor do the others get it: with them it would be safe, whatever the disk says.
+    drive.offline = true;
     disk.broken = true;
     mine.model.apply({ kind: "add", elements: [strokeElement("late")] });
     return made;
@@ -221,6 +223,7 @@ it("asks before it goes on where this device lost what was written while the new
     expect(book.getState().page?.title).toBe("One");
   } finally {
     disk.broken = false;
+    drive.back();
     shelf.createPage = createPage;
   }
   await mine.close();
