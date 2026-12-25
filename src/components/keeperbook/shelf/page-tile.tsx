@@ -5,7 +5,6 @@ import {
   memo,
   type ReactNode,
   useEffect,
-  useId,
   useRef,
   useState,
 } from "react";
@@ -171,7 +170,6 @@ export const PageTile = memo(function PageTile({
   onTrash,
   onFocusTile,
 }: PageTileProps) {
-  const id = useId();
   const longPress = useLongPress();
   /** Known once the page was read for its picture. */
   const [paper, setPaper] = useState<PageTemplate | null>(null);
@@ -186,26 +184,23 @@ export const PageTile = memo(function PageTile({
       type="button"
       {...{ [TILE_ATTRIBUTE]: page.id }}
       tabIndex={tabStop ? 0 : -1}
-      aria-labelledby={`${id}-title`}
-      aria-describedby={`${id}-about`}
       onClick={() => onOpen(page)}
       onFocus={() => onFocusTile(page)}
       className="group/tile flex w-full min-w-0 flex-col rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
     >
-      <TilePicture shelf={shelf} page={page} theme={theme} draw={draw} onPaper={setPaper} />
+      <TilePicture shelf={shelf} page={page} theme={theme} draw={draw} onPaper={setPaper} />{" "}
       <span
-        id={`${id}-title`}
         title={page.title}
         className={cn("mt-2 block w-full truncate text-title", writable && "pr-11")}
       >
         {page.title}
-      </span>
-      <span id={`${id}-about`} className="mt-[3px] block w-full text-meta text-muted-foreground">
-        <span className={cn("block min-h-[1.4em] truncate", writable && "pr-11")}>{place}</span>
+      </span>{" "}
+      <span className="mt-[3px] block w-full text-meta text-muted-foreground">
+        <span className={cn("block min-h-[1.4em] truncate", writable && "pr-11")}>{place}</span>{" "}
         {state !== undefined && (
           <span className="mt-1 flex items-center gap-1.5">
             <Lamp state={state.lamp} label={null} />
-            {state.words}
+            {state.words}{" "}
           </span>
         )}
         {page.conflictCopy && (

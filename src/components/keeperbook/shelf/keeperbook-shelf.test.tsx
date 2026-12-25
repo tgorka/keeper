@@ -60,6 +60,11 @@ const tiles = () =>
   within(screen.getByRole("list", { name: "Pages" }))
     .getAllByRole("button")
     .filter((one) => one.hasAttribute("data-page-tile"));
+const tile = (title: string) => {
+  const found = tiles().find((one) => one.querySelector("[title]")?.textContent === title);
+  if (found === undefined) throw new Error(`no tile ${title}`);
+  return found;
+};
 const titles = () => tiles().map((one) => one.querySelector("[title]")?.textContent);
 
 async function choose(title: string, act: string) {
@@ -78,9 +83,7 @@ describe("what lies on the shelf", () => {
     const { container } = await show(filled());
     expect(titles()).toEqual(["North ridge", "Studio plan", "Packing list"]);
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "North ridge" })).toHaveAccessibleDescription(
-        "Field notes · Ruled",
-      ),
+      expect(tile("North ridge")).toHaveAccessibleName("North ridge Field notes · Ruled"),
     );
     await sound(container);
   });
@@ -95,6 +98,30 @@ describe("what lies on the shelf", () => {
     expect(screen.queryByText("Route details")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Field notes" }));
     expect(screen.queryByRole("heading", { name: "Other notes" })).toBeNull();
+  });
+
+  it("shows the pages while the notes are still looked for, and pages alone when that fails", async () => {
+    const shelf = filled();
+    let found = (_: Awaited<ReturnType<typeof shelf.notes>>) => {};
+    const look = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<typeof shelf.notes>>>((resolve) => {
+          found = resolve;
+        }),
+    );
+    shelf.notes = look;
+    await show(shelf);
+    expect(titles()).toHaveLength(3);
+    act(() => shelf.changed());
+    await act(async () => {});
+    expect(look).toHaveBeenCalledTimes(1);
+    await act(async () => found(shelf.ordinary));
+    expect(screen.getByText("Route details")).toBeInTheDocument();
+    shelf.notes = () => Promise.reject(new Error("no map"));
+    act(() => shelf.changed());
+    await act(async () => {});
+    expect(screen.getByText("Route details")).toBeInTheDocument();
+    expect(titles()).toHaveLength(3);
   });
 
   it("says so when there are no pages, once it knows", async () => {
@@ -163,10 +190,8 @@ describe("what lies on the shelf", () => {
       page("Alone (2)", 1, { conflictCopy: true }),
     ];
     await show(shelf);
-    expect(screen.getByRole("button", { name: "Alone" })).toHaveAccessibleDescription(
-      /Offline · Saved on this device/,
-    );
-    expect(screen.getByRole("button", { name: "Alone (2)" })).toHaveAccessibleDescription(
+    expect(tile("Alone")).toHaveAccessibleName(/Offline · Saved on this device/);
+    expect(tile("Alone (2)")).toHaveAccessibleName(
       /Second version\. This page was changed in two places at once\./,
     );
   });
@@ -227,7 +252,7 @@ describe("a new page", () => {
 describe("a page on the shelf", () => {
   it("opens with a press", async () => {
     const { onOpenPage } = await show(filled());
-    fireEvent.click(screen.getByRole("button", { name: "Studio plan" }));
+    fireEvent.click(tile("Studio plan"));
     expect(onOpenPage).toHaveBeenCalledWith(expect.objectContaining({ title: "Studio plan" }));
   });
 
@@ -249,7 +274,7 @@ describe("a page on the shelf", () => {
     fireEvent.change(field, { target: { value: "South ridge" } });
     fireEvent.click(done);
     await waitFor(() => expect(titles()).toContain("South ridge"));
-    await waitFor(() => expect(screen.getByRole("button", { name: "South ridge" })).toHaveFocus());
+    await waitFor(() => expect(tile("South ridge")).toHaveFocus());
   });
 
   it("goes to the trash only after the question", async () => {
@@ -314,7 +339,7 @@ describe("a page on the shelf", () => {
     await show(shelf);
     await waitFor(() => expect(tiles()[0].querySelector("img")).not.toBeNull());
     const settled = draw.mock.calls.length;
-    const reads = vi.spyOn(shelf, "notes");
+    const reads = vi.spyOn(shelf, "pages");
     const seen = new MutationObserver(() => {});
     seen.observe(screen.getByRole("list", { name: "Pages" }), {
       subtree: true,
@@ -333,6 +358,7 @@ describe("a page on the shelf", () => {
     shelf.entries = [page("Far away", 1)];
     await show(shelf);
     expect(await screen.findByText("Not on this device yet")).toBeInTheDocument();
+    expect(tile("Far away")).toHaveAccessibleName("Not on this device yet Far away");
     shelf.texts["p-Far away"] = "text";
     act(() => shelf.changed());
     await waitFor(() => expect(screen.queryByText("Not on this device yet")).toBeNull());

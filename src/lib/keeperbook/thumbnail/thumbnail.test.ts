@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parsePage } from "../format";
+import { parsePage, writeElement } from "../format";
 import { inkColor } from "../page-style";
+import type { InkName, StrokeKind } from "../types";
 import { drawPage } from "./draw";
 import { createThumbnailStudio, type Thumbnail } from "./studio";
 import { topOfPage } from "./top-of-page";
@@ -104,19 +105,50 @@ function recorder() {
 }
 
 describe("drawing a page", () => {
-  const STROKE = (id: string, names: string, top = 0) =>
-    `<svg class="s ${names}" id="${id}" style="left:100px;top:${top}px"><path d="m0 0 50 0 50 20"/></svg>\n`;
+  const stroke = (id: string, ink: InkName, y = 0, kind: StrokeKind = "pen", width = 2.4) =>
+    writeElement({
+      type: "stroke",
+      kind,
+      id,
+      rev: 1,
+      band: "",
+      ink,
+      width,
+      x: 100,
+      y,
+      points: [0, 0, 500, 0, 1000, 200],
+      pressure: null,
+    });
+  const box = { rev: 1, band: "", x: 80, y: 10 };
   const text = pageOf(
     band("b0") +
-      band("b1", STROKE("pen0000001", "blue", 5)) +
+      band("b1", stroke("pen0000001", "blue", 5)) +
       band(
         "b2",
-        '<div class="t red" id="text000001" style="left:80px;top:10px;width:420px">Words</div>\n' +
-          STROKE("mark000001", "marker w320 mark") +
-          '<img class="i" id="pict000001" style="left:600px;top:0px;width:320px;height:200px" src="assets/a.png" alt="">\n',
+        writeElement({
+          ...box,
+          type: "text",
+          id: "text000001",
+          w: 420,
+          ink: "red",
+          size: "body",
+          html: "Words",
+        }) +
+          stroke("mark000001", "mark", 0, "marker", 32) +
+          writeElement({
+            ...box,
+            type: "image",
+            id: "pict000001",
+            x: 600,
+            y: 0,
+            w: 320,
+            h: 200,
+            src: "assets/a.png",
+            alt: "",
+          }),
       ) +
       Array.from({ length: 30 }, (_, i) => band(`c${i}`)).join("") +
-      band("far", STROKE("far0000001", "green")),
+      band("far", stroke("far0000001", "green")),
   );
   const calm = { breathe: async () => {} };
 

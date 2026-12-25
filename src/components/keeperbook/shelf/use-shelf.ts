@@ -103,6 +103,46 @@ export function useShelf(shelf: Shelf): ShelfView {
   /** The reading that counts; an older one that answers late changes nothing. */
   const reading = useRef(0);
 
+  const show = useCallback(
+    (next: Contents | null) => {
+      memory.contents = next;
+      setContents(next);
+    },
+    [memory],
+  );
+
+  /** Notes that were found before the pages they stand below. */
+  const foundNotes = useRef<readonly OrdinaryNote[]>([]);
+  const notesOnTheWay = useRef<string | null>(null);
+  // Apart from the pages: where the device has no map of the drive, its folders are walked one by one, and
+  // nobody waits for that to write. A walk that is under way is not begun again.
+  const readNotes = useCallback(
+    async (from: ShelfPlace) => {
+      const key = placeKey(from);
+      if (notesOnTheWay.current === key) {
+        return;
+      }
+      notesOnTheWay.current = key;
+      try {
+        const notes = latestFirst(await shelf.notes(from));
+        if (notesOnTheWay.current !== key) {
+          return;
+        }
+        foundNotes.current = notes;
+        if (memory.contents !== null) {
+          show({ ...memory.contents, notes: keepSame(memory.contents.notes, notes) });
+        }
+      } catch (error) {
+        logFailure("keeperbook.shelfNotes")(error);
+      } finally {
+        if (notesOnTheWay.current === key) {
+          notesOnTheWay.current = null;
+        }
+      }
+    },
+    [shelf, memory, show],
+  );
+
   const read = useCallback(
     async (wanted: ShelfPlace | null) => {
       reading.current += 1;
@@ -117,29 +157,27 @@ export function useShelf(shelf: Shelf): ShelfView {
         // A new page can be made from here on, whatever becomes of the lists.
         if (memory.place !== null && (next === null || placeKey(next) !== placeKey(memory.place))) {
           // Nothing of one drive is ever shown under the name of another.
-          memory.contents = null;
-          setContents(null);
+          foundNotes.current = [];
+          show(null);
         }
         Object.assign(memory, { drives: all, place: next });
         setDrives(all);
         setPlace(next);
-        const found: Contents | null =
-          next === null
-            ? null
-            : await Promise.all([
-                shelf.notebooks(next),
-                shelf.pages(next, null),
-                shelf.notes(next),
-              ]).then(([notebooks, pages, notes]) => ({
-                notebooks: keepSame(memory.contents?.notebooks, notebooks),
-                pages: keepSame(memory.contents?.pages, latestFirst(pages)),
-                notes: keepSame(memory.contents?.notes, latestFirst(notes)),
-              }));
-        if (own !== reading.current) {
-          return;
+        if (next !== null) {
+          void readNotes(next);
+          const [notebooks, pages] = await Promise.all([
+            shelf.notebooks(next),
+            shelf.pages(next, null),
+          ]);
+          if (own !== reading.current) {
+            return;
+          }
+          show({
+            notebooks: keepSame(memory.contents?.notebooks, notebooks),
+            pages: keepSame(memory.contents?.pages, latestFirst(pages)),
+            notes: memory.contents?.notes ?? foundNotes.current,
+          });
         }
-        memory.contents = found;
-        setContents(found);
         setProblem(null);
         setEpoch((count) => count + 1);
       } catch (error) {
@@ -153,7 +191,7 @@ export function useShelf(shelf: Shelf): ShelfView {
         setProblem(offline ? "offline" : "failed");
       }
     },
-    [shelf, memory],
+    [shelf, memory, show, readNotes],
   );
 
   const refresh = useCallback(() => read(memory.place), [read, memory]);
@@ -163,6 +201,7 @@ export function useShelf(shelf: Shelf): ShelfView {
     const stop = shelf.subscribe(() => void refresh());
     return () => {
       reading.current += 1;
+      notesOnTheWay.current = null;
       stop();
     };
   }, [shelf, refresh]);
@@ -181,13 +220,14 @@ export function useShelf(shelf: Shelf): ShelfView {
       writeCookie(
         `${DRIVE_COOKIE}=${encodeURIComponent(placeKey(next))}; path=/; max-age=${YEAR}; samesite=lax`,
       );
-      Object.assign(memory, { place: next, contents: null });
+      memory.place = next;
       setPlace(next);
-      setContents(null);
+      foundNotes.current = [];
+      show(null);
       chooseNotebook(null);
       void read(next);
     },
-    [memory, read, chooseNotebook],
+    [memory, read, show, chooseNotebook],
   );
 
   const notebook = useMemo(
