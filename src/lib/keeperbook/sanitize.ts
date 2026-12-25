@@ -124,7 +124,7 @@ export function sanitizeHtml(html: string): string {
   for (let token = TOKEN.exec(html); token !== null; token = TOKEN.exec(html)) {
     if (token[1] === undefined) {
       // A comment nobody ends is text. Known once, or each one would look for its end through the whole rest.
-      const end = unended ? -1 : html.indexOf("-->", TOKEN.lastIndex);
+      const end: number = unended ? -1 : html.indexOf("-->", TOKEN.lastIndex);
       unended = end < 0;
       if (unended) continue;
       text(html.slice(at, token.index));
