@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A sheet of paper, two of its rules, a line of the pen, and the one lichen
+     lamp where the pen stands. Flat; the colours are src/index.css's. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#F4F2EC"
+        android:pathData="M37,30H71A2,2 0 0 1 73,32V76A2,2 0 0 1 71,78H37A2,2 0 0 1 35,76V32A2,2 0 0 1 37,30Z" />
+    <path
+        android:strokeColor="#C8C6BB"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:pathData="M41,41H67M41,69H67" />
+    <path
+        android:strokeColor="#1A1F1C"
+        android:strokeWidth="3.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M41.5,60C44.5,49 50.5,45.5 50,53C49.6,59.5 53.5,61 56,54.5C57.6,50.4 60,51 59.6,55C59.4,57.4 61,58.4 63,57" />
+    <path
+        android:fillColor="#41651F"
+        android:pathData="M63.2,55.4a3.2,3.2 0 1,0 6.4,0a3.2,3.2 0 1,0 -6.4,0Z" />
+</vector>
