@@ -8,13 +8,13 @@ import { logFailure } from "@/lib/failure";
 import { type PageFacts as Facts, factsOf, type NodeAt } from "@/lib/keeperbook/river/page-of-node";
 import type { Shelf } from "@/lib/keeperbook/shelf";
 import { idle } from "@/lib/keeperbook/thumbnail/pace";
-import { keeperbookShelf } from "../shelf-host";
 import { NOT_HERE, NOT_READ } from "./page-preview";
 import { usePageHere } from "./use-page-here";
+import { windowShelf } from "./window-shelf";
 
 export function PageFacts({
   at,
-  shelf = keeperbookShelf(),
+  shelf = windowShelf(),
 }: {
   readonly at: NodeAt;
   readonly shelf?: Shelf;

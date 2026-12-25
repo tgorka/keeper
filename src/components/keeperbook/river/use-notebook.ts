@@ -8,7 +8,7 @@ import {
 } from "@/lib/keeperbook/river/notebook-view";
 import { type NodeAt, notebookOf } from "@/lib/keeperbook/river/page-of-node";
 import type { Notebook, Shelf } from "@/lib/keeperbook/shelf";
-import { keeperbookShelf } from "../shelf-host";
+import { windowShelf } from "./window-shelf";
 
 export interface NotebookHere {
   readonly notebook: Notebook;
@@ -19,7 +19,7 @@ export interface NotebookHere {
 /** The notebook the stone `at` is, and how it was left; `null` for any other folder and until that is known. */
 export function useNotebook(
   at: NodeAt | null,
-  shelf: Shelf = keeperbookShelf(),
+  shelf: Shelf = windowShelf(),
   client: CoreClient = coreClient(),
 ): NotebookHere | null {
   const { server, domain, node } = at ?? {};

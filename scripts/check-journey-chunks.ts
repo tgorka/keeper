@@ -99,6 +99,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "docked conversation view over AG-UI, loaded only when a file's chat opens (CV/AD-3, CV/AD-8)",
   },
+  {
+    name: "Keeperbook's session",
+    module: /\/src\/lib\/keeperbook\/(session\/made|page-model)\.ts$/,
+    reason:
+      "what Keeperbook's own view keeps, reads and sends pages with; the map's parts share it",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */

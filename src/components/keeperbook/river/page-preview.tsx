@@ -9,8 +9,8 @@ import type { PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
 import type { PageTemplate } from "@/lib/keeperbook/types";
-import { keeperbookShelf } from "../shelf-host";
 import { InkPicture, readingFrom } from "./ink-picture";
+import { windowShelf } from "./window-shelf";
 import "./river-parts.css";
 import { type Here, usePageHere } from "./use-page-here";
 import { usePaper } from "./use-paper";
@@ -29,13 +29,7 @@ export interface PagePreviewProps {
   readonly draw?: DrawThumbnail;
 }
 
-export function PagePreview({
-  at,
-  title,
-  date,
-  shelf = keeperbookShelf(),
-  draw,
-}: PagePreviewProps) {
+export function PagePreview({ at, title, date, shelf = windowShelf(), draw }: PagePreviewProps) {
   const here = usePageHere(shelf, at);
   const [ruling, setRuling] = useState<PageTemplate | null>(null);
   const name = pageRowTitle(title) ?? title;

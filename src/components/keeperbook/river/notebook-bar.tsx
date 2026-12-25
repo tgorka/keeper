@@ -4,8 +4,9 @@ import { useRef, useState } from "react";
 import type { NotebookView } from "@/lib/keeperbook/river/notebook-view";
 import type { Notebook, Shelf } from "@/lib/keeperbook/shelf";
 import type { PagePlace } from "@/lib/stores/keeperbook";
+import { placeOfEntry } from "../place-of-entry";
 import { refusal } from "../shelf/words";
-import { keeperbookShelf, placeOfEntry } from "../shelf-host";
+import { windowShelf } from "./window-shelf";
 import "./river-parts.css";
 
 export interface NotebookBarProps {
@@ -28,7 +29,7 @@ export function NotebookBar({
   onView,
   onOpenPage,
   onRefuse,
-  shelf = keeperbookShelf(),
+  shelf = windowShelf(),
 }: NotebookBarProps) {
   const making = useRef(false);
   const [busy, setBusy] = useState(false);

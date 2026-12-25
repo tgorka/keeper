@@ -27,10 +27,11 @@ import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
 import type { PageTemplate } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
+import { placeOfEntry } from "../place-of-entry";
 import { CONFLICT_COPY, NO_PAGES, PAGE_STATES } from "../shelf/words";
-import { keeperbookShelf, placeOfEntry } from "../shelf-host";
 import { InkPicture, readingFrom } from "./ink-picture";
 import { NOT_HERE } from "./page-preview";
+import { windowShelf } from "./window-shelf";
 import "./river-parts.css";
 import { usePaper } from "./use-paper";
 
@@ -80,7 +81,7 @@ export function NotebookShelf<H extends RiverHit>({
   startAt = 0,
   onTop,
   measure,
-  shelf = keeperbookShelf(),
+  shelf = windowShelf(),
   draw,
 }: NotebookShelfProps<H>) {
   const paper = usePaper();

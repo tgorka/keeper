@@ -20,8 +20,9 @@ import type { FileFrame } from "@/lib/viewers/file-frame";
 import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
+import { placeOfEntry } from "./place-of-entry";
 import { openMade } from "./river/made-page";
-import { keeperbookShelf, placeOfEntry } from "./shelf-host";
+import { keeperbookShelf } from "./shelf-host";
 import { usePageSession } from "./use-page-session";
 
 export type PageViewProps = {
