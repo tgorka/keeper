@@ -24,6 +24,8 @@ native-kce = ["keeper-hq-client/native-kce"]
 test-support = []
 
 [dependencies]
+# The graph module on a computer; on a phone and a tablet its map alone (D-116).
+keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-runtime = { path = "../keeper-runtime" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
@@ -53,7 +55,6 @@ keeper-core-adapter = { path = "../keeper-core-adapter" }
 # `app.home`'s answer over keeper-core's home.
 keeper-settings = { path = "../keeper-settings", features = ["module"] }
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
-keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 # The companion module and its provider (CO/AD-3, `src/companion.rs`): its
 # switch is `companion.enabled` in `wire/state.db`. Never on a phone.
