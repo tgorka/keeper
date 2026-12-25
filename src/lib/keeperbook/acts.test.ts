@@ -285,6 +285,8 @@ describe("two texts nobody can order", () => {
       "red wind old wine cellar",
     );
     expect(typed("wine", "wind wine", "wine wine")).toBe("wind wine wine");
+    // Those it was written between are not there yet, or not any more: it is a word of its own all the same.
+    expect(typed("red one two", "red one new two", "red")).toBe("red new");
     // Both typed on in one word: its letters are brought together.
     expect(typed("red", "reds", "bred")).toBe("breds");
   });

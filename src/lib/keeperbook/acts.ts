@@ -140,7 +140,10 @@ function carryWords(was: string, wanted: string, theirs: string): string {
   const words = [was, wanted, theirs].map(wordTokens);
   const changed = (other: readonly string[]) => diffTokens(words[0], other);
   const both = changed(words[1]).some((mine) =>
-    changed(words[2]).some((one) => one.from < mine.to && mine.from < one.to),
+    // A new word changes none, whatever became of those around it.
+    changed(words[2]).some(
+      (one) => mine.from < mine.to && one.from < mine.to && mine.from < one.to,
+    ),
   );
   if (!both) return fromWords(carryOver(words[0], words[1], words[2]));
   const [base, mine, there] = [was, wanted, theirs].map(htmlTokens);
