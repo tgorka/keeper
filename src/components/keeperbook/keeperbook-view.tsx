@@ -5,14 +5,21 @@ import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
 import { PageView } from "./page-view";
 import { KeeperbookShelf } from "./shelf";
 import { chooseDrive, editNote, keeperbookShelf, openShelfPage } from "./shelf-host";
+import { useSystemBack } from "./use-system-back";
 
 export default function KeeperbookView() {
   const page = useKeeperbook((state) => state.page);
   // On a desktop the sidebar beside it is the way out.
   const { phone } = useShellLayout();
+  useSystemBack(phone);
   if (page !== null) {
     return (
-      <PageView key={page.entryId} location={page} onBack={keeperbookStore.getState().closePage} />
+      <PageView
+        key={page.entryId}
+        location={page}
+        onBack={keeperbookStore.getState().closePage}
+        onOpen={keeperbookStore.getState().openPage}
+      />
     );
   }
   return (

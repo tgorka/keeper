@@ -81,6 +81,23 @@ const PICTURE_TYPE: Readonly<Record<string, string>> = {
   webp: "image/webp",
   gif: "image/gif",
 };
+/** What a picture is found by. */
+type PictureOf = ShelfPlace & Pick<PageEntry, "id" | "path">;
+
+/** The lowest free "Untitled {n}". */
+function untitled(names: ReadonlySet<string>): string {
+  let n = 1;
+  while (names.has(foldName(`Untitled ${n}${PAGE_SUFFIX}`))) n += 1;
+  return `Untitled ${n}`;
+}
+
+/** `title`, with a number where a page is called that. */
+function numbered(title: string, names: ReadonlySet<string>): string {
+  let name = title;
+  for (let n = 2; names.has(foldName(`${name}${PAGE_SUFFIX}`)); n += 1) name = `${title} ${n}`;
+  return name;
+}
+
 const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const latestFirst = <T extends { changedMs: number; id: string }>(rows: T[]): T[] =>
   rows.sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -171,9 +188,11 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     const { server, domain, drive } = place;
     try {
       const listed = await files(place).list({ drive, path: NOTEBOOKS_FOLDER });
-      const writable = (await roots()).some(
-        (root) => root.domain === domain && root.drive === drive && root.writable,
-      );
+      // A file's own window may not ask for the roots; the drive says no itself, if it must.
+      const known = await roots().catch(orNull(logShelf));
+      const writable =
+        known === null ||
+        known.some((root) => root.domain === domain && root.drive === drive && root.writable);
       const found = (listed ?? [])
         .filter((one) => one.dir && one.name !== "assets")
         .map(({ id, name, path }) => ({ server, domain, drive, id, name, path, writable }));
@@ -327,7 +346,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   }
 
   /** A picture of a page as this device has it: waiting in the drafts, or in the cache. */
-  async function pageImage(page: PageEntry, src: string): Promise<Blob | null> {
+  async function pageImage(page: PictureOf, src: string): Promise<Blob | null> {
     const name = pictureFile(src);
     if (name === null) return null;
     try {
@@ -379,6 +398,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     folder: string,
     title: string,
     text: string,
+    pictures: readonly { src: string; blob: Blob }[] = [],
   ): Promise<PageEntry> {
     const { server, domain, drive } = place;
     const id = `new-${crypto.randomUUID()}`;
@@ -396,6 +416,9 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       birth: { drive, path },
       writer: WINDOW_ID,
     });
+    // With the page, before its session looks for what is to be sent.
+    for (const one of pictures)
+      await drafts.putPicture({ page: draftKey(server, domain, id), ...one });
     usedIn(place, folder);
     // The session makes the file; nobody waits for it, and whoever opens the page has the same one.
     const session = await open(place, id, title);
@@ -425,23 +448,33 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     place: ShelfPlace,
     notebook: Notebook | null,
     template?: PageTemplate,
+    called?: string,
   ): Promise<PageEntry> {
     try {
       const folder = notebook?.path ?? (await folderFor(place));
       const names = await namesIn(place, folder);
-      let n = 1;
-      while (names.has(foldName(`Untitled ${n}${PAGE_SUFFIX}`))) n += 1;
+      const title = called === undefined ? untitled(names) : numbered(named(called), names);
       const ruling =
         template ??
         (recall(`ruling.${placeKey(place)}|${folder}`) as PageTemplate | null) ??
         FIRST_TEMPLATE;
       if (template !== undefined) ruledAs(place, folder, template);
       const newText = options.newText ?? (await import("../format")).newPageText;
-      const title = `Untitled ${n}`;
       return await begin(place, folder, title, newText({ title, template: ruling }));
     } catch (error: unknown) {
       throw failure(error);
     }
+  }
+
+  /** The pictures `text` names, as this device has them of `page`. */
+  async function picturesOf(page: PictureOf, text: string): Promise<{ src: string; blob: Blob }[]> {
+    const named = new Set([...text.matchAll(/<img\b[^>]*?\bsrc="([^"]+)"/g)].map((one) => one[1]));
+    const found: { src: string; blob: Blob }[] = [];
+    for (const src of named) {
+      const blob = await pageImage(page, src);
+      if (blob !== null) found.push({ src, blob });
+    }
+    return found;
   }
 
   async function saveCopy(
@@ -450,23 +483,27 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     title: string,
   ): Promise<PageEntry | null> {
     try {
-      const held = (await drives()).some(
-        (one) => one.domain === place.domain && one.drive === place.drive,
-      );
-      if (!held) return null;
-      // Beside the page it is a copy of, where its pictures are.
-      const lies = (session as Partial<OpenedPage>).place ?? null;
-      const folder = lies === null ? await folderFor(place) : parentOf(lies.path);
-      const names = await namesIn(place, folder);
-      const wanted = named(title);
-      let name = wanted;
-      for (let n = 2; names.has(foldName(`${name}${PAGE_SUFFIX}`)); n += 1) name = `${wanted} ${n}`;
+      const held = (await drives()).filter((one) => one.domain === place.domain);
+      const to = held.find((one) => one.drive === place.drive) ?? held[0];
+      if (to === undefined) return null;
+      const opened = session as Partial<OpenedPage>;
+      const lies = opened.place ?? null;
+      const beside = lies !== null && lies.drive === to.drive;
+      const folder = beside ? parentOf(lies.path) : await folderFor(to);
+      const name = numbered(named(title), await namesIn(to, folder));
       // A page of its own: a file is known as the page's by its first band.
       const id = `c${crypto.randomUUID().replace(/-/g, "").slice(0, 9)}`;
       const text = session.model.text
         .replace(/(<section\b[^>]*?\bid=")[^"]+/, `$1${id}`)
         .replace(/<title>[^<]*<\/title>/, () => `<title>${escaped(name)}</title>`);
-      return await begin(place, folder, name, text);
+      const pictures =
+        lies === null || opened.entryId === undefined
+          ? []
+          : await picturesOf(
+              { ...place, drive: lies.drive, id: opened.entryId, path: lies.path },
+              text,
+            );
+      return await begin(to, folder, name, text, pictures);
     } catch (error: unknown) {
       throw failure(error);
     }

@@ -261,6 +261,39 @@ describe("the shelf's acts", () => {
     expect(drive.count("files.get")).toBe(asked);
   });
 
+  it("goes on from a full page under the name it is given, numbered where that is taken", async () => {
+    const shelf = shelfOf();
+    const work = await book(shelf, "Work");
+    expect((await shelf.createPage(PLACE, work, "ruled", "One · 2")).title).toBe("One · 2");
+    expect((await shelf.createPage(PLACE, work, "ruled", "One · 2")).title).toBe("One · 2 2");
+  });
+
+  it("copies to another drive of the domain where the page's own may not be written, with its pictures", async () => {
+    const roots = async () => [
+      { domain: "alpha", drive: "main", writable: false },
+      { domain: "alpha", drive: "other", writable: true },
+      { domain: "beta", drive: "main", writable: true },
+    ];
+    // The fake has one tree for all drives, so the copy goes to another notebook of it.
+    memory.set(`keeperbook.notebook.${TARGET.server}|alpha|other`, `${BOOKS}/Home`);
+    const shelf = shelfOf({ roots });
+    drive.folders.add(`${BOOKS}/Work/assets`);
+    drive.file("pic", `${BOOKS}/Work/assets/abc.webp`, "bytes");
+    const image = `<img id="${pid("pic")}" class="i" data-r="1" style="left:0px;top:0px;width:10px;height:10px" src="assets/abc.webp" alt="">`;
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x", image)]));
+    const [one] = await shelf.pages(PLACE, null);
+    const session = await shelf.open(one);
+    const copy = await shelf.saveCopy(session, PLACE, "One");
+    expect(copy).toMatchObject({ domain: "alpha", drive: "other" });
+    await pass(3_000);
+    const puts = drive.calls.filter(({ operation }) => operation === "files.put");
+    expect(puts.map(({ input }) => [input.drive, input.path])).toContainEqual([
+      "other",
+      `${BOOKS}/Home/assets/abc.webp`,
+    ]);
+    void session.close();
+  });
+
   it("saves a copy beside the page, as a page of its own, with what was not sent", async () => {
     const shelf = shelfOf();
     drive.knowsLive = false;

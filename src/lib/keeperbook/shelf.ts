@@ -62,16 +62,17 @@ export interface Shelf {
   createNotebook(place: ShelfPlace, name: string): Promise<Notebook>;
   /**
    * Makes "Untitled {n}" at once on this device. Without a notebook: the one used last, else
-   * "My notebook", made now.
+   * "My notebook", made now. With a `title` it is called that, with a number where the name is taken.
    */
   createPage(
     place: ShelfPlace,
     notebook: Notebook | null,
     template?: PageTemplate,
+    title?: string,
   ): Promise<PageEntry>;
   /**
-   * "Save a copy": a new page with the text of `session`, unsent changes too, in a notebook of the
-   * same drive that may be written, or `null` where there is none.
+   * "Save a copy": a new page with the text of `session`, unsent changes too, and its pictures. Beside
+   * the page where that may be written, else in another drive of its domain; `null` where there is none.
    */
   saveCopy(session: PageSession, place: ShelfPlace, title: string): Promise<PageEntry | null>;
   rename(item: PageEntry | Notebook, name: string): Promise<void>;

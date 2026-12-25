@@ -68,7 +68,7 @@ afterEach(() => {
 it("by its entry, as Files and the map have it", async () => {
   show(fileOf({ drive: { domain: "alpha", entryId: "p1" } }));
   expect(await screen.findByText(/Words on it/)).toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "One" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Rename page, One" })).toBeInTheDocument();
 });
 
 it("by its folder on this device, as a panel and a link have it", async () => {
@@ -80,7 +80,9 @@ it("by its folder on this device, as a panel and a link have it", async () => {
 it("an older version is shown and joins nothing", async () => {
   show(fileOf({ drive: { domain: "alpha", entryId: "p1", contentId: "sha256:old" } }));
   expect(await screen.findByText(/Words on it/)).toBeInTheDocument();
-  expect(screen.getByRole("status")).toHaveTextContent("Read only");
+  expect(screen.getByRole("button", { name: "Rename page, One" })).toBeDisabled();
+  // The viewer around it has the way out.
+  expect(screen.queryByRole("button", { name: "Shelf" })).toBeNull();
   expect(drive.count("files.live_join")).toBe(0);
 });
 

@@ -101,7 +101,8 @@ export interface KeeperbookPageProps {
   readonly notebookName: string | null;
   /** Whose pens and habits these are, on this device. */
   readonly account?: string;
-  onClose(): void;
+  /** Back to the shelf. Absent where the surface around the page has the way out. */
+  onClose?(): void;
   onNewPage(next: NextPage): void | Promise<void>;
   /** Renames the file too. Without it only the page's own title changes. Rejects with a `ShelfFailure`. */
   onRename?(title: string): Promise<void>;
@@ -580,7 +581,7 @@ function OpenPage(props: KeeperbookPageProps) {
 
   const close = useCallback(() => {
     commitText.current?.();
-    onClose();
+    onClose?.();
   }, [onClose]);
 
   const button = useCallback(
@@ -591,7 +592,11 @@ function OpenPage(props: KeeperbookPageProps) {
   const onKey = (event: KeyboardEvent): boolean => {
     if (event.isComposing || event.defaultPrevented) return false;
     if (event.key === "Escape") {
-      if (!back()) close();
+      if (!back()) {
+        // Not the page's to close: the surface around it takes the key.
+        if (onClose === undefined) return false;
+        close();
+      }
       return true;
     }
     if (isTyping(event.target)) return false;
@@ -745,7 +750,7 @@ function OpenPage(props: KeeperbookPageProps) {
             save={save}
             people={people}
             menu={menu}
-            onShelf={close}
+            onShelf={onClose === undefined ? undefined : close}
             onMenu={openMenu}
             onUndo={() => undo(true)}
             onRedo={() => undo(false)}
