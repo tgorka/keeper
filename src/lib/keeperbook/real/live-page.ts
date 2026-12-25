@@ -313,6 +313,8 @@ export class LivePage extends Someone {
 
 /** The page as the app opens it: `openPageSession`, with its journal on a disk that outlives the window. */
 export class SessionPage extends Someone {
+  /** Whether opening waits for the page to be live; a trial of a page that cannot be says no. */
+  mustBeLive = true;
   private readonly disk = new MemoryDisk();
   private readonly locks = new MemoryLocks();
   private window = { alive: true };
@@ -352,6 +354,7 @@ export class SessionPage extends Someone {
     late.catch(() => {});
     this.session = await Promise.race([opening, late]);
     this.model = this.session.model;
+    if (!this.mustBeLive) return;
     await until(`${this.core.actor} is live`, () => this.session?.state.live !== false, 20_000);
   }
 
@@ -384,6 +387,10 @@ export class SessionPage extends Someone {
     const { session } = this;
     this.session = null;
     return await session?.close();
+  }
+
+  get isLive(): boolean {
+    return this.session?.state.live === true;
   }
 
   drop(): void {

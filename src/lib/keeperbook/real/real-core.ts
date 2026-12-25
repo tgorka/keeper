@@ -7,11 +7,20 @@
  * ```sh
  * cargo build --manifest-path src-tauri/Cargo.toml -p keeper-files --features module --example page_core
  * KEEPER_HQ_LIVE_URL=http://127.0.0.1:<port> KEEPER_HQ_LIVE_OPERATOR_TOKEN=… KEEPER_HQ_LIVE_DATABASES=<domain> \
- *   bunx vitest run src/lib/keeperbook/real
+ *   bun run trial:keeperbook [scenes|outside|random|killed|outsider|limit|idle]
  * ```
  *
- * The domain is a throwaway one with a drive `main` and its people `ann`, `ben`, `cid` (who write) and `rea`
- * (who reads). `KEEPER_HQ_LIVE_CONTROL`, optional, is a URL whose `/down` and `/up` stop and start the server.
+ * The domain is a THROWAWAY one of a throwaway server, never one that somebody uses: the trial fills it with pages. It has a
+ * drive `main` with a folder `notes`, and the people `ann`, `ben`, `cid` (who write) and `rea` (who reads).
+ *
+ * - `KEEPER_PAGE_CORE`: another `page_core` than the one cargo builds here.
+ * - `KEEPERBOOK_THROUGH=live`: the live session alone, without the page's own session and its journal.
+ * - `KEEPERBOOK_SEEDS`, `KEEPERBOOK_ACTS`, `KEEPERBOOK_KILLS`: which random runs (`random.trial.ts`).
+ * - `KEEPERBOOK_TRACE=<directory>`: for a case that fails, all that page and core said, what was in the journals, and, where
+ *   something did not come in time, what every page, core and the server waited for.
+ * - `KEEPER_HQ_LIVE_CONTROL`: a URL whose `/down` and `/up` stop and start the server and whose `/waits` tells what it waits for.
+ * - `KEEPERBOOK_IDLE=1` (six minutes), `KEEPERBOOK_LIMIT=1` (takes every live place of the domain) and `KEEPERBOOK_RESTART=1` (stops
+ *   the server, so it needs the control): these run only when asked for, each by itself.
  */
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -41,6 +50,10 @@ export const missing: string | null = !KEEPER_HQ_LIVE_URL
     : !existsSync(BINARY)
       ? "page_core is not built"
       : null;
+
+/** The same for a trial that runs only when `name` is set. */
+export const missingWithout = (name: string): string | null =>
+  missing ?? (process.env[name] ? null : `${name} is not set`);
 
 const SERVER = KEEPER_HQ_LIVE_URL ?? "";
 export const DOMAIN = (KEEPER_HQ_LIVE_DATABASES ?? "").split(",")[0];

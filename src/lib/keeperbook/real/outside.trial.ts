@@ -4,7 +4,7 @@ import { together as bothOf } from "../acts";
 import { createPageModel, newElementId } from "../page-model";
 import type { PageOp } from "../types";
 import { strokeAt, THROUGH } from "./live-page";
-import { control, endAll, missing, RealCore, sleep, until } from "./real-core";
+import { control, endAll, missing, missingWithout, RealCore, sleep, until } from "./real-core";
 import { begin, emptyPage, holds, prove, saved, type Trial, together } from "./trial";
 
 const LONG = 150_000;
@@ -160,8 +160,8 @@ describe.skipIf(missing !== null)(
 );
 
 /** Stops the server for everybody: run by itself, with a server of its own (`-t restarted`). */
-const restarts = missing !== null || !process.env.KEEPERBOOK_RESTART;
-describe.skipIf(restarts)("the server is restarted", () => {
+const why = missingWithout("KEEPERBOOK_RESTART");
+describe.skipIf(why !== null)(`the server is restarted${why ? ` (${why})` : ""}`, () => {
   it(
     "in the middle of everybody's writing",
     async () => {

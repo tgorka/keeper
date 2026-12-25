@@ -319,7 +319,7 @@ describe.skipIf(missing !== null)(
   },
 );
 
-describe.skipIf(missing !== null)("how long an edit takes", () => {
+describe.skipIf(missing !== null)(`how long an edit takes${missing ? ` (${missing})` : ""}`, () => {
   it(
     "from one person's act to the other's page",
     async () => {
