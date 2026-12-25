@@ -26,8 +26,9 @@ const log = logFailure("keeperbook.map");
 
 /** How long what was told of a page holds: its row in a listing may lag behind. */
 const TOLD_MS = 10 * 60_000;
-/** The same of what did not go. */
+/** When what did not go is tried again: then ever more seldom, down to {@link SELDOM_MS}. */
 const FAILED_MS = 60_000;
+const SELDOM_MS = 60 * 60_000;
 /** The most pages one listing brings onto the map: every edit is one of those its domain may have in a day. */
 export const AT_ONCE = 12;
 /** How long the device is given to say whether a domain is linked. */
@@ -82,7 +83,10 @@ export function createPageMap(
   follow: FollowLink = followStatus,
 ): PageMap {
   /** By page, what was told last and until when that holds. */
-  const told = new Map<string, { readonly what: string; readonly until: number }>();
+  const told = new Map<
+    string,
+    { readonly what: string; readonly until: number; readonly failed: number }
+  >();
   /** Domains this device has no graph of. */
   const unmapped = new Set<string>();
   onDomainsMoved(() => unmapped.clear());
@@ -100,20 +104,24 @@ export function createPageMap(
     const what = JSON.stringify(edit);
     const known = told.get(key);
     if (known?.what === what && known.until > Date.now()) return;
-    const hold = (ms: number) => told.set(key, { what, until: Date.now() + ms });
+    const before = known?.what === what ? known.failed : 0;
     // Before it is asked: another listing may come meanwhile.
-    hold(TOLD_MS);
+    told.set(key, { what, until: Date.now() + TOLD_MS, failed: 0 });
+    const failed = () => {
+      const until = Date.now() + Math.min(FAILED_MS * 2 ** before, SELDOM_MS);
+      told.set(key, { what, until, failed: before + 1 });
+    };
     try {
       const answer = await client.call("graph.edit", { target: { server, domain }, edit });
       if (answer.ok) return;
       // Another device was first, or the graph says so already: the next listing shows which.
-      hold(FAILED_MS);
+      failed();
       log(new Error(answer.sentence));
     } catch (error: unknown) {
       const refusal = refusalOf(error);
       if (refusal.kind === "not_held") unmapped.add(domain);
       else {
-        hold(FAILED_MS);
+        failed();
         log(refusal);
       }
     }

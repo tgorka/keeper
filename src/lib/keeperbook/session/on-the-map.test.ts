@@ -25,7 +25,7 @@ let laptop: FakeDrive;
 let senders: Sender[] = [];
 let made = 0;
 
-function shelfOf(device: FakeDrive, follow: FollowLink = linked): Shelf {
+function shelfOf(device: FakeDrive, follow: FollowLink = linked, writable = true): Shelf {
   const { client } = device;
   const call = client.call.bind(client) as (id: string, input: unknown) => Promise<unknown>;
   const withDomains = {
@@ -47,7 +47,7 @@ function shelfOf(device: FakeDrive, follow: FollowLink = linked): Shelf {
       made += 1;
       return page([band(`m${made}`)], title);
     },
-    roots: async () => [{ domain: "alpha", drive: "main", writable: true }],
+    roots: async () => [{ domain: "alpha", drive: "main", writable }],
     memory: null,
     follow,
   });
@@ -217,6 +217,27 @@ describe("a page without a node", () => {
     expect(edits(laptop)).toEqual([]);
   });
 
+  it("is asked for ever more seldom where the server refuses, and never where nobody may write", async () => {
+    laptop.file("a", `${WORK}/Mine.page.html`, page([band("a")]));
+    laptop.onCall = (operation) => {
+      if (operation === "graph.edit") throw new Error("refused");
+    };
+    const shelf = shelfOf(laptop);
+    // An open shelf looks every half minute.
+    for (let i = 0; i < 120; i += 1) {
+      await look(shelf);
+      await pass(30_000);
+    }
+    const asked = edits(laptop).length;
+    expect(asked).toBeGreaterThan(3);
+    expect(asked).toBeLessThan(9);
+
+    const guest = laptop.twin();
+    guest.graph = true;
+    await look(shelfOf(guest, linked, false));
+    expect(edits(guest)).toEqual([]);
+  });
+
   it("is brought onto the map a few at a time", async () => {
     for (let i = 0; i < AT_ONCE + 3; i += 1) {
       laptop.file(`p${i}`, `${WORK}/Page ${i}.page.html`, page([band(`p${i}`)]));
@@ -264,4 +285,20 @@ it("never puts the words of a page, or its ink, into the graph", async () => {
     expect(Object.keys(edit).sort()).toEqual(["entry_id", "kind", "said"]);
     expect(edit.said).toEqual({ title: "Untitled 1" });
   }
+});
+
+it("reads a page for the river from this device alone (K3-REQ-04)", async () => {
+  laptop.file("a", `${WORK}/One.page.html`, page([band("a")], "One"));
+  const shelf = shelfOf(laptop);
+  const [one] = await look(shelf);
+  laptop.calls.length = 0;
+  expect(await shelf.pageHere?.(one)).toContain("<title>One</title>");
+  expect(laptop.calls).toEqual([]);
+  // No copy here: that is the answer, and nothing is fetched for it.
+  expect(await shelf.pageHere?.({ ...one, id: "elsewhere" })).toBeNull();
+  expect(laptop.calls).toEqual([]);
+  // One that waits for its drive is here as it was written.
+  laptop.offline = true;
+  const waiting = await shelf.createPage(PLACE, await work(shelf));
+  expect(await shelf.pageHere?.(waiting)).toContain("<title>Untitled 1</title>");
 });

@@ -355,7 +355,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         .flatMap((one) => one ?? [])
         .filter((one) => !one.dir && isPageName(one.name));
       // The computer that meets a page without a node adds it: a tablet has no map to put it on.
-      void map.met(place, files);
+      if (books.some((one) => one.writable)) void map.met(place, files);
       const found = files.map(entry);
       const [paths, ids] = [found.map((one) => one.path), found.map((one) => one.id)];
       for (const { unborn, gone, place: lies, entryId, title, changedMs } of unsent) {
