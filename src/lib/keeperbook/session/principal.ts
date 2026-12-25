@@ -73,3 +73,26 @@ export function onPrincipal(changed: (principal: string | null) => void): () => 
     window.removeEventListener("storage", heard);
   };
 }
+
+/** Whose an act is: taken once where it begins, and asked again before every step that writes, sends or cleans up. */
+export interface Owner {
+  /** `null` for nobody. */
+  readonly principal: string | null;
+  /** Whether they are at work still, without having left meanwhile: another sign-in finishes nothing of an earlier one. */
+  still(): boolean;
+}
+
+let changes = 0;
+let counting = false;
+
+/** Who is at work now. `whose` tells the account, unless it is the app's own. */
+export function ownerNow(whose: () => string | null = principalNow): Owner {
+  if (!counting) {
+    counting = true;
+    onPrincipal(() => {
+      changes += 1;
+    });
+  }
+  const [principal, since] = [whose(), changes];
+  return { principal, still: () => changes === since && whose() === principal };
+}

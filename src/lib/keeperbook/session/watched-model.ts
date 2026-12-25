@@ -59,3 +59,23 @@ export function watchedModel(
     subscribe: (listener) => inner.subscribe(listener),
   };
 }
+
+/** The same page for somebody who may only read: nothing they do reaches it. */
+export function readingModel(inner: PageModel): PageModel {
+  const nothing = () => [];
+  return {
+    get doc() {
+      return inner.doc;
+    },
+    get text() {
+      return inner.text;
+    },
+    canUndo: false,
+    canRedo: false,
+    apply: nothing,
+    undo: nothing,
+    redo: nothing,
+    acceptRemote: nothing,
+    subscribe: (listener) => inner.subscribe(listener),
+  };
+}
