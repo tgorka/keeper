@@ -13,6 +13,7 @@ pub mod config;
 pub mod connections;
 pub mod credential;
 pub mod home;
+pub mod home_edit;
 pub mod keys;
 pub mod models;
 pub mod publish;

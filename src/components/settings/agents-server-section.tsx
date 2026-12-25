@@ -38,6 +38,7 @@ import {
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
 import { purgeDrafts } from "@/lib/kept-drafts";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const AGENTS_SERVER_TITLE = "Agents server";
@@ -78,6 +79,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
   const [draft, setDraft] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const serverLocked = useSettingLocked("agents.server_url");
   const [alert, setAlert] = useState<string | null>(null);
   const [pairCode, setPairCode] = useState<HqPairCodeVm | null>(null);
   const [notices, setNotices] = useState<HqEnrolmentVm[]>([]);
@@ -185,7 +187,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
             inputMode="url"
             value={draft}
             placeholder={PLACEHOLDER}
-            disabled={busy}
+            disabled={busy || serverLocked}
             onChange={(event) => setDraft(event.target.value)}
             className="min-w-0"
           />
@@ -193,7 +195,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
             type="submit"
             variant="outline"
             size="sm"
-            disabled={busy || draft.trim() === (status.server ?? "")}
+            disabled={busy || serverLocked || draft.trim() === (status.server ?? "")}
           >
             {AGENTS_SERVER_SAVE}
           </Button>

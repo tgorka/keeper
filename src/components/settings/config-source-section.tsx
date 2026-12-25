@@ -25,8 +25,11 @@
 import { useEffect } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { logFailure } from "@/lib/failure";
+import { listenConfigLayersChanged } from "@/lib/ipc/config-layers-events";
 import {
   CONFIG_LAYERS_UNREADABLE,
+  isDriveTier,
   refreshConfigLayers,
   useConfigLayersStore,
   useSettingOverride,
@@ -43,6 +46,9 @@ export const CONFIG_SOURCE_TITLE = "Where your settings come from";
  * explains it rides on the badge itself, for the reader who stops on it.
  */
 export const FILE_CONTROLLED_LABEL = "Set by a file";
+
+/** The badge a control decided by the person's own drive `settings/keeper.toml` wears. */
+export const DRIVE_CONTROLLED_LABEL = "Set by settings/keeper.toml";
 
 /**
  * Introduces the list. The summary sentence above it carries the counts.
@@ -90,9 +96,10 @@ export function FileControlled({ settingKey }: { settingKey: string }) {
     return null;
   }
   const detail = fileControlledDetail(settingKey, override.source, override.path);
+  const label = isDriveTier(override.tier) ? DRIVE_CONTROLLED_LABEL : FILE_CONTROLLED_LABEL;
   return (
     <Badge variant="outline" role="note" aria-label={detail} title={detail}>
-      {FILE_CONTROLLED_LABEL}
+      {label}
     </Badge>
   );
 }
@@ -120,6 +127,28 @@ export function ConfigSourceSection({ open }: { open: boolean }) {
       return;
     }
     void refreshConfigLayers();
+    if (typeof listenConfigLayersChanged !== "function") {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenConfigLayersChanged(() => {
+      if (active) {
+        void refreshConfigLayers();
+      }
+    })
+      .then((stop) => {
+        if (active) {
+          unlisten = stop;
+        } else {
+          stop();
+        }
+      })
+      .catch(logFailure("settings.configLayers"));
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, [open]);
 
   // Before the first read resolves there is nothing true to say. A "no settings

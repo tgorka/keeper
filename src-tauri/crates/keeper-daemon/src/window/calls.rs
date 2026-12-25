@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use keeper_core::org_account::layout::DeviceClass;
 use keeper_daemon_api::window::{WindowCall, WindowCalled, WindowError};
 use keeper_files::organise::OrganiseError;
 use keeper_files::readonly::{Writes, DEFAULT_READ_ONLY_PAGE_LIMIT};
@@ -41,6 +42,7 @@ use keeper_hq_client::{Hq, HqError};
 use keeper_ports::server::ServerUrl;
 use keeper_runtime_api::{ErrorCode, OpError};
 use keeper_settings::connections::ConnectionChange;
+use keeper_settings::home::HomeChoice;
 use keeper_settings::left_out::SearchLeftOutChange;
 use keeper_settings::old_versions::OldVersionsKeepVm;
 use serde::de::DeserializeOwned;
@@ -144,6 +146,7 @@ pub const COMMANDS: &[&str] = &[
     "files_cached_file",
     "settings_publish",
     "settings_publication",
+    "home_choose",
     "search_left_out",
     "search_leave_out",
     "search_rules",
@@ -474,6 +477,7 @@ args!(SettingsFile {
     file: DriveFile,
     text: String,
 });
+args!(HomeChooseArgs { choice: HomeChoice });
 args!(LeftOut {
     domain: Option<String>,
     node: Option<String>,
@@ -1445,6 +1449,18 @@ async fn drive_reads(
             let SettingsFile { domain, file, text } = read_args(args)?;
             blocking(host, move |hq| {
                 Ok(hq.settings_publication(&domain, &file, &text))
+            })
+            .await
+        }
+        // A person's channel or feature choice from Home (story home-2.1).
+        "home_choose" => {
+            let HomeChooseArgs { choice } = read_args(args)?;
+            blocking(host, move |hq| {
+                Ok(hq.home_choose(DeviceClass::Desktop, &choice, |domain| {
+                    ports::open_files(&hq, domain)
+                        .ok()
+                        .or_else(|| ports::open_files_here(&hq, domain).ok())
+                }))
             })
             .await
         }

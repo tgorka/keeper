@@ -3,7 +3,8 @@
  * river's windowed list, and the acts of a row or of the stone.
  *
  * A click selects a row; Enter, a double click and its arrow open it. A row's acts come over its words
- * under the pointer, so a press there is the row's until the pointer went to an act ({@link useAim}).
+ * under the pointer, so a press there is the row's until the pointer went to an act ({@link useAim});
+ * those that stay in sight ({@link PlaceRow.actsStay}) are pressed as any button.
  * An act is pressed once until it is settled, and what it refused is one sentence for the stone to say.
  */
 import { ArrowRight, LoaderCircle } from "lucide-react";
@@ -445,8 +446,10 @@ interface RowProps extends Pick<PlaceRowsProps, "acts" | "driveOf" | "onSelect" 
 function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onTarget }: RowProps) {
   const end = useId();
   const name = useId();
+  const whose = useId();
   const { target } = row;
   const drive = row.drive == null ? undefined : driveOf(row.drive);
+  const named = row.namesDrive ? row.drive?.domain : undefined;
   const age = shortAge(row.atMs, now);
   const select = () => onSelect(row.id);
   // The row a person leaves through is the one they come back to: it is chosen before it opens.
@@ -483,7 +486,9 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         data-place-row={row.id}
         className="journey-face-pick place-row-pick"
         aria-current={selected ? "true" : undefined}
-        aria-describedby={drive !== undefined || age !== null ? end : undefined}
+        aria-describedby={
+          (drive !== undefined && named === undefined) || age !== null ? end : undefined
+        }
         onKeyDown={(event) => {
           if (event.key !== "Enter" || event.ctrlKey || event.metaKey || event.altKey) return;
           event.preventDefault();
@@ -501,6 +506,15 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
             <span id={name} className="journey-face-name" title={row.title}>
               {row.title}
             </span>
+            {named !== undefined && (
+              <span className="place-row-drive">
+                <span id={whose} className="sr-only">
+                  , in {named}
+                </span>
+                {drive !== undefined && <DriveMark drive={drive} />}
+                <span aria-hidden>{named}</span>
+              </span>
+            )}
             {row.fresh && (
               <span className="place-row-new">
                 <span className="sr-only">, new</span>
@@ -519,15 +533,15 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         </span>
       </button>
       {row.acts !== undefined && row.acts.length > 0 && (
-        <span className="place-row-acts">
-          <span className="place-row-acts-over" {...aim.acts}>
+        <span className="place-row-acts" data-stay={row.actsStay ? "" : undefined}>
+          <span className="place-row-acts-over" {...(row.actsStay ? {} : aim.acts)}>
             {row.acts.map((act) => (
               <ActButton
                 key={act.id}
                 act={act}
                 id={`${row.id}/${act.id}`}
                 acts={acts}
-                of={name}
+                of={cn(name, named !== undefined && whose)}
                 className={act.icon && "place-stone-act-iconed"}
                 onTarget={onTarget}
                 onBeforeTarget={select}
@@ -537,7 +551,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         </span>
       )}
       <span className="place-row-end" id={end}>
-        {drive !== undefined && (
+        {drive !== undefined && named === undefined && (
           <>
             <span className="sr-only">
               in {drive.domain}
@@ -561,7 +575,7 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
           type="button"
           className="journey-face-detach"
           // Two conversations can be called the same: what they say tells them apart.
-          aria-label={`Open ${row.title}${row.detail ? `, ${row.detail}` : ""}`}
+          aria-label={`Open ${row.title}${named === undefined ? "" : `, in ${named}`}${row.detail ? `, ${row.detail}` : ""}`}
           title={`Open ${row.title}`}
           onClick={own(open)}
           onDoubleClick={own()}

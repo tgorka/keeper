@@ -7,6 +7,9 @@ import { createStore } from "zustand/vanilla";
 import type { PlaceReading, PlaceRow } from "@/components/graph-journey/places/contract";
 import { laterCode } from "./later";
 
+/** How long the stone says what a press did, whatever changes meanwhile: an upload alone says something new every few seconds. */
+export const SAID_MS = 20_000;
+
 /** What the connections of some drives add to the stone. */
 export interface Followed {
   rows: PlaceRow[];

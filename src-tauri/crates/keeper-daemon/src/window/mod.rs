@@ -65,6 +65,9 @@ pub struct WindowHost {
     /// Bumped when a held drive's folder or roles change through the
     /// window: the `files_held` stream reads the list again.
     pub(crate) held_moved: tokio::sync::watch::Sender<u64>,
+    /// The latest resolved `settings/keeper.toml` layer from `keeperd`'s `Hq`,
+    /// streamed to the window over `drive_settings`.
+    pub(crate) drive_settings: tokio::sync::watch::Sender<Option<keeper_core::config::DriveLayers>>,
 }
 
 /// The window's uploads in keeperd (the security review): each runs on a
@@ -208,7 +211,21 @@ impl WindowHost {
             file_set,
             uploads: Uploads::default(),
             held_moved: tokio::sync::watch::channel(0).0,
+            drive_settings: tokio::sync::watch::channel(keeper_core::config::drive_layers()).0,
         }
+    }
+
+    /// Publish the latest resolved `settings/keeper.toml` layer to any
+    /// attached window subscribed to `drive_settings`.
+    pub(crate) fn set_drive_settings(&self, layers: Option<keeper_core::config::DriveLayers>) {
+        self.drive_settings.send_replace(layers);
+    }
+
+    /// Subscribe to `keeperd`'s resolved `settings/keeper.toml` layer.
+    pub(crate) fn drive_settings(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<keeper_core::config::DriveLayers>> {
+        self.drive_settings.subscribe()
     }
 
     /// A held drive's folder or roles changed: the `files_held` stream

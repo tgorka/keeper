@@ -21,7 +21,7 @@ import { logFailure } from "@/lib/failure";
 import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
-import { type FollowedOf, followedStore, LateConnections, readingWith } from "./followed";
+import { type FollowedOf, followedStore, LateConnections, readingWith, SAID_MS } from "./followed";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
@@ -67,9 +67,6 @@ function runsIn(runs: readonly SyncRun[], domains: readonly string[] | null) {
     said: said.join(" ") || null,
   };
 }
-
-/** Whatever changes meanwhile: an upload alone says something new every few seconds. */
-export const SAID_MS = 20_000;
 
 type Domains = readonly { domain: string }[];
 

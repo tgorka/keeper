@@ -75,6 +75,9 @@ use keeper_settings_api::keys;
 #[cfg(test)]
 mod key_coverage;
 
+mod drive;
+pub use drive::{parse_drive_settings, DriveLayers, DriveParseResult};
+
 /// The directory holding a layer file, under `~` or under a sync folder root.
 ///
 /// The same `.keeper/` that holds the notes vault's `index.json` and `trash/`.
@@ -97,6 +100,14 @@ pub const FILE_STEM: &str = "keeper";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum LayerTier {
+    /// `<drive>/settings/keeper.toml` — this person's own personal drive, every
+    /// device. Over what is chosen in Settings; under every file on the device
+    /// itself. Live, not frozen: see [`install_drive_layers`].
+    DriveShared,
+    /// `<drive>/settings/keeper.toml` `[device.<id or name>]` — this person's
+    /// own personal drive, this device. Machine-scoped, so it may set
+    /// machine-local keys and wins over the file's shared table.
+    DriveDevice,
     /// `~/.keeper/keeper.toml` — this user, every machine, every folder.
     UserGlobal,
     /// `~/.keeper/keeper.<host>.toml` — this user, this machine.
@@ -133,7 +144,9 @@ pub enum LayerTier {
 
 impl LayerTier {
     /// Every tier, in precedence order (later wins).
-    pub const ORDER: [LayerTier; 8] = [
+    pub const ORDER: [LayerTier; 10] = [
+        LayerTier::DriveShared,
+        LayerTier::DriveDevice,
         LayerTier::UserGlobal,
         LayerTier::UserGlobalMachine,
         LayerTier::AccountShared,
@@ -153,7 +166,8 @@ impl LayerTier {
     pub fn machine_scoped(self) -> bool {
         matches!(
             self,
-            LayerTier::UserGlobalMachine
+            LayerTier::DriveDevice
+                | LayerTier::UserGlobalMachine
                 | LayerTier::AccountDevice
                 | LayerTier::MainMachine
                 | LayerTier::FolderMachine
@@ -199,6 +213,8 @@ impl LayerTier {
     /// A stable human name for logs and the settings pane.
     pub fn label(self) -> &'static str {
         match self {
+            LayerTier::DriveShared => "your drive's settings/keeper.toml (every device)",
+            LayerTier::DriveDevice => "your drive's settings/keeper.toml (this device)",
             LayerTier::UserGlobal => "user",
             LayerTier::UserGlobalMachine => "user, this machine",
             LayerTier::AccountShared => "your account's settings (every device)",
@@ -276,6 +292,9 @@ pub enum LayerFaultKind {
     /// Raised after install by the shell's phase two — e.g. `mainSyncFolder`
     /// names a real directory that is no sync profile.
     MainFolderNotAProfile,
+    /// This device holds more than one personal domain, so `settings/keeper.toml`
+    /// is read from none of them (E04-REQ-20).
+    MultiplePersonalDomains,
 }
 
 /// One thing wrong with one layer, named loudly enough to fix.
@@ -906,15 +925,41 @@ pub fn install_launch_layers(home: Option<&Path>, host: &str) -> bool {
 /// Consulted by [`crate::registry::get_setting`] **before** it opens a database
 /// connection.
 pub fn setting_override(key: &str) -> Option<SettingOverride> {
-    let frozen = frozen_override(key);
+    let mut best = frozen_override(key);
     with_account_layers(|account| {
-        let Some(account) = account.and_then(|layers| layers.overrides.get(key)) else {
-            return frozen;
-        };
-        match frozen {
-            Some(frozen) if frozen.source.tier > account.source.tier => Some(frozen),
-            _ => Some(account.clone()),
+        if let Some(candidate) = account.and_then(|layers| layers.overrides.get(key)) {
+            if best
+                .as_ref()
+                .is_none_or(|existing| candidate.source.tier >= existing.source.tier)
+            {
+                best = Some(candidate.clone());
+            }
         }
+    });
+    with_drive_layers(|drive| {
+        if let Some(candidate) = drive.and_then(|layers| layers.overrides.get(key)) {
+            if best
+                .as_ref()
+                .is_none_or(|existing| candidate.source.tier >= existing.source.tier)
+            {
+                best = Some(candidate.clone());
+            }
+        }
+    });
+    if best.is_some() {
+        return best;
+    }
+    with_stored_settings(|stored| {
+        stored.get(key).map(|value| SettingOverride {
+            value: value.clone(),
+            source: LayerSource {
+                tier: LayerTier::DriveShared,
+                path: PathBuf::new(),
+                folder: None,
+                account: None,
+                repo_host: None,
+            },
+        })
     })
 }
 
@@ -939,21 +984,32 @@ pub fn overrides() -> Vec<(String, LayerSource)> {
             .collect()
     })
     .unwrap_or_default();
+    let mut merged: BTreeMap<String, LayerSource> = frozen.into_iter().collect();
     with_account_layers(|account| {
-        let Some(account) = account else {
-            return frozen;
-        };
-        let mut merged: BTreeMap<String, LayerSource> = frozen.into_iter().collect();
-        for (key, over) in &account.overrides {
-            match merged.get(key) {
-                Some(existing) if existing.tier > over.source.tier => {}
-                _ => {
-                    merged.insert(key.clone(), over.source.clone());
+        if let Some(account) = account {
+            for (key, over) in &account.overrides {
+                match merged.get(key) {
+                    Some(existing) if existing.tier > over.source.tier => {}
+                    _ => {
+                        merged.insert(key.clone(), over.source.clone());
+                    }
                 }
             }
         }
-        merged.into_iter().collect()
-    })
+    });
+    with_drive_layers(|drive| {
+        if let Some(drive) = drive {
+            for (key, over) in &drive.overrides {
+                match merged.get(key) {
+                    Some(existing) if existing.tier > over.source.tier => {}
+                    _ => {
+                        merged.insert(key.clone(), over.source.clone());
+                    }
+                }
+            }
+        }
+    });
+    merged.into_iter().collect()
 }
 
 /// The designated main sync folder, for the shell's phase two.
@@ -963,12 +1019,18 @@ pub fn main_folder() -> Option<PathBuf> {
 
 /// Everything wrong with the layer files: phase one's faults, then the
 /// account's (the descriptor and identity faults the shell set, then the
-/// account files' own), then any the shell added afterwards.
+/// account files' own), then the personal drive's `settings/keeper.toml`
+/// faults, then any the shell added afterwards.
 pub fn faults() -> Vec<LayerFault> {
     let mut all = with_installed(|layers| layers.faults.clone()).unwrap_or_default();
     with_account_slot(|slot| {
         all.extend(read_lock(&slot.faults).iter().cloned());
         if let Some(layers) = read_lock(&slot.layers).as_ref() {
+            all.extend(layers.faults.iter().cloned());
+        }
+    });
+    with_drive_layers(|drive| {
+        if let Some(layers) = drive {
             all.extend(layers.faults.iter().cloned());
         }
     });
@@ -1220,6 +1282,156 @@ fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     // A writer only ever replaces the whole value, so a poisoned lock holds
     // either the old account or the new one — never half of either.
     lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// The personal drive's `settings/keeper.toml` slot (story home 4.4)
+// ---------------------------------------------------------------------------
+
+struct DriveSlot {
+    installed: AtomicBool,
+    layers: RwLock<Option<DriveLayers>>,
+}
+
+impl DriveSlot {
+    const fn new() -> Self {
+        Self {
+            installed: AtomicBool::new(false),
+            layers: RwLock::new(None),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static DRIVE: DriveSlot = DriveSlot::new();
+
+#[cfg(not(test))]
+fn with_drive_slot<T>(read: impl FnOnce(&DriveSlot) -> T) -> T {
+    read(&DRIVE)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRIVE: DriveSlot = const { DriveSlot::new() };
+}
+
+#[cfg(test)]
+fn with_drive_slot<T>(read: impl FnOnce(&DriveSlot) -> T) -> T {
+    DRIVE.with(read)
+}
+
+fn with_drive_layers<T>(read: impl FnOnce(Option<&DriveLayers>) -> T) -> T {
+    with_drive_slot(|slot| {
+        if !slot.installed.load(Ordering::Acquire) {
+            return read(None);
+        }
+        read(read_lock(&slot.layers).as_ref())
+    })
+}
+
+/// Swap the personal drive's `settings/keeper.toml` layer in, live. `None`
+/// clears it (file deleted, signed out, or account changed). Separate from
+/// [`install_account_layers`] so the git account path never overwrites or
+/// clears it. Fires the layers observer just as [`install_account_layers`]
+/// does.
+pub fn install_drive_layers(layers: Option<DriveLayers>) {
+    match &layers {
+        Some(layers) => {
+            for fault in &layers.faults {
+                tracing::warn!(%fault, "config: drive settings fault");
+            }
+            tracing::info!(
+                overrides = layers.overrides.len(),
+                faults = layers.faults.len(),
+                "config: drive settings installed"
+            );
+        }
+        None => tracing::info!("config: drive settings cleared"),
+    }
+    let after = observe_layers();
+    with_drive_slot(|slot| {
+        let installed = layers.is_some();
+        let previous = {
+            let mut guard = slot
+                .layers
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *guard, layers)
+        };
+        slot.installed.store(installed, Ordering::Release);
+        drop(previous);
+    });
+    after();
+}
+
+/// Current snapshot of the personal drive's `settings/keeper.toml` layer.
+#[must_use]
+pub fn drive_layers() -> Option<DriveLayers> {
+    with_drive_layers(|layers| layers.cloned())
+}
+
+// ---------------------------------------------------------------------------
+// Daemon stored settings fallback (`wire/state.db`, below every file layer)
+// ---------------------------------------------------------------------------
+
+struct StoredSlot {
+    installed: AtomicBool,
+    values: RwLock<BTreeMap<String, String>>,
+}
+
+impl StoredSlot {
+    const fn new() -> Self {
+        Self {
+            installed: AtomicBool::new(false),
+            values: RwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[cfg(not(test))]
+static STORED: StoredSlot = StoredSlot::new();
+
+#[cfg(not(test))]
+fn with_stored_slot<T>(read: impl FnOnce(&StoredSlot) -> T) -> T {
+    read(&STORED)
+}
+
+#[cfg(test)]
+thread_local! {
+    static STORED: StoredSlot = const { StoredSlot::new() };
+}
+
+#[cfg(test)]
+fn with_stored_slot<T>(read: impl FnOnce(&StoredSlot) -> T) -> T {
+    STORED.with(read)
+}
+
+fn with_stored_settings<T>(read: impl FnOnce(&BTreeMap<String, String>) -> T) -> T {
+    with_stored_slot(|slot| {
+        if !slot.installed.load(Ordering::Acquire) {
+            return read(&BTreeMap::new());
+        }
+        read(&read_lock(&slot.values))
+    })
+}
+
+/// Install chosen settings held outside `keeper.db` (`keeperd`'s
+/// `wire/state.db` `AGENT_KEYS`). Consulted by [`setting_override`] only when
+/// NO file layer (local, account, or drive) sets the key, and never listed in
+/// [`overrides`].
+pub fn install_stored_settings(values: BTreeMap<String, String>) {
+    with_stored_slot(|slot| {
+        let has_any = !values.is_empty();
+        let previous = {
+            let mut guard = slot
+                .values
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *guard, values)
+        };
+        slot.installed.store(has_any, Ordering::Release);
+        drop(previous);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2420,7 +2632,7 @@ mod tests {
             LayerTier::MainShared,
             LayerTier::MainMachine,
         ];
-        assert_eq!(&LayerTier::ORDER[..6], &tiers);
+        assert_eq!(&LayerTier::ORDER[2..8], &tiers);
         for pair in tiers.windows(2) {
             let (earlier, later) = (pair[0], pair[1]);
             let fixture = AccountFixture::new();

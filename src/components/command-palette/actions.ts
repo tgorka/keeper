@@ -28,7 +28,6 @@
  * stores; it reads the tier at dispatch and opens the right one.
  */
 
-import { transcribeAFile } from "@/components/transcription/transcribe-a-file";
 import { toggleVoiceListening } from "@/components/voice/listening-toggle";
 import { createNote, openJournalToday, showCapture } from "@/hooks/use-notes-actions";
 import { isPhoneTier } from "@/hooks/use-shell-layout";
@@ -65,6 +64,7 @@ import type { RoomSelection } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
 import { timelineStore } from "@/lib/stores/timeline";
+import { openTranscribeAFile } from "@/lib/stores/transcription";
 
 /** The open-chat context an open-chat action operates on. */
 export type PaletteActionContext = RoomSelection;
@@ -124,7 +124,7 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // Transcribe a File…: registry-gated in Rust on the transcription
   // capability, so it only reaches dispatch on a Mac that can transcribe. The
   // same picker Settings › Transcription opens; the job reports in a toast.
-  "transcription-transcribe-file": () => transcribeAFile(),
+  "transcription-transcribe-file": () => openTranscribeAFile(),
 
   // --- Notes verbs (Epic 37, FR-117, UX-DR42) --- registry-gated on the
   // `notes` capability in Rust, so these ids only reach dispatch where a vault

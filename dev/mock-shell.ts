@@ -113,6 +113,9 @@ import type {
   GitRetirementNoticeVm,
   HeldRestoreVm,
   HeldSendVm,
+  HomeChoice,
+  HomeChoiceOutcomeVm,
+  HomeChoicesVm,
   HomeVm,
   HotkeyVm,
   HqPairCodeVm,
@@ -11365,41 +11368,114 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
 };
 
 /**
- * This device's home (makidrive home, AD-7), over the drives `files_readonly_roots` holds, so a
- * link opens in Files. `?home=none` has no organisation; `?home=hidden` hides Chats and Recordings;
- * `?home=fault` has a document keeper ignored and a link whose file is gone. The default is an
- * organisation with everything shown. A viewing aid: Rust resolves the layers.
+ * This device's home (makidrive home, AD-7, story home-2.1), over the drives
+ * `files_readonly_roots` holds, so a link opens in Files.
+ *
+ * Scenarios:
+ * - default / `?home=allowed`: editable channel & features, one locked feature (`messages`), live interactive updates
+ * - `?home=locked`: channel restricted to `latest` only, several features locked by the organisation
+ * - `?home=no-delegation`: neither channel nor features delegated, reasons shown before trying
+ * - `?home=waiting`: offline waiting status shown; changes stay waiting
+ * - `?home=refused`: server refusal shown; changes are refused
+ * - `?home=file-mismatch`: changing a feature points at an unpublished file in `settings/`
+ * - `?home=none`: no organisation (Home hidden)
+ * - `?home=hidden`: Chats and Recordings hidden
+ * - `?home=fault`: document fault and broken card link
  */
 const homeParam = new URLSearchParams(window.location.search).get("home");
-function mockHome(): HomeVm {
+const homeWatchers = new Map<string, MockChannel<HomeVm>>();
+let mockHomeState: HomeVm | null = null;
+
+function buildMockHome(): HomeVm {
   const organisation = homeParam === "none" ? null : "Makispace";
   const byOrganisation = { kind: "organisation", domain: "makidrive" } as const;
   const byDefault = { kind: "default", domain: null } as const;
+  const byYou = { kind: "you", domain: "tgdrive" } as const;
+  const byDevice = { kind: "device", domain: "tgdrive" } as const;
+  const lockedMode = homeParam === "locked";
+  const noDelegation = homeParam === "no-delegation";
+  const waitingMode = homeParam === "waiting";
+  const refusedMode = homeParam === "refused";
   const hidden: Record<string, string[]> =
     homeParam === "hidden"
       ? { chats: ["inbox", "archive"], recordings: ["recording", "recordings"] }
       : {};
+  const lockedIds = new Set(
+    lockedMode ? ["messages", "admin", "recordings", "bridges"] : ["messages"],
+  );
   const feature = (id: string, title: string): HomeVm["features"][number] => {
+    const locked = organisation !== null && lockedIds.has(id);
+    if (organisation !== null && id === "bridges" && !locked && homeParam === "allowed") {
+      return { id, title, stage: "off", shown: false, locked: false, from: byYou };
+    }
+    if (organisation !== null && id === "notes" && !locked && homeParam === "allowed") {
+      return { id, title, stage: "nightly", shown: false, locked: false, from: byDevice };
+    }
     const off = id === "admin" || id === "messages" || id in hidden;
     return {
       id,
       title,
       stage: off ? "off" : "latest",
       shown: !off,
-      locked: false,
-      from: id in hidden ? byOrganisation : byDefault,
+      locked,
+      from: locked || id in hidden ? byOrganisation : byDefault,
     };
   };
+  const statusOf = (what: "channel" | "features") => {
+    if (waitingMode && what === "features") {
+      return {
+        state: "waiting" as const,
+        sentence: "Waiting. It is published when this device is online.",
+      };
+    }
+    if (refusedMode && what === "features") {
+      return {
+        state: "refused" as const,
+        sentence: "Not published. The server did not accept this change.",
+      };
+    }
+    return null;
+  };
+  const choices: HomeChoicesVm =
+    organisation === null
+      ? {
+          channels: { allowed: false, reason: null, status: null },
+          features: { allowed: false, reason: null, status: null },
+          channelAll: null,
+          channelDevice: null,
+          featureOwn: [],
+        }
+      : {
+          channels: {
+            allowed: !noDelegation,
+            reason: noDelegation
+              ? "You may not change your channel. The operator of your keeper server can allow it."
+              : null,
+            status: statusOf("channel"),
+          },
+          features: {
+            allowed: !noDelegation,
+            reason: noDelegation
+              ? "You may not change your features. The operator of your keeper server can allow it."
+              : null,
+            status: statusOf("features"),
+          },
+          channelAll: null,
+          channelDevice: homeParam === "hidden" ? "nightly" : null,
+          featureOwn:
+            homeParam === "allowed"
+              ? [
+                  { id: "bridges", all: "off", device: null },
+                  { id: "notes", all: null, device: "nightly" },
+                ]
+              : [],
+        };
   return {
     organisation,
     channel: homeParam === "hidden" ? "nightly" : "latest",
     channelFrom:
-      organisation === null
-        ? byDefault
-        : homeParam === "hidden"
-          ? { kind: "device", domain: "tgdrive" }
-          : byOrganisation,
-    channelsAllowed: ["latest", "nightly"],
+      organisation === null ? byDefault : homeParam === "hidden" ? byDevice : byOrganisation,
+    channelsAllowed: lockedMode ? ["latest"] : ["latest", "nightly"],
     features: [
       feature("chats", "Chats"),
       feature("agents", "Agents"),
@@ -11459,14 +11535,130 @@ function mockHome(): HomeVm {
             },
           ]
         : [],
+    choices,
   };
 }
+
+function currentMockHome(): HomeVm {
+  mockHomeState ??= buildMockHome();
+  return mockHomeState;
+}
+
+function broadcastMockHome(next: HomeVm): void {
+  mockHomeState = next;
+  for (const ch of homeWatchers.values()) {
+    ch.onmessage?.(next);
+  }
+}
+
+function applyMockHomeChoice(choice: HomeChoice): HomeChoiceOutcomeVm {
+  const vm = currentMockHome();
+  const ownDomain = vm.drives.find((d) => d.kind === "personal")?.domain ?? "alpha";
+  const orgDomain = vm.drives.find((d) => d.kind === "general")?.domain ?? "beta";
+  if (homeParam === "refused") {
+    return {
+      accepted: false,
+      sentence: "Not published. The server did not accept this change.",
+      file: null,
+    };
+  }
+  if (homeParam === "file-mismatch") {
+    const suffix = choice.kind === "channel" ? "channels" : "features";
+    const path = `settings/${ownDomain}-${suffix}.toml`;
+    return {
+      accepted: false,
+      sentence: `Not changed. ${path} has changes that are not published yet. Open it and save to publish them first.`,
+      file: { domain: ownDomain, path },
+    };
+  }
+  const waiting = homeParam === "waiting";
+  const nextStatus = waiting
+    ? {
+        state: "waiting" as const,
+        sentence: "Waiting. It is published when this device is online.",
+      }
+    : null;
+  if (choice.kind === "channel") {
+    const channelAll = choice.scope === "all" ? choice.channel : vm.choices.channelAll;
+    const channelDevice = choice.scope === "device" ? choice.channel : vm.choices.channelDevice;
+    const effective = channelDevice ?? channelAll ?? "latest";
+    const from =
+      channelDevice !== null
+        ? ({ kind: "device", domain: ownDomain } as const)
+        : channelAll !== null
+          ? ({ kind: "you", domain: ownDomain } as const)
+          : ({ kind: "organisation", domain: orgDomain } as const);
+    broadcastMockHome({
+      ...vm,
+      channel: effective,
+      channelFrom: from,
+      features: vm.features.map((f) => ({
+        ...f,
+        shown: f.stage === "latest" || (f.stage === "nightly" && effective === "nightly"),
+      })),
+      choices: {
+        ...vm.choices,
+        channels: { ...vm.choices.channels, status: nextStatus },
+        channelAll,
+        channelDevice,
+      },
+    });
+    return { accepted: true, sentence: nextStatus?.sentence ?? null, file: null };
+  }
+  const ownMap = new Map(vm.choices.featureOwn.map((e) => [e.id, { ...e }]));
+  const entry = ownMap.get(choice.feature) ?? { id: choice.feature, all: null, device: null };
+  if (choice.scope === "all") {
+    entry.all = choice.stage;
+  } else {
+    entry.device = choice.stage;
+  }
+  if (entry.all === null && entry.device === null) {
+    ownMap.delete(choice.feature);
+  } else {
+    ownMap.set(choice.feature, entry);
+  }
+  const features = vm.features.map((f) => {
+    if (f.id !== choice.feature) return f;
+    const stage =
+      entry.device ?? entry.all ?? (f.id === "admin" || f.id === "messages" ? "off" : "latest");
+    const from =
+      entry.device !== null
+        ? ({ kind: "device", domain: ownDomain } as const)
+        : entry.all !== null
+          ? ({ kind: "you", domain: ownDomain } as const)
+          : ({ kind: "default", domain: null } as const);
+    return {
+      ...f,
+      stage,
+      shown: stage === "latest" || (stage === "nightly" && vm.channel === "nightly"),
+      from,
+    };
+  });
+  broadcastMockHome({
+    ...vm,
+    features,
+    choices: {
+      ...vm.choices,
+      features: { ...vm.choices.features, status: nextStatus },
+      featureOwn: [...ownMap.values()],
+    },
+  });
+  return { accepted: true, sentence: nextStatus?.sentence ?? null, file: null };
+}
+
 const homeHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   home_subscribe: (payload) => {
-    (payload.channel as MockChannel<HomeVm>).onmessage?.(mockHome());
-    return "home-subscription";
+    const id = `home-subscription-${homeWatchers.size + 1}`;
+    const channel = payload.channel as MockChannel<HomeVm>;
+    homeWatchers.set(id, channel);
+    channel.onmessage?.(currentMockHome());
+    return id;
   },
-  home_unsubscribe: () => null,
+  home_unsubscribe: (payload) => {
+    homeWatchers.delete(String(payload.subscriptionId));
+    return null;
+  },
+  home_choose: (payload) => applyMockHomeChoice(payload.choice as HomeChoice),
 };
 
 const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = {
@@ -11951,23 +12143,59 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // reverted says why) — R410.
   //
   // `?layers=file` has a settings file decide the size of a part (graph-modules E03 S4).
-  config_layers: (): ConfigLayersVm => ({
-    overrides:
-      new URLSearchParams(window.location.search).get("layers") === "file"
-        ? [
-            {
-              key: "recording.segment_mb",
-              tier: "userGlobal",
-              path: "/Users/ada/.keeper/keeper.toml",
-              folder: null,
-              source: "your settings file, for every machine and folder",
-            },
-          ]
-        : [],
-    faults: [],
-    mainFolder: null,
-    summary: "",
-  }),
+  // `?layers=drive` shows overrides and a refused-key fault from `alpha/settings/keeper.toml` (Home 4.4).
+  config_layers: (): ConfigLayersVm => {
+    const mode = new URLSearchParams(window.location.search).get("layers");
+    if (mode === "drive") {
+      return {
+        overrides: [
+          {
+            key: "notify.previews_enabled",
+            tier: "driveShared",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source: "settings/keeper.toml on your drive, for every device",
+          },
+          {
+            key: "debug.mode",
+            tier: "driveDevice",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source:
+              "settings/keeper.toml on your drive, for this device (applies at the next start)",
+          },
+        ],
+        faults: [
+          {
+            kind: "keyRefused",
+            path: "alpha/settings/keeper.toml",
+            summary:
+              "alpha/settings/keeper.toml: sdk_encryption cannot be set by a file: the posture is keyed to a per-account passphrase in this machine's Keychain, so flipping it is a re-key of the local store, not a toggle",
+          },
+        ],
+        mainFolder: null,
+        summary:
+          "2 settings are set by a file. Changing them here will not take effect while the files set them. keeper found 1 problem in your settings files.",
+      };
+    }
+    return {
+      overrides:
+        mode === "file"
+          ? [
+              {
+                key: "recording.segment_mb",
+                tier: "userGlobal",
+                path: "/Users/ada/.keeper/keeper.toml",
+                folder: null,
+                source: "your settings file, for every machine and folder",
+              },
+            ]
+          : [],
+      faults: [],
+      mainFolder: null,
+      summary: "",
+    };
+  },
   recording_settings_get: () => {
     if (failureParam.includes("recordingRead")) {
       throw {

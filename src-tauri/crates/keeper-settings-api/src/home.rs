@@ -81,6 +81,15 @@ impl Channel {
     /// Every channel, in the order a view lists them.
     pub const ALL: [Self; 2] = [Self::Latest, Self::Nightly];
 
+    /// The word documents name it by.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Nightly => "nightly",
+        }
+    }
+
     fn parse(value: &Value) -> Result<Self, HomeFault> {
         match value.as_str() {
             Some("latest") => Ok(Self::Latest),
@@ -103,6 +112,16 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// The word documents name it by.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Nightly => "nightly",
+            Self::Off => "off",
+        }
+    }
+
     /// Whether a feature at this stage is shown on `channel`.
     #[must_use]
     pub const fn shown_on(self, channel: Channel) -> bool {
@@ -216,12 +235,16 @@ impl Feature {
         }
     }
 
+    /// The feature named by `id`, including [`Feature::Settings`].
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|feature| feature.id() == id)
+    }
+
     /// The feature a document may change under `id`: none for an id this
     /// keeper does not know, nor for [`Feature::Settings`].
     fn configurable(id: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|feature| feature.id() == id && *feature != Self::Settings)
+        Self::from_id(id).filter(|feature| *feature != Self::Settings)
     }
 }
 
@@ -342,6 +365,30 @@ struct Choices<T> {
     device: BTreeMap<String, T>,
 }
 
+/// The entry of `devices` naming `device`: by its id, else by its name, else by
+/// its name in another case.
+///
+/// The one matching rule shared by home documents (`keeper/channels.toml`,
+/// `keeper/features.toml`) and a person's `settings/keeper.toml`.
+#[must_use]
+pub fn for_device<'a, T>(devices: &'a BTreeMap<String, T>, device: &DeviceFacts) -> Option<&'a T> {
+    let by_id = (!device.id.is_empty())
+        .then(|| devices.get(&device.id))
+        .flatten();
+    if by_id.is_some() {
+        return by_id;
+    }
+    if device.name.is_empty() {
+        return None;
+    }
+    let name = device.name.to_lowercase();
+    devices.get(&device.name).or_else(|| {
+        devices
+            .iter()
+            .find_map(|(key, entry)| (key.to_lowercase() == name).then_some(entry))
+    })
+}
+
 impl<T> Choices<T> {
     fn parse(
         doc: &Table,
@@ -376,15 +423,7 @@ impl<T> Choices<T> {
     /// The table naming `device`: by its id, else by its name, else by its
     /// name in another case.
     fn for_device(&self, device: &DeviceFacts) -> Option<&T> {
-        let name = device.name.to_lowercase();
-        self.device
-            .get(&device.id)
-            .or_else(|| self.device.get(&device.name))
-            .or_else(|| {
-                self.device
-                    .iter()
-                    .find_map(|(key, entry)| (key.to_lowercase() == name).then_some(entry))
-            })
+        for_device(&self.device, device)
     }
 
     /// What applies on `device` in `layer`'s document, weakest first.
@@ -418,12 +457,42 @@ pub struct ChannelsDoc {
     choices: Choices<Option<Channel>>,
 }
 
+impl ChannelsDoc {
+    /// The channel chosen for all devices (the top-level `use` key).
+    #[must_use]
+    pub fn own_all(&self) -> Option<Channel> {
+        self.choices.base
+    }
+
+    /// The channel chosen in the device table matching `device`.
+    #[must_use]
+    pub fn own_device(&self, device: &DeviceFacts) -> Option<Channel> {
+        self.choices.for_device(device).copied().flatten()
+    }
+}
+
 /// A parsed [`FEATURES_KEY`] document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeaturesDoc {
     /// The organisation's only.
     locked: BTreeSet<Feature>,
     choices: Choices<BTreeMap<Feature, Stage>>,
+}
+
+impl FeaturesDoc {
+    /// The stage chosen for `feature` for all devices (`[features]`).
+    #[must_use]
+    pub fn own_all(&self, feature: Feature) -> Option<Stage> {
+        self.choices.base.get(&feature).copied()
+    }
+
+    /// The stage chosen for `feature` in the device table matching `device`.
+    #[must_use]
+    pub fn own_device(&self, device: &DeviceFacts, feature: Feature) -> Option<Stage> {
+        self.choices
+            .for_device(device)
+            .and_then(|stages| stages.get(&feature).copied())
+    }
 }
 
 /// A parsed [`CARD_KEY`] document.
@@ -523,7 +592,8 @@ pub struct Resolved {
 /// otherwise text that is not TOML could end its statement here and go on
 /// nesting in the parser, which builds what it can of such text too. For the
 /// same reason the dots between two brackets add up, siblings' too.
-pub(crate) fn too_deep(text: &str) -> bool {
+#[must_use]
+pub fn too_deep(text: &str) -> bool {
     let mut open = Vec::new();
     let mut depth = 0;
     for token in Source::new(text).lex() {
@@ -1655,5 +1725,26 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn for_device_matches_by_id_then_exact_name_then_case_insensitive_name() {
+        let mut map = BTreeMap::new();
+        map.insert("id-1".to_owned(), "by-id");
+        map.insert("Alpha".to_owned(), "by-exact");
+        map.insert("beta".to_owned(), "by-lower");
+        map.insert(String::new(), "empty");
+
+        let d = |id: &str, name: &str| DeviceFacts {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            class: "desktop".to_owned(),
+        };
+        assert_eq!(for_device(&map, &d("id-1", "Alpha")), Some(&"by-id"));
+        assert_eq!(for_device(&map, &d("other", "Alpha")), Some(&"by-exact"));
+        assert_eq!(for_device(&map, &d("other", "ALPHA")), Some(&"by-exact"));
+        assert_eq!(for_device(&map, &d("other", "Beta")), Some(&"by-lower"));
+        assert_eq!(for_device(&map, &d("", "")), None);
+        assert_eq!(for_device(&map, &d("other", "gamma")), None);
     }
 }

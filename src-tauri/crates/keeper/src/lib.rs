@@ -126,6 +126,7 @@ mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
 // reason `note_protocol` is: it serves the recordings a desktop records into,
 // embedded in notes a desktop syncs.
+mod home_choose_ipc;
 mod promote_ipc;
 #[cfg(desktop)]
 mod recording_protocol;
@@ -416,6 +417,15 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
         // either, since only `~/.keeper/` may name one.
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         keeper_core::config::install_launch_layers(home.as_deref(), &host);
+        if let Ok(data_dir) = platform.data_dir() {
+            let hosts = account_ipc::device_hosts(platform);
+            let facts = keeper_hq_client::drive_settings::boot_device_facts(
+                &data_dir,
+                &hosts.name,
+                account_ipc::device_class(),
+            );
+            keeper_hq_client::drive_settings::install_cached_at_boot(&data_dir, &facts);
+        }
         // The folder tier (a git folder's own `.keeper/` overlay) ended with
         // git sync (121.4); the main folder's `[settings]` are the stack's.
         account_ipc::watch_settings(platform.data_dir().ok());
@@ -883,12 +893,12 @@ pub fn run_with(mode: Mode) {
                         tracing::error!(%error, "config.json: import failed; file skipped");
                     }
                 }
-                // The voice recogniser's language (Epic 63): the port is
-                // process-wide and `voice_availability` takes no state, so
-                // the persisted choice reaches it here, once, before any
-                // surface or the tray asks. The same call keeps the data dir
-                // for the re-arm hooks below (Epic 65, AD-190) and the app
-                // handle for the spoken send (Epic 67, AD-205).
+                // Record the app handle and data dir for lazy voice boot
+                // (Epic 63/65/67): does no SQLite reads, port initialisation,
+                // or availability probing on `.setup()`'s main thread. The
+                // persisted locale, stop phrase, and turn models seed lazily
+                // and idempotently on the first voice command, trigger, or
+                // armed re-arm.
                 voice_ipc::boot(app.handle(), &data_dir);
                 // What the agents' Matrix path left on an install upgraded
                 // from before 108.2 — its tables, its copies' keychain items
@@ -934,6 +944,12 @@ pub fn run_with(mode: Mode) {
             // the UIKit main thread and `UIDevice` wants it.
             #[cfg(target_os = "ios")]
             account_ipc::init_device();
+            // Register the voice pill manager before deep links are routed so a
+            // cold-launch `keeper://voice/talk` URL can lazily build the pill
+            // window on demand; with default settings (`hotkey.voice` unset and
+            // wake disabled) no `voice` WebView is created during `.setup()`.
+            #[cfg(desktop)]
+            voice_window::install(app.handle());
             voice_reach::install_deep_link(app.handle(), move |url| {
                 if account_ipc::is_account_callback(url) {
                     account_flows.resolve(url)
@@ -1033,14 +1049,6 @@ pub fn run_with(mode: Mode) {
             // invoke `keeper keeper://companion/pinned` instead.
             #[cfg(desktop)]
             hotkey::install_pinned(app.handle());
-
-            // Create the voice pill hidden (Story 64.4, AD-185), on the same
-            // gate the voice hotkey reads: a port that answers `unsupported`
-            // never has the window (AD-27, AD-179). Prewarmed like the
-            // capture panel, so the first snapshot of a turn shows a document
-            // that is already mounted.
-            #[cfg(desktop)]
-            voice_window::install(app.handle());
 
             // Give the prewarmed capture window the resizability and size its
             // remembered placement asks for (Story 46.15, FR-192), unlocked

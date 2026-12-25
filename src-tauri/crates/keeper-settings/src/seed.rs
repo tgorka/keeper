@@ -7,8 +7,100 @@ use keeper_settings_api::record::Device;
 use keeper_settings_api::travel::{Settable, TravelClass};
 use serde_json::{Map, Value};
 
-use crate::records::{Settings, Written};
+use crate::device::DEVICES;
+use crate::records::{Settings, Written, VALUES, WAKE_ENABLED};
 use crate::{SettingsError, Table, Translate};
+
+/// The scope variable of the person's settings rows.
+const OWNER_VARIABLE: &str = "settings_owner";
+
+/// Value written to [`marker`] for a new device waiting for templates to arrive.
+pub const PENDING: &str = "pending";
+
+/// Value written to [`marker`] once seeding has completed (or an existing
+/// device was adopted as already seeded).
+pub const DONE: &str = "1";
+
+/// Returns the device-local settings key that records whether this device has
+/// seeded from the organisation's templates. Never leaves the device.
+#[must_use]
+pub fn marker(account_id: &str) -> String {
+    format!("account.{account_id}.seeded")
+}
+
+/// Device-local seeding state for an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedState {
+    /// No mark on disk yet.
+    Unmarked,
+    /// A new device waiting for both personal records and organisation templates.
+    Pending,
+    /// Seeding completed, or this device was already in use before this release.
+    Done,
+}
+
+/// Returns the device-local seeding state for `account_id`.
+#[must_use]
+pub fn state(table: &dyn Table, account_id: &str) -> SeedState {
+    match table.get(&marker(account_id)).as_deref() {
+        None => SeedState::Unmarked,
+        Some(PENDING) => SeedState::Pending,
+        Some(_) => SeedState::Done,
+    }
+}
+
+/// Whether seeding is complete (or skipped as an existing device) for `account_id`.
+#[must_use]
+pub fn has_seeded(table: &dyn Table, account_id: &str) -> bool {
+    state(table, account_id) == SeedState::Done
+}
+
+/// Marks a new device as waiting for organisation templates so an interrupted
+/// sign-in or delayed template pull is never mistaken for an upgraded device.
+/// No-op once [`SeedState::Done`].
+///
+/// # Errors
+///
+/// Returns an error if persisting the marker fails.
+pub fn mark_pending(table: &dyn Table, account_id: &str) -> Result<(), String> {
+    if state(table, account_id) == SeedState::Unmarked {
+        table.set(&marker(account_id), PENDING)?;
+    }
+    Ok(())
+}
+
+/// Marks a device that was already in use before this release as seeded so an
+/// upgrade changes nobody's settings. Returns `true` if the mark was written.
+/// Never touches a device already marked [`SeedState::Pending`] or [`SeedState::Done`].
+///
+/// # Errors
+///
+/// Returns an error if persisting the marker fails.
+pub fn adopt_existing(
+    table: &dyn Table,
+    account_id: &str,
+    already_in_use: bool,
+) -> Result<bool, String> {
+    if already_in_use && state(table, account_id) == SeedState::Unmarked {
+        table.set(&marker(account_id), DONE)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether `general`'s `config_values` directory unit for `database` has been
+/// granted and pulled, so empty rows genuinely mean "no template" rather than
+/// "not pulled yet".
+///
+/// # Errors
+///
+/// Returns [`SettingsError::Replica`] if reading the replica's grants fails.
+pub fn templates_here(general: &dyn Replica, database: &str) -> Result<bool, SettingsError> {
+    Ok(general
+        .granted("config_values", "dir")?
+        .iter()
+        .any(|dir| dir == database))
+}
 
 /// Key for account-wide pin seeds applied to every device.
 pub const KEEPER: &str = "template/keeper.toml";
@@ -124,36 +216,46 @@ pub(crate) fn row_text(
 
 /// Reads the four organisation seed files for `class` from `config_values`.
 ///
-/// Missing seed rows produce empty maps.
+/// Missing seed rows produce empty maps. A row whose payload is malformed
+/// (invalid UTF-8, invalid TOML, non-table `[settings]`, or missing value)
+/// is logged and skipped so the remaining seed rows still apply.
 ///
 /// # Errors
 ///
-/// Returns [`SettingsError::Replica`] if querying or fetching blobs fails, or
-/// [`SettingsError::Malformed`] if a seed row's payload is invalid UTF-8 or TOML.
+/// Returns [`SettingsError::Replica`] if querying `config_values` or fetching
+/// a referenced blob fails.
 pub fn read_seeds(general: &dyn Replica, class: &str) -> Result<Seeds, SettingsError> {
     let rows = general.query("SELECT key, value, value_blob FROM config_values", &[])?;
     let ck = class_keeper(class);
     let cs = class_settings(class);
-    let text = |row| row_text(row, |blob| general.fetch_blob(blob));
     let mut seeds = Seeds::default();
     for row in &rows {
         let Some(key) = row.get("key").and_then(Value::as_str) else {
             continue;
         };
-        if key == KEEPER {
-            seeds.keeper = parse(&text(row)?)?;
+        let target = if key == KEEPER {
+            &mut seeds.keeper
         } else if key == SETTINGS {
-            seeds.settings = parse(&text(row)?)?;
+            &mut seeds.settings
         } else if key == ck {
-            seeds.class_keeper = parse(&text(row)?)?;
+            &mut seeds.class_keeper
         } else if key == cs {
-            seeds.class_settings = parse(&text(row)?)?;
+            &mut seeds.class_settings
+        } else {
+            continue;
+        };
+        match row_text(row, |blob| general.fetch_blob(blob)).and_then(|text| parse(&text)) {
+            Ok(map) => *target = map,
+            Err(SettingsError::Replica(err)) => return Err(SettingsError::Replica(err)),
+            Err(err) => {
+                tracing::warn!(%key, %err, "seed: skipping malformed template row");
+            }
         }
     }
     Ok(seeds)
 }
 
-/// Counts of records committed during a [`seed`] run.
+/// Counts of records committed during a [`seed`] run and keys applied locally.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seeded {
     /// Number of person-scoped preference records committed.
@@ -162,6 +264,20 @@ pub struct Seeded {
     pub device: usize,
     /// Number of pin records committed across person and device scopes.
     pub pins: usize,
+    /// Preference record keys applied into the local table during seeding.
+    pub applied: Vec<String>,
+}
+
+/// Outcome of one [`seed_once`] attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeedOutcome {
+    /// Already seeded (or adopted as an existing device); nothing done.
+    Already,
+    /// General domain is absent or either replica's rows are not wholly here
+    /// yet; nothing done and no done mark set.
+    Waiting,
+    /// Templates were read and applied, and the done mark was persisted.
+    Seeded(Seeded),
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +294,7 @@ enum PinScope {
 
 struct SeedContext<'a> {
     settings: &'a Settings,
+    table: &'a dyn Table,
     rows: &'a BTreeMap<String, String>,
     tr: &'a dyn Translate,
     now_ms: i64,
@@ -198,6 +315,7 @@ fn has_any_pin(existing: &BTreeSet<(String, String)>, device: &Device) -> bool {
 fn seed_preferences(
     ctx: &SeedContext<'_>,
     existing: &mut BTreeSet<(String, String)>,
+    applied: &mut Vec<String>,
     device: &Device,
     pref_class: PrefClass,
     seed_map: &BTreeMap<String, toml::Value>,
@@ -220,9 +338,16 @@ fn seed_preferences(
         if !matches_class || has_record(existing, device, &rk) {
             continue;
         }
-        let value = match ctx.rows.get(k) {
+        let from_local = ctx.rows.get(k);
+        let value = match from_local {
             Some(stored) => ctx.tr.record_value(k, stored),
-            None => seed_map.get(k).and_then(|v| ctx.tr.coerce(&rk, v)),
+            None => seed_map.get(k).and_then(|v| {
+                let coerced = ctx.tr.coerce(&rk, v);
+                if coerced.is_none() {
+                    tracing::warn!(key = %rk, "seed: skipping malformed template value");
+                }
+                coerced
+            }),
         };
         let Some(value) = value else {
             continue;
@@ -230,9 +355,29 @@ fn seed_preferences(
         match ctx.settings.write(device, &rk, Some(&value), ctx.now_ms) {
             Ok(Written::Committed(_)) => {
                 committed += 1;
-                existing.insert((device.as_str().to_string(), rk));
+                existing.insert((device.as_str().to_string(), rk.clone()));
+                // `Settings::apply` skips rows with pending outbox commits, so apply a
+                // newly-seeded template value directly into the local table now (never
+                // overwriting a concurrent local choice and never turning wake on).
+                if from_local.is_none() {
+                    if let (Some(stored_key), Some(stored)) =
+                        (ctx.tr.stored_key(&rk), ctx.tr.stored_value(&rk, &value))
+                    {
+                        if !(rk == WAKE_ENABLED && stored == "1")
+                            && ctx.table.get(&stored_key).is_none()
+                        {
+                            ctx.table
+                                .set_applied(&stored_key, &stored)
+                                .map_err(SettingsError::Table)?;
+                            applied.push(rk);
+                        }
+                    }
+                }
             }
-            Ok(Written::Unchanged | Written::StaysHere) | Err(SettingsError::Refused(_)) => {}
+            Ok(Written::Unchanged | Written::StaysHere) => {}
+            Err(SettingsError::Refused(refusal)) => {
+                tracing::warn!(key = %rk, %refusal, "seed: skipping refused template key");
+            }
             Err(err) => return Err(err),
         }
     }
@@ -260,6 +405,7 @@ fn seed_pins(
             continue;
         }
         let Some(value) = ctx.tr.coerce(k, v) else {
+            tracing::warn!(key = %k, "seed: skipping malformed pin template value");
             continue;
         };
         let pin_key = format!("pin:{k}");
@@ -268,7 +414,10 @@ fn seed_pins(
             .write(device, &pin_key, Some(&value), ctx.now_ms)
         {
             Ok(Written::Committed(_)) => committed += 1,
-            Ok(Written::Unchanged | Written::StaysHere) | Err(SettingsError::Refused(_)) => {}
+            Ok(Written::Unchanged | Written::StaysHere) => {}
+            Err(SettingsError::Refused(refusal)) => {
+                tracing::warn!(key = %pin_key, %refusal, "seed: skipping refused pin template key");
+            }
             Err(err) => return Err(err),
         }
     }
@@ -304,14 +453,17 @@ pub fn seed(
     let rows = table.rows();
     let ctx = SeedContext {
         settings,
+        table,
         rows: &rows,
         tr,
         now_ms,
     };
 
+    let mut applied = Vec::new();
     let person = seed_preferences(
         &ctx,
         &mut existing,
+        &mut applied,
         &Device::Person,
         PrefClass::EveryDevice,
         &seeds.settings,
@@ -319,6 +471,7 @@ pub fn seed(
     let device = seed_preferences(
         &ctx,
         &mut existing,
+        &mut applied,
         &this_device,
         PrefClass::ThisDevice,
         &seeds.class_settings,
@@ -332,12 +485,120 @@ pub fn seed(
         pins += seed_pins(&ctx, &this_device, PinScope::Device, &seeds.class_keeper)?;
     }
 
-    settings.apply(table, tr)?;
+    let from_records = settings.apply(table, tr)?;
+    for key in from_records.applied {
+        if !applied.contains(&key) {
+            applied.push(key);
+        }
+    }
     Ok(Seeded {
         person,
         device,
         pins,
+        applied,
     })
+}
+
+/// Whether the person uses keeper on another device already: one of their
+/// device records is not this one's, or another client wrote a record.
+///
+/// # Errors
+///
+/// Returns replica errors from reading the person's records.
+pub fn used_elsewhere(settings: &Settings) -> Result<bool, SettingsError> {
+    let (Some(source), Some(me)) = (settings.source(), settings.me()) else {
+        return Ok(false);
+    };
+    let others = source.replica.query(
+        &format!(
+            "SELECT device_id FROM {DEVICES} WHERE owner_actor = ?1 AND device_id <> ?2 LIMIT 1"
+        ),
+        &[
+            Value::String(me.actor.clone()),
+            Value::String(me.device_id.clone()),
+        ],
+    )?;
+    if !others.is_empty() {
+        return Ok(true);
+    }
+    Ok(settings
+        .records()?
+        .iter()
+        .any(|record| record.updated_by_client != me.client))
+}
+
+/// One-time organisation template seeding for a linked device.
+///
+/// - Already [`SeedState::Done`] -> [`SeedOutcome::Already`].
+/// - [`SeedState::Unmarked`] with `account.<id>.moved` already set (a device
+///   in use before this release) -> marks [`SeedState::Done`] and returns
+///   [`SeedOutcome::Already`].
+/// - Missing personal records grant (`settings_owner`), missing general domain,
+///   or missing general `config_values` `dir` grant -> [`SeedOutcome::Waiting`]
+///   without setting the done mark.
+/// - A person who uses keeper on another device already gets the templates of
+///   the device class alone: a record of the whole person would change those
+///   other devices, and their own settings reach this one anyway.
+/// - Otherwise reads the organisation's templates (skipping any malformed row),
+///   seeds missing records without touching existing records or local values,
+///   applies seeded preferences to `table`, and persists [`DONE`].
+///
+/// # Errors
+///
+/// Returns replica or table errors; malformed template rows are skipped and
+/// logged rather than failing the run.
+pub fn seed_once(
+    settings: &Settings,
+    general: Option<(&dyn Replica, &str)>,
+    table: &dyn Table,
+    tr: &dyn Translate,
+    account_id: &str,
+    class: &str,
+    now_ms: i64,
+) -> Result<SeedOutcome, SettingsError> {
+    match state(table, account_id) {
+        SeedState::Done => return Ok(SeedOutcome::Already),
+        SeedState::Unmarked => {
+            if crate::move_once::has_moved(table, account_id) {
+                table
+                    .set(&marker(account_id), DONE)
+                    .map_err(SettingsError::Table)?;
+                return Ok(SeedOutcome::Already);
+            }
+        }
+        SeedState::Pending => {}
+    }
+
+    let (Some(source), Some(_)) = (settings.source(), settings.me()) else {
+        return Ok(SeedOutcome::Waiting);
+    };
+    if !source
+        .replica
+        .granted(VALUES, OWNER_VARIABLE)?
+        .iter()
+        .any(|owner| owner == &source.actor)
+    {
+        return Ok(SeedOutcome::Waiting);
+    }
+
+    let Some((general_replica, general_db)) = general else {
+        return Ok(SeedOutcome::Waiting);
+    };
+    if !templates_here(general_replica, general_db)? {
+        return Ok(SeedOutcome::Waiting);
+    }
+
+    let mut seeds = read_seeds(general_replica, class)?;
+    if used_elsewhere(settings)? {
+        // What holds for the whole person would change their other devices too.
+        seeds.settings.clear();
+        seeds.keeper.clear();
+    }
+    let seeded = seed(settings, table, tr, &seeds, now_ms)?;
+    table
+        .set(&marker(account_id), DONE)
+        .map_err(SettingsError::Table)?;
+    Ok(SeedOutcome::Seeded(seeded))
 }
 
 #[cfg(test)]

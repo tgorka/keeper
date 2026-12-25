@@ -19,6 +19,7 @@ import {
   uiStartViewGet,
   uiStartViewSet,
 } from "@/lib/ipc/client";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 
 const START_VIEW_OPTIONS: ReadonlyArray<{ value: StartView; label: string }> = [
@@ -35,6 +36,9 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
   const fullscreenWriteId = useRef(0);
   const [openInWindow, setOpenInWindow] = useState<boolean | undefined>(undefined);
   const openInWindowWriteId = useRef(0);
+  const startViewLocked = useSettingLocked("ui.start_view");
+  const startFullscreenLocked = useSettingLocked("ui.start_fullscreen");
+  const openInWindowLocked = useSettingLocked("ui.open_files_in_window");
 
   useEffect(() => {
     if (!open) return;
@@ -130,7 +134,7 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
               <RadioGroupItem
                 id={`start-view-${option.value}`}
                 value={option.value}
-                disabled={startView === undefined}
+                disabled={startView === undefined || startViewLocked}
               />
               <Label htmlFor={`start-view-${option.value}`} className="font-normal">
                 {option.label}
@@ -150,7 +154,7 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
           <Switch
             id="start-fullscreen"
             checked={startFullscreen ?? true}
-            disabled={startFullscreen === undefined}
+            disabled={startFullscreen === undefined || startFullscreenLocked}
             onCheckedChange={onStartFullscreenChange}
           />
         </div>
@@ -166,7 +170,7 @@ export function WindowLaunchSettings({ open }: { open: boolean }) {
           <Switch
             id="open-files-in-window"
             checked={openInWindow ?? false}
-            disabled={openInWindow === undefined}
+            disabled={openInWindow === undefined || openInWindowLocked}
             onCheckedChange={onOpenInWindowChange}
           />
         </div>

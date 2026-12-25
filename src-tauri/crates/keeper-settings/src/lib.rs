@@ -61,6 +61,7 @@ pub mod bridge;
 pub mod connections;
 pub mod device;
 pub mod home;
+pub mod home_choose;
 pub mod identity;
 pub mod journey_places;
 pub mod left_out;
