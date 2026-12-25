@@ -107,6 +107,12 @@ together on the right bank.
   addresses alone. A space, a quotation mark, an apostrophe, `\` and `@` in such an address are written encoded, and the
   dialog shows what keeper will keep. The program gets it like that. Addresses that run something, as `javascript:`, and
   keeper's own are refused.
+- **A small mark says what a thing stands for.** It is on every row, stone, result and flag of a node, beside its icon or its
+  path: a file, a folder or a setting in the drive, only in the graph, what is so now, or what it is outside keeper, as a web
+  page or a database. Point at it for the words; a screen reader says them after the name. The Inspector says the same with
+  where it leads: the drive and the whole path in it, or the address. `Copy` takes that along, and nothing is opened. A
+  setting says what it configures. Where this device does not have the whole way to a file, the line says that its place is
+  not known here.
 - **What else stands outside keeper** opens from its node too. A repository with an `https` address opens its page in your
   browser. A path of this computer is shown in your file manager; keeper never opens the file itself, and says so when the
   path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address and that of a place in a program go to the program
@@ -409,6 +415,32 @@ To add a kind, or to give one more than `Copy`:
    ([D-93](decisions.md)).
 
 Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.
+
+### What a node stands for
+
+A node of a frame, of `graph.find`, `graph.search`, `graph.cypher` and `graph.view_node` says in `stands_for` what it stands for in
+its drive ([D-109](decisions/D-109-a-node-says-what-it-stands-for-by-one-closed-list.md)). `stands_for` in
+`keeper-graph/src/river.rs` is the one rule, and the first line that is so holds:
+
+| It is | `stands_for` |
+| --- | --- |
+| something outside keeper: `source` has its kind | absent |
+| the start of an active `keeper:configures` | `setting` |
+| a file or folder of this drive that is of the module `settings`, or lies directly in a folder of it | `setting` |
+| a `Collection` whose `okf:directory` names an entry of this drive | `folder` |
+| a `Resource` whose `internal` locator names one | `file` |
+| without an `internal` locator and an `okf:directory` | `graph` |
+| anything else: it names something that is not of this drive | absent |
+
+`graph.view_node` says more of one node. `locator.path` is where the file or folder is in its drive, without the drive's root, which
+is itself `""`; a folder's `locator` has that and the kind `internal` alone. It is made of the drive's rows on this device
+(`path_of` in `paths.rs`) and absent when one of the way there is missing. `configures` lists what a setting configures.
+
+The words and icons are in `REFERENCES` of `src/components/graph-journey/reference.tsx`, and nowhere else.
+`reference.test.tsx` fails while a kind of `KINDS` or a value of `GraphStandsFor` has no entry there. A module that keeper
+reads as it is now is in `LIVE` beside it. `ReferenceMark` there is the mark: it comes with the map, so a new icon is one keeper
+has loaded by then. `ReferenceLine` in `reference-line.tsx` is the Inspector's line with the destinations and `Copy`: it comes
+with the Inspector and needs only the model of `graph.view_node`. `?river=sources` has a node of each.
 
 ### A module that says what is so now
 

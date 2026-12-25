@@ -21,6 +21,7 @@ import {
 } from "react";
 import { type LongPressDetail, useLongPress } from "@/hooks/use-long-press";
 import { artSources } from "../art";
+import { ReferenceMark, type Referring, referenceWords } from "../reference";
 import { PlaceClothArt } from "./cloth";
 import type { PlaceClock, PlaceCloth, PlaceIcon, PlaceReading, PlaceTone } from "./contract";
 import { PlaceGlyph } from "./icons";
@@ -31,6 +32,8 @@ export interface Flag {
   /** Stable while the pin is. */
   key: string;
   title: string;
+  /** The node it is of, once that was read. */
+  node?: Referring;
   icon: PlaceIcon;
   cloth: PlaceCloth;
   reading: PlaceReading;
@@ -336,7 +339,7 @@ function PlaceFlag({
         type="button"
         className="place-go"
         data-place-flag={slot}
-        aria-label={`Go to ${title}`}
+        aria-label={`Go to ${title}${referenceWords(flag.node)}`}
         aria-describedby={phone ? says : undefined}
         aria-current={here ? "location" : undefined}
         aria-keyshortcuts={`Alt+${slot + 1}`}
@@ -344,6 +347,7 @@ function PlaceFlag({
         onClick={go}
       >
         <PlaceClothArt icon={flag.icon} cloth={flag.cloth} />
+        {flag.node !== undefined && <ReferenceMark node={flag.node} />}
         {phone && reading.tone !== "quiet" && (
           <span className="place-mark">
             {reading.tone === "warn" && <PlaceGlyph icon="warning" />}

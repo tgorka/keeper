@@ -178,6 +178,12 @@ pub struct GraphRiverNodeVm {
     #[schemars(with = "String")]
     #[ts(optional)]
     pub source: Option<String>,
+    /// What it stands for in its drive (D-109). Absent for what `source` says,
+    /// and where that cannot be told here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphStandsFor")]
+    #[ts(optional)]
+    pub stands_for: Option<GraphStandsFor>,
 }
 
 /// A stone's view (RJ/AD-5): its `okf:extra.keeper.view`, each field that
@@ -370,8 +376,25 @@ pub enum GraphWriter {
     Tool,
 }
 
-/// What a node stands for, as its `$locator` names it: a drive's file, or
-/// something outside keeper.
+/// What a node stands for in its drive (D-109). The list is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GraphStandsFor {
+    /// A file of the drive.
+    File,
+    /// A folder of the drive.
+    Folder,
+    /// The drive's settings folder, what lies directly in it, or a node that
+    /// says what it configures (`keeper:configures`).
+    Setting,
+    /// Nothing but itself: it is in the graph alone.
+    Graph,
+}
+
+/// What a node stands for: a drive's file as its `$locator` names it, a
+/// drive's folder (its `kind` and its `path` alone), or something outside
+/// keeper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
 pub struct GraphLocatorVm {
@@ -381,6 +404,12 @@ pub struct GraphLocatorVm {
     pub locator: Option<String>,
     /// The entry it names, for a drive's file.
     pub entry_id: Option<String>,
+    /// Where the file or folder is in its drive, without the drive's root, which
+    /// is itself `""`. Absent when a row of the way there is not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    #[ts(optional)]
+    pub path: Option<String>,
     pub format: Option<String>,
     /// Who wrote the address of something outside keeper; absent when that is
     /// not known here.
@@ -488,6 +517,10 @@ pub struct GraphViewNodeVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub variant_of: Option<GraphRiverNodeVm>,
+    /// What it configures (`keeper:configures`), by title, at most a hundred.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<GraphRiverNodeVm>>")]
+    pub configures: Vec<GraphRiverNodeVm>,
     /// Whether a variant of it can be made: it stands for a file, in a drive
     /// that knows variants.
     #[serde(default)]

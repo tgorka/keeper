@@ -58,6 +58,10 @@ variants?: Array<GraphRiverNodeVm>,
  */
 variant_of?: GraphRiverNodeVm, 
 /**
+ * What it configures (`keeper:configures`), by title, at most a hundred.
+ */
+configures?: Array<GraphRiverNodeVm>, 
+/**
  * Whether a variant of it can be made: it stands for a file, in a drive
  * that knows variants.
  */

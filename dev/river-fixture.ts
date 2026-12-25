@@ -53,6 +53,7 @@ import type {
   GraphRulesInput,
   GraphRulesOutput,
   GraphSetRulesInput,
+  GraphStandsFor,
   GraphStoneMode,
   GraphStoneViewVm,
   GraphValueKind,
@@ -107,6 +108,10 @@ interface FixtureNode {
   model?: { stale?: boolean | null; conversation?: boolean };
   /** The indexed file may have an extension even when its graph title does not. */
   extension?: string;
+  /** It stands for no file: the graph alone has it. */
+  alone?: boolean;
+  /** The row of a folder above it is not on this device, so its place in the drive is not known. */
+  strayed?: boolean;
   /** Every other property, as the node's `properties` hold it. */
   properties: Record<string, unknown>;
 }
@@ -203,6 +208,9 @@ export const growRiver = {
     PARENT.delete(id);
   },
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+  /** Have `from` say that it configures `to`. */
+  configure: (from: string, to: string) =>
+    LINKS.push({ id: `c-${from}-${to}`, from, to, relation: CONFIGURES }),
   /** Tie `from` to `of`, or to the main file that one is a variant of (D-90). */
   variant(from: string, of: string): void {
     const to = mainOf(of) ?? of;
@@ -705,7 +713,24 @@ export const OUTSIDE: readonly OutsideNode[] = [
 ];
 export const OUTSIDE_FOLDER = "s-outside";
 
-/** `tgdrive` with a folder `Outside` that holds a node of each kind of {@link OUTSIDE} (`?river=sources`). */
+/** What else `?river=sources` has in its folder: a node of all that a node stands for in a drive (D-109). */
+export const INSIDE = {
+  charts: "s-charts",
+  soundings: "s-soundings",
+  chart: "s-chart",
+  settings: "s-settings",
+  rule: "s-rule",
+  tokens: "s-tokens",
+  plans: "s-plans",
+  idea: "s-idea",
+  watch: "s-watch",
+  stray: "s-stray",
+} as const;
+
+/**
+ * `tgdrive` with a folder `Outside` that holds a node of each kind of {@link OUTSIDE} and one of each kind
+ * of {@link INSIDE} (`?river=sources`).
+ */
 export function sourceRiver(): void {
   resetRiverFixture();
   add(OUTSIDE_FOLDER, "Outside", RIVER_IDS.root, { priority: 1 });
@@ -716,6 +741,22 @@ export function sourceRiver(): void {
     file(OUTSIDE_FOLDER, id, title, undefined, { properties: { $locator: named } });
   }
   file(OUTSIDE_FOLDER, "s-note", "How to read them", "2026-12-20", { extension: "md" });
+  const directory = (path: string) => ({ properties: { "okf:directory": path } });
+  add(INSIDE.charts, "Charts", OUTSIDE_FOLDER, directory("charts"));
+  add(INSIDE.soundings, "Soundings", INSIDE.charts, directory("charts/2026/soundings"));
+  file(INSIDE.soundings, INSIDE.chart, "Chart of the pier", "2026-12-19", { extension: "pdf" });
+  add(INSIDE.settings, "Settings", OUTSIDE_FOLDER, {
+    module: "settings",
+    ...directory("settings"),
+  });
+  file(INSIDE.settings, INSIDE.rule, "Tide alarms", "2026-12-18", { extension: "toml" });
+  add(INSIDE.tokens, "Tokens", OUTSIDE_FOLDER, { module: "tokens", ...directory("tokens") });
+  add(INSIDE.plans, "Plans", OUTSIDE_FOLDER);
+  file(OUTSIDE_FOLDER, INSIDE.idea, "A second light", undefined, { alone: true });
+  file(OUTSIDE_FOLDER, INSIDE.watch, "Night watch", undefined, { alone: true });
+  growRiver.configure(INSIDE.watch, INSIDE.charts);
+  growRiver.configure(INSIDE.watch, INSIDE.tokens);
+  file(OUTSIDE_FOLDER, INSIDE.stray, "Lost chart", undefined, { extension: "pdf", strayed: true });
 }
 
 resetRiverFixture();
@@ -724,6 +765,42 @@ resetRiverFixture();
 function sourceOf(node: FixtureNode): string | undefined {
   const kind = (node.properties.$locator as { kind?: string } | undefined)?.kind;
   return kind === "internal" ? undefined : kind;
+}
+
+/** The folder of the drive a collection stands for, as `okf:directory` names it here: by its path. */
+const directoryOf = (node: FixtureNode): string | undefined =>
+  node.properties["okf:directory"] as string | undefined;
+
+/** The nodes `id` configures. */
+const configuredBy = (id: string): FixtureNode[] =>
+  LINKS.filter(({ from, relation }) => relation === CONFIGURES && from === id)
+    .flatMap(({ to }) => NODES.get(to) ?? [])
+    .sort((a, b) => byText(a.title, b.title) || byText(a.id, b.id));
+
+/** What `node` stands for in its drive (`river.rs` `stands_for`, D-109). */
+function standsFor(node: FixtureNode): GraphStandsFor | undefined {
+  if (sourceOf(node) !== undefined) return undefined;
+  if (configuredBy(node.id).length > 0) return "setting";
+  if (node.collection ? directoryOf(node) === undefined : node.alone) return "graph";
+  if (node.module === "settings" || holder(node.id)?.module === "settings") return "setting";
+  return node.collection ? "folder" : "file";
+}
+
+/** Where the file or folder of `node` is in its drive; absent where that is not known here. */
+function placeOf(node: FixtureNode): { path?: string } {
+  if (node.strayed) return {};
+  const named = directoryOf(node);
+  // As a drive names it, by its entry: then its titles are its path here.
+  if (named !== undefined && !named.startsWith("files:")) return { path: named };
+  const above = holder(node.id);
+  if (above === undefined) return { path: "" };
+  const { path } = placeOf(above);
+  if (path === undefined) return {};
+  const name =
+    node.collection || node.extension === undefined
+      ? node.title
+      : `${node.title}.${node.extension}`;
+  return { path: path === "" ? name : `${path}/${name}` };
 }
 
 /** `keeper:priority` read in bands (D-54): high ≤ 33, low ≥ 67, absent normal. */
@@ -753,6 +830,7 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     tag: node.topic ?? null,
     date: node.date ?? null,
     ...(sourceOf(node) === undefined ? {} : { source: sourceOf(node) }),
+    ...(standsFor(node) === undefined ? {} : { stands_for: standsFor(node) }),
   };
 }
 
@@ -842,6 +920,7 @@ function heldBy(node: FixtureNode): FixtureNode[] {
 }
 
 const VARIANT_OF = "keeper:variant_of";
+const CONFIGURES = "keeper:configures";
 /** The main file `id` is a variant of, while there is one. */
 const mainOf = (id: string): string | undefined =>
   LINKS.find(({ from, to, relation }) => relation === VARIANT_OF && from === id && NODES.has(to))
@@ -1204,15 +1283,27 @@ export const leafEntryId = (id: string) => `e-${id}`;
 
 /**
  * A leaf's locator as `graph.view_node` answers it (journey E02 S4): its drive entry and its format
- * (`LEAF_FORMATS`, else its `$locator`'s, else Markdown); `null` for a collection with no `$locator`.
+ * (`LEAF_FORMATS`, else its `$locator`'s, else Markdown). A folder of the drive says its place alone; `null`
+ * for a collection that is none and has no `$locator`, and for what is in the graph alone.
  */
 function locatorOf(
   node: FixtureNode,
   stored: Record<string, string> | undefined,
 ): GraphLocatorVm | null {
+  if (node.alone) return null;
   if (node.collection) {
+    const folder = {
+      kind: "internal",
+      management: null,
+      locator: null,
+      entry_id: null,
+      format: null,
+      ...placeOf(node),
+    };
     return stored === undefined
-      ? null
+      ? directoryOf(node) === undefined
+        ? null
+        : folder
       : {
           kind: stored.kind ?? null,
           locator: stored.locator ?? null,
@@ -1238,6 +1329,7 @@ function locatorOf(
     management: stored?.management ?? "drive",
     locator: stored?.locator ?? `files:${driveOf(node.id)}/${entry}`,
     entry_id: entry,
+    ...placeOf(node),
     format: LEAF_FORMATS[node.id]?.format ?? stored?.format ?? "markdown",
   };
 }
@@ -1412,6 +1504,9 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     incoming_total: incoming.length,
     ...(variantsOf(node.id).length === 0 ? {} : { variants: variantsOf(node.id).map(nodeVm) }),
     ...(mainOf(node.id) === undefined ? {} : { variant_of: nodeVm(get(mainOf(node.id) ?? "")) }),
+    ...(configuredBy(node.id).length === 0
+      ? {}
+      : { configures: configuredBy(node.id).map(nodeVm) }),
     can_vary: locatorOf(node, locator)?.entry_id != null,
     view: node.collection ? viewOf(node) : null,
     editable: true,

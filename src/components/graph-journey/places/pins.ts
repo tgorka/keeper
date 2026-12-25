@@ -60,7 +60,7 @@ function nodeFlag(pin: Extract<Pin, { kind: "node" }>, slot: number, sources: Pi
   }
   const { hit, stone } = state;
   const text = stone !== null ? itemsLine(stone) : (hit.collection?.title ?? state.drive.domain);
-  return { ...flag, title: hit.node.title, reading: { tone: "quiet", text } };
+  return { ...flag, title: hit.node.title, node: hit.node, reading: { tone: "quiet", text } };
 }
 
 /** The flag of `pin`; `null` when it is of something this window cannot show. */

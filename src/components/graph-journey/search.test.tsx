@@ -745,7 +745,9 @@ describe("the search stone (E05-REQ-16)", () => {
     expect(contract.querySelector(".journey-found-path")).toHaveTextContent(
       "clients/marina/contracts — not on the map",
     );
-    expect(contract).toHaveAccessibleDescription(/— not on the map, in neuradrive$/);
+    expect(contract).toHaveAccessibleDescription(
+      /— not on the map, File in the drive, in neuradrive$/,
+    );
     fireEvent.keyDown(review, { key: "End" });
     await waitFor(() => expect(rows().slice(-1)[0]).toHaveAttribute("aria-posinset", "28"));
     expect(document.querySelector(".journey-face img[src='x']")).toBeNull();
@@ -896,13 +898,15 @@ describe("the search stone (E05-REQ-16)", () => {
     await answered("session");
     // Several drives' folders of one name are one result, at the top of them all.
     const sessions = within(results()).getByRole("link", { name: "Session records" });
-    expect(sessions).toHaveAccessibleDescription(/tgdrive, and in neuradrive$/);
+    expect(sessions).toHaveAccessibleDescription(/tgdrive, Only in the graph, and in neuradrive$/);
     expect(sessions).not.toHaveAccessibleDescription(/tgdrive.*tgdrive/);
     await answered();
     await waitFor(() => row("f-search-costs"));
-    expect(row("f-search-costs")).toHaveAccessibleDescription(/Matched by .*\. ?tgdrive$/);
+    expect(row("f-search-costs")).toHaveAccessibleDescription(
+      /Matched by .*\. ?tgdrive, File in the drive$/,
+    );
     expect(row(`file ${driveKey(NEURA)} e-marina-contract`)).toHaveAccessibleDescription(
-      /Matched by .*\. ?neuradrive — not on the map$/,
+      /Matched by .*\. ?neuradrive — not on the map, File in the drive$/,
     );
   });
 

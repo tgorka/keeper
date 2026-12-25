@@ -64,6 +64,7 @@ import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
+import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -1029,6 +1030,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   )}
                 </div>
               </div>
+              <ReferenceLine model={model} />
             </>
           ) : (
             <div className="journey-water-expanded" data-testid="journey-inspector-details">
@@ -1051,6 +1053,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   <p className="journey-water-sub">{subtitle}</p>
                 </div>
               </div>
+              <ReferenceLine model={model} />
               {model.read_only_reason != null && (
                 <p className="journey-water-quiet">{model.read_only_reason}</p>
               )}

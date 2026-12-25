@@ -102,7 +102,7 @@ describe("one map of every drive", () => {
     ]);
     const list = screen.getByRole("list", { name: "All drives entries" });
     const settings = within(list).getByRole("link", { name: /^settings/ });
-    expect(settings).toHaveAccessibleName("settings, in neuradrive, makidrive");
+    expect(settings).toHaveAccessibleName("settings, Only in the graph, in neuradrive, makidrive");
     // No drive is a folder in it.
     expect(within(list).queryByRole("link", { name: /^(neuradrive|makidrive)/ })).toBeNull();
     // Each drive is watched for changes.
@@ -186,7 +186,7 @@ describe("one map of every drive", () => {
       );
     open(TEAM_IDS.standup);
     await waitFor(() => expect(marked()).toEqual([TEAM_IDS.standup]));
-    expect(title()).toBe("Session records");
+    expect(title()).toBe("Session records, Only in the graph");
     // Its node is known too, so the breadcrumb ends with it.
     const crumbs = screen.getByRole("navigation", { name: "Breadcrumb" });
     await within(crumbs).findByText("Standup");

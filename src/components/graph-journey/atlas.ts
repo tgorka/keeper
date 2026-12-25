@@ -1028,6 +1028,11 @@ export class Atlas {
       priority_number: lead.priority_number,
       module: members.find(({ module }) => module != null)?.module ?? null,
       tag: members.find(({ tag }) => tag != null)?.tag ?? null,
+      // The first drive's word, but a folder in any of them is more than the graph alone (D-109).
+      stands_for:
+        first.stands_for === "graph" && members.some((node) => node.stands_for === "folder")
+          ? "folder"
+          : first.stands_for,
     };
   }
 

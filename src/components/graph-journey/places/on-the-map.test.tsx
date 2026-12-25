@@ -505,7 +505,7 @@ it("says on the left bank what Back leads to, and leads there (E06-REQ-06)", asy
   await screen.findByRole("heading", { name: "Recordings" });
   const left = () =>
     document.querySelector<HTMLElement>('[data-place="parent"] [data-stone-button]') as HTMLElement;
-  expect(left()).toHaveAccessibleName("Back to Notes");
+  expect(left()).toHaveAccessibleName("Back to Notes, Folder in the drive");
   goTo("Messages");
   await screen.findByRole("heading", { name: "Messages" });
   expect(left()).toHaveAccessibleName("Back to Recordings");
