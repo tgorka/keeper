@@ -255,7 +255,6 @@ function releaseModeLine(mode: ReleaseMode | null): string {
 const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([
   "waitingForNetwork",
   "changedWhileUploading",
-  "failed",
   "movedAsNew",
 ]);
 

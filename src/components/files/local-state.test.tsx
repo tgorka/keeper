@@ -422,12 +422,12 @@ describe("the drive card on a phone", () => {
     const { unmount } = show({ writeBack: { ...writeBack, conflicts: ["a.md"] } });
     expect(screen.getByText("1 needs attention")).toBeVisible();
     unmount();
-    const offline = [line("waitingForNetwork"), line("failed"), line("changedWhileUploading")];
+    const offline = [line("waitingForNetwork"), line("changedWhileUploading")];
     const second = show({ writeBack: { ...writeBack, problems: offline } });
     expect(screen.queryByText(/attention/)).toBeNull();
     second.unmount();
     show({
-      writeBack: { ...writeBack, conflicts: ["a.md"], problems: [...offline, line("unspellable")] },
+      writeBack: { ...writeBack, conflicts: ["a.md"], problems: [...offline, line("failed")] },
     });
     expect(screen.getByText("2 need attention")).toBeVisible();
   });

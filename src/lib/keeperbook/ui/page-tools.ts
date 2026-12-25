@@ -33,6 +33,8 @@ export type PageTools = StoreApi<PageToolsState>;
  */
 export function createPageTools(account: string): PageTools {
   const kept = readPreferences(account);
+  /** A phone's finger is its pen, until a real one came or the person switched it off. */
+  let fingerIsPen = isPhone();
   return createStore<PageToolsState>((set, get) => {
     const prefer = (change: Partial<PagePreferences>) => {
       const preferences = { ...get().preferences, ...change };
@@ -46,7 +48,7 @@ export function createPageTools(account: string): PageTools {
     return {
       tool: "pen",
       before: "pen",
-      fingerDraws: isPhone() && !kept.penOnly,
+      fingerDraws: fingerIsPen && !kept.penOnly,
       preferences: kept,
       choose,
       choosePen: (slot) => {
@@ -60,12 +62,12 @@ export function createPageTools(account: string): PageTools {
       },
       prefer,
       setFingerDraws: (fingerDraws) => {
+        fingerIsPen = isPhone() && fingerDraws;
         set({ fingerDraws });
         if (fingerDraws && get().preferences.penOnly) get().setPenOnly(false);
       },
       setPenOnly: (penOnly) => {
-        // A phone's finger is its pen again.
-        set({ fingerDraws: penOnly ? false : get().fingerDraws || isPhone() });
+        set({ fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen) });
         prefer({ penOnly });
         // The rail has no "Move page" any more, and a finger moves the page again.
         const { tool, before } = get();

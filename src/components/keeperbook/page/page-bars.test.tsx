@@ -159,6 +159,16 @@ describe("the page's bars", () => {
       expect(penOnly()).toHaveAttribute("aria-pressed", "false");
     });
 
+    it("once a pen was seen, Pen only switched off leaves the finger to move the page", () => {
+      device(true);
+      open();
+      finger("pen");
+      act(() => surface.props?.onPenSeen?.());
+      press("Pen only");
+      press("Pen only");
+      expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: false });
+    });
+
     it("a tablet keeps its fingers for moving the page", () => {
       device(true, true);
       open();
