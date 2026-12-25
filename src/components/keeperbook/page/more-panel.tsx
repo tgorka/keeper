@@ -3,7 +3,17 @@ import { PanelItem } from "./chrome-popover";
 import type { HeaderRoom } from "./page-header";
 import { PEN_ONLY, PEN_ONLY_WORDS } from "./rail";
 
-export interface MorePanelProps {
+/** What More does by itself; the same for its panel and for a frame that has the menu. */
+export interface MoreActs {
+  onBoard(): void;
+  onNewPage(): void;
+  onTheme(): void;
+  onFingerDraws(on: boolean): void;
+  onPenOnly(on: boolean): void;
+  onPrefer(change: Partial<PagePreferences>): void;
+}
+
+export interface MorePanelProps extends MoreActs {
   readonly room: HeaderRoom;
   readonly dark: boolean;
   readonly writable: boolean;
@@ -12,15 +22,9 @@ export interface MorePanelProps {
   /** A pen or a finger was seen on this device. */
   readonly hands: boolean;
   readonly preferences: PagePreferences;
-  onBoard(): void;
   onPeople(): void;
   onContents(): void;
-  onNewPage(): void;
   onRedo(): void;
-  onTheme(): void;
-  onFingerDraws(on: boolean): void;
-  onPenOnly(on: boolean): void;
-  onPrefer(change: Partial<PagePreferences>): void;
 }
 
 /** What the header has no room for comes first; it is a press away in every window. */

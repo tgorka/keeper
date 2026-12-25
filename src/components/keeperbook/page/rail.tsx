@@ -1,10 +1,10 @@
-import { useEffect, useRef } from "react";
+import { type CSSProperties, useEffect, useRef } from "react";
 import type { ToolId } from "@/lib/keeperbook/tools";
 import type { PagePreferences } from "@/lib/keeperbook/ui/preferences";
 import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import { Icon, type IconName } from "./icons";
-import { pageColor } from "./look";
+import { lookOf, pageColor } from "./look";
 import { useRoving } from "./roving";
 import { inkTitle } from "./tool-panels";
 
@@ -36,10 +36,45 @@ export const PEN_ONLY_WORDS = "Fingers do nothing on the page. Use the pen, or M
 const TICK =
   "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']";
 
+/**
+ * `page`: over the edge of the page. `along`: at the page's foot, lying, where it is too low to stand. `rock`: beside the page,
+ * in a place the frame leaves for it.
+ */
+export type RailPlace = "page" | "along" | "rock";
+
+const BUTTON = 44;
+const LINE = 13;
+const FRAME = 8;
+/** The height the bar needs to stand whole. */
+export const railHeight = ({
+  penOnly,
+  hands,
+}: {
+  readonly penOnly: boolean;
+  readonly hands: boolean;
+}): number =>
+  (TOOLS.length + 3 + (penOnly ? 1 : 0) + (hands ? 1 : 0)) * BUTTON +
+  (hands ? 2 : 1) * LINE +
+  FRAME;
+
+/** The dark ground of the River, whatever keeper's day is, and on it the night samples of the inks. */
+const NIGHT = {
+  ...lookOf(true).style,
+  "--card": "color-mix(in srgb, var(--river-jade-deep) 25%, var(--place-dark))",
+  "--secondary": "color-mix(in srgb, var(--foreground) 14%, var(--card))",
+  "--accent": "var(--secondary)",
+  "--border": "color-mix(in srgb, var(--foreground) 18%, transparent)",
+} as CSSProperties;
+
 export interface RailProps {
   readonly tool: ToolId;
   readonly preferences: PagePreferences;
   readonly side: "left" | "right";
+  readonly place: RailPlace;
+  /** The page's own header is above it. */
+  readonly header: boolean;
+  /** It stands on the River's stone. */
+  readonly night: boolean;
   readonly hidden: boolean;
   readonly writable: boolean;
   /** `null` off the board; on it the rail is whole or folded to one square. */
@@ -58,7 +93,9 @@ export interface RailProps {
 }
 
 export function Rail(props: RailProps) {
-  const { tool, preferences, side, hidden, writable, board, hands, canUndo, canRedo } = props;
+  const { tool, preferences, side, place, header, night, hidden } = props;
+  const { writable, board, hands, canUndo, canRedo } = props;
+  const along = place === "along";
   const ref = useRef<HTMLDivElement>(null);
   const onKeyDown = useRoving(ref);
 
@@ -68,18 +105,31 @@ export function Rail(props: RailProps) {
     const rail = ref.current;
     const active = rail?.querySelector<HTMLElement>("[data-active]");
     if (!rail || !active) return;
-    const above = active.offsetTop - rail.scrollTop;
-    const below = above + active.offsetHeight - rail.clientHeight;
-    if (above < 0) rail.scrollTop += above;
-    else if (below > 0) rail.scrollTop += below;
-  }, [tool, board]);
+    const before = along ? active.offsetLeft - rail.scrollLeft : active.offsetTop - rail.scrollTop;
+    const after = along
+      ? before + active.offsetWidth - rail.clientWidth
+      : before + active.offsetHeight - rail.clientHeight;
+    const by = before < 0 ? before : Math.max(0, after);
+    if (along) rail.scrollLeft += by;
+    else rail.scrollTop += by;
+  }, [tool, board, along]);
 
   const frame = cn(
-    "absolute z-10 flex w-[52px] flex-col overflow-y-auto rounded-xl border border-border bg-card p-[3px] transition-opacity duration-[120ms] ease-out [scrollbar-width:none] motion-reduce:transition-none",
-    side === "left" ? "left-[calc(12px+var(--safe-left))]" : "right-[calc(12px+var(--safe-right))]",
-    board === null
-      ? "top-[calc(64px+var(--safe-top))] max-h-[calc(100%-76px-var(--safe-top)-var(--safe-bottom))]"
-      : "top-[calc(12px+var(--safe-top))] max-h-[calc(100%-24px-var(--safe-top)-var(--safe-bottom))]",
+    "z-10 flex rounded-xl border border-border bg-card p-[3px] text-foreground transition-opacity duration-[120ms] ease-out [scrollbar-width:none] motion-reduce:transition-none",
+    night && "dark",
+    along
+      ? "absolute inset-x-1 bottom-1 mx-auto h-[52px] w-fit max-w-[calc(100%-8px)] overflow-x-auto"
+      : "w-[52px] flex-col overflow-y-auto",
+    place === "rock" && "relative max-h-full",
+    place === "page" && [
+      "absolute",
+      side === "left"
+        ? "left-[calc(12px+var(--safe-left))]"
+        : "right-[calc(12px+var(--safe-right))]",
+      header
+        ? "top-[calc(64px+var(--safe-top))] max-h-[calc(100%-76px-var(--safe-top)-var(--safe-bottom))]"
+        : "top-[calc(12px+var(--safe-top))] max-h-[calc(100%-24px-var(--safe-top)-var(--safe-bottom))]",
+    ],
     hidden && "pointer-events-none opacity-0",
   );
 
@@ -91,6 +141,7 @@ export function Rail(props: RailProps) {
         aria-label="Writing tools"
         data-keeperbook-chrome=""
         className={frame}
+        style={night ? NIGHT : undefined}
       >
         <ChromeButton label="Show tools" className="size-11 p-0" onClick={props.onUnfold}>
           <Icon name={tool} className="size-[22px]" />
@@ -105,15 +156,25 @@ export function Rail(props: RailProps) {
     ...(penOnly ? (["hand"] as const) : []),
     ...(board === null ? [] : (["pointer"] as const)),
   ];
+  const line = (
+    <div
+      aria-hidden="true"
+      className={cn(
+        "shrink-0 bg-border",
+        along ? "mx-1.5 my-[7px] h-[30px] w-px" : "mx-[7px] my-1.5 h-px w-[30px]",
+      )}
+    />
+  );
   return (
     <div
       ref={ref}
       role="toolbar"
       aria-label="Writing tools"
-      aria-orientation="vertical"
+      aria-orientation={along ? "horizontal" : "vertical"}
       data-keeperbook-chrome=""
       onKeyDown={onKeyDown}
       className={frame}
+      style={night ? NIGHT : undefined}
     >
       {board !== null && (
         <ChromeButton label="Leave board" className="size-11 p-0" onClick={props.onLeaveBoard}>
@@ -134,7 +195,7 @@ export function Rail(props: RailProps) {
           <Icon name={id} className="size-[22px]" />
         </ChromeButton>
       ))}
-      <div aria-hidden="true" className="mx-[7px] my-1.5 h-px w-[30px] shrink-0 bg-border" />
+      {line}
       {preferences.pens.map((pen, slot) => {
         const current = slot === preferences.pen;
         return (
@@ -169,7 +230,7 @@ export function Rail(props: RailProps) {
       })}
       {hands && (
         <>
-          <div aria-hidden="true" className="mx-[7px] my-1.5 h-px w-[30px] shrink-0 bg-border" />
+          {line}
           <ChromeButton
             label={PEN_ONLY}
             title={`${PEN_ONLY}. ${PEN_ONLY_WORDS}`}

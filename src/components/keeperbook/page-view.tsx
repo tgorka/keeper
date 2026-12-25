@@ -16,6 +16,7 @@ import {
 import type { PageSession } from "@/lib/keeperbook/types";
 import { useAccountStore } from "@/lib/stores/account";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
+import type { FileFrame } from "@/lib/viewers/file-frame";
 import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
@@ -29,6 +30,8 @@ export type PageViewProps = {
   readonly onOpen?: (place: PagePlace) => void;
   /** Said by the place `location` was opened from: this person may not write there. */
   readonly readOnly?: boolean;
+  /** The frame of an opened file, which has the heading and the bar. */
+  readonly fileFrame?: FileFrame;
 } & ({ readonly session: PageSession } | { readonly location: PagePlace });
 
 export function PageView(props: PageViewProps) {
@@ -38,7 +41,15 @@ export function PageView(props: PageViewProps) {
   const { opening, retry } = usePageSession(location, other === null && props.readOnly === true);
   if (location === null) {
     const { session } = props as { session: PageSession };
-    return <Page session={session} location={null} onBack={props.onBack} onOpen={setOther} />;
+    return (
+      <Page
+        session={session}
+        location={null}
+        onBack={props.onBack}
+        onOpen={setOther}
+        fileFrame={props.fileFrame}
+      />
+    );
   }
   if (opening.kind === "open") {
     return (
@@ -47,6 +58,7 @@ export function PageView(props: PageViewProps) {
         location={location}
         onBack={props.onBack}
         onOpen={props.onOpen ?? setOther}
+        fileFrame={props.fileFrame}
       />
     );
   }
@@ -92,12 +104,14 @@ function Page({
   location,
   onBack,
   onOpen,
+  fileFrame,
 }: {
   session: PageSession;
   /** `null` for a page that is only shown: an older version of a file. */
   location: PagePlace | null;
   onBack?: () => void;
   onOpen: (place: PagePlace) => void;
+  fileFrame?: FileFrame;
 }) {
   const account = useAccountStore((state) => state.vm.id);
   const handle = useRef<PageHandle | null>(null);
@@ -132,8 +146,15 @@ function Page({
 
   // Written on while the other one was made, this page is asked once more. One that was left meanwhile opens nothing.
   const show = useCallback(
-    async (made: PageEntry) => handle.current?.leave(() => onOpen(placeOfEntry(made))),
-    [onOpen],
+    async (made: PageEntry) =>
+      handle.current?.leave(() => {
+        // The path, the heading and the way back are the frame's, so it opens the file.
+        if (fileFrame === undefined) return onOpen(placeOfEntry(made));
+        const { server, domain, drive, id, path } = made;
+        const name = path.slice(path.lastIndexOf("/") + 1);
+        fileFrame.openFile({ server, domain, drive, entryId: id, name });
+      }),
+    [onOpen, fileFrame],
   );
   const nowhere = () =>
     Promise.reject(new ShelfFailure("no_drive", "Choose a drive to start writing."));
@@ -147,6 +168,7 @@ function Page({
           notebookName={at === null ? null : notebookOf(at.path)}
           account={account ?? undefined}
           onClose={onBack}
+          fileFrame={fileFrame}
           onNewPage={async ({ template, title }) => {
             const path = lies()?.path;
             if (place === null || path === undefined) return nowhere();

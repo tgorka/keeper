@@ -10,13 +10,22 @@ export interface ChromePopoverProps {
   /** The button it belongs to. */
   readonly anchor: RefObject<HTMLElement | null>;
   /** Beside the rail, on the side where the page is, or under the header. */
-  readonly beside?: "left" | "right";
+  readonly beside?: "left" | "right" | "top";
+  /** Under a button at the left of its bar it grows to the right. */
+  readonly fromStart?: boolean;
   readonly children: ReactNode;
   onClose(): void;
 }
 
 /** Keeperbook's one menu: it opens at once, scrolls inside itself, and a press on the paper still writes. */
-export function ChromePopover({ title, anchor, beside, children, onClose }: ChromePopoverProps) {
+export function ChromePopover({
+  title,
+  anchor,
+  beside,
+  fromStart = false,
+  children,
+  onClose,
+}: ChromePopoverProps) {
   const { style } = usePageLook();
   return (
     <Popover
@@ -28,8 +37,8 @@ export function ChromePopover({ title, anchor, beside, children, onClose }: Chro
       <PopoverAnchor virtualRef={anchor as RefObject<HTMLElement>} />
       <PopoverContent
         aria-label={title}
-        side={beside === undefined ? "bottom" : beside === "left" ? "left" : "right"}
-        align={beside === undefined ? "end" : "start"}
+        side={beside ?? "bottom"}
+        align={beside === undefined && !fromStart ? "end" : "start"}
         alignOffset={beside === undefined ? 0 : -4}
         sideOffset={beside === undefined ? 8 : 12}
         collisionPadding={12}
