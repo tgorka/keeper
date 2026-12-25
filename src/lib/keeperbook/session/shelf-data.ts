@@ -273,8 +273,12 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     return { server, domain, drive, id, title, path, changedMs };
   };
 
+  /** The domains this device has no map of (a phone, a tablet): asked once. */
+  const unmapped = new Set<string>();
+
   /** The drive's Markdown from the device's map; `null` where this device has none. */
   async function mapped(place: ShelfPlace): Promise<OrdinaryNote[] | null> {
+    if (unmapped.has(place.domain)) return null;
     const found: OrdinaryNote[] = [];
     const target = { server: place.server, domain: place.domain };
     let after: string | null = null;
@@ -299,7 +303,9 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       } while (after !== null);
       return found;
     } catch (error: unknown) {
-      logShelf(error);
+      const refusal = refusalOf(error);
+      if (refusal.kind === "not_held") unmapped.add(place.domain);
+      else logShelf(refusal);
       return null;
     }
   }

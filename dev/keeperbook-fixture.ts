@@ -207,3 +207,22 @@ export const keeperbookText = (domain: string, entryId: string): Promise<{ text:
 
 export const keeperbookBytes = (domain: string, entryId: string): Promise<ArrayBuffer> =>
   drive.reads.bytes(domain, entryId);
+
+/**
+ * A plain browser knows no `keeper-hq-file://`: a picture that lies here is shown from its bytes. The
+ * shell's own handler stands behind that address in the app.
+ */
+const setAttribute = HTMLImageElement.prototype.setAttribute;
+HTMLImageElement.prototype.setAttribute = function (name: string, value: string) {
+  // Both spellings of the address: Android has the second.
+  const address =
+    /^(?:keeper-hq-file:\/\/|http:\/\/keeper-hq-file\.localhost\/)file\/[^/]+\/([^/?]+)/;
+  const id = name === "src" ? address.exec(value)?.[1] : undefined;
+  if (id === undefined || !drive.files.has(id)) {
+    setAttribute.call(this, name, value);
+    return;
+  }
+  void drive.reads
+    .bytes(KEEPERBOOK_AT.domain, id)
+    .then((bytes) => setAttribute.call(this, name, URL.createObjectURL(new Blob([bytes]))));
+};
