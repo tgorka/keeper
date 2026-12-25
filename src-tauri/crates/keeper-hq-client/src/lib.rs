@@ -1692,8 +1692,52 @@ impl Hq {
     /// Recompute the status from the replicas' states and their directory.
     /// Reads replica files only.
     fn publish(&self) {
-        let (snapshot, replicas, actor, me) = {
+        // Serialize publishes and take both `status` and `domains` from one
+        // `self.inner` snapshot after the SQLite reads, so `domains` can never
+        // report a left domain ahead of `status.databases` removing it.
+        let _turn = lock(&self.domains_turn);
+        let (held, actor, me) = {
             let inner = lock(&self.inner);
+            let held: Vec<(String, Arc<dyn Replica>)> = inner
+                .dbs
+                .iter()
+                .map(|db| (db.name.clone(), Arc::clone(&db.replica)))
+                .collect();
+            let paired = inner.server.as_ref().and(inner.pairing.as_ref());
+            let actor = inner
+                .pairing
+                .as_ref()
+                .map(|pairing| pairing.actor_id.clone());
+            let me = paired.map(|p| p.client_id.clone());
+            (held, actor, me)
+        };
+        let replicas: Vec<Arc<dyn Replica>> = held
+            .iter()
+            .map(|(_, replica)| Arc::clone(replica))
+            .collect();
+        let mut device_list = match (&actor, &me) {
+            (Some(actor), Some(me)) => {
+                let mut list = devices(&replicas, actor, me);
+                self.figures.say(&mut list);
+                Some(list)
+            }
+            _ => None,
+        };
+        let read_members: Vec<(String, Option<Vec<keeper_accounts::DomainMemberVm>>)> = match &actor
+        {
+            Some(actor) => held
+                .iter()
+                .map(|(name, replica)| {
+                    (
+                        name.clone(),
+                        keeper_accounts::members(replica.as_ref(), name, actor),
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let (status, view, keep_at) = {
+            let mut inner = lock(&self.inner);
             // With no address, what waits in the last server's replicas waits
             // here too: nothing takes it until an address is set again.
             let waiting_here = inner
@@ -1753,72 +1797,18 @@ impl Hq {
                     })
                     .collect(),
                 waiting_here,
-                devices: Vec::new(),
+                devices: if paired.is_some() {
+                    device_list.take().unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 offer: inner
                     .offer
                     .as_ref()
                     .map(|(server, _)| server.host().to_owned()),
                 sign_in,
             };
-            let replicas: Vec<Arc<dyn Replica>> =
-                inner.dbs.iter().map(|db| Arc::clone(&db.replica)).collect();
-            let actor = paired.map(|p| p.actor_id.clone());
-            let me = paired.map(|p| p.client_id.clone());
-            (status, replicas, actor, me)
-        };
-        let mut status = snapshot;
-        if let (Some(actor), Some(me)) = (actor, me) {
-            status.devices = devices(&replicas, &actor, &me);
-            self.figures.say(&mut status.devices);
-        }
-        self.status.send_if_modified(|current| {
-            let changed = *current != status;
-            *current = status;
-            changed
-        });
-        {
-            // One at a time: the last to read who is in a drive says it.
-            let _turn = lock(&self.domains_turn);
-            self.publish_domains();
-            self.follow_figures();
-        }
-        // A replica's rows or the replicas themselves changed.
-        self.touch();
-    }
-
-    /// Recompute the person's domains (114.5): each held domain's people
-    /// from its own directory, through the replica port, and how current
-    /// the view is; keep it beside the replicas whenever it moved.
-    fn publish_domains(&self) {
-        let (held, actor, keep_at) = {
-            let inner = lock(&self.inner);
-            let held: Vec<(String, Arc<dyn Replica>)> = inner
-                .dbs
-                .iter()
-                .map(|db| (db.name.clone(), Arc::clone(&db.replica)))
-                .collect();
-            let actor = inner
-                .pairing
-                .as_ref()
-                .map(|pairing| pairing.actor_id.clone());
-            let keep_at = inner.server.clone().filter(|_| inner.pairing.is_some());
-            (held, actor, keep_at)
-        };
-        let read: Vec<(String, Option<Vec<keeper_accounts::DomainMemberVm>>)> = match &actor {
-            Some(actor) => held
-                .iter()
-                .map(|(name, replica)| {
-                    (
-                        name.clone(),
-                        keeper_accounts::members(replica.as_ref(), name, actor),
-                    )
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let view = {
-            let mut inner = lock(&self.inner);
-            for (name, members) in read {
+            for (name, members) in read_members {
                 inner.domains.set_members(&name, members);
             }
             inner.domains.state = if inner.server.is_none() || inner.pairing.is_none() {
@@ -1832,25 +1822,35 @@ impl Hq {
             } else {
                 DomainsState::Reading
             };
-            inner.domains.clone()
+            let view = inner.domains.clone();
+            let keep_at = inner.server.clone().filter(|_| inner.pairing.is_some());
+            (status, view, keep_at)
         };
+        self.status.send_if_modified(|current| {
+            let changed = *current != status;
+            *current = status;
+            changed
+        });
         let kept_view = view.clone();
         self.domains.send_if_modified(|current| {
             let changed = *current != view;
             *current = view;
             changed
         });
-        let (Some(server), Ok(data_dir)) = (keep_at, self.data_dir()) else {
-            return;
-        };
-        let mut kept = lock(&self.domains_kept);
-        if kept.as_ref() == Some(&kept_view) {
-            return;
+        if let (Some(server), Ok(data_dir)) = (keep_at, self.data_dir()) {
+            let mut kept = lock(&self.domains_kept);
+            if kept.as_ref() != Some(&kept_view) {
+                match databases::save_domains(&data_dir, &server, &kept_view) {
+                    Ok(()) => *kept = Some(kept_view),
+                    Err(error) => {
+                        tracing::warn!(%error, "the person's domains could not be kept")
+                    }
+                }
+            }
         }
-        match databases::save_domains(&data_dir, &server, &kept_view) {
-            Ok(()) => *kept = Some(kept_view),
-            Err(error) => tracing::warn!(%error, "the person's domains could not be kept"),
-        }
+        self.follow_figures();
+        // A replica's rows or the replicas themselves changed.
+        self.touch();
     }
 
     /// Set `agents.server_url` and follow it. A refused address is returned

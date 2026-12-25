@@ -33,9 +33,10 @@ use crate::error::CoreError;
 use crate::platform::Platform;
 use crate::registry;
 
-/// The `settings` row that records [`run`] completed on this install, so
-/// subsequent launches skip re-scanning `keeper.db` and `<data_dir>/agents/`.
-pub const CLEANED_MARKER_KEY: &str = "upgrade.agents_matrix_cleaned";
+/// The local sentinel file beside `keeper.db` that records [`run`] completed on
+/// this install, so subsequent launches skip opening `keeper.db` or re-scanning
+/// `<data_dir>/agents/`.
+pub const CLEANED_MARKER_FILE: &str = ".agents-matrix-cleaned";
 
 /// The `keeper.db` tables only the agents' Matrix path wrote.
 pub const TABLES: [&str; 12] = [
@@ -72,22 +73,16 @@ pub struct Cleaned {
 /// Remove everything the agents' Matrix path left in `data_dir` and in
 /// `platform`'s keychain. Never fails: each step that cannot finish is
 /// logged and tried again at the next launch. Once every step completes,
-/// [`CLEANED_MARKER_KEY`] is recorded so subsequent launches skip re-scanning.
+/// [`CLEANED_MARKER_FILE`] is recorded so subsequent launches skip re-scanning.
 pub fn run(platform: &dyn Platform, data_dir: &Path) -> Cleaned {
     let db_exists = data_dir.join("keeper.db").exists();
     let agents_dir_exists = data_dir.join("agents").exists();
     if !db_exists && !agents_dir_exists {
         return Cleaned::default();
     }
-    if db_exists && !agents_dir_exists {
-        if let Ok(settings) = registry::stored_settings(data_dir, &[CLEANED_MARKER_KEY]) {
-            if settings
-                .get(CLEANED_MARKER_KEY)
-                .is_some_and(|value| value == "1")
-            {
-                return Cleaned::default();
-            }
-        }
+    let marker = data_dir.join(CLEANED_MARKER_FILE);
+    if db_exists && !agents_dir_exists && marker.is_file() {
+        return Cleaned::default();
     }
 
     let mut cleaned = Cleaned::default();
@@ -143,9 +138,7 @@ pub fn run(platform: &dyn Platform, data_dir: &Path) -> Cleaned {
         );
     }
     if all_ok && data_dir.join("keeper.db").exists() {
-        if let Err(error) = registry::with_observer_suppressed(|| {
-            registry::set_setting(data_dir, CLEANED_MARKER_KEY, "1")
-        }) {
+        if let Err(error) = std::fs::write(&marker, b"1\n") {
             warn("the cleanup completion marker could not be saved", &error);
         }
     }
@@ -463,13 +456,7 @@ mod tests {
 
         let first = run(&platform, dir.path());
         assert!(!first.tables.is_empty());
-        assert_eq!(
-            registry::stored_settings(dir.path(), &[CLEANED_MARKER_KEY])
-                .expect("read marker")
-                .get(CLEANED_MARKER_KEY)
-                .map(String::as_str),
-            Some("1")
-        );
+        assert!(dir.path().join(CLEANED_MARKER_FILE).is_file());
 
         // Recreate one of the retired tables behind the marker: a subsequent
         // launch honors the marker and skips the 12-table scan altogether.
