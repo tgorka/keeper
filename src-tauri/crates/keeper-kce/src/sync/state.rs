@@ -10,6 +10,7 @@ use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use rustix::{fs::OFlags, process::geteuid};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{decimal, digest, Manifest, INVALID, PLAIN, PROFILE, RULED};
 
@@ -21,6 +22,11 @@ const ACTIVE_SIDECARS: [&str; 3] = [
     "active.sqlite-shm",
 ];
 const STAGING: &str = "staging.sqlite";
+const STAGING_SIDECARS: [&str; 3] = [
+    "staging.sqlite-journal",
+    "staging.sqlite-wal",
+    "staging.sqlite-shm",
+];
 const PART: &str = "lease.part";
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -57,6 +63,14 @@ impl Meta {
             && self.domain == other.domain
             && self.profile == other.profile
             && self.epoch == other.epoch
+    }
+
+    /// What `db` says it is of.
+    fn read(db: &Connection) -> Result<Self> {
+        let mut statement = db.prepare("SELECT key,value FROM meta")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, Value::String(row.get(1)?))))?;
+        let rows = rows.collect::<rusqlite::Result<serde_json::Map<String, Value>>>()?;
+        serde_json::from_value(Value::Object(rows)).map_err(|_| anyhow::anyhow!(INVALID))
     }
 
     fn entries(&self) -> [(&'static str, &str); 6] {
@@ -255,15 +269,19 @@ pub(super) fn block(root: &Path) -> Result<()> {
 }
 
 pub(super) fn clean_stage(root: &Path) -> Result<()> {
-    for name in [
-        PART,
-        STAGING,
-        "staging.sqlite-journal",
-        "staging.sqlite-wal",
-        "staging.sqlite-shm",
-    ] {
+    for name in [PART, STAGING].into_iter().chain(STAGING_SIDECARS) {
         unlink(root, name)?;
     }
+    Ok(())
+}
+
+/// Take away everything but the stage an interrupted refresh left: the snapshot
+/// that may not be read any more, and a lease that was not given.
+pub(super) fn keep_stage(root: &Path) -> Result<()> {
+    for name in [PART, ACTIVE].into_iter().chain(ACTIVE_SIDECARS) {
+        unlink(root, name)?;
+    }
+    sync_dir(root)?;
     Ok(())
 }
 
@@ -304,6 +322,40 @@ pub(super) fn stage(root: &Path, reuse: bool) -> Result<Connection> {
         io::copy(&mut source, &mut file)?;
     }
     drop(file);
+    writable(&path)
+}
+
+/// The stage that an interrupted refresh left, where it is of the same device,
+/// domain, profile and epoch as `meta`. Any other is taken away: another's, one
+/// cut off in the middle of a write, and one older than a lease may be.
+pub(super) fn resume(root: &Path, meta: &Meta) -> Result<Option<Connection>> {
+    let held = || -> Result<Connection> {
+        for name in STAGING_SIDECARS {
+            ensure!(absent(&root.join(name)), INVALID);
+        }
+        let path = root.canonicalize()?.join(STAGING);
+        let written = read_private(&path)?.metadata()?.modified()?;
+        let age = SystemTime::now().duration_since(written)?;
+        ensure!(age <= Duration::from_millis(DAY_MS), INVALID);
+        let db = writable(&path)?;
+        ensure!(Meta::read(&db)?.same_scope(meta), INVALID);
+        Ok(db)
+    };
+    if absent(&root.join(STAGING)) {
+        return Ok(None);
+    }
+    match held() {
+        Ok(db) => Ok(Some(db)),
+        Err(_) => {
+            for name in [STAGING].into_iter().chain(STAGING_SIDECARS) {
+                unlink(root, name)?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn writable(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,

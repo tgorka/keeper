@@ -755,11 +755,24 @@ impl Context {
                             )
                         {
                             sync::deny(&binding.root);
+                            tracing::warn!(retryable, "context operation refused");
+                            return anyhow::anyhow!(UNAVAILABLE);
                         }
-                        tracing::warn!(retryable, "context operation refused");
+                        // Busy, or something went wrong there: nobody was refused.
+                        tracing::warn!(%code, "context operation put off");
+                        return anyhow::Error::new(sync::Interrupted);
                     }
-                    ReplicaError::Unheard { .. } => tracing::debug!("context offline"),
-                    _ => tracing::warn!("context transport unavailable"),
+                    ReplicaError::Unheard { .. } => {
+                        tracing::debug!("context offline");
+                        return anyhow::Error::new(sync::Interrupted);
+                    }
+                    ReplicaError::Client(_) | ReplicaError::Closed => {
+                        tracing::warn!("context transport unavailable");
+                        return anyhow::Error::new(sync::Interrupted);
+                    }
+                    ReplicaError::NotSyncing | ReplicaError::Rejected { .. } => {
+                        tracing::warn!("context is not synced here");
+                    }
                 }
                 anyhow::anyhow!(UNAVAILABLE)
             })?;

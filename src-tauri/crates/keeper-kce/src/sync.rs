@@ -81,10 +81,28 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// What the callback of [`refresh`] answers when nothing was refused and nothing
+/// was wrong, but there is no answer now: the server was busy, or not heard.
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Context replica interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 /// The callback accepts raw params and returns a single unwrapped row.
 /// The transport supplies its configured `domain` on every manifest response.
 /// A transport outage before the first manifest leaves a valid lease intact.
 /// Once a change is known, the previous generation must never be served again.
+///
+/// What was brought until the callback answers [`Interrupted`] stays in the private
+/// stage, which nobody reads, for at most a day. The next refresh goes on from there,
+/// whatever the generation is by then: a file counts as brought only while its pin and
+/// size are those of the manifest. Any other error takes everything away at once.
 ///
 /// `ruled`: ask for the version that has rules, and go on with the one before it
 /// where the server [`Refused`] that. Only an answer to the second question shows
@@ -100,11 +118,15 @@ pub fn refresh(
     state::private_root(root)?;
     ensure!(!client.trim().is_empty(), INVALID);
     let _writer = state::writer(root)?;
-    state::clean_stage(root)?;
     let mut previous = match state::snapshot(root, client) {
-        Ok((_, meta)) => Some(meta),
+        Ok((_, meta)) => {
+            state::clean_stage(root)?;
+            Some(meta)
+        }
+        // Nothing may be read; what an interrupted refresh had brought stays.
         Err(_) => {
-            state::purge(root)?;
+            state::block(root)?;
+            state::keep_stage(root)?;
             None
         }
     };
@@ -123,7 +145,11 @@ pub fn refresh(
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
-            state::clean_stage(root)?;
+            if previous.is_none() && error.is::<Interrupted>() {
+                state::keep_stage(root)?;
+            } else {
+                state::clean_stage(root)?;
+            }
             return Err(error);
         }
     };
@@ -144,8 +170,10 @@ pub fn refresh(
         };
         state::publish(root, &mut pending, meta, expires, changed)
     })();
-    if result.is_err() {
-        deny(root);
+    match &result {
+        Ok(()) => {}
+        Err(error) if error.is::<Interrupted>() && state::keep_stage(root).is_ok() => {}
+        Err(_) => deny(root),
     }
     result
 }
@@ -158,11 +186,17 @@ fn build_current(
     query: &mut Query<'_>,
 ) -> Result<(Meta, u64)> {
     let mut meta = Meta::new(client, &manifest);
-    let reuse = previous.is_some_and(|old| old.same_scope(&meta));
-    let mut stage = state::stage(root, reuse)?;
-    for attempt in 0..=MAX_REBASES {
+    let (mut stage, mut fresh) = match state::resume(root, &meta)? {
+        Some(stage) => (stage, false),
+        None => {
+            let reuse = previous.is_some_and(|old| old.same_scope(&meta));
+            (state::stage(root, reuse)?, !reuse)
+        }
+    };
+    for _ in 0..=MAX_REBASES {
         let version = manifest.version;
-        projection::apply(&mut stage, &meta, manifest, !reuse && attempt == 0, query)?;
+        projection::apply(&mut stage, &meta, manifest, fresh, query)?;
+        fresh = false;
 
         // A moving head returns the full next manifest. Keep the committed
         // stage private and use its verified pins as the next delta's base.
