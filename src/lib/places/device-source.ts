@@ -13,6 +13,8 @@ import { isIpcError } from "@/lib/panel-kinds";
 import { ago } from "./ago";
 import { polled, shared } from "./signals";
 
+const ID = "source";
+
 export const SOURCE_EVERY_MS = 5_000;
 
 const NONE: DeviceSourceAnswerVm = { device: null, problem: null };
@@ -88,37 +90,65 @@ const syncAct = ({ running }: DeviceSourceVm, label: string): PlaceAct => ({
   run: () => told(deviceSourceSync()),
 });
 
+/** How its first row stands: what it does, how the last run went, why it cannot be shown. */
+function stands({ answer: { device, problem } }: SourceRead): PlaceRow | null {
+  if (device === null) {
+    if (problem === null) return null;
+    return { id: ID, title: "Recorder", detail: problem, icon: "mic", tone: "warn" };
+  }
+  const { name, running, last } = device;
+  const failed = running === null && (last?.end === "failed" || last?.end === "partly");
+  return {
+    id: ID,
+    title: name,
+    detail: runWords(device),
+    icon: "mic",
+    tone: running !== null ? "live" : failed ? "warn" : "quiet",
+  };
+}
+
+/** `words` for a line that has `name` before it and little room: the first sentence, without the name. */
+function shortly(name: string, words: string): string {
+  const first = /^.*?\.(?= |$)/.exec(words)?.[0] ?? words;
+  if (!first.startsWith(`${name} `)) return first;
+  const rest = first.slice(name.length + 1);
+  return rest.charAt(0).toUpperCase() + rest.slice(1);
+}
+
 /**
- * `face` for the strip on the Devices folder, which draws acts and a line but no row: with the device's
- * *Sync* on it, and in the line how that goes.
+ * `face` for the strip on the Devices folder, which draws acts and, of the rows, only the parts: the
+ * device has a line of its own there, for it is no figure of this computer's, and its *Sync*.
  */
 export function withSource(face: PlaceFace, source: SourceRead | null): PlaceFace {
-  const device = source?.answer.device ?? null;
-  if (device === null) return face;
+  const row = source === null ? null : stands(source);
+  if (source === null || row === null) return face;
+  const { device } = source.answer;
   return {
     ...face,
-    lead: `${device.name}: ${runWords(device)}`,
-    acts: [syncAct(device, `Sync ${device.name}`), ...face.acts],
+    acts: device === null ? face.acts : [syncAct(device, `Sync ${device.name}`), ...face.acts],
+    rows: [
+      ...face.rows,
+      {
+        ...row,
+        detail: shortly(row.title, row.detail ?? ""),
+        part: ID,
+        target: { to: "place", id: "devices" },
+      },
+    ],
   };
 }
 
 /** The device's rows; none where none is set up. */
-export function sourceRows({ answer: { device, problem }, nowMs }: SourceRead): PlaceRow[] {
-  if (device === null) {
-    if (problem === null) return [];
-    return [
-      { id: "source", title: "Recorder", detail: problem, icon: "mic", tone: "warn" as const },
-    ];
-  }
-  const { name, running, last, automatic, everyMinutes, nextMs, batteryPct, batteryMs } = device;
-  const failed = running === null && (last?.end === "failed" || last?.end === "partly");
+export function sourceRows(source: SourceRead): PlaceRow[] {
+  const { answer, nowMs } = source;
+  const { device } = answer;
+  const row = stands(source);
+  if (row === null) return [];
+  if (device === null) return [row];
+  const { running, last, automatic, everyMinutes, nextMs, batteryPct, batteryMs } = device;
   const rows: PlaceRow[] = [
     {
-      id: "source",
-      title: name,
-      detail: runWords(device),
-      icon: "mic",
-      tone: running !== null ? "live" : failed ? "warn" : "quiet",
+      ...row,
       atMs: running === null ? (last?.endedMs ?? null) : null,
       actsStay: true,
       acts: [syncAct(device, "Sync now")],
