@@ -426,6 +426,8 @@ export interface Replay {
   readonly mayBeThere?: (index: number) => boolean;
   /** The text is known to have the act: its words are not looked for, and not typed again. */
   readonly isThere?: (index: number) => boolean;
+  /** The text had the act, and has no letter left of the element `id` it names: somebody took that away since. */
+  readonly isErased?: (index: number, id: string) => boolean;
   /** The act was in the live text at the server: a word of it that others wrote on in is not typed again. */
   readonly isSure?: (index: number) => boolean;
   /** Whose act it is: one writer's acts arrive in their order, those of two in any. */
@@ -522,6 +524,7 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
       if (there && after === null) continue;
       const known = now.get(id);
       const present = known === undefined ? (start.doc.elements.get(id) ?? null) : known;
+      if (there && present === null && how.isErased?.(index, id) === true) continue;
       now.set(id, again(read(before), read(after), present, words.has(`${index} ${id}`)));
     }
     if (act.rows !== undefined) {

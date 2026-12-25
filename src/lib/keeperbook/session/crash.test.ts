@@ -149,7 +149,7 @@ async function run(seed: number): Promise<void> {
       session.model.apply({ kind: "text", id: box.id, html: all.join(" ") });
       open.push({ what: "word", id });
     },
-    erase: ({ session, open }) => {
+    erase: ({ session, open, device }) => {
       const mine = [...(session?.model.doc.elements.keys() ?? [])].filter((id) => /^m\d/.test(id));
       if (session === null || mine.length === 0) return;
       const id = pick(mine);
@@ -157,6 +157,8 @@ async function run(seed: number): Promise<void> {
         // Of one whose writer never heard that it arrived nobody can tell later whether it was erased or never came: its
         // journal draws it again, since a stroke too many is erased and one too few is gone.
         if (there.has(id)) open.push({ what: "erase", id });
+        // On a page that has grown over the live limit nobody live hears of it, and the file never had the stroke.
+        if (knowsLive && session.model.text.length > device.drive.liveMax) back.add(id);
         tried.add(id);
       }
     },
@@ -321,7 +323,9 @@ async function run(seed: number): Promise<void> {
 
 const seeds = process.env.KB_SEED?.split(",").map(Number);
 /** Each of these found a fault once. */
-const HARD = [75, 331, 387, 416, 492, 549, 629, 641, 1098, 2053, 3066, 5075, 5099];
+const HARD = [
+  75, 331, 387, 416, 492, 549, 629, 641, 1098, 2053, 3066, 5075, 5099, 332, 1151, 1279, 1571,
+];
 it.each(seeds ?? [...Array.from({ length: RUNS }, (_, at) => at + 1), ...HARD])(
   "seed %i: what was said to be safe is there, once",
   run,

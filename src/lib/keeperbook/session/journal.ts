@@ -524,6 +524,9 @@ export class Journal {
       this.last = shift + most;
       taken.set(orphan, shift);
       const { handed, strays, live } = orphan.head;
+      // It says something of every act up to one: theirs count on where nothing before them is unsure.
+      const known = this.now.sure ?? 0;
+      const sure = known === shift ? shift + Math.min(orphan.head.sure ?? 0, most) : known;
       const given = live === 0 ? 0 : shift + Math.min(live, most);
       const openings = openingsOf(orphan.head).map((one) => ({
         opening: one.opening,
@@ -534,6 +537,7 @@ export class Journal {
         ...this.now,
         openings: [...openingsOf(this.now), ...openings],
         live: Math.max(this.now.live, given),
+        sure,
         handed: [
           ...this.now.handed,
           ...handed.map((one) => ({ ...one, g: shift + one.g, since: shift + one.since })),
