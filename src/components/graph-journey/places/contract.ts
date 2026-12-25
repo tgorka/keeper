@@ -39,21 +39,62 @@ export interface SavedSearch {
 
 /** Kept in one device-private setting; every window of keeper on this device reads the same. */
 export interface PlacesDoc {
+  /** By slot: what has a flag. */
   pins: (Pin | null)[];
+  /** What is pinned without a flag, in the order it was pinned; never what has one. */
+  more?: Pin[];
   searches: SavedSearch[];
+  /** The slash command of everything saved, without its slash, by `savedKey` (MW/AD-3). */
+  commands?: Record<string, string>;
   /** Notices acknowledged, by id, and when. Acknowledging never resolves the cause. */
   seen: Record<string, number>;
 }
 
 /** One change, so two windows changing different things never overwrite each other. */
 export type PlacesChange =
+  /** With a flag in `slot`; what had it stays pinned without one. */
   | { kind: "pin"; slot: number; pin: Pin }
+  /** Its flag comes down and it is pinned no more. */
   | { kind: "unpin"; slot: number }
+  /** Its flag comes down and it stays pinned. */
+  | { kind: "lower"; slot: number }
+  /** Without a flag; nothing moves where it is pinned already. */
+  | { kind: "pinMore"; pin: Pin }
+  | { kind: "unpinMore"; pin: Pin }
+  /** The command of the saved thing `of`; an empty `name` makes one of its title again. */
+  | { kind: "command"; of: string; name: string }
   /** Adds it, or replaces the one of its id. */
   | { kind: "keepSearch"; search: SavedSearch }
   /** Forgets it, and takes its flag down. */
   | { kind: "forgetSearch"; id: string }
   | { kind: "see"; notices: string[]; atMs: number };
+
+/** What was visited (MW/AD-5): a feature's stone, a folder or a file, or what was asked. */
+export type Visited =
+  | { kind: "place"; id: string }
+  | { kind: "node"; link: string; folder: boolean }
+  | { kind: "search"; question: SearchQuestion };
+
+export interface HistoryVisit {
+  what: Visited;
+  /** As it was called then. */
+  title: string;
+  atMs: number;
+}
+
+/** Where the person was on this device's map, the newest first. While it is `off` it is empty. */
+export interface HistoryDoc {
+  off: boolean;
+  visits: HistoryVisit[];
+}
+
+export type HistoryChange =
+  | { kind: "visit"; visit: HistoryVisit }
+  /** Takes the visits of that moment out. */
+  | { kind: "remove"; atMs: number }
+  | { kind: "empty" }
+  /** Turned off, it is emptied and nothing is written. */
+  | { kind: "turn"; off: boolean };
 
 // ── What a feature publishes ─────────────────────────────────────────────────────────────────
 
@@ -329,6 +370,11 @@ export interface PlacesPort {
   doc: Live<PlacesDoc | null>;
   /** Change what is kept. Rejects when keeper refused it; the doc then stays as it was. */
   change(change: PlacesChange): Promise<void>;
+  /** Where the person was, kept beside it. Absent where nothing is kept. */
+  history?: {
+    doc: Live<HistoryDoc | null>;
+    change(change: HistoryChange): Promise<void>;
+  };
   /** Every feature this window can show, in the order the map offers them. */
   feeds: Live<readonly PlaceVm[]>;
   /**

@@ -36,6 +36,7 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
 import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
@@ -171,7 +172,7 @@ export const desktopJourneyShell: JourneyShell = {
   openLink: openKeeperLink,
   openAddress: openUrl,
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
-  places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
+  places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),

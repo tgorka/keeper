@@ -1,0 +1,18 @@
+{
+  "made": [
+    ["Harbor walk", "harbor-walk"],
+    ["Żółw & plan 2026", "zolw-plan-2026"],
+    ["  Łódź, Kraków — Gdańsk  ", "lodz-krakow-gdansk"],
+    ["Straße nach Ærø", "strasse-nach-aero"],
+    ["Ana's notes", "anas-notes"],
+    ["2026", "2026"],
+    ["C++ / Rust", "c-rust"],
+    ["--- draft ---", "draft"],
+    ["日本", "saved"],
+    ["", "saved"],
+    ["Quarterly report of the northern harbour district", "quarterly-report-of-the-northern-harbour"],
+    ["ABCDEFGHIJ ABCDEFGHIJ ABCDEFGHIJ ABCDEF X", "abcdefghij-abcdefghij-abcdefghij-abcdef"]
+  ],
+  "admitted": ["a", "7", "harbor-walk", "a-", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+  "refused": ["", "-a", "A", "a b", "ż", "a_b", "/a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+}

@@ -144,6 +144,9 @@ fn a_journey_window_has_the_flags_and_not_the_device() {
         "journey_places_get",
         "journey_places_change",
         "journey_places_watch",
+        "journey_history_get",
+        "journey_history_change",
+        "journey_history_watch",
     ] {
         assert!(admits("main", name), "{name}");
         assert!(admits(&journey, name), "{name}");

@@ -5416,6 +5416,7 @@ dependencies = [
  "tracing",
  "ts-rs",
  "ulid 1.2.1",
+ "unicode-normalization",
 ]
 
 [[package]]

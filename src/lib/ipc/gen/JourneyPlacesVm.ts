@@ -3,7 +3,18 @@ import type { JourneyPinVm } from "./JourneyPinVm";
 import type { JourneySavedSearchVm } from "./JourneySavedSearchVm";
 
 /**
- * What keeper keeps of the river map for the person on this device: five flag slots, the saved
- * searches, and the notices acknowledged with when.
+ * What keeper keeps of the river map for the person on this device: five flag slots, what is pinned
+ * without a flag, the saved searches, the command of each saved thing, and the notices acknowledged
+ * with when.
  */
-export type JourneyPlacesVm = { pins: Array<JourneyPinVm | null>, searches: Array<JourneySavedSearchVm>, seen: { [key in string]?: number }, };
+export type JourneyPlacesVm = { pins: Array<JourneyPinVm | null>, 
+/**
+ * What is pinned without a flag, in the order it was pinned. A pin is here or in a slot, never
+ * in both.
+ */
+more?: Array<JourneyPinVm>, searches: Array<JourneySavedSearchVm>, 
+/**
+ * The command of each saved thing, without its slash, by the thing's key: `place:<id>`,
+ * `node:<link>` or `search:<id>`.
+ */
+commands?: { [key in string]?: string }, seen: { [key in string]?: number }, };

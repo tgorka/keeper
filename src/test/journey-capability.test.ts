@@ -113,6 +113,7 @@ describe("the detached journey window", () => {
       "journey_hold_close",
       "journey_close",
       "journey_places_watch",
+      "journey_history_watch",
       "files_readonly_text",
     ]) {
       expect(COMMANDS_RS).toMatch(new RegExp(`::${command},`));
