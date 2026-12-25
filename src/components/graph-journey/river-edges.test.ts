@@ -59,7 +59,7 @@ it("lands each incoming arrow on the full row and keeps the names by their own s
   ]);
   const rows = new Map([["row", { left: 620, right: 1090, y: 320 }]]);
   const links = drawnEdges(edges, boxes, rows, { ...room, writing: true });
-  const ends = links.map((link) => Number(link.path.split(" ").at(-1)));
+  const ends = links.map((link) => Number(link.path.split(" ").pop()));
   expect(ends[1]).toBeLessThan(ends[2]);
   expect(ends[2]).toBeLessThan(ends[0]);
   for (const link of links) {

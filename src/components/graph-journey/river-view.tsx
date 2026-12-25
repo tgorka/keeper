@@ -233,7 +233,7 @@ import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from ".
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 import { writingBounds, writingLayout } from "./writing-layout";
-import { WritingPreview } from "./writing-preview";
+import { LaterWritingPreview } from "./writing-preview-later";
 import { WritingStone } from "./writing-stone";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
@@ -1265,7 +1265,7 @@ function JourneyMap(
             <>
               {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
               {writing && previewNode && (
-                <WritingPreview
+                <LaterWritingPreview
                   key={previewNode.id}
                   node={previewNode}
                   hit={previewHit}
