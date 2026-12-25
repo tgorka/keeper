@@ -6,6 +6,7 @@
 import { logFailure } from "@/lib/failure";
 import type { Erased, PageAct } from "../acts";
 import { HEADS, JOURNAL_NAME, PICTURES } from "../waits";
+import { inOrder } from "./journal-order";
 
 /** Where a page lies on its drive, or is to be made. */
 export interface PageLies {
@@ -171,23 +172,6 @@ const picturesOf = (owner: string): IDBKeyRange =>
 /** What waits under any name of this account. */
 const picturesFor = (principal: string): IDBKeyRange =>
   IDBKeyRange.bound([`${principal}\n`, ""], [`${principal}\n\uffff`, "\uffff"]);
-
-/** `heads` with their places among all that are `there`: a journal keeps its own, under another id too, a new one is last. */
-export function inOrder(
-  heads: readonly JournalHead[],
-  there: readonly JournalHead[],
-): JournalHead[] {
-  const placeOf = new Map(there.map(({ writer, order }) => [writer, order]));
-  let last = there.reduce((most, { order }) => Math.max(most, order ?? 0), 0);
-  return heads.map((head) => {
-    let order = placeOf.get(head.writer);
-    if (order === undefined) {
-      last += 1;
-      order = last;
-    }
-    return { ...head, order };
-  });
-}
 
 function change(transaction: IDBTransaction, what: JournalChange): void {
   const [heads, texts, acts, pictures] = ALL.map((name) => transaction.objectStore(name));
