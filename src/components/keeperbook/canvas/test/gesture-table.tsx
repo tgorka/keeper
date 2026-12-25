@@ -634,7 +634,7 @@ function begin(g: Way, board: boolean): Ctx {
     page,
     () => {},
     () => c.may,
-    () => {},
+    true,
   );
   c.view = mount(model, c.tools, {
     onGesture: c.gestures,

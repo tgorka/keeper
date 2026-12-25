@@ -23,12 +23,13 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
   };
 });
 // jsdom has no IndexedDB; the store itself is looked at in a browser.
-vi.mock("@/lib/keeperbook/session/drafts", async (importOriginal) => {
-  const { memoryDrafts } = await import("@/lib/keeperbook/session/fake-drive");
-  const drafts = memoryDrafts();
+vi.mock("@/lib/keeperbook/session/journal-store", async (importOriginal) => {
+  const { MemoryDisk, MemoryLocks } = await import("@/lib/keeperbook/session/memory-store");
+  const [disk, locks] = [new MemoryDisk(), new MemoryLocks()];
   return {
-    ...(await importOriginal<typeof import("@/lib/keeperbook/session/drafts")>()),
-    pageDrafts: () => drafts,
+    ...(await importOriginal<typeof import("@/lib/keeperbook/session/journal-store")>()),
+    journalStore: () => disk,
+    journalLocks: () => locks,
   };
 });
 // Thumbnails need a canvas; their own tests have one.
@@ -112,12 +113,14 @@ it("a person who lost their role saves a copy with what was not sent, and is in 
     mine.model.apply({ kind: "add", elements: [strokeElement("unsent")] });
     drive.follow("p1", { kind: "role_lost", role: "none" });
   });
-  fireEvent.click(await screen.findByRole("button", { name: "Save a copy" }));
-  await waitFor(() => expect(paths()).toContain(`${WORK}/One 2.page.html`));
+  // Each step waits for what ends it, not for a clock: a slow machine is no failure.
+  const open = new Promise((resolve) => book.subscribe(({ page }) => resolve(page?.title)));
+  fireEvent.click(screen.getByRole("button", { name: "Save a copy" }));
+  await act(() => drive.until(() => paths().includes(`${WORK}/One 2.page.html`)));
   const copy = [...drive.files.values()].find((file) => file.path.endsWith("One 2.page.html"));
   expect(copy?.text).toContain(stroke("unsent"));
   expect(copy?.text).toContain("Words on it");
-  expect(book.getState().page?.title).toBe("One 2");
+  await act(async () => expect(await open).toBe("One 2"));
   await mine.close();
 });
 

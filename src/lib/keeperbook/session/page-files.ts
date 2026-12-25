@@ -5,7 +5,9 @@
  */
 import type { CoreClient } from "@/lib/core";
 import { isCoreError } from "@/lib/core";
+import { logFailure } from "@/lib/failure";
 import { filesReadonlyBytes, filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { foldName } from "../page-name";
 
 export interface DomainTarget {
   readonly server: string;
@@ -35,6 +37,12 @@ export type RefusalKind =
   | "forbidden"
   | "too_large"
   | "not_text"
+  /** The file has another version than the one named, or a put of it waits on this device: nothing was written. */
+  | "changed"
+  /** The name is taken: nothing was made. */
+  | "exists"
+  /** This core does not know a word of the question. */
+  | "not_understood"
   | "other";
 
 export class FileRefusal extends Error {
@@ -61,6 +69,9 @@ export function refusalOf(error: unknown): FileRefusal {
   }
   const { code, reason, message } = error;
   const kind = ((): RefusalKind => {
+    if (reason === "files.changed") return "changed";
+    if (reason === "files.exists") return "exists";
+    if (code === "INVALID_ARGUMENT") return "not_understood";
     if (reason === "not_held" || reason === "unknown_operation") return "not_held";
     if (code === "UNAVAILABLE" || reason === "offline" || reason === "unanswered") return "offline";
     if (reason === "too_large") return "too_large";
@@ -72,6 +83,11 @@ export function refusalOf(error: unknown): FileRefusal {
     return "other";
   })();
   return new FileRefusal(kind, message);
+}
+
+/** Whether revision `a` of a file came after `b`: the server counts them up. */
+export function isLater(a: string, b: string): boolean {
+  return a.length === b.length ? a > b : a.length > b.length;
 }
 
 type Bag = Record<string, unknown>;
@@ -99,12 +115,31 @@ function entryOf(raw: unknown): FileEntry | null {
 
 /** What became of a put. */
 export type PutResult =
-  /** The drive has it. */
-  | { readonly kind: "saved"; readonly entryId: string; readonly contentId: string | null }
-  /** This device sends it when it can. */
-  | { readonly kind: "queued"; readonly entryId: string; readonly contentId: string | null }
-  /** Another version was there first: these bytes lie beside it, at `copyId`. */
-  | { readonly kind: "copy"; readonly copyId: string | null };
+  | {
+      /** The drive took it. */
+      readonly kind: "saved";
+      readonly entryId: string;
+      readonly contentId: string | null;
+      /** Where the file holds exactly these bytes; `null` where nobody said that it does. */
+      readonly revision: string | null;
+    }
+  | {
+      /** This device sends it when it can, or somebody still has to say that it arrived. */
+      readonly kind: "waiting";
+      readonly entryId: string;
+      readonly contentId: string | null;
+      /** The server was not reached. */
+      readonly queued: boolean;
+      /** A person decides about it: sending it again would only ask them twice. */
+      readonly proposed: boolean;
+    }
+  /** Another version was there first: these bytes lie in a file of their own beside it. */
+  | { readonly kind: "copy"; readonly contentId: string | null };
+
+/** Never "whatever is there": a new version of the one these bytes were made from, or a new file. */
+export type PutPlace =
+  | { readonly entry: string; readonly expected: string }
+  | { readonly drive: string; readonly path: string };
 
 /** The most bytes `files.put` takes inline (3 MiB less 64 KiB), and the most a page is read back of. */
 export const PUT_MAX_BYTES = 3 * 1024 * 1024 - 64 * 1024;
@@ -127,12 +162,15 @@ function putResult(answer: unknown): PutResult {
     const why = textIn(bag, "refused") ?? textIn(bag, "dropped") ?? "";
     throw new FileRefusal(FORBIDDEN.test(why) ? "forbidden" : "other", why);
   }
-  if (outcome === "conflict_copy") {
-    return { kind: "copy", copyId: isBag(bag.conflict) ? textIn(bag.conflict, "entry_id") : null };
-  }
-  if (outcome === "queued") return { kind: "queued", entryId, contentId };
+  if (outcome === "conflict_copy") return { kind: "copy", contentId };
   const made = isBag(bag.recreated) ? textIn(bag.recreated, "entry_id") : null;
-  return { kind: "saved", entryId: made ?? entryId, contentId };
+  if (outcome === "accepted" || made !== null) {
+    const revision = textIn(bag, "revision");
+    return { kind: "saved", entryId: made ?? entryId, contentId, revision };
+  }
+  // `queued`, `sent`, `proposed`, and whatever a later core says: none of them is "the drive has it".
+  const [queued, proposed] = [outcome === "queued", outcome === "proposed"];
+  return { kind: "waiting", entryId, contentId, queued, proposed };
 }
 
 /** The shell's reads of the device cache; a test gives its own. */
@@ -160,15 +198,15 @@ export interface PageFiles {
   drives(): Promise<{ name: string; rootId: string }[]>;
   /** Everything in a folder; `null` where there is no such folder. */
   list(at: { drive: string; path: string }): Promise<FileEntry[] | null>;
-  put(
-    at: { entry: string } | { drive: string; path: string },
-    bytes: Uint8Array,
-  ): Promise<PutResult>;
+  /** Refused with `changed` or `exists` rather than written over anything the caller has not read. */
+  put(at: PutPlace, bytes: Uint8Array): Promise<PutResult>;
   /** Makes the folder, and every one above it that is missing. */
   folder(drive: string, path: string): Promise<string>;
   move(entryId: string, drive: string, to: string): Promise<void>;
   /** To the drive's trash, as every file: its versions stay with the server. */
   remove(entryId: string): Promise<void>;
+  /** The same of this very version only; `changed` where it is another, or the core cannot promise it. */
+  removeVersion(entryId: string, revision: string): Promise<void>;
 }
 
 /** The most pages of one folder read: 100 of 500 entries. */
@@ -190,6 +228,62 @@ export function pageFiles(
     const outcome = isBag(answer) ? textIn(answer, "outcome") : null;
     if (outcome === "refused" || outcome === "dropped") putResult(answer);
   };
+  const call = client.call as (operation: string, input: unknown) => Promise<unknown>;
+  /** Whether the core takes `expected_revision` and `create`. */
+  let relies = true;
+
+  /**
+   * With a core that writes over whatever is there: looks before and after, and puts back what it went
+   * over, so that both versions stand in the file's history and the caller hears of the other one.
+   */
+  async function putAndLook(at: PutPlace, put: () => Promise<PutResult>): Promise<PutResult> {
+    if ("entry" in at) {
+      if ((await files.stat(at.entry)).revision !== at.expected) {
+        throw new FileRefusal("changed", "the file has another version");
+      }
+    } else {
+      const above = at.path.slice(0, Math.max(0, at.path.lastIndexOf("/")));
+      const beside = (await files.list({ drive: at.drive, path: above })) ?? [];
+      const name = foldName(at.path.slice(above === "" ? 0 : above.length + 1));
+      if (beside.some((one) => foldName(one.name) === name)) {
+        throw new FileRefusal("exists", "the name is taken");
+      }
+    }
+    const result = await put();
+    if (result.kind !== "saved") return result;
+    const answer = await told(
+      call("files.versions", { target, entry: result.entryId, limit: 2 }),
+    ).catch((error: unknown) => {
+      logFailure("keeperbook.versions")(error);
+      return null;
+    });
+    // Not told: nobody can say what it went over, so nobody says that it is safe either.
+    if (!isBag(answer) || !Array.isArray(answer.versions)) return { ...result, revision: null };
+    const [mine, under] = answer.versions.map((one: unknown) => ({
+      revision: isBag(one) ? textIn(one, "revision") : null,
+      contentId: isBag(one) ? textIn(one, "content_id") : null,
+    }));
+    if (mine?.contentId == null || mine.contentId !== result.contentId) {
+      return { ...result, revision: null };
+    }
+    // A version is named by the revision that gave the file its content; a rename since raises the file's own.
+    const known = "entry" in at && under?.revision != null && !isLater(under.revision, at.expected);
+    if (under?.revision == null || known) {
+      return { ...result, revision: mine.revision };
+    }
+    await told(
+      call("files.restore", {
+        target,
+        entry: result.entryId,
+        revision: under.revision,
+        over: mine.revision,
+      }),
+    );
+    throw "entry" in at
+      ? new FileRefusal("changed", "another version came first")
+      : new FileRefusal("exists", "another file came first");
+  }
+
   const files: PageFiles = {
     async stat(entryId) {
       const answer = await told(client.call("files.get", { target, entry: entryId }));
@@ -237,7 +331,18 @@ export function pageFiles(
     async put(at, bytes) {
       // Keeper's own editor, at the person's hand: the file keeps the mark that its text is theirs.
       const written = { content: toBase64(bytes), written: true };
-      return putResult(await told(client.call("files.put", { target, ...at, ...written })));
+      const place = "entry" in at ? { entry: at.entry } : { drive: at.drive, path: at.path };
+      const asked = { target, ...place, ...written };
+      if (relies) {
+        const only = "entry" in at ? { expected_revision: at.expected } : { create: true };
+        try {
+          return putResult(await told(call("files.put", { ...asked, ...only })));
+        } catch (error: unknown) {
+          if (refusalOf(error).kind !== "not_understood") throw error;
+          relies = false;
+        }
+      }
+      return putAndLook(at, async () => putResult(await told(call("files.put", asked))));
     },
     async folder(drive, path) {
       const make = async (at: string): Promise<string> => {
@@ -260,6 +365,16 @@ export function pageFiles(
     },
     async remove(entryId) {
       done(await told(client.call("files.delete", { target, entry: entryId })));
+    },
+    async removeVersion(entryId, revision) {
+      const asked = { target, entry: entryId, expected_revision: revision };
+      try {
+        if (relies) return done(await told(call("files.delete", asked)));
+      } catch (error: unknown) {
+        if (refusalOf(error).kind !== "not_understood") throw error;
+        relies = false;
+      }
+      throw new FileRefusal("changed", "this core cannot delete one version only");
     },
   };
   return files;

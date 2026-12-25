@@ -3,10 +3,10 @@
  * and where its text goes. Live while the server knows live files and the page is small enough;
  * alone otherwise, saved by itself.
  *
- * Three texts are kept apart. `model.text` is what the person sees. `base` is the last text known to
- * be with the others: on the drive, or taken by the live file. `live.view` is what the live file
- * makes of the page here. Whatever differs from `base` is in this device's drafts until it does not
- * (INV-1), and texts that went apart are brought together by element id, never by overwriting.
+ * What a person does is written down in the page's {@link Journal} the moment it is done, and the journal alone says
+ * what is safe (INV-1): `journal.confirmed` is called where the drive's file was seen to hold the work, or where the live file
+ * let it go to the server, and nowhere else. Whatever text the others bring, the unsent acts are done again on it by
+ * element id; no text is ever written over another.
  *
  * Nothing here is waited for by the pen (INV-4): an act changes the model at once and is sent after.
  */
@@ -15,6 +15,9 @@ import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
+import { type Erased, type PageAct, replay, together } from "../acts";
+import { parsePage } from "../format";
+import { foldName, isConflictCopy } from "../page-name";
 import {
   PAGE_ROOMY_BYTES,
   type PageModel,
@@ -25,53 +28,45 @@ import {
   type PageSessionState,
   type TextSplice,
 } from "../types";
-import { draftKey, type PageBirth, type PageDraft, type PageDrafts, WINDOW_ID } from "./drafts";
+import { Journal, type Orphan, orphansOf } from "./journal";
+import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
 import {
   type CacheReads,
   type DomainTarget,
-  type FileEntry,
-  type FileRefusal,
+  FileRefusal,
+  isLater,
   PAGE_MAX_BYTES,
   type PageFiles,
-  type PutResult,
   refusalOf,
 } from "./page-files";
-import {
-  changeOf,
-  elementAt,
-  lineOfElement,
-  mergePages,
-  pageChangeSet,
-  splicesOf,
-} from "./page-lines";
+import { changeOf, elementAt, lineOfElement, pageChangeSet, splicesOf } from "./page-lines";
 import { type PagePictures, type PictureTools, pagePictures } from "./pictures";
+import type { FileText } from "./recover";
 import { NOTICE_SENTENCE } from "./sentences";
 import { watchedModel } from "./watched-model";
 
-/** When what was written is saved. */
+/** When what was written is sent. It is on this device at once. */
 export const TIMES = {
   /** A page alone is saved this long after the last change… */
   quiet: 1_500,
   /** …and at the latest this long after the first. */
   latest: 10_000,
-  /** A draft is on this device this long after the last change, and at the latest after `draftLatest`. */
-  draft: 250,
-  draftLatest: 1_000,
   /** The live file is asked to let everything go this long after the last change. */
   settle: 600,
   /** A page that is not live asks this often what became of its file, and of the live service. */
   look: 15_000,
-  /** "Saving…" is told only of what takes longer. */
-  patience: 400,
 } as const;
 
+/** The most bytes a page may have to be written in by several people at once. */
+export const LIVE_MAX_BYTES = 512 * 1024;
 /** How often one save meets a version somebody else wrote meanwhile before it says so. */
 const MERGES = 4;
 /** How often a page its server closed is joined again at once. */
 const REJOINS = 2;
-/** How many looks bytes in the device's queue are waited for: five minutes of them. */
-const MOST_LOOKS = 20;
+/** What a page is called by that no drive has made yet. */
+const LOCAL = "new-";
 
+export const newLocalId = (): string => `${LOCAL}${crypto.randomUUID()}`;
 export const logPage = logFailure("keeperbook.session");
 /** A failure that only means "nothing there": in the log, and `null`. */
 export const orNull =
@@ -88,9 +83,14 @@ export interface PageSessionOptions {
   readonly entryId: string;
   /** What to call it until its text is read. */
   readonly title?: string;
+  /** Said by the place that opened it: this person may not write there. */
+  readonly readOnly?: boolean;
   /** Makes the model of a text: `createPageModel`, unless a test has its own. */
   readonly createModel?: (text: string) => PageModel;
-  readonly drafts?: PageDrafts;
+  readonly store?: JournalStore;
+  readonly locks?: JournalLocks;
+  /** Whose the page's journals are; the account at work, unless a test has its own. `null`: nobody is. */
+  readonly principal?: string | null;
   readonly reads?: CacheReads;
   readonly pictureTools?: PictureTools;
 }
@@ -99,10 +99,10 @@ export interface PageSessionOptions {
 export interface OpenedPage extends PageSession {
   /** The page's entry; it changes once when the drive makes a page that began here. */
   readonly entryId: string;
-  /** Settles once the drive has made a page that began here; at once for any other. */
+  /** Settles once a page that began here has its entry; at once for any other. */
   readonly made: Promise<string>;
   /** Where the page lies, `null` while nobody knows. */
-  readonly place: PageBirth | null;
+  readonly place: PageLies | null;
   /** Gives the page's file another name in its folder, and the page the title. */
   rename(fileName: string, title: string): Promise<void>;
   /** The file behind a picture of this page, for a copy in another one; `null` where this device has none. */
@@ -122,144 +122,206 @@ interface Live {
 
 export type Trouble = "gone" | "lost" | "not_held" | "conflict" | "failed" | null;
 
+/** What a page begins with. */
+export interface Opening {
+  readonly model: PageModel;
+  /** The file as it was read, `null` where it was not. */
+  readonly file: FileText | null;
+  /** The version of the file that is in the model's text. */
+  readonly revision: string | null;
+  readonly ahead: boolean;
+  readonly erased: Erased;
+  readonly unborn: boolean;
+  readonly mark: string | null;
+  readonly place: PageLies | null;
+  readonly trouble: Trouble;
+  readonly offline: boolean;
+  readonly orphans: readonly Orphan[];
+}
+
+export interface PageParts {
+  readonly principal: string;
+  readonly store: JournalStore;
+  readonly locks: JournalLocks;
+  readonly files: PageFiles;
+  /** This session's own name among the writers, and the lock that says it lives. */
+  readonly writer: string;
+  readonly release: () => void;
+}
+
 export class Page {
   private readonly client: CoreClient;
   private readonly target: DomainTarget;
-  private readonly drafts: PageDrafts;
   private readonly files: PageFiles;
   private readonly inner: PageModel;
   private readonly pictures: PagePictures;
   private readonly listeners = new Set<(state: PageSessionState) => void>();
+  readonly journal: Journal;
   readonly model: PageModel;
   readonly made: Promise<string>;
   private settleMade: (entryId: string) => void = () => {};
 
   entryId: string;
-  private readonly title: string;
-  private birth: PageBirth | null;
-  private base: string;
+  private at: PageLies | null;
   private live: Live | null = null;
   private joining = false;
   private rejoins = 0;
+  private readonly readOnly: boolean;
 
-  /** The versions of the file this page has taken in, by content; the revision once it is known. */
-  private readonly taken = new Map<string, string | null>();
-  /** Bytes this device still has to send for us: until the drive has them, no other put. */
-  private queued: { contentId: string; looks: number } | null = null;
-  /** Where the page was to be made, while that waits in the device's queue. */
-  private birthplace: PageBirth | null = null;
-  /** The live file ran ahead of the drive's: what is read there next may be from before. */
-  private mayBeOlder = false;
+  /** The version of the file that is in the page. */
+  private revision: string | null;
+  /** The page holds what that version lacks though nobody wrote it here: its live text ran ahead of it. */
+  private ahead: boolean;
+  /** What went from the page, whoever took it: it does not come back out of a text that is older. */
+  private readonly erased: Record<string, number>;
+  /** What was begun while this person could still write: it stands on the page and goes to nobody. */
+  private aside: PageAct[] = [];
+  /** A person decides about the bytes of this generation: they are not asked twice. */
+  private proposed = -1;
 
   private role: "editor" | "reader" = "editor";
   private trouble: Trouble = null;
   private offline = false;
   private wasOffline = false;
   private overLive = false;
+  /** Whether the server has live files for this page, as far as it was asked. */
+  private liveHere = true;
   private tooLarge = false;
   private busy = false;
-  private draftFailed = false;
   private saving: Promise<void> | null = null;
+  private settling: Promise<void> | null = null;
   private closed = false;
   /** When this window last wrote on it or was sent somebody's writing; 0 for never. */
   editedMs = 0;
-  private at: PageBirth | null;
   private picturesWait = false;
 
-  private draftTimer: ReturnType<typeof setTimeout> | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
   private lookTimer: ReturnType<typeof setTimeout> | null = null;
-  private patienceTimer: ReturnType<typeof setTimeout> | null = null;
-  private draftSince: number | null = null;
   private dirtySince: number | null = null;
-  private waitedLong = false;
-  /** Everything typed was handed to the live file and let go there. */
-  private settled = true;
-  private draftWrites: Promise<void> = Promise.resolve();
-  private hasDraft: boolean;
-  /** Whose drafts of this page this session has in hand: its own, and the one it was opened with. */
-  private readonly writers = new Set([WINDOW_ID]);
+  /** How often in a row the drive, or the live file, did not say that the work arrived. */
+  private unheard = 0;
   private bytes: number;
   private told: PageSessionState;
 
   constructor(
-    options: PageSessionOptions & { drafts: PageDrafts; files: PageFiles },
-    opened: {
-      model: PageModel;
-      base: string;
-      birth: PageBirth | null;
-      draft: PageDraft | null;
-      trouble: Trouble;
-      offline: boolean;
-      stat: FileEntry | null;
-      /** The content id of what the device's queue still has to send. */
-      queued: string | null;
-    },
-    /** The page has another key: the drive made it. */
-    private readonly onKey: (was: string, now: string) => void,
+    options: PageSessionOptions,
+    private readonly parts: PageParts,
+    opening: Opening,
+    /** The page has another entry: the drive made it. */
+    private readonly onEntry: (entryId: string) => void,
   ) {
+    const { target } = options;
     this.client = options.client;
-    this.target = options.target;
-    this.drafts = options.drafts;
-    this.files = options.files;
+    this.target = target;
+    this.files = parts.files;
     this.entryId = options.entryId;
-    this.title = options.title ?? "";
-    this.inner = opened.model;
-    this.base = opened.base;
-    this.birth = opened.queued === null ? opened.birth : null;
-    this.birthplace = opened.birth;
-    if (opened.queued !== null) this.queued = { contentId: opened.queued, looks: 0 };
-    this.hasDraft = opened.draft !== null;
-    if (opened.draft !== null) this.writers.add(opened.draft.writer);
-    this.trouble = opened.trouble;
-    this.offline = opened.offline;
-    this.bytes = bytesOf(opened.model.text).length;
-    if (opened.stat?.contentId != null) this.taken.set(opened.stat.contentId, opened.stat.revision);
-    this.at = opened.birth ?? opened.stat;
+    this.readOnly = options.readOnly ?? false;
+    this.inner = opening.model;
+    this.revision = opening.revision;
+    this.ahead = opening.ahead;
+    this.erased = { ...opening.erased };
+    let { doc } = this.inner;
+    this.inner.subscribe((change) => {
+      for (const id of change.touched ?? doc.elements.keys()) {
+        const was = doc.elements.get(id);
+        if (change.doc.elements.has(id)) delete this.erased[id];
+        else if (was !== undefined) this.erased[id] = was.rev;
+      }
+      doc = change.doc;
+    });
+    this.at = opening.place;
+    this.trouble = opening.trouble;
+    this.offline = opening.offline;
+    this.bytes = bytesOf(opening.model.text).length;
+    this.journal = new Journal(
+      parts.store,
+      {
+        principal: parts.principal,
+        server: target.server,
+        domain: target.domain,
+        entryId: this.entryId,
+        writer: parts.writer,
+        title: opening.model.doc.meta.title || (options.title ?? ""),
+        place: opening.place,
+        unborn: opening.unborn,
+        gone: opening.trouble === "gone",
+        mark: opening.mark,
+      },
+      () => this.tell(),
+    );
     this.model = watchedModel(
       this.inner,
-      (before, splices) => this.onLocal(before, splices),
+      (before, splices, act, kept) => this.onLocal(before, splices, act, kept),
       () => this.writable,
-      (before, splices) => this.onKept(before, splices),
+      true,
     );
-    this.made =
-      this.birth === null
-        ? Promise.resolve(this.entryId)
-        : new Promise((resolve) => {
-            this.settleMade = resolve;
-          });
+    this.made = opening.unborn
+      ? new Promise((resolve) => {
+          this.settleMade = resolve;
+        })
+      : Promise.resolve(this.entryId);
     this.pictures = pagePictures({
-      target: this.target,
+      target,
       files: this.files,
-      drafts: this.drafts,
-      page: this.key,
+      store: parts.store,
+      owners: () => this.journal.owners,
       tools: options.pictureTools,
       folder: async () => {
-        this.at ??= await this.files.stat(this.entryId);
-        const { at } = this;
-        const slash = at.path.lastIndexOf("/");
-        return { drive: at.drive, path: slash === -1 ? "" : at.path.slice(0, slash) };
+        const { drive, path } = await this.whereItLies();
+        return { drive, path: folderOf(path) };
       },
     });
     this.told = this.compute();
+    // Theirs are this window's from here on, before anything is written on the page.
+    if (opening.orphans.length > 0) {
+      void this.journal.adopt(opening.orphans, this.stand(this.inner.text));
+      const { file } = opening;
+      if (file !== null) this.confirmFrom(file.text, file.contentId, this.ahead);
+    }
     document.addEventListener("visibilitychange", this.onVisibility);
     window.addEventListener("pagehide", this.onHidden);
     window.addEventListener("online", this.onOnline);
     void this.start();
   }
 
-  private get key(): string {
-    return draftKey(this.target.server, this.target.domain, this.entryId);
-  }
-
-  private get dirty(): boolean {
-    return this.inner.text !== this.base;
-  }
-
   private get writable(): boolean {
-    return (
-      !this.closed && this.role === "editor" && this.trouble !== "lost" && this.trouble !== "gone"
+    return !this.closed && !this.reads && this.trouble !== "lost" && this.trouble !== "gone";
+  }
+
+  /** Whether this person only reads here. */
+  private get reads(): boolean {
+    return this.readOnly || this.role === "reader";
+  }
+
+  /** Whether there is work the drive may lack that may be sent. */
+  private get toSend(): boolean {
+    return this.writable && (this.journal.unsent.length > 0 || this.journal.head.unborn);
+  }
+
+  /** What stands under the acts to come: the page as it is before them, and what it goes back to. */
+  private stand(text: string): Stand {
+    const base = this.live?.state.baseRevision ?? null;
+    const revision = base !== null && this.isNews(base) ? base : this.revision;
+    const ahead = this.ahead || this.live !== null;
+    return { text, revision, ahead, erased: this.erased };
+  }
+
+  private isNews(revision: string): boolean {
+    return this.revision === null || isLater(revision, this.revision);
+  }
+
+  /** The unsent acts, done again on `text`. */
+  private again(text: string): string {
+    const { unsent } = this.journal;
+    return replay(
+      text,
+      unsent.map(({ act }) => act),
+      {
+        rows: this.inner.doc.bands.map(({ id }) => id),
+        mayBeThere: (index) =>
+          this.ahead || this.live !== null || this.journal.mayBeThere(unsent[index].g),
+      },
     );
   }
 
@@ -275,8 +337,8 @@ export class Page {
   }
 
   private notice(unsent: boolean): PageNotice | null {
-    if (this.draftFailed && unsent) return "device_failed";
-    if (unsent && (this.trouble === "lost" || this.role === "reader")) return "role_lost";
+    if (this.journal.failed && unsent) return "device_failed";
+    if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
     if (this.trouble === "gone") return "deleted";
     if (this.tooLarge) return "too_large";
     if (this.trouble === "not_held") return unsent ? "not_held" : null;
@@ -290,16 +352,17 @@ export class Page {
   }
 
   private compute(): PageSessionState {
-    const unsent = this.unsent;
+    const { unsent } = this;
     const notice = this.notice(unsent);
     const save = ((): PageSaveState => {
-      if (this.trouble === "lost" || this.role === "reader") return "read_only";
+      if (this.trouble === "lost" || this.reads) return "read_only";
       if (this.tooLarge) return "full";
-      if (this.trouble !== null && unsent) return "failed";
-      if (this.draftFailed && unsent) return "failed";
+      if (unsent && (this.trouble !== null || this.journal.failed)) return "failed";
+      // Every other word says that at least this device has it.
+      if (!this.journal.kept) return "saving";
       if (this.offline) return "offline";
       if (this.live?.state.noEligibleWriter === true) return "unsaved";
-      if (!unsent || !this.waitedLong) return "saved";
+      if (!unsent) return "saved";
       return this.live !== null || this.saving !== null ? "saving" : "unsaved";
     })();
     return {
@@ -325,29 +388,21 @@ export class Page {
     }));
   }
 
-  /** Whether this device's queue still has bytes of it: nobody can call them back. */
   get isQueued(): boolean {
-    return this.queued !== null;
+    return this.journal.head.handed.some(({ how }) => how === "waiting");
   }
 
-  /** Whether something written here is not with the others yet. */
+  /** Whether something written here is not known to be with the others. */
   private get unsent(): boolean {
-    return this.dirty || this.queued !== null || this.birth !== null || this.picturesWait;
+    return this.journal.holdsWork || this.picturesWait;
   }
 
   private tell(): void {
+    // The journal speaks while the page is still being put together.
+    if (this.told === undefined) return;
     if (!this.unsent) {
-      this.waitedLong = false;
       this.wasOffline = false;
       this.busy = false;
-      if (this.patienceTimer !== null) clearTimeout(this.patienceTimer);
-      this.patienceTimer = null;
-    } else if (!this.waitedLong && this.patienceTimer === null && !this.closed) {
-      this.patienceTimer = setTimeout(() => {
-        this.patienceTimer = null;
-        this.waitedLong = true;
-        this.tell();
-      }, TIMES.patience);
     }
     const next = this.compute();
     const was = this.told;
@@ -365,43 +420,37 @@ export class Page {
 
   // ---- What this person does ---------------------------------------------
 
-  private count(before: string, splices: readonly TextSplice[]): void {
+  private onLocal(
+    before: string,
+    splices: readonly TextSplice[],
+    act: PageAct,
+    kept: boolean,
+  ): void {
+    this.editedMs = Date.now();
     for (const { from, to, insert } of splices) {
       this.bytes += bytesOf(insert).length - bytesOf(before.slice(from, to)).length;
     }
-  }
-
-  /**
-   * A stroke that was under the pen when the right to write went: it is this device's alone. Nothing is sent, neither
-   * now nor by a later save, which ask `writable` themselves.
-   */
-  private onKept(before: string, splices: readonly TextSplice[]): void {
-    this.count(before, splices);
-    this.draftSoon();
+    // Before anything is sent: what is sent and not written down would be lost with its answer.
+    this.journal.act(act, this.stand(before));
+    if (act.meta !== undefined) this.journal.update({ title: act.meta.after.title });
+    if (kept) this.aside.push(act);
+    else if (this.live !== null) this.handOver(this.live, before, splices);
+    else this.saveSoon();
     this.tell();
   }
 
-  private onLocal(before: string, splices: readonly TextSplice[]): void {
-    this.editedMs = Date.now();
-    const text = this.inner.text;
-    this.count(before, splices);
-    this.settled = false;
-    const live = this.live;
-    if (live !== null) {
-      const exact = before === live.view;
-      const change = exact ? changeOf(splices, before.length) : pageChangeSet(live.view, text);
-      if (change.newLength === text.length) {
-        live.session.bridge().onEditChange(change);
-      } else {
-        live.session.bridge().onEditChange(pageChangeSet(live.view, text));
-      }
-      live.view = text;
-      this.settleSoon();
-    } else {
-      this.saveSoon();
-    }
-    this.draftSoon();
-    this.tell();
+  /** Gives the live file what the page has and it does not. */
+  private handOver(live: Live, before?: string, splices?: readonly TextSplice[]): void {
+    const { text } = this.inner;
+    if (text === live.view) return;
+    const exact =
+      splices !== undefined && before === live.view ? changeOf(splices, before.length) : null;
+    const change = exact?.newLength === text.length ? exact : pageChangeSet(live.view, text);
+    live.session.bridge().onEditChange(change);
+    live.view = text;
+    // Whatever was held back because this person could not write stands in it now.
+    this.aside = [];
+    this.settleSoon();
   }
 
   /** Takes a text the others have a part in; the person's own acts stay theirs to undo. */
@@ -412,71 +461,32 @@ export class Page {
     this.bytes = bytesOf(this.inner.text).length;
   }
 
-  // ---- The draft on this device ------------------------------------------
+  // ---- What arrived ------------------------------------------------------
 
-  private draftSoon(): void {
-    const now = Date.now();
-    this.draftSince ??= now;
-    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
-    const wait = Math.min(TIMES.draft, Math.max(0, this.draftSince + TIMES.draftLatest - now));
-    this.draftTimer = setTimeout(() => void this.draftNow(), wait);
-  }
-
-  /** The draft as it must be now: written while something is unsent, else taken away. */
-  private draftNow(): Promise<void> {
-    if (this.draftTimer !== null) clearTimeout(this.draftTimer);
-    this.draftTimer = null;
-    this.draftSince = null;
-    // One after another: what is written last is the last.
-    this.draftWrites = this.draftWrites.then(async () => {
-      try {
-        if (this.dirty || this.birth !== null || this.queued !== null) {
-          const draft: PageDraft = {
-            key: this.key,
-            server: this.target.server,
-            domain: this.target.domain,
-            entryId: this.entryId,
-            title: this.inner.doc.meta.title || this.title,
-            base: this.base,
-            text: this.inner.text,
-            changedMs: Date.now(),
-            writer: WINDOW_ID,
-            birth: this.birth ?? (this.queued === null ? null : this.birthplace),
-            queued: this.queued?.contentId ?? null,
-          };
-          this.hasDraft = true;
-          await this.drafts.put(draft);
-        } else if (this.hasDraft) {
-          await this.drafts.remove(this.key, this.writers);
-          this.hasDraft = false;
-        }
-        this.draftFailed = false;
-      } catch (error: unknown) {
-        logPage(error);
-        this.draftFailed = true;
-      }
-      this.tell();
-    });
-    return this.draftWrites;
-  }
-
-  /** `text` is with the others now. */
-  private agree(text: string): void {
-    this.base = text;
-    if (!this.dirty) {
-      this.dirtySince = null;
-      this.settled = true;
-    }
-    if (this.hasDraft || this.draftFailed) void this.draftNow();
+  /**
+   * What the drive's file says of the unsent work: it is the very bytes given to the drive, or every act is
+   * in it, whoever brought it there. The other way out of the journal is {@link settle}'s.
+   *
+   * `mayBeOlder`: the text is perhaps from before what the acts were done on, as a file is that its live text ran ahead
+   * of. What was added and is there has arrived; that something is not there proves nothing of who took it away.
+   */
+  private confirmFrom(text: string, contentId: string | null, mayBeOlder: boolean): void {
+    const { journal } = this;
+    const landed = journal.head.handed.filter(
+      (one) => one.contentId !== null && one.contentId === contentId,
+    );
+    for (const { g, since } of landed) journal.confirmed(g, since);
+    const { unsent } = journal;
+    if (unsent.length === 0 || (mayBeOlder && !unsent.every(({ act }) => onlyAdds(act)))) return;
+    if (this.again(text) === text) journal.confirmed(journal.latest);
   }
 
   // ---- Live --------------------------------------------------------------
 
   private async start(): Promise<void> {
-    this.picturesWait = !(await this.pictures.send());
-    if (this.birth === null) await this.join();
-    else await this.save();
-    if (this.live === null && this.dirty) this.saveSoon();
+    void this.sendPictures();
+    if (!this.journal.head.unborn) await this.join();
+    if (this.live === null && this.toSend) await this.save();
     this.lookLater();
     this.tell();
   }
@@ -484,20 +494,27 @@ export class Page {
   private async join(): Promise<void> {
     // Any other trouble may be over by now: a device binds its domains a while after it starts.
     const over = this.trouble === "gone" || this.trouble === "lost";
-    const possible = this.birth === null && this.queued === null && !over;
-    if (!possible || this.live !== null || this.joining || this.closed) return;
+    // Bytes that wait, or may have arrived, would come to the live file a second time as somebody else's.
+    const waits = this.journal.head.unborn || this.isOut;
+    this.joinLater = waits;
+    if (over || waits || this.live !== null || this.joining || this.closed) return;
     this.joining = true;
     try {
-      const answer = await this.askToJoin();
-      if (answer === null || this.closed) return;
-      const { LiveFileSession } = await import("@/components/viewers/live/live-file");
-      // A save under way ends first: the live file would get it as somebody else's change.
-      if (this.saving !== null) await this.saving;
-      if (this.closed || this.queued !== null) {
-        void this.leaveUnused();
-        return;
+      for (let round = 0; round < REJOINS; round += 1) {
+        const { revision } = this;
+        const answer = await this.askToJoin();
+        if (answer === null || this.closed) return;
+        const { LiveFileSession } = await import("@/components/viewers/live/live-file");
+        // A save under way ends first: the live file would get it as somebody else's change.
+        if (this.saving !== null) await this.saving;
+        if (this.closed) return void (await this.leaveUnused());
+        // The answer is from before the file changed: what was erased since would come back with it.
+        if (this.revision === revision && !this.isOut) {
+          return this.enter(answer, LiveFileSession);
+        }
+        await this.leaveUnused();
+        if (this.isOut) return;
       }
-      this.enter(answer, LiveFileSession);
     } finally {
       this.joining = false;
       this.tell();
@@ -516,12 +533,18 @@ export class Page {
     } catch (error: unknown) {
       const refusal = refusalOf(error);
       if (refusal.kind === "offline") this.offline = true;
+      if (refusal.kind === "not_held") this.liveHere = false;
       if (refusal.kind === "forbidden") this.role = "reader";
       logPage(error);
       return null;
     }
     this.overLive = answer.status === "too_large";
-    this.offline = answer.status === "offline";
+    // Neither has this device's core reached its server yet nor, for the last, held the drive.
+    this.liveHere = ["live", "read_only", "offline", "unavailable"].includes(answer.status);
+    this.offline = answer.status === "offline" || answer.status === "unavailable";
+    // Said with or without a live file to read along in.
+    if (answer.status === "read_only" || answer.role === "reader") this.role = "reader";
+    else if (answer.role === "editor") this.role = "editor";
     const joined = answer.status === "live" || answer.status === "read_only";
     return joined && answer.live_key != null ? answer : null;
   }
@@ -538,8 +561,13 @@ export class Page {
 
   private enter(answer: RawLiveJoinAnswer, Session: typeof LiveFileSession): void {
     const theirs = answer.text ?? "";
-    this.role = answer.role === "editor" ? "editor" : "reader";
-    const merged = mergePages(this.base, this.inner.text, theirs);
+    const base = answer.base_revision ?? null;
+    // It has not taken in yet what the file has, or nobody says: what it lacks is not erased.
+    const behind = this.revision !== null && (base === null || isLater(this.revision, base));
+    const under = behind ? together(theirs, this.inner.text, this.erased) : theirs;
+    const { unsent } = this.journal;
+    const acts = unsent.length > 0;
+    const next = acts ? this.again(under) : under;
     let live: Live | null = null;
     const attached = Session.attach(
       this.client,
@@ -550,16 +578,16 @@ export class Page {
         onState: (state) => {
           if (live !== null && this.live === live) this.onLiveState(live, state);
         },
-        onRemoteChange: (change, next) => {
-          if (live !== null && this.live === live) this.onRemote(live, change, next);
+        onRemoteChange: (change, text) => {
+          if (live !== null && this.live === live) this.onRemote(live, change, text);
         },
       },
       {
         typedBaseText: theirs,
-        currentViewText: merged,
+        currentViewText: next,
         diff: pageChangeSet,
-        // The page may be open in a window of its own too: by the clock, later is higher in both.
-        nextEditId: (last) => Math.max(last + 1, Date.now() * 1_000),
+        // The page may be open in another window too: the core tells what arrived by this name.
+        writer: `${this.parts.writer.slice(0, 40)}:${newLocalId().slice(-12)}`,
       },
     );
     if (attached.session === null) return;
@@ -569,24 +597,26 @@ export class Page {
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     this.saveTimer = null;
     this.offline = attached.state.linkState === "offline";
-    this.accept(merged);
-    // What the live file holds is with the others; a text this device could not send yet is not told
-    // apart from it while it is offline, so the older base stays then.
-    if (!this.offline) this.agree(theirs);
-    this.settled = !this.dirty;
-    if (!this.settled) this.settleSoon();
+    this.unheard = 0;
+    // A reader's own work stays on the page and out of the live file.
+    this.aside = live.view === next ? [] : unsent.map(({ act }) => act);
+    this.accept(next);
+    // Found again after a crash it must say that it may stand in the live file already.
+    if (acts) void this.journal.keepText(this.stand(this.inner.text));
+    if (acts || next !== theirs) this.settleSoon();
     this.onLiveState(live, live.session.currentState);
   }
 
   private onRemote(live: Live, change: ChangeSet, next: string): void {
-    if (this.inner.text === live.view) this.accept(next, splicesOf(change));
-    else this.accept(mergePages(live.view, this.inner.text, next));
+    const same = this.inner.text === live.view;
     live.view = next;
-    if (this.settled) this.agree(next);
+    if (same) this.accept(next, splicesOf(change));
+    else this.accept(replay(next, this.aside));
     this.tell();
   }
 
   private onLiveState(live: Live, state: LiveFileState): void {
+    const waited = live.state.outboxPending > 0;
     live.state = state;
     if (state.linkState === "offline") {
       this.offline = true;
@@ -594,80 +624,96 @@ export class Page {
     } else if (this.offline) {
       this.offline = false;
       this.settleSoon();
+    } else if (waited && state.outboxPending === 0 && this.toSend) {
+      this.unheard = 0;
+      this.settleSoon();
     }
+    if (state.role === "reader" || state.role === "editor") this.role = state.role;
     if (state.roleLost) {
       this.trouble = "lost";
       void this.dropLive(live);
     } else if (state.refusedCode === "files_live.entry_deleted") {
-      this.trouble = "gone";
-      void this.dropLive(live).then(() => this.keepAll());
+      void this.dropLive(live);
+      this.isGone();
     } else if (state.refusedPending && state.refusedCode === "files_live.too_large") {
       // The stroke that crossed the limit stays, and is saved as an ordinary file.
+      if (!this.overLive) void this.leaveFull(live);
       this.overLive = true;
-      void this.dropLive(live).then(() => this.save());
     } else if (state.closed) {
       void this.dropLive(live).then(() => this.afterClosing());
-    } else {
-      this.confirm(live);
     }
     this.tell();
-  }
-
-  /** Whether the live file has let everything go, and with it the draft. */
-  private confirm(live: Live): void {
-    const { state, session } = live;
-    if (!this.settled || this.offline || state.outboxPending > 0 || session.hasLocalPending()) {
-      return;
-    }
-    if (this.inner.text === live.view && this.dirty) this.agree(live.view);
   }
 
   private settleSoon(): void {
     if (this.settleTimer !== null) clearTimeout(this.settleTimer);
-    this.settleTimer = setTimeout(() => void this.settle(), TIMES.settle);
+    const wait = Math.min(5_000, TIMES.settle * 2 ** this.unheard);
+    this.settleTimer = setTimeout(() => void this.settle(), wait);
   }
 
-  private async settle(): Promise<void> {
+  /** Has the live file let everything go, and hears from it whether it did. */
+  private settle(): Promise<void> {
     if (this.settleTimer !== null) clearTimeout(this.settleTimer);
     this.settleTimer = null;
+    if (this.settling !== null) return this.settling.then(() => this.settle());
     const live = this.live;
-    if (live === null || this.settled) return;
-    const text = this.inner.text;
-    if (text !== live.view && this.writable) {
-      // The model wrote a merged line anew: the others get it as this page has it.
-      live.session.bridge().onEditChange(pageChangeSet(live.view, text));
-      live.view = text;
-    }
-    await live.session.flushNow();
-    if (this.live !== live) return;
-    if (live.session.hasLocalPending()) {
-      // Not taken: no connection to the core, or a newer change. Asked again by the next look.
-      return;
-    }
-    if (this.inner.text === text) this.settled = true;
-    this.confirm(live);
-    this.tell();
+    if (live === null || !this.toSend) return Promise.resolve();
+    this.settling = this.settleNow(live).finally(() => {
+      this.settling = null;
+      this.tell();
+    });
+    return this.settling;
   }
 
-  /** Ends the live part; what it did not take stays in the page, and in its draft. */
+  private async settleNow(live: Live): Promise<void> {
+    this.handOver(live);
+    const g = this.journal.latest;
+    const gone = await live.session.letGo();
+    if (this.live !== live) return;
+    if (gone) {
+      this.unheard = 0;
+      this.rejoins = 0;
+      this.journal.confirmed(g);
+    } else if (!this.offline) {
+      this.unheard += 1;
+      this.settleSoon();
+    }
+  }
+
+  /**
+   * The page has grown over what the live file takes. That is saved first, so that this page is put over all it holds:
+   * over an older file, words that are in both would come to the live text once more.
+   */
+  private async leaveFull(live: Live): Promise<void> {
+    await this.saveLive(live);
+    await this.dropLive(live);
+    await this.save();
+  }
+
+  /** Where the live file does not say that the work arrived: has it saved, and looks for it in the file. */
+  private async saveLive(live: Live): Promise<void> {
+    if (this.offline || !this.writable) return;
+    try {
+      const { checkpointed, text, baseRevision } = await live.session.checkpoint();
+      if (!checkpointed || this.live !== live) return;
+      if (this.isNews(baseRevision)) this.revision = baseRevision;
+      this.confirmFrom(text, null, false);
+    } catch (error: unknown) {
+      logPage(error);
+    }
+  }
+
+  /** Ends the live part; what it did not let go is still in the journal. */
   private async dropLive(live: Live): Promise<void> {
     if (this.live !== live) return;
+    const { revision } = this.stand("");
     this.live = null;
     if (this.settleTimer !== null) clearTimeout(this.settleTimer);
     this.settleTimer = null;
-    if (!live.session.hasLocalPending() && live.state.outboxPending === 0 && !this.offline) {
-      this.base = live.session.shadowText();
-    }
-    this.mayBeOlder = true;
-    await this.draftNow();
-    await live.session.leave(true, this.base);
-  }
-
-  /** The file is gone: all of the page is what only this device has. */
-  private keepAll(): void {
-    this.base = "";
-    void this.draftNow();
-    this.tell();
+    this.revision = revision;
+    this.ahead = true;
+    if (live.state.closed) await live.session.abandon();
+    else await live.session.leave(true);
   }
 
   private async afterClosing(): Promise<void> {
@@ -676,204 +722,307 @@ export class Page {
       this.rejoins += 1;
       await this.join();
     }
-    if (this.live === null && this.dirty) await this.save();
+    if (this.live === null && this.toSend) await this.save();
+  }
+
+  /** The file is gone: the page as it is here is all there is of it. */
+  private isGone(): void {
+    this.trouble = "gone";
+    this.journal.update({ gone: true, unborn: false });
+    void this.journal.keepText(this.stand(this.inner.text));
+    this.tell();
   }
 
   // ---- Alone -------------------------------------------------------------
 
   private saveSoon(): void {
-    if (this.live !== null || this.closed) return;
+    if (this.live !== null || this.closed || !this.toSend) return;
     const now = Date.now();
     this.dirtySince ??= now;
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
-    const wait = Math.min(TIMES.quiet, Math.max(0, this.dirtySince + TIMES.latest - now));
+    const wait =
+      this.unheard > 0
+        ? Math.min(TIMES.look, 1_000 * 2 ** this.unheard)
+        : Math.min(TIMES.quiet, Math.max(0, this.dirtySince + TIMES.latest - now));
     this.saveTimer = setTimeout(() => void this.save(), wait);
   }
 
-  private save(): Promise<void> {
+  /** Takes in what others wrote to the file, then sends what is unsent unless told to only look. */
+  private save(send = true): Promise<void> {
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     this.saveTimer = null;
-    if (this.saving !== null)
-      return this.saving.then(() => (this.dirty ? this.saveSoon() : undefined));
-    if (this.live !== null || !this.writable || (!this.dirty && this.birth === null)) {
-      return Promise.resolve();
-    }
-    const unborn = this.birth !== null;
-    this.saving = this.saveNow()
+    if (this.saving !== null) return this.saving.then(() => this.saveSoon());
+    if (this.live !== null || this.closed || (send && !this.toSend)) return Promise.resolve();
+    if (send && this.goesLive) return this.liveAgain();
+    this.saving = this.saveNow(send)
       .catch((error: unknown) => this.refused(refusalOf(error)))
       .finally(() => {
         this.saving = null;
         this.dirtySince = null;
-        void this.draftNow();
-        this.tell();
         const blocked = this.trouble !== null || this.offline || this.tooLarge;
-        if (this.dirty && !blocked && this.queued === null) this.saveSoon();
-        // Its file is there now: others can be on it from here on.
-        if (unborn && this.birth === null) void this.join();
+        if (send && !blocked) this.saveSoon();
+        this.tell();
+        // Its file is there now, or is small enough again: others can be on it from here on.
+        if (send && !blocked && !this.toSend && !this.joining && this.mayBeLive) void this.join();
       });
     this.tell();
     return this.saving;
   }
 
+  /**
+   * What stands here and not in the file came by the live file, or goes there: put into the file as well it
+   * would reach the live text a second time, as somebody else's words.
+   */
+  private get goesLive(): boolean {
+    return this.ahead && this.liveHere && !this.overLive;
+  }
+
+  /** Whether bytes given to the drive may still come to its file, so that the page waits for them before it is live. */
+  private get isOut(): boolean {
+    return this.journal.head.handed.length > 0 && !this.goesLive;
+  }
+
+  private async liveAgain(): Promise<void> {
+    await this.join();
+    if (this.live !== null || this.closed || this.joining) return;
+    if (!this.goesLive) return this.save();
+    this.unheard += 1;
+    if (!this.offline && this.trouble === null) this.saveSoon();
+  }
+
+  /** Whether joining may give more than it gave last time. */
+  private get mayBeLive(): boolean {
+    return this.live === null && (this.joinLater || (this.overLive && this.bytes < LIVE_MAX_BYTES));
+  }
+  private joinLater = false;
+
   private refused(refusal: FileRefusal): void {
     logPage(refusal);
-    if (refusal.kind === "offline") {
+    const { kind } = refusal;
+    if (kind === "offline") {
       this.offline = true;
       this.wasOffline = true;
-    } else if (refusal.kind === "forbidden") {
-      this.trouble = "lost";
-    } else if (refusal.kind === "gone") {
-      this.trouble = this.birth === null ? "gone" : "failed";
-      if (this.trouble === "gone") this.keepAll();
-    } else if (refusal.kind === "not_held") this.trouble = "not_held";
+    } else if (kind === "forbidden") this.trouble = "lost";
+    else if (kind === "gone" && !this.journal.head.unborn) this.isGone();
+    else if (kind === "not_held") this.trouble = "not_held";
     else this.trouble = "failed";
   }
 
-  private async saveNow(): Promise<void> {
-    if (this.queued !== null) await this.takeOthers();
-    if (this.queued !== null) return;
-    /** Copies the drive kept of our own text beside the other's: taken away once all is one page. */
-    const copies: string[] = [];
+  /** Not heard of, though nothing newer is there either: it waits on this device, or is on its way back. */
+  private stillWaits(): void {
+    this.unheard += 1;
+  }
+
+  private async saveNow(send: boolean): Promise<void> {
     for (let round = 0; round < MERGES; round += 1) {
-      if (this.birth === null) await this.takeOthers();
-      if (!this.dirty && this.birth === null) return this.dropCopies(copies);
-      const text = this.inner.text;
+      if (this.journal.head.unborn && !(await this.isMade())) {
+        if (!send || !(await this.bear())) return;
+        continue;
+      }
+      await this.takeOthers();
+      if (!send || !this.toSend || this.live !== null) return this.dropStrays();
+      const { text } = this.inner;
+      const g = this.journal.latest;
+      if (this.proposed === g || this.revision === null) return;
       const bytes = bytesOf(text);
       this.tooLarge = bytes.length > PAGE_MAX_BYTES;
       if (this.tooLarge) return;
-      const put =
-        this.birth === null
-          ? await this.files.put({ entry: this.entryId }, bytes)
-          : await this.bear(this.birth, bytes);
-      if (put === null) continue;
-      if (put.kind === "copy") {
-        if (put.copyId !== null) copies.push(put.copyId);
+      const { revision } = this;
+      const place = { entry: this.entryId, expected: revision };
+      const put = await this.give(g, () => this.files.put(place, bytes));
+      if (put === "refused") {
+        if (await this.takeOthers()) continue;
+        return this.stillWaits();
+      }
+      if (put.kind === "copy") continue;
+      this.trouble = null;
+      if (put.kind === "waiting") return;
+      if (put.entryId !== "" && put.entryId !== this.entryId) await this.isNow(put.entryId);
+      if (put.revision !== null) {
+        this.holds(put.revision, g);
         continue;
       }
-      this.trouble = null;
-      if (put.contentId !== null && !this.taken.has(put.contentId)) {
-        this.taken.set(put.contentId, null);
-      }
-      if (put.kind === "queued") {
-        this.queued = { contentId: put.contentId ?? "", looks: 0 };
-        this.birthplace = this.birth;
-        this.offline = true;
-        this.wasOffline = true;
-        if (this.birth !== null) await this.born(put.entryId);
-        return;
-      }
-      this.offline = false;
-      this.mayBeOlder = false;
-      if (put.entryId !== "" && put.entryId !== this.entryId) await this.born(put.entryId);
-      this.birth = null;
-      this.agree(text);
-      return this.dropCopies(copies);
+      // Taken, and nobody says that the file holds just this: the file itself is asked.
+      await this.takeOthers();
+      if (this.journal.head.handed.some((one) => one.g === g)) return this.stillWaits();
     }
-    this.trouble = "conflict";
-  }
-
-  private async dropCopies(copies: readonly string[]): Promise<void> {
-    // Every stroke of them is in the page the drive just took.
-    for (const copy of copies) await this.files.remove(copy).catch(logPage);
+    if (this.toSend) this.trouble = "conflict";
   }
 
   /**
-   * Makes the file of a page that began here, never over one that has its name: `null` when another
-   * took the name, and this page has the next one. An earlier try may have landed though its answer
-   * was lost; that file is ours.
+   * Gives the drive the bytes of everything up to `g`, written down as given before they go. `"refused"`:
+   * the file has another version than they were made from, or the name is taken; nothing was written.
    */
-  private async bear(birth: PageBirth, bytes: Uint8Array): Promise<PutResult | null> {
-    const slash = birth.path.lastIndexOf("/");
-    const [folder, name] = [birth.path.slice(0, slash), birth.path.slice(slash + 1)];
-    const listed = await this.files.list({ drive: birth.drive, path: folder });
-    // The first page of a notebook brings its folder with it.
-    if (listed === null) await this.files.folder(birth.drive, folder);
-    const beside = listed ?? [];
-    const fold = (one: string) => one.normalize("NFC").toLowerCase();
-    const there = beside.find((one) => fold(one.name) === fold(name));
-    if (there === undefined) return this.files.put(birth, bytes);
-    await this.files.bring(there.id);
-    const text = await this.files.text(there.id).catch(orNull(logPage));
-    if (
-      text !== null &&
-      firstBand(text) !== null &&
-      firstBand(text) === firstBand(this.inner.text)
-    ) {
-      this.accept(mergePages(this.base, this.inner.text, text));
-      await this.born(there.id);
-      this.agree(text);
-      return null;
+  private async give<T extends Awaited<ReturnType<PageFiles["put"]>>>(
+    g: number,
+    put: () => Promise<T>,
+  ): Promise<T | "refused"> {
+    await this.journal.hand(g);
+    if (this.closed) throw new FileRefusal("other", "the page was closed");
+    let result: T;
+    try {
+      result = await put();
+    } catch (error: unknown) {
+      const { kind } = refusalOf(error);
+      // No answer is no refusal: they may have arrived.
+      if (kind !== "offline" && kind !== "other") this.journal.handed(g, null);
+      if (kind === "changed" || kind === "exists") return "refused";
+      throw error;
     }
-    const names = new Set(beside.map((one) => fold(one.name)));
-    let next = 2;
-    const numbered = () => name.replace(/( \d+)?(\.page\.html)$/i, ` ${next}$2`);
-    while (names.has(fold(numbered()))) next += 1;
-    this.birth = { drive: birth.drive, path: `${folder}/${numbered()}` };
-    this.at = this.birth;
-    return null;
+    const { contentId } = result;
+    this.offline = result.kind === "waiting" && result.queued;
+    if (this.offline) this.wasOffline = true;
+    if (result.kind === "copy") {
+      this.journal.handed(g, null);
+      if (contentId !== null) this.journal.stray(contentId);
+    } else this.journal.handed(g, { contentId, how: "waiting" });
+    if (result.kind === "waiting") {
+      if (result.proposed) this.proposed = g;
+      else this.stillWaits();
+    }
+    return result;
+  }
+
+  /** The file holds exactly the page as it was with everything up to `g`. */
+  private holds(revision: string, g: number): void {
+    this.revision = revision;
+    this.ahead = false;
+    this.unheard = 0;
+    this.journal.confirmed(g);
+  }
+
+  /** Whether the drive has made the page's file by now: one that waited in the queue. */
+  private async isMade(): Promise<boolean> {
+    if (this.entryId.startsWith(LOCAL)) return false;
+    try {
+      await this.files.stat(this.entryId);
+    } catch (error: unknown) {
+      if (refusalOf(error).kind === "gone") return false;
+      throw error;
+    }
+    this.isBorn();
+    return true;
+  }
+
+  private isBorn(): void {
+    this.joinLater = true;
+    this.journal.update({ unborn: false });
+    this.settleMade(this.entryId);
+  }
+
+  /**
+   * Makes the file of a page that began here, never over one that has its name. Whether there is more to do
+   * now: another took the name and this page has the next one, or its file was there though the answer was lost.
+   */
+  private async bear(): Promise<boolean> {
+    const { place, mark } = this.journal.head;
+    if (place === null) throw new FileRefusal("other", "nobody knows where this page is to be");
+    const { drive, path } = place;
+    const folder = folderOf(path);
+    const name = path.slice(folder.length + 1);
+    // The first page of a notebook brings its folder with it.
+    if ((await this.files.list({ drive, path: folder })) === null) {
+      await this.files.folder(drive, folder);
+    }
+    const { text } = this.inner;
+    const g = this.journal.latest;
+    const bytes = bytesOf(text);
+    this.tooLarge = bytes.length > PAGE_MAX_BYTES;
+    if (this.tooLarge || this.proposed === g) return false;
+    const given = this.journal.head.handed.length > 0;
+    const put = await this.give(g, () => this.files.put(place, bytes));
+    if (put === "refused" || put.kind === "copy") {
+      const beside = (await this.files.list({ drive, path: folder })) ?? [];
+      const there = beside.find((one) => foldName(one.name) === foldName(name));
+      if (there !== undefined && !there.dir) {
+        await this.files.bring(there.id);
+        const theirs = await this.files.text(there.id).catch(orNull(logPage));
+        // An earlier try landed though its answer was lost: that file is ours.
+        if (theirs !== null && mark !== null && parsePage(theirs).bands[0].id === mark) {
+          await this.isNow(there.id);
+          this.isBorn();
+          return true;
+        }
+      } else if (there === undefined && given) {
+        // Our own put of it still waits in this device's queue.
+        this.stillWaits();
+        return false;
+      }
+      const names = new Set([...beside.map((one) => foldName(one.name)), foldName(name)]);
+      let next = 2;
+      const numbered = () => name.replace(/( \d+)?(\.page\.html)$/i, ` ${next}$2`);
+      while (names.has(foldName(numbered()))) next += 1;
+      this.lies({ drive, path: `${folder}/${numbered()}` });
+      return true;
+    }
+    this.trouble = null;
+    await this.isNow(put.entryId);
+    if (put.kind === "waiting") {
+      return false;
+    }
+    this.isBorn();
+    if (put.revision !== null) this.holds(put.revision, g);
+    return true;
   }
 
   /** The drive gave the page its entry. */
-  private async born(entryId: string): Promise<void> {
-    const was = this.key;
+  private async isNow(entryId: string): Promise<void> {
+    if (entryId === this.entryId || entryId === "") return;
     this.entryId = entryId;
-    this.birth = null;
-    if (this.key !== was) {
-      this.onKey(was, this.key);
-      await this.pictures.rekey(this.key).catch(logPage);
-      this.draftWrites = this.draftWrites.then(() => this.drafts.remove(was)).catch(logPage);
-      await this.draftNow();
-    }
+    this.onEntry(entryId);
     this.settleMade(entryId);
+    await this.journal.moveTo(entryId, this.stand(this.inner.text));
   }
 
-  /** What others made of the file since: taken in by element id (K1-REQ-05). */
-  private async takeOthers(): Promise<void> {
-    let now: FileEntry;
-    try {
-      now = await this.files.stat(this.entryId);
-    } catch (error: unknown) {
-      // The page this device is still to make is on no drive yet.
-      if (this.queued === null || refusalOf(error).kind !== "gone") throw error;
-      this.waited();
-      return;
-    }
+  private lies(at: PageLies): void {
+    const { drive, path } = at;
+    this.at = { drive, path };
+    this.journal.update({ place: { drive, path } });
+  }
+
+  /**
+   * Takes in what others made of the file since, by element id (K1-REQ-05); whether there was anything. A version
+   * from before the one this page has says nothing: this device's copy of the drive is behind.
+   */
+  private async takeOthers(): Promise<boolean> {
+    const now = await this.files.stat(this.entryId);
     if (this.trouble === "not_held") this.trouble = null;
-    const version = now.contentId ?? `revision:${now.revision}`;
-    if (this.queued !== null && this.queued.contentId === version) {
-      const text = await this.files.text(this.entryId);
-      this.queued = null;
-      this.birthplace = null;
-      this.taken.set(version, now.revision);
-      this.agree(text);
-      return;
-    }
-    if (this.taken.has(version)) {
-      const revision = this.taken.get(version);
-      if (revision === null) this.taken.set(version, now.revision);
-      // Known, or the row of a put of ours that did not come back yet.
-      if (revision === null || revision === now.revision) {
-        if (this.queued !== null) this.waited();
-        return;
-      }
-    }
+    this.lies(now);
+    if (!this.isNews(now.revision)) return false;
     const text = await this.files.text(this.entryId);
-    this.taken.set(version, now.revision);
-    this.queued = null;
-    if (text === this.base) return;
-    this.busy = this.dirty;
-    this.accept(mergePages(this.base, this.inner.text, text, { mayBeOlder: this.mayBeOlder }));
-    this.agree(text);
+    // Live meanwhile: the live file has it, or will.
+    if (this.live !== null || this.closed) return false;
+    this.busy = this.overLive && this.journal.unsent.length > 0;
+    this.confirmFrom(text, now.contentId, this.ahead);
+    const { journal } = this;
+    // Bytes that waited and are not what is there now may come up beside the file yet.
+    for (const { how, contentId } of journal.head.handed) {
+      if (how === "waiting" && contentId !== null) journal.stray(contentId);
+    }
+    const under = this.ahead ? together(text, this.inner.text, this.erased) : text;
+    const next = journal.unsent.length > 0 ? this.again(under) : under;
+    if (under === text) this.ahead = false;
+    this.revision = now.revision;
+    this.unheard = 0;
+    this.accept(next);
+    return true;
   }
 
-  /** The device's queue still has our bytes. One that never lets them go is not waited for forever. */
-  private waited(): void {
-    const { queued } = this;
-    if (queued === null) return;
-    queued.looks += 1;
-    if (queued.looks < MOST_LOOKS) return;
-    this.queued = null;
-    this.birth = this.birthplace;
+  /**
+   * Conflict copies made of this page's own bytes, once every act in them is in its file. Known by content: one that
+   * somebody wrote in is another text, and the delete itself is refused if it changes just then.
+   */
+  private async dropStrays(): Promise<void> {
+    const { journal } = this;
+    const { strays } = journal.head;
+    if (strays.length === 0 || journal.unsent.length > 0 || this.at === null) return;
+    const { drive, path } = this.at;
+    for (const one of (await this.files.list({ drive, path: folderOf(path) })) ?? []) {
+      const { contentId } = one;
+      if (contentId === null || !strays.includes(contentId) || !isConflictCopy(one.name)) continue;
+      await this.files.removeVersion(one.id, one.revision).catch(logPage);
+      journal.strayGone(contentId);
+    }
   }
 
   // ---- Looking after it --------------------------------------------------
@@ -888,23 +1037,49 @@ export class Page {
 
   /** A page that is not live, or has something waiting, asks again. */
   private async look(): Promise<void> {
-    if (this.closed || this.trouble === "lost" || this.trouble === "gone") return;
-    if (this.picturesWait) this.picturesWait = !(await this.pictures.send());
-    if (this.live !== null) {
+    if (this.closed) return;
+    if (this.journal.failed) await this.journal.again(this.stand(this.inner.text));
+    if (this.trouble === "lost" || this.trouble === "gone") return;
+    await this.sendPictures();
+    await this.adoptLate().catch(logPage);
+    if (this.live === null) {
+      if (!this.journal.head.unborn) {
+        await this.save(false);
+        if (!this.overLive || this.bytes < LIVE_MAX_BYTES) await this.join();
+      }
+      if (this.live === null) await this.save();
+    } else {
       await this.settle();
-      this.tell();
+      if (this.live !== null && this.toSend) await this.saveLive(this.live);
+    }
+    await this.dropStrays().catch(logPage);
+    this.tell();
+  }
+
+  private async sendPictures(): Promise<void> {
+    // Its folder may be nobody's yet, and what may not be written is not sent.
+    if (!this.writable) return;
+    this.picturesWait = !(await this.pictures.send());
+    this.tell();
+  }
+
+  /** Work of a window that ended while this one has the page open. */
+  private async adoptLate(): Promise<void> {
+    const { store, locks, principal } = this.parts;
+    const orphans = await orphansOf(store, locks, this.journal.head.owner, principal);
+    if (orphans.length === 0) return;
+    if (this.closed) {
+      for (const { release } of orphans) release();
       return;
     }
-    if (this.birth === null && this.saving === null) {
-      try {
-        await this.takeOthers();
-      } catch (error: unknown) {
-        this.refused(refusalOf(error));
-      }
-    }
-    if (!this.overLive) await this.join();
-    if (this.live === null) await this.save();
-    this.tell();
+    const acts = orphans.flatMap((one) => one.acts.map(({ act }) => act));
+    const text = replay(this.inner.text, acts);
+    void this.journal.adopt(orphans, this.stand(text));
+    this.accept(text);
+    if (!this.writable) this.aside.push(...acts);
+    else if (this.live !== null) this.handOver(this.live);
+    if (this.live !== null) this.settleSoon();
+    else this.saveSoon();
   }
 
   private readonly onOnline = (): void => {
@@ -916,7 +1091,6 @@ export class Page {
   };
 
   private readonly onHidden = (): void => {
-    void this.draftNow();
     if (this.live !== null) void this.settle();
     else void this.save();
   };
@@ -941,44 +1115,63 @@ export class Page {
 
   async addImage(file: Blob): Promise<string> {
     const src = await this.pictures.add(file);
-    void this.pictures.send().then((sent) => {
-      this.picturesWait = !sent;
-      this.tell();
-    });
+    this.picturesWait = true;
+    this.tell();
+    void this.sendPictures().catch(logPage);
     return src;
   }
 
-  /** Cheap: the draft and the live file at once, a page alone in its own time. */
+  /**
+   * Settles when this device has all that was done, or could not take it, whatever the connection does: the state says
+   * which. The live file is asked at once to let it go, a page alone sends in its own time; neither is waited for.
+   */
   async flush(): Promise<void> {
-    const draft = this.draftTimer === null ? this.draftWrites : this.draftNow();
-    await Promise.all([draft, this.settle()]);
+    void this.settle();
+    await this.journal.settled();
   }
 
-  get place(): PageBirth | null {
-    return this.at === null ? null : { drive: this.at.drive, path: this.at.path };
+  get place(): PageLies | null {
+    return this.at;
+  }
+
+  /** Where the page lies now: somebody may have moved it, or a folder above it. */
+  private async whereItLies(): Promise<PageLies> {
+    if (!this.journal.head.unborn) {
+      try {
+        this.lies(await this.files.stat(this.entryId));
+      } catch (error: unknown) {
+        if (this.at === null) throw error;
+        logPage(error);
+      }
+    }
+    if (this.at === null) throw new FileRefusal("other", "nobody knows where this page lies");
+    return this.at;
   }
 
   async rename(fileName: string, title: string): Promise<void> {
     if (this.saving !== null) await this.saving;
-    this.at ??= await this.files.stat(this.entryId);
-    const { drive, path } = this.at;
-    const next = { drive, path: path.slice(0, path.lastIndexOf("/") + 1) + fileName };
-    if (this.birth === null) await this.files.move(this.entryId, drive, next.path);
-    else this.birth = next;
-    this.at = next;
+    const { unborn } = this.journal.head;
+    if (unborn && !this.entryId.startsWith(LOCAL)) {
+      throw new FileRefusal("offline", "the page is still on its way to its drive");
+    }
+    const { drive, path } = await this.whereItLies();
+    const folder = folderOf(path);
+    const next = { drive, path: folder === "" ? fileName : `${folder}/${fileName}` };
+    if (!unborn) await this.files.move(this.entryId, drive, next.path);
+    this.lies(next);
     if (this.model.doc.meta.title !== title) this.model.apply({ kind: "meta", meta: { title } });
-    await this.draftNow();
+    await this.journal.settled();
   }
 
   async discard(): Promise<void> {
     if (this.saving !== null) await this.saving;
-    this.birth = null;
-    this.queued = null;
-    this.base = this.inner.text;
-    this.hasDraft = true;
     this.trouble = "gone";
-    if (this.live !== null) await this.dropLive(this.live);
-    await this.draftNow();
+    const forgotten = this.journal.forget();
+    const { live } = this;
+    this.live = null;
+    if (live !== null) await live.session.abandon();
+    await Promise.all([forgotten, this.pictures.forget().catch(logPage)]);
+    this.picturesWait = false;
     this.settleMade(this.entryId);
     this.tell();
   }
@@ -987,43 +1180,65 @@ export class Page {
     if (this.trouble === "failed" || this.trouble === "conflict" || this.trouble === "not_held") {
       this.trouble = null;
     }
-    await this.draftNow();
+    this.unheard = 0;
+    this.proposed = -1;
     await this.look();
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    await this.flush();
-    const live = this.live;
-    if (live !== null) {
-      const alone = live.state.peers.length === 0;
-      if (alone && live.state.dirty && !this.offline && this.writable) {
-        // The last one out has it saved on the drive, not at the server's next round.
-        await live.session.checkpoint().catch(logPage);
-        this.confirm(live);
-      }
+  /**
+   * Leaves the page; whether it is over. It is not while neither the drive nor this device took the work: then the page
+   * goes on by itself, and is found where it was left (UX §7).
+   */
+  async close(): Promise<boolean> {
+    if (this.closed) return true;
+    await Promise.all([this.journal.settled(), this.settle()]);
+    if (this.live !== null) {
+      const { live } = this;
+      // The last one out has it saved on the drive, not at the server's next round.
+      if (live.state.peers.length === 0 && live.state.dirty) await this.saveLive(live);
       await this.dropLive(live);
     } else {
+      if (this.saving !== null) await this.saving;
       await this.save();
     }
+    await this.journal.again(this.stand(this.inner.text));
+    await this.journal.settled();
+    if (!this.journal.kept) {
+      this.tell();
+      return false;
+    }
+    this.end();
+    return true;
+  }
+
+  /** Somebody else is at work, or nobody: nothing of this is sent or shown any more; it stays on this device. */
+  async suspend(): Promise<void> {
+    if (this.closed) return;
+    const { live } = this;
+    this.live = null;
+    this.end();
+    if (live !== null) await live.session.abandon();
+  }
+
+  private end(): void {
     this.closed = true;
-    await this.draftNow();
-    for (const timer of [
-      this.draftTimer,
-      this.saveTimer,
-      this.settleTimer,
-      this.lookTimer,
-      this.patienceTimer,
-    ]) {
+    for (const timer of [this.saveTimer, this.settleTimer, this.lookTimer]) {
       if (timer !== null) clearTimeout(timer);
     }
     document.removeEventListener("visibilitychange", this.onVisibility);
     window.removeEventListener("pagehide", this.onHidden);
     window.removeEventListener("online", this.onOnline);
     this.pictures.close();
+    this.tell();
     this.listeners.clear();
+    void this.journal.settled().then(this.parts.release);
   }
 }
 
-const firstBand = (text: string): string | null =>
-  /<section\b[^>]*?\bid="([^"]+)"/.exec(text)?.[1] ?? null;
+/** Whether an act did nothing but put something new on the page. */
+const onlyAdds = ({ elements, rows, meta }: PageAct): boolean =>
+  meta === undefined &&
+  (rows?.removed.length ?? 0) === 0 &&
+  elements.every(({ before, after }) => before === null && after !== null);
+
+const folderOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));

@@ -4,21 +4,22 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PageSessionState } from "../types";
-import { draftKey } from "./drafts";
-import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
+import { contentOf, FakeDrive, TARGET } from "./fake-drive";
+import { MemoryDisk, MemoryLocks } from "./memory-store";
 import { isPageOpen, LINGER_MS, openPageSession } from "./open-page";
 import { band, page, pid, stroke, strokeElement, words } from "./page-fixture";
 import type { OpenedPage } from "./page-session";
 import { TIMES } from "./page-session";
+import { recovered } from "./recover";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
 const PATH = "wiki/notebooks/Work/One.page.html";
-const KEY = draftKey(TARGET.server, TARGET.domain, "p1");
 const first = page([band("b1", stroke("s1")), band("b2")]);
 
 let drive: FakeDrive;
-let drafts: MemoryDrafts;
+let disk: MemoryDisk;
+let locks: MemoryLocks;
 let opened: OpenedPage[];
 
 const open = async (entryId = "p1"): Promise<OpenedPage> => {
@@ -26,7 +27,9 @@ const open = async (entryId = "p1"): Promise<OpenedPage> => {
     client: drive.client,
     target: TARGET,
     entryId,
-    drafts,
+    principal: "me",
+    store: disk,
+    locks,
     reads: drive.reads,
   });
   opened.push(session);
@@ -37,8 +40,10 @@ const write = (session: OpenedPage, id: string, at = "b1") =>
 /** Lets everything due within `ms` happen. */
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const onDrive = () => drive.files.get("p1")?.text ?? "";
+/** What this device alone would show of the page. */
+const onDevice = () => recovered(null, disk.kept)?.text ?? "";
 const liveText = () => drive.live.get("p1")?.text ?? "";
-/** As a new start of the app: nothing in memory, the drafts still there. */
+/** As a new start of the app: nothing in memory, the journals still there. */
 const restart = async () => {
   for (const one of opened) void one.close();
   await pass(LINGER_MS + 5_000);
@@ -50,8 +55,10 @@ beforeEach(async () => {
   // The lazy chunk is loaded before a fake clock would have to wait for it.
   await import("@/components/viewers/live/live-file");
   drive = new FakeDrive();
-  drafts = memoryDrafts();
+  disk = new MemoryDisk();
+  locks = new MemoryLocks();
   opened = [];
+  for (const at of ["wiki", "wiki/notebooks", "wiki/notebooks/Work"]) drive.folders.add(at);
   drive.file("p1", PATH, first);
 });
 
@@ -92,7 +99,7 @@ describe("live", () => {
     expect(drive.count("files.live_undo")).toBe(0);
   });
 
-  it("keeps a draft until the live file has everything, and none after", async () => {
+  it("keeps it on this device until the live file has everything, and none after", async () => {
     const session = await open();
     await pass(0);
     write(session, "mine");
@@ -100,40 +107,8 @@ describe("live", () => {
     await pass(0);
     expect(liveText()).toContain(stroke("mine"));
     await pass(2_000);
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
     expect(session.state).toMatchObject({ save: "saved", notice: null });
-  });
-
-  it("numbers its edits above those of another window, and leaves its draft alone", async () => {
-    const session = await open();
-    await pass(0);
-    // The other window's edit was the last the core applied.
-    const other = Date.now() * 1_000;
-    write(session, "mine");
-    drive.follow("p1", { last_applied_edit_id: other });
-    await pass(5);
-    write(session, "later");
-    await pass(1_000);
-    const edits = drive.calls.filter(({ operation }) => operation === "files.live_edit");
-    const ids = edits.map(({ input }) => Number(input.client_edit_id));
-    expect(Math.min(...ids)).toBeGreaterThanOrEqual(other);
-    expect(session.model.text).toContain(stroke("mine"));
-    expect(liveText()).toContain(stroke("later"));
-
-    const theirs = {
-      ...TARGET,
-      key: KEY,
-      entryId: "p1",
-      title: "One",
-      base: first,
-      text: "theirs",
-    };
-    write(session, "more");
-    await pass(300);
-    drafts.kept.set(KEY, { ...theirs, changedMs: 2, birth: null, writer: "the other window" });
-    await pass(2_000);
-    expect(drafts.kept.get(KEY)?.text).toBe("theirs");
-    drafts.kept.clear();
   });
 
   it("two pages here are one session, closed with the last (no second writer)", async () => {
@@ -144,11 +119,11 @@ describe("live", () => {
     expect(drive.count("files.live_join")).toBe(1);
     void one.close();
     await pass(LINGER_MS + 100);
-    expect(isPageOpen(TARGET, "p1")).toBe(true);
+    expect(isPageOpen(TARGET, "p1", "me")).toBe(true);
     expect(drive.count("files.live_leave")).toBe(0);
     void two.close();
     await pass(LINGER_MS + 100);
-    expect(isPageOpen(TARGET, "p1")).toBe(false);
+    expect(isPageOpen(TARGET, "p1", "me")).toBe(false);
     expect(drive.count("files.live_leave")).toBe(1);
   });
 
@@ -201,11 +176,8 @@ describe("where the others are", () => {
     drive.follow("p1", ada(at, at, 99));
     expect(adaAt(session)).toBe(pid("adas"));
     // Somebody else's line before it moves it as well.
-    const row = drive.live.get("p1");
-    if (row === undefined) throw new Error("not live");
-    row.text = liveText().replace("</section>", `${stroke("third")}\n</section>`);
-    row.version += 1;
-    drive.follow("p1", { text: row.text, ...ada(at, at, 99) });
+    const third = liveText().replace("</section>", `${stroke("third")}\n</section>`);
+    drive.liveEdit("p1", third, ada(at, at, 99));
     expect(session.model.text).toContain(stroke("third"));
     expect(adaAt(session)).toBe(pid("adas"));
     // A new place is taken as it is told.
@@ -245,7 +217,7 @@ describe("the connection is lost", () => {
     write(session, "offline1");
     await pass(2_000);
     expect(session.state).toMatchObject({ save: "offline", writable: true, peers: [] });
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("offline1"));
+    expect(onDevice()).toContain(stroke("offline1"));
 
     await restart();
     drive.live.clear();
@@ -256,16 +228,17 @@ describe("the connection is lost", () => {
     await pass(TIMES.quiet + 500);
     expect(onDrive()).toBe(first);
 
-    drive.offline = false;
     drive.outside("p1", first.replace("</section>", `${stroke("theirs")}\n</section>`));
-    // The queue of this device never let the bytes go: the page does not hang on it.
-    await pass(TIMES.look * 25);
+    // What waited in the queue relies on nothing any more: it comes up beside the page.
+    drive.back();
+    await pass(TIMES.look * 2);
     const everything = drive.live.get("p1")?.text ?? onDrive();
     for (const id of ["s1", "offline1", "offline2", "theirs"]) {
       expect(everything, id).toContain(`id="${pid(id)}"`);
     }
     expect(again.model.text).toBe(everything);
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
+    expect([...drive.files.keys()]).toEqual(["p1"]);
   });
 
   it("puts nothing over bytes the device's queue still has, over a restart too", async () => {
@@ -275,25 +248,27 @@ describe("the connection is lost", () => {
     await pass(0);
     write(session, "one");
     await pass(TIMES.quiet + 100);
-    expect(drive.count("files.put")).toBe(1);
+    expect(session.state.save).toBe("offline");
+    expect(disk.kept[0].head.handed).toMatchObject([
+      { how: "waiting", contentId: contentOf(session.model.text) },
+    ]);
     write(session, "two");
     await restart();
-    const sent = drafts.kept.get(KEY);
-    expect(sent?.queued).toMatch(/^sha256:/);
     const again = await open();
+    expect(again.model.text).toContain(stroke("two"));
     await pass(TIMES.look + 100);
-    expect(drive.count("files.put")).toBe(1);
+    expect(drive.waiting).toBe(1);
+    expect(disk.work).toBe(2);
 
-    // The queue lands: what came after goes next, in one put.
-    const [put] = drive.calls.filter((call) => call.operation === "files.put");
-    drive.offline = false;
-    drive.outside("p1", atob(String(put.input.content)));
+    // The queue lands: what came after goes next.
+    drive.back();
+    expect(onDrive()).not.toContain(stroke("two"));
     await pass(TIMES.look + TIMES.quiet);
-    expect(drive.count("files.put")).toBe(2);
     expect(onDrive()).toContain(stroke("one"));
     expect(onDrive()).toContain(stroke("two"));
     expect(again.state).toMatchObject({ save: "saved", notice: null });
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
+    expect(drive.files.size).toBe(1);
   });
 
   it("says that it is catching up, then that all is saved", async () => {
@@ -305,15 +280,15 @@ describe("the connection is lost", () => {
     await pass(1_000);
     const seen: PageSessionState[] = [];
     session.subscribe((state) => seen.push(state));
-    drive.offline = false;
-    drive.follow("p1", { outbox_pending: 1 });
+    drive.outboxLag = 4;
+    drive.back();
     await pass(1_000);
-    expect(session.state.notice).toBe("syncing");
-    expect(drafts.kept.size).toBe(1);
-    drive.follow("p1");
-    await pass(1_000);
+    expect(session.state).toMatchObject({ notice: "syncing", save: "saving" });
+    expect(disk.work).toBe(1);
+    await pass(20_000);
     expect(seen.some((state) => state.notice === "syncing")).toBe(true);
     expect(session.state).toMatchObject({ save: "saved", notice: null });
+    expect(disk.work).toBe(0);
   });
 });
 
@@ -331,7 +306,7 @@ describe("alone, where the server knows no live files", () => {
     expect(onDrive()).toBe(first);
     await pass(200);
     expect(onDrive()).toBe(session.model.text);
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
 
     const before = drive.count("files.put");
     for (let at = 0; at < 11; at += 1) {
@@ -369,6 +344,10 @@ describe("alone, where the server knows no live files", () => {
       unseen: true,
     });
     await pass(TIMES.quiet + 100);
+    expect(onDrive()).not.toContain(stroke("mine"));
+    expect(session.state.save).toBe("unsaved");
+    drive.replicate("p1");
+    await pass(TIMES.look);
     expect(onDrive()).toContain(stroke("mine"));
     expect(onDrive()).toContain(stroke("theirs"));
     expect([...drive.files.keys()]).toEqual(["p1"]);
@@ -380,14 +359,11 @@ describe("alone, where the server knows no live files", () => {
     await pass(0);
     write(session, "s2");
     // The device's copy of the drive lags behind the put it just did.
-    drive.onPut = () => {
-      const file = drive.files.get("p1");
-      if (file !== undefined) file.seen = { text: first, revision: 1 };
-    };
+    drive.lagging = true;
     await pass(TIMES.quiet + 100);
     await pass(TIMES.look + 100);
     expect(session.model.text).toContain(stroke("s2"));
-    drive.onPut = null;
+    drive.lagging = false;
     drive.replicate("p1");
     await pass(TIMES.look + 100);
     expect(session.model.text).toBe(onDrive());
@@ -426,7 +402,7 @@ describe("what a page may not or cannot do", () => {
       message: "You can no longer edit this page. Your changes are on this device.",
     });
     expect(session.model.text).toContain(stroke("mine"));
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("mine"));
+    expect(onDevice()).toContain(stroke("mine"));
   });
 
   it("a stroke under the pen when the role is lost stays here, and is sent to nobody", async () => {
@@ -441,7 +417,7 @@ describe("what a page may not or cannot do", () => {
     await pass(TIMES.look + TIMES.quiet + 1_000);
     expect(session.state).toMatchObject({ save: "read_only", notice: "role_lost" });
     expect(session.model.text).toContain(stroke("lifted"));
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("lifted"));
+    expect(onDevice()).toContain(stroke("lifted"));
     expect(liveText() + onDrive()).not.toContain(pid("lifted"));
     expect(drive.count("files.put")).toBe(0);
   });
@@ -457,7 +433,7 @@ describe("what a page may not or cannot do", () => {
     expect(session.model.text).toContain(stroke("lifted"));
     expect(session.model.text).toContain(stroke("theirs"));
     expect(session.state.notice).toBe("role_lost");
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("lifted"));
+    expect(onDevice()).toContain(stroke("lifted"));
     expect(liveText() + onDrive()).not.toContain(pid("lifted"));
   });
 
@@ -469,7 +445,7 @@ describe("what a page may not or cannot do", () => {
     write(session, "mine");
     await pass(TIMES.quiet + 100);
     expect(session.state).toMatchObject({ notice: "role_lost", writable: false });
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("mine"));
+    expect(onDevice()).toContain(stroke("mine"));
   });
 
   it("nobody may save: says so and keeps all", async () => {
@@ -564,7 +540,7 @@ describe("what a page may not or cannot do", () => {
     write(session, "mine");
     await pass(TIMES.look + TIMES.quiet);
     expect(session.state).toMatchObject({ save: "failed", notice: "not_held" });
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("mine"));
+    expect(onDevice()).toContain(stroke("mine"));
     drive.held = true;
     drive.live.clear();
     // A device binds its domains a while after it starts: nobody has to press anything.
@@ -578,7 +554,7 @@ describe("what a page may not or cannot do", () => {
     drive.offline = true;
     const session = await open();
     await pass(0);
-    drafts.broken = true;
+    disk.broken = true;
     write(session, "mine");
     await pass(1_000);
     expect(session.state).toMatchObject({
@@ -586,10 +562,10 @@ describe("what a page may not or cannot do", () => {
       notice: "device_failed",
       message: "Couldn’t save on this device. Keep this page open.",
     });
-    drafts.broken = false;
+    disk.broken = false;
     await session.retry();
     expect(session.state.notice).not.toBe("device_failed");
-    expect(drafts.kept.get(KEY)?.text).toContain(stroke("mine"));
+    expect(onDevice()).toContain(stroke("mine"));
   });
 });
 
@@ -602,28 +578,21 @@ describe("opening", () => {
       kind: "not_held",
       message: "This device holds no such drive.",
     });
-    expect(isPageOpen(TARGET, "p1")).toBe(false);
+    expect(isPageOpen(TARGET, "p1", "me")).toBe(false);
   });
 
-  it("brings a draft and what others wrote since together", async () => {
-    drafts.kept.set(KEY, {
-      key: KEY,
-      ...TARGET,
-      entryId: "p1",
-      title: "One",
-      base: first,
-      text: first.replace("</section>", `${stroke("draft")}\n</section>`),
-      changedMs: 1,
-      birth: null,
-      writer: "an earlier start",
-    });
+  it("brings what waited here and what others wrote since together", async () => {
+    drive.offline = true;
+    write(await open(), "waited");
+    await restart();
     drive.outside("p1", first.replace("</section>", `${stroke("theirs")}\n</section>`));
+    drive.back();
     const session = await open();
-    expect(session.model.text).toContain(stroke("draft"));
+    expect(session.model.text).toContain(stroke("waited"));
     expect(session.model.text).toContain(stroke("theirs"));
     await pass(2_000);
     expect(liveText()).toBe(session.model.text);
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
   });
 });
 
@@ -635,7 +604,7 @@ describe("closing", () => {
     void session.close();
     await pass(LINGER_MS + 100);
     expect(onDrive()).toContain(stroke("mine"));
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
   });
 
   it("saves a page alone at once", async () => {

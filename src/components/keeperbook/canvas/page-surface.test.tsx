@@ -988,10 +988,9 @@ it("fits a board once when the paper becomes one", () => {
 describe("the right to write goes while the pen is down", () => {
   it("keeps the stroke here, tells nobody of it, and sends nothing", () => {
     const inner = new MemoryModel();
-    const sent = vi.fn();
-    const kept = vi.fn();
+    const done = vi.fn();
     let may = true;
-    const model = watchedModel(inner, sent, () => may, kept);
+    const model = watchedModel(inner, done, () => may, true);
     const onTouch = vi.fn();
     mount(model, {}, { onTouch });
     down("pen", 1, [100, 100]);
@@ -999,8 +998,9 @@ describe("the right to write goes while the pen is down", () => {
     may = false;
     up("pen", 1, [200, 100]);
     expect(strokes(model)[0].points.slice(-2)).toEqual([1000, 0]);
-    expect(kept).toHaveBeenCalledTimes(1);
-    expect(sent).not.toHaveBeenCalled();
+    expect(done).toHaveBeenCalledTimes(1);
+    // The last word: it is kept, not to be sent.
+    expect(done.mock.calls[0][3]).toBe(true);
     expect(onTouch).not.toHaveBeenCalled();
   });
 

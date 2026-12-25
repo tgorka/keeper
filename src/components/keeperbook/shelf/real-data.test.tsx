@@ -2,7 +2,8 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { parsePage } from "@/lib/keeperbook/format";
-import { FakeDrive, memoryDrafts, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import { MemoryDisk, MemoryLocks } from "@/lib/keeperbook/session/memory-store";
 import { createShelf } from "@/lib/keeperbook/session/shelf-data";
 import type { PageEntry } from "@/lib/keeperbook/shelf";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
@@ -50,7 +51,9 @@ function realShelf() {
       id === "app.domains" ? { domains: [TARGET] } : call(id, input),
   } as typeof drive.client;
   return createShelf(client, {
-    drafts: memoryDrafts(),
+    store: new MemoryDisk(),
+    locks: new MemoryLocks(),
+    principal: () => "me",
     reads: drive.reads,
     roots: async () => [{ domain: TARGET.domain, drive: "main", writable: true }],
     memory: null,

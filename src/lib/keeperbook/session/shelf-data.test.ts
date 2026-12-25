@@ -1,7 +1,8 @@
 /** The shelf's data over the fake drive (KB/AD-13; K3-REQ-01, K3-REQ-02, OKR-2). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Notebook, Shelf } from "../shelf";
-import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
+import { FakeDrive, TARGET } from "./fake-drive";
+import { MemoryDisk, MemoryLocks } from "./memory-store";
 import { LINGER_MS } from "./open-page";
 import { band, page, pid, stroke, strokeElement } from "./page-fixture";
 import { createShelf } from "./shelf-data";
@@ -11,7 +12,9 @@ vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 const PLACE = { ...TARGET, drive: "main" };
 const BOOKS = "wiki/notebooks";
 let drive: FakeDrive;
-let drafts: MemoryDrafts;
+let disk: MemoryDisk;
+let locks: MemoryLocks;
+let principal: string | null;
 let memory: Map<string, string>;
 let pagesMade = 0;
 
@@ -24,7 +27,9 @@ const shelfOf = (over: Partial<Parameters<typeof createShelf>[1]> = {}): Shelf =
       id === "app.domains" ? { domains: [TARGET] } : call(id, input),
   } as typeof client;
   return createShelf(withDomains, {
-    drafts,
+    store: disk,
+    locks,
+    principal: () => principal,
     reads: drive.reads,
     newText: ({ title }) => {
       pagesMade += 1;
@@ -50,7 +55,9 @@ beforeEach(async () => {
   vi.useFakeTimers();
   await import("@/components/viewers/live/live-file");
   drive = new FakeDrive();
-  drafts = memoryDrafts();
+  disk = new MemoryDisk();
+  locks = new MemoryLocks();
+  principal = "me";
   memory = new Map();
   for (const folder of ["wiki", BOOKS, `${BOOKS}/Work`, `${BOOKS}/Home`]) drive.folders.add(folder);
 });
@@ -145,10 +152,10 @@ describe("a new page", () => {
     await session.flush();
     expect(drive.files.size).toBe(0);
     expect((await shelf.pages(PLACE, null)).map((one) => one.title)).toEqual(["Untitled 1"]);
-    expect([...drafts.kept.values()][0].text).toContain(stroke("first"));
+    expect(disk.elements).toEqual([pid("first")]);
 
-    drive.offline = false;
-    await pass(60_000 * 6);
+    drive.back();
+    await pass(60_000);
     expect(paths()).toEqual([`${BOOKS}/Work/Untitled 1.page.html`]);
     const kept = drive.live.values().next().value?.text ?? [...drive.files.values()][0].text;
     expect(kept).toContain(stroke("first"));
@@ -156,7 +163,7 @@ describe("a new page", () => {
     void session.close();
     await pass(LINGER_MS + 100);
     expect([...drive.files.values()][0].text).toContain(stroke("first"));
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
   });
 
   it("is live as soon as its file is there, and sends what was written meanwhile", async () => {
@@ -187,7 +194,7 @@ describe("a new page", () => {
     drive.folders.clear();
     drive.folders.add("");
     drive.files.clear();
-    drafts.kept.clear();
+    await pass(3_000);
     const first = await shelf.createPage(PLACE, null);
     expect(first.notebook?.name).toBe("My notebook");
     await pass(3_000);
@@ -212,13 +219,6 @@ describe("a new page", () => {
 
   it("never writes over a page that took its name meanwhile", async () => {
     const shelf = shelfOf();
-    drive.offline = true;
-    // Refused outright, so that the page asks again itself.
-    drive.held = false;
-    drafts.kept.clear();
-    drive.held = true;
-    drive.mayWrite = true;
-    drive.offline = false;
     const theirs = page([band("theirs", stroke("t"))]);
     const made = shelf.createPage(PLACE, await book(shelf, "Work"));
     drive.file("t1", `${BOOKS}/Work/Untitled 1.page.html`, theirs);
@@ -229,21 +229,21 @@ describe("a new page", () => {
   });
 
   it("left by an earlier start is sent when the shelf opens", async () => {
-    const text = page([band("old", stroke("kept"))]);
+    const text = page([band("old", stroke("kept"))], "Untitled 7");
     const path = `${BOOKS}/Work/Untitled 7.page.html`;
-    const key = `${TARGET.server}\n${TARGET.domain}\nnew-1`;
-    const draft = { key, ...TARGET, entryId: "new-1", title: "Untitled 7", base: "", text };
-    drafts.kept.set(key, {
-      ...draft,
-      changedMs: 1,
-      birth: { drive: "main", path },
-      writer: "an earlier start",
-    });
+    drive.offline = true;
+    const earlier = shelfOf({ newText: () => text });
+    await earlier.createPage(PLACE, await book(earlier, "Work"), undefined, "Untitled 7");
+    // Killed before anything was sent: the page is on this device alone.
+    drive.calls.length = 0;
+    await pass(100);
+    expect(drive.files.size).toBe(0);
+    drive.back();
     const stop = shelfOf().subscribe(() => {});
     await pass(40_000);
     expect(paths()).toEqual([path]);
     expect([...drive.files.values()][0].text).toBe(text);
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
     stop();
   });
 });
@@ -273,7 +273,7 @@ describe("the shelf's acts", () => {
     expect(drive.files.size).toBe(0);
     await pass(60_000);
     expect(drive.files.size).toBe(0);
-    expect(drafts.kept.size).toBe(0);
+    expect(disk.work).toBe(0);
   });
 
   it("gives a page's picture as this device has it, and never fetches one", async () => {
@@ -285,7 +285,7 @@ describe("the shelf's acts", () => {
     const blob = await shelf.pageImage?.(one, "assets/abc.webp");
     expect(blob?.type).toBe("image/webp");
     expect(blob?.size).toBe(5);
-    here.seen = null;
+    drive.forget(here.id);
     const asked = drive.count("files.get");
     expect(await shelf.pageImage?.(one, "assets/abc.webp")).toBeNull();
     expect(await shelf.pageImage?.(one, "../secret.webp")).toBeNull();

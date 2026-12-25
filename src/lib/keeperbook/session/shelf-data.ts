@@ -1,11 +1,13 @@
 /**
  * The shelf's data (KB/AD-13; K3-REQ-01, K3-REQ-02): notebooks are folders in `wiki/notebooks`, pages
  * files in them, and what this device has not sent yet stands among them. A new page is in this
- * device's drafts before anything is asked of the network, and its session makes the file.
+ * device's journals before anything is asked of the network, and its session makes the file. The journals read here are
+ * those of the account at work: signed out there are none, and no drive.
  */
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyRoots } from "@/lib/ipc/client";
+import { newElementId, parsePage, readLines, writeTitle } from "../format";
 import { foldName, isConflictCopy, isPageName, pageTitle, safeName } from "../page-name";
 import {
   NOTEBOOKS_FOLDER,
@@ -17,7 +19,16 @@ import {
   type ShelfPlace,
 } from "../shelf";
 import { PAGE_SUFFIX, type PageModel, type PageSession, type PageTemplate } from "../types";
-import { draftKey, type PageDraft, type PageDrafts, pageDrafts, WINDOW_ID } from "./drafts";
+import { holdsWork } from "./journal";
+import {
+  type JournalHead,
+  type JournalLocks,
+  type JournalStore,
+  journalLocks,
+  journalStore,
+  type KeptJournal,
+  ownerOf,
+} from "./journal-store";
 import {
   editedHere,
   onPagesChanged,
@@ -25,6 +36,7 @@ import {
   openPageSession,
   pagesChanged,
   presentId,
+  unsentHere,
 } from "./open-page";
 import {
   type CacheReads,
@@ -33,8 +45,10 @@ import {
   pageFiles,
   refusalOf,
 } from "./page-files";
-import { type OpenedPage, orNull } from "./page-session";
+import { newLocalId, type OpenedPage, orNull } from "./page-session";
 import { pictureFile } from "./pictures";
+import { onPrincipal, principalNow } from "./principal";
+import { type FileText, recovered } from "./recover";
 
 export const FIRST_NOTEBOOK = "My notebook";
 export const FIRST_TEMPLATE: PageTemplate = "dots";
@@ -42,7 +56,7 @@ export const FIRST_TEMPLATE: PageTemplate = "dots";
 const RESERVED_DRIVE = "logs";
 /** How often an open shelf reads again what others may have changed. */
 export const SHELF_LOOK_MS = 30_000;
-/** How long one draft is given to reach its drive before the next is tried. */
+/** How long one page is given to reach its drive before the next is tried. */
 const SEND_MS = 30_000;
 /** The most folders walked for ordinary notes where the device has no map. */
 const MOST_FOLDERS = 300;
@@ -57,7 +71,10 @@ export interface DriveRoot {
 }
 
 export interface ShelfOptions {
-  readonly drafts?: PageDrafts;
+  readonly store?: JournalStore;
+  readonly locks?: JournalLocks;
+  /** The account at work, `null` for nobody. */
+  readonly principal?: () => string | null;
   readonly reads?: CacheReads;
   readonly roots?: () => Promise<readonly DriveRoot[]>;
   readonly createModel?: (text: string) => PageModel;
@@ -131,7 +148,9 @@ function named(typed: string): string {
 const taken = (): ShelfFailure => new ShelfFailure("name_taken", "This name is already in use.");
 
 export function createShelf(client: CoreClient, options: ShelfOptions = {}): Shelf {
-  const drafts = options.drafts ?? pageDrafts();
+  const store = options.store ?? journalStore();
+  const locks = options.locks ?? journalLocks();
+  const whose = options.principal ?? principalNow;
   const roots = options.roots ?? shellRoots;
   const memory = options.memory === undefined ? localMemory() : options.memory;
   const filesOf = new Map<string, PageFiles>();
@@ -147,7 +166,9 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       target: { server: at.server, domain: at.domain },
       entryId,
       title,
-      drafts,
+      store,
+      locks,
+      principal: whose(),
       reads: options.reads,
       createModel: options.createModel,
     });
@@ -173,15 +194,37 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   const ruledAs = (place: ShelfPlace, folder: string, template: PageTemplate) =>
     remember(`ruling.${placeKey(place)}|${folder}`, template);
 
-  const draftsOf = async (place: ShelfPlace): Promise<readonly PageDraft[]> => {
-    const all = await drafts.list().catch((error: unknown) => {
+  /**
+   * The pages with work their drive may lack, each once, as this account's journals and this window's open pages
+   * tell of them: a page that no disk took is known to its window alone.
+   */
+  const unsentOf = async (place: Pick<ShelfPlace, "server" | "domain">): Promise<JournalHead[]> => {
+    const principal = whose();
+    if (principal === null) return [];
+    const kept = await store.heads(principal).catch((error: unknown) => {
       logShelf(error);
       return [];
     });
-    return all.filter((one) => one.server === place.server && one.domain === place.domain);
+    const found = new Map<string, JournalHead>();
+    for (const head of [...kept, ...unsentHere(principal)]) {
+      if (head.server !== place.server || head.domain !== place.domain) continue;
+      const known = found.get(head.entryId);
+      if (known === undefined || known.changedMs <= head.changedMs) found.set(head.entryId, head);
+    }
+    return [...found.values()];
+  };
+  /** The journals of one page. */
+  const journalsOf = async (at: ShelfPlace, entryId: string): Promise<KeptJournal[]> => {
+    const principal = whose();
+    if (principal === null) return [];
+    const owner = ownerOf(principal, at.server, at.domain, entryId);
+    const heads = (await store.heads(principal)).filter((head) => head.owner === owner);
+    const kept = await Promise.all(heads.map(({ id }) => store.read(id)));
+    return kept.filter((one) => one !== null && holdsWork(one)) as KeptJournal[];
   };
 
   async function drives(): Promise<readonly ShelfPlace[]> {
+    if (whose() === null) return [];
     const { domains } = await client.call("app.domains", {});
     const serverOf = new Map(domains.map(({ domain, server }) => [domain, server]));
     return (await roots()).flatMap(({ domain, drive, writable }) => {
@@ -204,9 +247,9 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         .filter((one) => one.dir && one.name !== "assets")
         .map(({ id, name, path }) => ({ server, domain, drive, id, name, path, writable }));
       // One that begins on this device with the first page in it.
-      for (const { birth } of await draftsOf(place)) {
-        if (birth === null || birth.drive !== drive) continue;
-        const path = parentOf(birth.path);
+      for (const { unborn, place: lies } of await unsentOf(place)) {
+        if (!unborn || lies?.drive !== drive) continue;
+        const path = parentOf(lies.path);
         if (parentOf(path) !== NOTEBOOKS_FOLDER || found.some((one) => one.path === path)) continue;
         const name = path.slice(NOTEBOOKS_FOLDER.length + 1);
         found.push({ server, domain, drive, id: `new:${path}`, name, path, writable: true });
@@ -220,11 +263,11 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   async function pages(place: ShelfPlace, only: Notebook | null): Promise<readonly PageEntry[]> {
     const { server, domain, drive } = place;
     const all = await notebooks(place);
-    const [books, unsent] = [only === null ? all : [only], await draftsOf(place)];
-    const unsentOf = new Map(unsent.map((draft) => [draft.entryId, draft]));
+    const [books, unsent] = [only === null ? all : [only], await unsentOf(place)];
+    const headOf = new Map(unsent.map((head) => [head.entryId, head]));
     const bookOf = (path: string) => all.find((one) => one.path === parentOf(path)) ?? null;
     const entry = (file: FileEntry): PageEntry => {
-      const draft = unsentOf.get(file.id);
+      const head = headOf.get(file.id);
       const revision = file.contentId ?? file.revision;
       return {
         server,
@@ -234,9 +277,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         title: pageTitle(file.name),
         notebook: bookOf(file.path),
         path: file.path,
-        changedMs: Math.max(file.changedMs, draft?.changedMs ?? 0, editedHere(place, file.id)),
-        revision: draft === undefined ? revision : `${revision}+${draft.changedMs}`,
-        state: draft === undefined ? "saved" : "unsaved",
+        changedMs: Math.max(
+          file.changedMs,
+          head?.changedMs ?? 0,
+          editedHere(place, file.id, whose()),
+        ),
+        revision: head === undefined ? revision : `${revision}+${head.changedMs}`,
+        state: head === undefined ? "saved" : "unsaved",
         conflictCopy: isConflictCopy(file.name),
       };
     };
@@ -249,22 +296,28 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         .flatMap((one) => one ?? [])
         .filter((one) => !one.dir && isPageName(one.name))
         .map(entry);
-      const there = new Set(found.map((one) => one.path));
-      for (const { birth, entryId, title, changedMs } of unsent) {
-        if (birth === null || birth.drive !== drive || there.has(birth.path)) continue;
-        if (only !== null && parentOf(birth.path) !== only.path) continue;
-        const name = birth.path.slice(birth.path.lastIndexOf("/") + 1);
+      const [paths, ids] = [found.map((one) => one.path), found.map((one) => one.id)];
+      for (const { unborn, gone, place: lies, entryId, title, changedMs } of unsent) {
+        // What no folder has: a page still to be made, or one that was deleted while work of it was here.
+        if (lies === null || lies.drive !== drive || ids.includes(entryId)) continue;
+        if (unborn && paths.includes(lies.path)) continue;
+        const folder = parentOf(lies.path);
+        const listedHere =
+          only === null ? folder.startsWith(NOTEBOOKS_FOLDER) : folder === only.path;
+        // A deleted one is shown wherever it lay: nothing else leads to it any more.
+        if (!listedHere && !(gone && only === null)) continue;
+        const name = lies.path.slice(lies.path.lastIndexOf("/") + 1);
         found.push({
           server,
           domain,
           drive,
           id: entryId,
           title: pageTitle(name) || title,
-          notebook: bookOf(birth.path),
-          path: birth.path,
+          notebook: bookOf(lies.path),
+          path: lies.path,
           changedMs,
-          revision: `draft:${changedMs}`,
-          state: "offline",
+          revision: `journal:${changedMs}`,
+          state: unborn ? "offline" : "unsaved",
           conflictCopy: false,
         });
       }
@@ -351,20 +404,30 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   }
 
   async function pageText(page: PageEntry): Promise<string | null> {
-    const id = presentId(page, page.id);
-    const here = await openedText(page, id);
+    const id = presentId(page, page.id, whose());
+    const here = await openedText(page, id, whose());
     if (here !== null) return here;
-    const draft = await drafts.get(draftKey(page.server, page.domain, id)).catch(orNull(logShelf));
-    return draft?.text ?? textOf(page, id);
+    const kept = await journalsOf(page, id).catch(orNull(logShelf));
+    if (kept === null || kept.length === 0) return textOf(page, id);
+    let file: FileText | null = null;
+    if (!kept.some(({ head }) => head.unborn || head.gone)) {
+      const stat = await files(page).stat(id).catch(orNull(logShelf));
+      const text = await textOf(page, id);
+      if (stat !== null && text !== null) file = { ...stat, text };
+    }
+    return recovered(file, kept)?.text ?? null;
   }
 
-  /** A picture of a page as this device has it: waiting in the drafts, or in the cache. */
+  /** A picture of a page as this device has it: waiting beside its journal, or in the cache. */
   async function pageImage(page: PictureOf, src: string): Promise<Blob | null> {
     const name = pictureFile(src);
     if (name === null) return null;
     try {
-      const key = draftKey(page.server, page.domain, presentId(page, page.id));
-      const waiting = (await drafts.pictures(key)).find((one) => one.src === src);
+      const principal = whose();
+      if (principal === null) return null;
+      const id = presentId(page, page.id, principal);
+      const owner = ownerOf(principal, page.server, page.domain, id);
+      const waiting = (await store.pictures(owner)).find((one) => one.src === src);
       if (waiting !== undefined) return waiting.blob;
       const path = `${parentOf(page.path)}/assets`;
       const beside = await files(page).list({ drive: page.drive, path });
@@ -397,9 +460,9 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   /** The names in `folder`, those that wait on this device too. */
   async function namesIn(place: ShelfPlace, folder: string): Promise<Set<string>> {
     const listed = await files(place).list({ drive: place.drive, path: folder });
-    const waiting = (await draftsOf(place)).flatMap(({ birth }) =>
-      birth !== null && birth.drive === place.drive && parentOf(birth.path) === folder
-        ? [birth.path.slice(folder.length + 1)]
+    const waiting = (await unsentOf(place)).flatMap(({ unborn, place: lies }) =>
+      unborn && lies?.drive === place.drive && parentOf(lies.path) === folder
+        ? [lies.path.slice(folder.length + 1)]
         : [],
     );
     return new Set([...(listed ?? []).map((one) => one.name), ...waiting].map(foldName));
@@ -414,24 +477,36 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     pictures: readonly { src: string; blob: Blob }[] = [],
   ): Promise<PageEntry> {
     const { server, domain, drive } = place;
-    const id = `new-${crypto.randomUUID()}`;
+    const principal = whose();
+    if (principal === null) throw new ShelfFailure("no_drive", "Choose a drive to start writing.");
+    const id = newLocalId();
     const path = `${folder}/${title}${PAGE_SUFFIX}`;
     const changedMs = Date.now();
-    await drafts.put({
-      key: draftKey(server, domain, id),
+    const owner = ownerOf(principal, server, domain, id);
+    const writer = crypto.randomUUID();
+    const head: JournalHead = {
+      id: `${owner}\n${writer}`,
+      owner,
+      principal,
       server,
       domain,
       entryId: id,
+      writer,
       title,
-      base: "",
-      text,
+      place: { drive, path },
+      unborn: true,
+      gone: false,
+      mark: parsePage(text).bands[0].id,
+      handed: [],
+      strays: [],
       changedMs,
-      birth: { drive, path },
-      writer: WINDOW_ID,
+    };
+    // With its pictures in one step, and nobody's yet: the session that opens it below takes it over.
+    await store.write({
+      heads: [head],
+      texts: [{ id: head.id, text, revision: null, ahead: false, erased: {} }],
+      pictures: pictures.map((one) => ({ owner, ...one })),
     });
-    // With the page, before its session looks for what is to be sent.
-    for (const one of pictures)
-      await drafts.putPicture({ page: draftKey(server, domain, id), ...one });
     usedIn(place, folder);
     // The session makes the file; nobody waits for it, and whoever opens the page has the same one.
     const session = await open(place, id, title);
@@ -444,7 +519,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     pagesChanged();
     const notebook = (await notebooks(place)).find((one) => one.path === folder) ?? null;
     const own = { server, domain, drive, id, title, notebook, path, changedMs };
-    return { ...own, revision: `draft:${changedMs}`, state: "unsaved", conflictCopy: false };
+    return { ...own, revision: `journal:${changedMs}`, state: "unsaved", conflictCopy: false };
   }
 
   /** The folder a new page goes to where none was chosen. */
@@ -479,9 +554,11 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     }
   }
 
-  /** The pictures `text` names, as this device has them of `page`. */
-  async function picturesOf(page: PictureOf, text: string): Promise<{ src: string; blob: Blob }[]> {
-    const named = new Set([...text.matchAll(/<img\b[^>]*?\bsrc="([^"]+)"/g)].map((one) => one[1]));
+  /** The pictures of a page, as this device has them of `page`. */
+  async function picturesOf(page: PictureOf, model: PageModel) {
+    const named = new Set(
+      [...model.doc.elements.values()].flatMap((one) => (one.type === "image" ? [one.src] : [])),
+    );
     const found: { src: string; blob: Blob }[] = [];
     for (const src of named) {
       const blob = await pageImage(page, src);
@@ -504,17 +581,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const beside = lies !== null && lies.drive === to.drive;
       const folder = beside ? parentOf(lies.path) : await folderFor(to);
       const name = numbered(named(title), await namesIn(to, folder));
-      // A page of its own: a file is known as the page's by its first band.
-      const id = `c${crypto.randomUUID().replace(/-/g, "").slice(0, 9)}`;
-      const text = session.model.text
-        .replace(/(<section\b[^>]*?\bid=")[^"]+/, `$1${id}`)
-        .replace(/<title>[^<]*<\/title>/, () => `<title>${escaped(name)}</title>`);
+      const text = copyOf(session.model.text, name);
       const pictures =
         lies === null || opened.entryId === undefined
           ? []
           : await picturesOf(
               { ...place, drive: lies.drive, id: opened.entryId, path: lies.path },
-              text,
+              session.model,
             );
       return await begin(to, folder, name, text, pictures);
     } catch (error: unknown) {
@@ -552,13 +625,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   async function remove(page: PageEntry): Promise<void> {
     try {
-      const id = presentId(page, page.id);
-      const waiting = await drafts
-        .get(draftKey(page.server, page.domain, id))
-        .catch(orNull(logShelf));
+      const id = presentId(page, page.id, whose());
+      const heads = (await unsentOf(page)).filter((head) => head.entryId === id);
       // What the device's queue holds cannot be called back: the page would come again.
-      if (waiting?.queued != null) throw new ShelfFailure("offline", "This needs a connection.");
-      if (waiting?.birth == null) await files(page).remove(id);
+      if (heads.some((one) => !one.gone && one.handed.some(({ how }) => how === "waiting"))) {
+        throw new ShelfFailure("offline", "This needs a connection.");
+      }
+      if (!heads.some(({ unborn, gone }) => unborn || gone)) await files(page).remove(id);
       const session = await open(page, id, page.title).catch(orNull(logShelf));
       if (session !== null) {
         await session.discard();
@@ -566,7 +639,6 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         if (session.entryId !== id) await files(page).remove(session.entryId);
         void session.close().catch(logShelf);
       }
-      await drafts.remove(draftKey(page.server, page.domain, id));
       pagesChanged();
     } catch (error: unknown) {
       throw failure(error);
@@ -575,13 +647,22 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
 
   let sending = false;
   /** Takes what an earlier start of the app left unsent to its drives, one page after another. */
-  async function sendDrafts(): Promise<void> {
+  async function sendUnsent(): Promise<void> {
     if (sending) return;
     sending = true;
     try {
-      for (const { server, domain, entryId, title } of await drafts.list()) {
-        const session = await open({ server, domain }, entryId, title).catch(logShelf);
-        if (session == null) continue;
+      const principal = whose();
+      const left = principal === null ? [] : await store.heads(principal);
+      const seen = new Set<string>();
+      for (const { server, domain, entryId, title, owner, writer } of left) {
+        if (seen.has(owner) || whose() !== principal) continue;
+        // A window that lives sends its own.
+        const release = await locks.take(writer);
+        if (release === null) continue;
+        release();
+        seen.add(owner);
+        const session = await open({ server, domain }, entryId, title).catch(orNull(logShelf));
+        if (session === null) continue;
         await new Promise<void>((resolve) => {
           const stop = () => {
             clearTimeout(timer);
@@ -592,6 +673,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           const unsubscribe = session.subscribe(({ save }) => {
             if (save === "saved" || save === "failed" || save === "read_only") stop();
           });
+          if (session.state.save === "saved") stop();
           // Nothing will send it: it was deleted, or may not be written any more.
           if (!session.state.writable) stop();
         });
@@ -646,16 +728,40 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       };
       const timer = setInterval(look, SHELF_LOOK_MS);
       const stop = onPagesChanged(listener);
+      // Another account has another shelf, and what it left here goes to its drives now.
+      const stopPrincipal = onPrincipal(() => {
+        listener();
+        void sendUnsent();
+      });
       document.addEventListener("visibilitychange", look);
-      void sendDrafts();
+      void sendUnsent();
       return () => {
         clearInterval(timer);
         stop();
+        stopPrincipal();
         document.removeEventListener("visibilitychange", look);
       };
     },
   };
 }
 
-const escaped = (text: string): string =>
-  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/** `text` as a page of its own: a file is known as the page's by its first row, so the copy has another. */
+function copyOf(text: string, title: string): string {
+  let [named, begun] = [false, false];
+  return readLines(text)
+    .map((line) => {
+      for (const { t, from, to } of line.tokens) {
+        const put = (instead: string) => line.text.slice(0, from) + instead + line.text.slice(to);
+        if (t === "title" && !named) {
+          named = true;
+          return put(writeTitle(title).trimEnd());
+        }
+        if (t === "open" && !begun) {
+          begun = true;
+          return put(`<section id="${newElementId()}">`);
+        }
+      }
+      return line.text;
+    })
+    .join("");
+}

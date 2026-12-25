@@ -21,13 +21,15 @@ export type PageViewProps = {
   readonly onBack?: () => void;
   /** Shows another page: a new one, or a copy. Without it this host shows it itself. */
   readonly onOpen?: (place: PagePlace) => void;
+  /** Said by the place `location` was opened from: this person may not write there. */
+  readonly readOnly?: boolean;
 } & ({ readonly session: PageSession } | { readonly location: PagePlace });
 
 export function PageView(props: PageViewProps) {
   const given = "location" in props ? props.location : null;
   const [other, setOther] = useState<PagePlace | null>(null);
   const location = other ?? given;
-  const { opening, retry } = usePageSession(location);
+  const { opening, retry } = usePageSession(location, other === null && props.readOnly === true);
   if (location === null) {
     const { session } = props as { session: PageSession };
     return <Page session={session} location={null} onBack={props.onBack} onOpen={setOther} />;

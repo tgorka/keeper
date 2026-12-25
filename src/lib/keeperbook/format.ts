@@ -957,7 +957,12 @@ export function boxLetters(
   return all;
 }
 
-function joinWords(own: string, copies: readonly string[], typed: readonly string[]): string {
+/** The words of one box from several texts of it: all of their letters, each once. */
+export function joinWords(
+  own: string,
+  copies: readonly string[],
+  typed: readonly string[],
+): string {
   const others = copies.filter((html) => html !== own);
   const all = boxLetters(htmlTokens(own), others.map(htmlTokens), typed.map(htmlTokens));
   return sanitizeHtml(all.map((it) => it.letter).join(""));
