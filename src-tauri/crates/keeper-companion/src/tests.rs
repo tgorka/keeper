@@ -2088,3 +2088,197 @@ async fn workflows_redact_answer_once_cancel_start_and_linked_window() {
     .expect_err("asleep");
     assert_eq!(asleep, Fault::PeerUnreachable);
 }
+
+/// E02-REQ-01: `companion.window` dispatches through a single `window_open`
+/// call rather than separate `window_place` + `window_session` calls, and
+/// turning the switch off mid-call cancels it immediately.
+#[tokio::test]
+async fn companion_window_uses_single_window_open_call() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use keeper_ports::companion::{
+        Archived, BoxFuture, BoxStream, CompanionServer, Cursor, Grant, Organize, Page,
+        SpeechFault, SpeechRequest, SpeechStatus, ThreadWatchEvent, Transcript, WatchEvent,
+        WindowCode, WindowPlace, WindowTarget, WorkflowsWatchEvent,
+    };
+
+    struct CountingOpenServer {
+        inner: FakeCompanionServer,
+        opens: Arc<AtomicUsize>,
+    }
+
+    impl CompanionServer for CountingOpenServer {
+        fn probe(&self) -> BoxFuture<'_, Result<ServerFacts, CompanionError>> {
+            self.inner.probe()
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, CompanionError>> {
+            self.inner.snapshot()
+        }
+        fn watch(&self, sequence: u64) -> BoxStream<'static, WatchEvent> {
+            self.inner.watch(sequence)
+        }
+        fn archived(&self) -> BoxFuture<'_, Result<Archived, CompanionError>> {
+            self.inner.archived()
+        }
+        fn older_settled(
+            &self,
+            cursor: Option<Cursor>,
+            limit: u32,
+        ) -> BoxFuture<'_, Result<Page, CompanionError>> {
+            self.inner.older_settled(cursor, limit)
+        }
+        fn transcript(
+            &self,
+            thread_id: &str,
+            cursor: Option<Cursor>,
+        ) -> BoxFuture<'_, Result<Transcript, CompanionError>> {
+            self.inner.transcript(thread_id, cursor)
+        }
+        fn organize(
+            &self,
+            thread_id: &str,
+            change: Organize,
+        ) -> BoxFuture<'_, Result<(), CompanionError>> {
+            self.inner.organize(thread_id, change)
+        }
+        fn watch_thread(&self, thread_id: &str) -> BoxStream<'static, ThreadWatchEvent> {
+            self.inner.watch_thread(thread_id)
+        }
+        fn send_message(
+            &self,
+            thread_id: &str,
+            command_id: &str,
+            message_id: &str,
+            text: &str,
+        ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+            self.inner
+                .send_message(thread_id, command_id, message_id, text)
+        }
+        fn stop_thread(
+            &self,
+            thread_id: &str,
+            command_id: &str,
+        ) -> BoxFuture<'_, Result<u64, CompanionError>> {
+            self.inner.stop_thread(thread_id, command_id)
+        }
+        fn watch_workflows(&self) -> BoxStream<'static, WorkflowsWatchEvent> {
+            self.inner.watch_workflows()
+        }
+        fn answer_workflow_question(
+            &self,
+            run_id: &str,
+            name: &str,
+            choice: &str,
+            reason: Option<&str>,
+        ) -> BoxFuture<'_, Result<(), CompanionError>> {
+            self.inner
+                .answer_workflow_question(run_id, name, choice, reason)
+        }
+        fn cancel_workflow_run(
+            &self,
+            run_id: &str,
+            reason: Option<&str>,
+        ) -> BoxFuture<'_, Result<(), CompanionError>> {
+            self.inner.cancel_workflow_run(run_id, reason)
+        }
+        fn start_workflow(
+            &self,
+            workflow: &str,
+            idempotency_key: &str,
+            input_json: &str,
+        ) -> BoxFuture<'_, Result<String, CompanionError>> {
+            self.inner
+                .start_workflow(workflow, idempotency_key, input_json)
+        }
+        fn issue(&self) -> BoxFuture<'_, Result<Grant, CompanionError>> {
+            self.inner.issue()
+        }
+        fn check(&self) -> BoxFuture<'_, Result<GrantState, CompanionError>> {
+            self.inner.check()
+        }
+        fn revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+            self.inner.revoke()
+        }
+        fn window_place(
+            &self,
+            _target: WindowTarget,
+        ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>> {
+            panic!("companion.window must call window_open instead of window_place");
+        }
+        fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>> {
+            panic!("companion.window must call window_open instead of window_session");
+        }
+        fn window_open(
+            &self,
+            target: WindowTarget,
+        ) -> BoxFuture<'_, Result<(WindowPlace, WindowSession), CompanionError>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let place = self.inner.window_place(target).await?;
+                let session = self.inner.window_session().await?;
+                Ok((place, session))
+            })
+        }
+        fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>> {
+            self.inner.window_code()
+        }
+        fn window_revoke(&self) -> BoxFuture<'_, Result<(), CompanionError>> {
+            self.inner.window_revoke()
+        }
+        fn speech_status(&self) -> BoxFuture<'_, Result<SpeechStatus, SpeechFault>> {
+            self.inner.speech_status()
+        }
+        fn transcribe_local(
+            &self,
+            request: SpeechRequest,
+        ) -> BoxFuture<'_, Result<String, SpeechFault>> {
+            self.inner.transcribe_local(request)
+        }
+    }
+
+    let opens = Arc::new(AtomicUsize::new(0));
+    let opens_ref = Arc::clone(&opens);
+    let bench = Bench::over(Script::connected(), move |fake| {
+        Some(Arc::new(CountingOpenServer {
+            inner: fake.clone(),
+            opens: Arc::clone(&opens_ref),
+        }))
+    });
+
+    for input in [
+        WindowInput::default(),
+        WindowInput {
+            thread_id: Some("t-1".to_owned()),
+            ..WindowInput::default()
+        },
+        WindowInput {
+            prompt: Some("draft".to_owned()),
+            ..WindowInput::default()
+        },
+        WindowInput {
+            thread_id: Some("t-remote".to_owned()),
+            environment_id: Some("env-peer".to_owned()),
+            ..WindowInput::default()
+        },
+    ] {
+        let before = opens.load(Ordering::SeqCst);
+        let vm = window::window(&bench.companion, input)
+            .await
+            .expect("opened");
+        assert!(vm.fresh);
+        assert_eq!(opens.load(Ordering::SeqCst), before + 1);
+    }
+
+    // Switching off while `window_open` is in flight cancels immediately (CO/AD-2).
+    let hold = bench.fake.hold("window_place");
+    let companion = Arc::clone(&bench.companion);
+    let asked =
+        tokio::spawn(async move { window::window(&companion, WindowInput::default()).await });
+    soon(bench.fake.called("window_place", 5)).await;
+    bench.switch.turn(false);
+    assert_eq!(
+        soon(asked).await.expect("join"),
+        Err(Fault::Unavailable(CompanionReason::Off))
+    );
+    drop(hold);
+}

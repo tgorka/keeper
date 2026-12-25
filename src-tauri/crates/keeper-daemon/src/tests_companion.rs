@@ -11,9 +11,7 @@ use keeper_companion::history::render::{self, Entry, Meta, Pos};
 use keeper_companion_api::SaveInput;
 use keeper_files_api::roles::DriveRoles;
 use keeper_notes::outline::heading_in;
-use keeper_ports::companion::{
-    Message, ProjectRecord, Reader, Role, Snapshot, ThreadRecord, Transcript,
-};
+use keeper_ports::companion::{Message, ProjectRecord, Reader, Role, ThreadRecord, Transcript};
 use keeper_sessions::pool::{read_one, PoolEntry, PoolFile};
 use keeper_sessions::shape::KindTag;
 use keeper_testkit::companion::{FakeCompanionServer, FakeSwitch, FixedDrives, Script};
@@ -597,17 +595,11 @@ async fn a_new_binding_keeps_the_companions_state() {
     let (quit, watching) = tokio::sync::watch::channel(false);
     let following = tokio::spawn(Arc::clone(&core).follow_companion(watching));
     let companion = Arc::clone(core.companion.companion());
-    companion.listing(|listing| {
-        listing.replace(
-            Snapshot {
-                sequence: 3,
-                threads: vec![row],
-                ..Snapshot::default()
-            },
-            1,
-        );
-    });
-    companion.notices().moved();
+    // E02-REQ-03: the follower starts immediately without waiting for binding.
+    tokio::time::timeout(Duration::from_secs(5), companion.notices().passes(0))
+        .await
+        .expect("it follows the server before binding");
+    let revision_before = companion.notices().revision();
     let mut heard = companion.notices().subscribe();
 
     let hq = crate::test_support::holding_linked(dir.path(), "work", |_| {}).await;
@@ -621,8 +613,7 @@ async fn a_new_binding_keeps_the_companions_state() {
     assert_eq!(heard.next().await, Notice::DrivesChanged);
     let same = core.companion.companion();
     assert!(Arc::ptr_eq(same, &companion));
-    // Never less than before: the follower, begun by the binding, adds its own.
-    assert!(same.notices().revision() >= 1);
+    assert!(same.notices().revision() >= revision_before);
     assert_eq!(same.listing(|l| l.threads().count()), 1);
     // The new binding's own dispatcher answers from it.
     let status = core
@@ -633,10 +624,6 @@ async fn a_new_binding_keeps_the_companions_state() {
     assert_eq!(status["connected"], true, "{status}");
     assert_eq!(same.environment().as_deref(), Some("env-fake"));
 
-    // Told to stop before it began, it would have nothing to forget.
-    tokio::time::timeout(Duration::from_secs(30), same.notices().passes(1))
-        .await
-        .expect("it follows the server");
     quit.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), following)
         .await
@@ -844,4 +831,204 @@ async fn the_drives_say_who_reads_them_and_what_is_kept_of_them() {
     let elsewhere = "files:https://other.example/work/files";
     assert_eq!(drives.keeps_path(elsewhere, active), Ok(false));
     assert_eq!(drives.drive(elsewhere), None);
+}
+
+/// E02-REQ-03: while `DaemonHq` preflight is artificially held pending (10 s
+/// gate simulating a slow keyring or replica open), `companion.status`,
+/// `companion.threads`, and `companion.window` succeed in < 50 ms through
+/// `Headless`, while `companion.keep` still waits for `DaemonHq` binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn companion_operations_succeed_while_daemon_hq_preflight_is_stalled() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    use crate::secrets::{SecretError as DaemonSecretError, Secrets as DaemonSecrets};
+    use crate::Headless;
+
+    struct StalledSecrets {
+        entered: Mutex<bool>,
+        entered_cv: Condvar,
+        release: Mutex<bool>,
+        release_cv: Condvar,
+    }
+
+    impl StalledSecrets {
+        fn new() -> Self {
+            Self {
+                entered: Mutex::new(false),
+                entered_cv: Condvar::new(),
+                release: Mutex::new(false),
+                release_cv: Condvar::new(),
+            }
+        }
+
+        fn wait_entered(&self) {
+            let mut entered = self.entered.lock().unwrap();
+            let result = self
+                .entered_cv
+                .wait_timeout_while(entered, Duration::from_secs(5), |yes| !*yes)
+                .unwrap();
+            entered = result.0;
+            assert!(*entered, "DaemonHq preflight did not enter secrets");
+        }
+
+        fn release(&self) {
+            *self.release.lock().unwrap() = true;
+            self.release_cv.notify_all();
+        }
+    }
+
+    impl DaemonSecrets for StalledSecrets {
+        fn get(&self, _: &str) -> Result<Option<String>, DaemonSecretError> {
+            Ok(None)
+        }
+
+        fn get_prompting(&self, _: &str) -> Result<Option<String>, DaemonSecretError> {
+            *self.entered.lock().unwrap() = true;
+            self.entered_cv.notify_all();
+            let guard = self.release.lock().unwrap();
+            let _ =
+                self.release_cv
+                    .wait_timeout_while(guard, Duration::from_secs(10), |released| !*released);
+            Ok(None)
+        }
+
+        fn set(&self, _: &str, _: &str) -> Result<(), DaemonSecretError> {
+            Ok(())
+        }
+
+        fn delete(&self, _: &str) -> Result<(), DaemonSecretError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = Arc::new(DataLock::acquire(dir.path(), "stalled hq test").expect("lock"));
+    let store = StateStore::open(&lock).expect("store");
+    store
+        .set_many(&[
+            ("daemon.mode", "daemon".to_owned()),
+            ("agents.server_url", "https://hq.example".to_owned()),
+            (crate::state::COMPANION_ENABLED, "1".to_owned()),
+        ])
+        .expect("seeded");
+    drop(store);
+
+    let secrets = Arc::new(StalledSecrets::new());
+    let hq = DaemonHq::open_with(
+        dir.path(),
+        Arc::clone(&secrets) as Arc<dyn DaemonSecrets>,
+        dir.path().join("account.toml"),
+    );
+    let server = FakeCompanionServer::new(Script {
+        threads: vec![ThreadRecord {
+            id: "t-stalled-1".to_owned(),
+            project_id: "p1".to_owned(),
+            title: "Active chat".to_owned(),
+            ..ThreadRecord::default()
+        }],
+        ..Script::connected()
+    });
+    let headless = Headless::start_holding_beside(
+        lock,
+        keeper_wire::Limits::default(),
+        hq.clone(),
+        Arc::new(server.clone()),
+    )
+    .expect("keeperd starts");
+
+    // Wait for `DaemonHq` preflight to be actively stalled in `get_prompting`
+    // and for the companion follower to load its initial snapshot (proving the
+    // follower itself does not block on `DaemonHq`).
+    let wait_secrets = Arc::clone(&secrets);
+    tokio::task::spawn_blocking(move || wait_secrets.wait_entered())
+        .await
+        .expect("joined");
+    assert!(!hq.is_ready(), "DaemonHq must still be stalled");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        headless.inner().companion.companion().notices().passes(0),
+    )
+    .await
+    .expect("companion indexed while DaemonHq is stalled");
+
+    let local = headless.local();
+
+    // `companion.status`, `companion.threads`, and `companion.window` must all
+    // succeed in < 50 ms while `DaemonHq` preflight is stalled.
+    let status_start = Instant::now();
+    let status = local
+        .call(keeper_companion_api::STATUS, json!({}))
+        .await
+        .expect("companion.status");
+    assert_eq!(status["connected"], true, "{status}");
+    assert!(
+        status_start.elapsed() < Duration::from_millis(50),
+        "companion.status took {:?}",
+        status_start.elapsed()
+    );
+
+    let threads_start = Instant::now();
+    let threads = local
+        .call(keeper_companion_api::THREADS, json!({"shelf": "active"}))
+        .await
+        .expect("companion.threads");
+    assert_eq!(threads["rows"][0]["id"], "t-stalled-1", "{threads}");
+    assert!(
+        threads_start.elapsed() < Duration::from_millis(50),
+        "companion.threads took {:?}",
+        threads_start.elapsed()
+    );
+
+    let window_start = Instant::now();
+    let window = local
+        .call(
+            keeper_companion_api::WINDOW,
+            json!({"threadId": "t-stalled-1"}),
+        )
+        .await
+        .expect("companion.window");
+    assert!(
+        window["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/thread/t-stalled-1")),
+        "{window}"
+    );
+    assert!(
+        window_start.elapsed() < Duration::from_millis(50),
+        "companion.window took {:?}",
+        window_start.elapsed()
+    );
+
+    // `companion.keep` MUST wait for `DaemonHq` binding.
+    let keep_task = tokio::spawn({
+        let local = local.clone();
+        async move {
+            local
+                .call(
+                    keeper_companion_api::KEEP,
+                    json!({"scope": "all", "drive": null, "readersSeen": []}),
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !keep_task.is_finished(),
+        "companion.keep must wait while DaemonHq preflight is stalled"
+    );
+    assert!(!hq.is_ready(), "DaemonHq is still stalled");
+
+    // Releasing `DaemonHq` preflight lets binding settle and unblocks `companion.keep`.
+    secrets.release();
+    let kept = tokio::time::timeout(Duration::from_secs(5), keep_task)
+        .await
+        .expect("companion.keep unblocked after binding")
+        .expect("no panic")
+        .expect("companion.keep succeeded");
+    assert_eq!(kept["connected"], true, "{kept}");
+
+    drop(headless.stop().await);
 }

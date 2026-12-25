@@ -565,15 +565,15 @@ fn of_domain(
 impl crate::Core {
     /// Follow the companion's switch until `quit` turns `true`: the holder of
     /// the data directory runs it once, beside [`crate::Core::follow_domains`].
-    /// It waits for the first binding, so history meets the drives this
-    /// device holds and not none.
+    /// Starts immediately without waiting for the first domain binding
+    /// (E02-REQ-03): history treats drives that are still opening as starting
+    /// (`HqDrives::opening`) and re-sweeps once `CompanionHost::bound` signals
+    /// `Notice::DrivesChanged`.
     pub async fn follow_companion(self: Arc<Self>, mut quit: tokio::sync::watch::Receiver<bool>) {
-        let companion = Arc::clone(self.companion.companion());
-        let mut early = quit.clone();
-        tokio::select! {
-            _ = self.bound(crate::bound::BIND_WAIT) => {}
-            _ = early.wait_for(|quit| *quit) => return,
+        if *quit.borrow() {
+            return;
         }
+        let companion = Arc::clone(self.companion.companion());
         companion
             .follow(async move {
                 let _ = quit.wait_for(|quit| *quit).await;
