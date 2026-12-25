@@ -1,13 +1,17 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { WetInkStateVm } from "@/lib/ipc/gen/WetInkStateVm";
 import type { WetInkStepVm } from "@/lib/ipc/gen/WetInkStepVm";
 
-const wetInk = vi.hoisted(() => vi.fn<(step: WetInkStepVm) => Promise<boolean>>());
-vi.mock("@/lib/ipc/client", () => ({ wetInk }));
+const { wetInk, listenWetInk } = vi.hoisted(() => ({
+  wetInk: vi.fn<(step: WetInkStepVm) => Promise<WetInkStateVm>>(),
+  listenWetInk: vi.fn<(onState: (state: WetInkStateVm) => void) => Promise<() => void>>(),
+}));
+vi.mock("@/lib/ipc/client", () => ({ wetInk, listenWetInk }));
 vi.mock("@/lib/failure", () => ({ logFailure: () => () => {} }));
 
-import { nativeWetInk } from "./native-wet-ink";
+import type { NativeWetInk } from "./wet-ink";
 import { pressureFactor, type WetInkStyle } from "./wet-ink";
 
 const STYLE: WetInkStyle = {
@@ -18,14 +22,30 @@ const STYLE: WetInkStyle = {
 const settle = () => new Promise((done) => setTimeout(done, 0));
 const kinds = () => wetInk.mock.calls.map(([step]) => step.kind);
 
-beforeEach(() => {
+/** The layer's state, counted as the plugin counts it. */
+let seq = 0;
+const state = (on: boolean): WetInkStateVm => ({ on, seq });
+const next = (on: boolean): WetInkStateVm => ({ on, seq: ++seq });
+/** What the layer says of itself, on its event. */
+let tell: (state: WetInkStateVm) => void = () => {};
+let nativeWetInk: () => Promise<NativeWetInk | null>;
+
+beforeEach(async () => {
+  seq = 1;
   wetInk.mockReset();
-  wetInk.mockResolvedValue(true);
+  wetInk.mockImplementation(async () => state(true));
+  listenWetInk.mockReset();
+  listenWetInk.mockImplementation(async (onState) => {
+    tell = onState;
+    return () => {};
+  });
+  vi.resetModules();
+  ({ nativeWetInk } = await import("./native-wet-ink"));
 });
 
 describe("nativeWetInk", () => {
   it("answers null where there is no layer, and where the shell fails", async () => {
-    wetInk.mockResolvedValueOnce(false);
+    wetInk.mockResolvedValueOnce(state(false));
     expect(await nativeWetInk()).toBeNull();
     wetInk.mockRejectedValueOnce(new Error("no such command"));
     expect(await nativeWetInk()).toBeNull();
@@ -44,13 +64,13 @@ describe("nativeWetInk", () => {
 
   it("sends one word after the other was heard", async () => {
     const ink = await nativeWetInk();
-    let heard: (on: boolean) => void = () => {};
+    let heard: (state: WetInkStateVm) => void = () => {};
     wetInk.mockImplementationOnce(() => new Promise((done) => (heard = done)));
     ink?.setStyle(STYLE);
     ink?.dried();
     await settle();
     expect(kinds()).toEqual(["start", "look"]);
-    heard(true);
+    heard(state(true));
     await settle();
     expect(kinds()).toEqual(["start", "look", "dried"]);
   });
@@ -94,14 +114,14 @@ describe("nativeWetInk", () => {
     expect(page?.drawing).toBe(false);
 
     // Back from hidden: the layer does not come up again, though it still takes a look.
-    wetInk.mockImplementation(async (step) => step.kind !== "start");
+    wetInk.mockImplementation(async (step) => (step.kind === "start" ? next(false) : state(false)));
     page?.setStyle(STYLE);
     expect(page?.drawing).toBe(false);
     await settle();
     expect(page?.drawing).toBe(false);
 
     // Asked again with the next style, and there it is.
-    wetInk.mockResolvedValue(true);
+    wetInk.mockImplementation(async (step) => (step.kind === "start" ? next(true) : state(true)));
     page?.setStyle(STYLE);
     await settle();
     expect(page?.drawing).toBe(true);
@@ -121,6 +141,81 @@ describe("nativeWetInk", () => {
     second?.setStyle(STYLE);
     await settle();
     expect(second?.drawing).toBe(false);
+  });
+
+  it("is not drawing while the surface is away, and again when it is back", async () => {
+    const page = await nativeWetInk();
+    page?.setStyle(STYLE);
+    await settle();
+    expect(page?.drawing).toBe(true);
+    tell(next(false));
+    expect(page?.drawing).toBe(false);
+    tell(next(true));
+    expect(page?.drawing).toBe(true);
+    // The layer kept its style: nothing had to be said again.
+    expect(kinds()).toEqual(["start", "look"]);
+  });
+
+  it("sends the style again when it changed while the surface was away", async () => {
+    const page = await nativeWetInk();
+    tell(next(false));
+    wetInk.mockImplementation(async () => state(false));
+    page?.setStyle(STYLE);
+    await settle();
+    expect(page?.drawing).toBe(false);
+    wetInk.mockImplementation(async () => state(true));
+    tell(next(true));
+    expect(page?.drawing).toBe(false);
+    await settle();
+    expect(page?.drawing).toBe(true);
+    expect(kinds()).toEqual(["start", "look", "look"]);
+  });
+
+  it("sends the style again when the surface came back before the answer of the last one", async () => {
+    const page = await nativeWetInk();
+    const away = next(false);
+    tell(away);
+    let answer: (state: WetInkStateVm) => void = () => {};
+    wetInk.mockImplementationOnce(() => new Promise((done) => (answer = done)));
+    page?.setStyle(STYLE);
+    await settle();
+    tell(next(true));
+    answer(away);
+    await settle();
+    expect(page?.drawing).toBe(true);
+    expect(kinds()).toEqual(["start", "look", "look"]);
+  });
+
+  it("believes the newer word when an older answer comes late", async () => {
+    const page = await nativeWetInk();
+    page?.setStyle(STYLE);
+    await settle();
+    let answer: (state: WetInkStateVm) => void = () => {};
+    wetInk.mockImplementationOnce(() => new Promise((done) => (answer = done)));
+    page?.dried();
+    await settle();
+    const old = state(true);
+    tell(next(false));
+    answer(old);
+    await settle();
+    expect(page?.drawing).toBe(false);
+  });
+
+  it("does not send a style the layer refuses in a circle", async () => {
+    const page = await nativeWetInk();
+    wetInk.mockImplementation(async () => ({ on: false, seq: 0 }));
+    page?.setStyle(STYLE);
+    await settle();
+    await settle();
+    expect(page?.drawing).toBe(false);
+    expect(kinds()).toEqual(["start", "look"]);
+  });
+
+  it("does without a layer whose going nobody would hear of", async () => {
+    listenWetInk.mockRejectedValueOnce(new Error("no events"));
+    expect(await nativeWetInk()).toBeNull();
+    expect(wetInk).not.toHaveBeenCalled();
+    expect(await nativeWetInk()).not.toBeNull();
   });
 
   it("gives the layer to the page that asked last", async () => {

@@ -14,7 +14,8 @@
 #                                   (androiddebugkey / android); made when absent
 #
 # Usage: build-android-debug.sh [aarch64|x86_64|both] [--tests] [--out <directory>]
-#   --tests also builds the device tests' APK (scripts/test-android.sh runs it)
+#   --tests also builds the device tests' APK (scripts/test-android.sh runs it),
+#   --tests-only nothing else
 #   aarch64 (the default) is a tablet or a phone, x86_64 an emulator on a PC.
 set -euo pipefail
 
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
     aarch64 | x86_64) TARGETS=("$1") ;;
     both) TARGETS=(aarch64 x86_64) ;;
     --tests) TESTS=1 ;;
+    --tests-only) TESTS=1; TARGETS=() ;;
     --out) shift; OUT="${1:?--out needs a directory}" ;;
     *) fail "unknown option: $1" ;;
   esac
@@ -81,7 +83,7 @@ finish() {
 DEST="${OUT:-$GEN/app/build/keeper-debug}"
 
 cd "$REPO_ROOT"
-for TARGET in "${TARGETS[@]}"; do
+for TARGET in ${TARGETS[@]+"${TARGETS[@]}"}; do
   say "building the debug APK ($TARGET)"
   rm -rf "$GEN/app/build/outputs/apk"
   bun run tauri android build --debug --apk --target "$TARGET" --ci
@@ -92,7 +94,9 @@ done
 
 if [ "$TESTS" = 1 ]; then
   say "building the device tests"
-  (cd "$GEN" && ./gradlew :app:assembleUniversalDebugAndroidTest)
+  # The Rust tasks run only under the Tauri CLI, and the tests' APK holds no library.
+  (cd "$GEN" && ./gradlew :app:assembleUniversalDebugAndroidTest \
+    -x rustBuildArm64Debug -x rustBuildArmDebug -x rustBuildX86Debug -x rustBuildX86_64Debug)
   BUILT="$(find "$GEN/app/build/outputs/apk/androidTest" -name '*-androidTest.apk' | head -n 1)"
   [ -n "$BUILT" ] || fail "the build left no *-androidTest.apk"
   finish "$BUILT" "$DEST/keeper-debug-tests.apk"

@@ -4,8 +4,13 @@
 //! **No decisions live here.** The page owns the ink. On Android a surface in
 //! front of it (`ink_android`, `WetInkLayer.kt`) draws the stroke while the pen
 //! is down, and the page says how that stroke looks and when its own is on the
-//! screen. Everywhere else the answer is `false`, and the page draws the wet
-//! stroke itself.
+//! screen. Everywhere else the layer is off, and the page draws the wet stroke
+//! itself.
+//!
+//! The layer can go and come back by itself: Android takes the surface away
+//! behind another app. So its state is answered to every step and told on
+//! [`STATE_EVENT`] at each change, with a number that rises: the two travel
+//! different ways, and the higher number is the newer word.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -50,12 +55,31 @@ pub struct WetInkLookVm {
     pub ratio: f64,
 }
 
+/// Told to the page each time the layer can draw from now on, or no longer.
+/// Must match `WET_INK_STATE_EVENT` in `src/lib/ipc/client.ts`.
+#[cfg_attr(
+    not(target_os = "android"),
+    allow(dead_code, reason = "only Android has the layer")
+)]
+pub const STATE_EVENT: &str = "wet-ink://state";
+
+/// How the layer stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct WetInkStateVm {
+    /// Whether a stroke that begins now would show on the layer.
+    pub on: bool,
+    /// Rises with every change: of two states the higher is the newer.
+    pub seq: u32,
+}
+
 /// What the page asks of the layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export)]
 pub enum WetInkStepVm {
-    /// A page opened: put the layer up. `false` where there is none.
+    /// A page opened: put the layer up. It stays off where there is none.
     Start,
     Look {
         look: WetInkLookVm,
@@ -66,9 +90,9 @@ pub enum WetInkStepVm {
     Release,
 }
 
-/// Whether the native layer draws the wet stroke here, after `step`.
+/// Asks the native layer for `step` and answers how it stands then.
 #[tauri::command]
-pub async fn wet_ink(step: WetInkStepVm) -> bool {
+pub async fn wet_ink(step: WetInkStepVm) -> WetInkStateVm {
     #[cfg(target_os = "android")]
     {
         crate::ink_android::step(step).await
@@ -76,7 +100,7 @@ pub async fn wet_ink(step: WetInkStepVm) -> bool {
     #[cfg(not(target_os = "android"))]
     {
         let _ = step;
-        false
+        WetInkStateVm::default()
     }
 }
 
@@ -118,6 +142,16 @@ mod tests {
     /// Off Android there is no layer, so the page draws the wet stroke.
     #[tokio::test]
     async fn no_layer_off_android() {
-        assert!(!wet_ink(WetInkStepVm::Start).await);
+        assert!(!wet_ink(WetInkStepVm::Start).await.on);
+    }
+
+    /// The front listens for the event the shell sends.
+    #[test]
+    fn the_page_listens_for_the_state() {
+        let client = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../src/lib/ipc/client.ts"),
+        )
+        .expect("client.ts");
+        assert!(client.contains(&format!("WET_INK_STATE_EVENT = \"{STATE_EVENT}\"")));
     }
 }
