@@ -111,6 +111,27 @@ describe("the conversation beside the stone", () => {
     );
   });
 
+  it("puts a file's comments into the draft once, and never sends them", async () => {
+    const done = vi.fn();
+    render(panel({ draft: { id: "c-1", text: "Line 3: which pier?", done } }));
+    await waitFor(() => expect(done).toHaveBeenCalledWith(null));
+    expect(screen.getByTestId("companion-chat-input")).toHaveValue("Line 3: which pier?");
+    expect(call).not.toHaveBeenCalledWith("companion.send", expect.anything());
+  });
+
+  it("says why comments could not be put in, so that whoever sent them keeps them", async () => {
+    pinnedCompanionStore.setState({ pinned: null, hydrated: true } as never);
+    Object.assign(answers, { "companion.threads": { rows: [] } });
+    const nobody = vi.fn();
+    const { unmount } = render(panel({ draft: { id: "c-1", text: "Which pier?", done: nobody } }));
+    await waitFor(() => expect(nobody).toHaveBeenCalledWith(expect.stringContaining("Choose")));
+    unmount();
+    answers["companion.status"] = { enabled: true, connected: false, reason: "off", sentence: "" };
+    const away = vi.fn();
+    render(panel({ draft: { id: "c-2", text: "Which pier?", done: away } }));
+    await waitFor(() => expect(away).toHaveBeenCalledWith(expect.stringContaining("not here")));
+  });
+
   it("starts listening when the microphone on the line was pressed", async () => {
     render(panel({ dictate: 1 }));
     await waitFor(() => expect(capture).toHaveBeenCalledOnce());

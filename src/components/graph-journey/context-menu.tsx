@@ -18,6 +18,10 @@ export type RiverMenuEntry =
       renamed?(): Promise<string | null>;
       /** A choice that is on or off, and which it is. */
       checked?: boolean;
+      /** A switch the menu stays open after: `checked` turns in place. */
+      stays?: boolean;
+      /** One sentence under it. */
+      hint?: string;
       onSelect(): void;
     }
   | {
@@ -32,6 +36,8 @@ export interface RiverMenuState {
   trigger?: HTMLButtonElement;
   x: number;
   y: number;
+  /** `x` is where its right edge stands: it hangs from a button at the right of a bar. */
+  end?: boolean;
   label: string;
   entries: RiverMenuEntry[];
 }
