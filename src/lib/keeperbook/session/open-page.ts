@@ -1,14 +1,9 @@
 /** The pages open in this window: one session for each, found again by whoever opens the page once more. */
 import { parsePage } from "../format";
+import type { PageSessionState } from "../types";
 import { nextOrder, type Orphan, orphansOf } from "./journal";
 import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
-import {
-  type DomainTarget,
-  type FileEntry,
-  type FileRefusal,
-  pageFiles,
-  refusalOf,
-} from "./page-files";
+import { type DomainTarget, type FileEntry, FileRefusal, pageFiles, refusalOf } from "./page-files";
 import {
   logPage,
   type OpenedPage,
@@ -18,9 +13,10 @@ import {
   type PageSessionOptions,
   type Trouble,
 } from "./page-session";
-import { onPrincipal, principalNow } from "./principal";
+import { onPrincipal, ownerNow, principalNow } from "./principal";
 import { type FileText, goneSince, recovered, unlanded } from "./recover";
 import { type OpenFailureKind, PageOpenFailure } from "./sentences";
+import { readingModel } from "./watched-model";
 
 /** A page is closed this long after its last user left: one that comes right back finds it open. */
 export const LINGER_MS = 300;
@@ -77,6 +73,7 @@ const OPEN_FAILURE: Record<FileRefusal["kind"], OpenFailureKind> = {
   not_text: "not_text",
   changed: "failed",
   exists: "failed",
+  outdated: "failed",
   not_understood: "failed",
   other: "failed",
 };
@@ -87,22 +84,32 @@ const TROUBLE: Partial<Record<FileRefusal["kind"], Trouble>> = {
   not_held: "not_held",
 };
 
+/** How a page is asked for. */
+export interface PageAsked extends PageSessionOptions {
+  /** Whether `principal` is at work still, without having left meanwhile; the app's own account tells, unless given. */
+  readonly still?: () => boolean;
+}
+
 async function openPage(
-  options: PageSessionOptions,
+  options: PageSessionOptions & { readonly still: () => boolean },
   principal: string,
   onEntry: (entryId: string) => void,
 ): Promise<Page> {
   const { client, target, entryId } = options;
   const { store = journalStore(), locks = journalLocks() } = options;
-  const files = pageFiles(client, target, options.reads);
+  const files = pageFiles(client, target, options.reads, options.still);
   const createModel = options.createModel ?? (await import("../page-model")).createPageModel;
   // A name of its own for every time a page is opened: another window finds what this one left behind.
   const writer = crypto.randomUUID();
   const release = await locks.hold(writer);
   let orphans: Orphan[] = [];
+  /** Work of theirs that no disk took: it goes with the others, or is among them by now. */
+  let left: Orphan | null = null;
   try {
     const owner = ownerOf(principal, target.server, target.domain, entryId);
     let unread = false;
+    const waits = aside.get(owner);
+    if (waits !== undefined && !(await waits.keep())) ({ left } = waits);
     orphans = await orphansOf(store, locks, owner, principal).catch((error: unknown): Orphan[] => {
       logPage(error);
       // Shown without it, and said so; the page looks for it again by itself.
@@ -110,6 +117,7 @@ async function openPage(
       return [];
     });
     const order = await nextOrder(store, owner, principal);
+    if (left !== null) orphans.push(left);
     const begun = orphans.find(({ head }) => head.unborn)?.head;
     let file: FileText | null = null;
     let stat: FileEntry | null = null;
@@ -164,13 +172,32 @@ async function openPage(
       order,
       orphans,
     };
+    // Somebody else is at work by now: nothing is shown, and what was found stays where it is.
+    if (!options.still()) throw new PageOpenFailure("not_held");
     const parts = { principal, store, locks, files, writer, release };
-    return new Page(options, parts, opening, onEntry);
+    const page = new Page(options, parts, opening, onEntry);
+    aside.delete(owner);
+    return page;
   } catch (error: unknown) {
-    for (const one of orphans) one.release();
+    // What waits in memory stays with its page there.
+    for (const one of orphans) if (one.release !== left?.release) one.release();
     release();
     throw error;
   }
+}
+
+/** Pages whose person left before any disk took their work: in memory, for the same person alone (INV-1, INV-2). */
+const aside = new Map<string, Page>();
+
+function setAside(page: Page): void {
+  const { owner } = page.journal.head;
+  aside.set(owner, page);
+  const look = async (): Promise<void> => {
+    if (aside.get(owner) !== page) return;
+    if (await page.keep()) aside.delete(owner);
+    else setTimeout(() => void look().catch(logPage), HELD_MS);
+  };
+  void look().catch(logPage);
 }
 
 let watching = false;
@@ -182,13 +209,23 @@ function watchPrincipal(): void {
     for (const [key, shared] of [...open]) {
       if (shared.principal === principal) continue;
       open.delete(key);
-      void shared.opening.then((page) => page.suspend()).catch(logPage);
+      void shared.opening
+        .then((page) => {
+          const ended = page.suspend();
+          setAside(page);
+          return ended;
+        })
+        .catch(logPage);
     }
     pagesChanged();
   });
 }
 
-function begin(options: PageSessionOptions, principal: string, key: string): Shared {
+function begin(
+  options: PageSessionOptions & { still: () => boolean },
+  principal: string,
+  key: string,
+): Shared {
   const moved = (entryId: string) => {
     // A copy: what is put into the map while it is walked would be walked too.
     for (const [from, shared] of [...open]) {
@@ -247,23 +284,35 @@ function endSoon(shared: Shared): Promise<void> {
   return shared.ending;
 }
 
+/** The state as somebody hears it who may only read here, whatever others may on the same page. */
+const asRead = (state: PageSessionState): PageSessionState =>
+  state.writable
+    ? { ...state, save: "read_only", writable: false, notice: null, message: null }
+    : state;
+const mayOnlyRead = () =>
+  Promise.reject(new FileRefusal("forbidden", "this page is only read here"));
+
 /**
  * Opens the page `entryId`: from its file, with what this device kept of it unsent, live as soon as
  * the server answers. Resolves before that, and never waits for a connection a journal can do without.
  *
  * @throws {PageOpenFailure} with a sentence for the person, when there is nothing to show.
  */
-export async function openPageSession(asked: PageSessionOptions): Promise<OpenedPage> {
+export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
   watchPrincipal();
-  const principal = asked.principal === undefined ? principalNow() : asked.principal;
+  const owner = ownerNow();
+  const principal = asked.principal === undefined ? owner.principal : asked.principal;
+  const still = asked.still ?? (asked.principal === undefined ? owner.still : () => true);
   // Nobody is signed in: nothing is read, shown or sent.
-  if (principal === null) throw new PageOpenFailure("not_held");
-  const options = { ...asked, entryId: presentId(asked.target, asked.entryId, principal) };
+  if (principal === null || !still()) throw new PageOpenFailure("not_held");
+  const entryId = presentId(asked.target, asked.entryId, principal);
+  const options = { ...asked, entryId, still };
   const key = keyOf(principal, options.target, options.entryId);
   let shared = open.get(key);
   while (shared?.ending != null) {
     // Its last strokes go to the journal first: two sessions never write one page at once.
     await shared.ending;
+    if (!still()) throw new PageOpenFailure("not_held");
     shared = open.get(key);
   }
   const mine = shared ?? begin(options, principal, key);
@@ -277,20 +326,30 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
     mine.users -= 1;
     throw error;
   }
+  if (!still()) throw new PageOpenFailure("not_held");
+  const reads = asked.readOnly === true;
+  if (!reads) page.admitWriter();
+  let [told, read] = [page.state, asRead(page.state)];
+  /** The same object as long as the page tells the same. */
+  const readState = (): PageSessionState => {
+    if (page.state !== told) [told, read] = [page.state, asRead(page.state)];
+    return read;
+  };
   let leaving: Promise<void> | null = null;
   return {
+    still,
     get entryId() {
       return page.entryId;
     },
     made: page.made,
-    model: page.model,
+    model: reads ? readingModel(page.model) : page.model,
     get state() {
-      return page.state;
+      return reads ? readState() : page.state;
     },
-    subscribe: (listener) => page.subscribe(listener),
+    subscribe: (listener) => page.subscribe(reads ? () => listener(readState()) : listener),
     touch: (elementId) => page.touch(elementId),
     imageUrl: (src) => page.imageUrl(src),
-    addImage: (file) => page.addImage(file),
+    addImage: reads ? mayOnlyRead : (file) => page.addImage(file),
     picture: (src) => page.picture(src),
     flush: () => page.flush(),
     retry: () => page.retry(),
@@ -300,8 +359,8 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
     get isQueued() {
       return page.isQueued;
     },
-    rename: (fileName, title) => page.rename(fileName, title),
-    discard: () => page.discard(),
+    rename: reads ? mayOnlyRead : (fileName, title, seen) => page.rename(fileName, title, seen),
+    discard: reads ? mayOnlyRead : () => page.discard(),
     close() {
       leaving ??= (async () => {
         mine.users -= 1;
@@ -338,9 +397,11 @@ export async function openedText(
 
 /** The pages of this window with work the drive may lack, those too that this device could not keep. */
 export function unsentHere(principal: string | null = principalNow()): JournalHead[] {
-  return [...open.values()].flatMap(({ page, principal: whose }) =>
+  const here = [...open.values()].flatMap(({ page, principal: whose }) =>
     page !== null && whose === principal && page.hasUnsent ? [page.journal.head] : [],
   );
+  const left = [...aside.values()].map((page) => page.journal.head);
+  return [...here, ...left.filter((head) => head.principal === principal)];
 }
 
 /** The pages open here whose work is with the others, though a journal may still wait for the file to have it. */

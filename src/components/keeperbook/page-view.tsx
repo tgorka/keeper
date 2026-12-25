@@ -5,8 +5,14 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { pageTitle } from "@/lib/keeperbook/page-name";
 import type { OpenedPage } from "@/lib/keeperbook/session";
-import { NOTEBOOKS_FOLDER, type PageEntry, ShelfFailure } from "@/lib/keeperbook/shelf";
+import {
+  NOTEBOOKS_FOLDER,
+  type PageEntry,
+  type PageNames,
+  ShelfFailure,
+} from "@/lib/keeperbook/shelf";
 import type { PageSession } from "@/lib/keeperbook/types";
 import { useAccountStore } from "@/lib/stores/account";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
@@ -95,6 +101,8 @@ function Page({
 }) {
   const account = useAccountStore((state) => state.vm.id);
   const handle = useRef<PageHandle | null>(null);
+  /** The newer name the page was asked about, and both names it stands for. */
+  const asked = useRef<{ readonly shown: string; readonly names: PageNames } | null>(null);
   /** Where it lies now: a renamed page has another path. */
   const lies = () => (session as Partial<OpenedPage>).place ?? null;
   const at = lies();
@@ -151,11 +159,23 @@ function Page({
           onRename={
             place === null || at === null
               ? undefined
-              : (title) =>
-                  keeperbookShelf().rename(
-                    entryAt(session as OpenedPage, place, lies()?.path ?? at.path),
-                    title,
-                  )
+              : async (title, over) => {
+                  const path = lies()?.path ?? at.path;
+                  const told = asked.current;
+                  // What the person was shown last stands for both names as they were then.
+                  const seen =
+                    told?.shown === over
+                      ? told.names
+                      : { title: over, file: path.slice(path.lastIndexOf("/") + 1) };
+                  const entry = entryAt(session as OpenedPage, place, path);
+                  const names = await keeperbookShelf().rename(entry, title, seen);
+                  asked.current = null;
+                  if (names === null) return null;
+                  const renamed = names.title !== null && names.title !== seen.title;
+                  const shown = renamed ? (names.title ?? "") : pageTitle(names.file ?? "");
+                  asked.current = { shown, names };
+                  return shown;
+                }
           }
           onSaveCopy={
             place === null

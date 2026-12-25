@@ -4,7 +4,7 @@ import { ShelfFailure } from "@/lib/keeperbook/shelf";
 import { KeeperbookPage } from "./index";
 import { fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
-import { ADA, atWidth, freshDevice, key, open, press } from "./test/open-page";
+import { ADA, atWidth, freshDevice, key, open, press, type } from "./test/open-page";
 
 vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -159,10 +159,13 @@ describe("the page's bars", () => {
   });
 
   it("renames in place and keeps a name that is taken in the field", async () => {
+    const session = fakeSession();
     const onRename = vi.fn(async (name: string) => {
       if (name === "Taken") throw new ShelfFailure("name_taken", "taken");
+      session.model.apply({ kind: "meta", meta: { title: name } });
+      return null;
     });
-    const { session } = open([], { onRename });
+    open([], { onRename }, session);
     press(/^Rename page/);
     const field = screen.getByRole("textbox", { name: "Name" });
     expect(field).toHaveFocus();
@@ -184,7 +187,7 @@ describe("the page's bars", () => {
       act(() => session.elsewhere((other) => other.apply({ kind: "meta", meta: { title } })));
 
     it("is not written back by Done when nothing was typed", async () => {
-      const onRename = vi.fn(async () => undefined);
+      const onRename = vi.fn(async () => null);
       const { session } = open([], { onRename });
       press(/^Rename page/);
       rename(session, "Theirs");
@@ -217,6 +220,21 @@ describe("the page's bars", () => {
       press("Replace it");
       await waitFor(() => expect(session.model.doc.meta.title).toBe("Mine"));
     });
+  });
+
+  it("counts a new name as no step of undo: a word that was typed goes in one", async () => {
+    const { session } = open();
+    key("t");
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    for (const letter of "ridge") type(screen.getByRole("textbox"), letter);
+    key("Escape");
+    press(/^Rename page/);
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Mine" } });
+    press("Done");
+    await waitFor(() => expect(session.model.doc.meta.title).toBe("Mine"));
+    press("Undo");
+    expect(session.model.doc.elements.size).toBe(0);
+    expect(session.model.doc.meta.title).toBe("Mine");
   });
 
   it("unwinds one thing at a time with Escape, and the page last", async () => {

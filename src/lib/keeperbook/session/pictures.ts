@@ -20,6 +20,7 @@ const KEEP = new Map([
   ["image/gif", "gif"],
 ]);
 export const PICTURE_FAILED_SENTENCE = "Couldn’t open this picture.";
+export const PICTURE_NOT_KEPT_SENTENCE = "Couldn’t keep this picture.";
 
 const logPicture = logFailure("keeperbook.picture");
 
@@ -130,7 +131,7 @@ export interface PagePictures {
   url(src: string): Promise<string | null>;
   /** The stored file itself, from this device. */
   blob(src: string): Promise<Blob | null>;
-  /** Sends what waits, and lets go what has arrived; whether nothing waits any more. */
+  /** Sends what waits, and lets go what has arrived; whether it is known that nothing waits any more. */
   send(): Promise<boolean>;
   /** The page is thrown away: what waits of it goes nowhere. */
   forget(): Promise<void>;
@@ -144,10 +145,12 @@ export interface PicturesOf {
   /** Under whose name the page's pictures wait: first where a new one goes, then where some may still be. */
   owners(): readonly string[];
   readonly tools?: PictureTools;
-  /** The folder the page lies in; rejects while nobody knows it. */
-  folder(): Promise<{ drive: string; path: string }>;
+  /** The folder the page lies in; rejects while nobody knows it. `now`: as its drive says, not as it was last. */
+  folder(now?: boolean): Promise<{ drive: string; path: string }>;
 }
 
+/** How often a page is followed that is moved while its picture is on the way. */
+const MOVES = 3;
 /** How long an answer that a picture is not there stands. */
 const ABSENT_MS = 5_000;
 
@@ -159,8 +162,8 @@ export function pagePictures(of: PicturesOf): PagePictures {
   let folder = "";
   let sending: Promise<boolean> = Promise.resolve(true);
 
-  const assets = async () => {
-    const { drive, path } = await of.folder();
+  const assets = async (asked?: boolean) => {
+    const { drive, path } = await of.folder(asked);
     const at = { drive, path: path === "" ? "assets" : `${path}/assets` };
     const now = `${at.drive}\n${at.path}`;
     if (now !== folder) {
@@ -185,8 +188,14 @@ export function pagePictures(of: PicturesOf): PagePictures {
     const found = await Promise.all(of.owners().map((owner) => store.pictures(owner)));
     return found.flat();
   };
-  const waitingBlob = async (src: string): Promise<Blob | undefined> =>
-    (await waiting()).find((one) => one.src === src)?.blob;
+  /** What waits here of `src`; where this cannot be read, the drive may still have it. */
+  const waitingBlob = async (src: string): Promise<Blob | undefined> => {
+    const all = await waiting().catch((error: unknown): JournalPicture[] => {
+      logPicture(error);
+      return [];
+    });
+    return all.find((one) => one.src === src)?.blob;
+  };
   const show = (src: string, blob: Blob): string => {
     const known = local.get(src);
     if (known !== undefined) return known;
@@ -199,10 +208,12 @@ export function pagePictures(of: PicturesOf): PagePictures {
     const there = new Uint8Array(await files.bytes(entryId));
     return there.length === bytes.length && there.every((byte, at) => byte === bytes[at]);
   };
-  /** Has the picture's file made; whether the file of its name holds these very bytes now. */
-  const place = async (name: string, blob: Blob): Promise<boolean> => {
-    const at = await assets();
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+  /** Has the picture's file made in `at`; whether the file of its name holds these very bytes now. */
+  const placeIn = async (
+    at: { drive: string; path: string },
+    name: string,
+    bytes: Uint8Array,
+  ): Promise<boolean> => {
     const beside = await files.list(at);
     const there = beside?.find((one) => !one.dir && foldName(one.name) === foldName(name));
     if (there !== undefined) {
@@ -221,13 +232,26 @@ export function pagePictures(of: PicturesOf): PagePictures {
       throw error;
     }
   };
+  /** Whether the bytes are proven to lie beside the page, where it lies once they are there. */
+  const place = async (name: string, blob: Blob): Promise<boolean> => {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let at = await assets();
+    for (let round = 0; round < MOVES; round += 1) {
+      if (!(await placeIn(at, name, bytes))) return false;
+      const lies = await assets(true);
+      if (lies.drive === at.drive && lies.path === at.path) return true;
+      at = lies;
+    }
+    return false;
+  };
   const sendAll = async (): Promise<boolean> => {
     let all: readonly JournalPicture[];
     try {
       all = await waiting();
     } catch (error: unknown) {
+      // Whether anything waits is not known, and that is not "nothing".
       logPicture(error);
-      return true;
+      return false;
     }
     let left = 0;
     for (const { owner, src, blob } of all) {
@@ -249,15 +273,19 @@ export function pagePictures(of: PicturesOf): PagePictures {
       const blob = await storedPicture(file, of.tools);
       const name = await pictureName(blob);
       const src = `assets/${name}`;
-      show(src, blob);
       // On this device first: the page names it from now on.
       try {
         await store.write({ pictures: [{ owner: of.owners()[0], src, blob }] });
       } catch (error: unknown) {
         logPicture(error);
-        // Then on the drive, or nowhere, and the person is told that.
-        await place(name, blob);
+        // Then proven on the drive, or the page does not name it.
+        const there = await place(name, blob).catch((refused: unknown) => {
+          logPicture(refusalOf(refused));
+          return false;
+        });
+        if (!there) throw new Error(PICTURE_NOT_KEPT_SENTENCE);
       }
+      show(src, blob);
       return src;
     },
     async url(src) {

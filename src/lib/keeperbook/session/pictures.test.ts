@@ -5,6 +5,7 @@ import { MemoryDisk } from "./memory-store";
 import { pageFiles } from "./page-files";
 import {
   PICTURE_MAX_SIDE,
+  type PicturesOf,
   type PictureTools,
   pagePictures,
   pictureFile,
@@ -32,19 +33,22 @@ const tools = (
 
 let drive: FakeDrive;
 let disk: MemoryDisk;
-const pictures = (page = "page") =>
+let lies = "wiki/notebooks/Work";
+const pictures = (page = "page", over: Partial<PicturesOf> = {}) =>
   pagePictures({
     target: TARGET,
     files: pageFiles(drive.client, TARGET, drive.reads),
     store: disk,
     owners: () => [page],
     tools: tools({ width: 10, height: 10, transparent: false }, ({ type }) => blobOf(9, type)),
-    folder: async () => ({ drive: "main", path: "wiki/notebooks/Work" }),
+    folder: async () => ({ drive: "main", path: lies }),
+    ...over,
   });
 
 beforeEach(() => {
   drive = new FakeDrive();
   disk = new MemoryDisk();
+  lies = "wiki/notebooks/Work";
   for (const folder of ["wiki", "wiki/notebooks", "wiki/notebooks/Work"]) drive.folders.add(folder);
   let n = 0;
   URL.createObjectURL = () => {
@@ -152,5 +156,66 @@ describe("a page's pictures", () => {
     expect(await again.send()).toBe(true);
     expect(drive.files.size).toBe(1);
     expect(disk.picturesKept.size).toBe(0);
+  });
+
+  it.each([
+    "waiting",
+    "copy",
+  ] as const)("is not named where neither this device nor the drive has it (%s)", async (kind) => {
+    disk.broken = true;
+    const files = pageFiles(drive.client, TARGET, drive.reads);
+    const put = async () =>
+      ({ kind, entryId: "", contentId: null, queued: true, proposed: false }) as const;
+    const own = pictures("page", { files: { ...files, put } });
+    await expect(own.add(blobOf(50, "image/png"))).rejects.toThrow("Couldn’t keep this picture.");
+  });
+
+  it("is named without a place on this device once the drive has its bytes", async () => {
+    disk.broken = true;
+    const own = pictures();
+    const src = await own.add(blobOf(50, "image/png"));
+    disk.broken = false;
+    expect(await own.send()).toBe(true);
+    expect(await pictures("other").url(src)).toContain("keeper-hq-file");
+  });
+
+  it("goes where the page lies when it arrives, though that changed on the way", async () => {
+    for (const at of ["Work/assets", "Other"]) drive.folders.add(`wiki/notebooks/${at}`);
+    const own = pictures();
+    const src = await own.add(blobOf(50, "image/png"));
+    const letGo = drive.hold("files.ls");
+    const sent = own.send();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    lies = "wiki/notebooks/Other";
+    letGo();
+    expect(await sent).toBe(true);
+    expect([...drive.files.values()].map(({ path }) => path)).toContain(
+      `wiki/notebooks/Other/${src}`,
+    );
+    expect(disk.picturesKept.size).toBe(0);
+  });
+
+  it("keeps the bytes while nobody can say where the page lies now", async () => {
+    let known = true;
+    const folder = async (now?: boolean) => {
+      if (now === true && !known) throw new Error("not reached");
+      return { drive: "main", path: lies };
+    };
+    const own = pictures("page", { folder });
+    await own.add(blobOf(50, "image/png"));
+    known = false;
+    expect(await own.send()).toBe(false);
+    expect(disk.picturesKept.size).toBe(1);
+  });
+
+  it("calls nothing done that it could not read, and shows the drive's own meanwhile", async () => {
+    const own = pictures();
+    const src = await own.add(blobOf(50, "image/png"));
+    await own.send();
+    const read = vi.spyOn(disk, "pictures").mockRejectedValue(new Error("the disk is broken"));
+    expect(await own.send()).toBe(false);
+    expect(await pictures("other").url(src)).toContain("keeper-hq-file");
+    read.mockRestore();
+    expect(await own.send()).toBe(true);
   });
 });

@@ -78,6 +78,50 @@ const sound = async (root: Element) => {
   expect(violations.map(({ id, nodes }) => [id, nodes[0]?.html])).toEqual([]);
 };
 
+describe("a long notebook", () => {
+  it("begins at its top whenever it is chosen, and is where it was after a page", async () => {
+    const shelf = filled();
+    const { container, unmount } = await show(shelf);
+    const main = container.querySelector("main") as HTMLElement;
+    const go = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const scrolled = (to: number) => {
+      main.scrollTop = to;
+      fireEvent.scroll(main);
+    };
+    go("Field notes");
+    scrolled(2600);
+    go("Recent");
+    expect(main.scrollTop).toBe(0);
+    // A shorter list: the browser moves it by itself, and says so afterwards.
+    scrolled(40);
+    go("Field notes");
+    expect(main.scrollTop).toBe(0);
+    scrolled(700);
+    unmount();
+    const again = await show(shelf);
+    expect(again.container.querySelector("main")?.scrollTop).toBe(700);
+  });
+});
+
+it("asks again when somebody renamed the page of a tile meanwhile", async () => {
+  const shelf = filled();
+  const now = { title: "Theirs", file: "Theirs.page.html" };
+  const rename = vi.spyOn(shelf, "rename").mockResolvedValueOnce(now).mockResolvedValue(null);
+  await show(shelf);
+  await choose("North ridge", "Rename page");
+  fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), {
+    target: { value: "Mine" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(await screen.findByText(/Somebody else named it: Theirs/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(rename.mock.calls.map(([, name, seen]) => [name, seen])).toEqual([
+    ["Mine", { title: null, file: "North ridge.page.html" }],
+    ["Mine", now],
+  ]);
+});
+
 describe("what lies on the shelf", () => {
   it("shows the drive's pages latest first, with notebook and paper, and nothing axe minds", async () => {
     const { container } = await show(filled());

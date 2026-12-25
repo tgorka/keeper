@@ -4,6 +4,7 @@ import {
   type Notebook,
   type OrdinaryNote,
   type PageEntry,
+  type PageNames,
   type Shelf,
   ShelfFailure,
   type ShelfPlace,
@@ -126,12 +127,17 @@ export class FakeShelf implements Shelf {
     throw new Error("the shelf saves no copy by itself");
   };
 
-  async rename(item: PageEntry | Notebook, name: string) {
+  async rename(
+    item: PageEntry | Notebook,
+    name: string,
+    _seen?: PageNames,
+  ): Promise<PageNames | null> {
     if (this.entries.some((one) => one.title === name)) {
       throw new ShelfFailure("name_taken", "taken");
     }
     this.entries = this.entries.map((one) => (one.id === item.id ? { ...one, title: name } : one));
     this.books = this.books.map((one) => (one.id === item.id ? { ...one, name } : one));
+    return null;
   }
 
   async remove(entry: PageEntry) {

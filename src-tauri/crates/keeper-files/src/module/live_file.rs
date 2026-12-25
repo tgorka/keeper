@@ -45,10 +45,16 @@ struct Open {
     /// How many follow it. Every window does; its stream ends with it, also when it crashed.
     following: usize,
     joined_at: Instant,
+    /// When a stream of it ended last: its window may follow again.
+    ended_at: Option<Instant>,
 }
 
 /// How long a window that no longer follows its page may take to follow it again.
 const GRACE: Duration = Duration::from_secs(10);
+
+/// How many times [`GRACE`] a window that opened a page may take to follow it at all: it may have
+/// been closed before it heard the answer.
+const UNFOLLOWED: u32 = 3;
 
 /// The longest token of a window.
 const WRITER_MAX_CHARS: usize = 64;
@@ -136,6 +142,7 @@ impl LiveRegistry {
                     windows: 1,
                     following: 0,
                     joined_at: Instant::now(),
+                    ended_at: None,
                 },
             );
         }
@@ -190,6 +197,7 @@ impl LiveRegistry {
     async fn forget_the_gone(self: Arc<Self>, key: SessionKey, session: Arc<Mutex<LiveSession>>) {
         self.count(&key, &session, |open| {
             open.following = open.following.saturating_sub(1);
+            open.ended_at = Some(Instant::now());
             // Its window counts until the grace is over, also when it was the only one.
             open.windows = open.windows.max(1);
         });
@@ -203,6 +211,48 @@ impl LiveRegistry {
                 break;
             }
         }
+        self.keep_the_following(key, session).await;
+    }
+
+    /// A window opened the page: unless it follows, or another opens it meanwhile, it is gone by
+    /// the end of this. A follow counts it again, so one that comes late to a page others have
+    /// open loses nothing.
+    async fn forget_the_unfollowed(self: Arc<Self>, key: SessionKey) {
+        let wait = self.grace * UNFOLLOWED;
+        let Some(session) = self.map().get(&key).map(|open| Arc::clone(&open.session)) else {
+            return;
+        };
+        tokio::time::sleep(wait).await;
+        loop {
+            let left = {
+                let map = self.map();
+                let Some(open) = map
+                    .get(&key)
+                    .filter(|open| Arc::ptr_eq(&open.session, &session))
+                else {
+                    return;
+                };
+                // Whoever opened it last has this waiting for it too.
+                if open.windows <= open.following || open.joined_at.elapsed() < wait {
+                    return;
+                }
+                open.ended_at
+                    .and_then(|ended| self.grace.checked_sub(ended.elapsed()))
+            };
+            match left {
+                Some(left) => tokio::time::sleep(left).await,
+                None => break,
+            }
+        }
+        self.keep_the_following(key, session).await;
+    }
+
+    /// Only the windows that follow `session` have it open; without one, the page is left.
+    async fn keep_the_following(
+        self: Arc<Self>,
+        key: SessionKey,
+        session: Arc<Mutex<LiveSession>>,
+    ) {
         let gone = tokio::task::spawn_blocking(move || {
             let Some(windows) = self.count(&key, &session, |open| open.windows = open.following)
             else {
@@ -463,6 +513,7 @@ pub(super) fn bind(
                     }
                     let input: LiveJoinInput =
                         serde_json::from_value(raw).map_err(|e| usage(&e.to_string()))?;
+                    let key = LiveRegistry::key(&input.target, &input.entry_id);
                     tokio::task::spawn_blocking(move || {
                         let binding = chosen(&held, &input.target)?;
                         let files = (binding.open)().map_err(|e| internal(&e))?;
@@ -475,6 +526,8 @@ pub(super) fn bind(
                                 files.join_live(&input.entry_id, unsaved, DEFAULT_COALESCE_WINDOW)
                             },
                         );
+                        // From here, and not after the answer: nobody may be there to take it.
+                        tokio::spawn(registry.forget_the_unfollowed(key));
                         serde_json::to_value(answer).map_err(|e| internal(&e))
                     })
                     .await

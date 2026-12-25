@@ -131,6 +131,8 @@ export interface JournalStore {
   heads(principal: string): Promise<readonly JournalHead[]>;
   read(id: string): Promise<KeptJournal | null>;
   pictures(owner: string): Promise<readonly JournalPicture[]>;
+  /** Under which names pictures of this account wait, whether their page has a journal still or not. */
+  pictureOwners(principal: string): Promise<readonly string[]>;
 }
 
 export const ownerOf = (
@@ -150,16 +152,11 @@ const settled = <T>(request: IDBRequest<T>): Promise<T> =>
     request.onerror = () => reject(request.error ?? new Error("the journal could not be read"));
   });
 
-function openDatabase(factory: IDBFactory): Promise<IDBDatabase> {
-  const request = factory.open(NAME, 1);
-  request.onupgradeneeded = () => {
-    const { result } = request;
-    result.createObjectStore(HEADS, { keyPath: "id" }).createIndex("principal", "principal");
-    result.createObjectStore(TEXTS, { keyPath: "id" });
-    result.createObjectStore(ACTS, { keyPath: ["journal", "g"] });
-    result.createObjectStore(PICTURES, { keyPath: ["owner", "src"] });
-  };
-  return settled(request);
+function create(database: IDBDatabase): void {
+  database.createObjectStore(HEADS, { keyPath: "id" }).createIndex("principal", "principal");
+  database.createObjectStore(TEXTS, { keyPath: "id" });
+  database.createObjectStore(ACTS, { keyPath: ["journal", "g"] });
+  database.createObjectStore(PICTURES, { keyPath: ["owner", "src"] });
 }
 
 /** The acts of a journal after `since`, up to and with `g`; without them, all. */
@@ -167,6 +164,10 @@ const actsOf = (journal: string, since = 0, g = Number.MAX_SAFE_INTEGER): IDBKey
   IDBKeyRange.bound([journal, since], [journal, g], true);
 const picturesOf = (owner: string): IDBKeyRange =>
   IDBKeyRange.bound([owner, ""], [owner, "\uffff"]);
+
+/** What waits under any name of this account. */
+const picturesFor = (principal: string): IDBKeyRange =>
+  IDBKeyRange.bound([`${principal}\n`, ""], [`${principal}\n\uffff`, "\uffff"]);
 
 function change(transaction: IDBTransaction, what: JournalChange): void {
   const [heads, texts, acts, pictures] = ALL.map((name) => transaction.objectStore(name));
@@ -178,6 +179,16 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
   for (const head of what.heads ?? []) heads.put(head);
   for (const text of what.texts ?? []) texts.put(text);
   for (const act of what.acts ?? []) acts.put(act);
+  // An act is found again by its journal's head alone. Where the storage was emptied under an open window that is gone,
+  // and nothing is kept: its window hears of it, and writes everything.
+  const told = new Set((what.heads ?? []).map(({ id }) => id));
+  for (const journal of new Set((what.acts ?? []).map((act) => act.journal))) {
+    if (told.has(journal)) continue;
+    const there = heads.count(journal);
+    there.onsuccess = () => {
+      if (there.result === 0) transaction.abort();
+    };
+  }
   if (what.arrived !== undefined) {
     const { journal, since, g } = what.arrived;
     acts.delete(actsOf(journal, since, g));
@@ -199,22 +210,39 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
 export function indexedDbStore(factory: IDBFactory): JournalStore {
   let database: IDBDatabase | null = null;
   let opening: Promise<IDBDatabase> | null = null;
-  const open = (): Promise<IDBDatabase> => {
-    opening ??= openDatabase(factory).then(
-      (opened) => {
+  const lost = () => {
+    database = null;
+    opening = null;
+  };
+  /** One question at a time: a second one would wait behind it without a word. */
+  const ask = (): Promise<IDBDatabase> =>
+    new Promise((resolve, reject) => {
+      const request = factory.open(NAME, 1);
+      request.onupgradeneeded = () => create(request.result);
+      request.onsuccess = () => {
+        const opened = request.result;
         database = opened;
+        opening = Promise.resolve(opened);
         // Closed under us (storage cleared): the next use opens it anew.
-        opened.onclose = () => {
-          database = null;
-          opening = null;
+        opened.onclose = lost;
+        // A window of another version of keeper waits for this one to let go.
+        opened.onversionchange = () => {
+          opened.close();
+          lost();
         };
-        return opened;
-      },
-      (error: unknown) => {
-        opening = null;
-        throw error;
-      },
-    );
+        resolve(opened);
+      };
+      request.onerror = () => {
+        lost();
+        reject(request.error ?? new Error("the journal could not be opened"));
+      };
+      request.onblocked = () => {
+        // Nobody waits for a window that may stay open for days. Once it is gone, the question is answered after all.
+        reject(new Error("another window of keeper holds an older journal"));
+      };
+    });
+  const open = (): Promise<IDBDatabase> => {
+    opening ??= ask();
     return opening;
   };
   const writeTo = (opened: IDBDatabase, what: JournalChange): Promise<void> =>
@@ -257,6 +285,11 @@ export function indexedDbStore(factory: IDBFactory): JournalStore {
       const store = await reading(PICTURES);
       return settled(store.getAll(picturesOf(owner)) as IDBRequest<JournalPicture[]>);
     },
+    async pictureOwners(principal) {
+      const store = await reading(PICTURES);
+      const keys = await settled(store.getAllKeys(picturesFor(principal)));
+      return [...new Set((keys as [string, string][]).map(([owner]) => owner))];
+    },
   };
 }
 
@@ -267,6 +300,7 @@ const NO_STORE: JournalStore = {
   heads: async () => [],
   read: async () => null,
   pictures: async () => [],
+  pictureOwners: async () => [],
 };
 
 let store: JournalStore | null = null;

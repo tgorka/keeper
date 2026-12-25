@@ -47,6 +47,7 @@ const NOTICES: Readonly<Record<PageNotice, Pick<Notice, "tone" | "actions"> | nu
   busy: { tone: "warning", actions: ["continue", "retry"] },
   too_large: { tone: "fault", actions: ["continue", "copy"] },
   role_lost: { tone: "fault", actions: ["copy"] },
+  outdated: { tone: "fault", actions: ["retry"] },
   no_writer: { tone: "warning", actions: ["retry"] },
   conflict: { tone: "fault", actions: ["copy", "retry"] },
   deleted: { tone: "fault", actions: ["copy"] },

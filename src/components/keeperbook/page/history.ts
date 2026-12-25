@@ -20,8 +20,15 @@ export class PageHistory {
 
   /** Counts the acts from now on; the answer stops it. It can be followed again: Strict Mode does so at once. */
   follow(): () => void {
+    let { meta } = this.model.doc;
     return this.model.subscribe((change) => {
+      const before = meta;
+      ({ meta } = change.doc);
       if (change.origin !== "local") return;
+      // A name belongs to the file too: undo leaves it alone, and it is no step of what was written.
+      const named = before.title !== meta.title && change.touched?.size === 0;
+      const same = before.template === meta.template && before.width === meta.width;
+      if (named && same && !change.bandsChanged) return;
       this.redos = [];
       const at = this.now();
       const goesOn =
