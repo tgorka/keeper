@@ -1,7 +1,16 @@
 import type { InkName, PageModel, PagePeer } from "./types";
 
-/** The tools of the bar. `hand` moves the page with any pointer. */
-export type ToolId = "pen" | "marker" | "eraser" | "lasso" | "text" | "picture" | "room" | "hand";
+/** The tools of the bar. `hand` moves the page with any pointer; `pointer` shows a place on a board. */
+export type ToolId =
+  | "pen"
+  | "marker"
+  | "eraser"
+  | "lasso"
+  | "text"
+  | "picture"
+  | "room"
+  | "hand"
+  | "pointer";
 
 export interface PenPreset {
   readonly ink: InkName;
@@ -14,12 +23,14 @@ export interface ToolState {
   readonly tool: ToolId;
   readonly pen: PenPreset;
   readonly marker: PenPreset;
-  /** `stroke` takes whole strokes, `part` only what the eraser touches. */
-  readonly eraser: { readonly mode: "stroke" | "part"; readonly width: number };
+  /** `stroke` takes whole strokes, `part` only what the eraser touches, `mark` whole highlights. */
+  readonly eraser: { readonly mode: "stroke" | "part" | "mark"; readonly width: number };
   /** A finger draws. Off from the first pen event of the device on, until the person says so (KB/AD-8). */
   readonly fingerDraws: boolean;
   /** Holding still at the end of a stroke makes a straight line, box, ellipse or arrow of it. */
   readonly shapeHold: boolean;
+  /** Off: the view never moves by itself when one writes at the bottom. */
+  readonly follow: boolean;
 }
 
 export interface PageView {

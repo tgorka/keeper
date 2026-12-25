@@ -35,7 +35,7 @@ export interface NativeWetInk {
   release(): void;
 }
 
-/** The width factor for a pressure of 0..1. The native layer uses the same formula. */
+/** The width factor for a pressure of 0..1 (0.5 where there is none). The native layer uses the same formula. */
 export function pressureFactor(pressure: number): number {
-  return 0.45 + 0.85 * Math.min(1, Math.max(0, pressure)) ** 0.7;
+  return 0.55 + 0.9 * Math.min(1, Math.max(0, pressure));
 }
