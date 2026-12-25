@@ -310,6 +310,18 @@ describe("label contrast over the art (E02-REQ-45)", () => {
     expect(failures).toEqual([]);
   });
 
+  it(`gives the bar's dictation the river's ground and ink, at ${FLOOR}:1 over any sky`, () => {
+    const css = readFileSync(join(ROOT, "src/components/graph-journey/river-search.css"), "utf8");
+    const block = /\.journey-dictation \{([^}]*)\}/.exec(css)?.[1] ?? "";
+    // keeper's own light theme would put its paper under the river's cream ink (1.09:1).
+    expect(block).toContain("--background: var(--river-pill);");
+    for (const ink of ["foreground", "muted-foreground", "secondary-foreground"]) {
+      expect(block).toContain(`--${ink}: var(--journey-ink);`);
+    }
+    const ground = over([255, 255, 255], readToken(CSS, "river-pill"));
+    expect(contrast(INK, ground)).toBeGreaterThanOrEqual(FLOOR);
+  });
+
   it(`keeps a result's marked words and why it matched at ${FLOOR}:1 on the search stone`, () => {
     const css = readFileSync(join(ROOT, SEARCH_CSS), "utf8");
     // CSS color-mix premultiplies the translucent pill before interpolating.

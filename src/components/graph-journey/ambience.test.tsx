@@ -241,19 +241,50 @@ describe("light (E02-REQ-36)", () => {
     expect(view()).toHaveAttribute("data-light", "soft-shade");
   });
 
-  it("mounts only the light shown: the feathered mask under Soft shade, no overlay in Original", async () => {
+  const backdrop = () => document.querySelector(".journey-backdrop") as HTMLElement;
+  /** Each light drawn over the landscape, and whether it rises or sinks. */
+  const tints = () =>
+    Object.fromEntries(
+      ["soft", "dusk"].flatMap((name) => {
+        const rect = backdrop().querySelector(`.journey-light-${name}`);
+        return rect === null ? [] : [[name, rect.hasAttribute("data-lit") ? "lit" : "sinking"]];
+      }),
+    );
+
+  it("rests with only the light shown: the feathered mask under Soft shade, no overlay in Original", async () => {
     await opened();
-    const backdrop = () => document.querySelector(".journey-backdrop") as HTMLElement;
-    expect(backdrop().querySelector(".journey-light-soft")).not.toBeNull();
+    expect(tints()).toEqual({ soft: "lit" });
     expect(backdrop().querySelector("mask")).not.toBeNull();
-    expect(backdrop().querySelector(".journey-light-dusk")).toBeNull();
     key(view(), "l");
     expect(view()).toHaveAttribute("data-light", "original");
-    expect(backdrop().querySelector(".journey-light")).toBeNull();
+    await waitFor(() => expect(backdrop().querySelector(".journey-light")).toBeNull());
     key(view(), "l");
     expect(view()).toHaveAttribute("data-light", "dusk");
-    expect(backdrop().querySelector(".journey-light-dusk")).not.toBeNull();
+    expect(tints()).toEqual({ dusk: "lit" });
     expect(backdrop().querySelector("mask, filter")).toBeNull();
+  });
+
+  it("dissolves each light into the next, Original too: the old one sinks while the new one rises", async () => {
+    await opened();
+    key(view(), "l");
+    expect(tints()).toEqual({ soft: "sinking" });
+    key(view(), "l");
+    // Pressed again before the first was gone: all of them are on their way.
+    expect(tints()).toEqual({ soft: "sinking", dusk: "lit" });
+    key(view(), "l");
+    expect(tints()).toEqual({ soft: "lit", dusk: "sinking" });
+    await waitFor(() => expect(tints()).toEqual({ soft: "lit" }));
+  });
+
+  it("changes the light at once while Motion is off", async () => {
+    await opened();
+    key(view(), "m");
+    key(view(), "l");
+    expect(tints()).toEqual({});
+    key(view(), "l");
+    expect(tints()).toEqual({ dusk: "lit" });
+    key(view(), "l");
+    expect(tints()).toEqual({ soft: "lit" });
   });
 
   it("lays the light over the landscape", async () => {

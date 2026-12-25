@@ -210,6 +210,7 @@ import {
   type DrawnEdge,
   drawnEdges,
   FOUND_IN,
+  type NameRoom,
   RiverEdges,
   type StoneBox,
   useRowBoxes,
@@ -233,6 +234,13 @@ import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
+/** The opened stone's face, where its rows and controls are: `.journey-face`'s inset (`river.css`). */
+const faceRect = ({ left, top, width, height }: Rect): Rect => ({
+  left: left + width * 0.14,
+  top: top + height * 0.15,
+  width: width * 0.765,
+  height: height * 0.72,
+});
 
 /** The stone's own filter field, wherever it is mounted. */
 const FILTER_FIELD = "[data-filter-field]";
@@ -879,8 +887,18 @@ function JourneyMap(
       height: height * stage.y,
     });
     const river = bounds.get(riverId);
+    // As `.journey-pill` in `.journey-edge-name` is sized (`river.css`, `relation.css`).
+    const type = Math.max(9, Math.min(13, size.width * 0.007));
+    const names: NameRoom | undefined =
+      expanded && river !== undefined
+        ? {
+            taken: inStage(faceRect(river)),
+            width: (name) => (name.length * type * 0.58 + type + 8) * stage.x,
+            height: 26 * stage.y,
+          }
+        : undefined;
     return [
-      ...drawnEdges(effectiveEdges, boxes, rows),
+      ...drawnEdges(effectiveEdges, boxes, rows, names),
       ...(place !== null && feature !== null && river !== undefined
         ? feature.bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river)).map(
             (edge, at): DrawnEdge => ({
@@ -1013,7 +1031,7 @@ function JourneyMap(
         aria-hidden
       >
         <Landscape id={id} />
-        <LightOverlay scene={id} light={ambience.light} />
+        <LightOverlay scene={id} light={ambience.light} still={!ambience.motion} />
         <Lanterns scene={id} hot={ambience.hot} lit={ambience.lit} />
         {ambience.motion && (
           <LaterWaterLayer scene={id} ripple={ambience.ripple} onRippleEnd={ambience.clearRipple} />

@@ -811,9 +811,9 @@
 /* ── Light, water, lanterns and the calico (journey E02 S5) ─────────────────────────────────── */
 
 /*
- * The light overlay: multiplied over the landscape, never an edit of the art (RJ/AD-9). Soft shade
- * and Dusk are both drawn and cross-faded by opacity on the view's `data-light`; Original shows
- * neither.
+ * The light overlay: multiplied over the landscape, never an edit of the art (RJ/AD-9). A light rises
+ * while the one before it sinks, both by opacity; the one that sank is taken out (`LightOverlay`).
+ * Original shows neither.
  */
 .journey-light,
 .journey-lanterns,
@@ -831,7 +831,12 @@
 
 .journey-light-soft,
 .journey-light-dusk {
-  animation: journey-arrive 600ms ease-in-out;
+  opacity: 0;
+  transition: opacity 600ms ease-in-out;
+}
+
+:is(.journey-light-soft, .journey-light-dusk)[data-lit] {
+  opacity: 1;
 }
 
 .journey-light-soft {
@@ -1974,7 +1979,8 @@
   --face-rule: color-mix(in srgb, var(--river-edge-contains) 16%, transparent);
 
   --face-side: clamp(5px, 1.65cqw, 11px);
-  --face-text: clamp(13px, 3.03cqw, 18px);
+  /* Its rows keep one height (`ENTRY_PITCH`), so past 16 px a wider stone gives its titles room. */
+  --face-text: clamp(13px, 3.03cqw, 16px);
 }
 
 /* Feathered translucent scrim directly on the rock face (Astra 6.3 spec). */

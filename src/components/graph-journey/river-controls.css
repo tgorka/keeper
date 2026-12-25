@@ -77,6 +77,15 @@
   max-width: min(220px, 30cqw);
 }
 
+/* Folded, its ends share the room: the drive's name stays whole, the others are cut before it. */
+.journey-topline .journey-breadcrumb[data-folded] ol {
+  flex: 0 1 auto;
+}
+
+.journey-topline .journey-breadcrumb[data-folded] li:first-child {
+  flex-shrink: 0;
+}
+
 .journey-topline .journey-breadcrumb :is(button, svg) {
   color: inherit;
 }

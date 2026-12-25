@@ -52,6 +52,23 @@
     0 0 44px color-mix(in srgb, var(--river-lantern) 13%, transparent);
 }
 
+/* Dictation for `/nixi` stands on the river's dark ground, in keeper's light theme too: its button,
+ * its choice of language and its notices take the river's colours (as `.journey-water-inspector`). */
+.journey-dictation {
+  color-scheme: dark;
+  --background: var(--river-pill);
+  --foreground: var(--journey-ink);
+  --muted-foreground: var(--journey-ink);
+  --secondary: color-mix(in srgb, var(--journey-ink) 12%, var(--river-pill));
+  --secondary-foreground: var(--journey-ink);
+  --border: var(--search-line);
+  --input: var(--search-line);
+  --primary: var(--river-lantern);
+  --primary-foreground: var(--river-jade-deep);
+  --ring: var(--river-lantern);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--journey-ink));
+}
+
 .journey-search-lead {
   display: flex;
   flex: 1 1 0%;
