@@ -18,7 +18,7 @@
  * | Door | What it is | Tests |
  * |---|---|---|
  * | `CaptureDraftDocument` | the hotkey window — the door a real user comes through | 21 |
- * | `CaptureDocument` | a window opened on an existing note (Story 45.15) | 3 |
+ * | `CaptureDocument` | a window opened on an existing note (Story 45.15) | 4 |
  * | `CapturePanel` | the webview root, which is what `capture.html` actually boots | 3 |
  *
  * The third row is the DW-172 row. Rendering `CaptureDraftDocument` in a test
@@ -35,6 +35,7 @@
  */
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NoteEditor } from "@/components/notes/note-editor";
 import type {
   NoteAttachSourceVm,
   NoteBodyBatch,
@@ -65,6 +66,10 @@ const listenNotesCaptureShown = vi.fn(async (onShown: () => void) => {
     onCaptureShown = null;
   };
 });
+
+/** What asks keeper about a template's notes, four seconds after it is mounted. */
+const templateOffer = vi.hoisted(() => vi.fn(() => null));
+vi.mock("@/components/notes/template-update-offer", () => ({ TemplateUpdateOffer: templateOffer }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: () => pickFiles(),
@@ -115,12 +120,6 @@ vi.mock("@/lib/ipc/client", () => ({
   notesCaptureSetLocked: vi.fn(async () => {}),
   notesCaptureSetAlwaysOnTop: vi.fn(async () => {}),
   listenNotesCaptureWindows: vi.fn(async () => () => {}),
-  // Reached only on a SLOW run, and therefore easy to mistake for unreached:
-  // `NoteEditor` mounts `TemplateUpdateOffer`, which calls this after four
-  // seconds of idle. A test that finishes sooner never gets here; the timeout
-  // test below does, and without this the missing export throws an unhandled
-  // rejection that surfaces as a 5 s timeout in a test about something else.
-  notesTemplateUpdatePreview: vi.fn(async () => null),
 }));
 
 import { EditorView } from "@codemirror/view";
@@ -817,6 +816,18 @@ describe("a capture window opened on an existing note", () => {
     render(<CaptureDocument vaultId="v2" noteId="01OLDNOTE" />);
     await liveEditor();
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("does not ask about a template's notes, which keeper refuses this window", async () => {
+    templateOffer.mockClear();
+    const { unmount } = render(<CaptureDocument vaultId="v2" noteId="01OLDNOTE" />);
+    await liveEditor();
+    expect(templateOffer).not.toHaveBeenCalled();
+    unmount();
+    // The same editor in the notes pane does.
+    render(<NoteEditor vaultId="v2" noteId="01OLDNOTE" />);
+    await liveEditor();
+    expect(templateOffer).toHaveBeenCalled();
   });
 
   it("is the same editor, with the same vocabulary, on the note it was opened on", async () => {
