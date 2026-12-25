@@ -204,7 +204,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     await at2026();
     // Harbor walk, changed today by the person, and the folder it lies in.
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(told("created", false)).toBeDefined());
     const walk = [
       // Whose a change of the file itself was is not known on a device.
@@ -238,7 +237,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     rig();
     await at2026();
     fireEvent.click(rowOf("f-2026-3"));
-    fireEvent.keyDown(rowOf("f-2026-3"), { key: "i" });
     await allProperties();
     await waitFor(() => expect(within(panel()).getByText("Jetty repairs")).toBeInTheDocument());
     expect(field("created")).toHaveTextContent(/^CreatedNot known here$/);
