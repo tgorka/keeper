@@ -219,8 +219,8 @@ pub(crate) fn open_here(hq: &Hq, domain: &str) -> Result<Files, String> {
     Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
 }
 
-fn open_held(hq: &Hq, domain: &str) -> Option<Files> {
-    open_here(hq, domain).ok()
+fn open_held(service: &Hq, domain: &str) -> Option<Files> {
+    open_here(service, domain).ok()
 }
 
 /// `domain` to be read from its rows alone. Before the server was reached they are on
