@@ -444,7 +444,11 @@ impl PauseFigures {
     /// False onsets per ten minutes of reading aloud; `None` when nothing
     /// was read.
     pub fn false_onsets_per_ten_minutes(&self) -> Option<f64> {
-        (self.spoken_ms > 0).then(|| self.false_onsets as f64 * 600_000.0 / self.spoken_ms as f64)
+        if self.spoken_ms > 0 {
+            Some(self.false_onsets as f64 * 600_000.0 / self.spoken_ms as f64)
+        } else {
+            None
+        }
     }
 }
 
