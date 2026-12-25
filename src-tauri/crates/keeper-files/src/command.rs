@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use keeper_files_api::refusal::Code;
 use keeper_files_api::rows::Outcome;
-use keeper_ports::ReplicaError;
+use keeper_ports::{ErrorClass, ReplicaError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -81,6 +81,10 @@ impl Files {
         {
             Ok(_) => {}
             Err(error) if unreachable(&error) => return Ok(Delivered::Unreached),
+            // The server is still at work on an earlier sending of this very
+            // request, or lost its end: only the receipt says what became of
+            // it, and the answer refuses nothing.
+            Err(error) if matches!(error.class(), ErrorClass::Unresolved) => {}
             Err(
                 ReplicaError::Rejected { code, message }
                 | ReplicaError::Remote {

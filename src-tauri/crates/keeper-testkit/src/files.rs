@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use keeper_accounts_api::Role;
 use keeper_files_api::caller::Caller;
@@ -1320,6 +1321,10 @@ pub struct FilesReplica {
     client: String,
     online: AtomicBool,
     requests: AtomicUsize,
+    /// How long the server works on the next command ([`FilesReplica::slow_next`]).
+    slow: Mutex<Option<Duration>>,
+    /// The requests the server is at work on, and has not answered.
+    at_work: Arc<Mutex<BTreeSet<String>>>,
     units: Mutex<Vec<Unit>>,
     windows: Mutex<Vec<(WindowBase, Vec<String>)>>,
     /// `Some` once [`FilesReplica::step_rounds`] is called: the rounds
@@ -1378,6 +1383,8 @@ impl FilesReplica {
             client: client.to_owned(),
             online: AtomicBool::new(true),
             requests: AtomicUsize::new(0),
+            slow: Mutex::new(None),
+            at_work: Arc::default(),
             units: Mutex::new(Vec::new()),
             windows: Mutex::new(Vec::new()),
             rounds: Mutex::new(None),
@@ -1398,6 +1405,13 @@ impl FilesReplica {
             LinkState::Offline
         };
         self.state.send_modify(|state| state.link = link);
+    }
+
+    /// The server takes `work` for the next command, longer than its sender
+    /// listens: it is not heard, is done all the same, and asked about
+    /// meanwhile the server answers that its outcome is not resolved.
+    pub fn slow_next(&self, work: Duration) {
+        *self.slow.lock().unwrap_or_else(PoisonError::into_inner) = Some(work);
     }
 
     /// From now on `listener` hears each query with its parameters before it
@@ -2094,6 +2108,33 @@ impl Replica for FilesReplica {
         if !self.online.load(Ordering::SeqCst) {
             return Err(offline_error());
         }
+        let mut at_work = self.at_work.lock().unwrap_or_else(PoisonError::into_inner);
+        if at_work.contains(request_id) {
+            return Err(ReplicaError::Remote {
+                code: "operation.forbidden".to_owned(),
+                message: "outcome_unresolved".to_owned(),
+                retryable: false,
+            });
+        }
+        let slow = self
+            .slow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(work) = slow {
+            at_work.insert(request_id.to_owned());
+            let (server, ended) = (Arc::clone(&self.server), Arc::clone(&self.at_work));
+            let (caller, client) = (self.caller.clone(), self.client.clone());
+            let (operation, request) = (operation_id.to_owned(), request_id.to_owned());
+            std::thread::spawn(move || {
+                std::thread::sleep(work);
+                let _ = server.command(&caller, &client, &operation, params);
+                let mut at_work = ended.lock().unwrap_or_else(PoisonError::into_inner);
+                at_work.remove(&request);
+            });
+            return Err(offline_error());
+        }
+        drop(at_work);
         match self
             .server
             .command(&self.caller, &self.client, operation_id, params)
