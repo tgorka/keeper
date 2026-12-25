@@ -313,7 +313,11 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
   }, [panel]);
 
   return (
-    <div ref={rootRef} className="relative flex flex-wrap items-center gap-0.5 border-b px-2 py-1">
+    <div
+      ref={rootRef}
+      data-slot="format-toolbar"
+      className="relative flex flex-wrap items-center gap-0.5 border-b px-2 py-1"
+    >
       {DIRECT.map(({ action, label, Icon }) => (
         <IconHint key={label} label={label}>
           <Button

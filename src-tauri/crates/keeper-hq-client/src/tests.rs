@@ -4616,3 +4616,137 @@ fn whether_a_device_is_paired_is_read_from_the_device() {
         "a credential nobody can read"
     );
 }
+
+/// Routine `claims` lease renewals must not wake `Hq::changes()` (which drives
+/// status, lists, home, connections and window reconciliation) and must only
+/// wake `Hq::live_changes()` while at least one session view is open.
+#[tokio::test]
+async fn claims_only_heartbeats_skip_changes_and_wake_live_only_when_session_open() {
+    let world = World::new();
+    world.paired("https://hq.example.org", &["alpha"]);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    let replica = world
+        .opener
+        .all()
+        .into_iter()
+        .find(|r| r.spec.database == "alpha")
+        .expect("alpha replica");
+    replica.set(LinkState::Connected);
+    // Let the initial Connected transition settle before observing claim bumps.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut changes = hq.changes();
+    let mut live = hq.live_changes();
+    changes.borrow_and_update();
+    live.borrow_and_update();
+
+    // No open session: claims heartbeats wake neither `changes` nor `live`.
+    replica.bump_claims();
+    replica.bump_claims();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), changes.changed())
+            .await
+            .is_err(),
+        "claims-only heartbeat must not tick Hq::changes()"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), live.changed())
+            .await
+            .is_err(),
+        "claims-only heartbeat with no open session must not tick Hq::live_changes()"
+    );
+
+    // With an open session: claims heartbeats tick `live_changes` (so the
+    // open session view tracks claim holder / lease state), still not `changes`.
+    let serde_json::Value::Object(session_row) = serde_json::json!({
+        "id": "alpha.1",
+        "agent_actor": "agent-a",
+        "owner_actor": "ana",
+        "title": "Test",
+        "archived": 0,
+        "created_at_ms": 1_792_000_000_000_i64,
+        "updated_at_ms": 1_792_000_000_000_i64,
+    }) else {
+        unreachable!("object");
+    };
+    replica.replicate(vec![session_row]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let session = crate::sessions::AgentSessionRef {
+        database: "alpha".to_owned(),
+        session_id: "alpha.1".to_owned(),
+    };
+    hq.open_session(&session).expect("opens session");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    changes.borrow_and_update();
+    live.borrow_and_update();
+
+    replica.bump_claims();
+    tokio::time::timeout(Duration::from_millis(500), live.changed())
+        .await
+        .expect("claims heartbeat wakes open session live_changes")
+        .expect("live watch open");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), changes.changed())
+            .await
+            .is_err(),
+        "claims-only heartbeat with open session must still not tick Hq::changes()"
+    );
+
+    // A non-claims replica change still ticks `Hq::changes()`.
+    replica.replicate(Vec::new());
+    tokio::time::timeout(Duration::from_millis(500), changes.changed())
+        .await
+        .expect("non-claims change wakes Hq::changes()")
+        .expect("changes watch open");
+
+    hq.close_session(&session);
+
+    // While an unexpired pending Tier-4 approval exists, a `claims`-only
+    // update MUST wake `Hq::changes()` so Decisions recomputes `can_decide`.
+    let serde_json::Value::Object(t4_row) = serde_json::json!({
+        "id": "app-t4-1",
+        "session_id": "alpha.1",
+        "tier": "T4",
+        "state": "pending",
+        "expires_at_ms": sessions::now_ms() + 60_000,
+    }) else {
+        unreachable!("object");
+    };
+    let before_t4 = *changes.borrow_and_update();
+    replica.replicate(vec![t4_row]);
+    // Both the replica row update (`publish`) and follow_windows's `false -> true`
+    // catch-up `touch()` advance `changes`, closing the race for any `claims`
+    // arriving before `pending_t4` flipped.
+    until("pending_t4 recorded and catch-up ticked", || {
+        hq.has_pending_t4() && *changes.borrow() >= before_t4 + 2
+    })
+    .await;
+    changes.borrow_and_update();
+
+    replica.bump_claims();
+    tokio::time::timeout(Duration::from_millis(500), changes.changed())
+        .await
+        .expect("claims change during pending T4 wakes Hq::changes()")
+        .expect("changes watch open");
+
+    // Once the T4 approval leaves `pending`, `claims`-only heartbeats go back
+    // to leaving `Hq::changes()` quiet.
+    replica.replicate(Vec::new());
+    tokio::time::timeout(Duration::from_millis(500), changes.changed())
+        .await
+        .expect("cleared T4 wakes Hq::changes()")
+        .expect("changes watch open");
+    until("pending_t4 cleared", || !hq.has_pending_t4()).await;
+    changes.borrow_and_update();
+
+    replica.bump_claims();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), changes.changed())
+            .await
+            .is_err(),
+        "claims-only heartbeat after T4 resolved must not tick Hq::changes()"
+    );
+
+    hq.shutdown().await;
+}

@@ -69,6 +69,11 @@ export interface OpenFileWorkspaceProps {
   initialSide?: AsideSide;
   /** Optional initial room id when opening straight into a specific room beside a file. */
   initialRoomId?: string | null;
+  /**
+   * The file stands on the map's stone, whose own conversation is beside it: no second one here, and none
+   * is looked for. What was open here stays and stands there again in the full room.
+   */
+  alone?: boolean;
   /** Optional custom aside slot (replaces both private chat and file rooms). */
   asideSlot?: ReactNode;
   /** Accessible name when a custom `asideSlot` is provided. */
@@ -144,6 +149,7 @@ export function OpenFileWorkspace({
   fileName: propFileName,
   initialSide = "private",
   initialRoomId = null,
+  alone = false,
   asideSlot,
   asideLabel,
   asideShortLabel,
@@ -228,9 +234,12 @@ export function OpenFileWorkspace({
     setRoomsOpened(initialSide === "rooms");
   }, [fileLink, initialSide]);
 
-  // Probe local companion status, settings, recent threads, and pinned conversation when a file opens.
+  // Probe local companion status, settings, recent threads, and pinned conversation when a file opens,
+  // on the map's stone only once it is seen in the full room.
+  const [seen, setSeen] = useState(!alone);
+  if (!alone && !seen) setSeen(true);
   useEffect(() => {
-    if (asideSlot !== undefined) return;
+    if (asideSlot !== undefined || !seen) return;
     let live = true;
     rejectPendingHandovers();
     setCompanionState({ kind: "checking" });
@@ -248,7 +257,7 @@ export function OpenFileWorkspace({
     return () => {
       live = false;
     };
-  }, [fileLink, asideSlot, readPinnedCompanion, rejectPendingHandovers]);
+  }, [fileLink, asideSlot, seen, readPinnedCompanion, rejectPendingHandovers]);
 
   const handleSelectThread = useCallback(
     (threadId: string) => {
@@ -333,13 +342,13 @@ export function OpenFileWorkspace({
         lost: true,
         sentence: sentence || "Your access to this file ended, so the file was closed.",
       });
-      if (roomsOpenedRef.current || sideRef.current === "rooms") {
+      if (!alone && (roomsOpenedRef.current || sideRef.current === "rooms")) {
         setSide("rooms");
       } else {
         onCloseFile?.();
       }
     },
-    [onCloseFile],
+    [onCloseFile, alone],
   );
 
   // Story 6.7 (C6-REQ-17): "Ask privately" from a room opens the person's own private chat
@@ -701,10 +710,11 @@ export function OpenFileWorkspace({
       revealAsideSeq={revealAsideSeq}
       mainClosed={fileClosedKeepRoom}
       mainClosedNotice={mainClosedNotice}
+      asideAway={alone}
     >
       {children({
         commentThreadId: activeThreadId ?? undefined,
-        onPutCommentsInChat: canHandOverComments ? onPutCommentsInChat : undefined,
+        onPutCommentsInChat: canHandOverComments && !alone ? onPutCommentsInChat : undefined,
         commentDestinationLabel:
           side === "rooms" && hasDomainFile ? "Put in the room" : "Put in the chat",
         onFileResolved: handleFileResolved,

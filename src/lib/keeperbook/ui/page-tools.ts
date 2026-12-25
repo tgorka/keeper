@@ -1,4 +1,5 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { isPhone } from "@/lib/stores/platform";
 import type { PenPreset, ToolId, ToolState } from "../tools";
 import {
   MARKER_PRESET,
@@ -26,8 +27,14 @@ export interface PageToolsState {
 
 export type PageTools = StoreApi<PageToolsState>;
 
-/** The tools of one open page. A page always opens with the pen in hand. */
+/**
+ * The tools of one open page. A page always opens with the pen in hand. On a phone the finger is that
+ * pen, until a real one is seen (the page switches it off then) or "Pen only" was left on.
+ */
 export function createPageTools(account: string): PageTools {
+  const kept = readPreferences(account);
+  /** A phone's finger is its pen, until a real one came or the person switched it off. */
+  let fingerIsPen = isPhone();
   return createStore<PageToolsState>((set, get) => {
     const prefer = (change: Partial<PagePreferences>) => {
       const preferences = { ...get().preferences, ...change };
@@ -41,8 +48,8 @@ export function createPageTools(account: string): PageTools {
     return {
       tool: "pen",
       before: "pen",
-      fingerDraws: false,
-      preferences: readPreferences(account),
+      fingerDraws: fingerIsPen && !kept.penOnly,
+      preferences: kept,
       choose,
       choosePen: (slot) => {
         choose("pen");
@@ -55,11 +62,12 @@ export function createPageTools(account: string): PageTools {
       },
       prefer,
       setFingerDraws: (fingerDraws) => {
+        fingerIsPen = isPhone() && fingerDraws;
         set({ fingerDraws });
         if (fingerDraws && get().preferences.penOnly) get().setPenOnly(false);
       },
       setPenOnly: (penOnly) => {
-        if (penOnly) set({ fingerDraws: false });
+        set({ fingerDraws: !penOnly && (get().fingerDraws || fingerIsPen) });
         prefer({ penOnly });
         // The rail has no "Move page" any more, and a finger moves the page again.
         const { tool, before } = get();

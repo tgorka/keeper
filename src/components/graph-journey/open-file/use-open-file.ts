@@ -1,0 +1,136 @@
+/**
+ * The file that is open on the map (D-115): which one, what it stands over, and the room it has. The map
+ * knows no more of it. What draws it, and the door it is left by, come with the press that opens one
+ * (`open-file.tsx`).
+ */
+import { useCallback, useMemo, useRef, useState } from "react";
+import { type KeptOpenLeaf, leafDraftsStore } from "@/lib/stores/leaf-drafts";
+import type { FileRoom } from "@/lib/viewers/file-frame";
+import type { Rect } from "../layout";
+import { asks, type KeptFile } from "../places/visits";
+import type { SearchQuestion } from "../search-question";
+
+export interface OpenLeaf extends KeptOpenLeaf {
+  /** What had the focus when it was opened. */
+  returnTo: HTMLElement | null;
+  /** The question of the answer it was opened from: it stands over that answer and under any other. */
+  over: SearchQuestion | null;
+  /** It was opened on the stone, and Back leads from it to the list. */
+  step: boolean;
+}
+
+/** Where the stone's face is on the map, and the rock around it. */
+export interface FileFace {
+  face: Rect;
+  rock: Rect;
+}
+
+/** The way out of the open file, held by what draws it. */
+export interface FileDoor {
+  /** Goes once the viewer said that the file may be left. */
+  leave(go: () => void): void;
+  /** What Escape does when the viewer had no use for it: out of the full room, else off the file. */
+  back(): void;
+  /** Whether a key or a paste is the viewer's: it has the focus, or the pointer. */
+  owns(event: Event): boolean;
+  /** Whether `target` is in the viewer: what is dropped there is not the map's. */
+  holds(target: EventTarget | null): boolean;
+}
+
+export interface OpenFileState {
+  leaf: OpenLeaf | null;
+  /** The room it has: the stone where that is asked for and the map has it, else all of the view. */
+  room: FileRoom;
+  face: FileFace | null;
+  /** It stands over the map, which is inert under it. */
+  covers: boolean;
+  /** Whether it stands before the person, given the answer that stands, if any. */
+  shown(answer: SearchQuestion | null): boolean;
+  open(leaf: OpenLeaf | null): void;
+  want(room: FileRoom): void;
+  setFace(face: FileFace | null): void;
+  /** A dialog of the viewer's is open. */
+  setModal(open: boolean): void;
+  door: { current: FileDoor | null };
+  /** Goes at once while no file is open, else when it may be left. */
+  leave(go: () => void): void;
+  /** `go`, asked first as `leave` does, but for a way `unless` says leaves nothing. */
+  first<To extends unknown[]>(
+    go: (...to: To) => void,
+    unless?: (...to: To) => boolean,
+  ): (...to: To) => void;
+  /** Whether a key or a paste is the open file's and not the map's. */
+  owns(event: Event): boolean;
+}
+
+export function useOpenFile(detached: boolean): OpenFileState {
+  const [leaf, setLeaf] = useState<OpenLeaf | null>(() => {
+    const kept = detached ? null : leafDraftsStore.getState().restorableOpenLeaf();
+    return kept && { ...kept, returnTo: null, over: null, step: false };
+  });
+  const [wanted, want] = useState<FileRoom>("stone");
+  const [face, setFace] = useState<FileFace | null>(null);
+  const [modal, setModal] = useState(false);
+  const door = useRef<FileDoor | null>(null);
+  const open = useCallback(
+    (next: OpenLeaf | null) => {
+      if (!detached) {
+        const { node, place, path } = next ?? {};
+        leafDraftsStore
+          .getState()
+          .setOpenLeaf(node && place && path ? { node, place, path } : null);
+      }
+      want("stone");
+      setModal(false);
+      setLeaf(next);
+    },
+    [detached],
+  );
+  const leave = useCallback((go: () => void) => {
+    if (door.current === null) go();
+    else door.current.leave(go);
+  }, []);
+  const room = face === null ? "full" : wanted;
+  return useMemo(
+    () => ({
+      leaf,
+      room,
+      face,
+      covers: leaf !== null && (room === "full" || modal),
+      shown: (answer) =>
+        leaf !== null &&
+        (answer === null || (leaf.over !== null && asks(leaf.over) === asks(answer))),
+      open,
+      want,
+      setFace,
+      setModal,
+      door,
+      leave,
+      first:
+        <To extends unknown[]>(go: (...to: To) => void, unless?: (...to: To) => boolean) =>
+        (...to: To) =>
+          unless?.(...to) ? go(...to) : leave(() => go(...to)),
+      owns: (event) => door.current?.owns(event) ?? false,
+    }),
+    [leaf, room, face, modal, open, leave],
+  );
+}
+
+/** What the walk asks of the open file: only one opened on the stone is a step. */
+export function walkFile({ leaf, open, leave }: OpenFileState, shown: boolean) {
+  return {
+    file: (under: boolean): KeptFile | null => {
+      if (leaf === null || !leaf.step || !(under || shown)) return null;
+      const { node, place, path, over } = leaf;
+      return { node, place, path, over };
+    },
+    openFile: (kept: KeptFile | null) => {
+      if (kept === null) {
+        if (leaf?.step) open(null);
+      } else if (kept.node.id !== leaf?.node.id || !leaf.step) {
+        open({ ...kept, returnTo: null, step: true });
+      }
+    },
+    away: leave,
+  };
+}

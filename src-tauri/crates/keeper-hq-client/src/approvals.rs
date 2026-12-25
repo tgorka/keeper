@@ -514,6 +514,27 @@ pub fn next_expiry(sources: &[Source], now_ms: i64) -> Option<i64> {
         .min()
 }
 
+/// Whether any held database currently holds an unexpired pending Tier-4
+/// approval: only then can a `claims`-only holder change alter `can_decide`
+/// in [`waiting`].
+#[must_use]
+pub fn has_pending_t4(sources: &[Source], now_ms: i64) -> bool {
+    sources.iter().any(|source| {
+        read(
+            source,
+            "SELECT tier, state, expires_at_ms FROM approvals \
+             WHERE state = 'pending' AND tier = 'T4'",
+            &[],
+        )
+        .iter()
+        .any(|row| {
+            text(row, "state") == "pending"
+                && text(row, "tier") == "T4"
+                && int(row, "expires_at_ms").is_none_or(|at| at > now_ms)
+        })
+    })
+}
+
 /// A decision written here whose outcome the server has not told yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Owed {

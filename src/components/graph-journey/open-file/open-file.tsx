@@ -1,0 +1,460 @@
+/**
+ * The frame of an open file (D-115): one box around one viewer, in one of two rooms. On the `stone` it
+ * lies on the face of the big stone, with the map alive around it; in the `full` room it covers the view.
+ * Going between them changes the box alone. The viewer and everything under it stay the same elements.
+ *
+ * It is the door as well: whatever leads off the file asks here first (`FileDoor`), and the viewer
+ * answers (`canLeave` in `src/lib/viewers/file-frame.ts`).
+ */
+import "./open-file.css";
+import {
+  type ComponentProps,
+  lazy,
+  type RefObject,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { coreClient } from "@/lib/core";
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { cn } from "@/lib/utils";
+import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
+import type { JourneyActionOutcome } from "../journey-action-dialog";
+import { journeyFocusOf, openFileWindow } from "../new-window";
+import type { LinkState } from "../places/links";
+import type { JourneyShell } from "../shell-port";
+import type { TalkState } from "../talk/talk-host";
+import type { RiverFocus } from "../use-river";
+import { FileBar } from "./file-bar";
+import { createFrameStore } from "./frame-store";
+import type { FileDoor, OpenFileState, OpenLeaf } from "./use-open-file";
+
+/** Where a shell brings no workspace of its own, as in a test. */
+const LazyFileWorkspace = lazy(() =>
+  import("@/components/workspace/file-workspace").then((mod) => ({ default: mod.FileWorkspace })),
+);
+
+/** How long a viewer may think before the person is shown what it asks them. */
+const SHOW_ASKING_MS = 80;
+/** How long a file that was just made may take to come to the map. */
+const ON_THE_MAP_MS = 10_000;
+/** What tools that stand upright take of the rock, with the gap to the sheet. */
+const RAIL = 60;
+const HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
+
+/**
+ * The river's dark ground in either theme: keeper's night tokens, and the river's own over them. A viewer
+ * that speaks to the frame has a paper of its own and keeps keeper's theme on it.
+ */
+const RIVER = "dark journey-file-river";
+
+const logFile = logFailure("journey.openFile");
+
+export interface OpenFileProps {
+  file: OpenFileState;
+  leaf: OpenLeaf;
+  /** It stands before the person: no other answer does, and no bar unfolds over it. */
+  shown: boolean;
+  shell: JourneyShell;
+  map: RefObject<HTMLElement | null>;
+  /** The conversation on the map. */
+  talk: TalkState | null;
+  detached: boolean;
+  /** A file can have a window of its own here. */
+  windows: boolean;
+  offFile(): boolean;
+  onJump(node: GraphRiverNodeVm, depth: number): void;
+  onGo(to: RiverFocus): void;
+  onLink(link: string): Promise<LinkState>;
+  onOpen(node: GraphRiverNodeVm, path: readonly GraphRiverNodeVm[], mode: "inside"): void;
+  onMutated(outcome: JourneyActionOutcome): void;
+  refuse(sentence: string | null): void;
+}
+
+/** Another file is another viewer: nothing of the one before goes into it. */
+export function OpenFile(props: OpenFileProps) {
+  const { node, place } = props.leaf;
+  return <Frame key={`${place.drive.server} ${place.drive.domain} ${node.id}`} {...props} />;
+}
+
+function Frame(props: OpenFileProps) {
+  const { file, leaf, shell, map, talk, windows } = props;
+  const latest = useRef(props);
+  latest.current = props;
+  const box = useRef<HTMLElement>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // ── The way out ──
+
+  /** The way out pressed last, while the viewer is asked. */
+  const way = useRef<(() => void) | null>(null);
+  const [asking, setAsking] = useState(false);
+  /** The file goes, and nobody is asked any more. */
+  const pass = useCallback((go: () => void) => {
+    const { file } = latest.current;
+    file.door.current = null;
+    // `go` still finds the file open: it is what Back leads to from where they go.
+    file.open(null);
+    go();
+  }, []);
+  /** Off the file to where it was opened from, the focus on what it was opened by. */
+  const closed = useCallback(() => {
+    const { leaf, offFile, map } = latest.current;
+    const stepped = leaf.step && offFile();
+    requestAnimationFrame(() => {
+      const row = leaf.returnTo?.isConnected ? leaf.returnTo : null;
+      if (row !== null) row.focus();
+      // The walk brings a row that was scrolled away back into the list by itself.
+      else if (!stepped) {
+        const current = map.current?.querySelector<HTMLElement>('[aria-current="true"]');
+        (current ?? map.current?.querySelector<HTMLElement>(HOME))?.focus();
+      }
+    });
+  }, []);
+
+  const [store] = useState(() => {
+    const openFile = async (at: FilePlace) => {
+      const asked = Date.now();
+      for (;;) {
+        const { shell, onLink, onOpen, refuse } = latest.current;
+        const node = (await shell.nodeOfEntry?.(at.domain, at.entryId)) ?? null;
+        const found = node === null ? "gone" : await onLink(nodeLink(at.domain, node));
+        if (!mounted.current) return;
+        if (typeof found !== "string") {
+          latest.current.file.door.current = null;
+          onOpen(found.hit.node, found.hit.path, "inside");
+          return;
+        }
+        if (Date.now() - asked > ON_THE_MAP_MS) {
+          refuse(`“${at.name}” is on the drive, but the map does not show it yet.`);
+          return;
+        }
+        await new Promise((done) => setTimeout(done, 500));
+      }
+    };
+    return createFrameStore({
+      requestRoom: (room) => latest.current.file.want(room),
+      openFile: (at) => void openFile(at).catch(logFile),
+      ...(props.detached && props.shell.closeWindow !== undefined
+        ? { closeWindow: () => void latest.current.shell.closeWindow?.().catch(logFile) }
+        : {}),
+    });
+  });
+  const leave = useCallback(
+    (go: () => void) => {
+      const under = way.current !== null;
+      way.current = go;
+      if (under) return;
+      const late = setTimeout(() => setAsking(true), SHOW_ASKING_MS);
+      store
+        .mayLeave()
+        .catch((error: unknown) => {
+          logFile(error);
+          latest.current.refuse("This file could not be left just now. Try again.");
+          return false;
+        })
+        .then((may) => {
+          clearTimeout(late);
+          const taken = way.current;
+          way.current = null;
+          if (!mounted.current) return;
+          setAsking(false);
+          if (may && taken !== null) pass(taken);
+        });
+    },
+    [store, pass],
+  );
+  const back = useCallback(() => {
+    const { room, want } = latest.current.file;
+    if (room === "full" && store.host.stand().rooms.includes("stone")) want("stone");
+    else leave(closed);
+  }, [store, leave, closed]);
+
+  // ── Whose a key is ──
+
+  /** The pointer was in the viewer last, and nobody has gone on to something else by the keyboard. */
+  const pointing = useRef(false);
+  /** The key or paste that came through the viewer, from a popover of its own as well. */
+  const through = useRef<Event | null>(null);
+  useEffect(() => {
+    const elsewhere = ({ target }: FocusEvent) => {
+      if (target instanceof Node && !box.current?.contains(target)) pointing.current = false;
+    };
+    document.addEventListener("focusin", elsewhere);
+    return () => document.removeEventListener("focusin", elsewhere);
+  }, []);
+  const door = useMemo<FileDoor>(() => {
+    const holds = (target: EventTarget | null) =>
+      target instanceof Node && box.current?.contains(target) === true;
+    return {
+      leave,
+      back,
+      holds,
+      owns: (event) => through.current === event || holds(event.target) || pointing.current,
+    };
+  }, [leave, back]);
+  useLayoutEffect(() => {
+    const held = latest.current.file.door;
+    held.current = door;
+    return () => {
+      if (held.current === door) held.current = null;
+    };
+  }, [door]);
+  const passThrough = (event: { nativeEvent: Event }) => {
+    through.current = event.nativeEvent;
+  };
+
+  // ── The box ──
+
+  const onlyFull = useSyncExternalStore(store.subscribe, () => store.said().onlyFull === true);
+  const speaks = useSyncExternalStore(store.subscribe, store.speaks);
+  const bare = useSyncExternalStore(store.subscribe, () => store.said().bare === true);
+  const tools = useSyncExternalStore(store.subscribe, () => store.said().tools ?? null);
+  const modal = useSyncExternalStore(store.subscribe, () => store.said().modal === true);
+  const busy = useSyncExternalStore(store.subscribe, () => store.said().busy === true);
+  const { want, setModal } = file;
+  useLayoutEffect(() => {
+    // Again whenever it is put before the person anew, which starts on the stone.
+    if (onlyFull && file.room === "stone") want("full");
+  }, [onlyFull, file.room, want]);
+  useLayoutEffect(() => setModal(modal), [modal, setModal]);
+
+  // Under a pen nothing moves: what changed meanwhile is taken up when it is lifted.
+  const down = useRef(false);
+  const stale = useRef(false);
+  const [, again] = useReducer((n: number) => n + 1, 0);
+  const placed = useRef({ room: file.room, face: file.face });
+  if (down.current || busy) {
+    stale.current ||= placed.current.room !== file.room || placed.current.face !== file.face;
+  } else {
+    stale.current = false;
+    placed.current = { room: file.room, face: file.face };
+  }
+  useEffect(() => {
+    const lifted = () => {
+      if (!down.current) return;
+      down.current = false;
+      if (stale.current) again();
+    };
+    window.addEventListener("pointerup", lifted, true);
+    window.addEventListener("pointercancel", lifted, true);
+    return () => {
+      window.removeEventListener("pointerup", lifted, true);
+      window.removeEventListener("pointercancel", lifted, true);
+    };
+  }, []);
+  const { room, face } = placed.current;
+  const onStone = room === "stone" && face !== null;
+  const rooms = useMemo<FileRoom[]>(
+    () => (file.face !== null && !onlyFull ? ["stone", "full"] : ["full"]),
+    [file.face, onlyFull],
+  );
+  const bar = onStone || speaks;
+
+  // The map begins under whatever the view says above it.
+  const [origin, setOrigin] = useState({ left: 0, top: 0 });
+  useLayoutEffect(() => {
+    const body = map.current?.closest<HTMLElement>(".journey-body");
+    if (body == null) return;
+    const { offsetLeft: left, offsetTop: top } = body;
+    setOrigin((was) => (was.left === left && was.top === top ? was : { left, top }));
+  });
+
+  // The list under it keeps its scroll, its filter and its row, and is out of reach. The river's stone
+  // may be another element by now: a drive came to it, or an answer went.
+  useLayoutEffect(() => {
+    if (!onStone || !(props.shown || asking)) return;
+    const list = map.current?.querySelector('[data-place="river"]');
+    list?.setAttribute("inert", "");
+    return () => list?.removeAttribute("inert");
+  });
+
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [views, setViews] = useState<HTMLElement | null>(null);
+  const rim =
+    face === null
+      ? 0
+      : tools?.edge === "right"
+        ? face.rock.left + face.rock.width - face.face.left - face.face.width
+        : face.face.left - face.rock.left;
+  const flat = tools?.edge === "top" || tools?.edge === "bottom";
+  const hasSlot = onStone && tools !== null && (flat || rim >= RAIL);
+  useLayoutEffect(() => {
+    store.put({ room, rooms, bar, views: bar ? views : null, tools: hasSlot ? slot : null });
+  }, [store, room, rooms, bar, views, hasSlot, slot]);
+
+  // What was pressed to change the room went with it: the focus stays in the file.
+  const was = useRef(room);
+  useLayoutEffect(() => {
+    if (was.current === room) return;
+    was.current = room;
+    const { activeElement } = document;
+    if (activeElement === null || activeElement === document.body) {
+      box.current?.querySelector<HTMLElement>(".journey-viewer")?.focus({ preventScroll: true });
+    }
+  }, [room]);
+
+  // ── What the viewer does through its host ──
+
+  /** Deleted: its step goes from the walk once the file is closed. */
+  const gone = useRef<JourneyActionOutcome | null>(null);
+  const viewer = (hooks: WorkspaceHooks) => (
+    <Suspense fallback={null}>
+      <shell.LeafViewer
+        domain={leaf.place.drive}
+        node={leaf.node}
+        path={leaf.path}
+        embedded
+        frame={store.host}
+        {...hooks}
+        {...(onStone && talk?.open
+          ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
+          : {})}
+        onOpenInWindow={
+          windows
+            ? () => {
+                pass(closed);
+                void openFileWindow(leaf.node, shell.openWindow);
+              }
+            : undefined
+        }
+        onMutated={(outcome) => {
+          if (outcome.kind === "deleted" && !outcome.proposed) gone.current = outcome;
+          else props.onMutated(outcome);
+        }}
+        onClose={() => {
+          pass(closed);
+          if (gone.current !== null) props.onMutated(gone.current);
+        }}
+        onJump={(node, depth) => pass(() => props.onJump(node, depth))}
+        onKeeperLink={(link) => {
+          coreClient()
+            .call("link.resolve", { link })
+            .then((resolved) => {
+              const target =
+                resolved.kind === "node" &&
+                resolved.domain !== undefined &&
+                resolved.node !== undefined
+                  ? { domain: resolved.domain, node: resolved.node }
+                  : journeyFocusOf(resolved);
+              if (target !== null && mounted.current) pass(() => props.onGo(target));
+            })
+            .catch(logFile);
+        }}
+      />
+    </Suspense>
+  );
+  const Host = shell.FileWorkspace;
+  const hidden = !props.shown && !asking;
+  return (
+    <section
+      ref={box}
+      aria-label="Open file"
+      className="journey-file-box"
+      data-room={onStone ? "stone" : "full"}
+      data-hidden={hidden ? "" : undefined}
+      inert={hidden}
+      style={
+        onStone
+          ? {
+              left: origin.left + face.face.left,
+              top: origin.top + face.face.top,
+              width: face.face.width,
+              height: face.face.height,
+            }
+          : undefined
+      }
+      onKeyDownCapture={passThrough}
+      onPasteCapture={passThrough}
+      onPointerDownCapture={(event) => {
+        pointing.current = true;
+        const at = event.target instanceof Element ? event.target : null;
+        if (at?.closest(".journey-file-sheet, .journey-file-tools") != null) down.current = true;
+      }}
+      onPointerMove={() => {
+        pointing.current = true;
+      }}
+      onPointerLeave={() => {
+        pointing.current = false;
+      }}
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || event.key !== "Escape" || event.nativeEvent.isComposing)
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        back();
+      }}
+    >
+      {bar && (onStone || !bare) && (
+        <FileBar
+          store={store}
+          room={onStone ? "stone" : "full"}
+          rooms={rooms}
+          width={face?.face.width ?? 0}
+          title={leaf.node.title}
+          back={
+            onStone
+              ? leaf.over === null
+                ? "Back to list"
+                : "Back to results"
+              : rooms.includes("stone")
+                ? "Back to the stone"
+                : "Back to river"
+          }
+          onBack={back}
+          onRoom={want}
+          onViews={setViews}
+          className={onStone ? RIVER : undefined}
+        />
+      )}
+      {hasSlot && (
+        // A bare box for whatever the viewer draws into it, not a group of a form.
+        // biome-ignore lint/a11y/useSemanticElements: see above
+        <div
+          ref={setSlot}
+          className={cn("journey-file-tools", RIVER)}
+          data-edge={tools.edge}
+          role="group"
+          aria-label={tools.label}
+        />
+      )}
+      <div className={cn("journey-file-sheet", onStone && !speaks && RIVER)}>
+        <Suspense fallback={null}>
+          {Host === undefined ? (
+            <LazyFileWorkspace label={leaf.node.title}>{viewer({})}</LazyFileWorkspace>
+          ) : (
+            <Host
+              label={leaf.node.title}
+              fileLink={leaf.node.link}
+              domain={leaf.place.drive}
+              alone={onStone}
+              openCompanion={shell.commands?.openCompanion}
+              readPinnedCompanion={shell.commands?.pinnedCompanion}
+              onCloseFile={() => pass(closed)}
+            >
+              {viewer}
+            </Host>
+          )}
+        </Suspense>
+      </div>
+    </section>
+  );
+}
+
+type WorkspaceHooks = Parameters<
+  ComponentProps<NonNullable<JourneyShell["FileWorkspace"]>>["children"]
+>[0];

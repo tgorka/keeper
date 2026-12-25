@@ -471,9 +471,13 @@ pub struct Hq {
     labels: session_label::Labels,
     /// What this viewer chose to see ([`live::AgentViewPrefsVm`]), once read.
     prefs: Mutex<Option<live::AgentViewPrefsVm>>,
-    /// Ticks when only a presence document moved: the open sessions read
-    /// again on it, nothing else does.
+    /// Ticks when only a presence document moved, or when a `claims`-only
+    /// renewal landed while at least one session view is open: nothing else
+    /// reads on it.
     live: watch::Sender<u64>,
+    /// Whether any held database currently holds an unexpired pending Tier-4
+    /// approval, whose `can_decide` depends on the session's claim holder.
+    pending_t4: std::sync::atomic::AtomicBool,
     /// One push target request at a time, so the last wish is the one the
     /// server keeps.
     push_turn: tokio::sync::Mutex<()>,
@@ -604,6 +608,7 @@ impl Hq {
             sending: Arc::default(),
             account_moved: watch::channel(0).0,
             live: watch::channel(0).0,
+            pending_t4: std::sync::atomic::AtomicBool::new(false),
             views: Mutex::default(),
             windows: Mutex::default(),
             grants_asked: Mutex::default(),
@@ -1168,18 +1173,30 @@ impl Hq {
             while states.changed().await.is_ok() {
                 let state = *states.borrow_and_update();
                 let Some(hq) = me.upgrade() else { return };
-                // A tail moving is the open sessions' alone: nothing the
-                // status or the list reads changed.
-                let presence_only = last.is_some_and(|last| {
+                // A tail moving or a `claims`-only renewal is the open
+                // sessions' alone: nothing the status, lists, search or drive
+                // views read changed (unless a pending Tier-4 approval waits
+                // on the claim holder).
+                let live_only = last.is_some_and(|last| {
                     ReplicaState {
                         presence: last.presence,
+                        claims: last.claims,
                         ..state
                     } == last
                 });
+                let presence_moved = last.is_none_or(|last| last.presence != state.presence);
+                let claims_moved = last.is_none_or(|last| last.claims != state.claims);
                 last = Some(state);
-                if presence_only {
-                    hq.live.send_modify(|tick| *tick = tick.wrapping_add(1));
-                    hq.look_at_figures();
+                if live_only {
+                    if claims_moved && hq.has_pending_t4() {
+                        hq.touch();
+                    }
+                    if presence_moved || (claims_moved && hq.has_open_views()) {
+                        hq.live.send_modify(|tick| *tick = tick.wrapping_add(1));
+                    }
+                    if presence_moved {
+                        hq.look_at_figures();
+                    }
                     continue;
                 }
                 if let Some(database) = &database {
