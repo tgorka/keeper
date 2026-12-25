@@ -409,6 +409,12 @@
       "settable": "never"
     },
     {
+      "class": "never",
+      "family": false,
+      "key": "ui.journey_history",
+      "settable": "never"
+    },
+    {
       "class": "every_device",
       "family": false,
       "key": "ui.open_files_in_window",
