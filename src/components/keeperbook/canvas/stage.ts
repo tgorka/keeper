@@ -1187,6 +1187,7 @@ export class Stage {
               color: this.hex(this.colour(preset.ink)),
               width: preset.width * this.view.scale,
               opacity: marker ? 0.65 : 1,
+              pressed: !marker,
             }
           : null,
       area: { x: root.left, y: root.top, width: root.width, height: root.height },
