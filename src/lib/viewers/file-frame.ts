@@ -108,6 +108,11 @@ export interface FileSaid {
   readonly tools?: { readonly edge: FileEdge; readonly label: string } | null;
   /** Something is under way that nothing may move, as a stroke of the pen: what can wait, waits. */
   readonly busy?: boolean;
+  /**
+   * Nothing but the viewer, for showing it to a room of people: in the full room there is no bar while this
+   * is true. On the stone it changes nothing. The way back out of it is the viewer's, by Escape too.
+   */
+  readonly bare?: boolean;
 }
 
 /** Whether what was written is kept, in the viewer's own few words, and the lamp's shape beside them. */

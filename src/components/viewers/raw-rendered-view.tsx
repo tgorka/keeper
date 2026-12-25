@@ -54,6 +54,7 @@
  */
 import type { EditorView } from "@codemirror/view";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { CsvTableOptions } from "@/components/notes/editor/csv-table";
 import { renderCsvTableInto } from "@/components/notes/editor/csv-table";
 import type { FormatAction } from "@/components/notes/editor/format-commands";
@@ -63,6 +64,7 @@ import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES, withoutTextSubstitution } from "@/lib/text-entry";
+import { cn } from "@/lib/utils";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
 import type { PassageSelection } from "@/lib/viewers/comment-types";
 import {
@@ -233,6 +235,8 @@ export interface RawRenderedViewProps {
   onPassageSelect?: (selection: PassageSelection | null) => void;
   /** Optional live collaborative editing bridge (story 6.6). */
   live?: LiveEditorBridge | null;
+  /** Where a frame around it has the choice of views, as in a file's bar on the map; else over the text. */
+  viewsInto?: HTMLElement | null;
 }
 
 let selectionModulePromise: Promise<typeof import("./comments/selection")> | null = null;
@@ -1106,6 +1110,7 @@ export function RawRenderedView({
   cookie = DOCUMENT_COOKIE,
   onPassageSelect,
   live = null,
+  viewsInto = null,
 }: RawRenderedViewProps): React.ReactElement {
   // Story 51.5's third mode, and both halves of the question are here. WHETHER
   // this file may be written is `noteMode` — the frame's verdict, which reads
@@ -1357,28 +1362,30 @@ export function RawRenderedView({
           ...(noteOffered ? [{ mode: "note" as const, label: NOTE_LABEL }] : []),
         ];
 
+  const choices = renderedLabel !== null && (
+    <div
+      className={cn("flex shrink-0 gap-1", viewsInto === null && "border-b px-2 py-1")}
+      role="tablist"
+      aria-label={fileName}
+    >
+      {tabs.map((tab) => (
+        <button
+          key={tab.mode}
+          type="button"
+          role="tab"
+          aria-selected={selected === tab.mode}
+          className="rounded px-2 py-0.5 text-xs aria-selected:bg-muted"
+          onClick={() => choose(tab.mode)}
+        >
+          {tab.label}
+        </button>
+      ))}
+    </div>
+  );
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {renderedLabel === null ? null : (
-        <div
-          className="flex shrink-0 gap-1 border-b px-2 py-1"
-          role="tablist"
-          aria-label={fileName}
-        >
-          {tabs.map((tab) => (
-            <button
-              key={tab.mode}
-              type="button"
-              role="tab"
-              aria-selected={selected === tab.mode}
-              className="rounded px-2 py-0.5 text-xs aria-selected:bg-muted"
-              onClick={() => choose(tab.mode)}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {viewsInto === null ? choices : createPortal(choices, viewsInto)}
 
       {refusalMessage === null ? null : (
         // `alert`, and it names the file's own words: the reader has to be able

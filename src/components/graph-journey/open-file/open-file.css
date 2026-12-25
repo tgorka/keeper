@@ -1,0 +1,359 @@
+/* The frame of an open file (`open-file.tsx`, D-115). On the stone it lies on the face, in the river's
+ * colours in either theme; in the full room it covers the view in keeper's own. No ancestor of the viewer
+ * has a transform, a filter or an opacity, and its box is never animated. */
+
+.journey-file-box {
+  position: absolute;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.journey-file-box[data-room="full"] {
+  inset: 0;
+  background: var(--background);
+}
+
+.journey-file-box[data-room="stone"] {
+  z-index: 8;
+}
+
+/* Under an answer, or while the search bar unfolds over the stones: it keeps its scroll and its caret. */
+.journey-file-box[data-hidden] {
+  visibility: hidden;
+}
+
+.journey-file-sheet {
+  position: relative;
+  display: flex;
+  flex: 1 1 0%;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* What the list wrote on the stone. The rock and the shade under it stay. */
+.journey-plane[data-filed] [data-place="river"][inert] .journey-face > * {
+  visibility: hidden;
+}
+
+/* The shade is the file's ground now: a page is read longer than a list. */
+.journey-plane[data-filed] [data-place="river"][inert] .journey-face::before {
+  background: color-mix(in srgb, var(--river-jade-deep) 22%, var(--river-pill));
+}
+
+/* ── The river's colours, for the bar, the tools and a file without a paper of its own ─────── */
+
+.journey-file-river {
+  color-scheme: dark;
+  color: var(--journey-ink);
+  --background: color-mix(in srgb, var(--river-jade-deep) 30%, black);
+  --foreground: var(--journey-ink);
+  --card: var(--background);
+  --card-foreground: var(--journey-ink);
+  --popover: var(--background);
+  --popover-foreground: var(--journey-ink);
+  --muted: color-mix(in srgb, var(--journey-ink) 9%, transparent);
+  --muted-foreground: color-mix(in srgb, var(--journey-ink) 80%, var(--river-jade));
+  --secondary: color-mix(in srgb, var(--journey-ink) 12%, var(--river-pill));
+  --secondary-foreground: var(--journey-ink);
+  --accent: color-mix(in srgb, var(--journey-ink) 14%, transparent);
+  --accent-foreground: var(--journey-ink);
+  --primary: var(--river-lantern);
+  --primary-foreground: var(--river-on-lantern);
+  --border: color-mix(in srgb, var(--journey-ink) 18%, transparent);
+  --input: color-mix(in srgb, var(--journey-ink) 26%, transparent);
+  --ring: var(--river-lantern);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--journey-ink));
+}
+
+/* ── The bar ─────────────────────────────────────────────────────────────────────────────── */
+
+.journey-file-bar {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  font-size: 13px;
+}
+
+.journey-file-bar[data-room="full"] {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding-inline: 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+}
+
+.journey-file-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 38px;
+}
+
+.journey-file-bar[data-room="stone"] .journey-file-line + .journey-file-line {
+  border-top: 1px solid var(--border);
+}
+
+.journey-file-bar[data-room="full"] .journey-file-line {
+  flex: 1 1 0%;
+}
+
+.journey-file-bar[data-room="full"] .journey-file-line:first-child {
+  order: 1;
+  flex: none;
+}
+
+.journey-file-back,
+.journey-file-control,
+button.journey-file-people {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  padding-inline: 7px;
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.journey-file-back {
+  margin-inline-start: -7px;
+  color: var(--muted-foreground);
+}
+
+.journey-file-control:has(> span) {
+  padding-inline: 10px;
+  border: 1px solid var(--border);
+}
+
+.journey-file-back:hover,
+.journey-file-control:not(:disabled):hover,
+button.journey-file-people:hover {
+  background: var(--accent);
+  color: var(--foreground);
+}
+
+.journey-file-control[aria-pressed="true"],
+.journey-file-control[aria-expanded="true"] {
+  background: var(--accent);
+}
+
+.journey-file-control:disabled {
+  cursor: default;
+  color: var(--muted-foreground);
+}
+
+.journey-file-control[data-strong]:not(:disabled) {
+  border-color: transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 600;
+}
+
+.journey-file-back:focus-visible,
+.journey-file-control:focus-visible,
+button.journey-file-people:focus-visible,
+.journey-file-views button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.journey-file-state {
+  display: inline-flex;
+  flex: 1 1 0%;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  min-width: 0;
+  padding-inline-end: 4px;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.journey-file-title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-file-bar[data-room="full"] .journey-file-title {
+  font-size: 15px;
+}
+
+.journey-file-badge {
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0 5px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.journey-file-between {
+  flex: 1 0 4px;
+}
+
+.journey-file-views {
+  display: inline-flex;
+  flex: none;
+}
+
+.journey-file-people {
+  max-width: 130px;
+  overflow: hidden;
+}
+
+.journey-file-person {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-file-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+}
+
+/* ── A viewer's own tools ─────────────────────────────────────────────────────────────────── */
+
+.journey-file-tools[data-edge="left"],
+.journey-file-tools[data-edge="right"] {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 52px;
+}
+
+.journey-file-tools[data-edge="left"] {
+  right: calc(100% + 8px);
+}
+
+.journey-file-tools[data-edge="right"] {
+  left: calc(100% + 8px);
+}
+
+.journey-file-tools[data-edge="top"],
+.journey-file-tools[data-edge="bottom"] {
+  flex: none;
+}
+
+.journey-file-tools[data-edge="bottom"] {
+  order: 1;
+}
+
+/* ── A file on the stone: its host and its text ───────────────────────────────────────────── */
+
+.journey-file-box[data-room="stone"] :is(.journey-file-workspace, .journey-viewer) {
+  background: transparent;
+}
+
+.journey-file-box[data-room="stone"] .journey-viewer {
+  color: inherit;
+}
+
+.journey-file-box[data-room="stone"] .journey-viewer:focus-visible {
+  outline: none;
+}
+
+/* A menu over the text is read, not looked through. */
+.journey-file-box[data-room="stone"] .journey-context-menu {
+  background: var(--background);
+}
+
+/* The notices over the text: calm lines of the stone, none of them a bar of its own colour. */
+.journey-file-box[data-room="stone"]
+:is(.journey-viewer-banner, .journey-viewer-banner-error, .journey-viewer-link) {
+  margin-block: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 5px 10px;
+  background: var(--secondary);
+}
+
+.journey-file-box[data-room="stone"] .journey-viewer-banner-error {
+  border-color: color-mix(in srgb, var(--destructive) 55%, transparent);
+}
+
+/* Who else is here says the bar. */
+.journey-file-box[data-room="stone"] [data-testid="live-peers-strip"] {
+  display: none;
+}
+
+/* The formatting tools: one line, narrower on a narrow stone, never a second one. */
+.journey-file-box[data-room="stone"] [data-slot="format-toolbar"] {
+  flex-wrap: nowrap;
+  gap: 1px;
+  padding-inline: 0;
+}
+
+.journey-file-box[data-room="stone"] [data-slot="format-toolbar"] > button,
+.journey-file-box[data-room="stone"] [data-slot="format-toolbar"] > :has(> button) {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+/* What is written reads as text, as the picture of it does; its source and code stand in columns. */
+.journey-file-box[data-room="stone"] .cm-editor {
+  font-size: 16px;
+}
+
+.journey-file-box[data-room="stone"] .cm-editor .cm-scroller {
+  font-family: var(--font-sans);
+  line-height: 1.55;
+}
+
+.journey-file-box[data-room="stone"] [role="group"] > .cm-editor {
+  font-size: 15px;
+}
+
+.journey-file-box[data-room="stone"] [role="group"] > .cm-editor .cm-scroller {
+  font-family: var(--font-mono);
+  line-height: 1.5;
+}
+
+.journey-file-box[data-room="stone"] .cm-content {
+  padding-inline: 2px 10px;
+}
+
+.journey-file-box[data-room="stone"] .cm-gutters {
+  border-color: var(--border);
+  background: transparent;
+}
+
+/* Comments stand under the text: beside it both would be too narrow. */
+.journey-file-box[data-room="stone"] .journey-viewer-split {
+  flex-direction: column;
+}
+
+.journey-file-box[data-room="stone"] .journey-comments-panel {
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-width: 0;
+  max-height: 55%;
+  border-top: 1px solid var(--border);
+  border-left: 0;
+}
