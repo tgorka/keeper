@@ -4,7 +4,6 @@
  */
 import { useEffect, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
-import { oneAddress } from "@/lib/sources/program";
 import type { InboxDropHostProps } from "./inbox-drop-host";
 import { pressedPart } from "./pressed";
 
@@ -18,20 +17,18 @@ export function LaterInboxDrop(props: InboxDropHostProps) {
   const Host = useSyncExternalStore(INBOX_DROP.subscribe, INBOX_DROP.get);
   useEffect(() => {
     if (INBOX_DROP.get() !== null) return;
-    // Load after the map's first frame, or immediately on a paste of an address.
+    // A paste before the first frame can hurry the host along. Only the
+    // host needs to read the clipboard and check an address.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const loadNow = () => void INBOX_DROP.load().catch(logDropLoad);
     const frame = requestAnimationFrame(() => {
       timer = setTimeout(loadNow);
     });
-    const earlyPaste = (ev: ClipboardEvent) => {
-      if (oneAddress(ev.clipboardData?.getData("text/plain") ?? "") !== null) loadNow();
-    };
-    window.addEventListener("paste", earlyPaste);
+    window.addEventListener("paste", loadNow);
     return () => {
       cancelAnimationFrame(frame);
       clearTimeout(timer);
-      window.removeEventListener("paste", earlyPaste);
+      window.removeEventListener("paste", loadNow);
     };
   }, []);
   return Host === null ? null : <Host {...props} />;

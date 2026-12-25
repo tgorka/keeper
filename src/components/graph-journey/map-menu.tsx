@@ -1,0 +1,677 @@
+/** Build the menu from the map as it stood at the press. The labels, icons and actions travel
+ * with the menu, so opening a map never needs them. The file bar uses the smaller renderer alone. */
+import {
+  AppWindow,
+  BookOpen,
+  Copy,
+  FilePlus,
+  Files,
+  FolderOpen,
+  FolderPlus,
+  Globe,
+  Info,
+  Link2,
+  ListFilter,
+  MapPin,
+  MessageCircle,
+  Package,
+  Pencil,
+  ScrollText,
+  Search,
+  Sparkles,
+  Sun,
+  Trash2,
+} from "lucide-react";
+import { useMemo } from "react";
+import type { CoreClient } from "@/lib/core";
+import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
+import { nodeLink } from "@/lib/links/keeper-link";
+import { LIGHT_LABEL } from "./ambience.ts";
+import {
+  type Atlas,
+  type AtlasFrame,
+  driveKey,
+  type FinderHit,
+  type Place,
+  type SearchHit,
+} from "./atlas";
+import type { RiverMenuEntry, RiverMenuState } from "./context-menu";
+import { DriveMark } from "./drive-marks";
+import { pathTo } from "./layout";
+import { openNodeWindow } from "./new-window";
+import { type FileOpenMode, fileOpenMenuItems } from "./open-file-mode";
+import { PlaceGlyph } from "./places/icons";
+import type { Pinning, Places } from "./places/use-places";
+import { RiverContextMenu } from "./river-menu";
+import { hitTitle } from "./search-found";
+import type { SearchQuestion } from "./search-question";
+import type { JourneyShell } from "./shell-port";
+import type { StonePlace } from "./stone";
+import type { TalkState } from "./talk/talk-host";
+import type { Ambience } from "./use-ambience";
+import type { River } from "./use-river";
+
+const logRiverFailure = logFailure("journey.river");
+
+interface MenuTools {
+  atlas: Atlas | null;
+  frame: AtlasFrame | null;
+  current: GraphRiverStoneVm | null;
+  client: CoreClient;
+  shell: JourneyShell | undefined;
+  places: Places;
+  river: River;
+  onMap(places: readonly Place[]): Place[];
+  windowsOpen: boolean;
+  fileWindowsOpen: boolean;
+  openInWindowDefault: boolean;
+  canOpen(node: GraphRiverNodeVm): boolean;
+  openViewer(
+    node?: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+    mode?: FileOpenMode,
+  ): void;
+  newWindow(id?: string): void;
+  jump(node: GraphRiverNodeVm, depth: number): void;
+  activate(id: string, place: StonePlace): void;
+  selectFile(
+    id: string,
+    holder: string,
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+  ): void;
+  pick(hit: FinderHit): void;
+  startFilter(): void;
+  filterStone(id: string, place: StonePlace, here: boolean): void;
+  inspectStone(): void;
+  createIn(
+    kind: "create-file" | "add-files" | "create-folder" | "add-page",
+    node: GraphRiverNodeVm,
+  ): void;
+  change(kind: "rename" | "delete" | "leave-out" | "export", node: GraphRiverNodeVm): void;
+  writeRules(node: GraphRiverNodeVm): void;
+  pinOf(node: GraphRiverNodeVm): Pinning;
+  pinEntry(pin: Pinning | null): RiverMenuEntry[];
+  topicEntry(node: GraphRiverNodeVm): RiverMenuEntry;
+  laterEntry(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): RiverMenuEntry;
+  setInspector(open: boolean): void;
+  inspectorOpen: boolean;
+  ambience: Ambience;
+  talk: TalkState | null;
+  goPlace(id: string): void;
+  within: string;
+  searchChord: string;
+  openSearch(): void;
+  canOpenFound(hit: SearchHit): boolean;
+  openFound(hit: SearchHit): void;
+  inspectFound(hit: SearchHit): void;
+  showOnMap(hit: FinderHit, drive: DomainVm): void;
+  setPickedId(id: string): void;
+  askAgain(part: Partial<SearchQuestion>): void;
+  variantsOf(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): Promise<RiverMenuEntry[]>;
+}
+
+function menuFor({
+  atlas,
+  frame,
+  current,
+  client,
+  shell,
+  onMap,
+  places,
+  river,
+  windowsOpen,
+  fileWindowsOpen,
+  openInWindowDefault,
+  canOpen,
+  openViewer,
+  newWindow,
+  jump,
+  activate,
+  selectFile,
+  pick,
+  startFilter,
+  createIn,
+  change,
+  writeRules,
+  pinOf,
+  pinEntry,
+  topicEntry,
+  laterEntry,
+  setInspector,
+  inspectorOpen,
+  ambience,
+  talk,
+  goPlace,
+  within,
+  searchChord,
+  canOpenFound,
+  openFound,
+  inspectFound,
+  showOnMap,
+  setPickedId,
+  askAgain,
+  variantsOf,
+  openSearch,
+  inspectStone,
+  filterStone,
+}: MenuTools) {
+  const windows = places.byId.get("windows")?.ties;
+  const { shown } = river;
+  const copyText = (value: string) => {
+    void navigator.clipboard?.writeText(value).catch(logRiverFailure);
+  };
+  const copyEntries = (node: GraphRiverNodeVm): RiverMenuEntry[] => [
+    { kind: "separator", id: "sep-copy" },
+    {
+      kind: "item",
+      id: "copy-title",
+      label: "Copy name",
+      icon: <Copy className="size-3.5" />,
+      onSelect: () => copyText(node.title),
+    },
+    {
+      kind: "item",
+      id: "copy-link",
+      label: "Copy keeper link",
+      icon: <Copy className="size-3.5" />,
+      onSelect: () => copyText(node.link),
+    },
+  ];
+  const createEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] => [
+    {
+      kind: "item",
+      id: `${id}new-file`,
+      label: `New file in ${node.title}…`,
+      icon: <FilePlus className="size-3.5" />,
+      onSelect: () => createIn("create-file", node),
+    },
+    {
+      kind: "item",
+      id: `${id}add-files`,
+      label: `Add files to ${node.title}…`,
+      icon: <Files className="size-3.5" />,
+      onSelect: () => createIn("add-files", node),
+    },
+    {
+      kind: "item",
+      id: `${id}new-folder`,
+      label: `New folder in ${node.title}…`,
+      icon: <FolderPlus className="size-3.5" />,
+      onSelect: () => createIn("create-folder", node),
+    },
+    {
+      kind: "item",
+      id: `${id}add-page`,
+      label: `Add a web page to ${node.title}…`,
+      icon: <Globe className="size-3.5" />,
+      renamed: async () => {
+        const drives = atlas === null ? [] : onMap(atlas.foldersOf(node.id)).map((at) => at.drive);
+        const { oneTakesPrograms } = await import("@/lib/sources/takes");
+        return (await oneTakesPrograms(client, drives)) ? `Add an address to ${node.title}…` : null;
+      },
+      onSelect: () => createIn("add-page", node),
+    },
+  ];
+  /** To the window that shows `node` already, in whichever of its drives. */
+  const windowEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] => {
+    const links = new Set(
+      atlas?.placesOf(node.id).map((place) => nodeLink(place.drive.domain, place.id)),
+    );
+    const { run } = windows?.find(({ link, run }) => run !== undefined && links.has(link)) ?? {};
+    if (run === undefined) return [];
+    return [
+      {
+        kind: "item",
+        id: "go-window",
+        label: "Go to its window",
+        icon: <AppWindow className="size-3.5" />,
+        onSelect: run,
+      },
+    ];
+  };
+  /** What the person tells whoever works in a place, the root too (D-92). */
+  const rulesEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
+    kind: "item",
+    id: "rules",
+    label: "Rules for agents…",
+    icon: <ScrollText className="size-3.5" />,
+    onSelect: () => writeRules(node),
+  });
+  /** A copy of the place and all below it, for others (D-96): keeper's app window alone has it. */
+  const exportEntry = (node: GraphRiverNodeVm): RiverMenuEntry[] =>
+    shell?.pickFolder === undefined || node.kind !== "Collection"
+      ? []
+      : [
+          {
+            kind: "item",
+            id: "export",
+            label: "Export as a bundle…",
+            icon: <Package className="size-3.5" />,
+            onSelect: () => change("export", node),
+          },
+        ];
+  const changeEntries = (id: string, node: GraphRiverNodeVm): RiverMenuEntry[] =>
+    frame?.path[0]?.id === node.id
+      ? []
+      : [
+          ...(shell?.leftOut && node.kind === "Collection"
+            ? [
+                {
+                  kind: "item" as const,
+                  id: `leave-out-${id}`,
+                  label: "Leave out of the search…",
+                  icon: <Search className="size-3.5" />,
+                  onSelect: () => change("leave-out", node),
+                },
+              ]
+            : []),
+          {
+            kind: "item",
+            id: `rename-${id}`,
+            label: "Rename…",
+            icon: <Pencil className="size-3.5" />,
+            onSelect: () => change("rename", node),
+          },
+          {
+            kind: "item",
+            id: `delete-${id}`,
+            label: "Delete…",
+            icon: <Trash2 className="size-3.5" />,
+            onSelect: () => change("delete", node),
+          },
+        ];
+
+  const pathOfRow = (stoneId: string) => (frame === null ? undefined : pathTo(frame, stoneId));
+  const stone = (stone: GraphRiverStoneVm, place: StonePlace): RiverMenuEntry[] => {
+    const isCurrent = frame !== null && stone.node.id === frame.focus;
+    const entries: RiverMenuEntry[] = [
+      {
+        kind: "item",
+        id: "open-or-inspect",
+        label: isCurrent ? `Inspect ${stone.node.title}` : `Open ${stone.node.title}`,
+        icon: isCurrent ? <Info className="size-3.5" /> : <FolderOpen className="size-3.5" />,
+        onSelect: () => {
+          if (!isCurrent) activate(stone.node.id, place);
+          else {
+            inspectStone();
+          }
+        },
+      },
+    ];
+    if (windowsOpen) {
+      entries.push({
+        kind: "item",
+        id: "new-window",
+        label: "Open in new window",
+        icon: <AppWindow className="size-3.5" />,
+        shortcut: "Ctrl ↵",
+        onSelect: () => newWindow(stone.node.id),
+      });
+    }
+    entries.push(
+      ...windowEntry(stone.node),
+      {
+        kind: "item",
+        id: "filter-here",
+        label: `Filter inside ${stone.node.title}`,
+        icon: <Search className="size-3.5" />,
+        onSelect: () => {
+          filterStone(stone.node.id, place, isCurrent);
+        },
+      },
+      ...pinEntry(atlas?.isRoot(stone.node.id) === true ? null : pinOf(stone.node)),
+      { kind: "separator", id: "sep-manage" },
+      ...createEntries("", stone.node),
+      rulesEntry(stone.node),
+      ...exportEntry(stone.node),
+      ...changeEntries("stone", stone.node),
+      ...copyEntries(stone.node),
+      topicEntry(stone.node),
+    );
+    return entries;
+  };
+  const row = (node: GraphRiverNodeVm, stoneId: string, hit?: FinderHit): RiverMenuEntry[] => {
+    const isCollection = node.kind === "Collection";
+    const entries: RiverMenuEntry[] = [];
+    if (!isCollection && canOpen(node)) {
+      const leafPath = hit?.path ?? (frame !== null ? pathTo(frame, stoneId) : undefined);
+      entries.push(
+        ...fileOpenMenuItems({
+          idPrefix: "open-file-",
+          canOpenWindow: fileWindowsOpen && node.source === undefined,
+          openInWindowDefault,
+          insideIcon: <BookOpen className="size-3.5" />,
+          windowIcon: <AppWindow className="size-3.5" />,
+          onOpenInside: () => openViewer(node, leafPath, "inside"),
+          onOpenWindow: () => openViewer(node, leafPath, "window"),
+        }),
+      );
+    } else if (isCollection) {
+      entries.push({
+        kind: "item",
+        id: "go-collection",
+        label: `Open ${node.title}`,
+        icon: <FolderOpen className="size-3.5" />,
+        onSelect: () => {
+          if (hit) pick(hit);
+          else activate(node.id, "right");
+        },
+      });
+    }
+    entries.push(
+      ...windowEntry(node),
+      {
+        kind: "item",
+        id: "inspect-row",
+        label: "Inspect",
+        icon: <Info className="size-3.5" />,
+        onSelect: () => {
+          selectFile(node.id, stoneId, node, hit?.path);
+          setInspector(true);
+        },
+      },
+      {
+        kind: "item",
+        id: "incoming-links",
+        label: river.asked.selected === node.id ? "Hide incoming links" : "Show incoming links",
+        icon: <Link2 className="size-3.5" />,
+        onSelect: () => {
+          selectFile(node.id, stoneId, node, hit?.path);
+          river.showIncoming(river.asked.selected === node.id ? null : node.id);
+        },
+      },
+      ...pinEntry(pinOf(node)),
+      { kind: "separator", id: "sep-manage" },
+      ...(isCollection ? [...createEntries("row-", node), rulesEntry(node)] : []),
+      ...changeEntries("row", node),
+      ...copyEntries(node),
+      laterEntry(node, hit?.path ?? pathOfRow(stoneId)),
+    );
+    return entries;
+  };
+  const crumb = (node: GraphRiverNodeVm, crumbDepth: number): RiverMenuEntry[] => {
+    const entries: RiverMenuEntry[] = [
+      {
+        kind: "item",
+        id: "jump-crumb",
+        label: `Go to ${node.title}`,
+        icon: <FolderOpen className="size-3.5" />,
+        onSelect: () => jump(node, crumbDepth),
+      },
+    ];
+    if (windowsOpen) {
+      entries.push({
+        kind: "item",
+        id: "crumb-window",
+        label: "Open in new window",
+        icon: <AppWindow className="size-3.5" />,
+        onSelect: () => void openNodeWindow(node, shell?.openWindow ?? null),
+      });
+    }
+    entries.push(...copyEntries(node).filter((entry) => entry.id !== "copy-title"));
+    return entries;
+  };
+  const found = (hit: SearchHit): RiverMenuEntry[] => {
+    const { placed, file } = hit;
+    const folder = placed?.node.kind === "Collection" ? placed.node : null;
+    /** What "this folder" is: the folder itself, or the one that holds the file. */
+    const under = folder ?? placed?.collection ?? null;
+    const link = placed?.node.link ?? file?.link ?? "";
+    const openEntries: RiverMenuEntry[] =
+      folder !== null
+        ? [
+            {
+              kind: "item",
+              id: "found-open",
+              label: "Open",
+              icon: <FolderOpen className="size-3.5" />,
+              shortcut: "↵",
+              onSelect: () => openFound(hit),
+            },
+            ...(windowsOpen
+              ? [
+                  {
+                    kind: "item" as const,
+                    id: "found-window",
+                    label: "Open in a window",
+                    icon: <AppWindow className="size-3.5" />,
+                    shortcut: "Ctrl ↵",
+                    onSelect: () => void openNodeWindow(folder, shell?.openWindow ?? null),
+                  },
+                ]
+              : []),
+          ]
+        : canOpenFound(hit)
+          ? placed !== null && placed.node.source === undefined
+            ? fileOpenMenuItems({
+                idPrefix: "found-",
+                canOpenWindow: fileWindowsOpen,
+                openInWindowDefault,
+                insideIcon: <BookOpen className="size-3.5" />,
+                windowIcon: <AppWindow className="size-3.5" />,
+                onOpenInside: () => {
+                  setPickedId(hit.id);
+                  openViewer(placed.node, placed.path, "inside");
+                },
+                onOpenWindow: () => {
+                  setPickedId(hit.id);
+                  openViewer(placed.node, placed.path, "window");
+                },
+              })
+            : [
+                {
+                  kind: "item",
+                  id: "found-open",
+                  label: "Open",
+                  icon: <BookOpen className="size-3.5" />,
+                  shortcut: "↵",
+                  onSelect: () => openFound(hit),
+                },
+              ]
+          : [];
+    const entries: RiverMenuEntry[] = [
+      ...openEntries,
+      ...(placed !== null && placed.collection !== null
+        ? [
+            {
+              kind: "item" as const,
+              id: "found-show",
+              label: "Show on the map",
+              icon: <MapPin className="size-3.5" />,
+              onSelect: () => showOnMap(placed, hit.drive),
+            },
+          ]
+        : []),
+      {
+        kind: "item",
+        id: "found-inspect",
+        label: "Inspect",
+        icon: <Info className="size-3.5" />,
+        shortcut: "I",
+        onSelect: () => inspectFound(hit),
+      },
+      ...(under !== null && atlas?.isRoot(under.id) !== true
+        ? [
+            {
+              kind: "item" as const,
+              id: "found-under",
+              label: "Only under this folder",
+              icon: <Search className="size-3.5" />,
+              onSelect: () => askAgain({ under: { id: under.id, title: under.title } }),
+            },
+          ]
+        : []),
+      { kind: "separator", id: "sep-copy" },
+      {
+        kind: "item",
+        id: "found-copy-link",
+        label: "Copy link",
+        icon: <Copy className="size-3.5" />,
+        onSelect: () => copyText(link),
+      },
+      {
+        kind: "item",
+        id: "found-copy-title",
+        label: "Copy title",
+        icon: <Copy className="size-3.5" />,
+        onSelect: () => copyText(hitTitle(hit)),
+      },
+      ...(placed === null || folder !== null || placed.node.source !== undefined
+        ? []
+        : [
+            {
+              kind: "later" as const,
+              id: "variants",
+              load: () => variantsOf(placed.node, placed.path),
+            },
+          ]),
+    ];
+    return entries;
+  };
+  const options = (file: GraphRiverNodeVm | null): RiverMenuEntry[] => {
+    const drives = atlas?.several ? atlas.drives : [];
+    const kept = atlas === null || frame === null ? [] : onMap(atlas.placesOf(frame.focus));
+    const entries: RiverMenuEntry[] = [
+      ...(file !== null && file.kind !== "Collection" && canOpen(file)
+        ? [
+            ...fileOpenMenuItems({
+              idPrefix: "map-",
+              title: file.title,
+              canOpenWindow: fileWindowsOpen && file.source === undefined,
+              openInWindowDefault,
+              insideIcon: <BookOpen className="size-3.5" />,
+              windowIcon: <AppWindow className="size-3.5" />,
+              onOpenInside: () => openViewer(undefined, undefined, "inside"),
+              onOpenWindow: () => openViewer(undefined, undefined, "window"),
+            }),
+            { kind: "separator" as const, id: "sep-map-open" },
+          ]
+        : []),
+      ...(current !== null
+        ? [
+            ...createEntries("map-", current.node),
+            { kind: "separator" as const, id: "sep-map-create" },
+          ]
+        : []),
+      {
+        kind: "item",
+        id: "map-search",
+        label: `Search ${within}`,
+        icon: <Search className="size-3.5" />,
+        shortcut: searchChord,
+        onSelect: openSearch,
+      },
+      ...(talk === null
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-talk",
+              label: talk.label,
+              icon: <MessageCircle className="size-3.5" />,
+              shortcut: talk.shortcut,
+              onSelect: talk.turn,
+            },
+          ]),
+      ...(current !== null
+        ? [
+            {
+              kind: "item" as const,
+              id: "map-filter",
+              label: `Filter in ${current.node.title}`,
+              icon: <ListFilter className="size-3.5" />,
+              onSelect: startFilter,
+            },
+          ]
+        : []),
+      ...drives.map((drive): RiverMenuEntry => {
+        const off = shown.hidden.includes(driveKey(drive));
+        const missing = atlas?.missing.includes(drive) ?? false;
+        return {
+          kind: "item",
+          id: `map-drive-${driveKey(drive)}`,
+          label: drive.domain,
+          icon: <DriveMark drive={drive} />,
+          checked: !off && !missing,
+          // The last drive of the current stone stays on the map.
+          disabled: missing || (!off && kept.length === 1 && kept[0].drive === drive),
+          onSelect: () => river.toggleDrive(drive),
+        };
+      }),
+      ...(places.doc === null
+        ? []
+        : [
+            { kind: "separator" as const, id: "sep-map-places" },
+            // Every place there is, flag or none: this is the way to one that has never had a flag.
+            ...[...places.byId.values()].map(
+              (place): RiverMenuEntry => ({
+                kind: "item",
+                id: `map-place-${place.id}`,
+                label: place.title,
+                icon: <PlaceGlyph icon={place.icon} className="size-3.5" />,
+                onSelect: () => void goPlace(place.id),
+              }),
+            ),
+          ]),
+      { kind: "separator", id: "sep-map-look" },
+      {
+        kind: "item",
+        id: "map-light",
+        label: `Light: ${LIGHT_LABEL[ambience.light]}`,
+        icon: <Sun className="size-3.5" />,
+        shortcut: "L",
+        onSelect: ambience.cycleLight,
+      },
+      {
+        kind: "item",
+        id: "map-motion",
+        label: "Motion",
+        icon: <Sparkles className="size-3.5" />,
+        shortcut: "M",
+        checked: ambience.motion,
+        onSelect: ambience.toggleMotion,
+      },
+      {
+        kind: "item",
+        id: "map-inspector",
+        label: "Inspector",
+        icon: <Info className="size-3.5" />,
+        shortcut: "I",
+        checked: inspectorOpen,
+        disabled: frame === null,
+        onSelect: () => setInspector(!inspectorOpen),
+      },
+    ];
+    if (windowsOpen && frame !== null) {
+      entries.push(
+        { kind: "separator", id: "sep-window" },
+        {
+          kind: "item",
+          id: "map-new-window",
+          label: "Open current stone in new window",
+          icon: <AppWindow className="size-3.5" />,
+          shortcut: "Ctrl ↵",
+          onSelect: () => newWindow(),
+        },
+      );
+    }
+    return entries;
+  };
+
+  return { stone, row, crumb, found, options };
+}
+
+export interface MapMenuState extends Omit<RiverMenuState, "entries"> {
+  entries: RiverMenuEntry[] | ((build: typeof menuFor) => RiverMenuEntry[]);
+}
+
+export function MapMenu({ menu, onClose }: { menu: MapMenuState | null; onClose(): void }) {
+  const ready = useMemo(() => {
+    if (!menu) return null;
+    const { entries } = menu;
+    return { ...menu, entries: typeof entries === "function" ? entries(menuFor) : entries };
+  }, [menu]);
+  return <RiverContextMenu menu={ready} onClose={onClose} />;
+}

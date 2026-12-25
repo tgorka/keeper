@@ -93,7 +93,7 @@ export const FEATURE_STONE = pressedPart("this feature", () => import("./places/
 
 /** The menu of whatever on the map was pressed for one. */
 export const RIVER_MENU = pressedPart("the menu", () =>
-  import("./river-menu").then((module) => module.RiverContextMenu),
+  import("./map-menu").then((module) => module.MapMenu),
 );
 
 /** The stone a search is answered on, and what can be done there: the first question loads it. */
