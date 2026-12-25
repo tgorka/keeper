@@ -375,7 +375,19 @@ function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set
     const inPlace = now.html.endsWith(strayed)
       ? now.html.slice(0, now.html.length - strayed.length)
       : now.html;
-    const arrived = arrivedWords(typed, htmlTokens(inPlace), strayed);
+    // Moved by two at once a box stands on two lines, and shows the words of both: each may have them by itself.
+    const lines = page.lines
+      .flatMap(({ tokens }) => tokens)
+      .flatMap((token) =>
+        token.t === "element" && token.id === id && token.element.type === "text"
+          ? [token.element.html]
+          : [],
+      );
+    const arrived = Math.max(
+      ...[...new Set([inPlace, ...lines])].map((html) =>
+        arrivedWords(typed, htmlTokens(html), strayed),
+      ),
+    );
     for (const index of at.slice(0, arrived)) found.add(`${index} ${id}`);
   }
   return found;

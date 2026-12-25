@@ -105,6 +105,8 @@ export interface NextPage {
 export interface PageHandle {
   /** Takes back the innermost open thing, as Escape does. `false`: nothing is open, so the page itself may close. */
   back(): boolean;
+  /** Goes to another page once this one knows that everything on it is kept; asks the person where it is not. */
+  leave(go: () => void): Promise<void>;
 }
 
 export interface KeeperbookPageProps {
@@ -697,8 +699,9 @@ function OpenPage(props: KeeperbookPageProps) {
         close();
         return true;
       },
+      leave,
     }),
-    [back, close, onClose],
+    [back, close, leave, onClose],
   );
 
   const button = useCallback(

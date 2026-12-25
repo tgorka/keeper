@@ -273,6 +273,48 @@ describe("two texts nobody can order", () => {
     }
   });
 
+  it("know letters again in the second line of a box that two moved at once", () => {
+    const START = "one <b>two</b> &amp; three";
+    const moved = (to: string) => {
+      const model = createPageModel(page([band("b1", words("t1", START)), band("b2"), band("b3")]));
+      const box = model.doc.elements.get(pid("t1")) as PageElement;
+      model.apply({ kind: "replace", elements: [{ ...box, band: pid(to) }] });
+      return model.text;
+    };
+    const [mine, theirs] = [moved("b2"), moved("b3")];
+    const line = /<div id="t1[^>]*class="t".*<\/div>\n/.exec(theirs)?.[0] ?? "";
+    for (let round = 0; round < 200; round += 1) {
+      const random = randomFrom(round);
+      let next = 0x4e00;
+      /** Each letter is typed once, by one of the two, anywhere in the words. */
+      const typing = (count: number) => {
+        const all = [START];
+        for (let i = 0; i < count; i += 1) {
+          const letters = all[all.length - 1].match(/<[^>]*>|&amp;|./g) ?? [];
+          letters.splice(Math.floor(random() * (letters.length + 1)), 0, String.fromCharCode(next));
+          next += 1;
+          all.push(letters.join(""));
+        }
+        return all;
+      };
+      const [steps, other] = [typing(8), typing(8)];
+      const at = (html: string) => mine.replace(START, html);
+      const acts = steps
+        .slice(1)
+        .map((html, i) => actBetween(parsePage(at(steps[i])), parsePage(at(html)), null));
+      const came = Math.floor(random() * steps.length);
+      const both = at(steps[came]).replace(
+        `<section id="${pid("b3")}">\n`,
+        (open) => `${open}${line.replace(START, other[8])}`,
+      );
+      const said = pageWords(parsePage(replay(both, acts)));
+      for (let code = 0x4e00; code < next; code += 1) {
+        const letter = String.fromCharCode(code);
+        expect(said.split(letter).length, `round ${round}, ${came} came: ${said}`).toBe(2);
+      }
+    }
+  });
+
   it("put a new word beside one that begins alike, never inside it", () => {
     const typed = (from: string, to: string, onto: string) => {
       const [was, is] = [from, to].map((html) => parsePage(page([band("b1", words("t1", html))])));

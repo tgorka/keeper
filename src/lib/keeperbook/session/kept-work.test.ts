@@ -570,6 +570,167 @@ describe("a live page", () => {
   });
 });
 
+describe("what the real server and a tablet showed", () => {
+  const checkpoints = () => drive.count("files.live_checkpoint");
+
+  it("a live text that never gets to the file any more is left, and nobody's work is lost", async () => {
+    const start = page([band("b1", stroke("s1")), band("b2")]);
+    drive.outside("p1", start);
+    const other = device.twin();
+    drive.liveMax = start.length + 2 * stroke("x").length + 10;
+    other.drive.liveMax = drive.liveMax;
+    const [ann, ben] = [await window.open(), await (await other.window()).open()];
+    await pass(0);
+    write(ann, "ann1");
+    await pass(1_000);
+    // Ben's act passes the limit: he goes on alone, with everybody's work in the file before his.
+    write(ben, "ben1");
+    write(ben, "ben2");
+    await pass(2_000);
+    expect(ben.state.live).toBe(false);
+    for (const id of ["ann1", "ben1", "ben2"]) expect(onDrive(), id).toContain(stroke(id));
+    // Ann is still on the live text, which cannot take that in and is never saved again.
+    write(ann, "ann2");
+    await pass(1_000);
+    expect(liveText()).toContain(stroke("ann2"));
+    expect(device.disk.elements).toContain(pid("ann2"));
+    await pass(TIMES.look * 4);
+    expect(ann.state).toMatchObject({ live: false, save: "saved" });
+    for (const id of ["ann1", "ann2", "ben1", "ben2"]) {
+      expect(onDrive(), id).toContain(stroke(id));
+      expect(ann.model.text, id).toContain(stroke(id));
+    }
+    expect(device.disk.work).toBe(0);
+    other.kill();
+  });
+
+  it("offline nothing of an open page is given to the queue, and coming back it goes live", async () => {
+    const session = await window.open();
+    await pass(0);
+    drive.offline = true;
+    drive.follow("p1");
+    write(session, "mine");
+    await pass(TIMES.look * 3);
+    expect([drive.waiting, drive.count("files.put")]).toEqual([0, 0]);
+    expect(session.state.save).toBe("offline");
+    drive.back();
+    await pass(TIMES.look);
+    expect(liveText()).toContain(stroke("mine"));
+    expect(drive.count("files.put")).toBe(0);
+  });
+
+  it("offline since the start: written on alone, live once the domain is bound", async () => {
+    drive.liveStatus = "unavailable";
+    const session = await window.open();
+    await pass(0);
+    write(session, "mine");
+    await pass(TIMES.look * 2);
+    expect(session.state).toMatchObject({ live: false, writable: true, save: "offline" });
+    expect(device.disk.elements).toEqual([pid("mine")]);
+    expect(drive.count("files.put")).toBe(0);
+    drive.liveStatus = null;
+    await pass(TIMES.look + 1_000);
+    expect(session.state).toMatchObject({ live: true, save: "saved" });
+    expect(liveText()).toContain(stroke("mine"));
+  });
+
+  it("hidden, it lets everything go at once; what is not gone yet the journal has", async () => {
+    const session = await window.open();
+    await pass(0);
+    const release = drive.hold("files.live_edit");
+    write(session, "mine");
+    globalThis.window.dispatchEvent(new Event("pagehide"));
+    await pass(0);
+    const edits = drive.calls.filter(({ operation }) => operation === "files.live_edit");
+    expect(edits).toHaveLength(1);
+    expect(edits[0].input).toMatchObject({ flush: true });
+    expect(device.disk.elements).toEqual([pid("mine")]);
+    release();
+  });
+
+  it("closed by the server while nobody writes it rests, and is live again with the next stroke", async () => {
+    const session = await window.open();
+    await pass(0);
+    drive.closeLive("p1");
+    await pass(TIMES.look * 5);
+    expect(drive.count("files.live_join")).toBe(1);
+    expect(session.state).toMatchObject({ writable: true, notice: null, save: "saved" });
+    write(session, "next");
+    await pass(500);
+    expect(session.state.live).toBe(true);
+    expect(liveText()).toContain(stroke("next"));
+  });
+
+  it("resting it is live again when somebody else has written", async () => {
+    const session = await window.open();
+    await pass(0);
+    drive.closeLive("p1");
+    await pass(100);
+    drive.outside("p1", having(first, "theirs"));
+    await pass(TIMES.look + 100);
+    expect(session.model.text).toContain(stroke("theirs"));
+    expect(session.state.live).toBe(true);
+  });
+
+  it("a removal whose arrival nobody heard of is done again after a crash", async () => {
+    const session = await window.open();
+    await pass(0);
+    drive.onAnswer = (operation) => {
+      if (operation === "files.live_edit") {
+        throw { code: "UNAVAILABLE", reason: "unanswered", message: "", retryable: true };
+      }
+    };
+    // The edit itself never got there.
+    drive.onCall = drive.onAnswer;
+    session.model.apply({ kind: "remove", ids: [pid("s1")] });
+    await pass(300);
+    device.kill();
+    drive.onAnswer = null;
+    drive.onCall = null;
+    expect(liveText()).toContain(pid("s1"));
+    const again = await (await device.window()).open();
+    expect(again.model.text).not.toContain(pid("s1"));
+    await pass(2_000);
+    expect(liveText()).not.toContain(pid("s1"));
+  });
+
+  it("puts back whole what a merge of the server tore, and not what somebody erased", async () => {
+    const session = await window.open();
+    await pass(0);
+    write(session, "mine");
+    write(session, "erased");
+    await pass(1_000);
+    const line = stroke("mine");
+    const torn = liveText()
+      .replace(line, () => `${line.slice(0, 40)}${line.slice(70)}`)
+      .replace(`${stroke("erased")}\n`, "");
+    drive.liveEdit("p1", torn);
+    await pass(1_000);
+    expect(session.model.doc.elements.has(pid("mine"))).toBe(true);
+    expect(session.model.doc.elements.has(pid("erased"))).toBe(false);
+    expect(parsePage(liveText()).elements.get(pid("mine"))).toMatchObject({
+      points: [0, 0, 12, 8, 21, 5],
+    });
+    await pass(TIMES.file + TIMES.look);
+    expect(checkpoints()).toBeGreaterThan(0);
+    expect(device.disk.work).toBe(0);
+  });
+
+  it("flush settles once this device has it, though nobody answers", async () => {
+    const session = await window.open();
+    await pass(0);
+    drive.hold("files.live_edit");
+    write(session, "mine");
+    let settled = false;
+    void session.flush().then(() => {
+      settled = true;
+    });
+    await pass(10);
+    expect(settled).toBe(true);
+    expect(device.disk.elements).toEqual([pid("mine")]);
+  });
+});
+
 describe("a picture (16)", () => {
   const PNG = new Blob([new Uint8Array(40).fill(7)], { type: "image/png" });
   const small = {

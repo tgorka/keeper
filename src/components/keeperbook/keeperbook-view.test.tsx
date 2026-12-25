@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
 import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 
 const shell = vi.hoisted(() => ({ drive: null as unknown, phone: false }));
@@ -156,6 +157,36 @@ it("goes on to a new page beside this one, ready to be written on", async () => 
   fireEvent.click(await screen.findByRole("button", { name: "New page" }));
   await waitFor(() => expect(book.getState().page?.title).toBe("Untitled 1"));
   await waitFor(() => expect(paths()).toContain(`${WORK}/Untitled 1.page.html`));
+});
+
+it("asks before it goes on where this device lost what was written while the new page was made", async () => {
+  const { book } = await show();
+  await openOne();
+  const { keeperbookShelf } = await import("./shelf-host");
+  const { journalStore } = await import("@/lib/keeperbook/session/journal-store");
+  const { openPageSession } = await import("@/lib/keeperbook/session");
+  const { coreClient } = await import("@/lib/core");
+  const { strokeElement } = await import("@/lib/keeperbook/session/page-fixture");
+  const mine = await openPageSession({ client: coreClient(), target: TARGET, entryId: "p1" });
+  const disk = journalStore() as MemoryDisk;
+  const shelf = keeperbookShelf();
+  const { createPage } = shelf;
+  shelf.createPage = async (...asked) => {
+    const made = await createPage(...asked);
+    disk.broken = true;
+    mine.model.apply({ kind: "add", elements: [strokeElement("late")] });
+    return made;
+  };
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+    expect(await screen.findByText("Leave this page?")).toBeInTheDocument();
+    expect(book.getState().page?.title).toBe("One");
+  } finally {
+    disk.broken = false;
+    shelf.createPage = createPage;
+  }
+  await mine.close();
 });
 
 it("switches day and night on the shelf, and the page follows", async () => {
