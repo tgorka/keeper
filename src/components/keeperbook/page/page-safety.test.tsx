@@ -31,7 +31,7 @@ describe("what is safe to leave", () => {
     }
   });
 
-  it("offers a new page once when the page is nearly full, and again after it was not", () => {
+  it("offers a new page once when the page is nearly full, and again after it was not", async () => {
     const { session, onNewPage } = open();
     const words = "This page is nearly full for live writing.";
     act(() => session.tell({ notice: "nearly_full" }));
@@ -42,7 +42,9 @@ describe("what is safe to leave", () => {
     act(() => session.tell({ notice: null }));
     act(() => session.tell({ notice: "nearly_full" }));
     press("New page");
-    expect(onNewPage).toHaveBeenCalledWith({ template: "dots", title: "North ridge · 2" });
+    await waitFor(() =>
+      expect(onNewPage).toHaveBeenCalledWith({ template: "dots", title: "North ridge · 2" }),
+    );
   });
 
   it("names who writes on a full page", () => {

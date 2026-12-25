@@ -6,7 +6,9 @@ import { ACTION_WORDS, type Notice, type NoticeAction } from "./save-state";
 
 /** What has to be known before the page can be left. It takes no stroke and stops no pen. */
 export function NoticeStrip({
-  notice,
+  tone,
+  words,
+  actions,
   atTop,
   board,
   railSide,
@@ -15,7 +17,11 @@ export function NoticeStrip({
   onAction,
   ref,
 }: {
-  readonly notice: Notice;
+  /** What there is to say at this moment. */
+  readonly tone: Notice["tone"] | null;
+  readonly words: string;
+  /** Its buttons; those of an older notice for as long as one of them is held down. */
+  readonly actions: readonly NoticeAction[];
   /** The words being written are at the bottom, so the notice goes to the other edge. */
   readonly atTop: boolean;
   readonly board: boolean;
@@ -30,7 +36,7 @@ export function NoticeStrip({
   return (
     <div
       ref={ref}
-      role={notice.tone === "fault" ? "alert" : "status"}
+      role={tone === "fault" ? "alert" : "status"}
       className={cn(
         // Only its buttons take a press: a stroke may begin on its words.
         "pointer-events-none absolute z-20 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-card px-3 py-[3px] text-sm",
@@ -48,17 +54,17 @@ export function NoticeStrip({
       )}
     >
       <Lamp
-        state={notice.tone === "fault" ? "fault" : "idle"}
+        state={tone === "fault" ? "fault" : tone === null ? "live" : "idle"}
         label={null}
-        className={notice.tone === "fault" ? undefined : "text-held"}
+        className={tone === "warning" ? "text-held" : undefined}
       />
-      <p className="min-w-40 grow basis-0 py-2">{notice.words}</p>
+      <p className="min-w-40 grow basis-0 py-2">{words}</p>
       <div
         data-keeperbook-chrome=""
         data-keeperbook-stays=""
         className={cn("flex flex-wrap gap-1", !writing && "pointer-events-auto")}
       >
-        {notice.actions.map((action) => (
+        {actions.map((action) => (
           <Button
             key={action}
             type="button"
