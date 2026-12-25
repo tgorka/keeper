@@ -574,10 +574,12 @@ export function ReadOnlyRootBrowser({
           />
         )}
       </ReadOnlyRootSummary>
-      {listing !== null && (
+      {/* On a phone an open file has the room. */}
+      {listing !== null && (!phone || open === null) && (
         <DriveCard
           card={listing.card}
           busy={busy}
+          folded={phone}
           onReleaseNow={() => void act("files.releaseNow", () => filesReleaseNow(root.domain))}
         />
       )}
