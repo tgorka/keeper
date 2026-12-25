@@ -251,7 +251,7 @@ type ActivatedAccount = (
     members::MemberReader,
     EventHandlerHandle,
     JoinHandle<()>,
-    tokio::sync::broadcast::Sender<OutboxChange>,
+    OutboxSignal,
 );
 
 /// A live, supervised account: its `Client`, `SyncService`, and the abort
@@ -335,12 +335,12 @@ struct AccountHandle {
     /// notifies the outbox broadcast so subscribers re-snapshot. Aborted in
     /// [`AccountManager::shutdown`] and on partial activation teardown.
     outbox_scheduler: JoinHandle<()>,
-    /// Per-account outbox change broadcast (Story 8.3): every mutation of this
-    /// account's `outbox` rows (hold, cancel, scheduler dispatch) signals here so
-    /// each live [`AccountManager::subscribe_outbox`] producer re-reads its room's
-    /// rows and emits a fresh snapshot. Cloned into the scheduler on activation and
-    /// into every outbox producer on subscribe.
-    outbox_tx: tokio::sync::broadcast::Sender<OutboxChange>,
+    /// Per-account outbox change broadcast + scheduler wakeup (Story 8.3): every
+    /// mutation of this account's `outbox` rows (hold, cancel, scheduler dispatch)
+    /// signals here so each live [`AccountManager::subscribe_outbox`] producer
+    /// re-reads its room's rows and emits a fresh snapshot, and enqueues/cancels
+    /// wake the event-driven scheduler immediately.
+    outbox_tx: OutboxSignal,
     /// Live per-room outbox subscriptions, keyed by subscription id → the producer
     /// task. Aborted on `unsubscribe_outbox` and on shutdown; a producer whose sink
     /// closes ends on its own.
@@ -353,6 +353,31 @@ struct AccountHandle {
 /// the broadcast ring is trivially cloneable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboxChange;
+
+#[derive(Clone)]
+struct OutboxSignal {
+    tx: tokio::sync::broadcast::Sender<OutboxChange>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl OutboxSignal {
+    fn new() -> Self {
+        let (tx, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            tx,
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn notify(&self) {
+        self.wake.notify_one();
+        let _ = self.tx.send(OutboxChange);
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<OutboxChange> {
+        self.tx.subscribe()
+    }
+}
 
 /// Current wall-clock time in milliseconds since the Unix epoch (UTC), saturating to
 /// `i64::MAX` on an out-of-range duration and `0` if the clock is before the epoch.
@@ -455,7 +480,7 @@ async fn run_outbox_scheduler(
     client: Client,
     account_id: String,
     platform: Arc<dyn Platform>,
-    outbox_tx: tokio::sync::broadcast::Sender<OutboxChange>,
+    outbox_tx: OutboxSignal,
 ) {
     let data_dir = match platform.data_dir() {
         Ok(dir) => dir,
@@ -464,12 +489,6 @@ async fn run_outbox_scheduler(
             return;
         }
     };
-    let mut ticker =
-        tokio::time::interval(std::time::Duration::from_millis(OUTBOX_SCHEDULER_TICK_MS));
-    // A slow tick must not trigger a catch-up burst of back-to-back ticks; delay the
-    // next tick a full interval instead (this loop is already sequential, so bursts
-    // would only add contention).
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sweep_staged(&data_dir);
     // A row handed to the SDK send queue whose delete has not yet succeeded is
     // remembered as sent ([`in_hand::sent`]): it is already durable in the SDK queue, so
@@ -484,33 +503,65 @@ async fn run_outbox_scheduler(
     let mut backoff: std::collections::HashMap<String, (u32, i64)> =
         std::collections::HashMap::new();
     loop {
-        ticker.tick().await;
+        // Arm the notification future before reading `keeper.db` so an enqueue
+        // landing between the query and parking at the bottom of the loop is
+        // never missed. Runs one initial check on startup so persisted outbox
+        // items still dispatch on boot, then sleeps until the earliest due/retry
+        // timestamp or parks indefinitely while the outbox is empty.
+        let notified = outbox_tx.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let rows = match registry::list_outbox_rows_for_account(&data_dir, &account_id) {
             Ok(rows) => rows,
             Err(e) => {
-                tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read rows; retrying next tick");
+                tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read rows; retrying");
+                tokio::select! {
+                    () = &mut notified => {}
+                    () = tokio::time::sleep(std::time::Duration::from_millis(OUTBOX_SCHEDULER_TICK_MS)) => {}
+                }
                 continue;
             }
         };
         let now = now_ms();
-        // Oldest-first (the query orders by held_at_ts asc): dispatch every elapsed row.
         let mut changed = false;
-        for row in rows
-            .into_iter()
-            .filter(|r| outbox_row_due(r.dispatch_at_ts, now))
-        {
-            // Already dispatched to the SDK queue on a prior tick; only its delete is
-            // pending. Retry the delete — never re-dispatch.
-            if backoff.get(&row.id).is_some_and(|(_, next)| now < *next) {
+        let mut next_due_ms: Option<i64> = None;
+        let mut consider_wake = |at_ms: i64| {
+            next_due_ms = Some(next_due_ms.map_or(at_ms, |cur| cur.min(at_ms)));
+        };
+        let retry_soon =
+            || now_ms().saturating_add(i64::try_from(OUTBOX_SCHEDULER_TICK_MS).unwrap_or(250));
+
+        // Oldest-first (the query orders by held_at_ts asc): dispatch every elapsed row,
+        // and track the earliest wakeup needed for still-future or backed-off rows.
+        for row in rows {
+            if !outbox_row_due(row.dispatch_at_ts, now) {
+                consider_wake(row.dispatch_at_ts);
                 continue;
             }
+            // Of an original that is gone nobody is asked again, on this run or the next:
+            // the answer stays the same, and the row waits for the person's Undo.
+            if row.stuck == Some(HeldStuck::AnsweredGone) {
+                continue;
+            }
+            if let Some((_, next)) = backoff.get(&row.id) {
+                if now < *next {
+                    consider_wake(*next);
+                    continue;
+                }
+            }
+            // Already dispatched to the SDK queue on a prior pass; only its delete is
+            // pending. Retry the delete — never re-dispatch.
             if in_hand::was_sent(&row.id) {
                 if registry::delete_outbox(&data_dir, &row.id).is_ok() {
+                    backoff.remove(&row.id);
                     in_hand::gone(&row.id);
                     if let Some(file) = &row.attachment {
                         unstage(&file.path);
                     }
                     changed = true;
+                } else {
+                    consider_wake(retry_soon());
                 }
                 continue;
             }
@@ -519,17 +570,13 @@ async fn run_outbox_scheduler(
                 // wedge the scheduler forever.
                 tracing::warn!(account_id = %account_id, "outbox scheduler: dropping row with unparsable room id");
                 let _ = registry::delete_outbox(&data_dir, &row.id);
+                backoff.remove(&row.id);
                 changed = true;
                 continue;
             };
             // A row of a thread, or a reply to a message of one, goes to that thread,
             // never to the room in its place (D-53). While keeper cannot tell, the row
             // stays held, to be undone.
-            // Of an original that is gone nobody is asked again, on this run or the next:
-            // the answer stays the same, and the row waits for the person's Undo.
-            if row.stuck == Some(HeldStuck::AnsweredGone) {
-                continue;
-            }
             let place = goes_to(&client, &parsed_room, &row).await;
             let stuck = match &place {
                 // Said by the dispatch itself, below, and still so until it goes.
@@ -539,10 +586,14 @@ async fn run_outbox_scheduler(
                 Err(CoreError::Send(SendError::TargetNotFound)) => Some(HeldStuck::AnsweredGone),
                 Err(_) => Some(HeldStuck::AnsweredUnread),
             };
-            if stuck != row.stuck {
+            let mut stuck_saved = stuck == row.stuck;
+            if !stuck_saved {
                 // Said where the person sees the message waiting, not in the log alone.
                 match registry::set_outbox_stuck(&data_dir, &row.id, stuck) {
-                    Ok(()) => changed = true,
+                    Ok(()) => {
+                        changed = true;
+                        stuck_saved = true;
+                    }
                     Err(e) => {
                         tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not keep why a message is held");
                     }
@@ -550,10 +601,17 @@ async fn run_outbox_scheduler(
             }
             let thread = match place {
                 Ok(thread) => thread,
+                Err(CoreError::Send(SendError::TargetNotFound)) if stuck_saved => {
+                    backoff.remove(&row.id);
+                    tracing::warn!(account_id = %account_id, "outbox scheduler: target of held message is gone; it is kept");
+                    continue;
+                }
                 Err(e) => {
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
                     let wait_ms = outbox_retry_delay_ms(failures);
-                    backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    let retry_at = now_ms().saturating_add(wait_ms);
+                    backoff.insert(row.id.clone(), (failures, retry_at));
+                    consider_wake(retry_at);
                     tracing::warn!(account_id = %account_id, error = %e, failures, "outbox scheduler: where a held message goes is not known; it is kept");
                     continue;
                 }
@@ -563,7 +621,8 @@ async fn run_outbox_scheduler(
                 Ok(timeline) => timeline,
                 Err(e) => {
                     // The room isn't resolvable yet (still syncing / offline): leave the
-                    // row for a later tick. Never lost.
+                    // row for a later pass. Never lost.
+                    consider_wake(retry_soon());
                     tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: no timeline yet; will retry");
                     continue;
                 }
@@ -573,23 +632,28 @@ async fn run_outbox_scheduler(
             let _in_hand = in_hand::take(&row.id).await;
             match registry::held_row(&data_dir, &row.id) {
                 Ok(Some(_)) => {}
-                Ok(None) => continue,
+                Ok(None) => {
+                    backoff.remove(&row.id);
+                    continue;
+                }
                 Err(e) => {
-                    tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read a row again; retrying next tick");
+                    consider_wake(retry_soon());
+                    tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: could not read a row again; retrying");
                     continue;
                 }
             }
             // Dispatch-then-delete: hand to the SDK send queue (which persists it),
             // then remove the row. A dispatch error is best-effort — leave the row to
-            // retry next tick rather than deleting an undispatched message.
+            // retry later rather than deleting an undispatched message.
             let sent = dispatch_held(&timeline, &row, thread.as_ref()).await;
             match sent {
                 Ok(()) => {
                     backoff.remove(&row.id);
                     if let Err(e) = registry::delete_outbox(&data_dir, &row.id) {
-                        // Handed off but not yet deleted: remember it so the next tick
+                        // Handed off but not yet deleted: remember it so the next pass
                         // retries the delete instead of re-dispatching a duplicate.
                         in_hand::sent(&row.id);
+                        consider_wake(retry_soon());
                         tracing::warn!(account_id = %account_id, error = %e, "outbox scheduler: dispatched but could not delete row; will retry delete");
                     } else if let Some(file) = &row.attachment {
                         // Only once the row is gone: a row that outlives a crash
@@ -602,7 +666,9 @@ async fn run_outbox_scheduler(
                 Err(e) => {
                     let failures = backoff.get(&row.id).map_or(1, |(n, _)| n.saturating_add(1));
                     let wait_ms = outbox_retry_delay_ms(failures);
-                    backoff.insert(row.id.clone(), (failures, now.saturating_add(wait_ms)));
+                    let retry_at = now_ms().saturating_add(wait_ms);
+                    backoff.insert(row.id.clone(), (failures, retry_at));
+                    consider_wake(retry_at);
                     let why = match &e {
                         CoreError::Send(SendError::NotEncrypted) => Some(HeldStuck::NotEncrypted),
                         CoreError::Send(SendError::NotSure) => Some(HeldStuck::NotSure),
@@ -627,7 +693,21 @@ async fn run_outbox_scheduler(
         if changed {
             // Notify subscribers to re-snapshot (held bubble/pill removed; SDK echo
             // takes over). No live subscriber → swallowed no-op.
-            let _ = outbox_tx.send(OutboxChange);
+            let _ = outbox_tx.tx.send(OutboxChange);
+        }
+        match next_due_ms {
+            Some(due_ms) => {
+                let wait_ms = u64::try_from(due_ms.saturating_sub(now_ms()).max(0)).unwrap_or(0);
+                if wait_ms > 0 {
+                    tokio::select! {
+                        () = &mut notified => {}
+                        () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+                    }
+                }
+            }
+            None => {
+                notified.await;
+            }
         }
     }
 }
@@ -1072,7 +1152,19 @@ pub struct AccountManager {
     restored_replies: restored_replies::RestoredReplies,
     /// What was taken back in threads and the page has, by its row (D-53).
     taken_back: threads::TakenBack,
+    /// Per-account activation locks so distinct accounts activate concurrently
+    /// during cold start without holding the map-wide `accounts` mutex across
+    /// [`activate`], while same-account activations and teardown remain serialized.
+    activation_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Short-lived, consume-once boot scan cache bridging `restore_accounts`
+    /// and the initial `subscribe_inbox`; cleared immediately on teardown.
+    boot_restorable: std::sync::Mutex<Option<(std::time::Instant, Vec<auth::RestorableAccount>)>>,
 }
+
+/// How long a boot [`auth::RestorableAccount`] snapshot recorded by
+/// [`AccountManager::restore_accounts`] remains reusable by the initial
+/// [`AccountManager::subscribe_inbox`] call.
+const BOOT_RESTORABLE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The room list's sliding sync connection, at most 16 characters. What a server
 /// sent over a connection it does not send again, and the SDK goes on from where
@@ -1112,13 +1204,7 @@ impl AccountManager {
             );
         }
         keeper_core::platform::exclude_from_backup_best_effort(platform, data_dir);
-        let archive = match ArchiveWriter::spawn(data_dir) {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                tracing::error!(error = %e, "could not open archive.db; archiving disabled");
-                None
-            }
-        };
+        let archive = Some(ArchiveWriter::spawn_background(data_dir));
         // A modest buffer: draft edits are low-frequency (debounced in the UI) and
         // the relay skips to the newest on lag, so a small ring never loses the
         // convergent final state.
@@ -1173,7 +1259,142 @@ impl AccountManager {
             inbox_owners: InboxOwners::default(),
             restored_replies: restored_replies::RestoredReplies::default(),
             taken_back: threads::TakenBack::default(),
+            activation_locks: std::sync::Mutex::new(HashMap::new()),
+            boot_restorable: std::sync::Mutex::new(None),
         }
+    }
+
+    fn activation_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .activation_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(account_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn clear_boot_restorable(&self) {
+        let mut slot = self
+            .boot_restorable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+    }
+
+    fn take_boot_restorable(&self) -> Option<Vec<auth::RestorableAccount>> {
+        let mut slot = self
+            .boot_restorable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.take().and_then(|(scanned_at, accounts)| {
+            (!accounts.is_empty() && scanned_at.elapsed() <= BOOT_RESTORABLE_TTL)
+                .then_some(accounts)
+        })
+    }
+
+    /// Scan restorable accounts for boot session restore and cache a short-lived,
+    /// consume-once [`auth::RestorableAccount`] vector for the initial
+    /// [`Self::subscribe_inbox`] call. Empty scans are never cached so a later
+    /// service sign-in or account addition always scans fresh.
+    pub fn restore_accounts(
+        &self,
+        platform: &dyn Platform,
+    ) -> Result<Vec<keeper_core::vm::AccountVm>, CoreError> {
+        let scanned = auth::scan_restorable_accounts(platform)?;
+        let vms: Vec<keeper_core::vm::AccountVm> =
+            scanned.iter().map(|account| account.vm.clone()).collect();
+        if !scanned.is_empty() {
+            let mut slot = self
+                .boot_restorable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some((std::time::Instant::now(), scanned));
+        }
+        Ok(vms)
+    }
+
+    /// Activate `account_id` if not already live — holding only that account's
+    /// activation mutex across [`activate`] so distinct accounts restore in
+    /// parallel — and project fields out of the live [`AccountHandle`].
+    async fn activate_with_handle<T>(
+        &self,
+        platform: &Arc<dyn Platform>,
+        account_id: &str,
+        session: Option<auth::SessionBlob>,
+        explicit_life: Option<&Lifetime>,
+        reason: &str,
+        pick: impl FnOnce(&AccountHandle, bool) -> T,
+    ) -> Result<T, CoreError> {
+        let account_gate = self.activation_lock(account_id);
+        let _account_guard = account_gate.lock().await;
+        let life = {
+            let accounts = self.accounts.lock().await;
+            if let Some(life) = explicit_life {
+                self.lifetimes
+                    .open(life)
+                    .map_err(|_| account_closing(account_id))?;
+            }
+            if let Some(handle) = accounts.get(account_id) {
+                return Ok(pick(handle, false));
+            }
+            match explicit_life {
+                Some(life) => life.clone(),
+                None => self.account_life(account_id)?,
+            }
+        };
+        let (
+            client,
+            sync,
+            reconnect_supervisor,
+            session_persister,
+            archive_handler,
+            redaction_handler,
+            draft_handler,
+            bridge_teller,
+            member_reader,
+            notify_handler,
+            outbox_scheduler,
+            outbox_tx,
+        ) = activate(
+            platform,
+            account_id,
+            session,
+            self.archive.clone(),
+            self.draft_mirror_tx.clone(),
+            self.notify.clone(),
+            life,
+        )
+        .await?;
+        let mut accounts = self.accounts.lock().await;
+        accounts.insert(
+            account_id.to_owned(),
+            AccountHandle {
+                client,
+                sync,
+                subscriptions: Arc::new(Mutex::new(HashMap::new())),
+                timelines: Arc::new(Mutex::new(HashMap::new())),
+                reconnect_supervisor,
+                session_persister,
+                archive_handler,
+                redaction_handler,
+                draft_handler,
+                bridge_teller,
+                member_reader,
+                notify_handler,
+                verification_flow_tx: Arc::new(verification::FlowSlot::default()),
+                login_sessions: Arc::new(Mutex::new(HashMap::new())),
+                outbox_scheduler,
+                outbox_tx,
+                outbox_subs: Arc::new(Mutex::new(HashMap::new())),
+            },
+        );
+        tracing::info!(account_id = %account_id, "account activated {reason}");
+        let handle = accounts.get(account_id).ok_or_else(|| {
+            CoreError::Internal("account handle vanished after activation".to_owned())
+        })?;
+        Ok(pick(handle, true))
     }
 
     /// Answer one command-palette query against the in-memory index (Story 9.1).
@@ -1282,67 +1503,23 @@ impl AccountManager {
         // a second Client/SyncService for the same account. `did_activate`
         // records whether *this* call brought the account live, so a failure
         // before any subscription attaches can tear it back down.
-        let (client, sync, subs_arc, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for room list");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.client.clone(),
-                handle.sync.clone(),
-                handle.subscriptions.clone(),
-                did_activate,
+        let (client, sync, subs_arc, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for room list",
+                |handle, did_activate| {
+                    (
+                        handle.client.clone(),
+                        handle.sync.clone(),
+                        handle.subscriptions.clone(),
+                        did_activate,
+                    )
+                },
             )
-        };
+            .await?;
 
         let room_list = match sync.room_list_service().all_rooms().await {
             Ok(room_list) => room_list,
@@ -1462,7 +1639,10 @@ impl AccountManager {
         // nowhere by this subscription — no writer, no producer — however
         // late its work resumes.
         let seen = self.lifetimes.seen();
-        let accounts = auth::scan_restorable_accounts(platform.as_ref())?;
+        let accounts = match self.take_boot_restorable() {
+            Some(cached) => cached,
+            None => auth::scan_restorable_accounts(platform.as_ref())?,
+        };
         let lives: HashMap<String, Lifetime> = accounts
             .iter()
             .map(|a| (a.vm.account_id.clone(), seen.of(&a.vm.account_id)))
@@ -1518,12 +1698,14 @@ impl AccountManager {
                 .register_account(&restorable.vm.account_id, restorable.vm.hue_index)
                 .await;
         }
-        for restorable in accounts {
+        let seen_ref = &seen;
+        let merger_ref = &merger;
+        let start_accounts = accounts.into_iter().map(|restorable| async move {
             // A newer subscription took over: this one builds nothing more.
             if !self.inbox_owners.is_current(generation) {
-                break;
+                return;
             }
-            // Split the pair the scan returned: the rest of this loop works on the
+            // Split the pair the scan returned: the rest of this branch works on the
             // non-secret VM, and the session blob the scan already read goes
             // straight into activation. Re-reading `session/<id>` there would cost
             // a second macOS authorization dialog for a secret already in hand.
@@ -1532,11 +1714,14 @@ impl AccountManager {
                 session,
             } = restorable;
             let account_id = account.account_id.clone();
-            let life = seen.of(&account_id);
+            let life = seen_ref.of(&account_id);
             life.pause(lifetime::Pause::Acquiring).await;
-            // Activate + acquire the room list. A single account's activation
-            // failure is not fatal to the whole inbox: skip it so the other
-            // accounts keep syncing.
+            if !self.inbox_owners.is_current(generation) {
+                return;
+            }
+            // Activate + acquire the room list concurrently across accounts. A
+            // single account's activation failure is not fatal to the whole inbox:
+            // skip it so the other accounts keep syncing.
             let room_list = match self
                 .acquire_room_list(platform, &account_id, Some(session), &life)
                 .await
@@ -1552,8 +1737,8 @@ impl AccountManager {
                         error = %e,
                         "inbox: the account began closing while the inbox started; nothing of it is registered"
                     );
-                    merger.remove_account(&account_id).await;
-                    continue;
+                    merger_ref.remove_account(&account_id).await;
+                    return;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -1561,7 +1746,7 @@ impl AccountManager {
                         error = %e,
                         "inbox: account could not start; skipping (others keep syncing)"
                     );
-                    continue;
+                    return;
                 }
             };
             // The account is now live (acquire_room_list activated it): fetch its
@@ -1578,7 +1763,7 @@ impl AccountManager {
             // account's teardown or a newer subscription finds and stops it
             // from the moment it exists, however long this one still builds.
             let owner = self.inbox_owners.owner(generation, &life);
-            let merger_for_task = merger.clone();
+            let merger_for_task = merger_ref.clone();
             // Thread the in-memory `NotifyConfig` into the producer so each row's
             // `MuteState` consults the same live muted-Network set the notify handler
             // reads (Story 10.2) — no per-row SQLite open on the inbox hot path.
@@ -1601,13 +1786,13 @@ impl AccountManager {
                 // Its lifetime ended or a newer subscription began since it
                 // was looked at: nothing of it runs (the end of this
                 // subscription says which).
-                continue;
+                return;
             }
             if let Some(client) = client {
                 // Reuse the one client handle for both producers: clone once for the
                 // palette producer before moving the original into the Spaces closure.
                 let client_for_palette = client.clone();
-                let merger_for_spaces = merger.clone();
+                let merger_for_spaces = merger_ref.clone();
                 let spaces_account_id = account.account_id.clone();
                 let spaces_owner = owner.clone();
                 let spaces = async move {
@@ -1647,7 +1832,8 @@ impl AccountManager {
                 );
                 self.inbox_owners.spawn(&owner, palette_task).await;
             }
-        }
+        });
+        futures_util::future::join_all(start_accounts).await;
 
         self.lifetimes.pause(lifetime::Pause::Publishing).await;
         if !self.inbox_owners.is_current(generation) {
@@ -1726,65 +1912,16 @@ impl AccountManager {
         session: Option<auth::SessionBlob>,
         life: &Lifetime,
     ) -> Result<RoomList, CoreError> {
-        let (sync, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            self.lifetimes
-                .open(life)
-                .map_err(|_| account_closing(account_id))?;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    session,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    life.clone(),
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for inbox");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (handle.sync.clone(), did_activate)
-        };
+        let (sync, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                session,
+                Some(life),
+                "for inbox",
+                |handle, did_activate| (handle.sync.clone(), did_activate),
+            )
+            .await?;
 
         match sync.room_list_service().all_rooms().await {
             Ok(room_list) => Ok(room_list),
@@ -1844,68 +1981,24 @@ impl AccountManager {
         // if needed — never a second Client/SyncService. `did_activate` records
         // whether *this* call brought the account live, so a build failure before
         // any subscription attaches can tear it back down (AD-21).
-        let (client, sync, subs_arc, timelines_arc, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for timeline");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.client.clone(),
-                handle.sync.clone(),
-                handle.subscriptions.clone(),
-                handle.timelines.clone(),
-                did_activate,
+        let (client, sync, subs_arc, timelines_arc, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for timeline",
+                |handle, did_activate| {
+                    (
+                        handle.client.clone(),
+                        handle.sync.clone(),
+                        handle.subscriptions.clone(),
+                        handle.timelines.clone(),
+                        did_activate,
+                    )
+                },
             )
-        };
+            .await?;
 
         // Build the timeline *synchronously* so a missing room / build failure
         // surfaces to the caller as `TimelineUnavailable` — an honest inline
@@ -2023,67 +2116,23 @@ impl AccountManager {
         // a second Client/SyncService for the same account. `did_activate`
         // records whether *this* call brought the account live, so a failure
         // before any subscription attaches can tear it back down (AD-21).
-        let (client, sync, subs_arc, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for connection status");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.client.clone(),
-                handle.sync.clone(),
-                handle.subscriptions.clone(),
-                did_activate,
+        let (client, sync, subs_arc, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for connection status",
+                |handle, did_activate| {
+                    (
+                        handle.client.clone(),
+                        handle.sync.clone(),
+                        handle.subscriptions.clone(),
+                        did_activate,
+                    )
+                },
             )
-        };
+            .await?;
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let account_id_owned = account_id.to_owned();
@@ -2153,66 +2202,22 @@ impl AccountManager {
         // a second Client/SyncService for the same account. `did_activate`
         // records whether *this* call brought the account live, so a failure
         // before any subscription attaches can tear it back down (AD-21).
-        let (client, subs_arc, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for encryption status");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.client.clone(),
-                handle.subscriptions.clone(),
-                did_activate,
+        let (client, subs_arc, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for encryption status",
+                |handle, did_activate| {
+                    (
+                        handle.client.clone(),
+                        handle.subscriptions.clone(),
+                        did_activate,
+                    )
+                },
             )
-        };
+            .await?;
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let account_id_owned = account_id.to_owned();
@@ -2282,66 +2287,22 @@ impl AccountManager {
         // a second Client/SyncService for the same account. `did_activate` records
         // whether *this* call brought the account live, so a failure before any
         // subscription attaches can tear it back down (AD-21).
-        let (client, subs_arc, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for backup status");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.client.clone(),
-                handle.subscriptions.clone(),
-                did_activate,
+        let (client, subs_arc, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for backup status",
+                |handle, did_activate| {
+                    (
+                        handle.client.clone(),
+                        handle.subscriptions.clone(),
+                        did_activate,
+                    )
+                },
             )
-        };
+            .await?;
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let account_id_owned = account_id.to_owned();
@@ -2455,67 +2416,23 @@ impl AccountManager {
         account_id: &str,
         sink: VerificationSink,
     ) -> Result<u64, CoreError> {
-        let (client, subs_arc, flow_tx_slot, did_activate) = {
-            let mut accounts = self.accounts.lock().await;
-            let did_activate = !accounts.contains_key(account_id);
-            if did_activate {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for verification");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.client.clone(),
-                handle.subscriptions.clone(),
-                handle.verification_flow_tx.clone(),
-                did_activate,
+        let (client, subs_arc, flow_tx_slot, did_activate) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for verification",
+                |handle, did_activate| {
+                    (
+                        handle.client.clone(),
+                        handle.subscriptions.clone(),
+                        handle.verification_flow_tx.clone(),
+                        did_activate,
+                    )
+                },
             )
-        };
+            .await?;
 
         // The producer drains this channel for keeper-started flow ids; the sender
         // is installed on the handle's `FlowSlot` for `verification_start`, tagged
@@ -2626,61 +2543,15 @@ impl AccountManager {
         platform: &Arc<dyn Platform>,
         account_id: &str,
     ) -> Result<Client, CoreError> {
-        let mut accounts = self.accounts.lock().await;
-        if !accounts.contains_key(account_id) {
-            let (
-                client,
-                sync,
-                reconnect_supervisor,
-                session_persister,
-                archive_handler,
-                redaction_handler,
-                draft_handler,
-                bridge_teller,
-                member_reader,
-                notify_handler,
-                outbox_scheduler,
-                outbox_tx,
-            ) = activate(
-                platform,
-                account_id,
-                None,
-                self.archive.clone(),
-                self.draft_mirror_tx.clone(),
-                self.notify.clone(),
-                self.account_life(account_id)?,
-            )
-            .await?;
-            accounts.insert(
-                account_id.to_owned(),
-                AccountHandle {
-                    client,
-                    sync,
-                    subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                    timelines: Arc::new(Mutex::new(HashMap::new())),
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                    login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                    outbox_scheduler,
-                    outbox_tx,
-                    outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                },
-            );
-            tracing::info!(account_id = %account_id, "account activated on demand");
-        }
-        accounts
-            .get(account_id)
-            .map(|h| h.client.clone())
-            .ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })
+        self.activate_with_handle(
+            platform,
+            account_id,
+            None,
+            None,
+            "on demand",
+            |handle, _| handle.client.clone(),
+        )
+        .await
     }
 
     /// Run zero-config bridge discovery for an account (Story 6.2, FR-25,
@@ -3599,13 +3470,13 @@ impl AccountManager {
     /// snapshot. A closed channel (no live subscribers) is a swallowed no-op — the
     /// authoritative rows are already durable in `keeper.db`. The account not being
     /// live (e.g. a cancel just after sign-out) is likewise a no-op.
-    async fn notify_outbox(&self, account_id: &str) {
+    pub(crate) async fn notify_outbox(&self, account_id: &str) {
         let tx = {
             let accounts = self.accounts.lock().await;
             accounts.get(account_id).map(|h| h.outbox_tx.clone())
         };
         if let Some(tx) = tx {
-            let _ = tx.send(OutboxChange);
+            tx.notify();
         }
     }
 
@@ -3782,65 +3653,22 @@ impl AccountManager {
         // Activate the account if needed, reusing the live handle, then take a receiver
         // on its outbox broadcast and a clone of its subs map — all under the manager
         // lock so a concurrent subscribe cannot build a second Client/SyncService.
-        let (mut receiver, subs_arc, client) = {
-            let mut accounts = self.accounts.lock().await;
-            if !accounts.contains_key(account_id) {
-                let (
-                    client,
-                    sync,
-                    reconnect_supervisor,
-                    session_persister,
-                    archive_handler,
-                    redaction_handler,
-                    draft_handler,
-                    bridge_teller,
-                    member_reader,
-                    notify_handler,
-                    outbox_scheduler,
-                    outbox_tx,
-                ) = activate(
-                    platform,
-                    account_id,
-                    None,
-                    self.archive.clone(),
-                    self.draft_mirror_tx.clone(),
-                    self.notify.clone(),
-                    self.account_life(account_id)?,
-                )
-                .await?;
-                accounts.insert(
-                    account_id.to_owned(),
-                    AccountHandle {
-                        client,
-                        sync,
-                        subscriptions: Arc::new(Mutex::new(HashMap::new())),
-                        timelines: Arc::new(Mutex::new(HashMap::new())),
-                        reconnect_supervisor,
-                        session_persister,
-                        archive_handler,
-                        redaction_handler,
-                        draft_handler,
-                        bridge_teller,
-                        member_reader,
-                        notify_handler,
-                        verification_flow_tx: Arc::new(verification::FlowSlot::default()),
-                        login_sessions: Arc::new(Mutex::new(HashMap::new())),
-                        outbox_scheduler,
-                        outbox_tx,
-                        outbox_subs: Arc::new(Mutex::new(HashMap::new())),
-                    },
-                );
-                tracing::info!(account_id = %account_id, "account activated for outbox");
-            }
-            let handle = accounts.get(account_id).ok_or_else(|| {
-                CoreError::Internal("account handle vanished after activation".to_owned())
-            })?;
-            (
-                handle.outbox_tx.subscribe(),
-                handle.outbox_subs.clone(),
-                handle.client.clone(),
+        let (mut receiver, subs_arc, client) = self
+            .activate_with_handle(
+                platform,
+                account_id,
+                None,
+                None,
+                "for outbox",
+                |handle, _| {
+                    (
+                        handle.outbox_tx.subscribe(),
+                        handle.outbox_subs.clone(),
+                        handle.client.clone(),
+                    )
+                },
             )
-        };
+            .await?;
 
         let subscription_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let data_dir = platform.data_dir()?;
@@ -6037,6 +5865,7 @@ impl AccountManager {
 
     /// [`Self::shutdown`]'s work, its lifetime ended by the caller.
     async fn teardown(&self, account_id: &str) {
+        self.clear_boot_restorable();
         // Drain the account's bridge-health monitor first (Story 6.5): abort its tick,
         // remove its mgmt-room handlers (which hold `Client` clones), and drop its
         // sessions from the shared health snapshot — so a signed-out account's health
@@ -6066,12 +5895,15 @@ impl AccountManager {
         self.palette.lock().await.remove_account(account_id);
         self.restored_replies.forget(account_id);
         threads::forget(account_id);
-        // The account is taken out under the accounts lock every activation
-        // holds (R516, review R102L6-02): an activation under way when this
-        // began has published it by now, and one that starts later is refused
+        // The account is taken out under that account's activation lock and the
+        // accounts map lock (R516, review R102L6-02): an activation under way when
+        // this began has finished by now, and one that starts later is refused
         // while the account is closing.
         self.lifetimes.pause(lifetime::Pause::Detaching).await;
+        let account_gate = self.activation_lock(account_id);
+        let account_guard = account_gate.lock().await;
         let handle = self.accounts.lock().await.remove(account_id);
+        drop(account_guard);
         if let Some(handle) = handle {
             // Remove the account-wide archive event handlers (Story 5.1/5.2) so no
             // further events are ingested and no redaction is marked after the
@@ -6440,7 +6272,7 @@ async fn activate(
     // was down (crash/offline durability, NFR-8). A modest broadcast ring: outbox
     // mutations are low-frequency and every subscriber re-reads authoritative rows, so
     // a `Lagged` receiver only re-snapshots.
-    let (outbox_tx, _) = tokio::sync::broadcast::channel::<OutboxChange>(64);
+    let outbox_tx = OutboxSignal::new();
     //
     // Beside it, and gone with it, the drafts are taken back that the server must not
     // have (companion E05).
@@ -6456,7 +6288,7 @@ async fn activate(
     // And where the account sends nothing, it is tried again, and whoever shows what is
     // held says so.
     let changed = outbox_tx.clone();
-    let trying = sealed::keep_trying(client.clone(), move || drop(changed.send(OutboxChange)));
+    let trying = sealed::keep_trying(client.clone(), move || changed.notify());
     let outbox_scheduler = tokio::spawn(
         async move {
             match drafts {
@@ -8150,6 +7982,12 @@ pub(crate) mod tests {
             manager.archive.is_some(),
             "archive writer still spawns after an exclusion failure"
         );
+        let _ = manager
+            .archive
+            .as_ref()
+            .expect("archive handle")
+            .settled()
+            .await;
         assert!(
             data_dir.join("archive.db").exists(),
             "archive.db is still created after an exclusion failure"
@@ -9929,5 +9767,53 @@ pub(crate) mod tests {
         assert_eq!(media.mxc, None, "encrypted source contributes no plain mxc");
         assert_eq!(media.mimetype.as_deref(), Some("image/png"));
         assert_eq!(media.size, Some(999));
+    }
+
+    #[tokio::test]
+    async fn restore_accounts_caches_boot_scan_once_and_invalidates_on_teardown() {
+        let data_dir = unique_temp_dir("boot-cache");
+        let fake = Arc::new(FakePlatform::new(data_dir.clone()));
+        let accounts = [
+            ("01ARZ3NDEKTSV4RRFFQ69G5FAV", "@alice:example.org", "DEVA"),
+            ("01BX5ZZKBKACTAV9WEVGEMMVS0", "@bob:example.org", "DEVB"),
+        ];
+        for (account_id, user_id, device_id) in accounts {
+            seed_restorable_account_as(&fake, &data_dir, account_id, user_id, device_id);
+        }
+        let manager = AccountManager::new(fake.as_ref(), &data_dir);
+
+        let vms = manager
+            .restore_accounts(fake.as_ref())
+            .expect("restore scan");
+        assert_eq!(vms.len(), 2);
+        for (account_id, _, _) in accounts {
+            assert_eq!(
+                fake.keychain_reads_of(&session_keychain_key(account_id)),
+                1,
+                "restore_accounts reads each session once"
+            );
+        }
+
+        // First consumer takes the cached Vec<RestorableAccount> without re-reading Keychain.
+        let cached = manager
+            .take_boot_restorable()
+            .expect("cached boot accounts");
+        assert_eq!(cached.len(), 2);
+        assert!(
+            manager.take_boot_restorable().is_none(),
+            "consume-once so subsequent inbox subscribes always re-scan"
+        );
+
+        // Re-populate and verify teardown invalidates immediately.
+        let _ = manager
+            .restore_accounts(fake.as_ref())
+            .expect("second restore");
+        manager.shutdown("01ARZ3NDEKTSV4RRFFQ69G5FAV").await;
+        assert!(
+            manager.take_boot_restorable().is_none(),
+            "shutdown/sign-out invalidates unconsumed boot cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

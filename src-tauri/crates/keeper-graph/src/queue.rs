@@ -827,6 +827,66 @@ impl GraphQueue {
         Ok(queue)
     }
 
+    /// Read this device's person's own entries from `path` without modifying
+    /// or creating the queue file (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`,
+    /// zero `synchronous = FULL`, zero `migrate()`, zero `INSERT`/`DELETE` writes).
+    pub fn read_intents_readonly(path: &Path, binding: Binding) -> Result<Vec<Intent>, QueueError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(storage)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(storage)?;
+        if version > SCHEMA_VERSION {
+            return Err(QueueError::Unreadable(format!(
+                "queue schema {version} is newer than this build's {SCHEMA_VERSION}"
+            )));
+        }
+        let has_table = |name: &str| -> Result<bool, QueueError> {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(storage)
+        };
+        if has_table("graph_queue_scope")? {
+            let scope: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT server, domain, actor FROM graph_queue_scope WHERE only = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            if let Some(scope) = scope {
+                if scope != (binding.server, binding.domain, binding.actor) {
+                    return Err(QueueError::ForeignFile);
+                }
+            }
+        }
+        if has_table("graph_fence")? {
+            let fenced: Option<i64> = conn
+                .query_row("SELECT 1 FROM graph_fence WHERE only = 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(storage)?;
+            if fenced.is_some() {
+                return Err(QueueError::Fenced);
+            }
+        }
+        if !has_table("graph_intents")? {
+            return Ok(Vec::new());
+        }
+        query_intents(&conn)
+    }
+
     /// The identity this queue was opened under.
     #[must_use]
     pub fn binding(&self) -> &Binding {
@@ -1431,42 +1491,7 @@ impl GraphQueue {
     /// replica's rows. Refused while fenced.
     pub fn intents(&self) -> Result<Vec<Intent>, QueueError> {
         self.refuse_fenced()?;
-        let mut statement = self
-            .conn
-            .prepare(
-                "SELECT request_id, state, last_cause, outcome_code, graph_seq, request_jcs, \
-                 enqueued_at, updated_at FROM graph_intents \
-                 WHERE context_id IS NULL AND descriptor = ?1 \
-                 ORDER BY enqueued_at, request_id",
-            )
-            .map_err(storage)?;
-        let rows = statement
-            .query_map([super::protocol::change::DESCRIPTOR], |row| {
-                let jcs: Option<String> = row.get(5)?;
-                Ok((
-                    row.get::<_, String>(1)?,
-                    Intent {
-                        request_id: row.get(0)?,
-                        state: State::Queued,
-                        last_cause: row.get(2)?,
-                        outcome_code: row.get(3)?,
-                        graph_seq: row.get(4)?,
-                        payload: jcs
-                            .and_then(|jcs| serde_json::from_str::<serde_json::Value>(&jcs).ok())
-                            .and_then(|envelope| envelope.get("payload").cloned()),
-                        enqueued_at_ms: row.get(6)?,
-                        updated_at_ms: row.get(7)?,
-                    },
-                ))
-            })
-            .map_err(storage)?;
-        let mut intents = Vec::new();
-        for row in rows {
-            let (state, mut intent) = row.map_err(storage)?;
-            intent.state = State::parse(&state).ok_or(QueueError::Unreadable(state))?;
-            intents.push(intent);
-        }
-        Ok(intents)
+        query_intents(&self.conn)
     }
 
     /// How many entries are in each state (domain-safe; allowed while
@@ -1803,6 +1828,48 @@ fn envelope_jcs(request: &Request) -> Result<String, QueueError> {
         "context_id": request.context_id,
         "payload": request.payload,
     }))
+}
+
+fn query_intents(conn: &Connection) -> Result<Vec<Intent>, QueueError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT request_id, state, last_cause, outcome_code, graph_seq, request_jcs, \
+             enqueued_at, updated_at FROM graph_intents \
+             WHERE context_id IS NULL AND descriptor = ?1 \
+             ORDER BY enqueued_at, request_id",
+        )
+        .map_err(storage)?;
+    let rows = statement
+        .query_map([super::protocol::change::DESCRIPTOR], |row| {
+            let jcs: Option<String> = row.get(5)?;
+            Ok((
+                row.get::<_, String>(1)?,
+                Intent {
+                    request_id: row.get(0)?,
+                    state: State::Queued,
+                    last_cause: row.get(2)?,
+                    outcome_code: row.get(3)?,
+                    graph_seq: row.get(4)?,
+                    payload: jcs
+                        .and_then(|jcs| serde_json::from_str::<serde_json::Value>(&jcs).ok())
+                        .and_then(|envelope| envelope.get("payload").cloned()),
+                    enqueued_at_ms: row.get(6)?,
+                    updated_at_ms: row.get(7)?,
+                },
+            ))
+        })
+        .map_err(storage)?;
+    let mut intents = Vec::new();
+    for row in rows {
+        let (state, mut intent) = row.map_err(storage)?;
+        let parsed = State::parse(&state).ok_or(QueueError::Unreadable(state))?;
+        if parsed.is_terminal() {
+            intent.payload = None;
+        }
+        intent.state = parsed;
+        intents.push(intent);
+    }
+    Ok(intents)
 }
 
 fn count_states(conn: &Connection) -> Result<BTreeMap<State, usize>, QueueError> {

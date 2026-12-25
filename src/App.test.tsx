@@ -63,7 +63,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 });
 
 import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
+import { readersStore } from "@/lib/people/readers";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
+import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
@@ -459,5 +461,43 @@ describe("App", () => {
 
     await waitFor(() => expect(primaryViewStore.getState().view).toBe("journey"));
     expect(screen.getByRole("button", { name: "River" })).toHaveAttribute("aria-current", "page");
+  });
+
+  it("keeps closed-at-boot dialogs unmounted until opened and lazy-mounts them on demand", async () => {
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    render(<App />);
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    act(() => {
+      accountStore.getState().openEntry();
+    });
+    expect(await screen.findByRole("dialog", { name: /keeper account/i })).toBeInTheDocument();
+    act(() => {
+      accountStore.getState().closeEntry();
+    });
+
+    act(() => {
+      readersStore.setState({
+        question: {
+          drive: "harbor",
+          domain: "harbor",
+          session: "Harbor plan",
+          key: "rooms",
+          entry: "matrix:roomid/pier:h",
+          readers: [],
+          moved: false,
+          answer: () => {
+            readersStore.setState({ question: null });
+          },
+        },
+      });
+    });
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+    act(() => {
+      readersStore.setState({ question: null });
+    });
   });
 });

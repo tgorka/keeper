@@ -14,7 +14,8 @@
 //! not be told of is tried again. What is owed while the store keeps nothing is
 //! remembered for as long as keeper runs.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use keeper_ports::companion::{
@@ -126,6 +127,41 @@ pub(crate) struct Held {
 /// How long after a session could not be ended `check` tries it again.
 const OWED_AGAIN_MS: u64 = 10 * 60 * 1000;
 
+/// Per-[`T3Server`] in-memory cache of `Option<Record>` by `environment_id`,
+/// keyed by a [`Weak`] handle to the server's `Inner::credentials` mutex so
+/// dropped servers are automatically pruned with zero ABA address reuse.
+/// A monotonic `generation` prevents an in-flight unlocked `load()` from
+/// overwriting a concurrent `store()` or invalidation.
+struct ServerCache {
+    owner: Weak<tokio::sync::Mutex<()>>,
+    generation: u64,
+    records: BTreeMap<String, Option<Record>>,
+}
+
+static RECORD_CACHE: LazyLock<Mutex<Vec<ServerCache>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn with_server_cache<R>(
+    owner: &Arc<tokio::sync::Mutex<()>>,
+    f: impl FnOnce(&mut ServerCache) -> R,
+) -> R {
+    let mut all = RECORD_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|entry| entry.owner.strong_count() > 0);
+    let weak = Arc::downgrade(owner);
+    if let Some(index) = all
+        .iter()
+        .position(|entry| Weak::ptr_eq(&entry.owner, &weak))
+    {
+        return f(&mut all[index]);
+    }
+    all.push(ServerCache {
+        owner: weak,
+        generation: 0,
+        records: BTreeMap::new(),
+    });
+    let last = all.len() - 1;
+    f(&mut all[last])
+}
+
 /// The key of a home's record.
 pub(crate) fn key(environment_id: &str) -> String {
     format!("companion/{environment_id}")
@@ -156,6 +192,48 @@ fn as_asked(scopes: &[String]) -> bool {
 }
 
 impl T3Server {
+    fn cached_record(&self, environment_id: &str) -> Result<Option<Record>, u64> {
+        with_server_cache(&self.inner().credentials, |cache| {
+            cache
+                .records
+                .get(environment_id)
+                .cloned()
+                .ok_or(cache.generation)
+        })
+    }
+
+    fn populate_cache(&self, environment_id: &str, generation: u64, record: Option<Record>) {
+        with_server_cache(&self.inner().credentials, |cache| {
+            if cache.generation == generation && !cache.records.contains_key(environment_id) {
+                cache.records.insert(environment_id.to_owned(), record);
+            }
+        });
+    }
+
+    fn update_cache(&self, environment_id: &str, record: Record) {
+        with_server_cache(&self.inner().credentials, |cache| {
+            cache.generation = cache.generation.wrapping_add(1);
+            cache
+                .records
+                .insert(environment_id.to_owned(), Some(record));
+        });
+    }
+
+    pub(crate) fn invalidate_cache(&self, environment_id: &str) {
+        with_server_cache(&self.inner().credentials, |cache| {
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.records.remove(environment_id);
+        });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear_cache(&self) {
+        with_server_cache(&self.inner().credentials, |cache| {
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.records.clear();
+        });
+    }
+
     async fn secrets<T: Send + 'static>(
         &self,
         work: impl FnOnce(&dyn keeper_ports::companion::Secrets) -> Result<T, SecretError>
@@ -175,22 +253,29 @@ impl T3Server {
         &self,
         environment_id: &str,
     ) -> Result<Option<Record>, CompanionError> {
+        let generation = match self.cached_record(environment_id) {
+            Ok(cached) => return Ok(cached),
+            Err(generation) => generation,
+        };
         let key = key(environment_id);
         let text = self
             .secrets(move |secrets| secrets.get(&key))
             .await
             .map_err(|_| store_refused())?;
-        text.map(|text| {
-            serde_json::from_str(&text)
-                .ok()
-                .filter(Record::is_whole)
-                .ok_or_else(|| {
-                    refused(
-                        "What keeper's secret store holds of T3's credential is unreadable, so disconnect and connect again",
-                    )
-                })
-        })
-        .transpose()
+        let record = text
+            .map(|text| {
+                serde_json::from_str(&text)
+                    .ok()
+                    .filter(Record::is_whole)
+                    .ok_or_else(|| {
+                        refused(
+                            "What keeper's secret store holds of T3's credential is unreadable, so disconnect and connect again",
+                        )
+                    })
+            })
+            .transpose()?;
+        self.populate_cache(environment_id, generation, record.clone());
+        Ok(record)
     }
 
     /// Keep `record`, or nothing when it is empty.
@@ -201,21 +286,29 @@ impl T3Server {
         record: &Record,
     ) -> Result<(), CompanionError> {
         let key = key(environment_id);
-        let text = if record.is_empty() {
+        let empty = record.is_empty();
+        let text = if empty {
             None
         } else {
             Some(serde_json::to_string(record).map_err(|_| CompanionError::Protocol)?)
         };
         let held = held.clone();
-        self.secrets(move |secrets| {
-            let _held = held;
-            match text {
-                Some(text) => secrets.set(&key, &text),
-                None => secrets.delete(&key),
-            }
-        })
-        .await
-        .map_err(|_| store_refused())
+        let result = self
+            .secrets(move |secrets| {
+                let _held = held;
+                match text {
+                    Some(text) => secrets.set(&key, &text),
+                    None => secrets.delete(&key),
+                }
+            })
+            .await
+            .map_err(|_| store_refused());
+        match (&result, empty) {
+            (Ok(()), false) => self.update_cache(environment_id, record.clone()),
+            // Invalidate on delete or failed write so the next load reads the store cleanly.
+            (Ok(()), true) | (Err(_), _) => self.invalidate_cache(environment_id),
+        }
+        result
     }
 
     /// Forget the window's session kept for `environment_id`.
@@ -231,6 +324,7 @@ impl T3Server {
     /// The server said session `session_id` was revoked: when it is the one
     /// kept, drop its token and keep the tombstone. Whether it was.
     async fn tombstone(&self, held: &Held, environment_id: &str, session_id: &str) -> bool {
+        self.invalidate_cache(environment_id);
         let record = match self.load(environment_id).await {
             Ok(Some(record)) if record.session_id.as_deref() == Some(session_id) => record,
             Ok(_) => return false,
@@ -245,6 +339,7 @@ impl T3Server {
         if self.store(held, environment_id, &tombstone).await.is_err() {
             tracing::warn!("companion: the revoked credential could not be dropped from the store");
         }
+        self.invalidate_cache(environment_id);
         true
     }
 
@@ -258,6 +353,10 @@ impl T3Server {
         session_id: &str,
         result: Result<T, CompanionError>,
     ) -> Result<T, CompanionError> {
+        if result.as_ref().err() == Some(&CompanionError::NotConnected) {
+            self.invalidate_cache(&found.facts.environment_id);
+            return result;
+        }
         if result.as_ref().err() != Some(&CompanionError::Revoked) {
             return result;
         }
@@ -486,6 +585,7 @@ impl T3Server {
     pub(crate) async fn issue_grant(&self) -> Result<Grant, CompanionError> {
         let held = self.locked().await;
         let found = self.speaking().await?;
+        self.invalidate_cache(&found.facts.environment_id);
         let previous = self.load(&found.facts.environment_id).await?;
         self.take_whole(&held, &found, previous, None).await
     }
@@ -561,15 +661,18 @@ impl T3Server {
                     expires_at_ms: ends,
                 })
             }
-            401 => match http::denied(&answer.body) {
-                Denied::Revoked => {
-                    let session_id = record.session_id.as_deref().unwrap_or_default();
-                    self.tombstone(held, environment_id, session_id).await;
-                    Ok(GrantState::Revoked)
+            401 => {
+                self.invalidate_cache(environment_id);
+                match http::denied(&answer.body) {
+                    Denied::Revoked => {
+                        let session_id = record.session_id.as_deref().unwrap_or_default();
+                        self.tombstone(held, environment_id, session_id).await;
+                        Ok(GrantState::Revoked)
+                    }
+                    Denied::Expired => self.renew(held, found, record).await,
+                    Denied::Other => Ok(GrantState::None),
                 }
-                Denied::Expired => self.renew(held, found, record).await,
-                Denied::Other => Ok(GrantState::None),
-            },
+            }
             status => Err(http::error_of(status, &answer.body)),
         }
     }
@@ -591,6 +694,7 @@ impl T3Server {
         let Some(environment_id) = environment_id else {
             return found.map(drop);
         };
+        self.invalidate_cache(&environment_id);
         let record = self.load(&environment_id).await;
         let read = record.is_ok();
         // What the store does not hold is forgotten already.
@@ -734,5 +838,164 @@ impl T3Server {
                 "keeper's secret store did not forget the companion window's session, and T3 could not be told to end it",
             )),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use keeper_ports::companion::{
+        CompanionError, CompanionServer as _, GrantState, SecretError, Secrets,
+    };
+    use keeper_testkit::companion::MemorySecrets;
+
+    use crate::tests::connected;
+    use crate::{Config, T3Server, Timing};
+
+    #[derive(Default)]
+    struct CountingSecrets {
+        inner: MemorySecrets,
+        gets: AtomicUsize,
+        sets: AtomicUsize,
+        deletes: AtomicUsize,
+    }
+
+    impl CountingSecrets {
+        fn gets(&self) -> usize {
+            self.gets.load(Ordering::SeqCst)
+        }
+        fn sets(&self) -> usize {
+            self.sets.load(Ordering::SeqCst)
+        }
+        fn deletes(&self) -> usize {
+            self.deletes.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Secrets for CountingSecrets {
+        fn get(&self, key: &str) -> Result<Option<String>, SecretError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> Result<(), SecretError> {
+            self.sets.fetch_add(1, Ordering::SeqCst);
+            self.inner.set(key, value)
+        }
+        fn delete(&self, key: &str) -> Result<(), SecretError> {
+            self.deletes.fetch_add(1, Ordering::SeqCst);
+            self.inner.delete(key)
+        }
+    }
+
+    /// Cache hit avoids redundant `Secrets::get` calls across repeated reads,
+    /// checks, socket calls, and `window_session`, and reloads cleanly after
+    /// `store`, delete (`revoke`), `clear_cache`, and HTTP `401` rejections.
+    #[tokio::test]
+    async fn credential_cache_avoids_redundant_gets_and_reloads_on_invalidation() {
+        let (scene, base) = connected().await;
+        let secrets = Arc::new(CountingSecrets::default());
+        let config = Config {
+            secrets: Arc::clone(&secrets) as Arc<_>,
+            ..base.inner().config.clone()
+        };
+        let provider = T3Server::with(
+            config,
+            Timing {
+                ..base.inner().timing
+            },
+            base.inner().uid,
+            Arc::clone(&base.inner().sockets),
+        );
+
+        // Before connecting, `None` is cached after the first `get`.
+        assert_eq!(provider.check().await, Ok(GrantState::None));
+        assert_eq!(secrets.gets(), 1);
+        assert_eq!(provider.check().await, Ok(GrantState::None));
+        assert!(provider.window_session().await.is_ok());
+        assert_eq!(secrets.gets(), 1);
+
+        // `issue` checks the store once and atomically populates the cache on `store()`.
+        let grant = provider.issue().await.expect("issued");
+        assert_eq!((secrets.gets(), secrets.sets()), (2, 1));
+
+        // Repeated reads, checks, socket calls, and window_session all hit cache (0 new gets).
+        let snap = provider.snapshot().await.expect("snapshot 1");
+        provider.snapshot().await.expect("snapshot 2");
+        provider.archived().await.expect("archived");
+        provider.check().await.expect("check");
+        provider.window_session().await.expect("window_session");
+        assert_eq!(secrets.gets(), 2, "all hot calls served from memory cache");
+
+        // `clear_cache` invalidates and the very next read reloads cleanly from `Secrets::get`.
+        provider.clear_cache();
+        provider.snapshot().await.expect("reloaded snapshot");
+        assert_eq!(secrets.gets(), 3);
+        provider.snapshot().await.expect("cached again");
+        assert_eq!(secrets.gets(), 3);
+
+        // An HTTP 401 (`NotConnected` rejection) invalidates the cache so the
+        // next call reloads cleanly from `Secrets::get`.
+        let found = provider.speaking().await.expect("found");
+        let rejected = provider
+            .answered::<()>(&found, &grant.session_id, Err(CompanionError::NotConnected))
+            .await;
+        assert_eq!(rejected, Err(CompanionError::NotConnected));
+        provider.snapshot().await.expect("reloaded after 401");
+        assert_eq!(secrets.gets(), 4);
+
+        // `revoke` deletes from the store and invalidates the cache; the next read reloads `None`.
+        provider.revoke().await.expect("revoked");
+        assert_eq!(secrets.deletes(), 1);
+        let gets_after_revoke = secrets.gets();
+        assert_eq!(provider.load(&snap.environment_id).await, Ok(None));
+        assert_eq!(secrets.gets(), gets_after_revoke + 1);
+        // And that `None` is now cached again.
+        assert_eq!(provider.load(&snap.environment_id).await, Ok(None));
+        assert_eq!(secrets.gets(), gets_after_revoke + 1);
+        drop(scene);
+    }
+
+    /// HTTP 401 `session_revoked` tombstones and invalidates the cache so the
+    /// next load reloads the tombstone from `Secrets::get`.
+    #[tokio::test]
+    async fn credential_cache_invalidates_and_reloads_tombstone_on_401_revoked() {
+        let (scene, base) = connected().await;
+        let secrets = Arc::new(CountingSecrets::default());
+        let config = Config {
+            secrets: Arc::clone(&secrets) as Arc<_>,
+            ..base.inner().config.clone()
+        };
+        let provider = T3Server::with(
+            config,
+            Timing {
+                ..base.inner().timing
+            },
+            base.inner().uid,
+            Arc::clone(&base.inner().sockets),
+        );
+        let grant = provider.issue().await.expect("issued");
+        let baseline = secrets.gets();
+
+        let found = provider.speaking().await.expect("found");
+        let rejected = provider
+            .answered::<()>(&found, &grant.session_id, Err(CompanionError::Revoked))
+            .await;
+        assert_eq!(rejected, Err(CompanionError::Revoked));
+        let after_tombstone = secrets.gets();
+        assert!(
+            after_tombstone > baseline,
+            "tombstone reloaded before writing"
+        );
+
+        // Tombstone invalidated the cache at its end, so the next check reloads cleanly once.
+        assert_eq!(provider.check().await, Ok(GrantState::Revoked));
+        assert_eq!(secrets.gets(), after_tombstone + 1);
+        // Subsequent check hits the cached tombstone without hitting `Secrets::get`.
+        assert_eq!(provider.check().await, Ok(GrantState::Revoked));
+        assert_eq!(secrets.gets(), after_tombstone + 1);
+        drop(scene);
     }
 }

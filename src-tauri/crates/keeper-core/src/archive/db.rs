@@ -28,7 +28,10 @@ pub fn db_path(data_dir: &Path) -> PathBuf {
 /// connections (`event_count`/`get_event`, and downstream stories) share the one
 /// file; a WAL checkpoint briefly needs the write lock, so a non-zero busy
 /// timeout keeps concurrent reads from erroring out instead of waiting.
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Schema version stamped on `archive.db` once the one-time Story 5.3 `body`
+/// backfill has run (`PRAGMA user_version`), so subsequent cold starts never
+/// full-table-scan `events WHERE body IS NULL`.
+const ARCHIVE_SCHEMA_VERSION: i64 = 1;
 
 /// Open `archive.db` in WAL mode, ensuring the data dir and `events` schema
 /// exist. Every call is idempotent (`CREATE TABLE IF NOT EXISTS`), so reopening
@@ -40,6 +43,8 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// linkage `relates_to_event_id`/`rel_type`, a `redacted_ts` retention marker, and
 /// the indexed `body` text backing full-text search (Story 5.3). The primary key
 /// `(account_id, event_id)` is what makes ingestion idempotent.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn open_archive_db(data_dir: &Path) -> Result<Connection, ArchiveError> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| ArchiveError::Sqlite(format!("could not create data dir: {e}")))?;
@@ -89,10 +94,19 @@ pub fn open_archive_db(data_dir: &Path) -> Result<Connection, ArchiveError> {
     )
     .map_err(|e| ArchiveError::Sqlite(format!("could not ensure replace index: {e}")))?;
     // Story 5.3: backfill the `body` of any row inserted before the column existed
-    // (a pre-5.1/5.2 archive, or a 5.1/5.2 row inserted before this migration), then
-    // ensure the FTS index exists (creating + `'rebuild'`-ing it once on fresh
-    // creation). Both are idempotent no-ops on re-open.
-    backfill_missing_bodies(&conn)?;
+    // (a pre-5.1/5.2 archive, or a 5.1/5.2 row inserted before this migration) once
+    // when `user_version < 1`, stamp `PRAGMA user_version = 1`, then ensure the FTS
+    // index exists (creating + `'rebuild'`-ing it once on fresh creation).
+    let user_version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| ArchiveError::Sqlite(format!("could not read archive user_version: {e}")))?;
+    if user_version < ARCHIVE_SCHEMA_VERSION {
+        backfill_missing_bodies(&conn)?;
+        conn.pragma_update(None, "user_version", ARCHIVE_SCHEMA_VERSION)
+            .map_err(|e| {
+                ArchiveError::Sqlite(format!("could not stamp archive user_version: {e}"))
+            })?;
+    }
     fts::ensure_fts(&conn)?;
     Ok(conn)
 }
@@ -1104,6 +1118,82 @@ mod tests {
         let conn = open_archive_db(&dir).expect("reopen no-op");
         assert!(get_event(&conn, "acctA", "$old").expect("get").is_some());
         assert_eq!(event_count(&conn, "acctA").expect("count"), 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A v0 `archive.db` with `NULL` bodies backfills them and upgrades
+    /// `PRAGMA user_version` to 1; an already-v1 `archive.db` skips the full-table
+    /// `WHERE body IS NULL` backfill scan on subsequent opens.
+    #[test]
+    fn user_version_gates_missing_body_backfill_once() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        {
+            let conn = Connection::open(db_path(&dir)).expect("open raw");
+            conn.execute(
+                "CREATE TABLE events(\
+                    account_id TEXT NOT NULL, event_id TEXT NOT NULL, room_id TEXT NOT NULL, \
+                    sender TEXT NOT NULL, origin_ts INTEGER NOT NULL, event_type TEXT NOT NULL, \
+                    content_json TEXT NOT NULL, media_json TEXT, inserted_ts INTEGER NOT NULL, \
+                    relates_to_event_id TEXT, rel_type TEXT, redacted_ts INTEGER, body TEXT, \
+                    PRIMARY KEY(account_id, event_id))",
+                [],
+            )
+            .expect("create v0 events");
+            conn.execute(
+                "INSERT INTO events(account_id, event_id, room_id, sender, origin_ts, event_type, \
+                 content_json, media_json, inserted_ts, body) \
+                 VALUES ('acctA', '$v0', '!r:e.org', '@u:e.org', 10, 'm.room.message', \
+                 '{\"msgtype\":\"m.text\",\"body\":\"backfilled from v0\"}', NULL, 1, NULL)",
+                [],
+            )
+            .expect("insert v0 null-body row");
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("read v0 user_version");
+            assert_eq!(v, 0);
+        }
+
+        // First open upgrades v0 -> v1 and backfills NULL bodies.
+        let conn = open_archive_db(&dir).expect("open v0 archive");
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("read upgraded user_version");
+        assert_eq!(v, ARCHIVE_SCHEMA_VERSION);
+        let body: Option<String> = conn
+            .query_row(
+                "SELECT body FROM events WHERE account_id = 'acctA' AND event_id = '$v0'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read backfilled body");
+        assert_eq!(body.as_deref(), Some("backfilled from v0"));
+
+        // Inject a sentinel row with `body = NULL` into the already-v1 DB and reopen:
+        // `open_archive_db` skips `backfill_missing_bodies`, leaving the sentinel NULL.
+        conn.execute(
+            "INSERT INTO events(account_id, event_id, room_id, sender, origin_ts, event_type, \
+             content_json, media_json, inserted_ts, body) \
+             VALUES ('acctA', '$v1-sentinel', '!r:e.org', '@u:e.org', 20, 'm.room.message', \
+             '{\"msgtype\":\"m.text\",\"body\":\"would backfill if scanned\"}', NULL, 2, NULL)",
+            [],
+        )
+        .expect("insert v1 sentinel");
+        drop(conn);
+
+        let conn = open_archive_db(&dir).expect("reopen v1 archive");
+        let sentinel_body: Option<String> = conn
+            .query_row(
+                "SELECT body FROM events WHERE account_id = 'acctA' AND event_id = '$v1-sentinel'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("read sentinel body");
+        assert_eq!(
+            sentinel_body, None,
+            "an already-v1 archive must skip the full-table backfill scan"
+        );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }

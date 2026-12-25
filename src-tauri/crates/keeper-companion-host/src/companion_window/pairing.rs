@@ -137,10 +137,23 @@ impl Pairing {
             return Step::SignIn;
         }
         self.asked = false;
+        if self.arrival > stands.arrivals {
+            self.arrival = stands.arrivals;
+        }
         if std::mem::take(&mut self.signed) {
             return Step::Go(self.place.clone());
         }
         Step::Nothing
+    }
+
+    /// The address that signs a fresh window in before it opens, when `code`
+    /// is on the window's own origin: the first arrival at `/pair` is then
+    /// already answered, and leaving `/pair` takes the page to `place`.
+    pub(crate) fn pre_sign(&mut self, code: &WindowSignInVm) -> Option<Url> {
+        let at = self.code(code)?;
+        self.arrival = 1;
+        self.asked = true;
+        Some(at)
     }
 
     /// The address that signs the page in with `code`, when it is on the

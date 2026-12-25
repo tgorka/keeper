@@ -1,11 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { AccountSetupSheet } from "@/components/account/account-setup-sheet";
-import { KeeperAccountDialog } from "@/components/account/keeper-account-dialog";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { LoginScreen } from "@/components/auth/login-screen";
-import { ReadersQuestion } from "@/components/chat/room-links/readers-question";
 import { AppShell } from "@/components/layout/app-shell";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
-import { NoBackgroundSyncDisclosure } from "@/components/settings/no-background-sync-disclosure";
 import { Toaster } from "@/components/ui/sonner";
 import { FirstRunWizard } from "@/components/wizard/first-run-wizard";
 import { useA2uiSurfaces } from "@/hooks/use-a2ui-surfaces";
@@ -30,13 +27,37 @@ import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
 import { encryptionPosture, firstRunSetupSkippedGet, telemetryStudyStop } from "@/lib/ipc/client";
+import { hostReaders, readersStore } from "@/lib/people/readers";
+import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useAddAccountStore } from "@/lib/stores/add-account";
+import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
 import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { followShellRegistry } from "@/lib/stores/shell-registry-follow";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
+
+const LazyAccountSetupSheet = lazy(() =>
+  import("@/components/account/account-setup-sheet").then((module) => ({
+    default: module.AccountSetupSheet,
+  })),
+);
+const LazyKeeperAccountDialog = lazy(() =>
+  import("@/components/account/keeper-account-dialog").then((module) => ({
+    default: module.KeeperAccountDialog,
+  })),
+);
+const LazyReadersQuestion = lazy(() =>
+  import("@/components/chat/room-links/readers-question").then((module) => ({
+    default: module.ReadersQuestion,
+  })),
+);
+const LazyNoBackgroundSyncDisclosure = lazy(() =>
+  import("@/components/settings/no-background-sync-disclosure").then((module) => ({
+    default: module.NoBackgroundSyncDisclosure,
+  })),
+);
 
 /**
  * What the window says, in place of the shell, when the shell registry could
@@ -154,6 +175,11 @@ function App() {
   const hasAccount = useAccountsStore((s) => s.accounts.length > 0);
   const addAccountOpen = useAddAccountStore((s) => s.open);
   const closeAddAccount = useAddAccountStore((s) => s.closeAddAccount);
+  const reducedPlatform = useIsReducedCapabilityPlatform();
+  const setupLinkOpen = useAccountStore((s) => s.setupLink !== null);
+  const accountEntryOpen = useAccountStore((s) => s.entryOpen);
+  useEffect(hostReaders, []);
+  const readersQuestionOpen = useStore(readersStore, (s) => s.question !== null);
   // First-run wizard (Story 6.8). `active` takes precedence over the `hasAccount`
   // gate below so adding an account mid-flow does not unmount the wizard;
   // `dismissed` lands a skipped fresh install in an empty inbox (not the login
@@ -311,20 +337,35 @@ function App() {
     <>
       <Toaster />
       {/* The one-time iOS lifecycle-honesty card (Story 14.2, FR-61). Mounted above
-          the content gate, like the Toaster, so it overlays the shell the moment its
-          own gates open (reduced tier + an Account + wizard closed + latch unshown);
-          it renders null everywhere else. */}
-      <NoBackgroundSyncDisclosure />
+          the content gate, like the Toaster, only when reduced-tier gates open so
+          closed-at-boot dialog chunks stay unmounted on desktop and before restore. */}
+      {reducedPlatform && hasAccount && !wizardActive && (
+        <Suspense fallback={null}>
+          <LazyNoBackgroundSyncDisclosure />
+        </Suspense>
+      )}
       {/* The one setup confirmation sheet (UX-DR116), above the content gate
           like the Toaster: a setup link can arrive over the wizard, the login
           screen or the shell, and it must open the same sheet on each. The
           keeper-account entry the footer's Add account opens sits beside it:
           submitting a link there hands over to the sheet. */}
-      <AccountSetupSheet />
-      <KeeperAccountDialog />
+      {setupLinkOpen && (
+        <Suspense fallback={null}>
+          <LazyAccountSetupSheet />
+        </Suspense>
+      )}
+      {accountEntryOpen && (
+        <Suspense fallback={null}>
+          <LazyKeeperAccountDialog />
+        </Suspense>
+      )}
       {/* Who reads a drive, asked before a room or a person is written into a session there (D-53):
           from a chat and from the map alike. */}
-      <ReadersQuestion />
+      {readersQuestionOpen && (
+        <Suspense fallback={null}>
+          <LazyReadersQuestion />
+        </Suspense>
+      )}
       {content}
     </>
   );

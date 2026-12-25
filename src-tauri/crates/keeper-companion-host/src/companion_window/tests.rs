@@ -4,8 +4,10 @@
 //! the live tests'.
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use keeper_companion_api::WindowSignInVm;
 
 use super::*;
 
@@ -30,10 +32,12 @@ while read -r line; do
     *LEAVE*) echo '{"is":"external","url":"https://example.com/a"}'
              echo '{"is":"external","url":"file:///etc/passwd"}'
              echo '{"is":"geometry","width":900,"height":700,"place":[1,2],"maximized":false}' ;;
+    *HIDE*) echo '{"is":"geometry","width":920,"height":680,"place":[4,5],"maximized":false}'
+            echo '{"is":"hidden"}' ;;
+    *CROSSED_HIDE*) read -r line
+                    echo '{"is":"hidden"}' ;;
     *SHUT*) echo '{"is":"closed"}'; sleep 1 & exit 0 ;;
     *BUSY*) sleep 1; echo '{"is":"closed"}'; exit 0 ;;
-    *CROSSED*) read -r line; read -r line
-               echo '{"is":"raised"}'; sleep 0.1; echo '{"is":"closed"}'; sleep 1; exit 0 ;;
     *HANGS*) exec sleep 60 ;;
     *'"raise"'*) echo '{"is":"raised"}' ;;
     *'"close"'*) echo '{"is":"closed"}'; exit 0 ;;
@@ -53,6 +57,9 @@ struct Shell {
     browsed: Arc<Mutex<Vec<String>>>,
     store: Arc<Mutex<Result<(), String>>>,
     forgot: Arc<Mutex<Vec<[u8; 16]>>>,
+    sign_in_answer: Arc<Mutex<Result<SignIn, OpError>>>,
+    sign_in_calls: Arc<AtomicUsize>,
+    sign_in_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Host for Shell {
@@ -72,7 +79,15 @@ impl Host for Shell {
         false
     }
     async fn sign_in(&self, _: bool) -> Result<SignIn, OpError> {
-        Err(OpError::new(ErrorCode::Unavailable, "no_sign_in", "none"))
+        self.sign_in_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.sign_in_gate {
+            gate.notified().await;
+        }
+        match &*self.sign_in_answer.lock().expect("sign_in") {
+            Ok(SignIn::At(code)) => Ok(SignIn::At(code.clone())),
+            Ok(SignIn::AskFirst) => Ok(SignIn::AskFirst),
+            Err(error) => Err(error.clone()),
+        }
     }
     async fn forget_store(&self, id: [u8; 16]) -> Result<(), String> {
         self.forgot.lock().expect("store").push(id);
@@ -90,12 +105,19 @@ impl Shell {
         let script = script.replacen('\n', &format!("\nNOTES={}\n", notes.display()), 1);
         std::fs::write(&program, script).expect("written");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).expect("0700");
+        let default_code = WindowSignInVm {
+            url: format!("{ORIGIN}/pair#token=PRE-MINTED"),
+            origin: ORIGIN.to_owned(),
+        };
         Self {
             dir: Arc::new(dir),
             program,
             browsed: Arc::default(),
             store: Arc::new(Mutex::new(Ok(()))),
             forgot: Arc::default(),
+            sign_in_answer: Arc::new(Mutex::new(Ok(SignIn::At(default_code)))),
+            sign_in_calls: Arc::default(),
+            sign_in_gate: None,
         }
     }
 
@@ -296,11 +318,10 @@ async fn a_window_that_crashed_is_started_only_when_asked_for() {
 
 /// A place asked for while the window ends is not told to a window that goes: it waits
 /// until that one is over and has a window of its own. Whether the window said that it
-/// was closed, was closed and could not say so yet, came forward before it heard of the
-/// close, or crashed.
+/// was closed, was closed and could not say so yet, or crashed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_place_asked_for_as_the_window_ends_is_opened() {
-    for ends in ["SHUT", "BUSY", "CROSSED", "CRASH"] {
+    for ends in ["SHUT", "BUSY", "CRASH"] {
         let shell = Shell::new(STANDS_IN);
         let mut windows = windows();
         windows.waits.close = Duration::from_secs(10);
@@ -318,6 +339,40 @@ async fn a_place_asked_for_as_the_window_ends_is_opened() {
         let places: Vec<_> = anew.expect("told").matches("/thread/t").collect();
         assert_eq!(places.len(), 2, "{ends}: {told}");
     }
+}
+
+/// Closing the window hides it without ending its process; reopening reuses the
+/// warm process at once without a 400 ms wait, even when `hidden` crosses in
+/// flight with `open`, and disconnecting still kills it and wipes its web data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_the_window_hides_it_and_reopening_reuses_the_warm_process() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = windows();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/HIDE").await, Ok(true));
+    until(|| data::geometry(&shell.data()).is_some()).await;
+    let kept = shell.web_data();
+    std::fs::write(kept.join("cookies"), "signed in").expect("kept");
+
+    let start = Instant::now();
+    assert_eq!(open(&windows, &shell, ORIGIN, "/thread/t1").await, Ok(true));
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "reused warm process without 400 ms wait: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(shell.starts(), 1);
+
+    // An in-flight `hidden` arriving right before `raised` is ignored cleanly.
+    assert_eq!(
+        open(&windows, &shell, ORIGIN, "/CROSSED_HIDE").await,
+        Ok(true)
+    );
+    assert_eq!(open(&windows, &shell, ORIGIN, "/thread/t2").await, Ok(true));
+    assert_eq!(shell.starts(), 1);
+
+    windows.disconnected(&shell).await.expect("gone");
+    assert!(!kept.exists());
+    assert!(shell.note("told").contains(r#"{"do":"close"}"#));
 }
 
 /// It waits no longer than a window may take to end, and one that is not known to be
@@ -456,7 +511,8 @@ async fn each_connection_has_web_data_of_its_own() {
 
     let later = self::windows();
     assert_eq!(open_first(&later, &shell).await, Ok(true));
-    assert!(shell.web_data() != second && !second.exists());
+    assert_ne!(shell.web_data(), second);
+    until(|| !second.exists()).await;
 }
 
 /// A keeper that starts after a disconnect of which nothing could be done on
@@ -499,7 +555,8 @@ async fn a_keeper_started_later_never_meets_old_web_data() {
     mode(0o700);
     assert_eq!(open_first(&later, &shell).await, Ok(true));
     let new = shell.web_data();
-    assert!(new != old && !new.join("cookies").exists() && !old.exists());
+    assert!(new != old && !new.join("cookies").exists());
+    until(|| !old.exists()).await;
 }
 
 /// A line that is broken, or longer than either side writes, ends the
@@ -712,4 +769,132 @@ async fn a_place_off_its_origin_opens_nothing() {
 fn the_window_is_this_program() {
     let own = own_program().expect("a program");
     assert_eq!(own, std::env::current_exe().expect("this test"));
+}
+
+/// On a fresh open (`place.fresh == true`), `Process::start` boots in parallel
+/// while `sign_in` mints the `/pair` token, then navigates directly to
+/// `/pair#token=…` without first loading `place.url`, and routes once to
+/// `place.url` after `/pair` completes without minting a second token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_open_pre_mints_in_parallel_and_navigates_directly_to_pair() {
+    const PAIRING_FLOW: &str = r#"#!/bin/sh
+echo start >> "$NOTES/starts"
+echo '{"is":"ready"}'
+while read -r line; do
+  printf '%s\n' "$line" >> "$NOTES/told"
+  case "$line" in
+    *'/pair#token='*)
+      echo '{"is":"at","path":"/pair"}'
+      echo '{"is":"at","path":"/"}'
+      ;;
+    *'"close"'*) echo '{"is":"closed"}'; exit 0 ;;
+  esac
+done
+"#;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut shell = Shell::new(PAIRING_FLOW);
+    shell.sign_in_gate = Some(Arc::clone(&gate));
+    let windows = Arc::new(windows());
+
+    let opening = {
+        let (windows, shell) = (Arc::clone(&windows), shell.clone());
+        tokio::spawn(async move {
+            let target = WindowPlaceVm {
+                url: format!("{ORIGIN}/thread/t42"),
+                origin: ORIGIN.to_owned(),
+                fresh: true,
+            };
+            windows.open(&shell, &target).await
+        })
+    };
+
+    // Deterministic concurrency proof: the child process has already started
+    // in the OS while `sign_in` is still parked waiting on `gate`.
+    until(|| shell.starts() == 1 && shell.sign_in_calls.load(Ordering::SeqCst) == 1).await;
+    gate.notify_one();
+
+    assert_eq!(opening.await.expect("joined").ok(), Some(true));
+    let told = shell
+        .noted(
+            "told",
+            r#"{"do":"go","url":"http://127.0.0.1:3773/thread/t42"}"#,
+        )
+        .await;
+    assert_eq!(
+        told,
+        format!(
+            "{}\n{}\n{}\n",
+            r#"{"do":"theme","look":"system"}"#,
+            r#"{"do":"go","url":"http://127.0.0.1:3773/pair#token=PRE-MINTED"}"#,
+            r#"{"do":"go","url":"http://127.0.0.1:3773/thread/t42"}"#,
+        )
+    );
+    assert_eq!(shell.sign_in_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(shell.starts(), 1);
+}
+
+/// If either leg of a fresh open fails (`sign_in` error, foreign `/pair`
+/// origin, or process start failure), the error is propagated and any booted
+/// child process is stopped cleanly with no orphan window left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
+    let shell = Shell::new(STANDS_IN);
+    let windows = windows();
+    let fresh_place = WindowPlaceVm {
+        url: format!("{ORIGIN}/thread/t1"),
+        origin: ORIGIN.to_owned(),
+        fresh: true,
+    };
+
+    // Leg 2 (`sign_in`) fails while `Process::start` succeeds: error propagates,
+    // child process is stopped cleanly.
+    *shell.sign_in_answer.lock().expect("sign_in") =
+        Err(OpError::new(ErrorCode::Refused, "not_yours", "port taken"));
+    let err = windows
+        .open(&shell, &fresh_place)
+        .await
+        .expect_err("sign_in failed");
+    assert_eq!(err.reason, "not_yours");
+    assert!(windows.state.lock().await.open.is_none());
+    assert!(shell.note("told").contains(r#"{"do":"close"}"#));
+
+    // Leg 2 returns a foreign origin URL (CO/AD-2 violation): refused fail-closed,
+    // foreign URL is never told to the child, and child is stopped.
+    *shell.sign_in_answer.lock().expect("sign_in") = Ok(SignIn::At(WindowSignInVm {
+        url: "http://127.0.0.1:9999/pair#token=FOREIGN".to_owned(),
+        origin: ORIGIN.to_owned(),
+    }));
+    let err = windows
+        .open(&shell, &fresh_place)
+        .await
+        .expect_err("foreign origin refused");
+    assert_eq!(err.reason, "window_failed");
+    assert!(!shell.note("told").contains("FOREIGN"));
+    assert!(windows.state.lock().await.open.is_none());
+
+    // Leg 1 (`Process::start`) fails before `sign_in` runs: returns `window_failed`
+    // without minting an unconsumed `/pair` token or persisting `WindowSession::Holds`.
+    let before_missing = shell.sign_in_calls.load(Ordering::SeqCst);
+    let valid = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token=GOOD"),
+        origin: ORIGIN.to_owned(),
+    };
+    *shell.sign_in_answer.lock().expect("sign_in") = Ok(SignIn::At(valid));
+    let missing = Shell {
+        program: "/nonexistent/keeper".into(),
+        ..shell.clone()
+    };
+    let err = windows
+        .open(&missing, &fresh_place)
+        .await
+        .expect_err("missing program");
+    assert_eq!(err.reason, "window_failed");
+    assert_eq!(
+        missing.sign_in_calls.load(Ordering::SeqCst),
+        before_missing,
+        "boot failure must not mint a pairing code"
+    );
+
+    // Once both legs are healthy, the next fresh open succeeds cleanly.
+    assert_eq!(windows.open(&shell, &fresh_place).await, Ok(true));
 }

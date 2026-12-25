@@ -690,9 +690,19 @@ async fn the_window_on_a_page_that_tries_everything() {
 
     disconnected_and_connected(&desk, &fake, &site).await;
 
-    // The person closes it: the process ends.
+    // The person closes it: the window hides while its warm process stays, and
+    // disconnecting ends it.
+    let process = desk.processes();
     let window = desk.window();
     run("xdotool", &["windowquit", &window]);
+    wait("it is hidden", 20, || {
+        desk.titled(crate::companion_process::TITLE).is_empty()
+    });
+    assert_eq!(desk.processes(), process);
+    desk.open("/thread/t1").await;
+    desk.stands("/thread/t1");
+    assert_eq!(desk.processes(), process);
+    desk.person(DISCONNECT).await;
     wait("it is over", 20, || desk.processes().is_empty());
 }
 

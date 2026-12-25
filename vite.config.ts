@@ -7,6 +7,11 @@ import { journeyCspPlugin } from "./scripts/vite-journey-csp";
 import { pdfjsAssetsPlugin } from "./scripts/vite-pdfjs-assets";
 
 const host = process.env.TAURI_DEV_HOST;
+const parsedVitePort = Number(process.env.VITE_PORT);
+const devPort =
+  Number.isInteger(parsedVitePort) && parsedVitePort > 0 && parsedVitePort <= 65534
+    ? parsedVitePort
+    : 1420;
 
 // A viewing aid for the frontend, no Rust required — see `dev/mock-shell.ts`
 // for what it serves and what it deliberately does not.
@@ -92,14 +97,14 @@ export default defineConfig(async () => ({
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
-    port: 1420,
+    port: devPort,
     strictPort: true,
     host: host || false,
     hmr: host
       ? {
           protocol: "ws",
           host,
-          port: 1421,
+          port: devPort + 1,
         }
       : undefined,
     watch: {

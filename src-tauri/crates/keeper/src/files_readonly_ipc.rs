@@ -9,9 +9,10 @@
 //! A domain this device does not hold has no link, so it has no root, no
 //! listing and no file here (DF/OQ-16): nothing is asked of its server.
 
+use std::collections::HashMap;
 use std::io::Read as _;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
@@ -30,6 +31,49 @@ use crate::core_ipc::CoreError;
 use crate::hq_ipc::Relayed;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CACHED_TRANSFERS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TransferKey {
+    base_url: String,
+    token: String,
+    plan_dir: PathBuf,
+    store_origin: Option<String>,
+}
+
+static TRANSFERS: LazyLock<Mutex<HashMap<TransferKey, Arc<StoreTransfer>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_transfer(link: &DomainLink) -> Result<Arc<StoreTransfer>, String> {
+    let plan_dir = link.state_dir.join("plans");
+    let key = TransferKey {
+        base_url: link.base_url.clone(),
+        token: link.token.clone(),
+        plan_dir: plan_dir.clone(),
+        store_origin: link.store.get().map(|origin| origin.as_str().to_owned()),
+    };
+    let mut cache = TRANSFERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = cache.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
+    let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    let store = Arc::new(
+        StoreTransfer::new(
+            Arc::new(grants),
+            &link.base_url,
+            link.store.clone(),
+            TransferConfig::contract(plan_dir),
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    cache.retain(|k, _| k.base_url != key.base_url);
+    if cache.len() >= MAX_CACHED_TRANSFERS {
+        cache.clear();
+    }
+    cache.insert(key, Arc::clone(&store));
+    Ok(store)
+}
 
 fn refusal(message: String) -> IpcError {
     IpcError {
@@ -147,16 +191,7 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
         });
     };
     let transfer: Option<Arc<dyn ScopedFileTransfer>> = if transfer {
-        let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
-            .map_err(|error| error.to_string())?;
-        let store = StoreTransfer::new(
-            Arc::new(grants),
-            &link.base_url,
-            link.store.clone(),
-            TransferConfig::contract(link.state_dir.join("plans")),
-        )
-        .map_err(|error| error.to_string())?;
-        Some(Arc::new(store))
+        Some(cached_transfer(&link)?)
     } else {
         None
     };
@@ -988,6 +1023,56 @@ mod tests {
         assert!(
             open_cached(&hq, "crew").is_ok(),
             "crew reopens after rejoin"
+        );
+
+        hq.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_transfer_reuses_instance_per_domain_and_invalidates_on_rotation() {
+        let data_dir = TempDir::new().expect("data_dir");
+        let opener = Arc::new(FakeOpener::default());
+        let hq = Hq::new(
+            Arc::new(TestPlatform::new(data_dir.path().to_path_buf())),
+            opener as Arc<dyn keeper_ports::Opener>,
+            Arc::new(TestRoutes::new(&["alpha", "beta"])) as Arc<dyn Routes>,
+            Arc::new(NoAccount),
+            "keeper on test".to_owned(),
+            || DeviceHosts::same("test"),
+        );
+        hq.set_server("https://hq.example.org")
+            .await
+            .expect("set server");
+        hq.pair_redeem("0000-0000-0000-0000-0000-0000")
+            .await
+            .expect("pair");
+        until("alpha and beta linked", || {
+            hq.domain_link("alpha").is_some() && hq.domain_link("beta").is_some()
+        })
+        .await;
+
+        let alpha = hq.domain_link("alpha").expect("alpha link");
+        let beta = hq.domain_link("beta").expect("beta link");
+
+        let first = cached_transfer(&alpha).expect("first");
+        let second = cached_transfer(&alpha).expect("second");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated opens/seeks reuse the same StoreTransfer"
+        );
+
+        let beta_transfer = cached_transfer(&beta).expect("beta");
+        assert!(
+            !Arc::ptr_eq(&first, &beta_transfer),
+            "distinct domains keep isolated StoreTransfer instances"
+        );
+
+        let mut rotated = alpha;
+        rotated.token = "rotated-token".to_owned();
+        let after_rotation = cached_transfer(&rotated).expect("rotated");
+        assert!(
+            !Arc::ptr_eq(&first, &after_rotation),
+            "token rotation builds a new StoreTransfer and evicts the old credential"
         );
 
         hq.shutdown().await;

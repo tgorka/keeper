@@ -7,9 +7,9 @@
 //! [`crate::files_readonly_ipc::open`] does. Write-back (story 119.2): one
 //! [`WriteBack`] per held domain on its own thread, and its folder cards.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_core::vm::{IpcError, IpcErrorCode};
@@ -27,12 +27,98 @@ use crate::hq_ipc::Relayed;
 #[cfg_attr(not(desktop), allow(dead_code))]
 const ROUND_POLL: Duration = Duration::from_secs(30);
 
-/// How often write-back asks whether a pass is due (an event, a settling
-/// path's window), and the longest it goes without a full look.
-#[cfg_attr(not(desktop), allow(dead_code))]
-const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
+/// The longest write-back goes without a full look while domains are held.
 #[cfg_attr(not(desktop), allow(dead_code))]
 const WRITE_BACK_SWEEP: Duration = Duration::from_secs(60);
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+#[derive(Default)]
+struct WriteBackQueue {
+    woken: HashSet<String>,
+    nudged: bool,
+    stopping: bool,
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+#[derive(Default)]
+struct WriteBackSignal {
+    state: Mutex<WriteBackQueue>,
+    ready: Condvar,
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+impl WriteBackSignal {
+    fn wake(&self, domain: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.woken.insert(domain.to_owned());
+        self.ready.notify_all();
+    }
+
+    fn nudge(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.nudged = true;
+        self.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopping = true;
+        self.ready.notify_all();
+    }
+
+    fn take_wake(&self, domain: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .woken
+            .remove(domain)
+    }
+
+    fn clear_nudge(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nudged = false;
+    }
+
+    fn wait(&self, timeout: Option<Duration>) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = |s: &WriteBackQueue| s.stopping || s.nudged || !s.woken.is_empty();
+        let mut guard = match timeout {
+            Some(Duration::ZERO) => guard,
+            Some(duration) => {
+                self.ready
+                    .wait_timeout_while(guard, duration, |s| !pending(s))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self
+                .ready
+                .wait_while(guard, |s| !pending(s))
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        if guard.stopping {
+            return false;
+        }
+        guard.nudged = false;
+        true
+    }
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+static WRITE_BACK_SIGNAL: LazyLock<Arc<WriteBackSignal>> =
+    LazyLock::new(|| Arc::new(WriteBackSignal::default()));
+
+/// Wake the embedded write-back worker for `domain` (or all held domains when
+/// `None`).
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub(crate) fn wake_write_back(domain: Option<&str>) {
+    match domain {
+        Some(domain) => WRITE_BACK_SIGNAL.wake(domain),
+        None => WRITE_BACK_SIGNAL.nudge(),
+    }
+}
 
 /// Each held domain's write-back cards, by domain.
 static WRITE_BACK_CARDS: LazyLock<Mutex<HashMap<String, Cards>>> =
@@ -200,6 +286,9 @@ pub(crate) fn held_differ(app: &tauri::AppHandle) {
 fn roles_changed(app: &tauri::AppHandle) {
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    crate::shell_mode::notify_report();
+    wake_write_back(None);
 }
 
 /// Pin a file or folder: kept here and fetched as it arrives.
@@ -375,26 +464,61 @@ pub fn spawn_write_back_driver() -> bool {
         tracing::info!("files: keeper's background service runs the drives' write-back; the window starts none");
         return false;
     }
+    let watcher_signal = Arc::clone(&WRITE_BACK_SIGNAL);
+    tauri::async_runtime::spawn(async move {
+        while !crate::hq_ipc::started() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let Some(hq) = crate::hq_ipc::service() else {
+            return;
+        };
+        watcher_signal.nudge();
+        let mut domains = hq.domains();
+        let mut status = hq.status();
+        loop {
+            tokio::select! {
+                res = domains.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+                res = status.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+            watcher_signal.nudge();
+        }
+    });
+    let signal = Arc::clone(&WRITE_BACK_SIGNAL);
     let spawned = std::thread::Builder::new()
         .name("files-write-back".to_owned())
-        .spawn(|| {
+        .spawn(move || {
             let mut domains: HashMap<String, (WriteBack, Option<Instant>)> = HashMap::new();
             loop {
-                std::thread::sleep(WRITE_BACK_TICK);
-                let Some(hq) = crate::hq_ipc::service() else {
-                    continue;
-                };
-                let names: Vec<String> = hq
-                    .domains()
-                    .borrow()
-                    .domains
-                    .iter()
-                    .map(|entry| entry.name.clone())
-                    .collect();
-                domains.retain(|name, _| names.contains(name));
-                write_back_cards().retain(|name, _| names.contains(name));
-                for domain in names {
-                    write_back_domain(&hq, &domain, &mut domains);
+                signal.clear_nudge();
+                if let Some(hq) = crate::hq_ipc::service() {
+                    let names: Vec<String> = hq
+                        .domains()
+                        .borrow()
+                        .domains
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect();
+                    domains.retain(|name, _| names.contains(name));
+                    write_back_cards().retain(|name, _| names.contains(name));
+                    for domain in names {
+                        write_back_domain(&signal, &hq, &domain, &mut domains);
+                    }
+                } else {
+                    domains.clear();
+                    write_back_cards().clear();
+                }
+                let now_ms = now_epoch_ms();
+                let wait = next_write_back_wait(&domains, now_ms, WRITE_BACK_SWEEP);
+                if !signal.wait(wait) {
+                    return;
                 }
             }
         });
@@ -406,12 +530,43 @@ pub fn spawn_write_back_driver() -> bool {
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_millis()).ok())
+        .unwrap_or_default()
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+fn next_write_back_wait(
+    domains: &HashMap<String, (WriteBack, Option<Instant>)>,
+    now_ms: i64,
+    sweep: Duration,
+) -> Option<Duration> {
+    if domains.is_empty() {
+        return None;
+    }
+    let mut wait = sweep;
+    for (wb, last) in domains.values() {
+        if let Some(at_ms) = wb.next_settle_ms(now_ms) {
+            let due_ms = u64::try_from(at_ms.saturating_sub(now_ms).max(0)).unwrap_or(0);
+            wait = wait.min(Duration::from_millis(due_ms));
+        }
+        let sweep_due = last.map_or(Duration::ZERO, |at| sweep.saturating_sub(at.elapsed()));
+        wait = wait.min(sweep_due);
+    }
+    Some(wait)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
 fn track_cards(domain: &str, wb: &WriteBack) {
     write_back_cards().insert(domain.to_owned(), wb.cards());
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
 fn write_back_domain(
+    signal: &WriteBackSignal,
     hq: &Arc<Hq>,
     domain: &str,
     domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
@@ -421,13 +576,10 @@ fn write_back_domain(
         track_cards(domain, &wb);
         (wb, None)
     });
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_millis()).ok())
-        .unwrap_or_default();
-    // *Sync now* asked for a pass (`files_sync_ipc`); the ask is spent here.
-    let due = crate::files_sync_ipc::take_wake(domain)
+    let now_ms = now_epoch_ms();
+    // *Sync now* asked for a pass (`files_sync_ipc` or `wake_write_back`); the ask is spent here.
+    let due = signal.take_wake(domain)
+        || crate::files_sync_ipc::take_wake(domain)
         || wb.wait(Duration::ZERO)
         || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)
         || last.is_none_or(|at| at.elapsed() >= WRITE_BACK_SWEEP);
@@ -437,8 +589,80 @@ fn write_back_domain(
     *last = Some(Instant::now());
     let ran = crate::files_readonly_ipc::open(hq, domain, true)
         .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
-    if let Err(error) = ran {
-        tracing::debug!(%error, "files: a write-back pass did not run");
+    match ran {
+        Ok(_) if wb.wait(Duration::ZERO) => {
+            *last = Some(Instant::now());
+            if let Err(error) = crate::files_readonly_ipc::open(hq, domain, true)
+                .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
+            {
+                tracing::debug!(%error, "files: a write-back pass did not run");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::debug!(%error, "files: a write-back pass did not run");
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_back_signal_tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{next_write_back_wait, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP};
+
+    #[test]
+    fn idle_worker_wakes_immediately_on_enqueue_and_stops_cleanly() {
+        let signal = Arc::new(WriteBackSignal::default());
+        let worker_signal = Arc::clone(&signal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            while worker_signal.wait(None) {
+                if worker_signal.take_wake("tgdrive") {
+                    tx.send("woken").expect("sent");
+                }
+            }
+            tx.send("stopped").expect("sent");
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "idle worker must not wake spuriously"
+        );
+
+        let started = Instant::now();
+        signal.wake("tgdrive");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).expect("woken"),
+            "woken"
+        );
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        let stopping = Instant::now();
+        signal.stop();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).expect("stopped"),
+            "stopped"
+        );
+        handle.join().expect("joined");
+        assert!(stopping.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn wait_duration_blocks_indefinitely_when_empty_and_respects_sweep() {
+        let mut domains = std::collections::HashMap::new();
+        assert_eq!(
+            next_write_back_wait(&domains, 1_000, WRITE_BACK_SWEEP),
+            None
+        );
+
+        domains.insert(
+            "tgdrive".to_owned(),
+            (WriteBack::new().without_watcher(), Some(Instant::now())),
+        );
+        let wait = next_write_back_wait(&domains, 1_000, WRITE_BACK_SWEEP).expect("bounded");
+        assert!(wait <= WRITE_BACK_SWEEP && wait > Duration::from_secs(50));
     }
 }
 

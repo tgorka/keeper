@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "ios"))]
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,7 @@ use keeper_core::error::{
     VerificationError,
 };
 use keeper_core::platform::Platform;
-#[cfg(desktop)]
+#[cfg(any(desktop, target_os = "ios"))]
 use keeper_core::platform::SecretCache;
 use keeper_core::vm::{IpcError, IpcErrorCode, NavState, NotifyTarget, RecordingStatusVm};
 use keeper_matrix::account::AccountManager;
@@ -637,8 +637,8 @@ pub fn set_badge_app_handle(handle: tauri::AppHandle) {
 /// delegate to these three, so the folder-sync engine's credential reads are
 /// covered by this same instance and must NOT gain a second one.
 ///
-/// One answer is never held: [`held_here`].
-#[cfg(desktop)]
+/// One answer is never held on desktop: [`held_here`].
+#[cfg(any(desktop, target_os = "ios"))]
 static KEYCHAIN_CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
 
 /// Whether the answer for `key` may be held for the life of this process: not
@@ -950,15 +950,17 @@ impl Platform for IosPlatform {
         // an `Err` and degrades to re-login (a session-less account is skipped on restore),
         // never silent corruption.
         let _ = delete_generic_password(KEYCHAIN_SERVICE, key);
-        set_generic_password_options(value.as_bytes(), options)
-            .map_err(|e| PlatformError::Keychain(format!("could not store secret: {e}")))?;
+        let written = set_generic_password_options(value.as_bytes(), options)
+            .map_err(|e| PlatformError::Keychain(format!("could not store secret: {e}")));
+        KEYCHAIN_CACHE.invalidate(key);
+        written?;
         Ok(())
     }
 
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
         use security_framework::passwords::get_generic_password;
 
-        match get_generic_password(KEYCHAIN_SERVICE, key) {
+        KEYCHAIN_CACHE.read_through(key, || match get_generic_password(KEYCHAIN_SERVICE, key) {
             Ok(bytes) => {
                 let secret = String::from_utf8(bytes).map_err(|e| {
                     PlatformError::Keychain(format!("stored secret was not valid UTF-8: {e}"))
@@ -969,18 +971,20 @@ impl Platform for IosPlatform {
             // the match query, so an AC-protected item is still found with no prompt).
             Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(e) => Err(PlatformError::Keychain(format!("could not read secret: {e}")).into()),
-        }
+        })
     }
 
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
         use security_framework::passwords::delete_generic_password;
 
-        match delete_generic_password(KEYCHAIN_SERVICE, key) {
+        let deleted = match delete_generic_password(KEYCHAIN_SERVICE, key) {
             Ok(()) => Ok(()),
             // Deleting a missing entry is a no-op (rollback safety).
             Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
             Err(e) => Err(PlatformError::Keychain(format!("could not delete secret: {e}")).into()),
-        }
+        };
+        KEYCHAIN_CACHE.invalidate(key);
+        deleted
     }
 
     fn open_url(&self, url: &str) -> Result<(), CoreError> {

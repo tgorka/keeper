@@ -159,30 +159,89 @@ fn proc_address(text: &str) -> Option<SocketAddr> {
     Some(plain(SocketAddr::new(ip, port)))
 }
 
+fn proc_row(line: &str) -> Option<Row> {
+    let mut fields = line.split_whitespace();
+    fields.next()?;
+    let local = proc_address(fields.next()?)?;
+    let remote = proc_address(fields.next()?)?;
+    let state = u8::from_str_radix(fields.next()?, 16).ok()?;
+    let uid = fields.nth(3)?.parse().ok()?;
+    let inode = fields.nth(1)?.parse().ok()?;
+    Some(Row {
+        local,
+        remote,
+        state,
+        uid,
+        inode,
+    })
+}
+
 /// Every row of a `/proc/net/tcp` or `/proc/net/tcp6` table; `Err` when one
 /// does not read.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn proc_rows(table: &str) -> Result<Vec<Row>, ()> {
     table
         .lines()
         .skip(1)
-        .map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let field = |at: usize| fields.get(at).copied();
-            Some(Row {
-                local: proc_address(field(1)?)?,
-                remote: proc_address(field(2)?)?,
-                state: u8::from_str_radix(field(3)?, 16).ok()?,
-                uid: field(7)?.parse().ok()?,
-                inode: field(9)?.parse().ok()?,
-            })
-        })
+        .map(proc_row)
         .collect::<Option<_>>()
         .ok_or(())
 }
 
-/// The owners of the sockets of `rows` a connection to `to` could land on.
+/// Stream a `/proc/net/tcp{,6}` table line by line without per-row heap
+/// allocations, collecting the owners of sockets a connection to `to` could
+/// land on.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn scan_listening(
+    mut reader: impl std::io::BufRead,
+    to: SocketAddr,
+    owners: &mut Vec<u32>,
+) -> Result<(), ()> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).map_err(drop)? == 0 {
+        return Ok(());
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(drop)? == 0 {
+            return Ok(());
+        }
+        let row = proc_row(line.trim_end_matches(['\r', '\n'])).ok_or(())?;
+        if row.state == LISTENING && row.local.port() == to.port() && takes(row.local.ip(), to.ip())
+        {
+            owners.push(row.uid);
+        }
+    }
+}
+
+/// Stream a `/proc/net/tcp{,6}` table line by line without per-row heap
+/// allocations, short-circuiting as soon as the unique established 4-tuple
+/// from `ours` to `theirs` is found.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn scan_holding(
+    mut reader: impl std::io::BufRead,
+    ours: SocketAddr,
+    theirs: SocketAddr,
+) -> Result<FarEnd, ()> {
+    let (ours, theirs) = (plain(ours), plain(theirs));
+    let mut line = String::new();
+    if reader.read_line(&mut line).map_err(drop)? == 0 {
+        return Ok(FarEnd::Unseen);
+    }
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(drop)? == 0 {
+            return Ok(FarEnd::Unseen);
+        }
+        let row = proc_row(line.trim_end_matches(['\r', '\n'])).ok_or(())?;
+        if row.state == ESTABLISHED && row.inode != 0 && row.local == theirs && row.remote == ours {
+            return Ok(FarEnd::Held(row.uid));
+        }
+    }
+}
+
+/// The owners of the sockets of `rows` a connection to `to` could land on.
+#[cfg(test)]
 pub(crate) fn listening(rows: &[Row], to: SocketAddr) -> Vec<u32> {
     rows.iter()
         .filter(|row| {
@@ -197,7 +256,7 @@ pub(crate) fn listening(rows: &[Row], to: SocketAddr) -> Vec<u32> {
 /// Who holds the far end of the connection from `ours` to `theirs` in
 /// `rows`: the row that is that connection seen from the other side,
 /// established and taken.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn holding(rows: &[Row], ours: SocketAddr, theirs: SocketAddr) -> FarEnd {
     let (ours, theirs) = (plain(ours), plain(theirs));
     rows.iter()
@@ -262,59 +321,106 @@ pub(crate) fn lsof_holding(text: &str, ours: SocketAddr, theirs: SocketAddr) -> 
     Ok(held.map_or(FarEnd::Unseen, |(uid, _)| FarEnd::Held(uid)))
 }
 
+/// Arguments for `/usr/sbin/lsof` on `port` in `state`: narrowed to `uid`
+/// (`-a -u`) for non-root callers so `lsof` skips probing root and other
+/// users' processes, with warnings quieted (`-w`) and a 2 s stat bound (`-S 2`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn lsof_args(port: u16, state: &str, uid: u32) -> Vec<String> {
+    let mut args = vec![
+        "-nP".to_owned(),
+        "-w".to_owned(),
+        "-S".to_owned(),
+        "2".to_owned(),
+    ];
+    if uid != 0 {
+        args.extend(["-a".to_owned(), "-u".to_owned(), uid.to_string()]);
+    }
+    args.extend([
+        format!("-iTCP:{port}"),
+        format!("-sTCP:{state}"),
+        "-Fun".to_owned(),
+    ]);
+    args
+}
+
 /// How a table of `/proc/net` is read; a test gives its own.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) type ReadTable = fn(&str) -> std::io::Result<String>;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod system {
-    use std::io::ErrorKind;
+    use std::fs::File;
+    #[cfg(test)]
+    use std::io::Cursor;
+    use std::io::{BufRead, BufReader, ErrorKind};
     use std::net::SocketAddr;
 
-    use super::{holding, listening, plain, proc_rows, FarEnd, ReadTable, Row};
+    #[cfg(test)]
+    use super::ReadTable;
+    use super::{plain, scan_holding, scan_listening, FarEnd};
 
-    fn four(read: ReadTable) -> Result<Vec<Row>, ()> {
-        proc_rows(&read("/proc/net/tcp").map_err(drop)?)
-    }
-
-    /// The IPv6 table, for a connection to `to`. An IPv4 one can be taken by
-    /// an IPv6 socket, so it is asked for both; a kernel without IPv6 has no
-    /// such table, and for IPv4 that is a whole answer.
-    fn six(read: ReadTable, to: SocketAddr) -> Result<Vec<Row>, ()> {
-        match read("/proc/net/tcp6") {
-            Ok(text) => proc_rows(&text),
-            Err(error) if error.kind() == ErrorKind::NotFound && to.is_ipv4() => Ok(Vec::new()),
-            Err(_) => Err(()),
-        }
-    }
-
-    pub(crate) fn listeners_in(read: ReadTable, to: SocketAddr) -> Result<Vec<u32>, ()> {
+    pub(crate) fn listeners_with<R: BufRead>(
+        mut open: impl FnMut(&str) -> std::io::Result<R>,
+        to: SocketAddr,
+    ) -> Result<Vec<u32>, ()> {
         let to = plain(to);
-        let mut owners = listening(&six(read, to)?, to);
+        let mut owners = Vec::new();
+        match open("/proc/net/tcp6") {
+            Ok(reader) => scan_listening(reader, to, &mut owners)?,
+            Err(error) if error.kind() == ErrorKind::NotFound && to.is_ipv4() => {}
+            Err(_) => return Err(()),
+        }
         if to.is_ipv4() {
-            owners.extend(listening(&four(read)?, to));
+            let reader = open("/proc/net/tcp").map_err(drop)?;
+            scan_listening(reader, to, &mut owners)?;
         }
         Ok(owners)
     }
 
+    pub(crate) fn far_end_with<R: BufRead>(
+        mut open: impl FnMut(&str) -> std::io::Result<R>,
+        ours: SocketAddr,
+        theirs: SocketAddr,
+    ) -> Result<FarEnd, ()> {
+        // The connection has one far end: found in one table, it is not in
+        // the other, and scanning stops at the matching row.
+        let theirs = plain(theirs);
+        if theirs.is_ipv4() {
+            let reader = open("/proc/net/tcp").map_err(drop)?;
+            let held = scan_holding(reader, ours, theirs)?;
+            if held != FarEnd::Unseen {
+                return Ok(held);
+            }
+        }
+        match open("/proc/net/tcp6") {
+            Ok(reader) => scan_holding(reader, ours, theirs),
+            Err(error) if error.kind() == ErrorKind::NotFound && theirs.is_ipv4() => {
+                Ok(FarEnd::Unseen)
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listeners_in(read: ReadTable, to: SocketAddr) -> Result<Vec<u32>, ()> {
+        listeners_with(|table| read(table).map(Cursor::new), to)
+    }
+
+    #[cfg(test)]
     pub(crate) fn far_end_in(
         read: ReadTable,
         ours: SocketAddr,
         theirs: SocketAddr,
     ) -> Result<FarEnd, ()> {
-        // The connection has one far end: found in one table, it is not in
-        // the other.
-        if plain(theirs).is_ipv4() {
-            let held = holding(&four(read)?, ours, theirs);
-            if held != FarEnd::Unseen {
-                return Ok(held);
-            }
-        }
-        Ok(holding(&six(read, plain(theirs))?, ours, theirs))
+        far_end_with(|table| read(table).map(Cursor::new), ours, theirs)
     }
 
-    /// The kernel walks every socket it has to write a table, which takes a
-    /// while on a large machine: off the runtime's workers.
+    fn open_file(table: &str) -> std::io::Result<BufReader<File>> {
+        File::open(table).map(BufReader::new)
+    }
+
+    /// The kernel walks its socket table as lines are read: off the runtime's
+    /// workers.
     async fn off<T: Send + 'static>(
         work: impl FnOnce() -> Result<T, ()> + Send + 'static,
     ) -> Result<T, ()> {
@@ -322,11 +428,11 @@ pub(crate) mod system {
     }
 
     pub(super) async fn listeners(to: SocketAddr) -> Result<Vec<u32>, ()> {
-        off(move || listeners_in(|table| std::fs::read_to_string(table), to)).await
+        off(move || listeners_with(open_file, to)).await
     }
 
     pub(super) async fn far_end(ours: SocketAddr, theirs: SocketAddr) -> Result<FarEnd, ()> {
-        off(move || far_end_in(|table| std::fs::read_to_string(table), ours, theirs)).await
+        off(move || far_end_with(open_file, ours, theirs)).await
     }
 }
 
@@ -335,18 +441,14 @@ mod system {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use super::{lsof_holding, lsof_listening, plain, FarEnd};
+    use super::{lsof_args, lsof_holding, lsof_listening, plain, FarEnd};
 
     /// What `lsof` lists on `port` in `state`: the sockets of the processes
     /// this user may see, their own.
     async fn lsof(port: u16, state: &str) -> Result<String, ()> {
+        let uid = rustix::process::getuid().as_raw();
         let mut command = tokio::process::Command::new("/usr/sbin/lsof");
-        command.args([
-            "-nP",
-            &format!("-iTCP:{port}"),
-            &format!("-sTCP:{state}"),
-            "-Fun",
-        ]);
+        command.args(lsof_args(port, state, uid));
         let ran = crate::cli::output(command, Duration::from_secs(2))
             .await
             .map_err(drop)?;
@@ -381,5 +483,119 @@ mod system {
 
     pub(super) async fn far_end(_ours: SocketAddr, _theirs: SocketAddr) -> Result<FarEnd, ()> {
         Err(())
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use std::io::{self, BufRead, Read};
+
+    use super::*;
+
+    /// A `BufRead` that yields `head` line-by-line and fails if the caller keeps
+    /// reading past the matched row.
+    struct GuardedReader {
+        head: io::Cursor<Vec<u8>>,
+        reads_after_head: usize,
+    }
+
+    impl GuardedReader {
+        fn new(head: String) -> Self {
+            Self {
+                head: io::Cursor::new(head.into_bytes()),
+                reads_after_head: 0,
+            }
+        }
+    }
+
+    impl Read for GuardedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.head.read(buf)?;
+            if n == 0 {
+                self.reads_after_head += 1;
+                return Err(io::Error::other("read past early-exit match"));
+            }
+            Ok(n)
+        }
+    }
+
+    impl BufRead for GuardedReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.head.position() >= self.head.get_ref().len() as u64 {
+                self.reads_after_head += 1;
+                return Err(io::Error::other("filled buffer past early-exit match"));
+            }
+            self.head.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.head.consume(amt);
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn scan_holding_short_circuits_on_matching_established_row() {
+        let ours: SocketAddr = "127.0.0.1:40000".parse().expect("ours");
+        let theirs: SocketAddr = "127.0.0.1:3792".parse().expect("theirs");
+        let chunk = concat!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+            "   0: 0100007F:9C40 0100007F:0ED0 01 00000000:00000000 00:00000000 00000000  1000        0 11 1 0000000000000000 100 0 0 10 0\n",
+            "   1: 0100007F:0ED0 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1001        0 22 1 0000000000000000 100 0 0 10 0\n",
+        );
+        let mut reader = GuardedReader::new(chunk.to_owned());
+        assert_eq!(
+            scan_holding(&mut reader, ours, theirs),
+            Ok(FarEnd::Held(1001))
+        );
+        assert_eq!(reader.reads_after_head, 0);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn scan_listening_and_holding_fail_closed_on_truncated_rows() {
+        let to: SocketAddr = "127.0.0.1:3792".parse().expect("to");
+        let ours: SocketAddr = "127.0.0.1:40000".parse().expect("ours");
+        let truncated = concat!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+            "   0: 0100007F:0ED0 00000000:0000 0A 00000000:00000000\n",
+        );
+        let mut owners = Vec::new();
+        assert_eq!(
+            scan_listening(io::Cursor::new(truncated), to, &mut owners),
+            Err(())
+        );
+        assert_eq!(scan_holding(io::Cursor::new(truncated), ours, to), Err(()));
+    }
+
+    #[test]
+    fn lsof_args_filters_by_uid_for_non_root_and_omits_uid_for_root() {
+        assert_eq!(
+            lsof_args(3792, "LISTEN", 501),
+            vec![
+                "-nP",
+                "-w",
+                "-S",
+                "2",
+                "-a",
+                "-u",
+                "501",
+                "-iTCP:3792",
+                "-sTCP:LISTEN",
+                "-Fun",
+            ]
+        );
+        assert_eq!(
+            lsof_args(3792, "ESTABLISHED", 0),
+            vec![
+                "-nP",
+                "-w",
+                "-S",
+                "2",
+                "-iTCP:3792",
+                "-sTCP:ESTABLISHED",
+                "-Fun",
+            ]
+        );
     }
 }

@@ -13,6 +13,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -67,6 +68,7 @@ pub(super) struct Page {
 pub(super) struct View {
     held: Rc<Held>,
     page: wry::WebView,
+    visible: Arc<(Mutex<bool>, Condvar)>,
 }
 
 /// A window the page opened: never shown.
@@ -161,27 +163,86 @@ impl View {
         let web: Retained<WKWebView> = view.webview().into_super();
         watch(&web)?;
         held.page.set(web).ok()?;
+        let visible = Arc::new((Mutex::new(true), Condvar::new()));
+        let shown = Arc::clone(&visible);
         let wake = held.wake.clone();
         std::thread::spawn(move || loop {
+            {
+                let (lock, cvar) = &*shown;
+                let mut is_visible = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*is_visible {
+                    is_visible = cvar
+                        .wait(is_visible)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
             std::thread::sleep(LOOK);
-            wake.tell(Told::Look);
+            if *shown.0.lock().unwrap_or_else(PoisonError::into_inner) {
+                wake.tell(Told::Look);
+            }
         });
-        Some(Self { held, page: view })
+        Some(Self {
+            held,
+            page: view,
+            visible,
+        })
     }
 
-    /// Take the page to `url`, as a document that loads.
+    pub(super) fn set_visible(&self, visible: bool) {
+        let (lock, cvar) = &*self.visible;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let was = std::mem::replace(&mut *state, visible);
+        drop(state);
+        if visible && !was {
+            cvar.notify_all();
+            self.held.wake.tell(Told::Look);
+        }
+    }
+
+    /// Take the page to `url`, moving in place when the client is already loaded.
     pub(super) fn go(&self, url: &Url) {
         let held = &self.held;
+        held.stands();
         let next = held.next.borrow_mut().take();
+        let loading = held
+            .wanted
+            .borrow()
+            .as_ref()
+            .map(|(wanted, ..)| wanted.clone());
+        if next.is_none()
+            && url.fragment().is_none()
+            && loading.as_ref().is_some_and(|wanted| wanted == url)
+        {
+            return;
+        }
         // On its way to another address already: that one is not wanted now.
-        let now = if next.is_some() { None } else { held.address() };
+        let now = if next.is_some() || loading.is_some() {
+            None
+        } else {
+            held.address()
+        };
         match guard::way(now.as_ref(), url, false) {
             Way::There => {}
+            Way::Navigate => {
+                if let Some(script) = guard::navigate_script(url) {
+                    *held.wanted.borrow_mut() = None;
+                    if self.page.evaluate_script(&script).is_ok() {
+                        held.tell_at(url);
+                    } else {
+                        *held.wanted.borrow_mut() = Some((url.clone(), 0, Instant::now()));
+                        self.load(url.as_str());
+                    }
+                } else {
+                    *held.wanted.borrow_mut() = Some((url.clone(), 0, Instant::now()));
+                    self.load(url.as_str());
+                }
+            }
             Way::Load => {
                 *held.wanted.borrow_mut() = Some((url.clone(), 0, Instant::now()));
                 self.load(url.as_str());
             }
             Way::Anew => {
+                *held.wanted.borrow_mut() = None;
                 held.empty.set(false);
                 *held.next.borrow_mut() = Some(url.clone());
                 self.load(EMPTY);
@@ -245,7 +306,11 @@ impl Held {
         let Some(at) = self.address() else {
             return;
         };
-        if !guard::same_origin(&at, &self.origin) || *self.at.borrow() == at.path() {
+        self.tell_at(&at);
+    }
+
+    fn tell_at(&self, at: &Url) {
+        if !guard::same_origin(at, &self.origin) || *self.at.borrow() == at.path() {
             return;
         }
         *self.at.borrow_mut() = at.path().to_owned();
