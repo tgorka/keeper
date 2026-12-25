@@ -12,7 +12,7 @@ use keeper_graph_protocol::tag::normalise;
 pub use keeper_kce::e5::{DIM, PROFILE};
 pub use keeper_kce::sync::{Document, Passage};
 use keeper_kce::{e5::Encoder, engine, sync};
-use keeper_ports::{LinkState, Replica, ReplicaError, Source};
+use keeper_ports::{ErrorClass, LinkState, Replica, ReplicaError, Source};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -747,19 +747,31 @@ impl Context {
                     } => {
                         if !retryable
                             || matches!(
-                                code.as_str(),
-                                "operation.forbidden"
-                                    | "sync.credential_refused"
-                                    | "sync.forbidden"
-                                    | "sync.auth_required"
+                                e.class(),
+                                ErrorClass::Credential
+                                    | ErrorClass::Revoked
+                                    | ErrorClass::Forbidden
                             )
                         {
                             sync::deny(&binding.root);
+                            tracing::warn!(retryable, "context operation refused");
+                            return anyhow::anyhow!(UNAVAILABLE);
                         }
-                        tracing::warn!(retryable, "context operation refused");
+                        // Busy, or something went wrong there: nobody was refused.
+                        tracing::warn!(%code, "context operation put off");
+                        return anyhow::Error::new(sync::Interrupted);
                     }
-                    ReplicaError::Unheard { .. } => tracing::debug!("context offline"),
-                    _ => tracing::warn!("context transport unavailable"),
+                    ReplicaError::Unheard { .. } => {
+                        tracing::debug!("context offline");
+                        return anyhow::Error::new(sync::Interrupted);
+                    }
+                    ReplicaError::Client(_) | ReplicaError::Closed => {
+                        tracing::warn!("context transport unavailable");
+                        return anyhow::Error::new(sync::Interrupted);
+                    }
+                    ReplicaError::NotSyncing | ReplicaError::Rejected { .. } => {
+                        tracing::warn!("context is not synced here");
+                    }
                 }
                 anyhow::anyhow!(UNAVAILABLE)
             })?;
