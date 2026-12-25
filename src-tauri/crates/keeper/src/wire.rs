@@ -478,6 +478,11 @@ async fn serve(data_dir: PathBuf, lock: Arc<DataLock>) {
     tauri::async_runtime::spawn(
         Arc::clone(&core).share_figures(crate::daemon_shell::ports(), watching.clone()),
     );
+    // The recording device another program serves on this computer, if a file names one.
+    tauri::async_runtime::spawn(keeper_daemon::device_source::follow(
+        data_dir.clone(),
+        watching.clone(),
+    ));
     crate::a2ui_store::open(data_dir.clone()).await;
     core.follow_switch(data_dir, lock, crate::daemon_shell::ports(), watching)
         .await;

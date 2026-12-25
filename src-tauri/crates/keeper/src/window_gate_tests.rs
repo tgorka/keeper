@@ -150,7 +150,14 @@ fn a_journey_window_has_the_flags_and_not_the_device() {
         assert!(!admits("quick-capture", name), "{name}");
     }
     let all = registered();
-    for name in ["device_facts", "keeper_windows", "keeper_window_show"] {
+    for name in [
+        "device_facts",
+        "device_source",
+        "device_source_sync",
+        "device_source_automatic",
+        "keeper_windows",
+        "keeper_window_show",
+    ] {
         assert!(all.iter().any(|n| n == name), "{name} is registered");
         assert!(admits("main", name), "{name}");
         for label in [&journey, "quick-capture", "voice", "print-a1"] {

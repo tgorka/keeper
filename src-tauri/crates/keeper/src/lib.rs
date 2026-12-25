@@ -295,6 +295,8 @@ mod journey_places;
 #[cfg(desktop)]
 mod device_facts;
 #[cfg(desktop)]
+mod device_source_ipc;
+#[cfg(desktop)]
 mod keeper_windows;
 // The window itself: this program in a process of its own, which `main` asks
 // about before anything of keeper's or Tauri's exists.
