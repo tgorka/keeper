@@ -228,8 +228,9 @@ function Frame(props: OpenFileProps) {
   const busy = useSyncExternalStore(store.subscribe, () => store.said().busy === true);
   const { want, setModal } = file;
   useLayoutEffect(() => {
-    if (onlyFull) want("full");
-  }, [onlyFull, want]);
+    // Again whenever it is put before the person anew, which starts on the stone.
+    if (onlyFull && file.room === "stone") want("full");
+  }, [onlyFull, file.room, want]);
   useLayoutEffect(() => setModal(modal), [modal, setModal]);
 
   // Under a pen nothing moves: what changed meanwhile is taken up when it is lifted.
