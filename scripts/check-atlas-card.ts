@@ -9,7 +9,7 @@
  * It writes nothing. Run: bun run check:atlas-card (part of `bun run check`). Its own test gives it
  * another source and another page: `bun run scripts/check-atlas-card.ts <source> <page>`.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { LIMITS } from "../src/atlas-card/contract";
 import { ATLAS_CARD_PAGE, ATLAS_CARD_SOURCE, atlasCardConfig } from "../vite.atlas-card.config";
@@ -21,7 +21,9 @@ export const BUILD_COMMAND = "bun run build:atlas-card";
 export async function buildAtlasCard(source: string = ATLAS_CARD_SOURCE): Promise<string> {
   // Loaded here, so that a test under jsdom may import this file: esbuild refuses to load there.
   const { build } = await import("vite");
-  const config = atlasCardConfig(source);
+  // Where it really is: rollup follows a link in the path (macOS' temporary folder is behind one) and
+  // vite does not, so the page would lie outside its own root.
+  const config = atlasCardConfig(realpathSync(source));
   const built = await build({ ...config, build: { ...config.build, write: false } });
   const files = [built].flat().flatMap((one) => ("output" in one ? one.output : []));
   const [page] = files;
