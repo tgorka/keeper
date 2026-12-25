@@ -18,6 +18,9 @@ static UNSAVED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Apply `ui.start_fullscreen` (default on) to the desktop main window at
 /// startup (C1-REQ-08). A read failure defaults to full screen; a compositor
 /// refusal is logged and never blocks boot.
+///
+/// On Linux the window is maximized instead: full screen there covers the
+/// desktop's own bar with its workspaces, and has no space of its own as on macOS.
 #[cfg(desktop)]
 pub(crate) fn apply_start_fullscreen(app: &tauri::AppHandle) {
     use tauri::Manager as _;
@@ -37,7 +40,11 @@ pub(crate) fn apply_start_fullscreen(app: &tauri::AppHandle) {
         tracing::warn!("desktop: main window not found; cannot start full screen");
         return;
     };
-    if let Err(error) = window.set_fullscreen(true) {
+    #[cfg(target_os = "linux")]
+    let entered = window.maximize();
+    #[cfg(not(target_os = "linux"))]
+    let entered = window.set_fullscreen(true);
+    if let Err(error) = entered {
         tracing::warn!(%error, "desktop: could not enter full screen at startup");
     }
 }
