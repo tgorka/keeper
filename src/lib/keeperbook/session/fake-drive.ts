@@ -180,6 +180,11 @@ export class FakeDrive {
   get folders(): Set<string> {
     return this.server.folders;
   }
+  /** What this device's part of a live text names of the pages' own acts. */
+  localHolds(id: string): Iterable<[string, number]> {
+    return this.local.get(id)?.holds ?? [];
+  }
+
   get live(): Map<string, LiveRow> {
     return this.server.live;
   }

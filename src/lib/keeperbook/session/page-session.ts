@@ -755,7 +755,7 @@ export class Page {
     const { unsent } = this.journal;
     const acts = unsent.length > 0;
     const said = { holds: answer.holds ?? null, opening: answer.opening ?? null };
-    const believed = this.standsWhatItHolds(theirs, said);
+    const believed = !this.journal.isClaimed(said) && this.standsWhatItHolds(theirs, said);
     // Its acts are said once more, each under another name; the opening is what it is.
     if (!believed) this.journal.sayAnew();
     const told = believed ? said : { ...said, holds: null };

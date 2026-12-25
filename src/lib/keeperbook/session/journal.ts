@@ -155,6 +155,16 @@ export class Journal {
     return all;
   }
 
+  /** Whether `told` names an act of which nobody can say that it is there. */
+  isClaimed({ holds, opening }: Told): boolean {
+    return (
+      holds !== null &&
+      this.acts.some(
+        (one) => claims(one, holds) && this.known(one, { holds, opening }) === "unsure",
+      )
+    );
+  }
+
   /**
    * The live text says that it holds acts that are not in it. None of them is believed: every act gets another name, or the
    * core would take what is said again for what it has.
@@ -571,15 +581,19 @@ const nameOf = ({ by, said }: Unsent): string => (said === undefined ? by : `${b
 /** What a join says of an act of the journal `head`: in the opening the acts were given to it is a fact. */
 export function knownOf(head: JournalHead, one: Unsent, { holds, opening }: Told): Known {
   if (holds === null || one.n === undefined) return "unsure";
-  if (one.n <= (holds[nameOf(one)] ?? 0)) return "there";
   // In bytes, or in another opening, it may have come by way of the file.
   const has = ({ g, since }: { g: number; since: number }) => one.g > since && one.g <= g;
-  if (head.handed.some(has)) return "unsure";
+  // Given to another opening too: what this one names is only what a core carried over, and may not have found a place in it.
   const elsewhere = openingsOf(head).some(
     (given) => has(given) && (given.opening === null || given.opening !== opening),
   );
-  return elsewhere ? "unsure" : "not";
+  if (elsewhere) return "unsure";
+  if (claims(one, holds)) return "there";
+  return head.handed.some(has) ? "unsure" : "not";
 }
+
+const claims = (one: Unsent, holds: Readonly<Record<string, number>>): boolean =>
+  one.n !== undefined && one.n <= (holds[nameOf(one)] ?? 0);
 
 /** Of a journal from before openings were named nobody knows which it was. */
 const openingsOf = ({ openings, live }: JournalHead): readonly Given[] =>
