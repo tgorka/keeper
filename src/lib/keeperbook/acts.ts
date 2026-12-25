@@ -335,6 +335,8 @@ export interface Replay {
   readonly rows?: readonly string[];
   /** The text may hold some of the acts already. */
   readonly mayBeThere?: (index: number) => boolean;
+  /** The text is known to have the act: its words are not looked for, and not typed again. */
+  readonly isThere?: (index: number) => boolean;
   /** Whose act it is: one writer's acts arrive in their order, those of two in any. */
   readonly writer?: (index: number) => string;
 }
@@ -342,7 +344,12 @@ export interface Replay {
 /** The acts on a box of the page whose words are there; by the act's place and the box's id. */
 function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set<string> {
   const chains = new Map<string, { id: string; at: number[]; typed: Typed[] }>();
+  const found = new Set<string>();
   acts.forEach((act, index) => {
+    if (how.isThere?.(index) === true) {
+      for (const { id } of act.elements) found.add(`${index} ${id}`);
+      return;
+    }
     if (how.mayBeThere?.(index) === false) return;
     for (const { id, before, after } of act.elements) {
       const [was, is] = [read(before), read(after)];
@@ -354,7 +361,6 @@ function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set
       chains.set(key, chain);
     }
   });
-  const found = new Set<string>();
   for (const { id, at, typed } of chains.values()) {
     const now = page.doc.elements.get(id);
     if (now?.type !== "text") continue;
@@ -531,9 +537,10 @@ export function without(text: string, erased: Erased): string {
  * The page `text` with everything `shown` has beside it, where nobody can tell which of the two is the
  * newer: a file while its live text ran ahead, or a live text that has not taken a file's change in yet.
  * What only one of them holds stays, since a stroke too many is erased and one too few is gone; but for what
- * was seen to go from the page: `erased` has the revision each had then.
+ * was seen to go from the page: `erased` has the revision each had then. A text known to be the `newest` keeps all it has:
+ * who put it back there knew.
  */
-export function together(text: string, shown: string, erased: Erased = {}): string {
+export function together(text: string, shown: string, erased: Erased = {}, newest = false): string {
   if (text === shown) return text;
   const lines = readLines(text);
   let state: PageState = { text, lines, doc: assemble(lines, null) };
@@ -558,7 +565,7 @@ export function together(text: string, shown: string, erased: Erased = {}): stri
     state = patch(state, splices);
   };
   const gone = [...state.doc.elements.values()].filter(
-    ({ id, rev }) => !other.elements.has(id) && rev <= (erased[id] ?? -1),
+    ({ id, rev }) => !newest && !other.elements.has(id) && rev <= (erased[id] ?? -1),
   );
   if (gone.length > 0) {
     step(opSplices(state, { kind: "remove", ids: gone.map(({ id }) => id) }, context));

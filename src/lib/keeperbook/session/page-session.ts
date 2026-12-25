@@ -1205,7 +1205,7 @@ export class Page {
     const { doc } = this.inner;
     const known = this.again(text);
     const erased = { ...this.erased, ...gone };
-    const next = this.ahead ? together(known, this.inner.text, erased) : known;
+    const next = this.ahead ? together(known, this.inner.text, erased, true) : known;
     // The file and the unsent acts are all the page has: it is not ahead any more.
     if (next === known) this.ahead = false;
     this.revision = now.revision;

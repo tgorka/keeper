@@ -63,10 +63,13 @@ export function recovered(
     { ...gone },
     ...kept.map(({ head, text }) => ({ ...text?.erased, ...head.erased })),
   );
-  for (const { text: page } of kept) {
+  const used = new Set<KeptJournal>();
+  for (const one of kept) {
+    const { text: page } = one;
     if (page === null) continue;
     const stand = { ...page, text: without(page.text, erased) };
     if (now === null) {
+      used.add(one);
       now = { ...stand, erased };
       continue;
     }
@@ -80,24 +83,26 @@ export function recovered(
     // Nothing was written to the file since, so what the page had is newer in all of it.
     const holdsFile: boolean = stand.revision !== null && !movedOn && !now.ahead;
     const text: string = holdsFile ? stand.text : together(now.text, stand.text, erased);
+    used.add(one);
     now = { text, revision: now.revision, ahead: true, erased };
   }
   if (now === null) return null;
-  const again = (under: string): string =>
-    kept.reduce(
-      (text, { head, acts }) =>
-        replay(
-          text,
-          acts.map(({ act }) => act),
-          {
-            mayBeThere: (index) => acts[index].g <= head.within || wasGiven(head, acts[index].g),
-            writer: (index) => acts[index].by,
-          },
-        ),
-      under,
-    );
-  const text = again(now.text);
+  /** The journals whose kept page is in the text: with it the acts that page held. */
+  const again = (under: string, held: ReadonlySet<KeptJournal>): string =>
+    kept.reduce((text, one) => {
+      const { head, acts } = one;
+      return replay(
+        text,
+        acts.map(({ act }) => act),
+        {
+          mayBeThere: (index) => wasGiven(head, acts[index].g),
+          isThere: (index) => held.has(one) && acts[index].g <= head.within,
+          writer: (index) => acts[index].by,
+        },
+      );
+    }, under);
+  const text = again(now.text, used);
   // The file and the unsent acts are all there is: it is not ahead of anything.
-  const ahead = now.ahead && (file === null || again(file.text) !== text);
+  const ahead = now.ahead && (file === null || again(file.text, new Set()) !== text);
   return { ...now, text, ahead };
 }
