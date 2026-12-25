@@ -183,7 +183,8 @@ describe("acts and the text they touch", () => {
     expect(model.doc.meta).toEqual({ title: "Two & more", template: "music", width: 2400 });
     act(model, (m) => m.undo());
     expect([...model.doc.elements.keys()].sort()).toEqual([a.id, b.id, c.id].sort());
-    expect(model.doc.meta.title).toBe("Page");
+    // The title is the file's name: it stays.
+    expect(model.doc.meta).toEqual({ title: "Two & more", template: "dots", width: 1200 });
     act(model, (m) => m.undo());
     expect(model.doc.elements.size).toBe(0);
     expect(model.canUndo).toBe(false);
@@ -457,6 +458,116 @@ describe("undo is one's own", () => {
     expect(at(model, a.id).x).toBe(500);
   });
 
+  describe("words", () => {
+    const start = "Meet at 10, bring tea";
+    /** I write `mine`, others write each of `theirs` after that; what undo makes of it. */
+    const written = (from: string, mine: string, theirs: readonly string[]) => {
+      const model = open();
+      const it = box({ band: band(model, 1), html: from });
+      meanwhile(model, (ada) => ada.apply({ kind: "add", elements: [it] }));
+      model.apply({ kind: "text", id: it.id, html: mine });
+      for (const html of theirs) {
+        meanwhile(model, (ada) => ada.apply({ kind: "text", id: it.id, html }));
+      }
+      const words = () => (model.doc.elements.get(it.id) as TextElement).html;
+      return { model, words, id: it.id };
+    };
+
+    it.each([
+      ["the same letter", "Meet at 11, bring tea", ["Meet at 12, bring tea"]],
+      [
+        "the same letter and back",
+        "Meet at 11, bring tea",
+        ["Meet at 12, bring tea", "Meet at 11, bring tea"],
+      ],
+      [
+        "what I put in, away and back",
+        "Meet us at 10, bring tea",
+        [start, "Meet us at 10, bring tea"],
+      ],
+      ["the letter beside it", "Meet at 11, bring tea", ["Meet at 21, bring tea"]],
+      ["a letter put in beside it", "Meet at 11, bring tea", ["Meet at 115, bring tea"]],
+      [
+        "a letter inside what I put in",
+        "Meet at 10, bring green tea",
+        ["Meet at 10, bring grey tea"],
+      ],
+      ["my letter taken out", "Meet at 11, bring tea", ["Meet at 1, bring tea"]],
+      ["the place of what I took out", "Meet at 10", ["Meet at 10 or 11"]],
+      ["one of two places I changed", "Greet at 11, bring tea", ["Greet at 12, bring tea"]],
+      ["everything", "Meet at 11, bring tea", ["Come at noon"]],
+      ["a tag of mine", "<b>Meet</b> at 10, bring tea", ["<b>Meet at</b> 10, bring tea"]],
+    ])("undo leaves the words alone when somebody changed %s", (_, mine, theirs) => {
+      const { model, words } = written(start, mine, theirs);
+      expect(act(model, (m) => m.undo())).toEqual([]);
+      expect(words()).toBe(theirs[theirs.length - 1]);
+      expect(model.canRedo).toBe(false);
+    });
+
+    it.each([
+      [
+        "behind it",
+        "Meet at 11, bring tea",
+        "Meet at 11, bring tea and milk",
+        "Meet at 10, bring tea and milk",
+      ],
+      [
+        "before it",
+        "Meet at 11, bring tea",
+        "We meet at 11, bring tea",
+        "We meet at 10, bring tea",
+      ],
+      [
+        "between two places of mine",
+        "Greet at 11, bring tea",
+        "Greet us at 11, bring tea",
+        "Meet us at 10, bring tea",
+      ],
+      [
+        "right behind what I put in",
+        "Meet at 10, bring tea!",
+        "Meet at 10, bring tea! Yes",
+        "Meet at 10, bring tea Yes",
+      ],
+      [
+        "on both sides of what I put in",
+        "Meet us at 10, bring tea",
+        "Meet all us two at 10, bring tea",
+        "Meet all two at 10, bring tea",
+      ],
+      [
+        "inside a tag of mine",
+        "<b>Meet at 10</b>, bring tea",
+        "<b>Meet us at 10</b>, bring tea",
+        "Meet us at 10, bring tea",
+      ],
+    ])("undo takes back my words when somebody wrote %s, and redo brings them again", (_, mine, theirs, wanted) => {
+      const { model, words } = written(start, mine, [theirs]);
+      act(model, (m) => m.undo());
+      expect(words()).toBe(wanted);
+      act(model, (m) => m.redo());
+      expect(words()).toBe(theirs);
+    });
+
+    it("redo follows the same rule", () => {
+      const { model, words, id } = written(start, "Meet at 11, bring tea", []);
+      act(model, (m) => m.undo());
+      meanwhile(model, (ada) => ada.apply({ kind: "text", id, html: "Meet at 12, bring tea" }));
+      expect(act(model, (m) => m.redo())).toEqual([]);
+      expect(words()).toBe("Meet at 12, bring tea");
+    });
+
+    it("look and words of one act go back together or not at all", () => {
+      const model = open();
+      const it = box({ band: band(model, 1), html: start });
+      meanwhile(model, (ada) => ada.apply({ kind: "add", elements: [it] }));
+      model.apply({ kind: "replace", elements: [{ ...it, size: "large", html: "Meet at 11" }] });
+      meanwhile(model, (ada) => ada.apply({ kind: "text", id: it.id, html: "Meet at 12" }));
+      expect(act(model, (m) => m.undo())).toEqual([]);
+      expect(model.doc.elements.get(it.id)).toMatchObject({ size: "large", html: "Meet at 12" });
+    });
+  });
+
   it("still takes back my stroke when somebody closed the row under it", () => {
     const model = open(4);
     const ada = other(model);
@@ -609,7 +720,51 @@ describe("undo and what belongs to the whole page", () => {
     expect(model.doc.meta.width).toBe(2400);
   });
 
-  it("leaves title, template and width once somebody else has set them", () => {
+  it("makes the page wide again for ink that comes back, and keeps the paper somebody chose", () => {
+    const model = createPageModel(newPageText({ title: "Page", bands: 3, template: "board" }));
+    const marks = [far(model, 1701), far(model, 1961)];
+    model.apply({ kind: "add", elements: marks });
+    model.apply({ kind: "remove", ids: marks.map((it) => it.id) });
+    hers(model, { kind: "meta", meta: { template: "ruled", width: 1200 } });
+    act(model, (m) => m.undo());
+    expect(model.doc.meta).toMatchObject({ template: "ruled", width: 2400 });
+    expect([...parsePage(model.text).elements.values()].map((it) => it.x)).toEqual([1701, 1961]);
+    act(model, (m) => m.redo());
+    expect(model.doc.meta.width).toBe(1200);
+    expect(model.doc.elements.size).toBe(0);
+  });
+
+  it("does the same for ink that is moved back, and leaves the page narrow for ink that fits", () => {
+    for (const [x, width] of [
+      [1700, 2400],
+      [300, 1200],
+    ]) {
+      const model = createPageModel(newPageText({ title: "Page", bands: 3, width: 2400 }));
+      const mark = far(model, x);
+      model.apply({ kind: "add", elements: [mark] });
+      model.apply({ kind: "replace", elements: [{ ...mark, x: 100 }] });
+      hers(model, { kind: "meta", meta: { width: 1200 } });
+      act(model, (m) => m.undo());
+      expect(model.doc.meta.width).toBe(width);
+      expect(model.doc.elements.get(mark.id)?.x).toBe(x);
+    }
+  });
+
+  it("knows nothing of the title: a rename is no act to take back, and loses none", () => {
+    const model = open();
+    const mine = far(model, 100);
+    model.apply({ kind: "add", elements: [mine] });
+    model.undo();
+    expect(act(model, (m) => m.apply({ kind: "meta", meta: { title: "Afternoon" } }))).toHaveLength(
+      1,
+    );
+    expect([model.canUndo, model.canRedo]).toEqual([false, true]);
+    act(model, (m) => m.redo());
+    act(model, (m) => m.undo());
+    expect(model.doc.meta.title).toBe("Afternoon");
+  });
+
+  it("leaves template and width once somebody else has set them", () => {
     const model = open();
     model.apply({ kind: "meta", meta: { title: "Mine", template: "ruled", width: 2400 } });
     hers(model, { kind: "meta", meta: { title: "Hers" } });
