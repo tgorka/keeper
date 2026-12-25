@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use keeper_accounts_api::Role;
-use keeper_files::module::put;
+use keeper_files::module::{answer, put};
 use keeper_files::{Files, Layout};
 use keeper_files_api::catalogue::PutInput;
 use keeper_files_api::rows::Lifecycle;
@@ -68,6 +68,19 @@ fn put_input(more: Value, bytes: &[u8]) -> PutInput {
         input[key] = value.clone();
     }
     serde_json::from_value(input).expect("a put")
+}
+
+fn delete(files: &Files, (entry, revision): &(String, String)) -> Result<Value, OpError> {
+    let input = json!({
+        "target": {"server": SERVER_URL, "domain": DOMAIN},
+        "entry": entry,
+        "expected_revision": revision,
+    });
+    answer(files, "files.delete", input)
+}
+
+fn delete_input(entry: &str, revision: &str) -> (String, String) {
+    (entry.to_owned(), revision.to_owned())
 }
 
 fn refused(answer: Result<Value, OpError>, reason: &str) -> Value {
@@ -199,6 +212,7 @@ fn offline_a_put_waits_at_its_revision_and_a_second_one_is_refused() {
     assert!(kept.get("revision").is_none());
     let detail = refused(put(&files, &put_input(more, b"three")), "files.changed");
     assert_eq!(detail["waiting"], true);
+    refused(delete(&files, &delete_input(&page, &read)), "files.changed");
 
     device.replica.set_online(true);
     files.flush().expect("sent");
@@ -256,6 +270,56 @@ fn two_callers_make_one_file_of_one_name() {
         device.replica.pull();
     }
     assert_eq!(live_names(&world).len(), 12);
+}
+
+#[test]
+fn a_delete_takes_only_the_revision_that_was_read() {
+    let world = World::new();
+    let copy = world.file(&world.root, "copy.html", b"one");
+    let device = Device::new(&world, "dev.1");
+    let files = device.files(&world);
+    let read = device.revision(&world, &copy);
+    // Somebody writes into it, and this device has not heard of it.
+    let cid = world.store.seed(b"a fresh stroke");
+    world.server.replace_file("owner", &copy, &cid, 14);
+    refused(delete(&files, &delete_input(&copy, &read)), "files.changed");
+    let now = device.revision(&world, &copy);
+    let detail = refused(delete(&files, &delete_input(&copy, &read)), "files.changed");
+    assert_eq!(detail["revision"], now.as_str());
+    assert_eq!(live_names(&world), ["copy.html"]);
+    delete(&files, &delete_input(&copy, &now)).expect("at its revision");
+    assert!(live_names(&world).is_empty());
+}
+
+/// One writes into the file as the other deletes it: whichever comes first, the bytes of an
+/// accepted put are never deleted by somebody who had not read them.
+#[test]
+fn a_delete_and_a_put_in_a_race_lose_nothing() {
+    let world = World::new();
+    let device = Device::new(&world, "dev.1");
+    for turn in 0..12 {
+        let page = world.file(&world.root, &format!("p{turn}.html"), b"one");
+        let read = device.revision(&world, &page);
+        let answers = race(&device, &world, |files, who| {
+            if who == 0 {
+                delete(files, &delete_input(&page, &read))
+            } else {
+                let more = json!({"entry": page, "expected_revision": read});
+                put(files, &put_input(more, b"two"))
+            }
+        });
+        let there = world.server.entry(&page).expect("the row");
+        match (&answers[0], &answers[1]) {
+            (Ok(_), Err(_)) => assert_ne!(there.lifecycle, Lifecycle::Live),
+            (Err(lost), Ok(won)) => {
+                assert_eq!(lost.reason, "files.changed");
+                assert_eq!(there.lifecycle, Lifecycle::Live);
+                assert_eq!(there.content_id.as_deref(), won["content_id"].as_str());
+            }
+            both => panic!("one of the two is done: {both:?}"),
+        }
+    }
+    assert_eq!(world.live_copies(), Vec::<String>::new());
 }
 
 #[test]

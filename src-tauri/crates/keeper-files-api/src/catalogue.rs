@@ -648,6 +648,11 @@ pub struct DeleteInput {
     /// The drive-relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The revision the caller read. The delete is refused (`files.changed`)
+    /// when this device has the entry at another one, or a put of it still
+    /// waits here, and the server is asked to delete that very revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
     /// Submit the change as a proposal instead of applying it directly.
     #[serde(default)]
     pub propose: bool,
@@ -1176,6 +1181,9 @@ pub fn move_to_proposal(input: &Value) -> Result<Value, OpError> {
 /// `INVALID_ARGUMENT`: `input` is not a delete's.
 pub fn delete_to_proposal(input: &Value) -> Result<Value, OpError> {
     let deleted: DeleteInput = decoded(input)?;
+    if deleted.expected_revision.is_some() {
+        return Err(OpError::invalid_argument("", PROPOSAL_RELIES_ON_NOTHING));
+    }
     encoded(&ProposeInput {
         target: deleted.target,
         file: None,
