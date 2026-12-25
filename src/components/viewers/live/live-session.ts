@@ -219,6 +219,15 @@ export interface LiveAttachOptions {
   readonly writer?: string;
 }
 
+/** What is known when the core did not answer. */
+const NO_ANSWER: Omit<RawLiveEditAnswer, "doc_version"> = {
+  dirty: true,
+  can_undo: false,
+  can_redo: false,
+  flushed: false,
+  outbox_pending: 0,
+};
+
 /** Cores that take no `writer` with an edit: they are asked without from then on. */
 const withoutWriters = new WeakSet<CoreClient>();
 
@@ -253,6 +262,8 @@ export class LiveFileSession {
   private applied: number | null = null;
   private calling = false;
   private heldEvents: RawLiveFollowEvent[] = [];
+  /** The core is at a version whose text did not come with it: nothing is counted on until it is asked for. */
+  private missesText = false;
   private pumpPromise: Promise<void> | null = null;
   private wantImmediateFlush = false;
   private remoteChangeListeners = new Set<(change: ChangeSet) => void>();
@@ -559,6 +570,10 @@ export class LiveFileSession {
         // Counted over all windows: it says nothing of this one's edits.
         this.writer === null ? (ev.last_applied_edit_id ?? 0) : 0,
       );
+    } else if (ev.doc_version > this.collab.shadowVersion && !this.collab.hasInFlight) {
+      // Left out because the page wrote it itself, and it did not: another text belongs to that version.
+      this.missesText = true;
+      void this.triggerPump(false);
     }
 
     this.takePeers(ev.peers);
@@ -684,6 +699,46 @@ export class LiveFileSession {
     return (await callRaw("files.live_edit", asked)) as RawLiveEditAnswer;
   }
 
+  /**
+   * Asks the core for its text, and whether it came. An edit on a version it does not keep is answered with the whole
+   * text and changes nothing, whoever asks.
+   */
+  private async askText(): Promise<boolean> {
+    let res: RawLiveEditAnswer;
+    try {
+      res = await this.edit({
+        base_version: 0,
+        client_edit_id: this.nextEditId,
+        splices: [{ from: 0, to: 0, insert: "" }],
+        flush: false,
+      });
+    } catch (error: unknown) {
+      logFailure("files.live_edit")(error);
+      res = { ...NO_ANSWER, doc_version: this.collab.shadowVersion };
+    }
+    if (this.disposed) return false;
+    if (typeof res.text !== "string") {
+      this.calling = false;
+      // A host that keeps its own work joins anew; any other asks again with its next edit.
+      if (this.writer !== null) this.emit({ ...this.state, closed: true });
+      return false;
+    }
+    this.missesText = false;
+    const viewChange = this.collab.receiveFromCore(
+      res.doc_version,
+      res.text,
+      this.collab.lastAppliedEditId,
+    );
+    this.emit({
+      ...this.state,
+      dirty: res.dirty || this.collab.hasLocalPending,
+      peers: this.collab.mapPeersToView(this.rawPeers),
+    });
+    this.dispatchRemoteViewChange(viewChange);
+    this.takeHeldEvents();
+    return true;
+  }
+
   /** What the core told while an edit was out. */
   private takeHeldEvents(): void {
     const { heldEvents } = this;
@@ -716,10 +771,13 @@ export class LiveFileSession {
 
   private async runPumpLoop(): Promise<void> {
     let resyncRetries = 0;
+    // A reader has nothing to send, and has to have the right text all the same.
+    if (this.missesText && !this.disposed && !(await this.askText())) return;
 
     while (!this.disposed && this.state.role === "editor" && !this.state.roleLost) {
       // Ended by an edit without an answer: nothing goes after it.
       if (this.writer !== null && this.state.closed) break;
+      if (this.missesText && !(await this.askText())) break;
       const flushFlag = this.wantImmediateFlush;
       const batch = this.collab.takeNextInFlight(this.nextEditId + 1);
       if (batch === null) {
@@ -784,6 +842,9 @@ export class LiveFileSession {
       if (accepted) {
         resyncRetries = 0;
         this.noteAnswer(res, true);
+        // More changed than this edit, and the answer does not say what.
+        const skipped = res.doc_version > this.collab.shadowVersion + 1;
+        if (typeof res.text !== "string" && skipped) this.missesText = true;
         const viewChange = this.collab.ackInFlight(
           batch.editId,
           res.doc_version,
@@ -806,10 +867,13 @@ export class LiveFileSession {
         continue;
       }
 
+      // Without its text the core's version says nothing: the page stays where it is, and asks.
+      const refusedAt = typeof res.text === "string" ? res.doc_version : this.collab.shadowVersion;
+      if (refusedAt < res.doc_version) this.missesText = true;
       if (res.refused_code === "files_live.resync") {
         const viewChange = this.collab.resyncInFlight(
           batch.editId,
-          res.doc_version,
+          refusedAt,
           res.text ?? this.collab.shadowString,
           own ?? this.collab.lastAppliedEditId,
         );
@@ -831,7 +895,7 @@ export class LiveFileSession {
       // Reconcile shadow with core while keeping the person's letters on screen marked as not taken.
       const viewChange = this.collab.rejectInFlight(
         batch.editId,
-        res.doc_version,
+        refusedAt,
         res.text ?? this.collab.shadowString,
         own ?? this.collab.lastAppliedEditId,
       );
@@ -962,11 +1026,15 @@ export class LiveFileSession {
     })) as RawLiveCheckpointAnswer;
     let viewChange: ChangeSet | null = null;
     if (!this.disposed) {
-      viewChange = this.collab.receiveFromCore(
-        res.doc_version,
-        res.text,
-        this.writer === null ? (res.last_applied_edit_id ?? this.collab.lastAppliedEditId) : 0,
-      );
+      // Whether this text has an edit that went out meanwhile, only that edit's answer tells a writer. What else is new
+      // in it comes with the events.
+      if (this.writer === null || !this.calling) {
+        viewChange = this.collab.receiveFromCore(
+          res.doc_version,
+          res.text,
+          this.writer === null ? (res.last_applied_edit_id ?? this.collab.lastAppliedEditId) : 0,
+        );
+      }
       const stillDirty = res.dirty || this.collab.hasLocalPending;
       this.emit({
         ...this.state,
