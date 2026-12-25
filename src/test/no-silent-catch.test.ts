@@ -32,6 +32,8 @@ function scanned(path: string): boolean {
     !/\.test\.(ts|tsx)$/.test(rel) &&
     !rel.startsWith("components/ui/") &&
     !rel.startsWith("test/") &&
+    // Keeperbook's trial against a real server: test apparatus the app never imports.
+    !rel.startsWith("lib/keeperbook/real/") &&
     !rel.startsWith("lib/ipc/gen/") &&
     !rel.endsWith(".d.ts")
   );
