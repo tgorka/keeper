@@ -347,6 +347,7 @@ export class Page {
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
         mayBeThere: (index) => this.journal.mayBeThere(unsent[index].g),
+        writer: (index) => unsent[index].by,
       },
     );
   }
@@ -1273,8 +1274,9 @@ export class Page {
       for (const { release } of orphans) release();
       return;
     }
-    const acts = orphans.flatMap((one) => one.acts.map(({ act }) => act));
-    const text = replay(this.inner.text, acts);
+    const theirs = orphans.flatMap((one) => one.acts);
+    const acts = theirs.map(({ act }) => act);
+    const text = replay(this.inner.text, acts, { writer: (index) => theirs[index].by });
     // Done on a live page it may stand in the live text already, whatever the file has.
     if (orphans.some((one) => one.text?.ahead === true)) this.ahead = true;
     void this.journal.adopt(orphans, this.stand(text));

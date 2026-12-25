@@ -58,7 +58,10 @@ export function recovered(file: FileText | null, kept: readonly KeptJournal[]): 
         replay(
           text,
           acts.map(({ act }) => act),
-          { mayBeThere: (index) => wasGiven(head, acts[index].g) },
+          {
+            mayBeThere: (index) => wasGiven(head, acts[index].g),
+            writer: (index) => acts[index].by,
+          },
         ),
       under,
     );

@@ -56,6 +56,8 @@ export interface JournalAct {
   readonly journal: string;
   /** The generation: acts are numbered as they were done. */
   readonly g: number;
+  /** The writer that did it, whose journal it was at first. */
+  readonly by: string;
   readonly act: PageAct;
 }
 
