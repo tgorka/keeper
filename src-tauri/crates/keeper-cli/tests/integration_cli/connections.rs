@@ -219,13 +219,20 @@ impl Hq {
         self.standin.put_config(DOMAIN, &key, text);
     }
 
+    /// Where `client` keeps what it knows for `module`. Short: a socket lies
+    /// under it, and macOS' temporary folder leaves 55 of a path's 104 bytes.
+    fn state(&self, module: &str, client: &str) -> std::path::PathBuf {
+        let whose = client.rsplit('.').next().unwrap_or(client);
+        self.dir.path().join(format!("{whose}.{module}"))
+    }
+
     /// `keeper-cli --json <module> <the domain's arguments> <rest>`.
     fn command(&self, module: &str, client: &str, rest: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         command
             .arg(module)
             .arg("--state")
-            .arg(self.dir.path().join(format!("{client}.{module}")))
+            .arg(self.state(module, client))
             .args(["--url", &self.standin.url()])
             .args(["--database", DOMAIN, "--actor", TOOL, "--client", client])
             .arg("--token-file")
@@ -1301,7 +1308,7 @@ fn a_state_in_use_says_to_come_back() {
     let hq = Hq::new();
     hq.configure("github", &document());
     hq.claim();
-    let state = hq.dir.path().join(format!("{CLIENT}.connections"));
+    let state = hq.state("connections", CLIENT);
     let lock = keeper_wire_api::DataLock::acquire(&state, "a test").unwrap();
     let (code, answer) = hq.ask("connections", &["ls", "--json"]);
     assert_eq!((code, &answer["code"]), (1, &json!("busy")));
