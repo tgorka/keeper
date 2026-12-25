@@ -992,6 +992,10 @@ pub const VOICE_WAKE_EVENT: &str = "keeper://voice-wake";
 /// and turn after synced or seeded settings land, and announce the updated
 /// wake view model. Never arms listening remotely.
 pub(crate) fn settings_applied() {
+    // Only synced records call this, and none sync in this window beside the service.
+    if crate::hq_ipc::in_daemon_mode() {
+        return;
+    }
     {
         let mut voice = voice();
         let Some(data_dir) = voice.data_dir.clone() else {

@@ -300,6 +300,11 @@ pub(crate) fn apply_live_effects(
 ) {
     use tauri::Manager;
 
+    // With the service, no record of the person's settings syncs in this window,
+    // and what these effects reach (the notes, the tray's notes) is not its own.
+    if crate::hq_ipc::in_daemon_mode() {
+        return;
+    }
     if keys.is_empty() {
         return;
     }
