@@ -355,7 +355,11 @@ export interface InFlightBatch {
   readonly splices: readonly LiveSplice[];
 }
 
+/** How the change between two whole texts is told: letter by letter unless a host knows better. */
+export type TextDiff = (prev: string, next: string) => ChangeSet;
+
 export class CollabDocState {
+  private readonly diff: TextDiff;
   private _shadow: Text;
   private _shadowVersion: number;
   private _lastAppliedEditId: number;
@@ -365,7 +369,13 @@ export class CollabDocState {
   private _unsent: ChangeSet;
   private _refusedPending = false;
 
-  constructor(initialText: string, initialVersion: number, initialEditId = 0) {
+  constructor(
+    initialText: string,
+    initialVersion: number,
+    initialEditId = 0,
+    diff: TextDiff = changeSetBetweenStrings,
+  ) {
+    this.diff = diff;
     this._shadow = textFromString(initialText);
     this._shadowVersion = initialVersion;
     this._lastAppliedEditId = initialEditId;
@@ -383,14 +393,15 @@ export class CollabDocState {
     serverText: string,
     serverVersion: number,
     serverLastEditId = 0,
+    diff: TextDiff = changeSetBetweenStrings,
   ): { state: CollabDocState; viewChange: ChangeSet | null } {
-    const state = new CollabDocState(serverText, serverVersion, serverLastEditId);
+    const state = new CollabDocState(serverText, serverVersion, serverLastEditId, diff);
     if (typedBase === currentViewText) {
-      const viewChange = changeSetBetweenStrings(currentViewText, serverText);
+      const viewChange = diff(currentViewText, serverText);
       return { state, viewChange: viewChange.empty ? null : viewChange };
     }
-    const remoteFromBase = changeSetBetweenStrings(typedBase, serverText);
-    const localDuringJoin = changeSetBetweenStrings(typedBase, currentViewText);
+    const remoteFromBase = diff(typedBase, serverText);
+    const localDuringJoin = diff(typedBase, currentViewText);
     const mappedLocal = localDuringJoin.map(remoteFromBase, true);
     const viewChange = remoteFromBase.map(localDuringJoin, false);
     state._unsent = mappedLocal;
@@ -496,7 +507,7 @@ export class CollabDocState {
 
     if (includesInFlight && this._inFlight !== null) {
       const expectedAfterInFlight = this._inFlight.apply(this._shadow);
-      const correction = changeSetBetweenStrings(expectedAfterInFlight.toString(), coreText);
+      const correction = this.diff(expectedAfterInFlight.toString(), coreText);
       const viewChange = correction.map(this._unsent, false);
       this._unsent = this._unsent.map(correction, true);
       this._shadow = newShadow;
@@ -513,7 +524,7 @@ export class CollabDocState {
       return null;
     }
 
-    const remote = changeSetBetweenStrings(this._shadow.toString(), coreText);
+    const remote = this.diff(this._shadow.toString(), coreText);
     let viewChange: ChangeSet;
     if (this._inFlight !== null) {
       const mappedInFlight = this._inFlight.map(remote, true);
