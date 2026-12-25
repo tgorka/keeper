@@ -915,6 +915,95 @@ fn a_draft_is_taken_over_into_another_opening_once() {
     once(&server.live_text(PAGE).expect("open"), "Q");
 }
 
+/// The last person to leave closes the file while this one opens it, whom they have not seen yet:
+/// it is opened again before this person's eyes, and what they write arrives.
+#[test]
+fn a_file_closed_by_another_as_it_is_opened_stays_open() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    let close = || {
+        let closed = server
+            .state
+            .lock()
+            .expect("server")
+            .close_live("person-a", PAGE, None);
+        closed.expect("closed");
+    };
+    close();
+    until("it is open again", || {
+        assert!(!tick(&page), "it is not closed before the person's eyes");
+        server.live_text(PAGE).is_some()
+    });
+    append(&page, "<p id=d>written</p>");
+    until("the server has it", || {
+        tick(&page);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("written"))
+    });
+    until("nothing waits", || {
+        tick(&page);
+        let mut open = page.lock().expect("session");
+        open.sync_from_replica(now_ms()).outbox_pending == 0
+    });
+
+    // Closed once more, it is closed; and that is no loss of a role.
+    close();
+    until("the page is closed", || tick(&page));
+    let mut open = page.lock().expect("session");
+    let answer = open.edit(&[splice_at(0, "late")], true);
+    assert!(!answer.accepted);
+    assert_eq!(answer.refused_code.as_deref(), Some("files_live.not_open"));
+}
+
+/// A role is lost when the server says so of this person, and by nothing else: not when an edit is
+/// refused because its scope is gone, and the question behind it is not answered or refused for a
+/// reason that has nothing to do with them. What they wrote goes on as soon as it can.
+#[test]
+fn a_role_is_lost_only_when_the_server_says_so() {
+    for refused_with in ["sync.forbidden", "sync.scope_revoked"] {
+        let server = world();
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let files = tablet.start(&server);
+        let page = open(&files);
+        let says = |status, edits| {
+            let mut state = server.state.lock().expect("server");
+            (state.status_says, state.edits_say) = (status, edits);
+        };
+        says(Some("graph.map_closed"), Some(refused_with));
+        append(&page, "<p id=d>mine</p>");
+        let replica = Arc::clone(&page.lock().expect("session").source().replica);
+        until("the edit is refused", || {
+            replica.sync_now();
+            let writes = replica.row_writes("files_live", PAGE, None);
+            writes.is_ok_and(|writes| !writes.refused.is_empty())
+        });
+        for _ in 0..5 {
+            let mut open = page.lock().expect("session");
+            let seen = open.sync_from_replica(now_ms());
+            assert!(!seen.role_lost && !seen.closed, "{refused_with}");
+            assert_eq!(seen.role, LiveRole::Editor);
+            assert_eq!(seen.refused_code, None);
+        }
+        says(None, None);
+        until("the server has it", || {
+            tick(&page);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("mine"))
+        });
+        once(&server.live_text(PAGE).expect("open"), "mine");
+
+        // And when it does say so, it is lost.
+        says(Some("files_live.not_editor"), Some(refused_with));
+        append(&page, "<p id=e>more</p>");
+        until("the role is lost", || {
+            tick(&page);
+            page.lock().expect("session").role() == LiveRole::None
+        });
+    }
+}
+
 /// The commits of a killed process are refused only after its next one has joined another opening
 /// and written there: they are not of this document, and nothing in it is brought again as text.
 #[test]

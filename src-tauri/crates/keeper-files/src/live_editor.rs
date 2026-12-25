@@ -2395,7 +2395,9 @@ impl LiveSession {
             pushed_crdt_bytes: 0,
             approx_utf8_len: server_text.len(),
             text_seq: 0,
-            away: offline_resume,
+            // Whoever has just opened the file was not seen by the last one to leave it, who may
+            // have closed it at that moment.
+            away: true,
             was_connected: !offline_resume,
             drafts: None,
             owed_since: None,
@@ -2681,8 +2683,24 @@ impl LiveSession {
                     Standing::Closed
                 }
             }
-            Err(error) if extract_server_refusal_code(&error).is_some() => Standing::NoRole,
-            Err(_) => Standing::Unheard,
+            Err(error) => match extract_server_refusal_code(&error) {
+                Some("files_live.not_editor" | "files_live.agent_refused" | "sync.forbidden") => {
+                    Standing::NoRole
+                }
+                Some("files_live.entry_deleted" | "files_live.entry_not_found") => Standing::Closed,
+                // Refused for a reason of its own, or not answered: nothing of this person.
+                _ => Standing::Unheard,
+            },
+        }
+    }
+
+    /// Whether `code`, which the server refused a command with, says that this person may not edit
+    /// the file. Only the server takes a role, and only by saying so.
+    fn takes_the_role(&self, code: Option<&str>) -> bool {
+        match code {
+            Some("files_live.not_editor") => true,
+            Some("sync.forbidden") => matches!(self.ask_standing(), Standing::NoRole),
+            _ => false,
         }
     }
 
@@ -3014,12 +3032,11 @@ impl LiveSession {
             return answer;
         }
         if self.role != LiveRole::Editor || self.closed {
-            let code = if self.role == LiveRole::Reader {
-                "files_live.not_editor"
-            } else {
-                self.refused_code
-                    .as_deref()
-                    .unwrap_or("files_live.not_editor")
+            // Closed is not forbidden: whoever hears of it may open the file again.
+            let code = match (self.role, self.refused_code.as_deref()) {
+                (LiveRole::Reader, _) | (LiveRole::None, None) => "files_live.not_editor",
+                (_, Some(code)) => code,
+                (LiveRole::Editor, None) => "files_live.not_open",
             };
             let msg = if self.role == LiveRole::Reader {
                 READ_ONLY_LIVE_MESSAGE.to_owned()
@@ -3529,6 +3546,9 @@ impl LiveSession {
         if self.role != LiveRole::Editor {
             return Err(refusal_sentence("files_live.not_editor").to_owned());
         }
+        if self.closed {
+            return Err(refusal_sentence("files_live.not_open").to_owned());
+        }
         let taken = self.deliver(DEFAULT_SYNC_WAIT);
         if self.role != LiveRole::Editor {
             return Err(ROLE_LOST_LIVE_MESSAGE.to_owned());
@@ -3543,7 +3563,7 @@ impl LiveSession {
             }
             Err(err) => {
                 let code = extract_server_refusal_code(&err);
-                if matches!(code, Some("files_live.not_editor" | "sync.forbidden")) {
+                if self.takes_the_role(code) {
                     self.role = LiveRole::None;
                     self.refused_code = Some("files_live.not_editor".to_owned());
                     self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
@@ -3758,15 +3778,17 @@ impl LiveSession {
                 } else {
                     refusal.rejection.code.as_str()
                 };
+                let standing = matches!(code, "sync.forbidden" | "sync.scope_revoked")
+                    .then(|| self.ask_standing());
                 match code {
                     // The scope went with the closed file, not with the role.
-                    "sync.forbidden" | "sync.scope_revoked"
-                        if matches!(self.ask_standing(), Standing::Open | Standing::Closed) =>
-                    {
+                    _ if matches!(standing, Some(Standing::Open | Standing::Closed)) => {
                         self.handled_refused_commits
                             .insert(refusal.commit_id.clone());
                         needs_reopen.push(refusal.commit_id.clone());
                     }
+                    // No answer: the refusal stands, and is asked about again.
+                    _ if matches!(standing, Some(Standing::Unheard)) => {}
                     "files_live.not_editor" | "sync.forbidden" | "sync.scope_revoked" => {
                         self.handled_refused_commits
                             .insert(refusal.commit_id.clone());
@@ -3988,10 +4010,7 @@ impl LiveSession {
                 if extract_server_refusal_code(&err).is_some() {
                     self.away = false;
                 }
-                if matches!(
-                    extract_server_refusal_code(&err),
-                    Some("files_live.not_editor" | "sync.forbidden")
-                ) {
+                if self.takes_the_role(extract_server_refusal_code(&err)) {
                     self.role = LiveRole::None;
                     self.refused_code = Some("files_live.not_editor".to_owned());
                     self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
