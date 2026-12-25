@@ -159,7 +159,14 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     if (isEditing(e.target)) {
       return;
     }
-    const pasted = readClip(e.clipboardData, stage.page, stage.input.clipboard);
+    const { page } = stage;
+    const { clipboard } = stage.input;
+    const open = () =>
+      !signal.aborted &&
+      stage.page === page &&
+      stage.input.writable &&
+      stage.input.clipboard?.scope === clipboard?.scope;
+    const pasted = readClip(e.clipboardData, page, clipboard, open);
     if (pasted.kind === "other") {
       // Pictures and words from elsewhere are the text layer's.
       return;
@@ -174,19 +181,19 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     } else if (pasted.kind === "beside") {
       stage.paste(pasted.loose, pasted.times);
     } else {
-      const { page } = stage;
-      const open = () => !signal.aborted && stage.page === page && stage.input.writable;
-      void pasted.bring(open).then((brought) => {
+      void pasted.bring().then((brought) => {
         if (!brought) {
           return;
         }
         const { loose, missing } = brought;
         // Only now, so that it does not end what the hand began meanwhile.
-        stage.whenFree(() => open() && stage.pasteHere(loose));
-        if (missing > 0) {
-          const what = missing === 1 ? "A picture" : `${missing} pictures`;
-          stage.say(`${what} could not be copied.`);
-        }
+        stage.whenFree(() => {
+          stage.pasteHere(loose);
+          if (missing > 0) {
+            const what = missing === 1 ? "A picture" : `${missing} pictures`;
+            stage.say(`${what} could not be copied.`);
+          }
+        }, pasted.still);
       });
     }
   });
@@ -198,23 +205,43 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     root.scrollLeft = 0;
   });
   let caretFrame = 0;
-  const nextFrame = (act: () => void) => {
+  let caretWaits = false;
+  let sizeWaits = false;
+  const nextFrame = () => {
     cancelAnimationFrame(caretFrame);
-    caretFrame = requestAnimationFrame(act);
+    caretFrame = requestAnimationFrame(follow);
   };
-  const followCaret = () => nextFrame(() => showCaret(stage));
-  // Only at the person's own hand: when others type into the box, one who scrolled away stays there.
-  for (const name of ["input", "keyup", "focusin"] as const) {
-    on(name, followCaret);
-  }
-  // The keyboard comes and goes: the stage measures itself, then the view is moved for the caret or given back.
-  const resized = () => {
-    if (stage.windowResized()) {
-      followCaret();
+  /** One frame for both: the window's size comes first, and a view that is given back is not moved for the caret. */
+  const follow = () => {
+    if (sizeWaits) {
+      sizeWaits = false;
+      caretWaits = stage.windowResized();
+      if (caretWaits) {
+        // The stage has the new size on the screen a frame later.
+        nextFrame();
+      }
+    } else if (caretWaits) {
+      caretWaits = false;
+      showCaret(stage);
     }
   };
+  // Only at the person's own hand: when others type into the box, one who scrolled away stays there.
+  for (const name of ["input", "keyup", "focusin"] as const) {
+    on(name, () => {
+      caretWaits = true;
+      nextFrame();
+    });
+  }
+  // The keyboard comes and goes: the stage measures itself, then the view is moved for the caret or given back.
   for (const target of [window, window.visualViewport]) {
-    target?.addEventListener("resize", () => nextFrame(resized), { signal });
+    target?.addEventListener(
+      "resize",
+      () => {
+        sizeWaits = true;
+        nextFrame();
+      },
+      { signal },
+    );
   }
 
   // First of all listeners, before the page's own keys: plus and minus zoom there.

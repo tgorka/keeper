@@ -155,6 +155,26 @@ describe("nativeWetInk", () => {
     expect(second?.drawing).toBe(false);
   });
 
+  it("tells whoever listens when it is no longer drawing, for whatever reason", async () => {
+    const page = await nativeWetInk();
+    const seen: (boolean | undefined)[] = [];
+    const stop = page?.subscribe(() => seen.push(page.drawing));
+    page?.setStyle(STYLE);
+    await settle();
+    expect(seen[seen.length - 1]).toBe(true);
+    tell(next(false));
+    expect(seen[seen.length - 1]).toBe(false);
+    tell(next(true));
+    expect(seen[seen.length - 1]).toBe(true);
+    // Another page takes the layer.
+    await nativeWetInk();
+    expect(seen[seen.length - 1]).toBe(false);
+    stop?.();
+    const count = seen.length;
+    tell(next(false));
+    expect(seen).toHaveLength(count);
+  });
+
   it("is not drawing while the surface is away, and again when it is back", async () => {
     const page = await nativeWetInk();
     page?.setStyle(STYLE);

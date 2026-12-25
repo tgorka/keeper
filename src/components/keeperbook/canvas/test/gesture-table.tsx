@@ -1,5 +1,6 @@
 /**
- * Test-only: every gesture against everything that can come from outside while it is held (INV-1, KB/AD-7, KB/AD-17). Whatever comes, and
+ * Test-only: every gesture against everything that can come from outside while it is held, one act or two in a row, and in the
+ * very task in which it ends (INV-1, KB/AD-7, KB/AD-17). Whatever comes, and
  * when the hand goes on after it as if nothing had been: afterwards nothing is held, the screen shows what the model has, no
  * ink is lost or bent, what others did stands, and the next stroke lies where the nib is.
  */
@@ -7,7 +8,14 @@ import { act } from "@testing-library/react";
 import { describe, expect, it, type Mock, vi } from "vitest";
 import { watchedModel } from "@/lib/keeperbook/session/watched-model";
 import type { SurfaceGesture, ToolState } from "@/lib/keeperbook/tools";
-import type { PageElement, PageOp, StrokeElement, TextElement } from "@/lib/keeperbook/types";
+import type {
+  PageElement,
+  PageModel,
+  PageOp,
+  StrokeElement,
+  TextElement,
+} from "@/lib/keeperbook/types";
+import type { PageClipboard } from "../clipboard";
 import { Stage } from "../stage";
 import { clampView } from "../view";
 import { MemoryModel } from "./memory-model";
@@ -34,6 +42,8 @@ const ADA = "ada0000001";
 const BEN = "ben0000001";
 const WORDS = "words00001";
 const MARK = "mark000001";
+/** What another account copied, and this one may never have (INV-2). */
+const FOREIGN = "foreign001";
 /** Rows with nothing in them, among them the one a stroke is begun in. */
 const EMPTY_ROWS = [9, 10, 11, 12];
 
@@ -61,6 +71,11 @@ interface Ctx {
   readonly at: (x: number, y: number) => Spot;
   readonly view: ReturnType<typeof mount>;
   tools: Partial<ToolState>;
+  /** Draws the page again with something else about it; what was changed before stays so. */
+  readonly show: (
+    tools: Partial<ToolState>,
+    more?: { writable?: boolean; model?: PageModel; clipboard?: PageClipboard },
+  ) => void;
   readonly stage: Stage;
   readonly gestures: Mock<(kind: SurfaceGesture | null) => void>;
   readonly writings: Mock<(on: boolean) => void>;
@@ -69,6 +84,12 @@ interface Ctx {
   readonly bands: readonly string[];
   readonly from: { readonly x: number; readonly y: number; readonly scale: number };
 }
+
+const clipboardOf = (scope: string): PageClipboard => ({
+  scope,
+  picture: async () => null,
+  addPicture: async () => "",
+});
 
 interface Way {
   readonly name: string;
@@ -323,14 +344,13 @@ const ACTS: readonly Outside[] = [
   { name: "nothing", run: () => {}, goesOn: always },
   {
     name: "another tool",
-    run: (c) => c.view.with({ ...c.tools, tool: c.tools.tool === "text" ? "pen" : "text" }),
+    run: (c) => c.show({ tool: c.tools.tool === "text" ? "pen" : "text" }),
     goesOn: notByKeys,
   },
   {
     name: "other settings of the tools",
     run: (c) =>
-      c.view.with({
-        ...c.tools,
+      c.show({
         pen: { ink: "red", width: 8 },
         marker: { ink: "mark", width: 8 },
         eraser: { mode: "mark", width: 60 },
@@ -366,7 +386,7 @@ const ACTS: readonly Outside[] = [
     name: "the right to write lost",
     run: (c) => {
       c.may = false;
-      c.view.with(c.tools, { writable: false });
+      c.show({}, { writable: false });
     },
     goesOn: (g) => Boolean(g.writes || g.moves || g.name.includes("loop") || g.name === "pointing"),
   },
@@ -401,7 +421,7 @@ const ACTS: readonly Outside[] = [
   },
   {
     name: "another page in its place",
-    run: (c) => c.view.with(c.tools, { model: new MemoryModel() }),
+    run: (c) => c.show({}, { model: new MemoryModel() }),
     goesOn: (g) => !!g.writes,
     leaves: true,
   },
@@ -417,7 +437,11 @@ const ACTS: readonly Outside[] = [
   },
   {
     name: "a peer's rows where one works",
-    run: (c) => c.remote({ kind: "room", before: c.bands[10], count: 2 }),
+    run: (c) => {
+      if (c.page.doc.bands.some((band) => band.id === c.bands[10])) {
+        c.remote({ kind: "room", before: c.bands[10], count: 2 });
+      }
+    },
     goesOn: always,
   },
   {
@@ -428,10 +452,34 @@ const ACTS: readonly Outside[] = [
   {
     name: "a peer who moves the element",
     run: (c) => {
-      const ada = element(c, ADA) as StrokeElement;
-      c.remote({ kind: "replace", elements: [{ ...ada, x: 640, ink: "green" }] });
+      const ada = element(c, ADA);
+      if (ada?.type === "stroke") {
+        c.remote({ kind: "replace", elements: [{ ...ada, x: 640, ink: "green" }] });
+      }
     },
     goesOn: (g) => !worksOnAda(g) && g.name !== "drawing a loop",
+  },
+  {
+    name: "a peer who paints the element anew where it is",
+    run: (c) => {
+      const ada = element(c, ADA);
+      if (ada?.type === "stroke") {
+        c.remote({ kind: "replace", elements: [{ ...ada, ink: "green", width: 3 }] });
+      }
+    },
+    goesOn: (g) => !worksOnAda(g) && g.name !== "drawing a loop",
+  },
+  {
+    name: "another account while a copy waits for the hand",
+    run: (c) => {
+      const foreign = ink(FOREIGN, c.bands[30], 300);
+      c.stage.whenFree(
+        () => c.remote({ kind: "add", elements: [foreign] }),
+        () => true,
+      );
+      c.show({}, { clipboard: clipboardOf("you|hq|alpha") });
+    },
+    goesOn: always,
   },
   {
     name: "a peer's new stroke",
@@ -487,7 +535,7 @@ const ACTS: readonly Outside[] = [
   { name: "Escape", run: () => press("Escape"), goesOn: never, takesBack: true },
   {
     name: "Back",
-    run: () => void expect(handle.cancelGesture()).toBe(true),
+    run: () => void handle.cancelGesture(),
     goesOn: never,
     takesBack: true,
   },
@@ -592,9 +640,16 @@ function begin(g: Way, board: boolean): Ctx {
     onGesture: c.gestures,
     onWriting: c.writings,
     onSay: () => {},
+    clipboard: clipboardOf("me|hq|alpha"),
     children: <div data-element={WORDS}>Words</div>,
   });
   c.stage = seen[0];
+  let more = {};
+  c.show = (tools, extra = {}) => {
+    c.tools = { ...c.tools, ...tools };
+    more = { ...more, ...extra };
+    c.view.with(c.tools, more);
+  };
   c.remote = (...ops) => page.remote(...ops);
   if (g.chosen) {
     act(() => handle.select(g.chosen ?? []));
@@ -646,7 +701,7 @@ function expectAtRest(c: Ctx) {
 /** The next stroke lies under the nib. */
 function expectNibOnPaper(c: Ctx) {
   c.may = true;
-  c.view.with({ tool: "pen", follow: false }, { writable: true });
+  c.show({ tool: "pen", follow: false }, { writable: true });
   wait(400);
   const count = strokes(c.stage.page).length;
   const place = handle.toPage(420, 300);
@@ -677,73 +732,210 @@ function expectInk(c: Ctx, stroke: StrokeElement) {
   expect(Math.max(...ys.map(Math.abs))).toBeLessThan(40);
 }
 
-/** The table for those gestures; in two files, which run side by side. */
-export function gestureTable(which: (gesture: Way) => boolean): void {
+const isOneOf = (names: readonly string[]) => (outside: Outside) => names.includes(outside.name);
+
+/** Ends a stroke before the hand lets go; what is written by then stays. */
+const endsInk = (outside: Outside, g: Way) =>
+  isOneOf(["a window that is hidden", "a pointer taken away", "a capture lost"])(outside) ||
+  (outside.name === "a palm beside it" && g.name === "writing with a finger");
+/** The person's own acts on the page: held back under the hand, and after it they may undo or delete what it did. */
+const isOwnAct = isOneOf([
+  "the page's own undo",
+  "acts of the page on the choice and the rows",
+  "keys for other things",
+]);
+/** Without a hand on the page nothing waits: the copy is there before the account changes. */
+const waits = isOneOf(["another account while a copy waits for the hand"]);
+/** What comes after a gesture may well change what that made. */
+const changesResult = (outside: Outside) =>
+  isOwnAct(outside) ||
+  outside.name.startsWith("a peer who") ||
+  isOneOf(["another choice from the page", "Escape", "another tool"])(outside);
+
+/** Lets React and an observer of the theme come to it. */
+const run = (acts: () => void) =>
+  act(async () => {
+    acts();
+    await Promise.resolve();
+  });
+
+interface Course {
+  /** Something ended the stroke before the hand did. */
+  readonly early: boolean;
+  readonly takenBack: boolean;
+  /** It came to its end and did what it is for. */
+  readonly done: boolean;
+  readonly leaves: boolean;
+  readonly closed: boolean;
+}
+
+function expectOutcome(c: Ctx, g: Way, after: ReadonlyMap<string, PageElement>, course: Course) {
+  expect(element(c, FOREIGN)).toBeUndefined();
+  // No ink is lost, and none is bent.
+  if (g.writes) {
+    expect(added(c)).toHaveLength(course.takenBack ? 0 : 1);
+    const [stroke] = added(c);
+    if (stroke && !course.early && !course.leaves) {
+      expectInk(c, stroke);
+      expect(stroke.points[stroke.points.length - 2]).toBeCloseTo(1100, -1);
+    }
+  }
+  // Everything the gesture is not about is as it was after the acts, others' changes above all.
+  const mayChange = new Set(course.done ? (g.touches ?? []) : []);
+  for (const [id, one] of after) {
+    const own = one.type === "stroke" && !c.before.has(id) && !id.startsWith("peer");
+    if (!mayChange.has(id) && !own) {
+      // Rows of the gesture itself move nothing inside its band.
+      const { x, y, band, rev } = one;
+      expect(element(c, id), id).toMatchObject({ x, y, band, rev });
+    }
+  }
+  if (course.done) {
+    expect(g.did(c)).toBe(true);
+  } else if (g.touches && !course.leaves) {
+    expect(element(c, ADA)).toEqual(after.get(ADA));
+  }
+  if (!course.closed) {
+    expectAtRest(c);
+    expectNibOnPaper(c);
+  }
+  document.documentElement.classList.remove("dark");
+}
+
+/** The acts come while it is held; then the hand goes on as if nothing had been. */
+async function meanwhile(g: Way, acts: readonly Outside[]) {
+  const c = begin(
+    g,
+    acts.some((one) => one.board),
+  );
+  for (const one of acts) {
+    await run(() => one.run(c, g));
+  }
+  const after = new Map(c.page.doc.elements);
+  const first = acts.findIndex((one) => one.takesBack || endsInk(one, g));
+  const done = acts.every((one) => one.goesOn(g));
+  const leaves = acts.some((one) => one.leaves);
+  // A key pressed after the end would begin anew.
+  if (!leaves && (done || !g.keys)) {
+    g.go(c, 1);
+    g.go(c, 2);
+    g.end(c);
+    wait(900);
+  }
+  expectOutcome(c, g, after, {
+    early: first >= 0,
+    takenBack: first >= 0 && acts[first].takesBack === true,
+    done,
+    leaves,
+    closed: acts.some((one) => one.name === "the page closed"),
+  });
+}
+
+const MOMENTS = ["as its act reaches the page", "as its end is told", "right after it"] as const;
+
+/** The act comes in the task in which the gesture ends: from somebody who hears of it, or before the next frame. */
+async function atTheEnd(g: Way, outside: Outside, moment: (typeof MOMENTS)[number]) {
+  const c = begin(g, outside.board === true);
+  g.go(c, 1);
+  g.go(c, 2);
+  let after: ReadonlyMap<string, PageElement> | null = null;
+  const comes = () => {
+    if (!after) {
+      after = c.page.doc.elements;
+      outside.run(c, g);
+      after = new Map(c.page.doc.elements);
+    }
+  };
+  let leave = () => {};
+  if (moment === "as its act reaches the page") {
+    leave = c.page.subscribe(({ origin }) => origin === "local" && comes());
+  }
+  if (moment !== "right after it") {
+    c.gestures.mockImplementation((kind) => kind === null && comes());
+  }
+  await run(() => {
+    g.end(c);
+    comes();
+  });
+  leave();
+  c.gestures.mockImplementation(() => {});
+  wait(900);
+  const closed = outside.name === "the page closed";
+  expectOutcome(c, g, after ?? new Map(), {
+    early: false,
+    takenBack: false,
+    done:
+      !changesResult(outside) &&
+      !(outside.leaves && g.name.includes("loop")) &&
+      !(outside.leaves && g.name === "adding to a choice"),
+    leaves: outside.leaves === true,
+    closed,
+  });
+}
+
+/** The same picks in every run: a failure can be run again by its name. */
+function picker(seed: number) {
+  let state = seed;
+  return <T,>(from: readonly T[]): T => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return from[Math.floor((state / 2 ** 32) * from.length)];
+  };
+}
+
+function pick<T>(count: number, one: () => T | null, name: (it: T) => string): [string, T][] {
+  const found = new Map<string, T>();
+  while (found.size < count) {
+    const next = one();
+    if (next) {
+      found.set(name(next), next);
+    }
+  }
+  return [...found];
+}
+
+/** Every one of those gestures against every single act. */
+export function singleActs(which: (gesture: Way) => boolean): void {
   surfaceTests();
   describe.each(GESTURES.filter(which))("$name", (g) => {
-    it.each(ACTS)("and $name", async (outside) => {
-      const c = begin(g, outside.board === true);
-      await act(async () => {
-        outside.run(c, g);
-        // An observer of the theme hears of it a moment later.
-        await Promise.resolve();
-      });
-      const after = new Map(c.page.doc.elements);
-      const rows = c.page.doc.bands.length;
-      if (!outside.leaves && !(outside.takesBack && g.keys)) {
-        g.go(c, 1);
-        g.go(c, 2);
-        g.end(c);
-        wait(900);
-      }
-
-      // No ink is lost, and none is bent.
-      if (g.writes && !outside.takesBack) {
-        expect(added(c)).toHaveLength(1);
-        if (!outside.leaves) {
-          const [stroke] = added(c);
-          if (
-            !["a window that is hidden", "a pointer taken away", "a capture lost"].includes(
-              outside.name,
-            ) &&
-            outside.name !== "a palm beside it"
-          ) {
-            expectInk(c, stroke);
-            const last = stroke.points[stroke.points.length - 2];
-            expect(last).toBeCloseTo(1100, -1);
-          }
-        }
-      }
-      if (outside.takesBack) {
-        expect(added(c)).toEqual([]);
-        expect(rows).toBe(c.page.doc.bands.length);
-      }
-
-      // Everything the gesture is not about is as it was after the act, others' changes above all.
-      const mayChange = new Set(outside.goesOn(g) ? (g.touches ?? []) : []);
-      for (const [id, one] of after) {
-        if (
-          mayChange.has(id) ||
-          (one.type === "stroke" && !c.before.has(id) && !id.startsWith("peer"))
-        ) {
-          continue;
-        }
-        const now = c.page.doc.elements.get(id);
-        // Rows of the gesture itself move nothing inside its band.
-        expect(now, id).toMatchObject({ x: one.x, y: one.y, band: one.band, rev: one.rev });
-      }
-
-      if (outside.goesOn(g)) {
-        expect(g.did(c)).toBe(true);
-      } else if (!g.moves && !outside.leaves && g.touches) {
-        expect(c.page.doc.elements.get(ADA)).toEqual(after.get(ADA));
-      }
-
-      if (outside.name !== "the page closed") {
-        expectAtRest(c);
-        expectNibOnPaper(c);
-      }
-      document.documentElement.classList.remove("dark");
-    });
+    it.each(ACTS)("and $name", (outside) => meanwhile(g, [outside]));
   });
+}
+
+/** Two acts in a row, picked with a fixed seed. */
+export function pairsOfActs(count: number): void {
+  surfaceTests();
+  const any = picker(20261225);
+  const pairs = pick(
+    count,
+    () => {
+      const g = any(GESTURES);
+      const [first, second] = [any(ACTS), any(ACTS)];
+      const over = !first.goesOn(g) || endsInk(first, g);
+      return first === second || first.leaves || (over && (isOwnAct(second) || waits(second)))
+        ? null
+        : { g, first, second };
+    },
+    ({ g, first, second }) => `${g.name}: ${first.name}, then ${second.name}`,
+  );
+  it.each(pairs)("%s", (_, { g, first, second }) => meanwhile(g, [first, second]));
+}
+
+/** Acts in the task in which the gesture ends, picked with a fixed seed. */
+export function actsAtTheEnd(count: number): void {
+  surfaceTests();
+  const any = picker(5122026);
+  const ends = pick(
+    count,
+    () => {
+      const outside = any(ACTS);
+      const g = any(GESTURES);
+      // Another finger that comes when a finger has written writes the next stroke.
+      const writes = outside.name === "a palm beside it" && g.name === "writing with a finger";
+      return isOwnAct(outside) || waits(outside) || writes
+        ? null
+        : { g, outside, moment: any(MOMENTS) };
+    },
+    ({ g, outside, moment }) => `${g.name}: ${outside.name}, ${moment}`,
+  );
+  it.each(ends)("%s", (_, { g, outside, moment }) => atTheEnd(g, outside, moment));
 }

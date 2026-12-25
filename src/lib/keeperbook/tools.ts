@@ -81,6 +81,11 @@ export interface SurfaceEvents {
   onSelectionBounds?(box: ScreenBox | null): void;
   /** Somebody else changed what was being dragged; their version stands and nothing is selected any more. */
   onSelectionLost?(): void;
+  /**
+   * Where on the screen (client coordinates) the pointer is that does something on the page: writes, rubs out, draws a loop,
+   * places a box. Told before `onGesture` and with every move; palms, resting fingers and whoever only moves the page are not.
+   */
+  onNib?(at: { readonly x: number; readonly y: number }): void;
   /** A gesture began, or `null` when it ended. */
   onGesture?(gesture: SurfaceGesture | null): void;
   /** Rows that really came (above 0) or went (below 0) by a room gesture, to be announced. */

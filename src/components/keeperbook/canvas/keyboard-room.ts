@@ -26,6 +26,8 @@ const seenWidth = () => window.visualViewport?.width ?? window.innerWidth;
 export class KeyboardRoom {
   private tallest = 0;
   private width = 0;
+  /** Its height at the last word of its size. */
+  private height = seenHeight();
   private before: { readonly place: Place; readonly x: number } | null = null;
 
   constructor(private readonly stage: Stage) {
@@ -54,6 +56,8 @@ export class KeyboardRoom {
 
   /** The window has another size, and the stage knows it. Answers whether the caret is still to be shown. */
   resized(): boolean {
+    const lower = seenHeight() < this.height;
+    this.height = seenHeight();
     if (this.covered()) {
       return true;
     }
@@ -61,7 +65,8 @@ export class KeyboardRoom {
     const before = this.before;
     this.before = null;
     if (!before || stage.gesture) {
-      return true;
+      // A window that only grew hides nothing.
+      return lower;
     }
     const { scale } = stage.view;
     const y = before.place.y(stage.layout);

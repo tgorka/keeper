@@ -64,9 +64,12 @@ const SPEED_MS = 90;
 export class StrokeGesture extends Gesture {
   readonly kind = "stroke";
   override readonly lasting = true;
+  override readonly writes = true;
   /** Counted in the frame, so ink under the pen never moves on the screen, whatever others do to the page meanwhile. */
   private readonly samples: Sample[] = [];
   private wet: WetStroke | null = null;
+  /** Which opening of the wet canvas is this stroke's. */
+  private wetTurn = 0;
   private readonly options: InkOptions;
   /** The pen as it was when the stroke began. */
   private readonly preset: PenPreset;
@@ -96,23 +99,37 @@ export class StrokeGesture extends Gesture {
   }
 
   override open(): void {
-    const { stage } = this;
-    stage.select([]);
+    this.wetTurn = this.stage.wetTurn;
     if (!this.drawing) {
       this.openWet();
     }
-    stage.input.onWriting?.(true);
     this.move([this.first]);
   }
 
+  override nativeGone(): void {
+    if (this.drawing && !this.wet) {
+      this.takeOver();
+    }
+  }
+
+  /** The native layer draws no more of this stroke, not even if it comes back: from here on the page does. */
+  private takeOver(): void {
+    this.stage.input.native?.hide();
+    if (!this.wet) {
+      this.openWet()?.draw(this.samples);
+    }
+  }
+
   /** From here on the page draws the wet stroke, all of it so far included. */
-  private openWet(): void {
+  private openWet(): WetStroke | null {
     const { stage, preset } = this;
     const ctx = stage.openWet(this.marker);
+    this.wetTurn = stage.wetTurn;
     if (ctx) {
       const colour = stage.colour(preset.ink);
       this.wet = new WetStroke(ctx, this.frame.view, stage.ratio, colour, this.options);
     }
+    return this.wet;
   }
 
   private sample(reading: Reading): Sample {
@@ -157,13 +174,9 @@ export class StrokeGesture extends Gesture {
   private recognise(): void {
     this.shape = recognise(this.samples, this.options.scale);
     if (this.shape) {
-      // The raw stroke goes while its shape is shown. A native layer does not take it up again before the next
-      // pen down, so the page draws it if the hand goes on.
+      // The raw stroke goes while its shape is shown; the page draws it if the hand goes on.
       if (this.native) {
-        this.stage.input.native?.hide();
-      }
-      if (!this.wet) {
-        this.openWet();
+        this.takeOver();
       }
       this.stage.dom.wet.style.visibility = "hidden";
       this.stage.redrawOverlay();
@@ -205,7 +218,7 @@ export class StrokeGesture extends Gesture {
     return () => {
       const { width } = frame;
       const put = stage.put([{ element, y }], "add", { begun: true, width });
-      if (put && shaped) {
+      if (put && shaped && stage.doc.elements.get(element.id) === put.elements[0]) {
         // An act of its own: the first undo gives the stroke back as it was written (design §2).
         stage.put([shaped], "replace", { begun: true, width });
       }
@@ -223,13 +236,11 @@ export class StrokeGesture extends Gesture {
   protected override clear(): void {
     window.clearTimeout(this.holdTimer);
     window.clearTimeout(this.predictedTimer);
-    this.stage.input.onWriting?.(false);
   }
 
   override done(): void {
-    this.stage.dom.wet.style.visibility = "";
     // The wet line stays until the dry one is on the screen; under a shape it must not show again.
-    this.stage.closeWet(this.native, this.shape !== null);
+    this.stage.closeWet(this.wetTurn, this.native, this.shape !== null);
   }
 }
 
@@ -263,6 +274,8 @@ export class EraseGesture extends Gesture {
   /** Where the tip was last, in the frame. */
   private last: Point;
   private readonly gone = new Map<string, StrokeElement>();
+  /** The page as it was when the tip came down. What somebody changed or added since is theirs for all of this drag. */
+  private readonly reach: ReadonlyMap<string, PageElement>;
   private readonly eraser: ToolState["eraser"];
   private readonly radius: number;
 
@@ -276,6 +289,7 @@ export class EraseGesture extends Gesture {
     this.eraser = stage.input.tools.eraser;
     this.radius = this.eraser.width / 2 / frame.view.scale;
     this.last = frame.still(first);
+    this.reach = stage.doc.elements;
   }
 
   override open(): void {
@@ -308,7 +322,11 @@ export class EraseGesture extends Gesture {
     const { mode } = this.eraser;
     for (const id of stage.strokes.query(growBox(boxOfPoints([from, to]), radius))) {
       const stroke = stage.doc.elements.get(id);
-      if (stroke?.type !== "stroke" || (mode === "mark" && stroke.kind !== "marker")) {
+      if (
+        stroke?.type !== "stroke" ||
+        stroke !== this.reach.get(id) ||
+        (mode === "mark" && stroke.kind !== "marker")
+      ) {
         continue;
       }
       const top = stage.layout.top(stroke.band) + stroke.y;
@@ -446,12 +464,6 @@ export class LassoGesture extends Gesture {
   ) {
     super(stage, holder, frame);
     this.loop = [frame.still(first)];
-  }
-
-  override open(): void {
-    if (!this.add) {
-      this.stage.select([]);
-    }
   }
 
   protected override moveTo(readings: readonly Reading[]): void {
@@ -839,11 +851,19 @@ export class PageDrag extends Gesture {
   /** Where the page would be without its limits. */
   private free: View;
   private trail: { t: number; x: number; y: number }[] = [];
+  /** More than one finger had a part in it: whatever is left of it at the end is no tap. */
+  private shared: boolean;
 
   constructor(stage: Stage, holder: Holder, frame: Frame, points: readonly Point[]) {
     super(stage, holder, frame);
     this.grip = gripOf(points);
     this.free = frame.view;
+    this.shared = points.length > 1;
+  }
+
+  /** One finger alone, from the first moment to the last. */
+  get single(): boolean {
+    return !this.shared;
   }
 
   get kind(): "pan" | "zoom" {
@@ -853,6 +873,7 @@ export class PageDrag extends Gesture {
   /** Other fingers hold the page now: it goes on from where they are. */
   regrip(points: readonly Point[]): void {
     this.grip = gripOf(points);
+    this.shared ||= points.length > 1;
     this.free = this.stage.view;
     this.trail = [];
   }
