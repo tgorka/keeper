@@ -4210,6 +4210,7 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-agent",
+ "keeper-agents",
  "keeper-app-api",
  "keeper-companion-api",
  "keeper-companion-host",
@@ -4356,6 +4357,7 @@ version = "0.14.4"
 dependencies = [
  "chrono",
  "fs4",
+ "keeper-agents",
  "keeper-core",
  "keeper-folder",
  "keeper-logfile",
@@ -4371,6 +4373,36 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeper-agents"
+version = "0.14.4"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "globset",
+ "hex",
+ "image",
+ "keeper-files-api",
+ "keeper-llm",
+ "keeper-notes",
+ "keeper-paths",
+ "keeper-ported",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_edit 0.25.12+spec-1.1.0",
+ "tracing",
+ "ts-rs",
+ "ulid 1.2.1",
+ "url",
 ]
 
 [[package]]
@@ -4548,9 +4580,8 @@ version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "globset",
  "hex",
- "image",
+ "keeper-agents",
  "keeper-files-api",
  "keeper-graph-protocol",
  "keeper-llm",
@@ -4590,6 +4621,7 @@ version = "0.14.4"
 dependencies = [
  "futures-core",
  "futures-util",
+ "keeper-agents",
  "keeper-core",
  "keeper-graph-api",
  "keeper-hq-client",
@@ -4637,6 +4669,7 @@ dependencies = [
  "keeper-a2ui-api",
  "keeper-accounts",
  "keeper-accounts-api",
+ "keeper-agents",
  "keeper-app-api",
  "keeper-calendar",
  "keeper-calendar-api",
@@ -4877,6 +4910,7 @@ dependencies = [
  "image",
  "keeper-accounts",
  "keeper-accounts-api",
+ "keeper-agents",
  "keeper-core",
  "keeper-files",
  "keeper-files-api",
@@ -5011,6 +5045,7 @@ name = "keeper-matrix"
 version = "0.14.4"
 dependencies = [
  "futures-util",
+ "keeper-agents",
  "keeper-core",
  "keeper-oidc",
  "matrix-sdk",

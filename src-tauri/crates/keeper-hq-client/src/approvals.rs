@@ -762,8 +762,8 @@ pub(crate) fn decidable(
     // older keeper-hq parked in the model's own arguments may be denied,
     // never allowed, whatever asked for it; nor one that makes a file
     // executable.
-    if approve && text(&row, "tool_name") == keeper_core::agents::drive_write::TOOL {
-        use keeper_core::agents::drive_write::Parked;
+    if approve && text(&row, "tool_name") == keeper_agents::drive_write::TOOL {
+        use keeper_agents::drive_write::Parked;
         match Parked::parse(&crate::sessions::json(&row, "args")) {
             Ok(Parked::Files(files)) if card::sets_executable(&files.operations) => {
                 return Err(Refusal(card::EXECUTABLE.to_owned()))
@@ -970,7 +970,7 @@ pub fn decide_pushed(
         // card.
         let writes = row
             .first()
-            .is_some_and(|row| text(row, "tool_name") == keeper_core::agents::drive_write::TOOL);
+            .is_some_and(|row| text(row, "tool_name") == keeper_agents::drive_write::TOOL);
         if (tier.is_some() && !below_t4) || writes {
             return Err(Refusal(NOT_FROM_A_NOTIFICATION.to_owned()));
         }

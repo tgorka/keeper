@@ -11,7 +11,7 @@ use super::sessions::AgentSessionRef;
 use crate::live;
 use crate::sessions::{authored, int, json, names, object, opt_text, read};
 use crate::{Hq, HqError};
-use keeper_core::bots::chat::Effort;
+use keeper_agents::bots::chat::Effort;
 use keeper_ports::Source;
 use keeper_ports::{Rejection, ReplicaError, RowOp, WindowBase, CONFLICT};
 

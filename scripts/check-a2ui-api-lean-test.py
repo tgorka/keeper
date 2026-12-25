@@ -41,6 +41,8 @@ BANNED = [
     "matrix-sdk v0.19.0",
     "matrix-sdk-base v0.19.0",
     "keeper-core v0.13.1 (/repo/src-tauri/crates/keeper-core)",
+    "keeper-notes v0.13.1 (/repo/src-tauri/crates/keeper-notes)",
+    "keeper-agents v0.13.1 (/repo/src-tauri/crates/keeper-agents)",
     "keeper-sync v0.13.1 (/repo/src-tauri/crates/keeper-sync)",
     "keeper-agent v0.13.1 (/repo/src-tauri/crates/keeper-agent)",
     "async-std v1.13.0",

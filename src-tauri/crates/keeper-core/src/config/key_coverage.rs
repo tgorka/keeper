@@ -33,6 +33,7 @@ mod coverage {
     const SCANNED_CRATES: &[&str] = &[
         "keeper-core",
         "keeper-notes",
+        "keeper-agents",
         "keeper-hq-client",
         "keeper-matrix",
         "keeper-oidc",

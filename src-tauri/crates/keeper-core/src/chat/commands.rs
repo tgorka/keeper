@@ -34,7 +34,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::agents::id::parse_person_or_matrix_uri;
+use keeper_agents::id::parse_person_or_matrix_uri;
 
 /// The one sentence the empty state and `/help` both teach, because rule 4 is
 /// the only part of this surface a person cannot guess from the menu.

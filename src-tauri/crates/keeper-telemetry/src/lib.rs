@@ -498,19 +498,33 @@ pub struct LogSite<'a> {
 /// item that could not be read — names it as its `target:`.
 pub const SHELL_AGENTS_TARGET: &str = "keeper_lib::hq";
 
-/// Agent content stays home (R461): a line under `keeper_agent…`,
-/// `keeper_core::agents…`, `keeper_core::hq…`, `keeper_hq_client…`,
-/// `keeper_replica…` (the agents' database, whose errors can quote a server's
-/// refusal of a row) or the shell's [`SHELL_AGENTS_TARGET`] leaves with its
-/// level, target, callsite and fingerprint, never its message.
+/// Module-root prefixes whose log messages stay on this device (R461), matched
+/// on exact `::` boundaries so look-alike crate/module names are not caught.
+const AGENT_MODULE_TARGETS: &[&str] = &[
+    "keeper_agent",
+    "keeper_agents",
+    "keeper_core::agents",
+    "keeper_core::bots",
+    "keeper_core::hq",
+    "keeper_hq_client",
+    "keeper_replica",
+];
+
+/// Agent content stays home (R461): a line under `keeper_agent`,
+/// `keeper_agents`, `keeper_core::agents`, `keeper_core::bots`,
+/// `keeper_core::hq`, `keeper_hq_client`, `keeper_replica` (the agents'
+/// database, whose errors can quote a server's refusal of a row) or the
+/// shell's [`SHELL_AGENTS_TARGET`] (`keeper_lib::hq`, `keeper_lib::hq_ipc`,
+/// `keeper_lib::hq_blob_protocol`) leaves with its level, target, callsite and
+/// fingerprint, never its message.
 pub fn is_agent_target(target: &str) -> bool {
-    target.starts_with("keeper_agent")
-        || target.starts_with("keeper_core::agents")
-        || target.starts_with("keeper_core::hq")
-        || target == "keeper_hq_client"
-        || target.starts_with("keeper_hq_client::")
-        || target.starts_with("keeper_replica")
-        || target.starts_with(SHELL_AGENTS_TARGET)
+    AGENT_MODULE_TARGETS.iter().any(|prefix| {
+        target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    }) || target
+        .strip_prefix(SHELL_AGENTS_TARGET)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('_'))
 }
 
 /// A callsite's file as it may leave: a workspace path as compiled

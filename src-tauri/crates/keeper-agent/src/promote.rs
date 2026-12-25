@@ -21,16 +21,14 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use keeper_core::agents::agentd::DrivePin;
-use keeper_core::agents::drive;
-use keeper_core::agents::knowledge;
-use keeper_core::agents::label::{
-    check_sink, Integrity, Label, LabelVm, Readers, Sink, SinkVerdict,
-};
-use keeper_core::agents::log::reader::read_session;
-use keeper_core::agents::log::{LineBody, LOG_DIR};
-use keeper_core::agents::mount::pin_matches;
-use keeper_core::agents::session::{self as agent_session, parse_session_agent_toml};
+use keeper_agents::agentd::DrivePin;
+use keeper_agents::drive;
+use keeper_agents::knowledge;
+use keeper_agents::label::{check_sink, Integrity, Label, LabelVm, Readers, Sink, SinkVerdict};
+use keeper_agents::log::reader::read_session;
+use keeper_agents::log::{LineBody, LOG_DIR};
+use keeper_agents::mount::pin_matches;
+use keeper_agents::session::{self as agent_session, parse_session_agent_toml};
 use keeper_core::sessions::model::{ARTIFACTS_DIR, README, WORKSPACE_DIR};
 use keeper_core::sessions::offer as offers;
 use keeper_core::sessions::plan::{sha256_hex, Plan, PlanStep};
@@ -299,7 +297,7 @@ fn frontier(zone: &Path, session: &str) -> Result<Vec<(String, u64)>, String> {
             .file_name()
             .into_string()
             .ok()
-            .filter(|name| name.parse::<keeper_core::agents::log::ChunkName>().is_ok())
+            .filter(|name| name.parse::<keeper_agents::log::ChunkName>().is_ok())
         else {
             continue;
         };
