@@ -27,7 +27,6 @@ import {
   BOARD_WIDTH,
   type ImageElement,
   PAGE_WIDTH,
-  type PageDoc,
   type PageElement,
   type PageOp,
   type PageSession,
@@ -168,9 +167,6 @@ const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable ||
     target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]') !== null);
-
-const partlyRead = (doc: PageDoc & { readonly unread?: ReadonlySet<string> }) =>
-  (doc.unread?.size ?? 0) > 0;
 
 interface Pending {
   readonly key: string;
@@ -557,7 +553,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const [busy, setBusy] = useState(false);
   const { save: saveState } = state;
   // What the session has to tell comes first; the page's own waits behind it.
-  const told = pageNotice(state) ?? (partlyRead(doc) ? UNREAD_NOTICE : null);
+  const told = pageNotice(state) ?? (doc.unread.size > 0 ? UNREAD_NOTICE : null);
   // Put away until something else is told: passing the same mark again is told again.
   if (dismissed !== null && dismissed !== told?.kind) setDismissed(null);
 
@@ -859,6 +855,7 @@ function OpenPage(props: KeeperbookPageProps) {
               }}
               onSelectionBounds={setSelectionBox}
               onSelectionLost={() => tell("This selection changed. Select it again.")}
+              onSay={tell}
               onGesture={onGesture}
               onRoom={(rows) => say(rowsWords(rows))}
               onView={setView}

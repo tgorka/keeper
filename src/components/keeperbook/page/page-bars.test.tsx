@@ -108,6 +108,12 @@ describe("the page's bars", () => {
     expect(surface.props?.model).toBe(next.model);
   });
 
+  it("shows what the surface has to say where it shows its own hints", () => {
+    open();
+    act(() => surface.props?.onSay?.("Only empty rows can be removed."));
+    expect(screen.getByText("Only empty rows can be removed.")).toBeVisible();
+  });
+
   it("stays when the person wants it to stay", () => {
     open();
     press("More");
