@@ -171,6 +171,8 @@ export interface PlaceRow {
   tone?: PlaceTone;
   /** The drive it is in, by domain and server: the map draws its mark. */
   drive?: { domain: string; server?: string | null } | null;
+  /** The drive's name is in sight too, beside the title: the row's acts are that drive's alone. */
+  namesDrive?: boolean;
   atMs?: number | null;
   /** New since the person last looked. */
   fresh?: boolean;
@@ -180,6 +182,8 @@ export interface PlaceRow {
   part?: string;
   target?: PlaceTarget;
   acts?: PlaceAct[];
+  /** The acts are always in sight, beside the words; else they come over them under the pointer. */
+  actsStay?: boolean;
 }
 
 /** One choice of a few, on the stone (which drive keeps the audio). */
