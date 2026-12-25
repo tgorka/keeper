@@ -17,14 +17,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use keeper_files_api::recording::{parse, OutsideRecording, Parsed, DOCUMENT, MAX_DOCUMENT};
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
-use keeper_notes::recording_note::{compose, SessionFacts};
+use keeper_notes::recording_note::{compose, SessionFacts, SESSION_KEY};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 use tokio::sync::watch;
 use ts_rs::TS;
 
@@ -32,6 +33,7 @@ use ts_rs::TS;
 pub const FILE: &str = "device-source.json";
 /// keeper's own notes of it, and the folder the program keeps its state in.
 const FOLDER: &str = "device-source";
+const NOTES: &str = "notes.json";
 const VERSION: u32 = 1;
 /// The shortest interval a definition may ask for.
 const LEAST_MINUTES: u32 = 15;
@@ -39,8 +41,14 @@ const LEAST_MINUTES: u32 = 15;
 const RETRY_MS: i64 = 15 * 60 * 1_000;
 /// A program that says nothing for this long is stopped.
 const SILENT: Duration = Duration::from_secs(15 * 60);
-/// How long a program told to stop may take to put away what it has.
-const STOPPING: Duration = Duration::from_secs(30);
+/// How long a program told to stop may take to put away what it has: within what
+/// `keeperd`'s own stop waits for its tasks.
+const STOPPING: Duration = Duration::from_secs(8);
+/// How often the clock and the definition are looked at while runs go by
+/// themselves. A sleeping computer stops a longer timer with it.
+const LOOK: Duration = Duration::from_secs(60);
+/// The most a run may say in all: hours of progress are far less.
+const MAX_OUTPUT: u64 = 16 * 1024 * 1024;
 
 /// What the file says. A key this keeper does not know refuses it: it may say
 /// what must not be passed over.
@@ -70,6 +78,12 @@ struct Definition {
     take: bool,
 }
 
+/// A word that may stand in a file's name.
+fn is_plain(word: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    !word.is_empty() && word.bytes().all(plain)
+}
+
 impl Definition {
     /// `Ok(None)`: there is no such file. An error is a sentence for the person.
     fn read(data: &Path) -> Result<Option<Self>, String> {
@@ -97,7 +111,7 @@ impl Definition {
             && read.drive.is_absolute()
             && plain(&read.recordings)
             && plain(&read.page)
-            && !read.source.is_empty()
+            && is_plain(&read.source)
             && !read.name.is_empty()
             && read.every_minutes >= LEAST_MINUTES;
         if !sound {
@@ -192,6 +206,37 @@ struct Notes {
     battery: Option<(u8, i64)>,
     /// The recordings that have or had their page.
     paged: BTreeSet<String>,
+    /// They stood here and could not be read: whose page a person deleted is not
+    /// known any more.
+    #[serde(skip)]
+    unsure: bool,
+}
+
+impl Notes {
+    fn read(data: &Path) -> Self {
+        let read = match std::fs::read(data.join(FOLDER).join(NOTES)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::from),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        };
+        read.unwrap_or_else(|error| {
+            tracing::warn!(%error, "what was kept of the device was not read");
+            Self {
+                unsure: true,
+                ..Self::default()
+            }
+        })
+    }
+
+    fn write(&self, data: &Path) -> std::io::Result<()> {
+        let folder = data.join(FOLDER);
+        private_folder(&folder)?;
+        let part = folder.join("notes.part");
+        let mut file = std::fs::File::create(&part)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        std::fs::rename(&part, folder.join(NOTES))
+    }
 }
 
 /// How long after a run that left `failures` in a row the next one is due.
@@ -227,6 +272,8 @@ enum Line {
         bytes_done: u64,
         bytes_total: Option<u64>,
     },
+    /// One recording was handed over.
+    Recording {},
     Look {
         device: Looked,
     },
@@ -254,32 +301,41 @@ struct Looked {
     stored_minutes: Option<u64>,
 }
 
-/// Why nothing came, for a person; `waiting`: what came stands on this computer.
-fn why(name: &str, code: &str, waiting: bool) -> String {
-    let said = match code {
+/// `1 new recording`, `3 new recordings`.
+fn counted(recordings: u32) -> String {
+    match recordings {
+        1 => "1 new recording".to_owned(),
+        n => format!("{n} new recordings"),
+    }
+}
+
+/// Why it ended, for a person. `waiting`: something came and is not in the drive
+/// yet; `recordings` came before that. Only without either was nothing taken.
+fn why(name: &str, code: &str, waiting: bool, recordings: u32) -> String {
+    let mut said = match code {
         "not_reachable" => {
             format!("{name} did not answer. It is out of reach, or another app is connected to it.")
         }
         "bluetooth" => "Bluetooth is off, or keeper may not use it.".to_owned(),
         "not_supported" => format!("This model or firmware of {name} is not known."),
-        "disk_full" => format!("Too little free space here. Nothing was taken off {name}."),
-        "storage_unwritable" => {
-            format!("keeper cannot write here. Nothing was taken off {name}.")
-        }
-        "folder_missing" if waiting => {
-            "The recordings are on this computer, but not in your drive yet.".to_owned()
-        }
-        "folder_missing" => {
-            format!("The recordings folder is not there. Nothing was taken off {name}.")
-        }
+        "disk_full" => "Too little free space here.".to_owned(),
+        "storage_unwritable" => "keeper cannot write here.".to_owned(),
+        "folder_missing" => "The recordings folder is not there or takes nothing.".to_owned(),
         "cancelled" => "It was stopped.".to_owned(),
         _ => format!("The connection to {name} failed."),
     };
-    if waiting && code != "folder_missing" {
-        format!("{said} What came is on this computer and goes to your drive next time.")
-    } else {
-        said
+    let before = matches!(code, "disk_full" | "storage_unwritable" | "folder_missing");
+    if recordings > 0 {
+        said.push_str(&format!(" Before that came {}.", counted(recordings)));
+    } else if before && !waiting {
+        said.push_str(&format!(" Nothing was taken off {name}."));
     }
+    if waiting {
+        said.push_str(
+            " What is not in your drive yet is on this computer and goes there next time.",
+        );
+    }
+    said
 }
 
 fn phase_words(name: &str, phase: &str) -> String {
@@ -297,6 +353,10 @@ pub struct DeviceSource {
     running: Mutex<Option<DeviceProgressVm>>,
     /// Held by the run under way.
     one: Arc<tokio::sync::Mutex<()>>,
+    /// The program that runs, by its process id.
+    child: Mutex<Option<rustix::process::Pid>>,
+    /// The process ends: nothing is started any more.
+    closing: AtomicBool,
     changed: watch::Sender<u64>,
     quit: watch::Receiver<bool>,
     now: fn() -> i64,
@@ -324,6 +384,15 @@ pub fn here() -> Option<Arc<DeviceSource>> {
 pub async fn follow(data: PathBuf, quit: watch::Receiver<bool>) {
     let source = Arc::clone(HERE.get_or_init(|| DeviceSource::new(data, quit)));
     source.follow().await;
+}
+
+/// This process is about to end without waiting: tell the program, which then puts
+/// away what it has by itself, and start none.
+pub fn stop_for_quit() {
+    if let Some(source) = here() {
+        source.closing.store(true, Ordering::SeqCst);
+        source.stop();
+    }
 }
 
 const NO_DEVICE: &str = "No device is set up on this computer.";
@@ -357,15 +426,14 @@ pub async fn set_automatic(on: bool) -> Option<String> {
 impl DeviceSource {
     #[must_use]
     pub fn new(data: PathBuf, quit: watch::Receiver<bool>) -> Arc<Self> {
-        let notes = std::fs::read(data.join(FOLDER).join("notes.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let notes = Notes::read(&data);
         Arc::new(Self {
             data,
             held: Mutex::new(notes),
             running: Mutex::new(None),
             one: Arc::default(),
+            child: Mutex::new(None),
+            closing: AtomicBool::new(false),
             changed: watch::Sender::new(0),
             quit,
             now: now_ms,
@@ -376,7 +444,8 @@ impl DeviceSource {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Change what is kept, on disk first.
+    /// Change what is kept. Where the disk does not take it, this process goes by it
+    /// all the same: else a run that ended would be due again at once.
     fn keep(&self, change: impl FnOnce(&mut Notes)) -> std::io::Result<()> {
         let mut held = lock(&self.held);
         let mut notes = held.clone();
@@ -384,17 +453,22 @@ impl DeviceSource {
         if *held == notes {
             return Ok(());
         }
-        let folder = self.data.join(FOLDER);
-        private_folder(&folder)?;
-        let part = folder.join("notes.part");
-        let mut file = std::fs::File::create(&part)?;
-        file.write_all(&serde_json::to_vec_pretty(&notes)?)?;
-        file.sync_all()?;
-        std::fs::rename(&part, folder.join("notes.json"))?;
+        let written = notes.write(&self.data);
         *held = notes;
         drop(held);
         self.tell();
-        Ok(())
+        written
+    }
+
+    /// Ask the program that runs, if one does, to end as a person's stop does.
+    fn stop(&self) {
+        let Some(pid) = *lock(&self.child) else {
+            return;
+        };
+        // Gone already is as good.
+        if let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::TERM) {
+            tracing::debug!(%error, "the device program was not told to stop");
+        }
     }
 
     /// What the map shows. Blocking: it reads the definition.
@@ -430,16 +504,18 @@ impl DeviceSource {
     /// Switch the runs by itself on or off: why it was not, or `None`. Blocking.
     #[must_use]
     pub fn set_automatic(&self, on: bool) -> Option<String> {
-        self.keep(|notes| {
+        let before = lock(&self.held).automatic;
+        let kept = self.keep(|notes| {
             notes.automatic = on;
             // Switched on by somebody who looks at it: not after an old failure's wait.
             notes.failures = 0;
-        })
-        .err()
-        .map(|error| {
-            tracing::warn!(%error, "the device's switch was not kept");
-            "keeper could not keep this on this computer.".to_owned()
-        })
+        });
+        let error = kept.err()?;
+        tracing::warn!(%error, "the device's switch was not kept");
+        // What the person sees is what a restart would find.
+        lock(&self.held).automatic = before;
+        self.tell();
+        Some("keeper could not keep this on this computer.".to_owned())
     }
 
     /// The person asks for a run now: why there is none, or `None` once it goes.
@@ -461,7 +537,7 @@ impl DeviceSource {
         let Ok(turn) = Arc::clone(&self.one).try_lock_owned() else {
             return Err("It is syncing already.".to_owned());
         };
-        if *self.quit.borrow() {
+        if *self.quit.borrow() || self.closing.load(Ordering::SeqCst) {
             return Err("keeper is closing.".to_owned());
         }
         self.show(Some(DeviceProgressVm {
@@ -482,16 +558,17 @@ impl DeviceSource {
     }
 
     async fn run(self: &Arc<Self>, definition: Definition, by_itself: bool) {
-        let ended = self.program(&definition, by_itself).await;
+        let (ended, handed) = self.program(&definition, by_itself).await;
         let me = Arc::clone(self);
-        let kept = tokio::task::spawn_blocking(move || me.settle(&definition, ended)).await;
+        let kept = tokio::task::spawn_blocking(move || me.settle(&definition, ended, handed)).await;
         if let Err(error) = kept {
             tracing::warn!(%error, "a device's run was not settled");
         }
     }
 
-    /// Run the program to its end: the last word it said, and the battery.
-    async fn program(&self, definition: &Definition, by_itself: bool) -> Line {
+    /// Run the program to its end: the last word it said, and how many recordings it
+    /// handed over.
+    async fn program(&self, definition: &Definition, by_itself: bool) -> (Line, u32) {
         let failed = |code: &str| Line::Failed {
             code: code.to_owned(),
             waiting: false,
@@ -499,7 +576,7 @@ impl DeviceSource {
         let state = self.data.join(FOLDER).join("program");
         if let Err(error) = private_folder(&state) {
             tracing::warn!(%error, "the device program has no folder to keep its state in");
-            return failed("storage_unwritable");
+            return (failed("storage_unwritable"), 0);
         }
         let mut command = tokio::process::Command::new(&definition.program);
         command
@@ -520,47 +597,79 @@ impl DeviceSource {
             Ok(child) => child,
             Err(error) => {
                 tracing::warn!(%error, "the device program did not start");
-                return failed("internal");
+                return (failed("internal"), 0);
             }
         };
+        *lock(&self.child) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        // Between the check and the start: nobody else would tell it.
+        if self.closing.load(Ordering::SeqCst) {
+            self.stop();
+        }
+        let mut heard = Heard::default();
+        let stopped = self.listen(&definition.name, &mut child, &mut heard).await;
+        // It ends now. One that does not goes with `child`.
+        let mut gone = tokio::time::timeout(STOPPING, child.wait()).await.is_ok();
+        if !gone && !stopped {
+            self.stop();
+            gone = tokio::time::timeout(STOPPING, child.wait()).await.is_ok();
+        }
+        *lock(&self.child) = None;
+        if !gone {
+            tracing::warn!("the device program did not end; it is killed");
+        }
+        let silent = if stopped { "cancelled" } else { "internal" };
+        let last = heard.last.unwrap_or_else(|| failed(silent));
+        (last, heard.recordings)
+    }
+
+    /// Hear the program until it closes its output. Whether it was told to stop.
+    async fn listen(
+        &self,
+        name: &str,
+        child: &mut tokio::process::Child,
+        heard: &mut Heard,
+    ) -> bool {
         let Some(out) = child.stdout.take() else {
-            return failed("internal");
+            return false;
         };
-        let mut lines = BufReader::new(out).lines();
+        let mut out = BufReader::new(out.take(MAX_OUTPUT));
         let mut quit = self.quit.clone();
-        let mut last = None;
+        let mut line = Vec::new();
         let mut stopping = false;
         loop {
             let limit = if stopping { STOPPING } else { SILENT };
-            let line = tokio::select! {
-                line = tokio::time::timeout(limit, lines.next_line()) => line,
+            // A line cut off by the quit is gone on with: what came of it stays in `line`.
+            let read = tokio::select! {
+                read = tokio::time::timeout(limit, out.read_until(b'\n', &mut line)) => read,
                 _ = quit.wait_for(|quit| *quit), if !stopping => {
-                    stop(&child);
+                    self.stop();
                     stopping = true;
                     continue;
                 }
             };
-            match line {
-                Ok(Ok(Some(text))) => match serde_json::from_str(&text) {
-                    Ok(line) => self.heard(&definition.name, line, &mut last),
-                    Err(_) => tracing::debug!("a device program's line is none keeper reads"),
-                },
-                Ok(Ok(None) | Err(_)) => break,
-                // Told to stop and silent still: it goes with `child`.
-                Err(_) if stopping => return last.unwrap_or_else(|| failed("cancelled")),
+            match read {
+                Ok(Ok(0) | Err(_)) => return stopping,
+                Ok(Ok(_)) => {
+                    match serde_json::from_slice(&line) {
+                        Ok(said) => self.heard(name, said, heard),
+                        Err(_) => tracing::debug!("a device program's line is none keeper reads"),
+                    }
+                    line.clear();
+                }
+                Err(_) if stopping => return true,
                 Err(_) => {
                     tracing::warn!("the device program said nothing for long; it is stopped");
-                    stop(&child);
+                    self.stop();
                     stopping = true;
                 }
             }
         }
-        // It closed its output, so it ends now; one that does not goes with `child`.
-        let _ = tokio::time::timeout(STOPPING, child.wait()).await;
-        last.unwrap_or_else(|| failed("internal"))
     }
 
-    fn heard(&self, name: &str, line: Line, last: &mut Option<Line>) {
+    fn heard(&self, name: &str, line: Line, heard: &mut Heard) {
         let mut running = lock(&self.running);
         match line {
             Line::Phase { phase } => {
@@ -580,9 +689,13 @@ impl DeviceSource {
                     running.percent = percent.and_then(|n| u8::try_from(n.min(100)).ok());
                 }
             }
+            Line::Recording {} => {
+                heard.recordings = heard.recordings.saturating_add(1);
+                return;
+            }
             Line::Other => return,
             ending => {
-                *last = Some(ending);
+                heard.last = Some(ending);
                 return;
             }
         }
@@ -591,30 +704,28 @@ impl DeviceSource {
     }
 
     /// Write the pages that are due and keep how the run ended. Blocking.
-    fn settle(&self, definition: &Definition, ended: Line) {
+    fn settle(&self, definition: &Definition, ended: Line, handed: u32) {
         let now = (self.now)();
         // Whatever the program's last word was: it may have been stopped after it
         // handed a recording over.
-        let (pages, paged) = {
-            let before = lock(&self.held).paged.clone();
-            pages(definition, before)
-        };
-        let recordings = u32::try_from(pages).unwrap_or(u32::MAX);
+        let (written, unwritten) = self.pages(definition);
+        let recordings = handed.max(written);
         let name = &definition.name;
-        let (end, sentence, battery) = match ended {
+        let (end, mut sentence, battery) = match ended {
             Line::Done {
                 outcome,
                 battery_pct,
                 lost_overwritten,
             } => {
                 let partly = outcome == "partial";
-                let mut said = match (recordings, partly) {
-                    (_, true) => format!(
+                let mut said = if partly {
+                    format!(
                         "The connection to {name} was cut. What came is kept, and the rest comes next time."
-                    ),
-                    (0, false) => "Nothing new.".to_owned(),
-                    (1, false) => "1 new recording.".to_owned(),
-                    (n, false) => format!("{n} new recordings."),
+                    )
+                } else if recordings == 0 {
+                    "Nothing new.".to_owned()
+                } else {
+                    format!("{}.", counted(recordings))
                 };
                 if lost_overwritten.is_some_and(|lost| lost > 0) {
                     said.push_str(&format!(
@@ -637,14 +748,19 @@ impl DeviceSource {
                 };
                 (DeviceRunEnd::Looked, said, device.battery_pct)
             }
-            Line::Failed { code, waiting } => {
-                (DeviceRunEnd::Failed, why(name, &code, waiting), None)
-            }
-            Line::Phase { .. } | Line::Progress { .. } | Line::Other => {
-                (DeviceRunEnd::Failed, why(name, "", false), None)
+            Line::Failed { code, waiting } => (
+                DeviceRunEnd::Failed,
+                why(name, &code, waiting, recordings),
+                None,
+            ),
+            Line::Phase { .. } | Line::Progress { .. } | Line::Recording {} | Line::Other => {
+                (DeviceRunEnd::Failed, why(name, "", false, recordings), None)
             }
         };
-        tracing::info!(?end, recordings, "a device's run ended");
+        if unwritten > 0 {
+            sentence.push_str(" A page of it could not be written; the next run tries again.");
+        }
+        tracing::info!(?end, recordings, unwritten, "a device's run ended");
         let kept = self.keep(|notes| {
             notes.failures = match end {
                 DeviceRunEnd::Failed | DeviceRunEnd::Partly => notes.failures.saturating_add(1),
@@ -657,11 +773,81 @@ impl DeviceSource {
                 sentence,
             });
             notes.battery = battery.map(|pct| (pct, now)).or(notes.battery);
-            notes.paged = paged;
         });
         if let Err(error) = kept {
             tracing::warn!(%error, "how a device's run ended was not kept");
         }
+    }
+
+    /// Write the page of each of the source's recordings that never had one: how many
+    /// were written, and how many could not be. Each is kept as soon as it stands, so
+    /// that one a person deletes later is not made again.
+    fn pages(&self, definition: &Definition) -> (u32, u32) {
+        let root = definition.into();
+        let (paged, unsure) = {
+            let held = lock(&self.held);
+            (held.paged.clone(), held.unsure)
+        };
+        let has = |ids: Vec<String>| {
+            let kept = self.keep(|notes| {
+                notes.paged.extend(ids);
+                notes.unsure = false;
+            });
+            if let Err(error) = kept {
+                tracing::warn!(%error, "which recordings have their page was not kept");
+            }
+        };
+        let mut due: BTreeMap<String, (String, OutsideRecording)> =
+            recordings(&root, &definition.source)
+                .into_iter()
+                .filter(|(_, recording)| !paged.contains(&recording.id()))
+                .map(|(folder, recording)| (recording.id(), (folder, recording)))
+                .collect();
+        if unsure {
+            // Better a recording without a page than a page somebody threw away.
+            tracing::warn!(
+                recordings = due.len(),
+                "no page is written for what stands already"
+            );
+            has(due.into_keys().collect());
+            return (0, 0);
+        }
+        if due.is_empty() {
+            return (0, 0);
+        }
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".md") {
+                continue;
+            }
+            // Written before a stop that kept no note of it, or by hand.
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            let front = Frontmatter::parse(&text).0;
+            if let Some(id) = front.as_string(SESSION_KEY) {
+                if due.remove(id).is_some() {
+                    has(vec![id.to_owned()]);
+                }
+            }
+            names.push(name.to_lowercase());
+        }
+        let (mut written, mut unwritten) = (0, 0);
+        for (id, (folder, recording)) in due {
+            let done = page(definition, &folder, &recording)
+                .ok_or_else(|| std::io::Error::other("its times do not read"))
+                .and_then(|(base, text)| put(&root, &base, &text, &mut names));
+            match done {
+                Ok(()) => {
+                    written += 1;
+                    has(vec![id]);
+                }
+                Err(error) => {
+                    unwritten += 1;
+                    tracing::warn!(%error, "a recording's page was not written");
+                }
+            }
+        }
+        (written, unwritten)
     }
 
     async fn follow(self: Arc<Self>) {
@@ -669,6 +855,7 @@ impl DeviceSource {
         let mut changed = self.changed.subscribe();
         while !*quit.borrow() {
             changed.mark_unchanged();
+            let automatic = lock(&self.held).automatic;
             let me = Arc::clone(&self);
             let read = tokio::task::spawn_blocking(move || me.read()).await;
             let device = read.ok().and_then(|answer| answer.device);
@@ -679,13 +866,18 @@ impl DeviceSource {
                 match next {
                     Some(at) => {
                         let left = u64::try_from(at - (self.now)()).unwrap_or(0);
-                        tokio::time::sleep(Duration::from_millis(left)).await;
+                        tokio::time::sleep(LOOK.min(Duration::from_millis(left))).await;
                     }
+                    // Its definition may come, or come back.
+                    None if automatic => tokio::time::sleep(LOOK).await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
                 () = turn => {
+                    if next.is_none_or(|at| at > (self.now)()) {
+                        continue;
+                    }
                     if let Ok(run) = self.start(true).await {
                         let _ = run.await;
                     } else {
@@ -694,7 +886,7 @@ impl DeviceSource {
                     }
                 }
                 more = changed.changed() => if more.is_err() { return },
-                _ = quit.changed() => {}
+                more = quit.changed() => if more.is_err() { return },
             }
         }
         // A run under way was told to stop; it is waited for, so that what it has is put away.
@@ -702,17 +894,11 @@ impl DeviceSource {
     }
 }
 
-/// Ask the program to end as a person's stop does. Gone already is as good.
-fn stop(child: &tokio::process::Child) {
-    let pid = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(rustix::process::Pid::from_raw);
-    if let Some(pid) = pid {
-        if let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::TERM) {
-            tracing::debug!(%error, "the device program was not told to stop");
-        }
-    }
+/// What was heard of a run.
+#[derive(Default)]
+struct Heard {
+    last: Option<Line>,
+    recordings: u32,
 }
 
 fn private_folder(folder: &Path) -> std::io::Result<()> {
@@ -721,54 +907,6 @@ fn private_folder(folder: &Path) -> std::io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(folder)
-}
-
-/// Write the page of each of the source's recordings that never had one: how many
-/// were written, and the recordings that have or had one now.
-fn pages(definition: &Definition, mut paged: BTreeSet<String>) -> (usize, BTreeSet<String>) {
-    let root = definition.into();
-    let due: BTreeMap<String, (String, OutsideRecording)> = recordings(&root, &definition.source)
-        .into_iter()
-        .filter(|(_, recording)| !paged.contains(&recording.id()))
-        .map(|(folder, recording)| (recording.id(), (folder, recording)))
-        .collect();
-    if due.is_empty() {
-        return (0, paged);
-    }
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".md") {
-            continue;
-        }
-        // Written before a stop that kept no note of it, or by hand.
-        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let front = Frontmatter::parse(&text).0;
-        if let Some(id) = front
-            .as_string("session")
-            .filter(|id| due.contains_key(*id))
-        {
-            paged.insert(id.to_owned());
-        }
-        names.push(name.to_lowercase());
-    }
-    let mut written = 0;
-    for (id, (folder, recording)) in due {
-        if paged.contains(&id) {
-            continue;
-        }
-        let Some((base, text)) = page(definition, &folder, &recording) else {
-            continue;
-        };
-        match put(&root, &base, &text, &mut names) {
-            Ok(()) => {
-                written += 1;
-                paged.insert(id);
-            }
-            Err(error) => tracing::warn!(%error, "a recording's page was not written"),
-        }
-    }
-    (written, paged)
 }
 
 /// The source's recordings below `root`, a year's folder deep, by their folder.
@@ -842,6 +980,12 @@ fn page(
     if let Some(device) = &recording.device {
         from.push(("device".to_owned(), FieldValue::Str(device.clone())));
     }
+    if recording.time_uncertain {
+        from.push((
+            "time_quality".to_owned(),
+            FieldValue::Str("uncertain".to_owned()),
+        ));
+    }
     let from = Frontmatter::serialise_new(&from);
     let from = from.strip_prefix("---\n")?.strip_suffix("---\n")?;
     let (before, after) = stub.contents.split_once("\nsession:")?;
@@ -859,9 +1003,12 @@ fn page(
 /// Write `text` whole as `<base>.md`, `<base>-2.md`, … in `root`, over nothing.
 fn put(root: &Path, base: &str, text: &str, taken: &mut Vec<String>) -> std::io::Result<()> {
     let part = root.join(format!(".{base}.part"));
-    let mut file = std::fs::File::create(&part)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
+    // What a stop left there may be a page by another name: removed, never written into.
+    match std::fs::remove_file(&part) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    write_new(&part, text)?;
     let mut n = 1;
     let done = loop {
         let name = if n == 1 {
@@ -873,7 +1020,15 @@ fn put(root: &Path, base: &str, text: &str, taken: &mut Vec<String>) -> std::io:
         if taken.contains(&name.to_lowercase()) {
             continue;
         }
-        match std::fs::hard_link(&part, root.join(&name)) {
+        let page = root.join(&name);
+        // A file system without links takes the text itself.
+        let put = match std::fs::hard_link(&part, &page) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                write_new(&page, text)
+            }
+            linked => linked,
+        };
+        match put {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 taken.push(name.to_lowercase());
             }
@@ -884,8 +1039,25 @@ fn put(root: &Path, base: &str, text: &str, taken: &mut Vec<String>) -> std::io:
             Err(error) => break Err(error),
         }
     };
-    let gone = std::fs::remove_file(&part);
-    done.and(gone)
+    if let Err(error) = std::fs::remove_file(&part) {
+        tracing::debug!(%error, "a page's hidden copy stays for the next one to remove");
+    }
+    done
+}
+
+/// Write `text` as the new file `path`, whole or not at all.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 #[cfg(test)]

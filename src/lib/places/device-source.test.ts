@@ -92,6 +92,23 @@ describe("the recording device a program serves here", () => {
     stop();
   });
 
+  it("makes no row of a question that failed, unless a device was seen here before", async () => {
+    // An older background service does not know the question.
+    vi.mocked(deviceSource).mockRejectedValue(new Error("no such operation"));
+    showPlaces(["devices"]);
+    let stop = deviceSourceSignal.subscribe(() => {});
+    await vi.waitFor(() => expect(deviceSourceSignal.get().nowMs).toBeGreaterThan(0));
+    expect(sourceRows(deviceSourceSignal.get())).toEqual([]);
+    stop();
+    vi.mocked(deviceSource).mockResolvedValueOnce({ device: OMI, problem: null });
+    stop = deviceSourceSignal.subscribe(() => {});
+    await vi.waitFor(() => expect(deviceSourceSignal.get().answer.device?.name).toBe("Omi"));
+    vi.mocked(deviceSourceSync).mockResolvedValue(null);
+    await rows()[0]?.acts?.[0]?.run();
+    expect(deviceSourceSignal.get().answer.problem).toBe("What it does now could not be read.");
+    stop();
+  });
+
   it("stands on the Devices stone, after this computer", () => {
     const vm = devicesVm({
       device: { facts: null, failed: false, nowMs: NOW },

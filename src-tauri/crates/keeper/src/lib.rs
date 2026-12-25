@@ -1493,6 +1493,10 @@ pub fn run_with(mode: Mode) {
             a2ui_store::stop_for_quit();
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             wire::stop_search_for_quit();
+            // The program of a recording device is told to put away what it has: it
+            // may be at hours of sound, so it ends by itself after this process.
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            keeper_daemon::device_source::stop_for_quit();
             // A short, bounded graceful shutdown: `shutdown_all` awaits each
             // account's `sync.stop()`. Bounding it keeps quit responsive even if a
             // network teardown hangs.

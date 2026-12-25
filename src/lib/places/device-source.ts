@@ -26,15 +26,20 @@ export interface SourceRead {
 }
 
 export const deviceSourceSignal = shared<SourceRead>({ answer: NONE, nowMs: 0 }, (say) => {
+  // Whether there is a device here at all: a question that fails says nothing of that, and most have none.
+  let known = false;
   const ask = async () => {
     try {
-      say({ answer: await deviceSource(), nowMs: Date.now() });
+      const answer = await deviceSource();
+      known = answer.device !== null || answer.problem !== null;
+      say({ answer, nowMs: Date.now() });
     } catch (raw: unknown) {
-      if (isIpcError(raw) && raw.code === "unsupported") {
+      const unsupported = isIpcError(raw) && raw.code === "unsupported";
+      if (!unsupported) logFailure("places.deviceSource")(raw);
+      if (unsupported || !known) {
         say({ answer: NONE, nowMs: Date.now() });
         return;
       }
-      logFailure("places.deviceSource")(raw);
       const problem = "What it does now could not be read.";
       say({ answer: { device: null, problem }, nowMs: Date.now() });
     }

@@ -178,6 +178,156 @@ async fn a_recording_handed_over_right_before_a_crash_still_gets_its_page_once()
 }
 
 #[tokio::test]
+async fn a_deleted_page_stays_gone_after_a_restart_and_without_keepers_notes() {
+    let rig = Rig::new(&(recording("one", "0203") + DONE));
+    rig.sync().await;
+    let page = rig.path("drive/media/recordings/2026-12-25-omi-0203.md");
+    std::fs::remove_file(&page).unwrap();
+    rig.script(NOTHING);
+    let restarted = DeviceSource::new(rig.path("data"), rig.source.quit.clone());
+    restarted.start(false).await.unwrap().await.unwrap();
+    assert!(!page.exists());
+    // Notes that cannot be read: nobody knows any more whose page was thrown away.
+    std::fs::write(rig.path("data").join(FOLDER).join(NOTES), "{ torn").unwrap();
+    let again = DeviceSource::new(rig.path("data"), rig.source.quit.clone());
+    again.start(false).await.unwrap().await.unwrap();
+    assert!(!page.exists());
+    // What comes from now on has its page.
+    rig.script(&(recording("two", "0410") + DONE));
+    again.start(false).await.unwrap().await.unwrap();
+    assert_eq!(rig.pages(), ["2026-12-25-omi-0410.md"]);
+}
+
+#[tokio::test]
+async fn a_leftover_of_a_stopped_write_is_never_written_into() {
+    let rig = Rig::new(&(recording("one", "0203") + DONE));
+    rig.sync().await;
+    let root = rig.path("drive/media/recordings");
+    let page = root.join("2026-12-25-omi-0203.md");
+    let before = std::fs::read_to_string(&page).unwrap();
+    // As a stop between the page and the end of its hidden copy leaves them: one file, two names.
+    std::fs::hard_link(&page, root.join(".2026-12-25-omi-0203.part")).unwrap();
+    let mut names = Vec::new();
+    put(
+        &root,
+        "2026-12-25-omi-0203",
+        "another recording",
+        &mut names,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&page).unwrap(), before);
+    let second = std::fs::read_to_string(root.join("2026-12-25-omi-0203-2.md")).unwrap();
+    assert_eq!(second, "another recording");
+    assert!(!root.join(".2026-12-25-omi-0203.part").exists());
+}
+
+#[tokio::test]
+async fn a_page_that_cannot_be_written_is_said_and_tried_again() {
+    let rig = Rig::new(&(recording("one", "0203") + DONE));
+    let root = rig.path("drive/media/recordings");
+    std::fs::create_dir_all(root.join("2026")).unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o555);
+    let run = rig.sync().await;
+    mode(0o755);
+    assert_eq!(run.recordings, 1);
+    assert!(run
+        .sentence
+        .starts_with("1 new recording. A page of it could not be written"));
+    assert!(rig.pages().is_empty());
+    rig.script(NOTHING);
+    rig.sync().await;
+    assert_eq!(rig.pages().len(), 1);
+}
+
+#[tokio::test]
+async fn notes_that_cannot_be_written_make_no_tight_loop() {
+    let rig = Rig::new(AWAY);
+    assert_eq!(rig.source.set_automatic(true), None);
+    // Its folder takes nothing more.
+    let folder = rig.path("data").join(FOLDER);
+    std::fs::create_dir_all(folder.join("program")).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let following = tokio::spawn(Arc::clone(&rig.source).follow());
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let asked = rig.asked().len();
+    let next = rig.device().next_ms.unwrap() - now_ms();
+    // A switch that cannot be kept is not shown as if it were.
+    assert!(rig.source.set_automatic(false).is_some());
+    assert!(rig.device().automatic);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rig.quit.send(true).unwrap();
+    following.await.unwrap();
+    assert_eq!(asked, 1);
+    assert!(next > 10 * 60_000, "{next}");
+}
+
+#[tokio::test]
+async fn nothing_was_taken_is_said_only_where_that_is_so() {
+    let fail = |code: &str, waiting: bool| {
+        format!(r#"echo '{{"event":"failed","code":"{code}","waiting":{waiting}}}'; exit 1"#)
+    };
+    let rig = Rig::new(&fail("disk_full", false));
+    assert_eq!(
+        rig.sync().await.sentence,
+        "Too little free space here. Nothing was taken off Omi."
+    );
+    rig.script(&fail("disk_full", true));
+    let said = rig.sync().await.sentence;
+    assert!(!said.contains("Nothing was taken") && said.contains("is on this computer"));
+    rig.script(&(recording("one", "0203") + &fail("disk_full", false)));
+    let run = rig.sync().await;
+    assert_eq!(run.recordings, 1);
+    assert!(
+        !run.sentence.contains("Nothing was taken"),
+        "{}",
+        run.sentence
+    );
+    assert!(run.sentence.contains("Before that came 1 new recording."));
+}
+
+#[tokio::test]
+async fn a_line_that_is_no_text_or_has_no_end_is_passed_over() {
+    let rig = Rig::new(&format!(r"printf '\377\376\n'; {NOTHING}"));
+    assert_eq!(rig.sync().await.sentence, "Nothing new.");
+    rig.script(&format!("head -c 20000000 /dev/zero; {NOTHING}"));
+    assert_eq!(rig.sync().await.end, DeviceRunEnd::Failed);
+}
+
+#[tokio::test]
+async fn an_app_that_quits_tells_the_program_and_starts_none() {
+    let rig = Rig::new("trap 'echo told > \"$into/2026\"; exit 1' TERM\necho '{\"event\":\"phase\",\"phase\":\"downloading\"}'\nwhile :; do sleep 0.05; done");
+    let run = rig.source.start(false).await.unwrap();
+    for _ in 0..50 {
+        if rig
+            .device()
+            .running
+            .is_some_and(|r| r.words == "Copying from Omi")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    rig.source.closing.store(true, Ordering::SeqCst);
+    rig.source.stop();
+    run.await.unwrap();
+    assert!(rig.path("drive/media/recordings/2026").is_file());
+    assert_eq!(rig.source.sync_now().await.unwrap(), "keeper is closing.");
+}
+
+#[tokio::test]
+async fn a_time_the_source_does_not_vouch_for_is_marked_on_its_page() {
+    let script = recording("one", "0203").replace(r#""good""#, r#""uncertain""#) + DONE;
+    let rig = Rig::new(&script);
+    rig.sync().await;
+    let page = rig.path("drive/media/recordings/2026-12-25-omi-0203.md");
+    let text = std::fs::read_to_string(page).unwrap();
+    assert!(text.contains("\ntime_quality: uncertain\n"), "{text}");
+}
+
+#[tokio::test]
 async fn each_failure_is_said_in_words_and_takes_the_battery_from_nowhere() {
     let rig = Rig::new(AWAY);
     let run = rig.sync().await;
@@ -242,6 +392,7 @@ async fn a_computer_without_the_file_has_no_device() {
         serde_json::json!({ "every_minutes": 1 }),
         serde_json::json!({ "recordings": "../elsewhere" }),
         serde_json::json!({ "program": "program" }),
+        serde_json::json!({ "source": "a/b" }),
         serde_json::json!({ "version": 2 }),
     ] {
         rig.define(&over);

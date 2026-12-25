@@ -31,7 +31,7 @@ drive, no server and no log holds it.
 | key | value |
 | --- | --- |
 | `name` | what a person calls the device, in the row and in each page's title |
-| `source` | the `source` its recordings carry in `recording.json` ([recording.md](recording.md)) |
+| `source` | the `source` its recordings carry in `recording.json` ([recording.md](recording.md)): letters, digits, `-` and `_` |
 | `program` | the program, by its whole path |
 | `device` | a file that tells the program which one device is meant. keeper hands on the path and never reads it, so an address stays out of keeper |
 | `drive`, `recordings` | the drive's folder on this computer, and the recordings folder in it |
@@ -51,11 +51,14 @@ A key keeper does not know refuses the file, and the row says so.
   the recordings folder.
 - `--auto` marks a run nobody pressed for. Without `--take` the program takes nothing off the device and frees nothing
   on it.
-- One run goes at a time. `SIGTERM` asks it to stop: it stores what it has and ends within 30 seconds. One that says
-  nothing for 15 minutes is stopped the same way.
+- keeper starts one run at a time. `SIGTERM` asks it to stop: it lets the device go, stores what it has and ends. After 8
+  seconds it is killed, so what it stored must outlive that. One that says nothing for 15 minutes is stopped the same way.
+- When keeper's app itself quits, the program is told to stop and may end after keeper, with nobody left to read it. So
+  a program lets no second one of itself run beside it.
 
 A program **must** store every byte safely before the device may forget it, connect to the one device in `--device` and to
-no other, hand over each recording once, and write `recording.json` last.
+no other, hand over each recording once, and write `recording.json` last. What waits in `--state` it hands over first, also
+when the device is away.
 
 ## What the program says
 
@@ -68,7 +71,7 @@ One JSON object a line on its standard output. keeper passes over an `event` and
 | `recording` | `source_id`, `folder` | one was handed over |
 | `look` | `device`: `battery_pct`, `stored_minutes` | the last word of a run without `--take` |
 | `done` | `outcome`: `complete`, `nothing_new` or `partial`; `battery_pct`, `lost_overwritten` | the last word |
-| `failed` | `code`, `waiting` | the last word; `waiting`: what came stands in `--state` and is handed over next time |
+| `failed` | `code`, `waiting` | the last word. `waiting`: something was taken off the device that is not in the drive yet, and stands in `--state`. It is never left out where that is so: without it keeper says that nothing was taken |
 
 `code` is `not_reachable` (out of reach, or another program holds the device: the two look alike), `bluetooth`,
 `not_supported`, `disk_full`, `storage_unwritable`, `folder_missing`, `cancelled`, or any other for a failed connection.
@@ -77,9 +80,11 @@ keeper has its own words for each and shows none of the program's.
 ## After a run
 
 - **Each new recording gets a page** beside the years' folders, as keeper's own do: `<date>-<source>-<time>.md` with its
-  times, length, source, device and player. It holds facts alone and no word of what was said. A page a person deleted is
-  not made again.
+  times, length, source, device and player, and `time_quality: uncertain` where the source does not vouch for the time. It
+  holds facts alone and no word of what was said. A page a person deleted is not made again.
 - **The row** has the last run with its result, the battery as the device said it last, and when the next run is.
+- **While runs go by themselves** the clock and the definition are looked at once a minute, so a computer that slept is not
+  late by its sleep.
 - **After a failure** the next run by itself comes in 15 minutes, then 30, then an hour, and never later than the
   interval. Any success goes back to the interval.
 - The switch, the last run and which recordings have their page are kept in `device-source/` beside the definition.

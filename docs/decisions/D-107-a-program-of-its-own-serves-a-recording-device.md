@@ -24,4 +24,5 @@ documented interface for it ([device-source.md](../device-source.md)) and links 
   both batteries.
 - **Refused:** a Bluetooth stack in keeper; a run as a job of the drive, which needs an identity per laptop; the device's address
   in the graph, a log or keeper's own files; a new kind of node for a device.
+- **Open:** nobody has run it on macOS. There a program that uses Bluetooth may need the permission text of the app that starts it.
 - **Status / owner:** decided and built 2026-12-25; the owner.
