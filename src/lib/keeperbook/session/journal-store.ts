@@ -5,6 +5,7 @@
  */
 import { logFailure } from "@/lib/failure";
 import type { Erased, PageAct } from "../acts";
+import { HEADS, JOURNAL_NAME, PICTURES } from "../waits";
 
 /** Where a page lies on its drive, or is to be made. */
 export interface PageLies {
@@ -142,8 +143,7 @@ export const ownerOf = (
   entryId: string,
 ): string => [principal, server, domain, entryId].join("\n");
 
-const NAME = "keeperbook-journal";
-const [HEADS, TEXTS, ACTS, PICTURES] = ["heads", "texts", "acts", "pictures"];
+const [TEXTS, ACTS] = ["texts", "acts"];
 const ALL = [HEADS, TEXTS, ACTS, PICTURES];
 
 const settled = <T>(request: IDBRequest<T>): Promise<T> =>
@@ -207,7 +207,8 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
   }
 }
 
-export function indexedDbStore(factory: IDBFactory): JournalStore {
+/** `outrun`: told when a newer version of keeper has the journals now, and this window can write none any more. */
+export function indexedDbStore(factory: IDBFactory, outrun: () => void = () => {}): JournalStore {
   let database: IDBDatabase | null = null;
   let opening: Promise<IDBDatabase> | null = null;
   const lost = () => {
@@ -217,7 +218,7 @@ export function indexedDbStore(factory: IDBFactory): JournalStore {
   /** One question at a time: a second one would wait behind it without a word. */
   const ask = (): Promise<IDBDatabase> =>
     new Promise((resolve, reject) => {
-      const request = factory.open(NAME, 1);
+      const request = factory.open(JOURNAL_NAME, 1);
       request.onupgradeneeded = () => create(request.result);
       request.onsuccess = () => {
         const opened = request.result;
@@ -226,14 +227,17 @@ export function indexedDbStore(factory: IDBFactory): JournalStore {
         // Closed under us (storage cleared): the next use opens it anew.
         opened.onclose = lost;
         // A window of another version of keeper waits for this one to let go.
-        opened.onversionchange = () => {
+        opened.onversionchange = ({ newVersion }) => {
           opened.close();
           lost();
+          // Without a version it is deleted, and made anew at the next use.
+          if (newVersion !== null) outrun();
         };
         resolve(opened);
       };
       request.onerror = () => {
         lost();
+        if (request.error?.name === "VersionError") outrun();
         reject(request.error ?? new Error("the journal could not be opened"));
       };
       request.onblocked = () => {
@@ -304,10 +308,25 @@ const NO_STORE: JournalStore = {
 };
 
 let store: JournalStore | null = null;
+let isOutrun = false;
+const outrunListeners = new Set<() => void>();
+
+/** Told once, now or later, when this window is older than the one that has the device's journals. */
+export function onOutrun(listener: () => void): () => void {
+  if (isOutrun) listener();
+  else outrunListeners.add(listener);
+  return () => void outrunListeners.delete(listener);
+}
+
+function tellOutrun(): void {
+  isOutrun = true;
+  for (const listener of [...outrunListeners]) listener();
+  outrunListeners.clear();
+}
 
 /** The device's journals. */
 export function journalStore(): JournalStore {
-  store ??= typeof indexedDB === "undefined" ? NO_STORE : indexedDbStore(indexedDB);
+  store ??= typeof indexedDB === "undefined" ? NO_STORE : indexedDbStore(indexedDB, tellOutrun);
   return store;
 }
 

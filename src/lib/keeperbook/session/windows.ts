@@ -9,6 +9,7 @@ import type { JournalLocks, JournalStore } from "./journal-store";
 import { MemoryDisk, MemoryLocks } from "./memory-store";
 import { strokeElement } from "./page-fixture";
 import type { OpenedPage, PageSessionOptions } from "./page-session";
+import type { SenderOptions } from "./send-waiting";
 import type { ShelfOptions } from "./shelf-data";
 
 const never = <T>() => new Promise<T>(() => {});
@@ -21,7 +22,24 @@ export class Window {
     readonly device: Device,
     private readonly pages: typeof import("./open-page"),
     private readonly shelves: typeof import("./shelf-data"),
+    private readonly senders: typeof import("./send-waiting"),
   ) {}
+
+  /** What sends the work of closed pages; it ends with the window. */
+  sender(more: SenderOptions = {}) {
+    const { client, store, locks } = this;
+    const sender = this.senders.createSender(client, {
+      store,
+      locks,
+      reads: this.device.drive.reads,
+      principal: () => this.device.principal,
+      follow: () => () => {},
+      ...more,
+    });
+    this.sending.push(sender);
+    return sender;
+  }
+  private readonly sending: { stop(): void }[] = [];
 
   get client(): CoreClient {
     const { client } = this.device.drive;
@@ -104,6 +122,7 @@ export class Window {
   /** The process of the window ends, now. */
   kill(): void {
     this.alive = false;
+    for (const sender of this.sending) sender.stop();
     for (const release of this.held) release();
   }
 }
@@ -123,11 +142,13 @@ export class Device {
 
   async window(): Promise<Window> {
     vi.resetModules();
-    const [pages, shelves] = [await import("./open-page"), await import("./shelf-data")];
+    const pages = await import("./open-page");
+    const shelves = await import("./shelf-data");
+    const senders = await import("./send-waiting");
     // The lazy chunk is loaded before a fake clock would have to wait for it.
     await import("@/components/viewers/live/live-file");
     await import("../page-model");
-    const window = new Window(this, pages, shelves);
+    const window = new Window(this, pages, shelves, senders);
     this.windows.push(window);
     return window;
   }

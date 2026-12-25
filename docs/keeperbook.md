@@ -104,6 +104,12 @@ A page's unsent work is a journal on the device (`session/journal.ts`): what the
 journal for each window. An act leaves it only when the page's file is known to hold it. "Saved" on the lamp means less:
 the server has it in the live file.
 
+A page that is closed with work left is sent by itself (`session/send-waiting.ts`), whatever view is shown: at once when the
+link to its server is back or keeper comes to the front, else every half minute, and ever more seldom where the drive
+refuses it. One page after another is opened, joined live and closed again, so it takes one live place at most. A page
+somebody has open in the window is left to its own session, and pictures that wait alone need no page opened. While
+nothing waits, nothing is asked or read. When keeper starts, it only looks whether anything waits (`waits.ts`).
+
 A page is found again from its file, or from its live text, and the acts that are missing there are done again. Whether an
 act is missing is a fact wherever somebody knows it:
 

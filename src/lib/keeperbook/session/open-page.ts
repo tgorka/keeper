@@ -88,6 +88,8 @@ const TROUBLE: Partial<Record<FileRefusal["kind"], Trouble>> = {
 export interface PageAsked extends PageSessionOptions {
   /** Whether `principal` is at work still, without having left meanwhile; the app's own account tells, unless given. */
   readonly still?: () => boolean;
+  /** Opened to send what waits, not to be looked at: it is closed at once, nobody comes right back to it. */
+  readonly passing?: boolean;
 }
 
 async function openPage(
@@ -366,6 +368,7 @@ export async function openPageSession(asked: PageAsked): Promise<OpenedPage> {
         mine.users -= 1;
         await page.flush();
         if (mine.users > 0) return;
+        if (asked.passing === true) return void (await (mine.ending ?? endSoon(mine)));
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, LINGER_MS);
           const before = mine.linger;
@@ -403,6 +406,11 @@ export function unsentHere(principal: string | null = principalNow()): JournalHe
   const left = [...aside.values()].map((page) => page.journal.head);
   return [...here, ...left.filter((head) => head.principal === principal)];
 }
+
+/** Whether this window may go: all that was written in it is on this device's disk or with the others. */
+export const mayGo = (): boolean =>
+  aside.size === 0 &&
+  [...open.values()].every(({ page }) => page === null || !page.hasUnsent || page.journal.kept);
 
 /** The pages open here whose work is with the others, though a journal may still wait for the file to have it. */
 export function sentHere(principal: string | null = principalNow()): Set<string> {

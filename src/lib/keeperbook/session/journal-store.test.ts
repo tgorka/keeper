@@ -8,7 +8,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 class Connection {
   closed = false;
-  onversionchange: (() => void) | null = null;
+  onversionchange: ((event: { newVersion: number | null }) => void) | null = null;
   onclose: (() => void) | null = null;
   close() {
     this.closed = true;
@@ -40,6 +40,8 @@ class Connection {
 }
 interface Request {
   result: Connection;
+  error?: Partial<DOMException>;
+  onerror?: () => void;
   onsuccess?: () => void;
   onblocked?: () => void;
 }
@@ -57,10 +59,12 @@ function factory() {
 describe("the connection", () => {
   it("closes for a window that brings a newer version, and is opened anew when it is needed", async () => {
     const { requests, factory: databases } = factory();
-    const store = indexedDbStore(databases);
+    const outrun = vi.fn();
+    const store = indexedDbStore(databases, outrun);
     requests[0].onsuccess?.();
     await store.write({});
-    requests[0].result.onversionchange?.();
+    requests[0].result.onversionchange?.({ newVersion: 2 });
+    expect(outrun).toHaveBeenCalledTimes(1);
     expect(requests[0].result.closed).toBe(true);
     const next = store.write({});
     await settle();
@@ -71,13 +75,16 @@ describe("the connection", () => {
 
   it("keeps no act without its journal: the storage was emptied under an open window", async () => {
     const { requests, factory: databases } = factory();
-    const store = indexedDbStore(databases);
+    const outrun = vi.fn();
+    const store = indexedDbStore(databases, outrun);
     requests[0].onsuccess?.();
     const head = { id: "j" } as JournalHead;
     const acts = [{ journal: "j", g: 1, by: "w", act: { elements: [] } }];
     await store.write({ heads: [head], acts });
     await store.write({ acts });
-    requests[0].result.onversionchange?.();
+    requests[0].result.onversionchange?.({ newVersion: null });
+    // Emptied is not outrun: it is made anew.
+    expect(outrun).not.toHaveBeenCalled();
     const next = expect(store.write({ acts })).rejects.toThrow("not written");
     await settle();
     requests[1].onsuccess?.();
@@ -85,6 +92,15 @@ describe("the connection", () => {
     // Its window writes everything then.
     await store.write({ heads: [head], acts });
     await store.write({ acts });
+  });
+
+  it("says that it is outrun where a newer version has been there already", async () => {
+    const { requests, factory: databases } = factory();
+    const outrun = vi.fn();
+    indexedDbStore(databases, outrun);
+    requests[0].error = { name: "VersionError" };
+    requests[0].onerror?.();
+    expect(outrun).toHaveBeenCalledTimes(1);
   });
 
   it("says that nothing is kept while an older window blocks it, and keeps again once it is gone", async () => {

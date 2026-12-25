@@ -392,6 +392,7 @@ export class Page {
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
         isThere: (index) => known[index] === "there",
+        isErased: (_, id) => !text.includes(id),
         mayBeThere: (index) => known[index] !== "not" && this.journal.mayBeThere(unsent[index].g),
         isSure: (index) => unsent[index].g <= (this.journal.head.sure ?? 0),
         writer: (index) => unsent[index].by,
@@ -802,7 +803,9 @@ export class Page {
   private standsWhatItHolds(text: string, told: Told): boolean {
     const put = new Set<string>();
     for (const one of this.journal.unsent) {
-      const there = this.journal.known(one, told) === "there";
+      // What the server had in this very opening, and has no more, somebody took away.
+      const seen = one.g <= (this.journal.head.sure ?? 0);
+      const there = !seen && this.journal.known(one, told) === "there";
       for (const { id, before, after } of one.act.elements) {
         if (after === null) put.delete(id);
         else if (there && before === null && this.erased[id] === undefined) put.add(id);
