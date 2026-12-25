@@ -27,7 +27,8 @@ import { useSessionRestore } from "@/hooks/use-session-restore";
 import { useTelemetryReadiness } from "@/hooks/use-telemetry";
 import { useWebviewGuard } from "@/hooks/use-webview-guard";
 import { logFailure } from "@/lib/failure";
-import { encryptionPosture, firstRunSetupSkippedGet, telemetryStudyStop } from "@/lib/ipc/client";
+import { encryptionPosture, firstRunSetupDone, telemetryStudyStop } from "@/lib/ipc/client";
+import { openedLinkStore } from "@/lib/links/open-link";
 import { hostReaders, readersStore } from "@/lib/people/readers";
 import { useAccountStore } from "@/lib/stores/account";
 import { useAccountsStore } from "@/lib/stores/accounts";
@@ -189,8 +190,10 @@ function App() {
   // screen). Both are session-scoped and never persisted.
   const wizardActive = useWizardStore((s) => s.active);
   const wizardDismissed = useWizardStore((s) => s.dismissed);
-  // The persisted answer to "don't open setup when keeper starts" (spec *Skipping
-  // setup can stick*). Tri-state: `undefined` = still reading (hold the splash),
+  // Whether setup has nothing left to do on this device, as Rust knows it: the
+  // persisted "don't open setup when keeper starts" (spec *Skipping setup can
+  // stick*), an organisation account signed in, or a paired device — a person with
+  // drives and no Matrix account is no first run. Tri-state: `undefined` = still reading (hold the splash),
   // `true`/`false` = answered. Before this read the wizard's dismissal lived only
   // in this webview's memory, so an install with no Account met onboarding on
   // every relaunch — and an update is a relaunch, which is how the field report
@@ -206,14 +209,14 @@ function App() {
         setSetupSkipped((current) => current ?? false);
       }
     }, SETUP_ANSWER_DEADLINE_MS);
-    void firstRunSetupSkippedGet()
+    void firstRunSetupDone()
       .then((value) => {
         if (!cancelled) {
           setSetupSkipped(value);
         }
       })
       .catch((raw: unknown) => {
-        logFailure("app.setupSkippedRead")(raw);
+        logFailure("app.setupDoneRead")(raw);
         if (!cancelled) {
           setSetupSkipped(false);
         }
@@ -223,6 +226,29 @@ function App() {
       window.clearTimeout(deadline);
     };
   }, []);
+
+  // A link to one of keeper's views, the Keeperbook icon's above all, opens that view
+  // and not the setup in front of it, once the setup has nothing left to do. Not
+  // while bridges are being connected: any program can open a link.
+  const linksOpened = useStore(openedLinkStore, (s) => s.count);
+  useEffect(() => {
+    if (linksOpened === 0 || !wizardActive) {
+      return;
+    }
+    let cancelled = false;
+    void firstRunSetupDone()
+      .then((done) => {
+        const { step, finish } = wizardStore.getState();
+        const isView = openedLinkStore.getState().latest?.kind === "view";
+        if (done && !cancelled && isView && step !== "discovery") {
+          finish();
+        }
+      })
+      .catch(logFailure("app.setupDoneForLink"));
+    return () => {
+      cancelled = true;
+    };
+  }, [linksOpened, wizardActive]);
 
   // First-run at-rest-encryption gate (Story 2.6). Loaded once for a fresh
   // install (`!hasAccount`). `undefined` = still loading (hold the splash);
