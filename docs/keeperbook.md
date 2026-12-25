@@ -128,15 +128,25 @@ It is a guess in two cases, and then the text is asked, word by word:
 
 A guess goes for keeping: a word may then stand twice, where somebody else wrote inside it meanwhile.
 
-There is one thing it may drop, and it is accepted: **the same letters in the same place come out once.** Two people type the
-same there, one of them offline or with keeper killed, and the page is closed and opened anew before that one is back. The text
-cannot tell "both wrote it" from "it had arrived". The page then says what both wrote. The limits of this:
+What was typed without a connection is no guess, also in another opening, while this device has its draft: the server takes
+the late edit into the new opening, where it lies without a place under its author and number, or it refuses it. Either way
+it is known not to have arrived where it was made, and neither did anything after it. The core brings those edits in as they
+are, so two people's same word in the same place stands twice.
+
+There is one thing it may drop, and it is accepted: **the same letters in the same place may come out once, where one of the two
+edits was just leaving when the line was cut.** The page is closed and opened anew before that person is back, and nobody can say
+whether the edit had arrived. The core waits up to two seconds for the server's answer, and without one it compares the texts,
+which cannot tell "both wrote it" from "it had arrived". The limits of this:
 
 - only another opening of the live file, never the same one, where the numbers of `holds` tell;
 - only the same letters, in the same place. Other letters there, and the same letters one place further, stay both;
 - never a stroke or a picture: each has an id of its own, however alike two of them are.
 
-Whatever else is dropped is a fault. `src/lib/keeperbook/real/equal.trial.ts` tries each of these limits on a real server.
+Whatever else is dropped is a fault. `src/lib/keeperbook/real/equal.trial.ts` tries these limits on a real server, with edits
+made while the line was cut.
+
+Who opens a page at the very moment somebody else closes it may be told that they are offline, though they are not: the core
+waits five seconds for a live file that is already gone. Nothing is lost, and the next try is live at once.
 
 A stroke that somebody erased while a killed or disconnected window still had it to bring may be drawn again. And where the
 live text names a stroke that it does not have, nothing it names is believed, and everything is said once more.

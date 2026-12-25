@@ -16,6 +16,7 @@
  * - `KEEPER_PAGE_CORE`: another `page_core` than the one cargo builds here.
  * - `KEEPERBOOK_THROUGH=live`: the live session alone, without the page's own session and its journal.
  * - `KEEPERBOOK_SEEDS`, `KEEPERBOOK_ACTS`, `KEEPERBOOK_KILLS`: which random runs (`random.trial.ts`).
+ * - `KEEPERBOOK_SETTLE=0`: the cores do not bring home in the background what a killed one still owed, as keeper does;
  * - `KEEPERBOOK_TRACE=<directory>`: for a case that fails, all that page and core said, what was in the journals, and, where
  *   something did not come in time, what every page, core and the server waited for.
  * - `KEEPER_HQ_LIVE_CONTROL`: a URL whose `/down` and `/up` stop and start the server and whose `/waits` tells what it waits for.
@@ -173,10 +174,11 @@ class Process {
   /** What it said on its error output. */
   said = "";
 
-  constructor(args: readonly string[]) {
+  constructor(args: readonly string[], heard: (part: string) => void) {
     this.child = spawn(BINARY, args, { stdio: "pipe" });
     this.child.stderr.on("data", (part) => {
       this.said += String(part);
+      heard(String(part));
       if (process.env.KEEPERBOOK_TRACE) console.log(String(part));
     });
     // Whoever was killed is written to no more.
@@ -342,9 +344,29 @@ export class RealCore {
     });
   }
 
+  private readonly hearing = new Set<(part: string) => void>();
+
+  /** The next time the core brings home in the background what it owed. */
+  async settles(): Promise<void> {
+    let hear = (_: string) => {};
+    await new Promise<void>((resolve) => {
+      hear = (part) => {
+        if (part.includes("settling begins")) resolve();
+      };
+      this.hearing.add(hear);
+    });
+    this.hearing.delete(hear);
+  }
+
   private spawn(): Process {
     const { relay, actor, clientId, dir } = this;
-    return new Process([relay.url, DOMAIN, actor, clientId, path.join(dir, "token"), dir]);
+    return new Process(
+      [relay.url, DOMAIN, actor, clientId, path.join(dir, "token"), dir],
+      (part) => {
+        this.note("said", part);
+        for (const hear of this.hearing) hear(part);
+      },
+    );
   }
 
   call(operation: string, input: object = {}): Promise<Record<string, unknown>> {
@@ -354,6 +376,11 @@ export class RealCore {
 
   async state(): Promise<{ link: string; pending: number }> {
     return (await this.process.ask({ state: true })) as { link: string; pending: number };
+  }
+
+  /** Has the server close the live file, whoever is on it. */
+  async closeLive(entry: string): Promise<void> {
+    await this.process.ask({ close: entry });
   }
 
   /** What this core waits for, for a trial that does not go on. */
@@ -378,7 +405,9 @@ export class RealCore {
   drafts(): Record<string, unknown>[] {
     const dir = path.join(this.dir, "files", "live-drafts");
     if (!existsSync(dir)) return [];
-    return readdirSync(dir).map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")));
+    // Beside them may lie one that was being written as the core was killed: it is no draft yet.
+    const kept = readdirSync(dir).filter((name) => name.endsWith(".json"));
+    return kept.map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")));
   }
 
   offline(): void {
