@@ -976,6 +976,20 @@ export class LiveFileSession {
         break;
       }
 
+      if (res.refused_code === "files_live.not_open") {
+        // Closed while the edit was on its way: the letters stay, and whoever joins again hears what role this person has.
+        const change = this.collab.resyncInFlight(
+          batch.editId,
+          refusedAt,
+          res.text ?? this.collab.shadowString,
+          own ?? this.collab.lastAppliedEditId,
+        );
+        this.emit({ ...this.state, dirty: true, closed: true });
+        this.dispatchRemoteViewChange(change);
+        this.takeHeldEvents();
+        break;
+      }
+
       // Hard refusal (`files_live.too_large`, `files_live.not_editor`, `files_live.invalid_request`):
       // Reconcile shadow with core while keeping the person's letters on screen marked as not taken.
       const viewChange = this.collab.rejectInFlight(
