@@ -130,11 +130,33 @@ describe("the recording device a program serves here", () => {
         at: [{ domain: "alpha", server: "https://hq.example", node: "a-dev" }],
       });
     const face = strip({ ...OMI, running })?.within?.(["alpha"])?.face;
-    expect(face?.lead).toBe("Omi: Copying from Omi, 40%");
+    // Its own line, and the computer's as it was.
+    expect(face?.lead).toMatch(/^Your devices/);
+    const parts = (one: typeof face) => one?.rows.filter(({ part }) => part !== undefined);
+    expect(parts(face)).toEqual([
+      expect.objectContaining({ title: "Omi", detail: "Copying from Omi, 40%", tone: "live" }),
+    ]);
     expect(face?.acts[0]).toMatchObject({ label: "Sync Omi", off: "It is syncing already." });
+    // Little room, and its name stands before it: the whole sentence is under All of Devices.
+    for (const [sentence, short] of [
+      [
+        "Omi did not answer. It is out of reach, or another app is connected to it.",
+        "Did not answer.",
+      ],
+      [
+        "Omi holds about 39 minutes. It is set up here to be looked at only.",
+        "Holds about 39 minutes.",
+      ],
+      ["The connection to Omi was cut. What came is kept.", "The connection to Omi was cut."],
+      ["2 new recordings.", "2 new recordings."],
+    ]) {
+      const last = { endedMs: NOW, end: "done" as const, recordings: 0, sentence: sentence ?? "" };
+      expect(parts(strip({ ...OMI, last })?.within?.(["alpha"])?.face)?.[0]?.detail).toBe(short);
+      expect(rows({ last })[0]?.detail).toBe(sentence);
+    }
     expect(strip(OMI)?.within?.(["beta"])).toBeNull();
     // Without a device it says what it always did.
-    expect(strip(null)?.within?.(["alpha"])?.face?.lead).toMatch(/^Your devices/);
+    expect(parts(strip(null)?.within?.(["alpha"])?.face)).toEqual([]);
   });
 
   it("words an interval as a person would", () => {

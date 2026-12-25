@@ -83,8 +83,10 @@ fi
 if [ "${1:-}" = "--tree" ]; then
   tree="$(cargo tree --manifest-path "$REPO_ROOT/src-tauri/Cargo.toml" -p keeperd \
     --target aarch64-apple-darwin -e normal --prefix none)"
-  printf '%s' "$tree" | grep -qE '^keeperd v' || fail "no keeperd in the macOS tree"
-  if printf '%s' "$tree" | grep -qE '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v'; then
+  # Not through a pipe: grep -q ends at its first match, and under pipefail the writer it cut off
+  # then counts. The first test would fail at random, and the second pass over what it found.
+  grep -qE '^keeperd v' <<<"$tree" || fail "no keeperd in the macOS tree"
+  if grep -qE '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' <<<"$tree"; then
     printf '%s' "$tree" | grep -E '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' | sort -u >&2
     fail "keeperd's macOS tree holds an AppKit, Cocoa or window crate"
   fi
