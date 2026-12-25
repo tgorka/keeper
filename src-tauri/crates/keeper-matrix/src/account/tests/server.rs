@@ -97,6 +97,7 @@ fn no_span_takes_down_every_argument() {
         "keeper-notes",
         "keeper-agents",
         "keeper-recordings",
+        "keeper-sessions",
         "keeper-hq-client",
         "keeper-oidc",
         "keeper-telemetry",

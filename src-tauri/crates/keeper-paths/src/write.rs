@@ -782,7 +782,7 @@ impl<'a> WriteScope<'a> {
         // make in Finder and the volume keeper ships on (APFS by default)
         // answers `Workspace` and `workspace` — and `Active` and `active` —
         // with the same directory. A case-sensitive `==` here left this fence
-        // and `keeper_core::sessions::files::check_dir` sharing one blind
+        // and `keeper_sessions::files::check_dir` sharing one blind
         // spot, so running both predicates bought nothing: the pair only means
         // something if neither can be defeated by the shift key. keeper's own
         // readers spell the lifecycle names one way, so folding them refuses

@@ -12,7 +12,7 @@
 export type SessionRefCandidateVm = { 
 /**
  * `"note"`, `"recording"` or `"file"` —
- * [`crate::sessions::refs::RefKind::as_str`], the same word the references
+ * [`crate::refs::RefKind::as_str`], the same word the references
  * list already prints, so the picker's icon and the list's icon are the
  * same lookup.
  */

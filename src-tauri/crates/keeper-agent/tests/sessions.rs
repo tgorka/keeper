@@ -9,8 +9,8 @@ use keeper_agent::sessions::exec::{self, ExecError};
 use keeper_agent::sessions::scan;
 use keeper_agent::sessions::verbs::{self, CreateOutcome, CreateReq};
 use keeper_agent::sessions::write::{attachment_write, session_write};
-use keeper_core::sessions::model::SessionStatus;
-use keeper_core::sessions::plan::{compile_create, Plan, PlanStep};
+use keeper_sessions::model::SessionStatus;
+use keeper_sessions::plan::{compile_create, Plan, PlanStep};
 
 const JOURNAL: &str = ".keeper/sessions-journal.json";
 

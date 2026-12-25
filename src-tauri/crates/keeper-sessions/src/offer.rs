@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
-use crate::sessions::model::{ARTIFACTS_DIR, WORKSPACE_DIR};
-use crate::sessions::promote::{FileFact, PromoteRowVm, PromoteState, SessionPromoteVm};
+use crate::model::{ARTIFACTS_DIR, WORKSPACE_DIR};
+use crate::promote::{FileFact, PromoteRowVm, PromoteState, SessionPromoteVm};
 
 /// What an archive whose checklist is out of date says.
 pub const SNAPSHOT_CHANGED: &str = "the session's workspace or its ## Promote table changed since this checklist was read, so nothing was archived; review it again.";

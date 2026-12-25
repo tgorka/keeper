@@ -192,7 +192,7 @@ fn reviewing_person(
     let owner = keeper_agent::surface::declared(drive)
         .ok()
         .map(|decl| decl.owner.to_string());
-    let person = keeper_core::sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
+    let person = keeper_sessions::tasks::allowing_person(owner.as_deref(), &signed_in)
         .map_err(|refusal| refusal.to_string())?;
     keeper_agents::knowledge::reviewer(&person)
         .ok_or_else(|| format!("{person} is not a Matrix user id."))
@@ -206,8 +206,8 @@ pub async fn sessions_promote_panel(
     state: tauri::State<'_, crate::ipc::AppState>,
     root_id: String,
     session_id: String,
-    intent: keeper_core::sessions::offer::PanelIntentVm,
-) -> Result<keeper_core::sessions::promote::SessionPromoteVm, IpcError> {
+    intent: keeper_sessions::offer::PanelIntentVm,
+) -> Result<keeper_sessions::promote::SessionPromoteVm, IpcError> {
     let data_dir = state
         .platform
         .data_dir()
@@ -247,7 +247,7 @@ pub async fn sessions_promote_panel(
 pub fn sessions_promote_panel(
     root_id: String,
     session_id: String,
-    intent: keeper_core::sessions::offer::PanelIntentVm,
+    intent: keeper_sessions::offer::PanelIntentVm,
 ) -> Result<(), IpcError> {
     let _ = (root_id, session_id, intent);
     Err(unsupported())
@@ -389,7 +389,7 @@ pub async fn sessions_knowledge_read(
     session_id: String,
     path: String,
     copy: bool,
-) -> Result<keeper_core::sessions::offer::NoteTextVm, IpcError> {
+) -> Result<keeper_sessions::offer::NoteTextVm, IpcError> {
     let zone = crate::sessions_root::zone_of(&root_id).ok_or_else(|| root_error(&root_id))?;
     let row = crate::sessions_root::row_of(&root_id, &session_id)
         .ok_or_else(|| session_error(&session_id))?;

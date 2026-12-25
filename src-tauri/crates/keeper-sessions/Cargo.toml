@@ -1,0 +1,30 @@
+[package]
+name = "keeper-sessions"
+description = "Keeper sessions domain and local agents session index (tauri-free, matrix-free)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+keeper-agents = { path = "../keeper-agents" }
+keeper-core = { path = "../keeper-core" }
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
+keeper-notes = { path = "../keeper-notes" }
+keeper-ported = { path = "../keeper-ported" }
+base64 = { workspace = true }
+hex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+ts-rs = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+ulid = { workspace = true }

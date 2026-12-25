@@ -31,9 +31,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::sessions::model::{ARTIFACTS_DIR, README};
-use crate::sessions::plan::{Plan, PlanStep};
-use crate::sessions::shape::{KindTag, ABOUT, AGENTS};
+use crate::model::{ARTIFACTS_DIR, README};
+use crate::plan::{Plan, PlanStep};
+use crate::shape::{KindTag, ABOUT, AGENTS};
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::naming;
 
@@ -728,7 +728,7 @@ pub fn render_new(
             if tag == Some(KindTag::Task) {
                 pairs.push((
                     "status".to_owned(),
-                    FieldValue::Str(crate::sessions::shape::TaskStatus::Todo.as_str().to_owned()),
+                    FieldValue::Str(crate::shape::TaskStatus::Todo.as_str().to_owned()),
                 ));
             }
             format!("{}\n# {title}\n", Frontmatter::serialise_new(&pairs))
@@ -1306,7 +1306,7 @@ mod tests {
     /// shell passes `sync_ipc::new_ulid()`, and this is what that looks like.
     const ULID: &str = "01J5AAAAAAAAAAAAAAAAAAAAAA";
 
-    /// What [`crate::sessions::pool`] reads back must be what this wrote —
+    /// What [`crate::pool`] reads back must be what this wrote —
     /// otherwise the buttons produce files the spaces cannot see.
     #[test]
     fn a_stamped_name_round_trips_through_the_pool_reader() {
@@ -1318,7 +1318,7 @@ mod tests {
             ULID,
             "2026-08-14",
         );
-        let pool = crate::sessions::pool::read(&[crate::sessions::pool::PoolFile {
+        let pool = crate::pool::read(&[crate::pool::PoolFile {
             rel: &name,
             text: &text,
         }]);
@@ -1344,7 +1344,7 @@ mod tests {
             "2026-08-14",
         );
         assert!(!text.contains("tags:"), "{text}");
-        let pool = crate::sessions::pool::read(&[crate::sessions::pool::PoolFile {
+        let pool = crate::pool::read(&[crate::pool::PoolFile {
             rel: "stray-thought.md",
             text: &text,
         }]);
@@ -1362,14 +1362,11 @@ mod tests {
             ULID,
             "2026-08-14",
         );
-        let pool = crate::sessions::pool::read(&[crate::sessions::pool::PoolFile {
+        let pool = crate::pool::read(&[crate::pool::PoolFile {
             rel: "migrate.md",
             text: &text,
         }]);
-        assert_eq!(
-            pool[0].status,
-            Some(crate::sessions::shape::TaskStatus::Todo)
-        );
+        assert_eq!(pool[0].status, Some(crate::shape::TaskStatus::Todo));
     }
 
     #[test]
@@ -1422,7 +1419,7 @@ mod tests {
     /// lists.
     #[test]
     fn a_folder_shaped_create_composes_the_directory_the_name_and_the_tag() {
-        use crate::sessions::shape::{kind_dir, Shape};
+        use crate::shape::{kind_dir, Shape};
 
         let subdir = kind_dir(Shape::Folder, KindTag::Ref, "")
             .expect("a folder-shaped session has a home for a reference")
@@ -1438,7 +1435,7 @@ mod tests {
             ULID,
             "2026-08-16",
         );
-        let pool = crate::sessions::pool::read(&[crate::sessions::pool::PoolFile {
+        let pool = crate::pool::read(&[crate::pool::PoolFile {
             rel: &rel,
             text: &text,
         }]);
@@ -1479,7 +1476,7 @@ mod tests {
     /// drive, and running the plan.
     #[test]
     fn a_space_that_names_a_directory_composes_it_the_name_and_the_tag() {
-        use crate::sessions::shape::{kind_dir, Shape};
+        use crate::shape::{kind_dir, Shape};
 
         // Row 2. A flat session, a space that says `logs`, and a log.
         let subdir = kind_dir(Shape::Flat, KindTag::Log, "logs")
@@ -1500,7 +1497,7 @@ mod tests {
             ULID,
             "2026-08-16",
         );
-        let pool = crate::sessions::pool::read(&[crate::sessions::pool::PoolFile {
+        let pool = crate::pool::read(&[crate::pool::PoolFile {
             rel: &rel,
             text: &text,
         }]);
@@ -1514,7 +1511,7 @@ mod tests {
             ULID,
             "2026-08-16",
         );
-        let pool = crate::sessions::pool::read(&[crate::sessions::pool::PoolFile {
+        let pool = crate::pool::read(&[crate::pool::PoolFile {
             rel: &rel,
             text: &as_ref,
         }]);
@@ -1564,7 +1561,7 @@ mod tests {
     /// (AD-113), which is the one check that looks at the drive.
     #[test]
     fn a_destination_a_space_named_meets_the_same_three_refusals() {
-        use crate::sessions::shape::{kind_dir, Shape};
+        use crate::shape::{kind_dir, Shape};
 
         let named = |dir: &'static str| {
             kind_dir(Shape::Flat, KindTag::Log, dir)
@@ -1706,7 +1703,7 @@ mod tests {
         // subdirectories for markdown.
         assert_eq!(dir_rel("v1.2").as_deref(), Ok("v1-2"));
         assert_eq!(
-            crate::sessions::template::entry_name("v1.2", None).as_deref(),
+            crate::template::entry_name("v1.2", None).as_deref(),
             Some("v1.2")
         );
         assert_eq!(dir_rel("Kick Off.md").as_deref(), Ok("kick-off-md"));

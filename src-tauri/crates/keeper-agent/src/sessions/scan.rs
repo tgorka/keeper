@@ -13,16 +13,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use keeper_core::sessions::model::{
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::naming::title_from_body;
+use keeper_sessions::model::{
     classify, freshness, lineage, Freshness, SessionStatus, ACTIVE_DIR, ARCHIVE_DIR, ARTIFACTS_DIR,
     ATTACHMENTS_DIR, README, WORKSPACE_DIR,
 };
-use keeper_core::sessions::pool::{log_candidates, read_one, PoolFile};
-use keeper_core::sessions::shape::{shape as shape_of, KindTag, Shape, PROMPTS_DIR, REFS_DIR};
-use keeper_core::sessions::spaces::{self, SessionSpace, SPACES_DIR};
-use keeper_core::sessions::vm::SessionRowVm;
-use keeper_notes::frontmatter::Frontmatter;
-use keeper_notes::naming::title_from_body;
+use keeper_sessions::pool::{log_candidates, read_one, PoolFile};
+use keeper_sessions::shape::{shape as shape_of, KindTag, Shape, PROMPTS_DIR, REFS_DIR};
+use keeper_sessions::spaces::{self, SessionSpace, SPACES_DIR};
+use keeper_sessions::vm::SessionRowVm;
 
 /// The most workspace entries the freshness walk visits per session before it
 /// stops and reports what it has (NFR-37). A workspace that blows the budget
@@ -30,7 +30,7 @@ use keeper_notes::naming::title_from_body;
 /// was paid for (AD-110).
 pub const WORKSPACE_WALK_BUDGET: usize = 2_000;
 /// One full pass over a zone: every `active/*` and `archive/YYYY/*` directory
-/// becomes a row. Pure-ish — all decisions delegate to `keeper_core::sessions`;
+/// becomes a row. Pure-ish — all decisions delegate to `keeper_sessions`;
 /// this function only walks and reads.
 pub fn scan_zone(zone: &Path) -> Vec<SessionRowVm> {
     let mut rows = Vec::new();
@@ -100,7 +100,7 @@ pub fn entry_names(path: &Path) -> Vec<String> {
 /// [`LOG_PROBE_BUDGET`] files.
 ///
 /// Ordered by the filename, which is where the clock is, by [`log_candidates`]
-/// — the same comparator [`keeper_core::sessions::pool::group`] gives the log
+/// — the same comparator [`keeper_sessions::pool::group`] gives the log
 /// view. One comparator with two callers, so the row's window and the detail's
 /// Log section cannot name two different newest sittings: a path order would
 /// fill this window with the sittings the operator filed into `log/` and none
@@ -461,7 +461,7 @@ pub fn read_zone_spaces(zone: &Path) -> ZoneSpaces {
 /// One session's markdown pool with the two facts a space needs and the pool
 /// does not carry: when each file changed, and its bytes.
 ///
-/// Returned as owned strings rather than as [`keeper_core::sessions::spaces::Candidate`]s
+/// Returned as owned strings rather than as [`keeper_sessions::spaces::Candidate`]s
 /// because those borrow, and the caller has to hold the texts alive anyway to
 /// evaluate a `text:` term against them.
 pub struct SessionPool {
@@ -1013,17 +1013,17 @@ mod tests {
 
         let (sources, _truncated, shape) = read_ref_sources(session, REF_SCAN_BUDGET);
         assert_eq!(shape, Shape::Flat);
-        let pool = keeper_core::sessions::pool::read_pool(
+        let pool = keeper_sessions::pool::read_pool(
             &sources
                 .iter()
-                .map(|source| keeper_core::sessions::pool::PoolFile {
+                .map(|source| keeper_sessions::pool::PoolFile {
                     rel: &source.rel,
                     text: &source.text,
                 })
                 .collect::<Vec<_>>(),
         );
 
-        let log = keeper_core::sessions::pool::log_view(shape, "", &pool);
+        let log = keeper_sessions::pool::log_view(shape, "", &pool);
         assert_eq!(
             log.iter()
                 .map(|(_, title, _)| title.as_str())
@@ -1108,10 +1108,10 @@ mod tests {
              directory are not read, and a dotfile is furniture at any depth"
         );
 
-        let pool = keeper_core::sessions::pool::read_pool(
+        let pool = keeper_sessions::pool::read_pool(
             &files
                 .iter()
-                .map(|source| keeper_core::sessions::pool::PoolFile {
+                .map(|source| keeper_sessions::pool::PoolFile {
                     rel: &source.rel,
                     text: &source.text,
                 })
@@ -1201,10 +1201,10 @@ mod tests {
              listing does not hand it back a second time"
         );
 
-        let pool = keeper_core::sessions::pool::read_pool(
+        let pool = keeper_sessions::pool::read_pool(
             &files
                 .iter()
-                .map(|source| keeper_core::sessions::pool::PoolFile {
+                .map(|source| keeper_sessions::pool::PoolFile {
                     rel: &source.rel,
                     text: &source.text,
                 })

@@ -22,7 +22,7 @@
 //! question is *which session was that in* — an order they already know beats a
 //! score they cannot see.
 
-use crate::sessions::vm::SessionSearchHitVm;
+use crate::vm::SessionSearchHitVm;
 use keeper_notes::search::find;
 
 /// The most hits one scan will produce when the caller asks for no limit.
@@ -40,7 +40,7 @@ pub const MAX_HITS: usize = 500;
 /// and a call site that transposed `id` and `title` would compile.
 #[derive(Debug, Clone, Copy)]
 pub struct Session<'a> {
-    /// The session's id, as [`crate::sessions::vm::SessionRowVm::id`] spells it.
+    /// The session's id, as [`crate::vm::SessionRowVm::id`] spells it.
     pub id: &'a str,
     /// Its title, carried so a hit row needs no second lookup.
     pub title: &'a str,

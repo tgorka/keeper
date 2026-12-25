@@ -55,10 +55,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::sessions::files::{self, NewFileKind};
-use crate::sessions::plan::{Plan, PlanStep};
-use crate::sessions::refs::RefKind;
-use crate::sessions::shape::KindTag;
+use crate::files::{self, NewFileKind};
+use crate::plan::{Plan, PlanStep};
+use crate::refs::RefKind;
+use crate::shape::KindTag;
 
 /// The scratch folder a reference should not point into. `files.rs`'s constant
 /// spelled again rather than shared, because that one is a *write* fence and
@@ -76,7 +76,7 @@ const ARTIFACTS: &str = "artifacts";
 ///
 /// The **name**, not the path. Which directory it sits in is the session's
 /// shape's answer, asked by `sessions_ref_candidates` through
-/// [`crate::sessions::shape::kind_dir`]: the session root under the flat
+/// [`crate::shape::kind_dir`]: the session root under the flat
 /// contract, `refs/` under the folder one — where that shape's pool actually
 /// reads. This module composes no session paths, so the constant stays bare.
 pub const DEFAULT_REF_FILE: &str = "references.md";

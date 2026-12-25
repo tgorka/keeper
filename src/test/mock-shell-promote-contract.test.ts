@@ -1,6 +1,6 @@
 /**
  * The dev harness's promote commands serve Rust's contract, pinned by
- * `promote-vectors.json`, which `keeper_core::sessions::offer`'s and
+ * `promote-vectors.json`, which `keeper_sessions::offer`'s and
  * `keeper_agent::promote`'s tests load as well: the row, checklist and copy
  * revisions as Rust frames them, the text test's verdicts on exact bytes,
  * the decisions over a person's intent and the reader bounds. The digests
@@ -25,10 +25,7 @@ import {
 
 const VECTORS = JSON.parse(
   readFileSync(
-    resolve(
-      import.meta.dirname,
-      "../../src-tauri/crates/keeper-core/src/sessions/promote-vectors.json",
-    ),
+    resolve(import.meta.dirname, "../../src-tauri/crates/keeper-sessions/src/promote-vectors.json"),
     "utf8",
   ),
 ) as {

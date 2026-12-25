@@ -24,7 +24,7 @@ BANNED = re.compile(
     rf"futures{SUFFIX}|tokio{SUFFIX}|async-std{SUFFIX}|smol|rusqlite|libsqlite3-sys"
     rf"|loro{SUFFIX}|syncular{SUFFIX}|tauri{SUFFIX}|keeper-runtime-api|schemars{SUFFIX}"
     rf"|reqwest|hyper{SUFFIX}|ureq|gix{SUFFIX}|matrix-sdk{SUFFIX}"
-    r"|keeper-core|keeper-notes|keeper-agents|keeper-sync|keeper-agent"
+    r"|keeper-core|keeper-notes|keeper-agents|keeper-recordings|keeper-sessions|keeper-sync|keeper-agent"
 )
 
 

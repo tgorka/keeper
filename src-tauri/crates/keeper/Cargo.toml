@@ -28,6 +28,7 @@ keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
 keeper-recordings = { path = "../keeper-recordings" }
+keeper-sessions = { path = "../keeper-sessions" }
 keeper-recorder = { path = "../keeper-recorder" }
 keeper-document = { path = "../keeper-document" }
 keeper-oidc = { path = "../keeper-oidc" }

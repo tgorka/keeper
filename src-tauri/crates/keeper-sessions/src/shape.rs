@@ -579,7 +579,7 @@ mod tests {
                 for named in ["", "logs", "notes/2026"] {
                     if let Ok(Some(dir)) = kind_dir(shape, kind, named) {
                         assert!(
-                            crate::sessions::files::check_dir(dir).is_ok(),
+                            crate::files::check_dir(dir).is_ok(),
                             "{dir} is not a directory a session file may be written into"
                         );
                     }

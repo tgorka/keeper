@@ -4240,6 +4240,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sessions",
  "keeper-settings",
  "keeper-settings-api",
  "keeper-telemetry",
@@ -4364,6 +4365,7 @@ dependencies = [
  "keeper-logfile",
  "keeper-notes",
  "keeper-paths",
+ "keeper-sessions",
  "keeper-telemetry",
  "rustix",
  "serde",
@@ -4588,7 +4590,6 @@ dependencies = [
  "keeper-llm",
  "keeper-notes",
  "keeper-paths",
- "keeper-ported",
  "keeper-ports",
  "keeper-settings-api",
  "percent-encoding",
@@ -4700,6 +4701,7 @@ dependencies = [
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-search",
+ "keeper-sessions",
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-settings-api",
@@ -5360,6 +5362,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-sessions"
+version = "0.14.4"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "keeper-agents",
+ "keeper-core",
+ "keeper-graph-protocol",
+ "keeper-notes",
+ "keeper-ported",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "ts-rs",
+ "ulid 1.2.1",
+]
+
+[[package]]
 name = "keeper-sessions-api"
 version = "0.14.4"
 dependencies = [
@@ -5542,6 +5565,7 @@ dependencies = [
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
+ "keeper-sessions",
  "keeper-wire-api",
  "matrix-sdk",
  "rusqlite",

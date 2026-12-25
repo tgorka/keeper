@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use keeper_agent::promote::{promote_in, promote_out, OutOf, Request, VaultWriter};
 use keeper_agent::sessions::{board, exec, scan};
-use keeper_core::sessions::plan::{compile_archive, sha256_hex, ArchiveDecision, Emptying};
-use keeper_core::sessions::pool::{read_pool, PoolFile};
-use keeper_core::sessions::shape::TaskStatus;
-use keeper_core::sessions::tasks::{compile_move, TaskFile};
 use keeper_files_api::rows::Operation;
+use keeper_sessions::plan::{compile_archive, sha256_hex, ArchiveDecision, Emptying};
+use keeper_sessions::pool::{read_pool, PoolFile};
+use keeper_sessions::shape::TaskStatus;
+use keeper_sessions::tasks::{compile_move, TaskFile};
 
 use crate::files_drives::tests::{device, wb, World};
 
@@ -387,7 +387,7 @@ fn s25_drive_tree_is_byte_for_byte_identical_across_keeper_start_without_unfinis
 
 #[test]
 fn s25_unfinished_plan_finishes_on_start_and_other_files_stay_byte_for_byte_identical() {
-    use keeper_core::sessions::plan::compile_create;
+    use keeper_sessions::plan::compile_create;
 
     let world = World::new();
     world.file(

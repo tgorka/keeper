@@ -15,7 +15,7 @@
 //! # Why it is not in `notes`
 //!
 //! The address is a sync-profile path, not a vault. AD-120 makes the tag the
-//! thing that files a file into a space (`sessions::pool`), so a session's
+//! thing that files a file into a space (`keeper_sessions::pool`), so a session's
 //! `README.md` needs properties without ever being a note — it has no note id,
 //! no subscription and no vault. What it shares with a note is the *bytes*, and
 //! those come from [`keeper_notes::frontmatter`], which stays the one
@@ -40,7 +40,7 @@
 //!
 //! # The guard is the block, not the file
 //!
-//! `PlanStep::GuardedWrite` (`sessions::plan`) guards a whole-file rewrite on
+//! `PlanStep::GuardedWrite` (`keeper_sessions::plan`) guards a whole-file rewrite on
 //! the length the caller read, and the notes side guards a whole-note save on a
 //! content fingerprint. Both are the right shape for a write that replaces
 //! everything. This one replaces only the block, and takes the body from the

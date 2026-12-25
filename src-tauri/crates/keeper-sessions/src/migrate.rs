@@ -36,7 +36,7 @@
 //!
 //! `AGENTS.md` is written *after* every file the flat reader needs and *before*
 //! anything is removed, because writing it is the shape flip: the instant it
-//! lands, [`crate::sessions::shape::shape`] answers `Flat` and the log is read
+//! lands, [`crate::shape::shape`] answers `Flat` and the log is read
 //! from the pool rather than from `## Log`. Writing it first would open a window
 //! — however short — in which the session reads as flat and has no logs at all.
 //! The two `TrashDir` steps sort last for the reason every other verb sorts its
@@ -51,10 +51,10 @@
 //! `workspace/`: those are the two subtrees that are not markdown, and the flat
 //! contract keeps both (AD-119).
 
-use crate::sessions::model::{log_entries, README};
-use crate::sessions::plan::{Plan, PlanStep};
-use crate::sessions::refs;
-use crate::sessions::shape::{kind_dir, shape, KindTag, Shape, ABOUT, AGENTS, KINDS};
+use crate::model::{log_entries, README};
+use crate::plan::{Plan, PlanStep};
+use crate::refs;
+use crate::shape::{kind_dir, shape, KindTag, Shape, ABOUT, AGENTS, KINDS};
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::naming::slug;
 
@@ -73,7 +73,7 @@ pub struct MigrateFile {
 /// Everything the compiler needs, all of it read by the shell.
 ///
 /// Pure in, pure out: no clock, no id generator, no filesystem. The ULIDs come
-/// in from the caller ([`crate::sessions::plan`] has the same shape for the same
+/// in from the caller ([`crate::plan`] has the same shape for the same
 /// reason) so that a journal replays the ids it recorded rather than minting new
 /// ones on resume — which would leave two files claiming to be the same log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub struct MigrateInput {
 ///
 /// A short list is not a panic. Files past the end are written **without** an
 /// `id`, which degrades them to path identity — exactly what
-/// [`crate::sessions::pool::PoolEntry::id`] already models for every file keeper
+/// [`crate::pool::PoolEntry::id`] already models for every file keeper
 /// did not author. Losing a stable id is a real cost; losing the migration
 /// because the shell miscounted would be a worse one.
 pub fn id_count(input: &MigrateInput) -> usize {
@@ -386,7 +386,7 @@ pub enum RecordRenameError {
     /// Both paths in the sentence, because the person reading it has to open one
     /// and decide about the other, and "a file already exists" without a name is
     /// a sentence that sends them looking. What the sentence does NOT say any
-    /// more is "move {to} aside": [`crate::sessions::files::check_deletable`]
+    /// more is "move {to} aside": [`crate::files::check_deletable`]
     /// refuses a delete of `README.md` and `RECORD_NAMES` refuses renaming it, so
     /// the old remedy named a move keeper itself forbids.
     #[error(
@@ -430,7 +430,7 @@ pub enum RecordRenameError {
 ///   ever took for one; and every other exit is now closed — both verbs used to
 ///   decline this shape ([`compile_migrate`] returns `None` for an `about.md` at
 ///   the root, this one refused), while
-///   [`crate::sessions::files::check_deletable`] and `files::RECORD_NAMES` refuse
+///   [`crate::files::check_deletable`] and `files::RECORD_NAMES` refuse
 ///   to delete or rename a `README.md`. The only way out was Finder, for a shape
 ///   keeper's own predicate change created.
 /// - **A `README.md` in the way of a session that HAS its `AGENTS.md`** —
@@ -447,7 +447,7 @@ pub enum RecordRenameError {
 /// its only previous caller ran plans it had just stat'd and a gone source there
 /// means a stale list rather than a completed move. So the move sorts last, the
 /// place this codebase already puts a step whose replay is not free
-/// ([`crate::sessions::plan`]'s second invariant): a crash after it leaves the
+/// ([`crate::plan`]'s second invariant): a crash after it leaves the
 /// verb *complete*, and the resume that re-runs it refuses loudly over work that
 /// is already done rather than over work that still needs doing.
 ///
@@ -520,7 +520,7 @@ pub fn compile_record_rename(input: &RecordRenameInput) -> Result<Plan, RecordRe
 
 /// One [`PlanStep::GuardedWrite`] per zone file whose prose names the record.
 ///
-/// Guarded rather than written, for [`crate::sessions::files::Rewrite`]'s reason:
+/// Guarded rather than written, for [`crate::files::Rewrite`]'s reason:
 /// the bytes were read when the plan was compiled, and a file an agent has
 /// touched since should refuse the migration rather than lose the edit.
 ///
@@ -624,7 +624,7 @@ fn is_signpost(readme: &str) -> bool {
 /// story keeps its record at `about.md`, and any caller that must WRITE to the
 /// record has to know which. A caller that only reads the record can take
 /// `README.md` and degrade; a caller compiling a
-/// [`crate::sessions::plan::PlanStep::GuardedWrite`] cannot, because a guard read
+/// [`crate::plan::PlanStep::GuardedWrite`] cannot, because a guard read
 /// from one file and written to another always mismatches — and in the
 /// half-migrated shape it does something worse than mismatch, see below.
 ///
@@ -822,7 +822,7 @@ fn log_file(id: &str, date: &str, title: &str, body: &str) -> String {
 /// reasons attached to rules — because the audience is someone about to change
 /// things, and a rule without its reason gets optimised away.
 ///
-/// Public because [`crate::sessions`]' template writes the same text for a new
+/// Public because [`crate`]' template writes the same text for a new
 /// session: one contract, stated once.
 pub fn agents_md(title: &str) -> String {
     let heading = if title.is_empty() {
@@ -873,8 +873,8 @@ pub fn agents_md(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::pool::{read_pool, PoolFile};
-    use crate::sessions::shape::TaskStatus;
+    use crate::pool::{read_pool, PoolFile};
+    use crate::shape::TaskStatus;
 
     /// The live zone's own README, byte for byte, including the two hazards it
     /// carries: a half-written entry whose title is empty and which is followed
@@ -1090,7 +1090,7 @@ Release drafted; DMG attached.\n\n\
             "a stated creation date is not overwritten with today"
         );
         assert_eq!(
-            crate::sessions::model::lineage(&fm).continued_by,
+            crate::model::lineage(&fm).continued_by,
             vec!["01J6BBBBBBBBBBBBBBBBBBBBBB"]
         );
     }
@@ -1725,7 +1725,7 @@ Release drafted; DMG attached.\n\n\
         assert_eq!(fm.as_string("id"), Some("01J5AAAAAAAAAAAAAAAAAAAAAA"));
         assert_eq!(fm.as_bool("pinned"), Some(true));
         assert_eq!(
-            crate::sessions::model::lineage(&fm).continues,
+            crate::model::lineage(&fm).continues,
             vec!["01J4ZZZZZZZZZZZZZZZZZZZZZZ"]
         );
     }

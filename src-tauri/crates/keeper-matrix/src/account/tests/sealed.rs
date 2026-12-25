@@ -517,6 +517,7 @@ pub(crate) fn calls(name: &str) -> Vec<String> {
         "../keeper-notes/src",
         "../keeper-agents/src",
         "../keeper-recordings/src",
+        "../keeper-sessions/src",
         "../keeper-hq-client/src",
         "../keeper-oidc/src",
         "../keeper-telemetry/src",

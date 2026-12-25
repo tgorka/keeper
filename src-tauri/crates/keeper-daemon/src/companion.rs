@@ -503,7 +503,7 @@ impl Drives for HqDrives {
     /// every flat session has.
     fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
         let ids = [(); 3].map(|()| ulid::Ulid::new().to_string());
-        let mut files: Vec<SessionFile> = keeper_core::sessions::template::default_template(
+        let mut files: Vec<SessionFile> = keeper_sessions::template::default_template(
             title,
             date,
             stamp,

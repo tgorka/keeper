@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use keeper_agent::sessions::exec;
 use keeper_agent::sessions::lock::ZoneLock;
-use keeper_core::sessions::plan::{Plan, PlanStep};
+use keeper_sessions::plan::{Plan, PlanStep};
 
 const HOLD_ZONE: &str = "KEEPER_AGENT_TEST_HOLD_ZONE";
 const HOLD: Duration = Duration::from_millis(500);

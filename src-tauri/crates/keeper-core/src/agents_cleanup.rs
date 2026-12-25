@@ -9,7 +9,7 @@
 //! Matrix room. None of it is read any more. [`run`] removes it:
 //!
 //! - the `keeper.db` tables [`TABLES`], dropped (`DROP TABLE IF EXISTS`,
-//!   the precedent of `agents::index`'s schema rebuild) — after the MCP
+//!   the precedent of `keeper_sessions::index`'s schema rebuild) — after the MCP
 //!   servers' bearer tokens they name are taken out of the keychain, so no
 //!   secret outlives the row that named it;
 //! - every agent copy's keychain items (`agents/<user>/session`,

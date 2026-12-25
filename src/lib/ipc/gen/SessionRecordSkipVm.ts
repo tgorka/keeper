@@ -14,7 +14,7 @@ session: string,
  */
 title: string, 
 /**
- * [`crate::sessions::migrate::RecordRenameError`]'s sentence, verbatim: it
+ * [`crate::migrate::RecordRenameError`]'s sentence, verbatim: it
  * already names both files and what to do about them, and a second wording
  * here would be a second contract.
  */

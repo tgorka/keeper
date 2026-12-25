@@ -1848,7 +1848,7 @@ function fallback(command: string): unknown {
  * with their bytes and when each last changed, the files that cannot be read,
  * and the drive's vault copies with the persons whose review each carries.
  * `sessions_promote_panel` derives the panel from it as
- * `keeper_core::sessions::promote::promote_panel` does, and the two writes
+ * `keeper_sessions::promote::promote_panel` does, and the two writes
  * change it as `keeper_agent::promote` does, so a promotion or a tick
  * re-renders the way the app would. Only the flat fixture session holds one:
  * a row in every state, two unlisted workspace files and two harvested notes —
@@ -2122,7 +2122,7 @@ function framed(parts: (string | null)[]): Uint8Array {
   return out;
 }
 
-/** `keeper_core::sessions::offer::row_revision`. */
+/** `keeper_sessions::offer::row_revision`. */
 export function promoteRowRevision(
   source: string,
   target: string,
@@ -2142,7 +2142,7 @@ function byBytes(a: string, b: string): number {
   return x.length - y.length;
 }
 
-/** `keeper_core::sessions::offer::snapshot_revision`. */
+/** `keeper_sessions::offer::snapshot_revision`. */
 export function promoteSnapshotRevision(
   readme: string,
   stamps: Record<string, string>,
@@ -2155,7 +2155,7 @@ export function promoteSnapshotRevision(
   return sha256Hex(framed([readme, ...pairs(stamps), null, ...pairs(targets)]));
 }
 
-/** `keeper_core::sessions::offer::copy_revision`. */
+/** `keeper_sessions::offer::copy_revision`. */
 export function promoteCopyRevision(target: string, text: string): Promise<string> {
   return sha256Hex(framed([target, text]).slice(0, -1));
 }
@@ -2205,7 +2205,7 @@ export const PROMOTE_MAX_REVIEWED_BYTES = 65_536 + 16_384;
 type ReadStateMock = "unread" | "current" | "stale";
 
 /**
- * `keeper_core::sessions::offer::decisions`: what of the person's intent
+ * `keeper_sessions::offer::decisions`: what of the person's intent
  * still holds — a choice only for an item at its revision (a refused item
  * keeps only a skip, the last choice wins), a read current while shown,
  * consent only to the candidate version read and shown.
@@ -2246,7 +2246,7 @@ function promoteRefusal(message: string): never {
 }
 
 /**
- * `keeper_core::sessions::promote::CopyLoss::explain`: why the file at a
+ * `keeper_sessions::promote::CopyLoss::explain`: why the file at a
  * note's row's target is not the copy it published — the row records no
  * publication (`unrecorded`), or the file changed since — and what the
  * person can do that keeps it.
@@ -2260,7 +2260,7 @@ function copyLoss(loss: "unrecorded" | "changed", source: string, target: string
 }
 
 /**
- * `keeper_core::sessions::promote::standing`: whether the vault copy `there`
+ * `keeper_sessions::promote::standing`: whether the vault copy `there`
  * is the one the row records its source published — never because it holds
  * the same bytes — or why not.
  */
@@ -2341,7 +2341,7 @@ function promoteProblems(fixture: PromoteFixture): string[] {
 const REVIEW_KEYS = ["verified", "verified_by", "human_reviewed"];
 
 /**
- * `keeper_core::sessions::promote::digest_of`: what "differs" compares — a
+ * `keeper_sessions::promote::digest_of`: what "differs" compares — a
  * markdown file's frontmatter without its review keys, so a tick does not
  * move it, and every other byte as it is.
  */
@@ -2392,7 +2392,7 @@ async function promoteTargetFact(fixture: PromoteFixture, target: string): Promi
 }
 
 /**
- * `keeper_core::sessions::promote::copy_digest`: the digest a row records
+ * `keeper_sessions::promote::copy_digest`: the digest a row records
  * for the copy its harvested note published — its byte-order mark, what lies
  * between its fences with the review keys out (nothing when only whitespace
  * is left) and its body, each framed — and any other copy byte for byte.
@@ -2874,7 +2874,7 @@ function promoteIntoFixture(payload: Record<string, unknown>): Promise<null> {
 
 /**
  * `sessions_promote_to`: the target composed from the person's folder and
- * filename inside the vault only, as `keeper_core::sessions::offer::compose_target`
+ * filename inside the vault only, as `keeper_sessions::offer::compose_target`
  * does, and the note column decided as `promote::offer::promote_to` decides it.
  */
 function promoteToFixture(payload: Record<string, unknown>): Promise<null> {

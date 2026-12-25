@@ -508,12 +508,14 @@ const AGENT_MODULE_TARGETS: &[&str] = &[
     "keeper_core::hq",
     "keeper_hq_client",
     "keeper_replica",
+    "keeper_sessions",
 ];
 
 /// Agent content stays home (R461): a line under `keeper_agent`,
 /// `keeper_agents`, `keeper_core::agents`, `keeper_core::bots`,
 /// `keeper_core::hq`, `keeper_hq_client`, `keeper_replica` (the agents'
-/// database, whose errors can quote a server's refusal of a row) or the
+/// database, whose errors can quote a server's refusal of a row),
+/// `keeper_sessions` (the sessions domain and its local agents index) or the
 /// shell's [`SHELL_AGENTS_TARGET`] (`keeper_lib::hq`, `keeper_lib::hq_ipc`,
 /// `keeper_lib::hq_blob_protocol`) leaves with its level, target, callsite and
 /// fingerprint, never its message.
