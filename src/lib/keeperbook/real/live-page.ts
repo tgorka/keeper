@@ -75,7 +75,9 @@ export class Ledger {
     // removed at that moment. Every other loose letter is a piece of something torn.
     for (const line of text.slice(text.indexOf("<main")).split("\n").slice(1)) {
       const loose = line.replace(WHOLE, "").replace(REMNANT, "");
-      const known = [...loose].every((it) => this.removed.has(this.letters.get(it) ?? ""));
+      const typed = [...loose].filter((it) => this.removed.has(this.letters.get(it) ?? ""));
+      // A space goes with letters that somebody typed, and is nothing by itself.
+      const known = typed.length === [...loose].filter((it) => it !== " ").length;
       if (!known) out.push(`torn: ${line}`);
     }
     for (const [id, versions] of this.versions) {

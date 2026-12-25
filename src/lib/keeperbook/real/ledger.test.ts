@@ -29,5 +29,6 @@ it("the ledger still sees a tear, and accepts only what the rule allows", () => 
   expect(tear("</svg>\n", '</svg> class="t" data-r="2" style="left:5px"\n')).toBe("");
   act({ kind: "remove", ids: ["t123456789"] } as never);
   expect(tear("</svg>\n", `</svg>${g[0]}\n`)).toBe("");
+  expect(tear("</svg>\n", `</svg>${g[0]} \n`)).toBe("");
   expect(tear("</svg>\n", `</svg>${g[0]}x\n`)).toMatch(/torn/);
 });
