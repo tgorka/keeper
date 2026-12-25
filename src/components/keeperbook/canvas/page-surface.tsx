@@ -19,6 +19,8 @@ import { attachSurface } from "./surface-events";
 import { WetInkContext, WetInkHolesContext } from "./wet-ink-context";
 
 const FILL: CSSProperties = { position: "absolute", inset: 0, pointerEvents: "none" };
+/** The stage gives it its size. */
+const GLASS: CSSProperties = { position: "absolute", left: 0, top: 0, pointerEvents: "none" };
 const PAGE: CSSProperties = { position: "absolute", left: 0, top: 0, transformOrigin: "0 0" };
 const NOBODY: readonly PagePeer[] = [];
 
@@ -185,11 +187,11 @@ export function PageSurface(
         {children}
       </div>
       <div ref={layer("inks")} style={FILL} />
-      <canvas ref={layer("wet")} style={{ ...FILL, width: "100%", height: "100%" }} />
+      <canvas ref={layer("wet")} style={GLASS} />
       <div ref={layer("front")} style={PAGE}>
         {front}
       </div>
-      <canvas ref={layer("overlay")} style={{ ...FILL, width: "100%", height: "100%" }} />
+      <canvas ref={layer("overlay")} style={GLASS} />
       <div ref={layer("notes")} aria-hidden="true" style={FILL} />
     </div>
   );

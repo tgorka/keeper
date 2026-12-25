@@ -158,10 +158,12 @@ export class PointerInput {
       this.touchDown(e, target);
       return;
     }
-    if (this.writer || this.dragger !== null) {
-      // A second button of the same mouse, or a mouse beside the pen.
+    if (this.writer?.type === "pen" && this.writer.id !== e.pointerId) {
+      // A mouse beside the writing pen.
       return;
     }
+    // Whatever has not ended by now never will: its last event got lost, its ink does not.
+    this.finishAll();
     e.preventDefault();
     this.capture(e);
     this.stage.stopMotion();
@@ -405,8 +407,6 @@ export class PointerInput {
 
   /** The window lost its focus or the page goes: nothing written is lost. */
   finishAll(): void {
-    this.space = false;
-    this.hovering = false;
     const gesture = this.writer?.gesture;
     this.writer = null;
     this.touches.clear();

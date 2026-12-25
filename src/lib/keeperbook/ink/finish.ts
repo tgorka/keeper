@@ -29,8 +29,8 @@ export function thinTolerance(scale: number): number {
   return Math.min(0.3, Math.max(0.05, 0.18 / scale));
 }
 
-/** Furthest a drawn curve leaves the chord between two saved points: more moves it away from the written line. */
-export const SAVED_DEVIATION = 0.05;
+/** Furthest a drawn curve leaves the chord between two saved points. */
+export const SAVED_DEVIATION = 0.3;
 
 /** Adds a sample. A pen that stands still adds no point but may press harder. */
 export function pushSample(samples: Sample[], next: Sample, scale: number): boolean {
@@ -138,6 +138,51 @@ export function thin(line: readonly InkPoint[], tolerance: number): InkPoint[] {
   return line.filter((_, i) => keep[i] === 1);
 }
 
+/**
+ * Thins a line for the curve that will be drawn through what is left: where that curve would leave the written line, the
+ * point that was missed most is kept too.
+ */
+export function thinForCurve(line: readonly InkPoint[], scale: number): InkPoint[] {
+  const near = Math.min(0.12, Math.max(0.05, 0.1 / scale));
+  let kept = thin(line, thinTolerance(scale));
+  for (let round = 0; round < 8; round += 1) {
+    const curve = curveThrough(kept, SAVED_DEVIATION);
+    const missed = new Set<InkPoint>();
+    let i = 0;
+    let c = 0;
+    for (let k = 1; k < kept.length; k += 1) {
+      const from = c;
+      while (curve[c] !== kept[k]) {
+        c += 1;
+      }
+      let worst = near;
+      let point: InkPoint | null = null;
+      for (i += 1; line[i] !== kept[k]; i += 1) {
+        const q = line[i];
+        let off = Number.POSITIVE_INFINITY;
+        for (let j = from + 1; j <= c; j += 1) {
+          const a = curve[j - 1];
+          const b = curve[j];
+          off = Math.min(off, pointToSegment(q.x, q.y, a.x, a.y, b.x, b.y));
+        }
+        if (off > worst) {
+          worst = off;
+          point = q;
+        }
+      }
+      if (point) {
+        missed.add(point);
+      }
+    }
+    if (missed.size === 0) {
+      return kept;
+    }
+    const all = new Set(kept);
+    kept = line.filter((p) => all.has(p) || missed.has(p));
+  }
+  return kept;
+}
+
 export interface FinishedStroke {
   /** Page place of the first point. */
   readonly x: number;
@@ -164,7 +209,7 @@ export function finishStroke(
     return null;
   }
   const even = samples[0].p === null;
-  const line = thin(wetLine(samples, options), thinTolerance(options.scale));
+  const line = thinForCurve(wetLine(samples, options), options.scale);
   const x = tenth(line[0].x);
   const y = tenth(line[0].y);
   const points: number[] = [];

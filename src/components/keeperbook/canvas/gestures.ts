@@ -19,7 +19,7 @@ import { cutLine, touches } from "@/lib/keeperbook/ink/hit";
 import { newElementId } from "@/lib/keeperbook/ink/id";
 import { type RecognisedShape, recognise } from "@/lib/keeperbook/ink/recognise";
 import { strokeShape } from "@/lib/keeperbook/ink/stroke-shape";
-import type { SurfaceGesture } from "@/lib/keeperbook/tools";
+import type { PenPreset, SurfaceGesture } from "@/lib/keeperbook/tools";
 import {
   BAND_HEIGHT,
   type PageElement,
@@ -65,6 +65,8 @@ export interface PointerGesture {
 
 const RISE = pressureFactor(1) - pressureFactor(0);
 const HOLD_MS = 480;
+/** After this long without a word from the pen, a predicted point was wrong. */
+const PREDICTED_MS = 40;
 /** A hand holding still trembles no more than this. */
 const HOLD_SLACK = 4;
 const HOLD_RESUME = 8;
@@ -104,6 +106,9 @@ export class StrokeGesture extends Base {
   private readonly options: InkOptions;
   private shape: RecognisedShape | null = null;
   private holdTimer = 0;
+  private predictedTimer = 0;
+  /** The pen as it was when the stroke began. */
+  private readonly preset: PenPreset;
   private holdAt: Reading;
 
   constructor(
@@ -117,7 +122,9 @@ export class StrokeGesture extends Base {
       at: () => this.pageY(this.samples[this.samples.length - 1]?.y ?? 0),
       paint: (ctx) => this.paintShape(ctx),
     });
-    const preset = this.preset;
+    const { tools } = stage.input;
+    const preset = marker ? tools.marker : tools.pen;
+    this.preset = preset;
     this.start = stage.view;
     this.options = { width: preset.width, scale: stage.view.scale };
     this.holdAt = first;
@@ -128,11 +135,6 @@ export class StrokeGesture extends Base {
     this.begin();
     stage.input.onWriting?.(true);
     this.move([first], []);
-  }
-
-  private get preset() {
-    const { tools } = this.stage.input;
-    return this.marker ? tools.marker : tools.pen;
   }
 
   /**
@@ -175,6 +177,10 @@ export class StrokeGesture extends Base {
       this.samples,
       predicted.map((r) => this.sample(r)),
     );
+    window.clearTimeout(this.predictedTimer);
+    if (predicted.length > 0) {
+      this.predictedTimer = window.setTimeout(() => this.wet?.draw(this.samples), PREDICTED_MS);
+    }
     if (away >= HOLD_SLACK || this.holdTimer === 0) {
       this.holdAt = last;
       this.watchHold();
@@ -210,6 +216,7 @@ export class StrokeGesture extends Base {
 
   private close(): void {
     window.clearTimeout(this.holdTimer);
+    window.clearTimeout(this.predictedTimer);
     this.stage.dom.wet.style.visibility = "";
     this.end();
     this.stage.input.onWriting?.(false);
@@ -252,7 +259,8 @@ export class StrokeGesture extends Base {
       }
       stage.flushNow();
     } finally {
-      stage.closeWet(this.native);
+      // Under a shape the written line must not show again.
+      stage.closeWet(this.native, shape !== null);
     }
   }
 
@@ -530,10 +538,11 @@ export class LassoGesture extends Base {
 
 /** Moving the selection, or scaling it about the opposite corner. */
 export class CarryGesture extends Base {
-  private readonly from: Point;
-  private readonly box: Box;
-  private readonly loose: readonly LooseElement[];
-  private readonly fixed: readonly [number, number];
+  private from: Point;
+  private box: Box;
+  private loose: readonly LooseElement[];
+  private fixed: readonly [number, number];
+  private last: Reading;
   private readonly reach: number;
   private dx = 0;
   private dy = 0;
@@ -551,11 +560,11 @@ export class CarryGesture extends Base {
         if (touched === null || [...stage.selected].some((id) => touched.has(id))) {
           this.lose();
         } else {
-          stage.lift(stage.selected);
-          this.show();
+          this.takeUpAgain();
         }
       },
     });
+    this.last = first;
     this.from = stage.toPage(first.x, first.y);
     this.box = stage.selectionBox() ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
     this.loose = stage.selectedLoose();
@@ -565,6 +574,23 @@ export class CarryGesture extends Base {
     this.reach = Math.hypot(this.from.x - fixed[0], this.from.y - fixed[1]);
     this.begin();
     stage.lift(stage.selected);
+  }
+
+  /** Rows moved the selection on the page: the hand holds it where it held it before. */
+  private takeUpAgain(): void {
+    const { stage } = this;
+    const box = stage.selectionBox();
+    if (!box) {
+      this.lose();
+      return;
+    }
+    const by = box.y0 - this.box.y0;
+    this.box = box;
+    this.loose = stage.selectedLoose();
+    this.from = { x: this.from.x, y: this.from.y + by };
+    this.fixed = [this.fixed[0], this.fixed[1] + by];
+    stage.lift(stage.selected);
+    this.move([this.last]);
   }
 
   /** Somebody else's version stands (design §4). */
@@ -586,6 +612,7 @@ export class CarryGesture extends Base {
     if (!last || this.lost) {
       return;
     }
+    this.last = last;
     const at = this.stage.toPage(last.x, last.y);
     const width = this.stage.doc.meta.width;
     if (this.hold === "move") {

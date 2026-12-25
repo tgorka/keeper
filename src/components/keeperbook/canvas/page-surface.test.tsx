@@ -944,6 +944,108 @@ describe("the native layer", () => {
   });
 });
 
+describe("while others work on the page", () => {
+  const two = (tool: ToolState["tool"], more: Partial<ToolState> = {}) => {
+    const model = new MemoryModel();
+    const view = mount(model);
+    draw("pen", 1, line(100, 300, 300, 300));
+    model.acts.length = 0;
+    view.with({ tool, ...more });
+    return model;
+  };
+  const roomAbove = (model: MemoryModel) =>
+    act(() => model.remote({ kind: "room", before: model.doc.bands[2].id, count: 2 }));
+
+  it("leaves the rests of a stroke beside each other when rows come above them", () => {
+    const model = two("eraser", { eraser: { mode: "part", width: 20 } });
+    down("pen", 1, [200, 280]);
+    move("pen", 1, [200, 300]);
+    roomAbove(model);
+    up("pen", 1, [200, 300]);
+    expect(strokes(model).map((s) => pageY(model, s))).toEqual([380, 380]);
+  });
+
+  it("keeps a dragged selection under the pen when rows come above it", () => {
+    const model = new MemoryModel();
+    const words: TextElement = {
+      type: "text",
+      id: "t000000001",
+      rev: 1,
+      band: model.doc.bands[7].id,
+      x: 100,
+      y: 0,
+      w: 240,
+      ink: "ink",
+      size: "body",
+      html: "Words",
+    };
+    model.remote({ kind: "add", elements: [words] });
+    const box = <div data-element={words.id}>Words</div>;
+    const view = mount(model, { tool: "lasso" }, { children: box });
+    draw("pen", 1, [[200, 300]]);
+    down("pen", 1, [200, 300]);
+    move("pen", 1, [200, 340]);
+    expect(view.getByText("Words").style.transform).toBe("translate(0px, 40px)");
+    roomAbove(model);
+    // It stands 80 lower on the page now, so 40 up from there is where the pen holds it.
+    expect(view.getByText("Words").style.transform).toBe("translate(0px, -40px)");
+    up("pen", 1, [200, 340]);
+    expect(view.getByText("Words").style.transform).toBe("");
+    const now = model.doc.elements.get(words.id);
+    expect(model.doc.bands.findIndex((b) => b.id === now?.band) * 40 + (now?.y ?? 0)).toBe(320);
+  });
+});
+
+describe("what must not cost ink", () => {
+  it("writes with the pen though a mouse's stroke never ended", () => {
+    const model = new MemoryModel();
+    mount(model);
+    down("mouse", 9, [100, 100]);
+    move("mouse", 9, [200, 100]);
+    draw("pen", 1, line(100, 200, 200, 200));
+    expect(strokes(model).map((s) => pageY(model, s))).toEqual([100, 200]);
+  });
+
+  it("goes on with a stroke when the window loses its focus", () => {
+    const model = new MemoryModel();
+    mount(model);
+    down("pen", 1, [100, 100]);
+    move("pen", 1, [150, 100]);
+    act(() => void window.dispatchEvent(new Event("blur")));
+    move("pen", 1, [250, 100]);
+    up("pen", 1, [250, 100]);
+    expect(strokes(model)).toHaveLength(1);
+    expect(strokes(model)[0].points.slice(-2)).toEqual([1500, 0]);
+  });
+
+  it("keeps the ink a stroke was begun with", () => {
+    const model = new MemoryModel();
+    const view = mount(model);
+    down("pen", 1, [100, 100]);
+    view.with({ pen: { ink: "red", width: 8 } });
+    up("pen", 1, [200, 100]);
+    expect(strokes(model)[0]).toMatchObject({ ink: "blue", width: 2.4 });
+  });
+});
+
+it("moves up also where nobody says that the pen left", () => {
+  mount(new MemoryModel());
+  draw("pen", 1, line(100, 750, 200, 750));
+  wait(1000);
+  expect(corner().y).toBe(0);
+  wait(1500);
+  expect(corner().y).toBe(240);
+});
+
+it("fits a board once when the paper becomes one", () => {
+  const model = new MemoryModel();
+  mount(model);
+  act(() => void model.apply({ kind: "meta", meta: { template: "board", width: 2400 } }));
+  wait(50);
+  expect(handle.toPage(1280 - 16, 0).x).toBeCloseTo(2400, 0);
+  expect(handle.toPage(16, 0).x).toBeCloseTo(0, 0);
+});
+
 it("shows the others by name where they worked last, for a while", () => {
   const model = new MemoryModel();
   const ada: PagePeer = { actorId: "ada", clientId: "c1", name: "Ada", elementId: null };

@@ -89,6 +89,7 @@ export class PeerNotes {
     }
     note.shown = true;
     note.name.style.opacity = "1";
+    note.name.style.transitionDuration = this.stage.calm ? "0s" : "";
     note.name.dataset.shown = "";
     note.timers = [
       window.setTimeout(() => {
