@@ -7,7 +7,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { newElementId } from "../page-model";
 import { imageAt, type Someone, strokeAt, THROUGH } from "./live-page";
 import { endAll, missing, sleep, until } from "./real-core";
-import { begin, prove, together } from "./trial";
+import { begin, prove, together, told } from "./trial";
 
 afterAll(endAll);
 
@@ -89,9 +89,9 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
       one.ben(ben, id);
       await ben.flush();
       const opening = async (close_if_alone: boolean) => {
-        const told = await ben.core.call("files.live_join", { entry_id: trial.entryId });
+        const joined = await ben.core.call("files.live_join", { entry_id: trial.entryId });
         await ben.core.call("files.live_leave", { entry_id: trial.entryId, close_if_alone });
-        return told.opening;
+        return joined.opening;
       };
       const before = await opening(false);
       await ben.leave();
@@ -104,17 +104,19 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
         await ann.join();
       }
       await prove(trial);
-      expect(ann.doc.elements.size).toBe(one.things ?? 1);
-      const box = ann.doc.elements.get(id);
-      const words = box?.type === "text" ? box.html : "gone";
-      console.log(`alike: ${one.what}, ${one.how}: ${words}, ${ann.doc.elements.size} things`);
-      for (const [word, times] of Object.entries(one.after ?? {})) {
-        // "start" has none of the letters that are counted alone.
-        const stands = words.split(word).length - 1;
-        const [least, most] = typeof times === "number" ? [times, times] : times;
-        expect(stands, `${word} in "${words}"`).toBeGreaterThanOrEqual(least);
-        expect(stands, `${word} in "${words}"`).toBeLessThanOrEqual(most);
-      }
+      await told(trial, async () => {
+        expect(ann.doc.elements.size).toBe(one.things ?? 1);
+        const box = ann.doc.elements.get(id);
+        const words = box?.type === "text" ? box.html : "gone";
+        console.log(`alike: ${one.what}, ${one.how}: ${words}, ${ann.doc.elements.size} things`);
+        for (const [word, times] of Object.entries(one.after ?? {})) {
+          // "start" has none of the letters that are counted alone.
+          const stands = words.split(word).length - 1;
+          const [least, most] = typeof times === "number" ? [times, times] : times;
+          expect(stands, `${word} in "${words}"`).toBeGreaterThanOrEqual(least);
+          expect(stands, `${word} in "${words}"`).toBeLessThanOrEqual(most);
+        }
+      });
     }, 90_000);
   },
 );
