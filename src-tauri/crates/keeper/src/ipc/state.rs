@@ -367,10 +367,14 @@ impl AppState {
         let recorder = Arc::new(keeper_recorder::DesktopRecorder::new(platform.clone()));
         #[cfg(mobile)]
         let recorder = Arc::new(keeper_recorder::MobileRecorder);
+        // The manager flags the `data_dir` root as backup-excluded through the
+        // platform port (Story 14.7, FR-65) — best-effort, never startup-fatal.
+        let accounts = AccountManager::new(platform.as_ref(), &data_dir);
+        if let Some(archive) = accounts.archive() {
+            keeper_recordings::archive_recordings::init_recordings_on_writer(&archive);
+        }
         Self {
-            // The manager flags the `data_dir` root as backup-excluded through the
-            // platform port (Story 14.7, FR-65) — best-effort, never startup-fatal.
-            accounts: AccountManager::new(platform.as_ref(), &data_dir),
+            accounts,
             platform,
             oauth_flows: Arc::new(OAuthFlowRegistry::new()),
             account_flows: Arc::new(OAuthFlowRegistry::new()),

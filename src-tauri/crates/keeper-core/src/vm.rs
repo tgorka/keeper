@@ -3551,9 +3551,9 @@ pub struct RecordingSummaryVm {
 /// and what "record another like this" fills a fresh form from. A surface
 /// receiving it never has to know how the manifest stores anything.
 ///
-/// The one shape change from [`crate::recording::SessionMeta`] is [`Self::tags`]:
+/// The one shape change from `keeper_recordings::recording::SessionMeta` is [`Self::tags`]:
 /// stored as a list, presented as the single comma-separated line the field
-/// holds, joined by [`crate::recording::SessionMeta::tags_line`] so the join and
+/// holds, joined by `keeper_recordings::recording::SessionMeta::tags_line` so the join and
 /// the split that undoes it stay one decision.
 ///
 /// Every field is a plain `String` rather than an `Option`, because an absent
@@ -3580,7 +3580,7 @@ pub struct RecordingSessionMetaVm {
 }
 
 /// One custom name/value row of [`RecordingSessionMetaVm`] — the wire twin of
-/// [`crate::recording::SessionMetaField`], which is not itself a VM.
+/// `keeper_recordings::recording::SessionMetaField`, which is not itself a VM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordingSessionMetaFieldVm {
@@ -3830,7 +3830,7 @@ pub struct RecordingSettingsVm {
     pub echo_cancellation: bool,
     /// The EFFECTIVE recording path template (Story 40.2, AD-65): the persisted
     /// user choice when one exists and still parses, otherwise
-    /// [`DEFAULT_TEMPLATE`](crate::recording::path_template::DEFAULT_TEMPLATE).
+    /// `keeper_recordings::recording::path_template::DEFAULT_TEMPLATE`.
     /// Always a concrete, parseable template — never empty and never the unset
     /// sentinel, so the "unset vs default" ambiguity never reaches the UI, and
     /// a hand-edited `config.json` row that does not parse degrades here rather
@@ -3903,7 +3903,7 @@ pub struct RecordingCaptureSourcesPatchVm {
 /// The live preview under the template field IS the documentation for the
 /// template language, so everything printed there is composed in Rust and
 /// rendered verbatim: the path comes from the one renderer
-/// ([`PathTemplate::render`](crate::recording::path_template::PathTemplate::render))
+/// (`PathTemplate::render`)
 /// and the refusal comes from the one parser, so what the preview promises and
 /// what `recording_start` will do cannot drift. A second renderer in TypeScript
 /// is exactly what AD-65 forbids, and it could not produce these sentences.
@@ -4532,7 +4532,7 @@ pub struct FilesEntryVm {
     pub absolute_path: String,
     /// What this entry is. [`RecordingNoteTargetKind::Folder`] exactly when the
     /// dirent said directory; every other value is decided by extension in
-    /// [`crate::archive::recordings_fts::kind_for_file_name`].
+    /// [`keeper_notes::file_kind::kind_for_file_name`].
     pub kind: RecordingNoteTargetKind,
     /// Whether sync has this entry, and why not (Story 44.17, FR-173).
     pub sync: FilesEntrySyncVm,
@@ -4593,7 +4593,7 @@ pub struct FilesEntryVm {
     /// the action would have been.
     pub write: FilesWriteVm,
     /// Whether keeper can transcribe this entry here, now (AD-344): a file
-    /// whose extension is one of [`crate::transcription::plan::is_media_file`]'s
+    /// whose extension is one of [`keeper_notes::transcription::is_media_file`]'s
     /// and whose content is on this computer, or a folder holding a recording
     /// session's `manifest.json` whose audio segments are all here. A pointer
     /// would only be refused by the planner, so the verb is not offered.
@@ -4644,7 +4644,7 @@ pub struct FilesEntryFacts<'a> {
     /// so a file's caller passes `true`.
     pub media_here: bool,
     /// The existing transcript's absolute path, from the listing's probe
-    /// ([`crate::transcription::plan::existing_transcript`]).
+    /// (`keeper_recordings::transcription::plan::existing_transcript`).
     pub transcript: Option<String>,
 }
 
@@ -4694,14 +4694,14 @@ impl FilesEntryVm {
         let kind = if is_dir {
             RecordingNoteTargetKind::Folder
         } else {
-            crate::archive::recordings_fts::kind_for_file_name(&name)
+            keeper_notes::file_kind::kind_for_file_name(&name)
         };
         // Before `name` moves into the row.
         let content_here = !matches!(
             sync.status,
             FilesSyncStatusVm::Virtual | FilesSyncStatusVm::Materializing
         );
-        let media = !is_dir && content_here && crate::transcription::plan::is_media_file(&name);
+        let media = !is_dir && content_here && keeper_notes::transcription::is_media_file(&name);
         Self {
             name,
             kind,
@@ -6239,12 +6239,40 @@ pub struct VoiceWakeVm {
     /// (`keeper_core::voice::target::resolve`).
     pub voice_target: Option<String>,
     /// The turn models' line under the voice switch (UX-DR142, D-36):
-    /// `keeper_core::voice::turn_models::turn_models_state` as transcription's
+    /// `keeper_recordings::voice::turn_models::turn_models_state` as transcription's
     /// model-state shape. Absent where this device's voice runs no turn
     /// models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub turn_models: Option<crate::transcription::vm::ModelsStateVm>,
+    pub turn_models: Option<ModelsStateVm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ModelsStateVm {
+    pub state: ModelsState,
+    pub sentence: String,
+    pub missing: Vec<String>,
+    /// The published model set version the ready group came from (story
+    /// 121.3), for Settings to show; absent while none is complete here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum ModelsState {
+    Ready,
+    Missing,
+    Fetching,
+    Failed,
+    NoAccount,
+    // This build has no runtime for the models at all (the turn models on
+    // Android, Epic 98 story 98.4): nothing to fetch, nothing to fix.
+    Unavailable,
 }
 
 /// One of the person's agents a spoken turn may go to (AD-384; 108.2), from

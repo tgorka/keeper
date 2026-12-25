@@ -18,11 +18,11 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use keeper_core::recording::{LinkedNote, SessionManifest};
 use keeper_core::vm::IpcError;
 use keeper_notes::media_block::{self, Source};
 use keeper_notes::note_recording;
 use keeper_notes::NotesError;
+use keeper_recordings::recording::{LinkedNote, SessionManifest};
 use serde::Serialize;
 
 use crate::notes_vault::{self, Vault};

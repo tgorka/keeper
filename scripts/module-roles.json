@@ -16,6 +16,7 @@
   "keeper-files-api": "contract",
   "keeper-core": "legacy",
   "keeper-notes": "legacy",
+  "keeper-recordings": "legacy",
   "keeper-document": "legacy",
   "keeper-oidc": "legacy",
   "keeper-telemetry": "legacy",

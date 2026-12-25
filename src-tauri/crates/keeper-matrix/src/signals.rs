@@ -325,6 +325,7 @@ mod tests {
         for sibling in [
             "keeper-notes",
             "keeper-agents",
+            "keeper-recordings",
             "keeper-oidc",
             "keeper-telemetry",
             "keeper-document",

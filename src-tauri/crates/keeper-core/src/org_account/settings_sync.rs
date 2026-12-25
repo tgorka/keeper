@@ -824,7 +824,7 @@ pub fn to_portable(key: &str, stored: &str, catalog: &Catalog) -> Option<String>
     match key {
         // An agent's id is the same on every device; nothing else names a
         // target since the bots left (108.3a).
-        VOICE_TARGET_KEY => crate::voice::target::target_agent(id).map(|_| id.to_owned()),
+        VOICE_TARGET_KEY => crate::registry::target_agent(id).map(|_| id.to_owned()),
         EMBEDDING_MODEL_KEY => {
             let model: EmbeddingModel = serde_json::from_str(stored).ok()?;
             let provider = catalog.provider(&model.provider)?;
@@ -893,9 +893,7 @@ pub fn from_portable(key: &str, portable: &str, catalog: &Catalog) -> Option<Str
     match key {
         // Only a person's tap opens the microphone; "off" travels freely.
         WAKE_ENABLED_KEY if portable == "1" => None,
-        VOICE_TARGET_KEY => {
-            crate::voice::target::target_agent(portable).map(|_| portable.to_owned())
-        }
+        VOICE_TARGET_KEY => crate::registry::target_agent(portable).map(|_| portable.to_owned()),
         EMBEDDING_MODEL_KEY => {
             let model: EmbeddingModel = serde_json::from_str(portable).ok()?;
             let (provider_id, _) = catalog

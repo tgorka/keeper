@@ -55,7 +55,7 @@ stopPhrase: string,
 voiceTarget: string | null, 
 /**
  * The turn models' line under the voice switch (UX-DR142, D-36):
- * `keeper_core::voice::turn_models::turn_models_state` as transcription's
+ * `keeper_recordings::voice::turn_models::turn_models_state` as transcription's
  * model-state shape. Absent where this device's voice runs no turn
  * models.
  */

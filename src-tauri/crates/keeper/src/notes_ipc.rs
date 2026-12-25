@@ -33,7 +33,6 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use keeper_core::archive::recordings_fts::kind_for_file_name;
 use keeper_core::registry;
 use keeper_core::registry::PristineNote;
 #[cfg(desktop)]
@@ -68,6 +67,7 @@ use keeper_notes::{
     attach, counts, csv, merge, naming, order, query, seed, sort, tags, templates, widget,
     NotesError,
 };
+use keeper_recordings::archive_recordings::recordings_fts::kind_for_file_name;
 use tauri::ipc::Channel;
 // `Emitter` and `Manager` serve the window and tray halves, which are
 // `#[cfg(desktop)]` below; on a phone the import would be unused.

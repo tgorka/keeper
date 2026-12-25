@@ -86,7 +86,7 @@ pub const NOTES_JOURNAL_ID: &str = "notes-journal-today";
 /// webview never decides this: the fourth gate on [`registry_sections`] and
 /// [`PaletteIndex::query`] is `voice_availability`'s one answer, read where
 /// the shell reads it for the tray (`voice_reach::present`), so a build whose
-/// port is [`crate::voice::VoiceUnavailable::Unsupported`] never shows a
+/// port is `keeper_recordings::voice::VoiceUnavailable::Unsupported` never shows a
 /// listening toggle nothing can flip (AD-27).
 const VOICE_TOGGLE_LISTENING_ID: &str = "voice-toggle-listening";
 const VOICE_ACTION_IDS: &[&str] = &[VOICE_TOGGLE_LISTENING_ID];

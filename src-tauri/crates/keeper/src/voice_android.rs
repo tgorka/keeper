@@ -12,7 +12,7 @@
 //! kind of recogniser, and `keeper-core/tests/voice_on_device.rs` reads this
 //! file and the Kotlin one and fails if it does or if either reaches for a
 //! network API. Whether keeper can listen at all, and in which language, is
-//! `keeper_core::voice::android::DeviceFacts::availability`'s answer over
+//! `keeper_recordings::voice::android::DeviceFacts::availability`'s answer over
 //! what the plugin read off the device ([`DeviceFacts`]); there is no server
 //! recogniser to fall back to.
 //!
@@ -31,24 +31,24 @@
 //! surface may ask; and [`ConsentPort`]'s two, which `voice_authorize` runs
 //! on the blocking pool for the permission dialog. Before the facts are in,
 //! the answer is `VoiceUnavailable::NotReadYet` — no answer, never
-//! `Unsupported` (`keeper_core::voice::android::answer`).
+//! `Unsupported` (`keeper_recordings::voice::android::answer`).
 //!
 //! # Results, sessions, segments and the last words
 //!
 //! The recogniser's results arrive on the plugin's channel tagged with the
-//! session they belong to, named by `keeper_core::voice::android::Sessions`;
+//! session they belong to, named by `keeper_recordings::voice::android::Sessions`;
 //! a result from a session the port has since rolled or stopped is dropped,
 //! so a stop is never followed by words and a rolled session's open segment
 //! never comes back as the person talking over the answer. The capture
 //! stays up across sessions: a roll starts only a new recogniser session on
 //! it. Every partial and segment result goes through
-//! `keeper_core::voice::segments::Segments`, and the turn hears the joined
+//! `keeper_recordings::voice::segments::Segments`, and the turn hears the joined
 //! utterance — as `PartialHeard` while listening, as `SpeechDetected` (a
 //! segment's end as `FinalHeard`) while an answer is read or paused.
 //! [`VoicePort::finish_recognition`] closes the session's audio; the
 //! recogniser's last segment and its end come back, and the port reports
 //! the utterance as `FinalHeard` and starts a fresh session on the same
-//! capture. A recogniser error is `keeper_core::voice::android::recovery`'s
+//! capture. A recogniser error is `keeper_recordings::voice::android::recovery`'s
 //! to judge, with how long the session lived: start again, or stop and say
 //! why.
 //!
@@ -70,7 +70,7 @@
 //! it is not in front, and keeper runs none. When the activity pauses the
 //! port tells the turn `Failed` with `voice::android::LEFT_THE_FRONT`, which
 //! releases the phrase, and until it resumes nothing is heard or read aloud
-//! (`keeper_core::voice::android::act`). Whenever the facts come in with
+//! (`keeper_recordings::voice::android::act`). Whenever the facts come in with
 //! keeper in front — at launch, and after every return — the switch the
 //! person left on arms the phrase again through `voice_ipc::voice_rearm`,
 //! whose `should_rearm` decides, as on the iPhone and the Mac (AD-168,
@@ -82,13 +82,13 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use keeper_core::voice::android::{
+use keeper_recordings::voice::android::{
     act, answer, recovery, DeviceFacts, Recovery, Sessions, LEFT_THE_FRONT,
 };
-use keeper_core::voice::level::Meter;
-use keeper_core::voice::locale::{self, DeviceLocales};
-use keeper_core::voice::segments::Segments;
-use keeper_core::voice::{
+use keeper_recordings::voice::level::Meter;
+use keeper_recordings::voice::locale::{self, DeviceLocales};
+use keeper_recordings::voice::segments::Segments;
+use keeper_recordings::voice::{
     Ask, Consent, ConsentPort, EventSink, Permission, TurnEvent, VoicePlatform, VoicePort,
     VoiceUnavailable, WakePhrase,
 };
@@ -700,6 +700,6 @@ impl ConsentPort for AndroidVoicePort {
         };
         let granted = answer["microphone"].as_str().unwrap_or_default().to_owned();
         self.remember_microphone(&granted);
-        keeper_core::voice::android::permission(&granted)
+        keeper_recordings::voice::android::permission(&granted)
     }
 }

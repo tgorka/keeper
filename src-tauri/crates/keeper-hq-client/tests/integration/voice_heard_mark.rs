@@ -3,10 +3,10 @@
 //! which moves stop it.
 
 use keeper_agents::log::HeardReason;
-use keeper_core::voice::backchannel::Utterance;
-use keeper_core::voice::{Effect, TurnEvent, TurnState};
 use keeper_hq_client::sessions::AgentSessionRef;
 use keeper_hq_client::spoken::HeardMark;
+use keeper_recordings::voice::backchannel::Utterance;
+use keeper_recordings::voice::{Effect, TurnEvent, TurnState};
 use serde_json::json;
 
 /// 97.3 #6 (Q3), R-HQ-68: the mark counts the sentences the synthesiser

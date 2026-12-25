@@ -208,7 +208,7 @@ fn an_old_room_voice_target_moves_and_is_then_cleared_with_its_notice() {
     assert_eq!(registry::get_voice_target(dir.path()).expect("read"), None);
     assert_eq!(
         registry::get_voice_old_target_notice(dir.path()).expect("notice"),
-        Some(keeper_core::voice::target::OLD_ROOM_TARGET_NOTICE.to_owned())
+        Some(keeper_core::registry::OLD_ROOM_TARGET_NOTICE.to_owned())
     );
 }
 

@@ -19,7 +19,7 @@
 //! `supportsOnDeviceRecognition` (cached — it costs a recogniser per
 //! locale — and refreshed when the person changes the choice), and hands
 //! that list, the system locale and `voice.locale` (via
-//! [`VoicePort::set_locale`]) to `keeper_core::voice::locale::choose`, which
+//! [`VoicePort::set_locale`]) to `keeper_recordings::voice::locale::choose`, which
 //! answers the locale to build the recogniser for or the refusal to show.
 //! A Polish-language phone whose only on-device models are English is not
 //! dead: the person is told which languages run here and can choose one.
@@ -135,7 +135,7 @@
 //! (`AVSpeechSynthesisVoice.speechVoices`, cached beside the locales),
 //! detects the answer's dominant language on-device with
 //! `NLLanguageRecognizer` constrained to those languages plus the listening
-//! one, and `keeper_core::voice::speech::choose_voice` decides. The
+//! one, and `keeper_recordings::voice::speech::choose_voice` decides. The
 //! utterance gets `voiceWithLanguage:` explicitly; `nil` is a refusal that
 //! names the language and where a voice is downloaded, never a fall-through
 //! to the default voice. No text leaves the phone to be classified.
@@ -144,7 +144,7 @@
 //!
 //! [`ConsentPort`] is the second port this type implements: it reads what
 //! the OS recorded and shows one dialog at a time. *When* to ask is
-//! `keeper_core::voice::authorization`; this file never decides it, and
+//! `keeper_recordings::voice::authorization`; this file never decides it, and
 //! [`Worker::availability`] never prompts. The dialogs need the main thread
 //! free, so the command that triggers them is `async` and this worker blocks
 //! instead.
@@ -173,11 +173,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use keeper_core::voice::events::VoiceEventKind;
-use keeper_core::voice::level::{self, Meter};
-use keeper_core::voice::locale::{self, DeviceLocales};
-use keeper_core::voice::request::{self, RequestAge};
-use keeper_core::voice::{
+use keeper_recordings::voice::events::VoiceEventKind;
+use keeper_recordings::voice::level::{self, Meter};
+use keeper_recordings::voice::locale::{self, DeviceLocales};
+use keeper_recordings::voice::request::{self, RequestAge};
+use keeper_recordings::voice::{
     Ask, Consent, ConsentPort, EventSink, Permission, TurnEvent, VoicePlatform, VoicePort,
     VoiceUnavailable, WakePhrase,
 };
@@ -753,11 +753,11 @@ impl Worker {
     ///
     /// Order: the recogniser class itself, then authorisation (both the
     /// recogniser's and the microphone's), then an input route, then the
-    /// chosen locale — `keeper_core::voice::locale::choose` over the cache —
+    /// chosen locale — `keeper_recordings::voice::locale::choose` over the cache —
     /// and a recogniser for it that can work on the device now.
     /// `NotDetermined` is `NotAuthorized`: this function never prompts —
     /// asking is [`ConsentPort`]'s, decided by
-    /// `keeper_core::voice::authorization` (FR-408).
+    /// `keeper_recordings::voice::authorization` (FR-408).
     fn availability(&mut self) -> Result<(), VoiceUnavailable> {
         recognizer_class()?;
         if speech_authorization() != SFSpeechRecognizerAuthorizationStatus::Authorized {
@@ -1553,7 +1553,7 @@ enum Recognizer {
 }
 
 /// The system locale as the OS spells it (`en_US`, an underscore — the
-/// framework's own list says `en-US`; `keeper_core::voice::locale`
+/// framework's own list says `en-US`; `keeper_recordings::voice::locale`
 /// normalises the two before comparing them).
 fn system_locale() -> String {
     NSLocale::currentLocale().localeIdentifier().to_string()
@@ -1701,7 +1701,7 @@ fn release_session() {
 /// rolled underneath it without touching the engine.
 ///
 /// The tap also meters (Story 64.3, AD-186): the RMS of channel 0 of each
-/// buffer goes to a `keeper_core::voice::level::Meter`, and only the
+/// buffer goes to a `keeper_recordings::voice::level::Meter`, and only the
 /// readings its limiter lets through — at most ~25 a second, only while
 /// the level moves — reach `sink` as [`TurnEvent::Level`]. The recogniser
 /// still receives every buffer, untouched, before the meter looks at it.
@@ -1844,7 +1844,7 @@ fn engine_running(engine: &AVAudioEngine) -> bool {
 }
 
 /// Start a fresh on-device recognition request on `slot` for `locale` —
-/// the one `keeper_core::voice::locale::choose` answered, never the
+/// the one `keeper_recordings::voice::locale::choose` answered, never the
 /// system's — and the task that answers it through `handler`.
 #[allow(unsafe_code)]
 fn start_request(

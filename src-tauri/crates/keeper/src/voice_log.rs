@@ -3,7 +3,7 @@
 //! ([`record`]), and the command the phone reads it through.
 //!
 //! **No decisions live here.** What is kept, how many, and in what order is
-//! [`keeper_core::voice::events`]; this module holds the instance and the
+//! [`keeper_recordings::voice::events`]; this module holds the instance and the
 //! clock. The ring has its own lock rather than living under `voice_ipc`'s,
 //! because the ports feed it from their worker threads — where the turn's
 //! lock must never be taken (`voice_ipc`'s module doc) — and a feed is a
@@ -13,9 +13,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keeper_core::vm::{IpcError, VoiceEventVm};
-use keeper_core::voice::events::{self, VoiceEventKind, VoiceEvents};
-use keeper_core::voice::timings::{PauseRecord, Spoken, TurnEnd};
-use keeper_core::voice::{Effect, TurnEvent, TurnState, WakePhrase};
+use keeper_recordings::voice::events::{self, VoiceEventKind, VoiceEvents};
+use keeper_recordings::voice::timings::{PauseRecord, Spoken, TurnEnd};
+use keeper_recordings::voice::{Effect, TurnEvent, TurnState, WakePhrase};
 
 /// The one ring for the process. Every target: a desktop with no port
 /// records the turn's transitions and refusals all the same.
@@ -116,7 +116,7 @@ pub fn transition(
 /// A spoken turn sent its question (AD-411, NFR-114): its clock points go
 /// into the ring as a `turn_end` row and, as the same line, into the app log
 /// — written while debug mode is on — which is the file a device run is
-/// measured from (`keeper_core::voice::timings::from_log`). The ring keeps
+/// measured from (`keeper_recordings::voice::timings::from_log`). The ring keeps
 /// two hundred rows; the log keeps a whole run.
 pub fn turn_end(ended: &TurnEnd) {
     tracing::info!(target: "keeper::voice::timings", "{}", ended.log_line());
@@ -126,7 +126,7 @@ pub fn turn_end(ended: &TurnEnd) {
 /// The person spoke over an answer and the utterance decided (AD-411,
 /// NFR-114): the pause's clock points go into the ring as a `pause` row and,
 /// as the same line, into the app log, which a device run is measured from
-/// (`keeper_core::voice::timings::pauses_from_log`).
+/// (`keeper_recordings::voice::timings::pauses_from_log`).
 pub fn pause(paused: &PauseRecord) {
     tracing::info!(target: "keeper::voice::timings", "{}", paused.log_line());
     record(VoiceEventKind::Pause, Some(paused.detail()));

@@ -1,7 +1,7 @@
 //! Screen and audio recording capture ports and Tauri-free session engine.
 //!
 //! This crate owns:
-//! - the `keeper-rec` sidecar [`Recorder`](keeper_core::recording::Recorder) port
+//! - the `keeper-rec` sidecar [`Recorder`](keeper_recordings::recording::Recorder) port
 //!   ([`sidecar`]),
 //! - the Linux GStreamer audio capture port ([`recorder_linux`]),
 //! - the microphone of a dictation on Linux ([`dictation_linux`]),

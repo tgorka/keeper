@@ -17,7 +17,7 @@
 //! `gen/apple/Sources/keeper/KeeperIsland.swift` (the bridge, compiled into
 //! the app target) and `gen/apple/KeeperIsland/` (the extension). Neither
 //! decides anything, and neither does this module:
-//! [`keeper_core::voice::island::step`] is the whole of start/update/end,
+//! [`keeper_recordings::voice::island::step`] is the whole of start/update/end,
 //! pure over the previous [`Word`] and the new snapshot, tested in core
 //! (AD-55/AD-56). This module holds the process state, the renew timer,
 //! and the four `extern "C"` calls the bridge answers.
@@ -53,8 +53,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use keeper_core::vm::VoiceStateVm;
-use keeper_core::voice::events::VoiceEventKind;
-use keeper_core::voice::island::{detail, step, word, Step, Word, RENEW_AFTER};
+use keeper_recordings::voice::events::VoiceEventKind;
+use keeper_recordings::voice::island::{detail, step, word, Step, Word, RENEW_AFTER};
 
 /// The process state: what the activity shows, what the latest snapshot
 /// wanted, the phrase the card was started with, and which renew timer is

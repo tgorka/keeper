@@ -14,8 +14,8 @@ agents agents_cleanup archive asset_url bots
 capture chat config container demo device_name disclosure
 egress error failure file_asset file_properties forges git_retirement graph
 org_account palette panels platform providers
-recording registry release_check sessions sign_in_link
-transcription update vault_link vm voice voice_reach
+registry release_check sessions sign_in_link
+update vault_link vm
 """.split())
 
 source = (CORE / "lib.rs").read_text()

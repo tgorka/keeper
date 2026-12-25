@@ -15,9 +15,9 @@
 //! # Where the decision is
 //!
 //! Which word gets which sentence, how the answer is clipped, and that
-//! nothing is posted in front are [`keeper_core::voice::banner`], tested on
+//! nothing is posted in front are [`keeper_recordings::voice::banner`], tested on
 //! the dev host (AD-55/AD-56). The word itself is
-//! [`keeper_core::voice::island::word`] — the same projection the island
+//! [`keeper_recordings::voice::island::word`] — the same projection the island
 //! uses, so the card and the banner can never disagree. This module holds
 //! what was last shown, the answer text the `Speaking` snapshot does not
 //! carry, and the four calls into UIKit and UserNotifications.
@@ -46,10 +46,10 @@
 use std::sync::{Mutex, OnceLock};
 
 use keeper_core::vm::VoiceStateVm;
-use keeper_core::voice::banner::{first_word, sentence, should_post, waiting, Banner};
-use keeper_core::voice::events::VoiceEventKind;
-use keeper_core::voice::island::{word, Word};
-use keeper_core::voice::Effect;
+use keeper_recordings::voice::banner::{first_word, sentence, should_post, waiting, Banner};
+use keeper_recordings::voice::events::VoiceEventKind;
+use keeper_recordings::voice::island::{word, Word};
+use keeper_recordings::voice::Effect;
 use objc2::MainThreadMarker;
 use objc2_foundation::{NSArray, NSString};
 use objc2_ui_kit::{UIApplication, UIApplicationState};

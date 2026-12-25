@@ -359,7 +359,7 @@ fn files_listing_vm(
 /// Whether a listed entry is a recording session folder, whether its audio is
 /// present, and any existing transcript path.
 fn transcription_facts(absolute: &Path, name: &str, is_dir: bool) -> (bool, bool, Option<String>) {
-    use keeper_core::transcription::plan;
+    use keeper_recordings::transcription::plan;
     let session_folder = is_dir && plan::is_session_folder(absolute);
     if session_folder {
         let (media_here, transcript) = plan::session_facts(absolute);

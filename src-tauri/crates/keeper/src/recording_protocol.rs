@@ -20,7 +20,7 @@
 //!
 //! **Resolution is by session id, never by joining the URL onto a root.** The
 //! host is the session's immutable identity and the path is one of its targets,
-//! and the answer comes from [`keeper_core::archive::recordings_fts::session_note_targets`]
+//! and the answer comes from [`keeper_recordings::archive_recordings::recordings_fts::session_note_targets`]
 //! — the same composer the IPC command uses. So the handler never builds a path
 //! out of caller-supplied text at all: it lists what the session actually has
 //! and picks a member by name. Containment is then true by construction, and a
@@ -56,8 +56,8 @@
 
 use std::path::{Path, PathBuf};
 
-use keeper_core::archive::KnownRoot;
 use keeper_core::vm::RecordingNoteTargetKind;
+use keeper_recordings::archive_recordings::KnownRoot;
 use tauri::http::{header, Request, Response};
 use tauri::{AppHandle, Manager, Runtime, UriSchemeResponder};
 
@@ -395,7 +395,7 @@ mod tests {
     /// scheme then 404s, which is precisely the dead player 42.6 refuses.
     #[test]
     fn every_servable_kind_has_a_content_type() {
-        use keeper_core::archive::recordings_fts::{
+        use keeper_recordings::archive_recordings::recordings_fts::{
             kind_for_file_name, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
         };
 
@@ -427,8 +427,9 @@ mod tests {
     /// Index one session at `2026/Session` into a real `archive.db` under
     /// `data_dir`, which is all [`resolve_servable`] needs to place a folder.
     fn index_session(data_dir: &Path, session_id: &str) {
-        let conn = keeper_core::archive::db::open_archive_db(data_dir).expect("open the archive");
-        let row = keeper_core::archive::RecordingRow {
+        let conn = keeper_recordings::archive_recordings::open_recordings_archive_db(data_dir)
+            .expect("open the archive");
+        let row = keeper_recordings::archive_recordings::RecordingRow {
             session_id: session_id.to_owned(),
             device_id: None,
             relative_path: "2026/Session".to_owned(),
@@ -449,7 +450,8 @@ mod tests {
             manifest_version: 1,
             outside_json: None,
         };
-        keeper_core::archive::recordings::upsert_recording(&conn, &row).expect("index the session");
+        keeper_recordings::archive_recordings::recordings::upsert_recording(&conn, &row)
+            .expect("index the session");
     }
 
     /// Story 43.5, the one the widening could have broken: serving images and
