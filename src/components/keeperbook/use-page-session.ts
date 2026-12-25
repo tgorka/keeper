@@ -7,6 +7,7 @@ import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
 import { OPEN_SENTENCE } from "@/lib/keeperbook/session/sentences";
 import type { PageDoc, PageSession, PageSessionState } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
+import { keepSending } from "./keep-sending";
 
 export type PageOpening =
   | { readonly kind: "opening" }
@@ -34,6 +35,8 @@ export function usePageSession(
     const close = (session: OpenedPage) =>
       void session.close().catch(logFailure("keeperbook.close"));
     setOpening({ kind: "opening" });
+    // A page in a window of its own has no shelf beside it.
+    keepSending();
     openPageSession({
       client: coreClient(),
       target: { server, domain },

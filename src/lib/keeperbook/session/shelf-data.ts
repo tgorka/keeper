@@ -1,7 +1,8 @@
 /**
  * The shelf's data (KB/AD-13; K3-REQ-01, K3-REQ-02): notebooks are folders in `wiki/notebooks`, pages
  * files in them, and what this device has not sent yet stands among them. A new page is in this
- * device's journals before anything is asked of the network, and its session makes the file. The journals read here are
+ * device's journals before anything is asked of the network, and its session makes the file; what a closed
+ * page left is sent by `send-waiting.ts`, whether the shelf is looked at or not. The journals read here are
  * those of the account at work: signed out there are none, and no drive.
  */
 import type { CoreClient } from "@/lib/core";
@@ -33,7 +34,6 @@ import {
 } from "./journal-store";
 import {
   editedHere,
-  isPageOpen,
   onPagesChanged,
   openedText,
   openPageSession,
@@ -50,7 +50,7 @@ import {
   refusalOf,
 } from "./page-files";
 import { newLocalId, type OpenedPage, orNull } from "./page-session";
-import { pagePictures, pictureFile } from "./pictures";
+import { pictureFile } from "./pictures";
 import { type Owner, onPrincipal, ownerNow } from "./principal";
 import { type FileText, recovered } from "./recover";
 
@@ -60,8 +60,6 @@ export const FIRST_TEMPLATE: PageTemplate = "dots";
 const RESERVED_DRIVE = "logs";
 /** How often an open shelf reads again what others may have changed. */
 export const SHELF_LOOK_MS = 30_000;
-/** How long one page is given to reach its drive before the next is tried. */
-const SEND_MS = 30_000;
 /** The most folders walked for ordinary notes where the device has no map. */
 const MOST_FOLDERS = 300;
 
@@ -720,81 +718,6 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     }
   }
 
-  /** Pictures that wait though their page is not open here: an open one sends its own. */
-  async function sendPictures(own: Own): Promise<void> {
-    const { principal } = own;
-    if (principal === null) return;
-    for (const owner of await store.pictureOwners(principal)) {
-      const [server, domain, entryId] = owner.slice(principal.length + 1).split("\n");
-      const target = { server, domain };
-      if (!own.still()) return;
-      if (entryId === undefined || isPageOpen(target, entryId, principal)) continue;
-      const files = own.files(target);
-      const pictures = pagePictures({
-        target,
-        files,
-        store,
-        owners: () => [owner],
-        folder: async () => {
-          const { drive, path } = await files.stat(entryId);
-          return { drive, path: parentOf(path) };
-        },
-      });
-      if (await pictures.send()) pagesChanged();
-    }
-  }
-
-  let sending = false;
-  /** Sends what waits here, one page after another; never twice at once. */
-  async function send(what: (own: Own) => Promise<void>): Promise<void> {
-    if (sending) return;
-    sending = true;
-    try {
-      await what(begun());
-    } catch (error: unknown) {
-      logShelf(error);
-    } finally {
-      sending = false;
-    }
-  }
-
-  /** Takes what an earlier start of the app left unsent to its drives. */
-  async function sendWork(own: Own): Promise<void> {
-    const { principal } = own;
-    const left = principal === null ? [] : await store.heads(principal);
-    const seen = new Set<string>();
-    for (const { server, domain, entryId, title, owner, writer } of left) {
-      if (seen.has(owner) || !own.still()) continue;
-      // A window that lives sends its own.
-      const release = await locks.take(writer);
-      if (release === null) continue;
-      release();
-      seen.add(owner);
-      const session = await open(own, { server, domain }, entryId, title).catch(orNull(logShelf));
-      if (session === null) continue;
-      await new Promise<void>((resolve) => {
-        const stop = () => {
-          clearTimeout(timer);
-          unsubscribe();
-          resolve();
-        };
-        const timer = setTimeout(stop, SEND_MS);
-        const unsubscribe = session.subscribe(({ save }) => {
-          if (save === "saved" || save === "failed" || save === "read_only") stop();
-        });
-        if (session.state.save === "saved") stop();
-        // Nothing will send it: it was deleted, or may not be written any more.
-        if (!session.state.writable) stop();
-      });
-      await session.close();
-    }
-  }
-  const sendUnsent = () =>
-    send(async (own) => {
-      await sendWork(own);
-      await sendPictures(own);
-    });
-
   return {
     drives: () =>
       act(drives)().catch((error: unknown) => {
@@ -838,22 +761,14 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const look = () => {
         if (document.visibilityState === "hidden") return;
         listener();
-        void send(sendPictures);
       };
       const timer = setInterval(look, SHELF_LOOK_MS);
       const stop = onPagesChanged(listener);
       // A device binds its domains a while after it starts, or when it is paired.
-      const stopDomains = onDomainsMoved(() => {
-        listener();
-        void sendUnsent();
-      });
-      // Another account has another shelf, and what it left here goes to its drives now.
-      const stopPrincipal = onPrincipal(() => {
-        listener();
-        void sendUnsent();
-      });
+      const stopDomains = onDomainsMoved(listener);
+      // Another account has another shelf.
+      const stopPrincipal = onPrincipal(listener);
       document.addEventListener("visibilitychange", look);
-      void sendUnsent();
       return () => {
         clearInterval(timer);
         stop();

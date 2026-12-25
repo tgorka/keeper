@@ -48,8 +48,8 @@ use tokio::sync::watch;
 use crate::blob_cache::{evictions, AccessLog, CachedBlob, StagedBlob, BLOB_CACHE_MAX_BYTES};
 use keeper_ports::{
     BlobBody, Covered, Delivery, LinkState, Opener, Peer, Refusal, RefusedCommit, Rejection,
-    Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal,
-    WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
+    Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, ServedRow, Unit,
+    UploadRefusal, WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
 };
 
 /// A round at least this often while linked without a live WebSocket.
@@ -687,6 +687,21 @@ const ROW_PENDING: &str = "SELECT o.commit_id AS commit_id FROM _syncular_outbox
      WHERE json_extract(op.value, '$.table') = ?1 AND json_extract(op.value, '$.rowId') = ?2 \
      AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(json_extract(op.value, '$.values')) field WHERE field.key = ?3)) \
      GROUP BY o.seq ORDER BY o.seq";
+
+/// The commits the server took that write one row, whose row has not come back:
+/// syncular-client keeps each in `_syncular_acked_rows` until a pull covers it.
+const ROW_UNHEARD: &str = "SELECT commit_id FROM _syncular_acked_rows \
+     WHERE tbl = ?1 AND id = ?2 GROUP BY commit_id ORDER BY min(commit_seq)";
+
+/// What is written over one row and has not come back with it, oldest first: in
+/// the outbox first and then what the server took. In the order a commit goes,
+/// for one that moves on between the two is met twice and never missed.
+const ROW_WAITING_OUTBOX: &str =
+    "SELECT op.value AS operation FROM _syncular_outbox o, json_each(o.ops_json) op \
+     WHERE json_extract(op.value, '$.table') = ?1 AND json_extract(op.value, '$.rowId') = ?2 \
+     ORDER BY o.seq, op.key";
+const ROW_WAITING_TAKEN: &str = "SELECT op_json AS operation FROM _syncular_acked_rows \
+     WHERE tbl = ?1 AND id = ?2 ORDER BY commit_seq, idx";
 
 /// The standing refusals of commits written here that wrote a row of one
 /// table, newest first, with every operation each wrote.
@@ -2562,6 +2577,49 @@ impl Replica for SyncularReplica {
             }
         }
         Ok(RowWrites { pending, refused })
+    }
+
+    fn served_row(&self, table: &str, row_id: &str) -> Result<Option<ServedRow>, ReplicaError> {
+        // A name of the contract, so it can stand in the query.
+        declared_variables(table)?;
+        let params = [Value::from(table), Value::from(row_id)];
+        let sent = self.query(ROW_WAITING_OUTBOX, &params)?;
+        let taken = self.query(ROW_WAITING_TAKEN, &params)?;
+        // syncular-client keeps what the server sent beside what a query sees.
+        let rows = self.query(
+            &format!(
+                "SELECT *, _syncular_version AS served_version \
+                 FROM \"_syncular_base_{table}\" WHERE id = ?1"
+            ),
+            &[Value::from(row_id)],
+        )?;
+        let Some(mut values) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let version = values
+            .remove("served_version")
+            .and_then(|version| version.as_i64());
+        let mut waiting = Vec::new();
+        for row in taken.iter().chain(&sent) {
+            let mut operation = json_column::<Map<String, Value>>(row, "operation")?;
+            if let Some(Value::Object(written)) = operation.remove("values") {
+                waiting.push(written);
+            }
+        }
+        Ok(Some(ServedRow {
+            values,
+            version,
+            waiting,
+        }))
+    }
+
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        Ok(self
+            .query(ROW_UNHEARD, &[Value::from(table), Value::from(row_id)])?
+            .iter()
+            .filter_map(|row| row.get("commit_id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {

@@ -649,8 +649,9 @@ impl LiveServerState {
                     let Some(mut stored) = self.live.get(&op.row_id).cloned() else {
                         op_results.push(OpResult::Error {
                             op_index,
-                            code: "sync.row_missing".to_owned(),
-                            message: "sync.row_missing".to_owned(),
+                            // It had one: only a command makes the first.
+                            code: "sync.row_deleted".to_owned(),
+                            message: "sync.row_deleted".to_owned(),
                             retryable: false,
                         });
                         failed = true;

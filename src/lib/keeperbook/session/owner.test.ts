@@ -8,7 +8,7 @@ import { type FakeDrive, TARGET } from "./fake-drive";
 import { band, page, pid, stroke } from "./page-fixture";
 import type { OpenedPage } from "./page-session";
 import type { PictureTools } from "./pictures";
-import { SHELF_LOOK_MS } from "./shelf-data";
+import { ROUND_MS } from "./send-waiting";
 import { Device, pass, type Window, write } from "./windows";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -149,15 +149,14 @@ describe("another account signs in while", () => {
     await pass(1_000);
     expect(drive.count("files.put")).toBe(0);
     expect(device.disk.picturesKept.size).toBe(1);
-    const stop = shelf().subscribe(() => {});
+    window.sender({ principal: undefined });
     signedIn("bob");
-    await pass(SHELF_LOOK_MS + 1_000);
+    await pass(ROUND_MS + 1_000);
     expect(drive.count("files.put")).toBe(0);
     signedIn("ana");
-    await pass(SHELF_LOOK_MS + 1_000);
+    await pass(ROUND_MS + 1_000);
     expect([...drive.files.values()].map(({ path }) => path)).toContain(`${FOLDER}/${src}`);
     expect(device.disk.picturesKept.size).toBe(0);
-    stop();
   });
 });
 
