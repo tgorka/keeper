@@ -242,7 +242,11 @@ pub async fn attach_pair(
     let mut tasks = tokio::task::JoinSet::new();
     // keeper-wire's connection: the shell's requests, as the person.
     tasks.spawn(keeper_wire::serve_channel(
-        conn_read, conn_write, local, limits, shutdown,
+        conn_read,
+        conn_write,
+        local,
+        limits.of_the_window(),
+        shutdown,
     ));
     // The connection's lines, onto the pair.
     let conn_out = out.clone();

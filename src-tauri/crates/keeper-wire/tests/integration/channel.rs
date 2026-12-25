@@ -109,6 +109,40 @@ async fn a_cancel_ends_a_held_call() {
     );
 }
 
+/// A window at its start: streams that stand, and every view asking at once.
+/// A program's connection would refuse all past the 64th.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_s_views_all_find_a_place_at_its_start() {
+    let (mut raw, fixture, _stop) = channel(Limits::default().of_the_window());
+    assert_eq!(raw.hello().await["max_in_flight"], 256);
+    let mut waiting = std::collections::HashSet::new();
+    for _ in 0..60 {
+        let standing = id();
+        raw.watch(&standing, "fx.stream_held", json!({})).await;
+        waiting.insert(standing);
+    }
+    for _ in 0..60 {
+        let asked = id();
+        raw.call(&asked, "fx.held", json!({})).await;
+        waiting.insert(asked);
+    }
+    assert!(
+        eventually(Duration::from_secs(5), || Counts::get(
+            &fixture.counts.calls
+        ) == 120)
+        .await,
+        "all 120 run at once"
+    );
+    fixture.gate.open();
+    while !waiting.is_empty() {
+        let frame = raw.frame().await.expect("an answer to each");
+        assert!(frame.get("error").is_none(), "{frame}");
+        if frame["type"] != "event" {
+            assert!(waiting.remove(frame["call_id"].as_str().unwrap()));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_shutdown_closes_the_channel() {
     let (mut raw, _fixture, stop) = channel(Limits::default());
