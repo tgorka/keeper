@@ -187,6 +187,7 @@ describe("the page's bars", () => {
     press("Move page");
     press("Pen only");
     expect(screen.getByText("Pen only off")).toBeVisible();
+    expect(penOnly()).toHaveAttribute("aria-pressed", "false");
     // Its button is gone: the tool before it is in hand again.
     expect(screen.queryByRole("button", { name: "Move page" })).toBeNull();
     expect(surface.props?.tools).toMatchObject({ penOnly: false, tool: "marker" });
