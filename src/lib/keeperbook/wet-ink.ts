@@ -13,6 +13,8 @@ export interface WetInkStyle {
     readonly width: number;
     /** Below 1 it is the highlighter: one width whatever the pressure, one flat layer for all its marks. */
     readonly opacity: number;
+    /** Whether pressure changes the width; `false` for the highlighter, an even line. */
+    readonly pressed: boolean;
   } | null;
   /** Where the layer may draw, in CSS pixels of the window. */
   readonly area: WetInkRect;
