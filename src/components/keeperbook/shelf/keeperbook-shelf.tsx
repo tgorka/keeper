@@ -1,9 +1,17 @@
 import { Ellipsis, LibraryBig, Plus } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
+import { pageTitle } from "@/lib/keeperbook/page-name";
 import type { PaperTheme } from "@/lib/keeperbook/page-style";
-import type { Notebook, OrdinaryNote, PageEntry, Shelf } from "@/lib/keeperbook/shelf";
+import {
+  type Notebook,
+  type OrdinaryNote,
+  type PageEntry,
+  type PageNames,
+  type Shelf,
+  ShelfFailure,
+} from "@/lib/keeperbook/shelf";
 import { type DrawThumbnail, drawThumbnail } from "@/lib/keeperbook/thumbnail";
 import { NameDialog, type NameRequest } from "./name-dialog";
 import { NoteReader } from "./note-reader";
@@ -95,7 +103,10 @@ export function KeeperbookShelf({
 
   // Back where the person was, when a page or a note is closed.
   const shown = contents !== null && reading === null;
-  useEffect(() => {
+  // Before it is painted, and for each list anew: a notebook that is chosen begins at its top.
+  const list = notebook?.id ?? null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another list is why it is placed again
+  useLayoutEffect(() => {
     if (!shown || main.current === null) {
       return;
     }
@@ -107,7 +118,7 @@ export function KeeperbookShelf({
         .find((row) => row.getAttribute(NOTE_ATTRIBUTE) === id)
         ?.focus({ preventScroll: true });
     }
-  }, [shown, memory]);
+  }, [shown, memory, list]);
 
   const newPage = async () => {
     // A second press while the first is on its way makes no second page.
@@ -162,7 +173,9 @@ export function KeeperbookShelf({
     );
 
   const renamePage = useCallback(
-    (page: PageEntry) =>
+    (page: PageEntry) => {
+      // What the person decides over: the name on the tile, and after somebody else gave it a newer one, that.
+      let seen: PageNames = { title: null, file: page.path.slice(page.path.lastIndexOf("/") + 1) };
       setAsking({
         kind: "name",
         request: {
@@ -170,12 +183,20 @@ export function KeeperbookShelf({
           initial: page.title,
           fallback: "Couldn’t rename the page.",
           submit: async (name) => {
-            await shelf.rename(page, name);
+            const now = await shelf.rename(page, name, seen);
             await refresh();
+            if (now === null) return;
+            const theirs = now.title ?? pageTitle(now.file ?? "");
+            seen = now;
+            throw new ShelfFailure(
+              "failed",
+              `Somebody else named it: ${theirs}. Done replaces that name.`,
+            );
           },
         },
         returnFocus: () => focusTile(main.current, page.id),
-      }),
+      });
+    },
     [shelf, refresh],
   );
 
