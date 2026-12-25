@@ -119,11 +119,11 @@ export function Rail(props: RailProps) {
     night && "dark",
     along
       ? [
-          // The buttons give up a little width, so that a phone shows them all.
-          "absolute mx-auto h-[52px] w-fit overflow-x-auto [&>button]:min-w-10 [&>button]:shrink",
+          "absolute mx-auto h-[52px] w-fit overflow-x-auto",
           night
             ? "inset-x-1 bottom-1 max-w-[calc(100%-8px)]"
-            : "right-[calc(4px+var(--safe-right))] bottom-[calc(4px+var(--safe-bottom))] left-[calc(4px+var(--safe-left))] max-w-[calc(100%-8px-var(--safe-left)-var(--safe-right))]",
+            : // At the foot of a phone. The buttons give up a little width there, so that all are seen.
+              "[&>button]:min-w-10 [&>button]:shrink right-[calc(4px+var(--safe-right))] bottom-[calc(4px+var(--safe-bottom))] left-[calc(4px+var(--safe-left))] max-w-[calc(100%-8px-var(--safe-left)-var(--safe-right))]",
         ]
       : "w-[52px] flex-col overflow-y-auto",
     place === "rock" && "relative max-h-full",

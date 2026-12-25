@@ -180,6 +180,9 @@ describe("the page's bars", () => {
       expect(screen.getByTestId("surface").parentElement).toHaveClass(
         "bottom-[calc(60px+var(--safe-bottom))]",
       );
+      expect(screen.getByRole("toolbar", { name: "Writing tools" })).toHaveClass(
+        "[&>button]:min-w-10",
+      );
       const zoom = () => screen.getByRole("toolbar", { name: "Zoom" });
       expect(zoom()).toHaveClass("bottom-[calc(68px+var(--safe-bottom))]");
     });
