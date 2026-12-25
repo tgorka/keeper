@@ -4,8 +4,15 @@
  */
 import type { ViewerEntry } from "./types";
 
-/** The viewers that draw such a file: text, media, PDF, and unknown (probed as UTF-8 text). */
-const FROM_CACHE: ReadonlySet<string> = new Set(["text", "image", "video", "audio", "unknown"]);
+/** The viewers that draw such a file: text, media, PDF, a page, and unknown (probed as UTF-8 text). */
+const FROM_CACHE: ReadonlySet<string> = new Set([
+  "text",
+  "image",
+  "video",
+  "audio",
+  "keeperbook-page",
+  "unknown",
+]);
 
 /**
  * Whether the viewer for `entry` can draw a file of a read-only root at all: text (read whole),

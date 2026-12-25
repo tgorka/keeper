@@ -73,6 +73,13 @@ const REJOINS = 2;
 const MOST_LOOKS = 20;
 
 export const logPage = logFailure("keeperbook.session");
+/** A failure that only means "nothing there": in the log, and `null`. */
+export const orNull =
+  (log: (error: unknown) => void) =>
+  (error: unknown): null => {
+    log(error);
+    return null;
+  };
 const bytesOf = (text: string): Uint8Array => new TextEncoder().encode(text);
 
 export interface PageSessionOptions {
@@ -748,7 +755,7 @@ export class Page {
     const there = beside.find((one) => fold(one.name) === fold(name));
     if (there === undefined) return this.files.put(birth, bytes);
     await this.files.bring(there.id);
-    const text = await this.files.text(there.id).catch(() => null);
+    const text = await this.files.text(there.id).catch(orNull(logPage));
     if (
       text !== null &&
       firstBand(text) !== null &&
