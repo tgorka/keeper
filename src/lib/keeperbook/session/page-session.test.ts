@@ -3,12 +3,11 @@
  * `LiveFileSession` between: what is lost is not the writing, whatever is lost.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PageSessionState, StrokeElement } from "../types";
+import type { PageSessionState } from "../types";
 import { draftKey } from "./drafts";
 import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
-import { fakeModel } from "./fake-model";
 import { isPageOpen, LINGER_MS, openPageSession } from "./open-page";
-import { band, page, stroke } from "./page-fixture";
+import { band, page, pid, stroke, strokeElement } from "./page-fixture";
 import type { OpenedPage } from "./page-session";
 import { TIMES } from "./page-session";
 
@@ -27,7 +26,6 @@ const open = async (entryId = "p1"): Promise<OpenedPage> => {
     client: drive.client,
     target: TARGET,
     entryId,
-    createModel: fakeModel,
     drafts,
     reads: drive.reads,
   });
@@ -35,7 +33,7 @@ const open = async (entryId = "p1"): Promise<OpenedPage> => {
   return session;
 };
 const write = (session: OpenedPage, id: string, at = "b1") =>
-  session.model.apply({ kind: "add", elements: [{ id, band: at } as StrokeElement] });
+  session.model.apply({ kind: "add", elements: [strokeElement(id, at)] });
 /** Lets everything due within `ms` happen. */
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const onDrive = () => drive.files.get("p1")?.text ?? "";
@@ -89,7 +87,7 @@ describe("live", () => {
     drive.liveEdit("p1", liveText().replace("</section>", `${stroke("theirs")}\n</section>`));
     session.model.undo();
     await pass(1_000);
-    expect(liveText()).not.toContain('id="mine"');
+    expect(liveText()).not.toContain(pid("mine"));
     expect(liveText()).toContain(stroke("theirs"));
     expect(drive.count("files.live_undo")).toBe(0);
   });
@@ -129,9 +127,9 @@ describe("live", () => {
     const peer = { actor_id: "a", client_id: "c", display_name: "Ada", anchor: at, head: at };
     drive.follow("p1", { peers: [peer] });
     expect(session.state.peers).toEqual([
-      { actorId: "a", clientId: "c", name: "Ada", elementId: "s1" },
+      { actorId: "a", clientId: "c", name: "Ada", elementId: pid("s1") },
     ]);
-    session.touch("s1");
+    session.touch(pid("s1"));
     await pass(100);
     const [told] = drive.calls.filter((call) => call.operation === "files.live_presence").slice(-1);
     expect(told?.input.head).toBe(liveText().indexOf(stroke("s1")));
@@ -164,7 +162,7 @@ describe("the connection is lost", () => {
     await pass(TIMES.look * 25);
     const everything = drive.live.get("p1")?.text ?? onDrive();
     for (const id of ["s1", "offline1", "offline2", "theirs"]) {
-      expect(everything, id).toContain(`id="${id}"`);
+      expect(everything, id).toContain(`id="${pid(id)}"`);
     }
     expect(again.model.text).toBe(everything);
     expect(drafts.kept.size).toBe(0);
@@ -369,7 +367,7 @@ describe("what a page may not or cannot do", () => {
   });
 
   it("the stroke that crosses the live limit stays and is saved as an ordinary file", async () => {
-    drive.liveMax = first.length + 100;
+    drive.liveMax = first.length + 20;
     const session = await open();
     await pass(0);
     expect(session.state.live).toBe(true);
