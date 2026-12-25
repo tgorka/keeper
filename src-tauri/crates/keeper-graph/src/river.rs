@@ -66,7 +66,7 @@ use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
 use crate::queue::{Binding, GraphQueue};
 use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
-use crate::writer;
+use crate::{times, writer};
 
 /// The relation a document's link is (`okf-profile.json`).
 pub const LINKS_TO: &str = "okf:links_to";
@@ -2031,6 +2031,10 @@ pub fn view_node(
         && ui::version_edits::names_a_file(&node.kind, &keys)
         && graph.declares(VARIANT_OF);
     let parent_lock = ui::parent_locked(&keys).then(|| ui::PARENT_LOCK.to_owned());
+    let times = match node.revision {
+        Some(_) => times::of(&graph, source, &node.id)?,
+        None => None,
+    };
     // A commit may have landed since the description was read.
     let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
         .sentences
@@ -2057,6 +2061,7 @@ pub fn view_node(
         sentence,
         lifecycle: node.lifecycle.clone(),
         node_revision: node.revision.clone(),
+        times,
         parent,
         tags: node.tags.iter().map(|t| t.text.clone()).collect(),
         tags_removing: node

@@ -41,6 +41,7 @@ import type {
   GraphLocatorVm,
   GraphLock,
   GraphNodeTextVm,
+  GraphNodeTimesVm,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverInput,
@@ -146,6 +147,9 @@ let RULES = new Map<string, string>();
 let AGENTS = new Map<string, string>();
 /** How many private things a place holds, by the place. */
 let PRIVATE = new Map<string, number>();
+/** When this fixture began, and what was made or changed on it since, by the node. */
+let BEGAN = Date.now();
+let SINCE = new Map<string, GraphNodeTimesVm>();
 let revision = 0;
 let requests = 0;
 
@@ -282,6 +286,8 @@ export function resetRiverFixture(): void {
   RULES = new Map();
   AGENTS = new Map();
   PRIVATE = new Map();
+  BEGAN = Date.now();
+  SINCE = new Map();
   revision = 0;
   requests = 0;
 
@@ -1314,6 +1320,42 @@ function inspectorProperty(
   };
 }
 
+const HOUR = 3_600_000;
+const daysAgo = (days: number) => BEGAN - days * 24 * HOUR;
+const HANDS: readonly GraphWriter[] = ["me", "person", "agent", "tool"];
+
+/**
+ * When `node` was made and last changed, as `times.rs` reads it: what waits here moves nothing. Whose
+ * a file's or folder's own change was is not on a device, only whose a change of its node was.
+ */
+function timesOf(node: FixtureNode): GraphNodeTimesVm {
+  const said = node.properties["keeper:created_at"];
+  const moment = typeof said === "string" ? Date.parse(said) : Number.NaN;
+  // The date the document says wins, and nobody is said to have made it then.
+  const word = Number.isNaN(moment) ? {} : { created_ms: moment, created_by: undefined };
+  // Jetty repairs: the row of its file is not on this device.
+  if (node.id === "f-2026-3") return word;
+  const graphAlone = node.collection && !("okf:directory" in node.properties);
+  // Every other node: some days of its own.
+  const own = [...node.id].reduce((sum, letter) => sum + letter.charCodeAt(0), 0);
+  const today = Math.max(BEGAN - 2 * HOUR, new Date(BEGAN).setHours(0, 0, 0, 0));
+  const known: Record<string, GraphNodeTimesVm> = {
+    [RIVER_IDS.harborWalk]: { created_ms: daysAgo(12), changed_ms: today, changed_by: "me" },
+    [RIVER_IDS.winterLight]: { created_ms: daysAgo(30), changed_by: "agent" },
+    // Pilot station.
+    "f-2026-2": { created_ms: daysAgo(100), changed_by: "tool" },
+    [RIVER_IDS.y2026]: { created_ms: daysAgo(400), created_by: "me", changed_by: "person" },
+  };
+  return {
+    created_ms: daysAgo(40 + (own % 400)),
+    changed_ms: daysAgo(1 + (own % 30)),
+    ...(graphAlone ? { created_by: HANDS[own % 4], changed_by: HANDS[(own + 1) % 4] } : {}),
+    ...known[node.id],
+    ...SINCE.get(node.id),
+    ...word,
+  };
+}
+
 /** The inspector's model of `input.node`, as `graph.view_node` answers it. */
 export function viewNode(input: ViewNode): GraphViewNodeOutput {
   const node = NODES.get(input.node);
@@ -1354,6 +1396,7 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     sentence: said(node, node.description),
     lifecycle: "active",
     node_revision: `r${revision}`,
+    times: timesOf(node),
     parent: parent === undefined ? null : nodeVm(parent),
     parent_lock:
       ("$locator" in accepted && sourceOf(node) === undefined) || "okf:directory" in accepted
@@ -1979,10 +2022,18 @@ export function acceptRiverEdits(): string[] {
       ...node.tags.filter((tag) => !waiting.tagsRemove.has(tag)),
       ...[...waiting.tagsAdd].filter((tag) => !node.tags.includes(tag)),
     ];
+    // A tag is a row of its own, and no change of the node.
+    if (waiting.set.size > 0 || waiting.remove.size > 0) {
+      SINCE.set(id, { ...SINCE.get(id), changed_ms: Date.now(), changed_by: "me" });
+    }
     changed.push(id);
   }
   PENDING = new Map();
-  for (const [id, { title, parent, extra }] of MADE) changed.push(add(id, title, parent, extra));
+  for (const [id, { title, parent, extra }] of MADE) {
+    const now = Date.now();
+    SINCE.set(id, { created_ms: now, created_by: "me", changed_ms: now, changed_by: "me" });
+    changed.push(add(id, title, parent, extra));
+  }
   MADE = new Map();
   for (const id of GONE) {
     const holds = NODES.get(PARENT.get(id) ?? "");

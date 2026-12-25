@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "63fc0189a0acb1f84476132d7b3db51053c061557f5f469dc204d18fcd13419d";
+export const MODULE_DIGEST = "c6b00128d0d52ed599bf1c3621b045b083b979a96e2312312620edacf9ae1907";
 
 /**
  * `graph.acknowledge`.
@@ -787,6 +787,13 @@ export type GraphNodeTextVm = {
   text: string;
 };
 
+export type GraphNodeTimesVm = {
+  changed_by?: GraphWriter;
+  changed_ms?: number;
+  created_by?: GraphWriter;
+  created_ms?: number;
+};
+
 export type GraphNoteNodeVm = {
   captured: boolean;
   created?: string | null;
@@ -1386,6 +1393,7 @@ export type GraphViewNodeOutput = {
   sentence?: GraphNodeTextVm;
   tags: Array<string>;
   tags_removing?: Array<string>;
+  times?: GraphNodeTimesVm;
   variant_of?: GraphRiverNodeVm | null;
   variants?: Array<GraphRiverNodeVm>;
   view?: GraphStoneViewVm | null;

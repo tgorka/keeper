@@ -2,6 +2,7 @@
 import type { GraphInspectorPropertyVm } from "./GraphInspectorPropertyVm";
 import type { GraphLocatorVm } from "./GraphLocatorVm";
 import type { GraphNodeTextVm } from "./GraphNodeTextVm";
+import type { GraphNodeTimesVm } from "./GraphNodeTimesVm";
 import type { GraphRiverLinkVm } from "./GraphRiverLinkVm";
 import type { GraphRiverNodeVm } from "./GraphRiverNodeVm";
 import type { GraphStoneViewVm } from "./GraphStoneViewVm";
@@ -29,6 +30,11 @@ lifecycle: string,
  * to sync creates).
  */
 node_revision: string | null, 
+/**
+ * When it was made and last changed. Absent from an older keeper, and on
+ * a node only an edit waiting to sync creates.
+ */
+times?: GraphNodeTimesVm, 
 /**
  * The collection holding it, when one does.
  */

@@ -63,6 +63,7 @@ import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { NodeTimes } from "./node-times";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -1006,6 +1007,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       </div>
                     </>
                   )}
+                  <NodeTimes times={model.times} />
                 </div>
 
                 <div className="journey-water-end">
@@ -1071,6 +1073,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       <span className="journey-value">{longDate(model.node.date)}</span>
                     </WaterField>
                   )}
+                  <NodeTimes times={model.times} properties />
                   <WaterField label="Priority" field="priority" inspector={inspector}>
                     {inspector.editing ? (
                       <select

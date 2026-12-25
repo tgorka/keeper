@@ -355,7 +355,8 @@ pub struct GraphInspectorPropertyVm {
     pub pending: Option<String>,
 }
 
-/// Who gave a node the address it has, by the graph's own history (D-89).
+/// Whose a change was, by the history on this device: who gave a node the
+/// address it has (D-89), and who made or last changed it (D-110).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -394,6 +395,37 @@ pub struct GraphLocatorVm {
     pub needs_sign_in: bool,
 }
 
+/// When a node was made and last changed, and by whom, by the events on this
+/// device (D-110). What is not known here is absent, never guessed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(export)]
+pub struct GraphNodeTimesVm {
+    /// When it was made, in ms since 1970: the date its document says
+    /// (`keeper:created_at`), else when the server took the first event of its
+    /// file or folder and of the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64")]
+    #[ts(optional, type = "number")]
+    pub created_ms: Option<i64>,
+    /// When the server took the last event of its file or folder and of the
+    /// node, in ms since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64")]
+    #[ts(optional, type = "number")]
+    pub changed_ms: Option<i64>,
+    /// Whose the first event was; absent where the date is the document's, or
+    /// where that event is not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphWriter")]
+    #[ts(optional)]
+    pub created_by: Option<GraphWriter>,
+    /// Whose the last event was; absent where that event is not on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphWriter")]
+    #[ts(optional)]
+    pub changed_by: Option<GraphWriter>,
+}
+
 /// One link ending on the inspected node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export)]
@@ -428,6 +460,12 @@ pub struct GraphViewNodeVm {
     /// The node's accepted revision (`None` for a node only an edit waiting
     /// to sync creates).
     pub node_revision: Option<String>,
+    /// When it was made and last changed. Absent from an older keeper, and on
+    /// a node only an edit waiting to sync creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "GraphNodeTimesVm")]
+    #[ts(optional)]
+    pub times: Option<GraphNodeTimesVm>,
     /// The collection holding it, when one does.
     pub parent: Option<GraphRiverNodeVm>,
     pub properties: Vec<GraphInspectorPropertyVm>,

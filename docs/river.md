@@ -42,6 +42,13 @@ together on the right bank.
   by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
   shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority. While
   nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
+- **The Inspector says when a thing was made and changed.** `Created` and `Modified` stand in its summary and among all
+  properties: the day and the time, how long ago that was, and, where this device knows it, whether it was you, another
+  person, an agent or a program. Whose a change of a file itself was is not known on this device yet. A date the document
+  says itself (`keeper:created_at`) is its `Created`; every other one is when the server took the change, so an edit that
+  waits on this device moves none, and a file brought from elsewhere is as old as the day its drive took it in.
+  `Not known here` means that this device does not have the file or folder itself; it is never a guess
+  ([D-110](decisions/D-110-a-node-s-dates-come-from-the-events-on-this-device.md)). `Date` is another thing: what the page is about.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
 - **The map says more as you come closer.** A stone says in a sentence what it is. An opened stone says what is in it, a

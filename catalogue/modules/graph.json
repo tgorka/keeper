@@ -8179,6 +8179,23 @@
             ],
             "type": "object"
           },
+          "GraphNodeTimesVm": {
+            "properties": {
+              "changed_by": {
+                "$ref": "#/$defs/GraphWriter"
+              },
+              "changed_ms": {
+                "type": "integer"
+              },
+              "created_by": {
+                "$ref": "#/$defs/GraphWriter"
+              },
+              "created_ms": {
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
           "GraphRiverLinkVm": {
             "properties": {
               "collection": {
@@ -8446,6 +8463,9 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "times": {
+            "$ref": "#/$defs/GraphNodeTimesVm"
           },
           "variant_of": {
             "anyOf": [
