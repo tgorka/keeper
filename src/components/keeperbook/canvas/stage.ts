@@ -1,14 +1,10 @@
 import { toast } from "sonner";
 import { type Box, EMPTY_BOX, isEmptyBox, moveBox, unionBox } from "@/lib/keeperbook/ink/geometry";
 import { GridIndex } from "@/lib/keeperbook/ink/grid-index";
-import {
-  ELEMENT_ATTRIBUTE,
-  type SurfaceEvents,
-  type SurfaceGesture,
-  type ToolState,
-} from "@/lib/keeperbook/tools";
+import { ELEMENT_ATTRIBUTE, type SurfaceEvents, type ToolState } from "@/lib/keeperbook/tools";
 import {
   BAND_HEIGHT,
+  BOARD_WIDTH,
   type InkName,
   type PageChange,
   type PageElement,
@@ -17,10 +13,12 @@ import {
   type PagePeer,
   type StrokeElement,
 } from "@/lib/keeperbook/types";
-import type { NativeWetInk, WetInkRect } from "@/lib/keeperbook/wet-ink";
+import type { NativeWetInk, WetInkRect, WetInkStyle } from "@/lib/keeperbook/wet-ink";
 import type { PageClipboard } from "./clipboard";
+import { type Ending, Frame, type Gesture } from "./gesture";
 import { InkLayer, type InkSource, type PlacedStroke, type Viewport } from "./ink-layer";
-import { type Anchor, anchorAt, findAnchor, PageLayout } from "./layout";
+import { KeyboardRoom, type ScreenPlace } from "./keyboard-room";
+import { PageLayout, Place } from "./layout";
 import type { Ctx } from "./paint";
 import { PeerNotes } from "./peer-notes";
 import type { Placed } from "./room";
@@ -77,17 +75,6 @@ export interface StageInput extends SurfaceEvents {
   readonly onSheet: (height: number) => void;
 }
 
-/** What a gesture under way adds to the stage. */
-export interface ActiveGesture {
-  readonly kind: SurfaceGesture;
-  /** Page height at which the pointer works: what is there stays there when others move rows. */
-  readonly at?: () => number;
-  /** Draws on the overlay, in page units. `px` is one screen pixel. */
-  readonly paint?: (ctx: Ctx, px: number) => void;
-  /** The page changed under the gesture. */
-  readonly changed?: (touched: ReadonlySet<string> | null) => void;
-}
-
 interface Motion {
   /** Moves the view; answers whether it goes on. */
   step(now: number): boolean;
@@ -113,11 +100,13 @@ export class Stage {
   /** Boxes of the strokes on the page. */
   readonly strokes = new GridIndex();
   selected: ReadonlySet<string> = new Set();
-  gesture: ActiveGesture | null = null;
+  /** What is held on the page. The stage alone owns it: see {@link hold} and {@link endGesture}. */
+  private held: Gesture | null = null;
   /** Whether a pen hovers: answered by the pointer input. */
   penNear: () => boolean = () => false;
 
   readonly roomHandle: RoomHandle;
+  readonly keyboard: KeyboardRoom;
 
   private model: PageModel;
   private leaveModel: () => void;
@@ -142,6 +131,7 @@ export class Stage {
   private wetClear = 0;
   private resizeWaits = false;
   private fitWaits = false;
+  private waiting: (() => void)[] = [];
   private drawnOverlay = false;
   private toldView = "";
   private toldBounds = "";
@@ -163,6 +153,7 @@ export class Stage {
     this.overlayCtx = dom.overlay.getContext("2d");
     this.peerNotes = new PeerNotes(dom.notes, this);
     this.roomHandle = new RoomHandle(this);
+    this.keyboard = new KeyboardRoom(this);
     this.reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
     this.leaveModel = model.subscribe((change) => this.changed(change));
     this.indexAll();
@@ -170,6 +161,8 @@ export class Stage {
   }
 
   close(): void {
+    this.waiting = [];
+    this.endGesture("overtaken");
     this.leaveModel();
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.wetClear);
@@ -178,7 +171,6 @@ export class Stage {
     window.clearTimeout(this.followTimer);
     this.peerNotes.close();
     this.roomHandle.remove();
-    this.drop();
     this.inkLayer.remove();
     this.markLayer.remove();
     this.input.native?.release();
@@ -190,13 +182,14 @@ export class Stage {
     if (model === this.model) {
       return;
     }
+    // Ink under the pen is the page's it was begun on.
+    this.endGesture("overtaken");
+    this.keyboard.forget();
     this.leaveModel();
     this.model = model;
     this.leaveModel = model.subscribe((change) => this.changed(change));
     this.layout = new PageLayout(model.doc);
     this.stopMotion();
-    this.drop();
-    this.rests.clear();
     this.indexAll();
     this.select([]);
     this.invalidateAll();
@@ -219,7 +212,12 @@ export class Stage {
       before.native?.release();
       this.toldNative = "";
     }
-    if (before.tools.tool !== input.tools.tool) {
+    const other = before.tools.tool !== input.tools.tool;
+    if (this.held?.holder.by === "keys" && (other || !input.writable)) {
+      // The keys are for something else now, or for nothing.
+      this.endGesture("cancel");
+    }
+    if (other) {
       this.stopFollow();
       const keeps = ["lasso", "text", "picture"].includes(input.tools.tool);
       if (!keeps && this.selected.size > 0) {
@@ -228,6 +226,14 @@ export class Stage {
     }
     if (before.peers !== input.peers) {
       this.peerNotes.update(input.peers);
+    }
+    if (
+      before.tools !== input.tools ||
+      before.native !== input.native ||
+      before.writable !== input.writable
+    ) {
+      // At once: the next stroke may come before the next frame.
+      this.tellNative();
     }
     this.schedule();
   }
@@ -243,8 +249,8 @@ export class Stage {
   }
 
   resize(): void {
-    if (this.gesture) {
-      // Nothing may move under a touching pen; the stroke is put right after it (design §1).
+    if (this.held) {
+      // Nothing may move under a touching pen; it waits for the end of the gesture (design §1).
       this.resizeWaits = true;
       return;
     }
@@ -262,6 +268,9 @@ export class Stage {
     const seen = before.width / this.view.scale;
     const room = before.pageWidth - seen;
     const across = room > 0 ? this.view.x / room : 0;
+    // A turned device shows the same middle; a window that only became lower, for a keyboard, the same top.
+    const turned = !first && width !== this.width;
+    const middle = this.view.y + this.height / 2 / this.view.scale;
     this.width = width;
     this.height = height;
     this.ratio = ratio;
@@ -275,7 +284,9 @@ export class Stage {
     const extent = this.extent();
     const scale = clampScale(fitScale(width, extent.pageWidth) * percent, extent);
     const x = (extent.pageWidth - width / scale) * across;
-    this.view = clampView({ scale, x, y: this.view.y }, extent);
+    const y = turned ? middle - height / 2 / scale : this.view.y;
+    this.view = clampView({ scale, x, y }, extent);
+    this.motion = null;
     this.drawnOverlay = true;
     this.schedule();
   }
@@ -322,16 +333,12 @@ export class Stage {
     this.moveTo(clampView(this.view, this.extent()), ms);
   }
 
-  /** Something is held on the page: nothing may move under it but by its own hand. */
-  private get held(): boolean {
-    return this.gesture !== null && this.gesture.kind !== "pan" && this.gesture.kind !== "zoom";
-  }
-
   zoomTo(scale: number, px = this.width / 2, py = this.height / 2): void {
     if (this.held) {
       return;
     }
     this.stopMotion();
+    this.keyboard.forget();
     const extent = this.extent();
     this.setView(clampView(zoomAbout(this.view, clampScale(scale, extent), px, py), extent));
   }
@@ -345,6 +352,7 @@ export class Stage {
       return;
     }
     this.stopMotion();
+    this.keyboard.forget();
     const { scale, x, y } = this.view;
     this.setView(clampView({ scale, x: x + dx / scale, y: y + dy / scale }, this.extent()));
   }
@@ -357,22 +365,19 @@ export class Stage {
     const middle = (box.y0 + box.y1) / 2 - this.height / 2 / this.view.scale;
     const across = (box.x0 + box.x1) / 2 - this.width / 2 / this.view.scale;
     this.stopFollow();
+    this.keyboard.forget();
     this.moveTo(clampView({ scale: this.view.scale, x: across, y: middle }, this.extent()), 200);
   }
 
-  /** Moves the page just as far as a place on the screen needs to be seen, a caret above all. */
-  keepInSight(place: { left: number; right: number; top: number; bottom: number }): void {
-    const area = this.dom.root.getBoundingClientRect();
-    const seen = window.visualViewport;
-    // An open keyboard covers the lower part of the window without a resize on some devices.
-    const floor = Math.min(area.bottom, seen ? seen.offsetTop + seen.height : area.bottom);
-    const past = (from: number, to: number, low: number, high: number) =>
-      to > high ? Math.min(to - high, from - low) : from < low ? from - low : 0;
-    const dy = past(place.top, place.bottom, area.top + 8, floor - 48);
-    const dx = past(place.left, place.right, area.left + 16, area.right - 16);
-    if (dx !== 0 || dy !== 0) {
-      this.scrollBy(dx, dy);
-    }
+  /** The caret stands there on the screen: it stays in sight. */
+  keepInSight(caret: ScreenPlace): void {
+    this.keyboard.show(caret);
+  }
+
+  /** The window changed, with an on-screen keyboard or without. Answers whether the caret is still to be shown. */
+  windowResized(): boolean {
+    this.resize();
+    return this.keyboard.resized();
   }
 
   /** Shows a height of the page that a gesture without a pointer works at. */
@@ -466,7 +471,7 @@ export class Stage {
   }
 
   private follow(): void {
-    if (this.followFrom === null || this.gesture) {
+    if (this.followFrom === null || this.held) {
       return;
     }
     if (this.penNear()) {
@@ -489,32 +494,90 @@ export class Stage {
 
   // --- gestures --------------------------------------------------------------------------------
 
-  begin(gesture: ActiveGesture): void {
-    this.stopMotion();
-    this.gesture = gesture;
-    this.roomHandle.hide();
-    this.input.onGesture?.(gesture.kind);
-    this.redrawOverlay();
+  get gesture(): Gesture | null {
+    return this.held;
   }
 
-  end(gesture: ActiveGesture): void {
-    if (this.gesture !== gesture) {
-      return;
+  /** Does something that must not happen under the hand: now, or when it lets go. */
+  whenFree(act: () => void): void {
+    if (this.held) {
+      this.waiting.push(act);
+    } else {
+      act();
     }
-    this.gesture = null;
-    this.input.onGesture?.(null);
-    if (this.resizeWaits) {
-      this.resize();
-    }
-    if (this.fitWaits) {
-      this.fitPaper();
-    }
+  }
+
+  /**
+   * Takes hold of something at a place of the surface. Only one thing is held at a time: what was held before is overtaken.
+   * Whatever the gesture is measured in is frozen here.
+   */
+  hold<G extends Gesture>(
+    at: { readonly x: number; readonly y: number },
+    make: (frame: Frame) => G,
+  ): G {
+    this.endGesture("overtaken");
+    this.stopMotion();
+    this.keyboard.forget();
+    this.roomHandle.hide();
+    const { y } = this.toPage(at.x, at.y);
+    const gesture = make(new Frame(this.view, this.layout.doc.meta.width, this.layout, y));
+    this.held = gesture;
+    this.input.onGesture?.(gesture.kind);
+    gesture.open();
     this.redrawOverlay();
+    return gesture;
+  }
+
+  /**
+   * The one way a gesture ends, whoever ends it. From the first line on nobody reaches it any more; what it showed, lifted or
+   * rubbed out on the screen is put back before its result, if there is one, goes onto the page. Answers whether there was one.
+   */
+  endGesture(how: Ending): boolean {
+    const gesture = this.held;
+    if (!gesture) {
+      return false;
+    }
+    const counts = how === "commit" || (how === "overtaken" && gesture.lasting);
+    try {
+      const act = gesture.close(counts);
+      this.held = null;
+      this.drop();
+      this.clearRests();
+      if (gesture.movesView && !counts) {
+        if (how === "cancel") {
+          this.motion = null;
+          this.setView(clampView(gesture.frame.before, this.extent()));
+        } else {
+          this.settleView();
+        }
+      }
+      this.input.onGesture?.(null);
+      act?.();
+    } finally {
+      this.held = null;
+      gesture.done();
+      // What waited for the hand to let go.
+      if (this.resizeWaits) {
+        this.resize();
+      }
+      if (this.fitWaits) {
+        this.fitPaper();
+      }
+      for (const act of this.waiting.splice(0)) {
+        act();
+      }
+      if (!this.motion) {
+        // Rows may have gone while the view was held.
+        this.settleView();
+      }
+      this.redrawOverlay();
+    }
+    return true;
   }
 
   /** Another width of paper: fitted once, at the same height (design §3). */
   private fitPaper(): void {
-    this.fitWaits = this.held;
+    this.fitWaits = this.held !== null;
     if (!this.fitWaits) {
       const { y } = this.view;
       this.motion = null;
@@ -553,14 +616,14 @@ export class Stage {
   }
 
   undo(): void {
-    if (!this.gesture && this.model.canUndo) {
+    if (!this.held && this.model.canUndo) {
       this.stopMotion();
       this.model.undo();
     }
   }
 
   redo(): void {
-    if (!this.gesture && this.model.canRedo) {
+    if (!this.held && this.model.canRedo) {
       this.stopMotion();
       this.model.redo();
     }
@@ -568,28 +631,38 @@ export class Stage {
 
   /**
    * Puts elements on the page as one act, together with the rows they need: the paper shown may be longer than the page, and
-   * the page grows before one reaches its end. Answers them as the page has them, `null` when it took none.
+   * the page grows before one reaches its end. `width`: the paper they were made on; if it became narrower and they stand
+   * beyond that, the page keeps the old width for them. Answers them as the page has them, `null` when it took none.
    */
   put(
     loose: readonly LooseElement[],
     kind: "add" | "replace",
-    begun = false,
+    { begun = false, width = 0 }: { readonly begun?: boolean; readonly width?: number } = {},
   ): { readonly elements: readonly PageElement[]; readonly kept: boolean } | null {
     // Beyond the last row a place is told from that row; the model finds the band that comes with this act.
     const elements = loose.map(({ element, y }) => settle(this.layout, element, y));
     const height = this.measure();
-    let bottom = 0;
+    let box = EMPTY_BOX;
     for (const element of elements) {
       const own = element.type === "text" ? height(element.id) : undefined;
-      bottom = Math.max(bottom, this.layout.box(element, own).y1);
+      box = unionBox(box, this.layout.box(element, own));
     }
-    const count = growthFor(bottom, this.layout.doc.bands.length);
-    const room: PageOp[] = count > 0 ? [{ kind: "room", before: null, count }] : [];
-    const outcome = this.apply([...room, { kind, elements }], begun);
+    const { bands, meta } = this.layout.doc;
+    const count = growthFor(box.y1, bands.length);
+    const ops: PageOp[] = count > 0 ? [{ kind: "room", before: null, count }] : [];
+    const widens = width > meta.width && box.x1 > meta.width;
+    if (widens) {
+      ops.push({ kind: "meta", meta: { width } });
+    }
+    const outcome = this.apply([...ops, { kind, elements }], begun);
     const now = elements.flatMap((element) => this.layout.doc.elements.get(element.id) ?? []);
-    return outcome === null || now.length === 0
-      ? null
-      : { elements: now, kept: outcome === "kept" };
+    if (outcome === null || now.length === 0) {
+      return null;
+    }
+    if (widens) {
+      this.say("Kept the board wide to show all your work.");
+    }
+    return { elements: now, kept: outcome === "kept" };
   }
 
   private changed(change: PageChange): void {
@@ -608,9 +681,13 @@ export class Stage {
       if (first < old.length) {
         this.keepInPlace(before, now, first, change.origin);
       }
-    }
-    if (old !== bands) {
+      this.keyboard.follow(before, now);
       this.shiftRests(before);
+    }
+    const by = this.held?.frame.follow(before, now) ?? 0;
+    if (this.held && !this.held.movesView) {
+      // What the hand works at stays under it.
+      this.view = { ...this.view, y: this.view.y + by };
     }
     if (change.doc.meta.width !== before.doc.meta.width) {
       this.fitPaper();
@@ -624,32 +701,32 @@ export class Stage {
       }
       this.takeTouched(change.touched);
     }
+    if (this.held && !this.held.changed(change, by)) {
+      this.endGesture("overtaken");
+    }
     this.selectionChanged(change, before);
-    this.gesture?.changed?.(change.touched);
     this.peerNotes.changed(change.touched);
-    if (!this.gesture) {
+    if (!this.held) {
       this.view = this.motion ? this.view : clampView(this.view, this.extent());
     }
     this.redrawOverlay();
   }
 
-  /** Rows that came or went above keep what one looks at, or writes at, where it is. */
+  /** Rows that came or went above keep what one looks at where it is. Under a hand its own frame decides. */
   private keepInPlace(
     before: PageLayout,
     now: PageLayout,
     first: number,
     origin: PageChange["origin"],
   ): void {
-    const seen = this.gesture?.at?.() ?? this.view.y;
+    if (this.held && !this.held.movesView) {
+      return;
+    }
     const own = origin === "local" || origin === "undo";
-    if (own && !this.gesture && first * BAND_HEIGHT >= this.view.y) {
+    if (own && !this.held && first * BAND_HEIGHT >= this.view.y) {
       return;
     }
-    const anchor: Anchor | null = anchorAt(before, seen);
-    if (!anchor) {
-      return;
-    }
-    const by = findAnchor(anchor, before, now) - seen;
+    const by = new Place(before, this.view.y).follow(before, now);
     if (by !== 0) {
       this.view = { ...this.view, y: this.view.y + by };
       this.motion = null;
@@ -960,6 +1037,10 @@ export class Stage {
     if (next.size === this.selected.size && [...next].every((id) => this.selected.has(id))) {
       return;
     }
+    if (this.held?.kind === "move" || this.held?.kind === "resize") {
+      // Something else was chosen, so what is in the hand goes back.
+      this.endGesture("cancel");
+    }
     this.selected = next;
     this.input.onSelection?.([...next]);
     this.redrawOverlay();
@@ -971,7 +1052,7 @@ export class Stage {
     if (![...this.selected].some((id) => elements.get(id) !== old.get(id))) {
       return;
     }
-    if (change.origin === "remote" && !this.held) {
+    if (change.origin === "remote") {
       // What was chosen is not what is there now: "Delete" would take somebody else's work (design §4).
       this.select([]);
       this.input.onSelectionLost?.();
@@ -983,25 +1064,32 @@ export class Stage {
   }
 
   selectionBox(): Box | null {
-    if (this.selected.size === 0) {
-      return null;
-    }
+    return this.boxAround(this.selected);
+  }
+
+  boxAround(ids: Iterable<string>): Box | null {
     const height = this.measure();
     let box = EMPTY_BOX;
-    for (const id of this.selected) {
+    for (const id of ids) {
       box = unionBox(box, this.boxOf(id, height) ?? EMPTY_BOX);
     }
     return isEmptyBox(box) ? null : box;
   }
 
   selectedLoose(): LooseElement[] {
+    return this.looseOf(this.selected);
+  }
+
+  /** The elements in the order of the file, whatever the order asked in. */
+  looseOf(ids: Iterable<string>): LooseElement[] {
+    const wanted = new Set(ids);
     return [...this.layout.doc.elements.values()]
-      .filter((element) => this.selected.has(element.id))
+      .filter((element) => wanted.has(element.id))
       .map((element) => loosen(this.layout, element));
   }
 
   deleteSelection(): void {
-    if (this.selected.size > 0 && this.input.writable && !this.gesture) {
+    if (this.selected.size > 0 && this.input.writable && !this.held) {
       if (this.apply({ kind: "remove", ids: [...this.selected] }) === null) {
         return;
       }
@@ -1015,7 +1103,7 @@ export class Stage {
       this.selectedLoose().map((l) => l.element),
       ink,
     );
-    if (elements.length > 0 && this.input.writable && !this.gesture) {
+    if (elements.length > 0 && this.input.writable && !this.held) {
       this.apply({ kind: "replace", elements });
       this.input.onTouch?.(elements[0].id);
     }
@@ -1039,7 +1127,7 @@ export class Stage {
     loose: readonly LooseElement[],
     step: (box: Box) => readonly [number, number],
   ): void {
-    if (loose.length === 0 || !this.input.writable || this.gesture) {
+    if (loose.length === 0 || !this.input.writable || this.held) {
       return;
     }
     const height = this.measure();
@@ -1052,8 +1140,11 @@ export class Stage {
       const at = this.layout.top(element.band) + element.y;
       box = unionBox(box, { ...own, y0: own.y0 - at + y, y1: own.y1 - at + y });
     }
-    const [dx, dy] = heldStep(box, ...step(box), this.layout.doc.meta.width);
-    const put = this.put(renewed(moved(loose, dx, dy)), "add");
+    const { width: own } = this.layout.doc.meta;
+    // What came from a board and does not fit makes one of this page.
+    const width = box.x1 - box.x0 > own ? BOARD_WIDTH : own;
+    const [dx, dy] = heldStep(box, ...step(box), width);
+    const put = this.put(renewed(moved(loose, dx, dy)), "add", { width });
     if (put) {
       this.select(put.elements.map((e) => e.id));
       this.input.onTouch?.(put.elements[0].id);
@@ -1197,9 +1288,7 @@ export class Stage {
     ctx.setTransform(s, 0, 0, s, -view.x * s, -view.y * s);
     const px = 1 / view.scale;
     ctx.save();
-    if (this.gesture?.paint) {
-      this.gesture.paint(ctx, px);
-    } else {
+    if (!this.held?.paint(ctx, px)) {
       const box = this.selectionBox();
       if (box) {
         this.paintFrame(ctx, px, box);
@@ -1235,7 +1324,7 @@ export class Stage {
       this.toldView = key;
       this.input.onView?.({ ...view, fit });
     }
-    const box = this.gesture ? null : this.selectionBox();
+    const box = this.held ? null : this.selectionBox();
     let bounds = null;
     if (box) {
       const frame = frameOf(box, view.scale);
@@ -1284,16 +1373,12 @@ export class Stage {
     });
   }
 
-  /** Tells the native layer what the pen draws; never while it draws. */
-  private tellNative(): void {
-    const { native, tools, writable, holes } = this.input;
-    if (!native || this.gesture || document.visibilityState === "hidden") {
-      return;
-    }
+  private nativeStyle(): WetInkStyle {
+    const { tools, writable, holes } = this.input;
     const root = this.dom.root.getBoundingClientRect();
     const marker = tools.tool === "marker";
     const preset = marker ? tools.marker : tools.pen;
-    const style = {
+    return {
       pen:
         writable && (marker || tools.tool === "pen")
           ? {
@@ -1306,11 +1391,30 @@ export class Stage {
       area: { x: root.left, y: root.top, width: root.width, height: root.height },
       holes,
     };
+  }
+
+  /** Tells the native layer what the pen draws; never while it draws. */
+  private tellNative(): void {
+    const { native } = this.input;
+    if (!native || this.held || document.visibilityState === "hidden") {
+      return;
+    }
+    const style = this.nativeStyle();
     const key = JSON.stringify(style);
     if (key !== this.toldNative) {
       this.toldNative = key;
       native.setStyle(style);
     }
+  }
+
+  /** Whether the layer draws the stroke that begins now: it is up, it draws, and with this very pen. */
+  nativeDraws(): boolean {
+    const { native } = this.input;
+    if (native?.drawing !== true) {
+      return false;
+    }
+    const style = this.nativeStyle();
+    return style.pen !== null && JSON.stringify(style) === this.toldNative;
   }
 
   /** The page is hidden: the native layer goes, and comes back with the page. */

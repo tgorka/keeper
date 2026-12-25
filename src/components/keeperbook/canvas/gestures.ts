@@ -19,9 +19,16 @@ import { cutLine, touches } from "@/lib/keeperbook/ink/hit";
 import { newElementId } from "@/lib/keeperbook/ink/id";
 import { type RecognisedShape, recognise } from "@/lib/keeperbook/ink/recognise";
 import { strokeShape } from "@/lib/keeperbook/ink/stroke-shape";
-import type { PenPreset, SurfaceGesture } from "@/lib/keeperbook/tools";
-import { BAND_HEIGHT, type PageOp, type StrokeElement } from "@/lib/keeperbook/types";
+import type { PenPreset, ToolState } from "@/lib/keeperbook/tools";
+import {
+  BAND_HEIGHT,
+  type PageChange,
+  type PageElement,
+  type PageOp,
+  type StrokeElement,
+} from "@/lib/keeperbook/types";
 import { pressureFactor } from "@/lib/keeperbook/wet-ink";
+import { type Frame, Gesture, type Holder, type Reading } from "./gesture";
 import type { PlacedStroke } from "./ink-layer";
 import { tenth } from "./layout";
 import { type Ctx, drawInk, inkPath } from "./paint";
@@ -37,26 +44,9 @@ import {
   scaled,
   settle,
 } from "./selection-ops";
-import type { ActiveGesture, Stage } from "./stage";
+import type { Stage } from "./stage";
+import { clampScale, rubberView, type View, zoomAbout } from "./view";
 import { WetStroke } from "./wet-stroke";
-
-/** A reading of a pointer in pixels of the surface; `p` is `null` where there is no pressure. */
-export interface Reading {
-  readonly x: number;
-  readonly y: number;
-  readonly p: number | null;
-}
-
-/** What one pointer does from down to up. */
-export interface PointerGesture {
-  readonly kind: SurfaceGesture;
-  /** All readings since the last call, none left out, and where the browser expects the pointer next. */
-  move(readings: readonly Reading[], predicted: readonly Reading[]): void;
-  /** The pointer went up, or was taken away: what was done counts. */
-  finish(): void;
-  /** As if it had never begun. */
-  drop(): void;
-}
 
 const RISE = pressureFactor(1) - pressureFactor(0);
 const HOLD_MS = 480;
@@ -67,97 +57,67 @@ const HOLD_SLACK = 4;
 const HOLD_RESUME = 8;
 /** Under this travel, in pixels, a press is a tap. */
 export const TAP_TRAVEL = 6;
-
-/** Shared bookkeeping: the stage knows of the gesture from its first to its last moment. */
-abstract class Base implements PointerGesture {
-  protected readonly active: ActiveGesture;
-
-  constructor(
-    protected readonly stage: Stage,
-    readonly kind: SurfaceGesture,
-    more: Omit<ActiveGesture, "kind"> = {},
-  ) {
-    this.active = { kind, ...more };
-  }
-
-  protected begin(): void {
-    this.stage.begin(this.active);
-  }
-
-  protected end(): void {
-    this.stage.end(this.active);
-  }
-
-  abstract move(readings: readonly Reading[], predicted: readonly Reading[]): void;
-  abstract finish(): void;
-  abstract drop(): void;
-}
+/** Stretch of time whose movement counts as the speed a finger let go with. */
+const SPEED_MS = 90;
 
 /** Writing with the pen or the highlighter. */
-export class StrokeGesture extends Base {
+export class StrokeGesture extends Gesture {
+  readonly kind = "stroke";
+  override readonly lasting = true;
+  /** Counted in the frame, so ink under the pen never moves on the screen, whatever others do to the page meanwhile. */
   private readonly samples: Sample[] = [];
-  private readonly wet: WetStroke | null;
-  private readonly start: { readonly x: number; readonly y: number; readonly scale: number };
+  private wet: WetStroke | null = null;
   private readonly options: InkOptions;
+  /** The pen as it was when the stroke began. */
+  private readonly preset: PenPreset;
+  private readonly shapeHold: boolean;
   private shape: RecognisedShape | null = null;
   private holdTimer = 0;
   private predictedTimer = 0;
-  /** The pen as it was when the stroke began. */
-  private readonly preset: PenPreset;
   private holdAt: Reading;
 
   constructor(
     stage: Stage,
-    first: Reading,
+    holder: Holder,
+    frame: Frame,
+    private readonly first: Reading,
     private readonly marker: boolean,
     /** A native layer is there and may have drawn: it is told when the ink is dry. */
     private readonly native: boolean,
     /** It draws this stroke for certain, so the page does not. */
-    drawing: boolean,
+    private readonly drawing: boolean,
   ) {
-    super(stage, "stroke", {
-      // The band of the first touch is the stroke's: it stays where it is, whatever comes in between (KB/AD-17).
-      at: () => this.pageY(this.samples[0]?.y ?? 0),
-      paint: (ctx) => this.paintShape(ctx),
-    });
+    super(stage, holder, frame);
     const { tools } = stage.input;
-    const preset = marker ? tools.marker : tools.pen;
-    this.preset = preset;
-    this.start = stage.view;
-    this.options = { width: preset.width, scale: stage.view.scale };
+    this.preset = marker ? tools.marker : tools.pen;
+    this.shapeHold = tools.shapeHold && !marker;
+    this.options = { width: this.preset.width, scale: frame.view.scale };
     this.holdAt = first;
-    const ctx = drawing ? null : stage.openWet(marker);
-    this.wet = ctx
-      ? new WetStroke(ctx, stage.view, stage.ratio, stage.colour(preset.ink), this.options)
-      : null;
-    this.begin();
-    stage.input.onWriting?.(true);
-    this.move([first], []);
   }
 
-  /**
-   * Samples are counted from the view the stroke began in, so ink under the pen never moves on the screen, whatever
-   * others do to the page meanwhile.
-   */
+  override open(): void {
+    const { stage, preset } = this;
+    stage.select([]);
+    const ctx = this.drawing ? null : stage.openWet(this.marker);
+    if (ctx) {
+      const colour = stage.colour(preset.ink);
+      this.wet = new WetStroke(ctx, this.frame.view, stage.ratio, colour, this.options);
+    }
+    stage.input.onWriting?.(true);
+    this.move([this.first]);
+  }
+
   private sample(reading: Reading): Sample {
-    const width = this.stage.doc.meta.width;
-    const x = this.start.x + reading.x / this.start.scale;
-    const y = this.start.y + reading.y / this.start.scale;
+    const { x, y } = this.frame.still(reading);
     // A pen that lifts says 0: the place counts then, not the press.
     const p =
       reading.p || (reading.p === null ? null : (this.samples[this.samples.length - 1]?.p ?? 0));
-    return { x: Math.max(0, Math.min(width, x)), y: Math.max(0, y), p };
+    return { x: Math.max(0, Math.min(this.frame.width, x)), y: Math.max(0, y), p };
   }
 
-  private pageY(y: number): number {
-    return y + this.stage.view.y - this.start.y;
-  }
-
-  move(readings: readonly Reading[], predicted: readonly Reading[]): void {
+  protected override moveTo(readings: readonly Reading[], predicted: readonly Reading[]): void {
     const last = readings[readings.length - 1];
-    if (!last) {
-      return;
-    }
+    const { scale } = this.options;
     const away = Math.hypot(last.x - this.holdAt.x, last.y - this.holdAt.y);
     if (this.shape) {
       // The recognised shape stays until the hand clearly goes on.
@@ -169,7 +129,7 @@ export class StrokeGesture extends Base {
       this.stage.redrawOverlay();
     }
     for (const reading of readings) {
-      pushSample(this.samples, this.sample(reading), this.start.scale);
+      pushSample(this.samples, this.sample(reading), scale);
     }
     this.wet?.draw(
       this.samples,
@@ -179,65 +139,44 @@ export class StrokeGesture extends Base {
     if (predicted.length > 0) {
       this.predictedTimer = window.setTimeout(() => this.wet?.draw(this.samples), PREDICTED_MS);
     }
-    if (away >= HOLD_SLACK || this.holdTimer === 0) {
+    if (this.shapeHold && (away >= HOLD_SLACK || this.holdTimer === 0)) {
       this.holdAt = last;
-      this.watchHold();
+      window.clearTimeout(this.holdTimer);
+      this.holdTimer = window.setTimeout(() => this.recognise(), HOLD_MS);
     }
   }
 
-  private watchHold(): void {
-    window.clearTimeout(this.holdTimer);
-    if (this.marker || !this.stage.input.tools.shapeHold) {
-      return;
+  private recognise(): void {
+    this.shape = recognise(this.samples, this.options.scale);
+    if (this.shape) {
+      this.stage.dom.wet.style.visibility = "hidden";
+      this.stage.redrawOverlay();
     }
-    this.holdTimer = window.setTimeout(() => {
-      this.shape = recognise(this.samples, this.start.scale);
-      if (this.shape) {
-        this.stage.dom.wet.style.visibility = "hidden";
-        this.stage.redrawOverlay();
-      }
-    }, HOLD_MS);
   }
 
-  private paintShape(ctx: Ctx): void {
-    if (!this.shape) {
-      return;
+  override paint(ctx: Ctx): boolean {
+    if (this.shape) {
+      const r = this.preset.width / 2;
+      const line = this.shape.points.map((p) => ({ x: p.x, y: this.frame.now(p.y), r }));
+      ctx.strokeStyle = this.stage.colour(this.preset.ink);
+      ctx.fillStyle = ctx.strokeStyle;
+      drawInk(ctx, inkPath(line, true));
     }
-    const dx = this.stage.view.x - this.start.x;
-    const dy = this.stage.view.y - this.start.y;
-    const r = this.preset.width / 2;
-    const line: InkPoint[] = this.shape.points.map((p) => ({ x: p.x + dx, y: p.y + dy, r }));
-    ctx.strokeStyle = this.stage.colour(this.preset.ink);
-    ctx.fillStyle = ctx.strokeStyle;
-    drawInk(ctx, inkPath(line, true));
+    return true;
   }
 
-  private close(): void {
-    window.clearTimeout(this.holdTimer);
-    window.clearTimeout(this.predictedTimer);
-    this.stage.dom.wet.style.visibility = "";
-    this.end();
-    this.stage.input.onWriting?.(false);
-  }
-
-  finish(): void {
-    const { stage, shape } = this;
-    const preset = this.preset;
+  protected override result(): (() => void) | null {
+    const { stage, shape, preset, frame } = this;
     const done = finishStroke(this.samples, this.options);
-    // Before the gesture ends: a turned device or another paper waits for that, and would move the page under the ink.
-    const dx = stage.view.x - this.start.x;
-    const dy = stage.view.y - this.start.y;
-    this.close();
     if (!done) {
-      stage.closeWet(this.native);
-      return;
+      return null;
     }
     const element: StrokeElement = {
       type: "stroke",
       id: newElementId(),
       rev: 1,
       band: "",
-      x: tenth(done.x + dx),
+      x: done.x,
       y: 0,
       kind: this.marker ? "marker" : "pen",
       ink: preset.ink,
@@ -245,12 +184,14 @@ export class StrokeGesture extends Base {
       points: done.points,
       pressure: this.marker ? null : done.pressure,
     };
-    try {
-      const put = stage.put([{ element, y: done.y + dy }], "add", true);
-      const added = put?.elements[0];
-      if (shape && added?.type === "stroke") {
+    const y = frame.now(done.y);
+    const shaped = shape && asShape(element, shape, (v) => frame.now(v));
+    return () => {
+      const { width } = frame;
+      const put = stage.put([{ element, y }], "add", { begun: true, width });
+      if (put && shaped) {
         // An act of its own: the first undo gives the stroke back as it was written (design §2).
-        stage.put([asShape(added, shape, dx, dy)], "replace", true);
+        stage.put([shaped], "replace", { begun: true, width });
       }
       if (put && !put.kept) {
         stage.input.onTouch?.(element.id);
@@ -260,15 +201,19 @@ export class StrokeGesture extends Base {
         stage.followAfter(box.y1);
       }
       stage.flushNow();
-    } finally {
-      // Under a shape the written line must not show again.
-      stage.closeWet(this.native, shape !== null);
-    }
+    };
   }
 
-  drop(): void {
-    this.close();
-    this.stage.closeWet(this.native);
+  protected override clear(): void {
+    window.clearTimeout(this.holdTimer);
+    window.clearTimeout(this.predictedTimer);
+    this.stage.input.onWriting?.(false);
+  }
+
+  override done(): void {
+    this.stage.dom.wet.style.visibility = "";
+    // The wet line stays until the dry one is on the screen; under a shape it must not show again.
+    this.stage.closeWet(this.native, this.shape !== null);
   }
 }
 
@@ -276,11 +221,10 @@ export class StrokeGesture extends Base {
 function asShape(
   stroke: StrokeElement,
   shape: RecognisedShape,
-  dx: number,
-  dy: number,
+  now: (y: number) => number,
 ): LooseElement {
-  const x = tenth(shape.points[0].x + dx);
-  const y = tenth(shape.points[0].y + dy);
+  const x = tenth(shape.points[0].x);
+  const y = tenth(now(shape.points[0].y));
   return {
     element: {
       ...stroke,
@@ -288,8 +232,8 @@ function asShape(
       x,
       pressure: null,
       points: shape.points.flatMap((p) => [
-        Math.round((p.x + dx - x) * 10) + 0,
-        Math.round((p.y + dy - y) * 10) + 0,
+        Math.round((p.x - x) * 10) + 0,
+        Math.round((now(p.y) - y) * 10) + 0,
       ]),
     },
     y,
@@ -297,36 +241,47 @@ function asShape(
 }
 
 /** Rubbing out: whole strokes, parts of them, or highlights. One drag is one act. */
-export class EraseGesture extends Base {
+export class EraseGesture extends Gesture {
+  readonly kind = "erase";
+  override readonly lasting = true;
+  /** Where the tip was last, in the frame. */
   private last: Point;
   private readonly gone = new Map<string, StrokeElement>();
+  private readonly eraser: ToolState["eraser"];
+  private readonly radius: number;
 
-  constructor(stage: Stage, first: Reading) {
-    super(stage, "erase", {
-      paint: (ctx, px) => this.paint(ctx, px),
-      // A stroke somebody changed meanwhile is theirs again.
-      changed: (touched) => {
-        for (const [id, stroke] of this.gone) {
-          if ((touched === null || touched.has(id)) && stage.doc.elements.get(id) !== stroke) {
-            this.gone.delete(id);
-            stage.clearRest(id);
-          }
-        }
-      },
-    });
-    this.last = stage.toPage(first.x, first.y);
-    this.begin();
-    this.move([first]);
+  constructor(
+    stage: Stage,
+    holder: Holder,
+    frame: Frame,
+    private readonly first: Reading,
+  ) {
+    super(stage, holder, frame);
+    this.eraser = stage.input.tools.eraser;
+    this.radius = this.eraser.width / 2 / frame.view.scale;
+    this.last = frame.still(first);
   }
 
-  private get radius(): number {
-    return this.stage.input.tools.eraser.width / 2 / this.stage.view.scale;
+  override open(): void {
+    this.move([this.first]);
   }
 
-  move(readings: readonly Reading[]): void {
+  /** A stroke somebody changed meanwhile, or that is gone, is not ours to rub out. */
+  override changed(): boolean {
+    for (const [id, stroke] of this.gone) {
+      if (this.stage.doc.elements.get(id) !== stroke) {
+        this.gone.delete(id);
+        this.stage.clearRest(id);
+      }
+    }
+    return true;
+  }
+
+  protected override moveTo(readings: readonly Reading[]): void {
+    const { frame } = this;
     for (const reading of readings) {
-      const next = this.stage.toPage(reading.x, reading.y);
-      this.rub(this.last, next);
+      const next = frame.still(reading);
+      this.rub({ ...this.last, y: frame.now(this.last.y) }, { ...next, y: frame.now(next.y) });
       this.last = next;
     }
     this.stage.redrawOverlay();
@@ -334,7 +289,7 @@ export class EraseGesture extends Base {
 
   private rub(from: Point, to: Point): void {
     const { stage, radius } = this;
-    const { mode } = stage.input.tools.eraser;
+    const { mode } = this.eraser;
     for (const id of stage.strokes.query(growBox(boxOfPoints([from, to]), radius))) {
       const stroke = stage.doc.elements.get(id);
       if (stroke?.type !== "stroke" || (mode === "mark" && stroke.kind !== "marker")) {
@@ -366,39 +321,35 @@ export class EraseGesture extends Base {
     return rests?.map((rest) => restOf(stroke, rest, x, y)) ?? null;
   }
 
-  private paint(ctx: Ctx, px: number): void {
+  override paint(ctx: Ctx, px: number): boolean {
     ctx.strokeStyle = this.stage.colour("blue");
     ctx.lineWidth = 1.5 * px;
     ctx.beginPath();
-    ctx.arc(this.last.x, this.last.y, this.radius, 0, Math.PI * 2);
+    ctx.arc(this.last.x, this.frame.now(this.last.y), this.radius, 0, Math.PI * 2);
     ctx.stroke();
+    return true;
   }
 
-  finish(): void {
-    const { stage } = this;
-    this.end();
-    const ops: PageOp[] = [];
-    if (this.gone.size > 0) {
-      ops.push({ kind: "remove", ids: [...this.gone.keys()] });
-      const rests = [...this.gone.keys()].flatMap((id) => stage.restsOf(id) ?? []);
-      if (rests.length > 0) {
-        ops.push({
-          kind: "add",
-          elements: rests.map(({ stroke, x, y }) =>
-            settle(stage.layout, { ...stroke, id: newElementId(), rev: 1, x }, y),
-          ),
-        });
+  protected override result(): (() => void) | null {
+    const { stage, gone } = this;
+    if (gone.size === 0) {
+      return null;
+    }
+    const ids = [...gone.keys()];
+    const elements = ids
+      .flatMap((id) => stage.restsOf(id) ?? [])
+      .map(({ stroke, x, y }) =>
+        settle(stage.layout, { ...stroke, id: newElementId(), rev: 1, x }, y),
+      );
+    const ops: PageOp[] = [{ kind: "remove", ids }];
+    if (elements.length > 0) {
+      ops.push({ kind: "add", elements });
+    }
+    return () => {
+      if (stage.apply(ops) !== null) {
+        stage.input.onTouch?.(null);
       }
-    }
-    stage.clearRests();
-    if (ops.length > 0 && stage.apply(ops) !== null) {
-      stage.input.onTouch?.(null);
-    }
-  }
-
-  drop(): void {
-    this.end();
-    this.stage.clearRests();
+    };
   }
 }
 
@@ -465,45 +416,53 @@ export function hitAt(stage: Stage, x: number, y: number): string | null {
 }
 
 /** A loop around things, or a tap on one. */
-export class LassoGesture extends Base {
+export class LassoGesture extends Gesture {
+  readonly kind = "lasso";
+  /** The way of the hand, in the frame. */
   private readonly loop: Point[];
 
   constructor(
     stage: Stage,
+    holder: Holder,
+    frame: Frame,
     first: Reading,
     private readonly add: boolean,
   ) {
-    super(stage, "lasso", { paint: (ctx, px) => this.paint(ctx, px) });
-    this.loop = [stage.toPage(first.x, first.y)];
-    if (!add) {
-      stage.select([]);
-    }
-    this.begin();
+    super(stage, holder, frame);
+    this.loop = [frame.still(first)];
   }
 
-  move(readings: readonly Reading[]): void {
-    for (const reading of readings) {
-      this.loop.push(this.stage.toPage(reading.x, reading.y));
+  override open(): void {
+    if (!this.add) {
+      this.stage.select([]);
     }
+  }
+
+  protected override moveTo(readings: readonly Reading[]): void {
+    this.loop.push(...readings.map((r) => this.frame.still(r)));
     this.stage.redrawOverlay();
   }
 
-  private paint(ctx: Ctx, px: number): void {
+  override paint(ctx: Ctx, px: number): boolean {
+    ctx.save();
     ctx.strokeStyle = this.stage.colour("blue");
     ctx.lineWidth = 1.5 * px;
     ctx.setLineDash([6 * px, 4 * px]);
     ctx.beginPath();
     for (const p of this.loop) {
-      ctx.lineTo(p.x, p.y);
+      ctx.lineTo(p.x, this.frame.now(p.y));
     }
     ctx.stroke();
+    ctx.restore();
+    // What more is chosen to stays marked.
+    return !this.add;
   }
 
-  finish(): void {
-    const { stage, loop } = this;
-    this.end();
+  protected override result(): () => void {
+    const { stage, frame } = this;
+    const loop = this.loop.map((p) => ({ x: p.x, y: frame.now(p.y) }));
     const box = boxOfPoints(loop);
-    const travel = Math.hypot(box.x1 - box.x0, box.y1 - box.y0) * stage.view.scale;
+    const travel = Math.hypot(box.x1 - box.x0, box.y1 - box.y0) * frame.view.scale;
     let found: string[] = [];
     if (travel < TAP_TRAVEL) {
       const hit = hitAt(stage, loop[0].x, loop[0].y);
@@ -518,8 +477,7 @@ export class LassoGesture extends Base {
       found.push(...stage.others().flatMap((o) => (inside(o.box) ? [o.element.id] : [])));
     }
     if (!this.add) {
-      stage.select(found);
-      return;
+      return () => stage.select(found);
     }
     const next = new Set(stage.selected);
     for (const id of found) {
@@ -529,135 +487,105 @@ export class LassoGesture extends Base {
         next.add(id);
       }
     }
-    stage.select(next);
-  }
-
-  drop(): void {
-    this.end();
+    return () => stage.select(next);
   }
 }
 
 /** Moving the selection, or scaling it about the opposite corner. */
-export class CarryGesture extends Base {
-  private from: Point;
-  private box: Box;
-  private loose: readonly LooseElement[];
-  private fixed: readonly [number, number];
+export class CarryGesture extends Gesture {
+  readonly kind: "move" | "resize";
+  /** What the hand took, as it was then: any other version of it is not in the hand. */
+  private readonly taken: ReadonlyMap<string, PageElement>;
+  /** What that covers now. */
+  private box: Box = { x0: 0, y0: 0, x1: 0, y1: 0 };
   private last: Reading;
-  private readonly reach: number;
-  private dx = 0;
-  private dy = 0;
-  private by = 1;
-  private lost = false;
 
   constructor(
     stage: Stage,
-    first: Reading,
+    holder: Holder,
+    frame: Frame,
+    private readonly first: Reading,
     private readonly hold: Corner | "move",
   ) {
-    super(stage, hold === "move" ? "move" : "resize", {
-      paint: (ctx, px) => this.paint(ctx, px),
-      changed: (touched) => {
-        if (touched === null || [...stage.selected].some((id) => touched.has(id))) {
-          this.lose();
-        } else {
-          this.takeUpAgain();
-        }
-      },
-    });
+    super(stage, holder, frame);
+    this.kind = hold === "move" ? "move" : "resize";
+    const { elements } = stage.doc;
+    this.taken = new Map(
+      [...stage.selected].flatMap((id) => {
+        const element = elements.get(id);
+        return element ? [[id, element]] : [];
+      }),
+    );
     this.last = first;
-    this.from = stage.toPage(first.x, first.y);
-    this.box = stage.selectionBox() ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
-    this.loose = stage.selectedLoose();
-    const corners = cornersOf(this.box);
-    const fixed = hold === "move" ? corners[0] : corners[(hold + 2) % 4];
-    this.fixed = fixed;
-    this.reach = Math.hypot(this.from.x - fixed[0], this.from.y - fixed[1]);
-    this.begin();
-    stage.lift(stage.selected);
   }
 
-  /** Rows moved the selection on the page: the hand holds it where it held it before. */
-  private takeUpAgain(): void {
-    const { stage } = this;
-    const box = stage.selectionBox();
-    if (!box) {
-      this.lose();
-      return;
-    }
-    const by = box.y0 - this.box.y0;
-    this.box = box;
-    this.loose = stage.selectedLoose();
-    this.from = { x: this.from.x, y: this.from.y + by };
-    this.fixed = [this.fixed[0], this.fixed[1] + by];
-    stage.lift(stage.selected);
-    this.move([this.last]);
-  }
-
-  /** Somebody else's version stands (design §4). */
-  private lose(): void {
-    this.lost = true;
-    const { stage } = this;
-    this.end();
-    stage.drop();
-    stage.select([]);
-    stage.input.onSelectionLost?.();
-  }
-
-  private show(): void {
-    this.stage.carry(this.dx, this.dy, this.by, this.fixed[0], this.fixed[1]);
-  }
-
-  move(readings: readonly Reading[]): void {
-    const last = readings[readings.length - 1];
-    if (!last || this.lost) {
-      return;
-    }
-    this.last = last;
-    const at = this.stage.toPage(last.x, last.y);
-    const width = this.stage.doc.meta.width;
-    if (this.hold === "move") {
-      [this.dx, this.dy] = heldStep(this.box, at.x - this.from.x, at.y - this.from.y, width);
-    } else if (this.reach > 0) {
-      const by = Math.hypot(at.x - this.fixed[0], at.y - this.fixed[1]) / this.reach;
-      this.by = heldScale(this.box, by, this.fixed[0], this.fixed[1], width);
-    }
+  override open(): void {
+    this.box = this.stage.boxAround(this.taken.keys()) ?? this.box;
+    this.stage.lift(new Set(this.taken.keys()));
     this.show();
   }
 
-  private paint(ctx: Ctx, px: number): void {
-    const [ox, oy] = this.fixed;
-    const x = (v: number) => ox + (v - ox) * this.by + this.dx;
-    const y = (v: number) => oy + (v - oy) * this.by + this.dy;
+  override changed(change: PageChange): boolean {
+    for (const [id, element] of this.taken) {
+      if (change.doc.elements.get(id) !== element) {
+        return false;
+      }
+    }
+    // Rows may have moved it: it is lifted from where it is now.
+    this.open();
+    return true;
+  }
+
+  protected override moveTo(readings: readonly Reading[]): void {
+    this.last = readings[readings.length - 1];
+    this.show();
+  }
+
+  /** What the way of the hand so far makes of the selection as it stands now. */
+  private step(): { dx: number; dy: number; by: number; ox: number; oy: number } {
+    const { box, frame } = this;
+    const hold = this.hold;
+    const from = frame.page(this.first);
+    const at = frame.page(this.last);
+    // Paper that became narrower under the hand is as wide as it was for what the hand holds.
+    if (hold === "move") {
+      const [dx, dy] = heldStep(box, at.x - from.x, at.y - from.y, frame.width);
+      return { dx, dy, by: 1, ox: 0, oy: 0 };
+    }
+    const [ox, oy] = cornersOf(box)[(hold + 2) % 4];
+    const reach = Math.hypot(from.x - ox, from.y - oy);
+    const by = reach > 0 ? Math.hypot(at.x - ox, at.y - oy) / reach : 1;
+    return { dx: 0, dy: 0, by: heldScale(box, by, ox, oy, frame.width), ox, oy };
+  }
+
+  private show(): void {
+    const { dx, dy, by, ox, oy } = this.step();
+    this.stage.carry(dx, dy, by, ox, oy);
+  }
+
+  override paint(ctx: Ctx, px: number): boolean {
+    const { dx, dy, by, ox, oy } = this.step();
+    const x = (v: number) => ox + (v - ox) * by + dx;
+    const y = (v: number) => oy + (v - oy) * by + dy;
     const { x0, y0, x1, y1 } = this.box;
     this.stage.paintFrame(ctx, px, { x0: x(x0), y0: y(y0), x1: x(x1), y1: y(y1) });
+    return true;
   }
 
-  finish(): void {
-    if (this.lost) {
-      return;
+  protected override result(): (() => void) | null {
+    const { stage, frame } = this;
+    const { dx, dy, by, ox, oy } = this.step();
+    if (Math.hypot(dx, dy) * frame.view.scale < 1 && Math.abs(by - 1) < 0.005) {
+      return null;
     }
-    const { stage } = this;
-    this.end();
-    stage.drop();
-    if (Math.hypot(this.dx, this.dy) * stage.view.scale < 1 && Math.abs(this.by - 1) < 0.005) {
-      return;
-    }
-    const next =
-      this.hold === "move"
-        ? moved(this.loose, this.dx, this.dy)
-        : scaled(this.loose, this.by, this.fixed[0], this.fixed[1]);
-    const put = stage.put(next, "replace");
-    if (put) {
-      stage.input.onTouch?.(put.elements[0].id);
-    }
-  }
-
-  drop(): void {
-    if (!this.lost) {
-      this.end();
-      this.stage.drop();
-    }
+    const loose = stage.looseOf(this.taken.keys());
+    const next = this.kind === "move" ? moved(loose, dx, dy) : scaled(loose, by, ox, oy);
+    return () => {
+      const put = stage.put(next, "replace", { width: frame.width });
+      if (put) {
+        stage.input.onTouch?.(put.elements[0].id);
+      }
+    };
   }
 }
 
@@ -673,101 +601,95 @@ export function changeRoom(stage: Stage, op: PageOp): number {
 }
 
 /** Pushing everything below a line down, or closing empty rows above it (design §3). */
-export class RoomGesture extends Base {
-  private readonly from: number;
+export class RoomGesture extends Gesture {
+  readonly kind = "room";
+  /** By keys the row is brought into sight; under a pointer the page stays. */
+  override readonly movesView: boolean;
   private before: string | null;
   private placed: readonly Placed[];
   private cut: number;
   private dragged = false;
   private wanted = 1;
   private state: RoomState = { rows: 1, blocked: false, crosses: false };
-  private readonly label: HTMLDivElement;
-  private gone = false;
+  private label: HTMLDivElement | null = null;
 
-  /** From where a pointer pressed, or at a row boundary for the keyboard. */
-  constructor(stage: Stage, start: Reading | { readonly cut: number }) {
-    super(stage, "room", {
-      paint: (ctx, px) => this.paint(ctx, px),
-      changed: () => this.refresh(),
-    });
+  /** From where a pointer pressed, or at a row boundary for the keys. */
+  constructor(
+    stage: Stage,
+    holder: Holder,
+    frame: Frame,
+    private readonly start: Reading | { readonly cut: number },
+  ) {
+    super(stage, holder, frame);
+    this.movesView = "cut" in start;
     this.placed = stage.placed();
     const bands = stage.doc.bands;
-    this.from = "cut" in start ? 0 : start.y;
     this.cut =
       "cut" in start
         ? Math.max(0, Math.min(bands.length, start.cut))
-        : nearestCut(stage.toPage(start.x, start.y).y, bands.length, this.placed);
+        : nearestCut(frame.page(start).y, bands.length, this.placed);
     this.before = bands[this.cut]?.id ?? null;
-    this.label = stage.dom.notes.ownerDocument.createElement("div");
-    this.label.className = "font-semibold text-title";
-    this.label.style.cssText =
+  }
+
+  override open(): void {
+    const { stage } = this;
+    const label = stage.dom.notes.ownerDocument.createElement("div");
+    label.className = "font-semibold text-title";
+    label.style.cssText =
       "position:absolute;height:36px;line-height:36px;padding:0 12px;white-space:nowrap;top:0";
-    this.label.style.background = "var(--kb-ink-blue, var(--foreground))";
-    this.label.style.color = "var(--kb-paper, var(--background))";
-    this.label.style[stage.input.railSide] = "84px";
-    stage.dom.notes.append(this.label);
-    this.begin();
+    label.style.background = "var(--kb-ink-blue, var(--foreground))";
+    label.style.color = "var(--kb-paper, var(--background))";
+    label.style[stage.input.railSide] = "84px";
+    stage.dom.notes.append(label);
+    this.label = label;
     this.liftBelow();
-    this.update();
   }
 
   private liftBelow(): void {
     this.stage.lift(new Set(this.placed.filter((p) => p.row >= this.cut).map((p) => p.id)));
+    this.update();
   }
 
-  /** Others changed the page: the line stays before its band. */
-  private refresh(): void {
-    const { stage } = this;
-    const row = this.before === null ? stage.doc.bands.length : stage.layout.row(this.before);
+  /** The line stays before its band; without that there is no line. */
+  override changed(): boolean {
+    const stage = this.stage;
+    const before = this.before;
+    const row = before === null ? stage.doc.bands.length : stage.layout.row(before);
     if (row === undefined) {
-      this.drop();
-      return;
+      return false;
     }
     this.cut = row;
     this.placed = stage.placed();
     this.liftBelow();
-    this.update();
+    return true;
   }
 
-  move(readings: readonly Reading[]): void {
-    const last = readings[readings.length - 1];
-    if (!last || this.gone) {
+  protected override moveTo(readings: readonly Reading[]): void {
+    if ("cut" in this.start) {
       return;
     }
-    const dy = last.y - this.from;
+    const dy = readings[readings.length - 1].y - this.start.y;
     this.dragged ||= Math.abs(dy) > TAP_TRAVEL;
-    this.wanted = this.dragged ? Math.round(dy / this.stage.view.scale / BAND_HEIGHT) + 0 : 1;
+    this.wanted = this.dragged ? Math.round(dy / this.frame.view.scale / BAND_HEIGHT) + 0 : 1;
     this.update();
   }
 
-  /** The keyboard's way: the boundary by rows, each where it is asked for, clear or not. */
-  step(rows: number): void {
+  /** The keys' way: the boundary by rows, each where it is asked for, clear or not, and how many come or go there. */
+  step(rows: number, more: number): void {
     const { bands } = this.stage.doc;
     const cut = Math.max(0, Math.min(bands.length, this.cut + rows));
-    if (cut === this.cut) {
-      return;
+    if (cut !== this.cut) {
+      this.cut = cut;
+      this.before = bands[cut]?.id ?? null;
+      this.liftBelow();
     }
-    this.cut = cut;
-    this.before = bands[cut]?.id ?? null;
-    this.liftBelow();
+    this.wanted += more;
     this.update();
-    this.tellRow();
-  }
-
-  /** And how many rows come or go there. */
-  count(by: number): void {
-    this.wanted += by;
+    this.stage.showRow((this.cut + Math.max(0, this.state.rows)) * BAND_HEIGHT);
     this.update();
-    this.tellRow();
+    this.stage.dom.spoken.textContent = `Row ${this.cut + 1}. ${roomLabel(this.state)}`;
     // Asked for more than there is: the next key counts from what is shown.
     this.wanted = this.state.rows;
-  }
-
-  tellRow(): void {
-    const { stage } = this;
-    stage.showRow((this.cut + Math.max(0, this.state.rows)) * BAND_HEIGHT);
-    this.update();
-    stage.dom.spoken.textContent = `Row ${this.cut + 1}. ${this.label.textContent}`;
   }
 
   private update(): void {
@@ -779,13 +701,15 @@ export class RoomGesture extends Base {
       crosses: crossing(this.cut, this.placed).length > 0,
     };
     this.stage.carry(0, rows * BAND_HEIGHT);
-    this.label.textContent = roomLabel(this.state);
-    const { view, height } = this.stage;
-    const line = ((this.cut + rows) * BAND_HEIGHT - view.y) * view.scale;
-    this.label.style.transform = `translateY(${Math.max(4, Math.min(height - 42, line - 44))}px)`;
+    if (this.label) {
+      this.label.textContent = roomLabel(this.state);
+      const { view, height } = this.stage;
+      const line = ((this.cut + rows) * BAND_HEIGHT - view.y) * view.scale;
+      this.label.style.transform = `translateY(${Math.max(4, Math.min(height - 42, line - 44))}px)`;
+    }
   }
 
-  private paint(ctx: Ctx, px: number): void {
+  override paint(ctx: Ctx, px: number): boolean {
     const { stage, state, cut } = this;
     const width = stage.doc.meta.width;
     const y0 = cut * BAND_HEIGHT;
@@ -818,82 +742,139 @@ export class RoomGesture extends Base {
         ctx.strokeRect(b.x0, b.y0 + by, b.x1 - b.x0, b.y1 - b.y0);
       }
     }
+    return true;
   }
 
-  private close(): void {
-    this.gone = true;
-    this.label.remove();
-    this.stage.dom.spoken.textContent = "";
-    this.end();
-    this.stage.drop();
-  }
-
-  finish(): void {
-    if (this.gone) {
-      return;
-    }
+  protected override result(): (() => void) | null {
     // `placed` follows every change, so this counts against the page as it is now.
     const { rows, blocked } = this.state;
     const { stage, before, cut } = this;
-    this.close();
-    const nothing = roomLabel({ rows: 0, blocked: true, crosses: false });
+    const nothing = () => stage.say(roomLabel({ rows: 0, blocked: true, crosses: false }));
     if (rows === 0) {
-      if (blocked) {
-        stage.say(nothing);
-      }
-      return;
+      return blocked ? nothing : null;
     }
     if (rows > 0) {
-      changeRoom(stage, { kind: "room", before, count: rows });
-      return;
+      return () => void changeRoom(stage, { kind: "room", before, count: rows });
     }
     const bands = stage.doc.bands.slice(cut + rows, cut).map((b) => b.id);
-    if (changeRoom(stage, { kind: "close", bands }) === 0) {
-      stage.say(nothing);
-    }
+    return () => {
+      if (changeRoom(stage, { kind: "close", bands }) === 0) {
+        nothing();
+      }
+    };
   }
 
-  drop(): void {
-    if (!this.gone) {
-      this.close();
-    }
+  protected override clear(): void {
+    this.label?.remove();
+    this.stage.dom.spoken.textContent = "";
   }
 }
 
 /** A disc on this screen only, as long as it is held (KB/AD-17). */
-export class PointerDisc extends Base {
-  private at: Point;
+export class PointerDisc extends Gesture {
+  readonly kind = "pointer";
+  private at: Reading;
 
-  constructor(stage: Stage, first: Reading) {
-    super(stage, "pointer", { paint: (ctx, px) => this.paint(ctx, px) });
-    this.at = stage.toPage(first.x, first.y);
-    this.begin();
+  constructor(stage: Stage, holder: Holder, frame: Frame, first: Reading) {
+    super(stage, holder, frame);
+    this.at = first;
   }
 
-  move(readings: readonly Reading[]): void {
-    const last = readings[readings.length - 1];
-    if (last) {
-      this.at = this.stage.toPage(last.x, last.y);
-      this.stage.redrawOverlay();
-    }
+  protected override moveTo(readings: readonly Reading[]): void {
+    this.at = readings[readings.length - 1];
+    this.stage.redrawOverlay();
   }
 
-  private paint(ctx: Ctx, px: number): void {
+  override paint(ctx: Ctx, px: number): boolean {
+    const { x, y } = this.frame.page(this.at);
     ctx.fillStyle = this.stage.colour("red");
     ctx.strokeStyle = this.stage.paper;
     ctx.lineWidth = 1.5 * px;
     ctx.beginPath();
-    ctx.arc(this.at.x, this.at.y, 10 * px, 0, Math.PI * 2);
+    ctx.arc(x, y, 10 * px, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+    return true;
+  }
+}
+
+interface Grip {
+  readonly x: number;
+  readonly y: number;
+  /** Distance of two fingers, 0 for one pointer. */
+  readonly spread: number;
+}
+
+function gripOf(points: readonly Point[]): Grip {
+  const [a, b] = points;
+  return b
+    ? {
+        x: (a.x + b.x) / 2,
+        y: (a.y + b.y) / 2,
+        spread: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      }
+    : { x: a.x, y: a.y, spread: 0 };
+}
+
+/** Moving or zooming the page with one or two touches, or with a dragging mouse or pen. */
+export class PageDrag extends Gesture {
+  override readonly movesView = true;
+  private grip: Grip;
+  /** Where the page would be without its limits. */
+  private free: View;
+  private trail: { t: number; x: number; y: number }[] = [];
+
+  constructor(stage: Stage, holder: Holder, frame: Frame, points: readonly Point[]) {
+    super(stage, holder, frame);
+    this.grip = gripOf(points);
+    this.free = frame.view;
   }
 
-  finish(): void {
-    this.end();
+  get kind(): "pan" | "zoom" {
+    return this.grip.spread > 0 ? "zoom" : "pan";
   }
 
-  drop(): void {
-    this.end();
+  /** Other fingers hold the page now: it goes on from where they are. */
+  regrip(points: readonly Point[]): void {
+    this.grip = gripOf(points);
+    this.free = this.stage.view;
+    this.trail = [];
+  }
+
+  override changed(_: PageChange, by: number): boolean {
+    this.free = { ...this.free, y: this.free.y + by };
+    return true;
+  }
+
+  protected override moveTo(points: readonly Point[]): void {
+    const { grip, stage } = this;
+    const at = gripOf(points);
+    const extent = stage.extent();
+    const by = grip.spread > 0 && at.spread > 0 ? at.spread / grip.spread : 1;
+    const scale = clampScale(this.free.scale * by, extent);
+    const zoomed = zoomAbout(this.free, scale, grip.x, grip.y);
+    this.free = {
+      scale,
+      x: zoomed.x - (at.x - grip.x) / scale,
+      y: zoomed.y - (at.y - grip.y) / scale,
+    };
+    this.grip = at;
+    const now = performance.now();
+    this.trail = [...this.trail, { t: now, x: at.x, y: at.y }].filter((p) => now - p.t <= SPEED_MS);
+    stage.setView(rubberView(this.free, extent));
+  }
+
+  /** Let go: the page runs on for a moment, or goes where it may rest. */
+  protected override result(): () => void {
+    const { stage } = this;
+    const now = performance.now();
+    const trail = this.trail.filter((p) => now - p.t <= SPEED_MS);
+    const first = trail[0];
+    const last = trail[trail.length - 1];
+    const ms = first && last ? last.t - first.t : 0;
+    return this.kind === "pan" && ms > 8
+      ? () => stage.coast((last.x - first.x) / ms, (last.y - first.y) / ms)
+      : () => stage.settleView();
   }
 }
 

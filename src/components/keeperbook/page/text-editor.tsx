@@ -79,14 +79,10 @@ export interface TextEditorProps {
   readonly clearTop: number;
   /** Holds, while the box is open, what ends the writing in it. */
   readonly commit: { current: (() => void) | null };
-  /** Holds, while the box is open, what tells its line once more. */
-  readonly tellLine: { current: (() => void) | null };
   /** The words go on in a box with another id. */
   onId(id: string): void;
   onTouch(id: string): void;
   onHeight(id: string, height: number | null): void;
-  /** The line with the caret stands between these heights of the window. */
-  onCaretLine(top: number, bottom: number): void;
   onDone(): void;
 }
 
@@ -139,18 +135,6 @@ export function TextEditor(props: TextEditorProps) {
     setEmpty(flatText(root) === "");
   }, []);
 
-  const tellCaret = useCallback(() => {
-    const root = ref.current;
-    const range = root?.ownerDocument.getSelection();
-    if (!root || !range || range.rangeCount === 0) return;
-    if (live.current.ended || root.ownerDocument.activeElement !== root) return;
-    // A caret on an empty line has no box of its own; the last line of the element is where it is.
-    const own = range.getRangeAt(0).getBoundingClientRect();
-    const all = root.getBoundingClientRect();
-    if (own.height > 0) live.current.props.onCaretLine(own.top, own.bottom);
-    else live.current.props.onCaretLine(all.top, all.bottom);
-  }, []);
-
   /** Sends what the element holds now, and takes in what others have written. */
   const sync = useCallback(() => {
     const root = ref.current;
@@ -197,8 +181,7 @@ export function TextEditor(props: TextEditorProps) {
       state.shown = mine;
     }
     onHeight(state.element.id, root.offsetHeight);
-    tellCaret();
-  }, [draw, tellCaret]);
+  }, [draw]);
 
   const finish = useCallback(() => {
     const state = live.current;
@@ -250,8 +233,7 @@ export function TextEditor(props: TextEditorProps) {
       placeCaret(root, { start: end, end });
     }
     state.props.onHeight(state.element.id, root.offsetHeight);
-    tellCaret();
-  }, [draw, tellCaret]);
+  }, [draw]);
 
   // What happens to the page while the box is open.
   useEffect(
@@ -357,7 +339,6 @@ export function TextEditor(props: TextEditorProps) {
         else return;
         event.preventDefault();
       }),
-      on("keyup", () => tellCaret()),
       on("focus", () => {
         const { caret } = live.current;
         live.current.caret = null;
@@ -372,15 +353,7 @@ export function TextEditor(props: TextEditorProps) {
     return () => {
       for (const stop of stops) stop();
     };
-  }, [sync, finish, restyle, tellCaret]);
-
-  const { tellLine } = props;
-  useLayoutEffect(() => {
-    tellLine.current = tellCaret;
-    return () => {
-      if (tellLine.current === tellCaret) tellLine.current = null;
-    };
-  }, [tellLine, tellCaret]);
+  }, [sync, finish, restyle]);
 
   // Closed from outside, with the last letters still in the element.
   useLayoutEffect(() => {

@@ -1,196 +1,41 @@
-import { act, cleanup, render } from "@testing-library/react";
-import { createRef } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { watchedModel } from "@/lib/keeperbook/session/watched-model";
-import type { SurfaceEvents, SurfaceHandle, ToolState } from "@/lib/keeperbook/tools";
+import type { ToolState } from "@/lib/keeperbook/tools";
 import type {
   ImageElement,
   PageElement,
-  PageModel,
   PagePeer,
   StrokeElement,
   TextElement,
 } from "@/lib/keeperbook/types";
-import type { NativeWetInk } from "@/lib/keeperbook/wet-ink";
-import { type PageClipboard, PageClipboardContext } from "./clipboard";
-import { PageSurface } from "./page-surface";
+import type { PageClipboard } from "./clipboard";
 import { Stage } from "./stage";
 import { MemoryModel } from "./test/memory-model";
-import { WetInkContext } from "./wet-ink-context";
+import {
+  calls,
+  cancel,
+  corner,
+  down,
+  draw,
+  handle,
+  hover,
+  line,
+  mount,
+  move,
+  node,
+  pageY,
+  penLeaves,
+  resize,
+  type Spot,
+  send,
+  strokes,
+  surfaceTests,
+  up,
+  wait,
+} from "./test/surface";
 
-/** jsdom draws nothing: a canvas that takes every call and answers what a real one would. */
-class FakePath {
-  moveTo() {}
-  lineTo() {}
-  arc() {}
-  closePath() {}
-}
-
-const calls = { fill: 0, stroke: 0 };
-
-function fakeContext(canvas: HTMLCanvasElement) {
-  const state: Record<string, unknown> = { canvas };
-  return new Proxy(state, {
-    get: (own, name) =>
-      name in own
-        ? own[name as string]
-        : () => {
-            if (name === "fill" || name === "stroke") {
-              calls[name] += 1;
-            }
-          },
-    set: (own, name, value) => {
-      own[name as string] = value;
-      return true;
-    },
-  });
-}
-
-const TOOLS: ToolState = {
-  tool: "pen",
-  pen: { ink: "blue", width: 2.4 },
-  marker: { ink: "mark", width: 32 },
-  eraser: { mode: "stroke", width: 20 },
-  fingerDraws: false,
-  shapeHold: true,
-  follow: true,
-};
-
-type Kind = "pen" | "mouse" | "touch";
-type Spot = readonly [number, number, number?];
-
-/** What the browser calls when the surface has another size. */
-let resized: () => void = () => {};
-let node: HTMLElement;
-let handle: SurfaceHandle;
-
-function send(name: string, type: Kind, id: number, at: Spot, more: Record<string, unknown> = {}) {
-  const event = new MouseEvent(name, { bubbles: name !== "pointerleave", cancelable: true });
-  const facts = {
-    pointerType: type,
-    pointerId: id,
-    clientX: at[0],
-    clientY: at[1],
-    pressure: at[2] ?? (type === "pen" ? 0.5 : 0),
-    buttons: name === "pointerup" || name === "pointerleave" ? 0 : 1,
-    button: name === "pointermove" ? -1 : 0,
-    ...more,
-  };
-  for (const [key, value] of Object.entries(facts)) {
-    Object.defineProperty(event, key, { value });
-  }
-  const target = (more.on as Element | undefined) ?? node;
-  act(() => {
-    target.dispatchEvent(event);
-  });
-  return event;
-}
-
-const down = (type: Kind, id: number, at: Spot, more = {}) =>
-  send("pointerdown", type, id, at, more);
-const move = (type: Kind, id: number, at: Spot, more = {}) =>
-  send("pointermove", type, id, at, more);
-const up = (type: Kind, id: number, at: Spot, more = {}) => send("pointerup", type, id, at, more);
-const cancel = (type: Kind, id: number, at: Spot) => send("pointercancel", type, id, at);
-const hover = (at: Spot) => move("pen", 1, [at[0], at[1], 0], { buttons: 0 });
-const penLeaves = (at: Spot) => send("pointerleave", "pen", 1, at);
-const wait = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
-
-/** One pointer along a way of places. */
-function draw(type: Kind, id: number, way: readonly Spot[], more = {}) {
-  down(type, id, way[0], more);
-  for (const at of way.slice(1)) {
-    move(type, id, at, more);
-  }
-  up(type, id, way[way.length - 1]);
-}
-
-const line = (x0: number, y0: number, x1: number, y1: number, steps = 12): Spot[] =>
-  Array.from({ length: steps + 1 }, (_, i) => [
-    x0 + ((x1 - x0) * i) / steps,
-    y0 + ((y1 - y0) * i) / steps,
-  ]);
-
-function mount(
-  model: PageModel,
-  tools: Partial<ToolState> = {},
-  more: SurfaceEvents & {
-    writable?: boolean;
-    peers?: PagePeer[];
-    native?: NativeWetInk;
-    clipboard?: PageClipboard;
-    children?: React.ReactNode;
-    front?: React.ReactNode;
-  } = {},
-) {
-  const ref = createRef<SurfaceHandle>();
-  const { native, clipboard, writable = true, ...props } = more;
-  const ui = (now: Partial<ToolState>, extra = {}) => (
-    <PageClipboardContext value={clipboard ?? null}>
-      <WetInkContext.Provider value={native ?? null}>
-        <PageSurface
-          ref={ref}
-          model={model}
-          writable={writable}
-          tools={{ ...TOOLS, ...now }}
-          {...props}
-          {...extra}
-        />
-      </WetInkContext.Provider>
-    </PageClipboardContext>
-  );
-  const view = render(ui(tools));
-  node = view.getByRole("region", { name: "Writing area" });
-  handle = ref.current as SurfaceHandle;
-  wait(400);
-  return { ...view, with: (now: Partial<ToolState>, extra = {}) => view.rerender(ui(now, extra)) };
-}
-
-const strokes = (model: PageModel) =>
-  [...model.doc.elements.values()].filter((e): e is StrokeElement => e.type === "stroke");
-const pageY = (model: PageModel, e: PageElement) =>
-  model.doc.bands.findIndex((b) => b.id === e.band) * 40 + e.y;
-/** Page units at the surface's corner; a page of 1200 in a window of 1200 at scale 1 less the desk. */
-const corner = () => handle.toPage(0, 0);
-
-beforeEach(() => {
-  vi.useFakeTimers({
-    toFake: [
-      "setTimeout",
-      "clearTimeout",
-      "requestAnimationFrame",
-      "cancelAnimationFrame",
-      "performance",
-    ],
-  });
-  vi.stubGlobal("Path2D", FakePath);
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
-    this: HTMLCanvasElement,
-  ) {
-    return fakeContext(this) as unknown as null;
-  });
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      constructor(told: () => void) {
-        resized = told;
-      }
-      observe() {}
-      disconnect() {}
-    },
-  );
-  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1280);
-  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800);
-  calls.fill = 0;
-  calls.stroke = 0;
-});
-
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
+surfaceTests();
 
 describe("writing", () => {
   it("makes one stroke of a pen's way, at its place, with its pressure", () => {
@@ -1020,12 +865,13 @@ describe("while others work on the page", () => {
     move("pen", 1, [200, 340]);
     expect(view.getByText("Words").style.transform).toBe("translate(0px, 40px)");
     roomAbove(model);
-    // It stands 80 lower on the page now, so 40 up from there is where the pen holds it.
-    expect(view.getByText("Words").style.transform).toBe("translate(0px, -40px)");
+    // It stands 80 lower on the page now, and the page went along: nothing moved under the pen.
+    expect(view.getByText("Words").style.transform).toBe("translate(0px, 40px)");
+    expect(corner().y).toBe(80);
     up("pen", 1, [200, 340]);
     expect(view.getByText("Words").style.transform).toBe("");
     const now = model.doc.elements.get(words.id);
-    expect(model.doc.bands.findIndex((b) => b.id === now?.band) * 40 + (now?.y ?? 0)).toBe(320);
+    expect(model.doc.bands.findIndex((b) => b.id === now?.band) * 40 + (now?.y ?? 0)).toBe(400);
   });
 });
 
@@ -1142,7 +988,7 @@ describe("nothing but the nib decides where ink lies", () => {
     const { model, band } = start();
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(1280);
-    act(() => resized());
+    act(resize);
     landed(model, band);
     expect(handle.toPage(800, 0).x).toBeCloseTo(1200);
   });
@@ -1189,6 +1035,55 @@ describe("nothing but the nib decides where ink lies", () => {
     up("pen", 1, [900, 500]);
     expect(strokes(model).map((s) => s.x)).toEqual([660]);
   });
+});
+
+it("keeps a board wide for ink that was under the pen when somebody made a sheet of it", () => {
+  const model = new MemoryModel({ template: "board", width: 2400 });
+  const onSay = vi.fn();
+  mount(model, {}, { onSay });
+  // The board is shown at 1248/2400.
+  const start = handle.toPage(900, 180);
+  const end = handle.toPage(1060, 180);
+  down("pen", 1, [900, 180]);
+  move("pen", 1, [960, 180]);
+  act(() => model.remote({ kind: "meta", meta: { template: "ruled", width: 1200 } }));
+  move("pen", 1, [1010, 180]);
+  up("pen", 1, [1060, 180]);
+  const [stroke] = strokes(model);
+  expect(stroke.x).toBeCloseTo(start.x, 0);
+  expect(stroke.x + stroke.points[stroke.points.length - 2] / 10).toBeCloseTo(end.x, 0);
+  expect(model.doc.meta).toMatchObject({ template: "ruled", width: 2400 });
+  expect(onSay).toHaveBeenCalledWith("Kept the board wide to show all your work.");
+  expect(model.acts).toHaveLength(1);
+});
+
+it("lets a board become a sheet when the ink under the pen has room on it", () => {
+  const model = new MemoryModel({ template: "board", width: 2400 });
+  mount(model);
+  down("pen", 1, [200, 180]);
+  act(() => model.remote({ kind: "meta", meta: { template: "ruled", width: 1200 } }));
+  up("pen", 1, [300, 180]);
+  expect(strokes(model)).toHaveLength(1);
+  expect(model.doc.meta.width).toBe(1200);
+});
+
+it("shows the same middle on a turned device, and the same top in a window that only became lower", () => {
+  mount(new MemoryModel({}, 115));
+  act(() => handle.scrollBy(0, 1100));
+  const middle = handle.toPage(640, 400);
+  const size = (width: number, height: number) => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(width);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(height);
+    act(resize);
+    wait(20);
+  };
+  size(800, 1280);
+  expect(handle.toPage(400, 640).y).toBeCloseTo(middle.y, 0);
+  size(1280, 800);
+  expect(handle.toPage(640, 400).y).toBeCloseTo(middle.y, 0);
+  const top = corner().y;
+  size(1280, 450);
+  expect(corner().y).toBe(top);
 });
 
 describe("below the page's last row", () => {
@@ -1284,6 +1179,24 @@ describe("a selection somebody else changes", () => {
     expect(strokes(model)).toHaveLength(2);
   });
 
+  it("is given up also while one adds to it with a loop", () => {
+    const model = new MemoryModel();
+    const onSelection = vi.fn();
+    const onSelectionLost = vi.fn();
+    const view = mount(model, {}, { onSelection, onSelectionLost });
+    draw("pen", 1, line(140, 100, 240, 100));
+    view.with({ tool: "lasso" });
+    const [mine] = strokes(model);
+    act(() => handle.select([mine.id]));
+    down("pen", 1, [800, 480], { shiftKey: true });
+    act(() => model.remote({ kind: "replace", elements: [{ ...mine, x: 500 }] }));
+    up("pen", 1, [800, 480]);
+    expect(onSelectionLost).toHaveBeenCalledTimes(1);
+    expect(onSelection).toHaveBeenLastCalledWith([]);
+    act(() => handle.deleteSelection());
+    expect(strokes(model)[0]).toMatchObject({ x: 500 });
+  });
+
   it("stays through one's own undo", () => {
     const model = new MemoryModel();
     const onSelectionLost = vi.fn();
@@ -1377,6 +1290,87 @@ describe("copies between pages", () => {
     // Where one looks, not 1,200 units down where it stood.
     expect(pageY(model, now[0])).toBe(80);
     expect(model.acts).toHaveLength(1);
+  });
+
+  it("do not stay in the same page when another account has it now", async () => {
+    const model = new MemoryModel();
+    const onSay = vi.fn();
+    const view = mount(model, { tool: "lasso" }, { clipboard: clipboardOf("me|hq|alpha"), onSay });
+    act(() =>
+      model.remote({ kind: "add", elements: [{ ...picture, band: model.doc.bands[3].id }] }),
+    );
+    act(() => handle.select([picture.id]));
+    await clip("copy");
+    view.with({ tool: "lasso" }, { clipboard: clipboardOf("you|hq|alpha") });
+    await clip("paste");
+    expect(model.doc.elements.size).toBe(1);
+    expect(onSay).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    "closed",
+    "another account's",
+    "read only",
+  ])("store nothing more once the page is %s, though a picture is still on its way", async (what) => {
+    let arrive: (file: Blob) => void = () => {};
+    const from = clipboardOf("me|hq|alpha");
+    from.picture.mockReturnValue(new Promise((done) => (arrive = done)));
+    await copied(from);
+    const there = clipboardOf("me|hq|alpha");
+    const model = new MemoryModel();
+    const view = mount(model, { tool: "lasso" }, { clipboard: there });
+    await clip("paste");
+    if (what === "closed") {
+      view.unmount();
+    } else if (what === "read only") {
+      view.with({ tool: "lasso" }, { writable: false });
+    } else {
+      view.with({ tool: "lasso" }, { clipboard: clipboardOf("you|hq|alpha") });
+      // And back again: that is not the paste one asked for any more.
+      view.with({ tool: "lasso" }, { clipboard: there });
+    }
+    await act(async () => {
+      arrive(new Blob(["12345"]));
+      for (let i = 0; i < 12; i += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(there.addPicture).not.toHaveBeenCalled();
+    expect(model.doc.elements.size).toBe(0);
+  });
+
+  it("make a board of a sheet they do not fit on", async () => {
+    const from = new MemoryModel({ template: "board", width: 2400 });
+    const clipboard = clipboardOf("me|hq|alpha");
+    const view = mount(from, { tool: "lasso" }, { clipboard });
+    draw("mouse", 9, line(100, 100, 100, 100, 1));
+    act(() =>
+      from.remote({
+        kind: "add",
+        elements: [100, 1900].map((x, i) => ({
+          type: "stroke",
+          id: `wide00000${i}`,
+          rev: 1,
+          band: from.doc.bands[4].id,
+          x,
+          y: 5,
+          kind: "pen",
+          ink: "ink",
+          width: 2,
+          points: [0, 0, 500, 0],
+          pressure: null,
+        })),
+      }),
+    );
+    act(() => handle.select(["wide000000", "wide000001"]));
+    await clip("copy");
+    view.unmount();
+    const sheet = new MemoryModel();
+    mount(sheet, { tool: "lasso" }, { clipboard });
+    await clip("paste");
+    const xs = strokes(sheet).map((s) => s.x);
+    expect(Math.max(...xs) - Math.min(...xs)).toBeCloseTo(1800, 0);
+    expect(sheet.doc.meta.width).toBe(2400);
   });
 
   it.each([
@@ -1503,6 +1497,44 @@ describe("making room by keys", () => {
     expect(model.acts).toEqual([]);
   });
 
+  it("ends with the row it stands before, and begins anew with the next key", () => {
+    const { model, heights } = page();
+    press("ArrowDown");
+    expect(node.textContent).toContain("Row 11.");
+    act(() => model.remote({ kind: "close", bands: [model.doc.bands[10].id] }));
+    expect(node.textContent).not.toContain("Row");
+    expect(handle.cancelGesture()).toBe(false);
+    expect(press("Enter")).toBe(true);
+    press("+");
+    press("Enter");
+    // Two rows before row 10, where the second stroke stands below.
+    expect(heights()).toEqual([300, 540]);
+    expect(node.textContent).not.toContain("Row");
+  });
+
+  it("gives the view back when it is given up, and keeps it when it is done", () => {
+    const { model } = page();
+    act(() => handle.scrollBy(0, 30));
+    const far = () => {
+      for (let i = 0; i < 20; i += 1) {
+        press("ArrowDown");
+      }
+      expect(corner().y).toBeGreaterThan(100);
+    };
+    far();
+    press("Escape");
+    expect(corner().y).toBe(30);
+    far();
+    // Also when somebody made room above it meanwhile: what stood there, not the number.
+    act(() => model.remote({ kind: "room", before: model.doc.bands[0].id, count: 2 }));
+    press("Escape");
+    expect(corner().y).toBe(110);
+    far();
+    const stands = corner().y;
+    press("Enter");
+    expect(corner().y).toBe(stands);
+  });
+
   it("shows the row it is at", () => {
     page();
     for (let i = 0; i < 25; i += 1) {
@@ -1531,32 +1563,130 @@ describe("a native layer that is not there after all", () => {
   });
 });
 
-it("keeps the caret in sight by its own view, at the person's own typing only", () => {
-  const front = (
-    // biome-ignore lint/a11y/useSemanticElements: the page's own editor is one of these.
-    <div
-      role="textbox"
-      tabIndex={0}
-      aria-label="Words"
-      contentEditable
-      suppressContentEditableWarning
-    >
-      Words
-    </div>
-  );
-  const view = mount(new MemoryModel(), { tool: "text" }, { front });
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(0, 0, 1280, 800),
-  );
-  Range.prototype.getClientRects = () => [new DOMRect(300, 760, 1, 40)] as unknown as DOMRectList;
-  const box = view.getByLabelText("Words");
-  document.getSelection()?.collapse(box.firstChild, 3);
-  wait(50);
-  expect(corner().y).toBe(0);
-  act(() => void box.dispatchEvent(new Event("input", { bubbles: true })));
-  wait(50);
-  // Its line ends at 800 and belongs 48 above the end of what is seen.
-  expect(corner().y).toBe(48);
+it("draws the wet stroke itself while the native layer still has another tool's style", () => {
+  // It says it draws, and it does: nothing, for the style it has is the eraser's.
+  const native = { drawing: true, setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
+  const view = mount(new MemoryModel(), { tool: "eraser" }, { native });
+  expect(native.setStyle.mock.lastCall?.[0].pen).toBeNull();
+  native.setStyle.mockClear();
+  view.with({ tool: "pen" });
+  // Told at once, not with the next frame.
+  expect(native.setStyle.mock.lastCall?.[0].pen).toMatchObject({ width: 2.4 });
+  native.setStyle.mockClear();
+  view.with({ tool: "pen", pen: { ink: "red", width: 8 } }, { writable: true });
+  expect(native.setStyle).toHaveBeenCalledTimes(1);
+  const drawn = calls.fill;
+  draw("pen", 1, line(100, 100, 200, 100));
+  // With the style it was told the page leaves the wet stroke to it.
+  expect(calls.fill).toBeLessThan(drawn + 5);
+  view.with({ tool: "eraser" });
+  Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+  view.with({ tool: "pen" });
+  Reflect.deleteProperty(document, "visibilityState");
+  const now = calls.fill;
+  down("pen", 1, [100, 200]);
+  move("pen", 1, [200, 200]);
+  // Nobody could tell it: the page draws.
+  expect(calls.fill).toBeGreaterThan(now);
+  up("pen", 1, [200, 200]);
+});
+
+describe("the caret and an on-screen keyboard", () => {
+  /** What of 800 the keyboard covers, and where the caret's line stands on the page. */
+  let covered = 0;
+  const LINE = 560;
+  class Viewport extends EventTarget {
+    offsetTop = 0;
+    width = 1280;
+    get height() {
+      return 800 - covered;
+    }
+  }
+  const viewport = new Viewport();
+  const raise = (height: number) => {
+    covered = height;
+    act(() => void viewport.dispatchEvent(new Event("resize")));
+    wait(50);
+  };
+  const writing = (tools: Partial<ToolState> = { tool: "text" }) => {
+    covered = 0;
+    vi.stubGlobal("visualViewport", viewport);
+    vi.stubGlobal("innerHeight", 800);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 1280, 800),
+    );
+    Range.prototype.getClientRects = () =>
+      [new DOMRect(300, LINE - corner().y, 1, 40)] as unknown as DOMRectList;
+    const front = (
+      // biome-ignore lint/a11y/useSemanticElements: the page's own editor is one of these.
+      <div
+        role="textbox"
+        tabIndex={0}
+        aria-label="Words"
+        contentEditable
+        suppressContentEditableWarning
+      >
+        Words
+      </div>
+    );
+    const model = new MemoryModel({}, 60);
+    const view = mount(model, tools, { front });
+    const box = view.getByLabelText("Words");
+    document.getSelection()?.collapse(box.firstChild, 3);
+    return { model, view, box };
+  };
+  const wheel = (deltaY: number) =>
+    act(() => void node.dispatchEvent(new WheelEvent("wheel", { deltaY, cancelable: true })));
+
+  it("keeps the line 48 above the keys, and gives the old view back when they go", () => {
+    const { box } = writing();
+    raise(350);
+    // The line ends at 600; 450 less 48 is free.
+    expect(corner().y).toBe(600 - 402);
+    act(() => void box.dispatchEvent(new Event("input", { bubbles: true })));
+    wait(50);
+    raise(0);
+    expect(corner().y).toBe(0);
+  });
+
+  it("gives back what stood there, also when somebody made room above it meanwhile", () => {
+    const { model } = writing();
+    wheel(100);
+    raise(400);
+    expect(corner().y).toBeGreaterThan(200);
+    act(() => model.remote({ kind: "room", before: model.doc.bands[1].id, count: 3 }));
+    raise(0);
+    expect(corner().y).toBe(220);
+  });
+
+  it("leaves the view to somebody who moved the page, or worked on it, meanwhile", () => {
+    writing();
+    raise(350);
+    wheel(75);
+    const stands = corner().y;
+    raise(0);
+    expect(corner().y).toBe(stands);
+    act(() => void node.dispatchEvent(new WheelEvent("wheel", { deltaY: -999, cancelable: true })));
+    raise(350);
+    down("touch", 5, [700, 300]);
+    move("touch", 5, [700, 280]);
+    wait(200);
+    up("touch", 5, [700, 280]);
+    wait(400);
+    const moved = corner().y;
+    raise(0);
+    expect(corner().y).toBe(moved);
+  });
+
+  it("moves nothing for a bar that slides in, nor when others type while one looks elsewhere", () => {
+    writing();
+    raise(60);
+    expect(corner().y).toBe(0);
+    wheel(300);
+    act(() => void document.dispatchEvent(new Event("selectionchange")));
+    wait(50);
+    expect(corner().y).toBe(300);
+  });
 });
 
 it("never lets the browser scroll the box under the ink", () => {

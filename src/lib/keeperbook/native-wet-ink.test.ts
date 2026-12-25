@@ -127,6 +127,18 @@ describe("nativeWetInk", () => {
     expect(page?.drawing).toBe(true);
   });
 
+  it("is not drawing while its style has no pen, however well it was taken", async () => {
+    const page = await nativeWetInk();
+    page?.setStyle({ ...STYLE, pen: null });
+    await settle();
+    expect(page?.drawing).toBe(false);
+    page?.setStyle(STYLE);
+    // Asked for and not yet there.
+    expect(page?.drawing).toBe(false);
+    await settle();
+    expect(page?.drawing).toBe(true);
+  });
+
   it("is not drawing for a page another one took the layer from, nor after a style it refused", async () => {
     const first = await nativeWetInk();
     first?.setStyle(STYLE);

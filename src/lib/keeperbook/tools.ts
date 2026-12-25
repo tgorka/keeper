@@ -98,6 +98,8 @@ export interface SurfaceEvents {
 export interface SurfaceHandle {
   fitWidth(): void;
   zoomTo(scale: number): void;
+  /** Moves the page by pixels of the screen, as a wheel does; nothing while something is held on it. */
+  scrollBy(dx: number, dy: number): void;
   scrollToElement(id: string): void;
   select(ids: readonly string[]): void;
   /** Copies the selection 20 right and 40 down, with new ids, and selects the copies. */

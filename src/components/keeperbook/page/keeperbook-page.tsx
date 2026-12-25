@@ -89,7 +89,6 @@ import { type EditedBox, TextEditor } from "./text-editor";
 import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useFold } from "./use-fold";
 import { useHoles } from "./use-holes";
-import { useKeyboardRoom } from "./use-keyboard-room";
 import { usePageDoc, useSessionState } from "./use-session";
 import { linksIn } from "./words";
 import { ZoomStrip, zoomBy } from "./zoom-strip";
@@ -484,26 +483,17 @@ function OpenPage(props: KeeperbookPageProps) {
     setBoard(null);
   }, [tools]);
 
-  /** Tells where the line with the caret stands, while a box is open. */
-  const tellLine = useRef<(() => void) | null>(null);
-  const keyboard = useKeyboardRoom({
-    root,
-    clearTop: board === null ? 64 : 12,
-    view,
-    doc,
-    onResized: () => tellLine.current?.(),
-  });
   const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
       if (gesture !== null) closeMenu();
-      if (gesture === "pan" || gesture === "zoom") keyboard.onMoved();
-      else if (lastGesture.current !== "pan" && lastGesture.current !== "zoom") {
+      const moves = [gesture, lastGesture.current].some((one) => one === "pan" || one === "zoom");
+      if (!moves) {
         setBoard((present) => (present === "open" ? "folded" : present));
       }
       lastGesture.current = gesture;
     },
-    [closeMenu, keyboard.onMoved],
+    [closeMenu],
   );
 
   const changeRows = useCallback(
@@ -795,9 +785,6 @@ function OpenPage(props: KeeperbookPageProps) {
           event.stopPropagation();
           if (file !== undefined) void addPicture(file, { x: event.clientX, y: event.clientY });
         }}
-        onWheelCapture={(event) => {
-          if (event.isTrusted) keyboard.onMoved();
-        }}
       >
         {!boardOn && (
           <PageHeader
@@ -894,8 +881,6 @@ function OpenPage(props: KeeperbookPageProps) {
                         setEdited((now) => now && { ...now, element: { ...now.element, id } })
                       }
                       onHeight={onHeight}
-                      tellLine={tellLine}
-                      onCaretLine={keyboard.onCaretLine}
                       onDone={() => {
                         const focused = document.activeElement;
                         const own = focused?.closest('[data-text-bar], [role="textbox"]') ?? null;

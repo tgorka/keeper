@@ -115,7 +115,8 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
 
   return {
     get drawing() {
-      return mine() && layer.on && taken;
+      // A look without a pen is taken too, and draws nothing.
+      return mine() && layer.on && taken && style?.pen != null;
     },
     setStyle: (next) => {
       // A page that was hidden let the layer go and takes it again, unless another page has it.
