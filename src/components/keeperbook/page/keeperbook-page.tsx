@@ -159,7 +159,19 @@ interface Pending {
   readonly box: PageBox;
 }
 
+const sessionKeys = new WeakMap<PageSession, string>();
+
+/** Another session is another page: nothing of the one before may stay open over it. */
 export function KeeperbookPage(props: KeeperbookPageProps) {
+  let key = sessionKeys.get(props.session);
+  if (key === undefined) {
+    key = newElementId();
+    sessionKeys.set(props.session, key);
+  }
+  return <OpenPage key={key} {...props} />;
+}
+
+function OpenPage(props: KeeperbookPageProps) {
   const { session, notebookName, account = "device", onClose, onNewPage, className, ref } = props;
   const { model } = session;
   const doc = usePageDoc(model);
@@ -279,6 +291,10 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
     [model, tools, writable],
   );
 
+  useEffect(() => {
+    if (!writable) commitText.current?.();
+  }, [writable]);
+
   // --- pictures --------------------------------------------------------------------------------------------------
 
   const [pending, setPending] = useState<readonly Pending[]>([]);
@@ -364,6 +380,8 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
       if (!here && target !== document.body && target !== document) return;
       const [file] = event.clipboardData?.files ?? [];
       if (file === undefined) return;
+      // Office programs send a picture of the words with the words: somebody who types wants the words.
+      if (isTyping(target) && event.clipboardData?.getData("text/plain")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       void addPicture(file, null);
@@ -800,6 +818,9 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
                       clearTop={boardOn ? 12 : 64}
                       commit={commitText}
                       onTouch={touch}
+                      onId={(id) =>
+                        setEdited((now) => now && { ...now, element: { ...now.element, id } })
+                      }
                       onHeight={onHeight}
                       onCaretLine={(bottom, id) => {
                         const seen = window.visualViewport;

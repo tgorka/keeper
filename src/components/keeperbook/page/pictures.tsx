@@ -3,7 +3,6 @@ import { logFailure } from "@/lib/failure";
 import { safeImageSrc } from "@/lib/keeperbook/sanitize";
 import { ELEMENT_ATTRIBUTE } from "@/lib/keeperbook/tools";
 import type { ImageElement, PageSession } from "@/lib/keeperbook/types";
-import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import type { PageBox } from "./page-geometry";
 
@@ -153,7 +152,10 @@ export const Picture = memo(function Picture({
   );
 });
 
-/** Said in the picture's own place, above the ink so that it can be pressed. */
+/** Smaller than this, only the button fits; its words are then for assistive technology and the tooltip. */
+const ROOM_FOR_WORDS = { width: 180, height: 110 };
+
+/** Said in the picture's own place, above the ink so that it can be pressed, and without a ground that hides ink. */
 export function TroubleBox({
   box,
   scale,
@@ -165,25 +167,27 @@ export function TroubleBox({
   readonly alt: string;
   readonly trouble: PictureTrouble;
 }) {
+  const width = box.w * scale;
+  const height = box.h * scale;
+  const tight = width < ROOM_FOR_WORDS.width || height < ROOM_FOR_WORDS.height;
   return (
     <div
-      className={cn(
-        "pointer-events-none absolute flex min-h-28 min-w-52 flex-col items-center justify-center gap-1 p-2 text-center text-(--kb-ink-ink) text-sm",
-        // Too small a picture for its words: they get a ground of their own.
-        (box.w * scale < 208 || box.h * scale < 112) && "bg-(--kb-paper)",
-      )}
+      className="pointer-events-none absolute flex flex-col items-center justify-center gap-1 text-center text-(--kb-ink-ink) text-sm"
+      title={tight ? trouble.words : undefined}
       // The words stay as large as the rest of the interface at any zoom.
       style={{
         left: box.x,
         top: box.y,
-        width: box.w * scale,
-        height: box.h * scale,
+        width,
+        height,
         transform: `scale(${1 / scale})`,
         transformOrigin: "0 0",
       }}
     >
-      {alt !== "" && <p className="font-medium">{alt}</p>}
-      <p>{trouble.words}</p>
+      <div className={tight ? "sr-only" : "px-2"}>
+        {alt !== "" && <p className="font-medium">{alt}</p>}
+        <p>{trouble.words}</p>
+      </div>
       <ChromeButton
         label="Try again"
         className="pointer-events-auto border border-border bg-card"

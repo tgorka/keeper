@@ -189,4 +189,48 @@ describe("words", () => {
     expect(session.model.doc.elements.size).toBe(0);
     expect(session.model.doc.bands).toHaveLength(40);
   });
+
+  it("lets a box go that somebody deletes, and does not bring it back by closing it", () => {
+    const { session } = open([textOn(5, "ab")]);
+    key("t");
+    fireEvent.click(screen.getByText("ab"));
+    act(() => session.elsewhere((other) => other.apply({ kind: "remove", ids: ["t000000001"] })));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(session.model.doc.elements.size).toBe(0);
+  });
+
+  it("keeps a word that was being composed when its box was deleted, once", () => {
+    const { session } = open([textOn(5, "ab")]);
+    key("t");
+    fireEvent.click(screen.getByText("ab"));
+    const box = screen.getByRole("textbox", { name: "Text box" });
+    fireEvent.compositionStart(box);
+    act(() => session.elsewhere((other) => other.apply({ kind: "remove", ids: ["t000000001"] })));
+    type(box, "k");
+    fireEvent.compositionEnd(box);
+    expect(texts(session)).toEqual(["abk"]);
+    expect(screen.getAllByText("abk")).toHaveLength(1);
+  });
+
+  it("takes the words when a program sends words and a picture of them", () => {
+    const { session } = open();
+    const box = place();
+    const picture = new File(["x"], "cells.png", { type: "image/png" });
+    fireEvent.paste(box, {
+      clipboardData: {
+        files: [picture],
+        getData: (kind: string) => (kind === "text/plain" ? "4 rows" : ""),
+      },
+    });
+    expect(texts(session)).toEqual(["4 rows"]);
+    expect(session.added).toEqual([]);
+  });
+
+  it("ends the writing when the page may no longer be written", () => {
+    const { session } = open();
+    type(place(), "kept");
+    act(() => session.tell({ writable: false, save: "read_only", notice: "role_lost" }));
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(texts(session)).toEqual(["kept"]);
+  });
 });

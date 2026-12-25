@@ -1,11 +1,9 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { PageDoc, PageModel, PageSession, PageSessionState } from "@/lib/keeperbook/types";
 
 export function usePageDoc(model: PageModel): PageDoc {
-  return useSyncExternalStore(
-    (listener) => model.subscribe(listener),
-    () => model.doc,
-  );
+  const subscribe = useCallback((listener: () => void) => model.subscribe(listener), [model]);
+  return useSyncExternalStore(subscribe, () => model.doc);
 }
 
 export function useSessionState(session: PageSession): PageSessionState {

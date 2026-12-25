@@ -77,7 +77,7 @@ export function PageHeader(props: PageHeaderProps) {
       className={cn(
         "absolute inset-x-0 top-0 z-10 flex h-[calc(52px+var(--safe-top))] items-center border-border border-b bg-card pt-(--safe-top) pr-[calc(12px+var(--safe-right))] pl-[calc(12px+var(--safe-left))] text-sm",
         "[&>*]:transition-opacity [&>*]:duration-[120ms] [&>*]:ease-out motion-reduce:[&>*]:transition-none",
-        hidden && "pointer-events-none border-transparent bg-(--kb-paper) [&>*]:opacity-0",
+        hidden && "pointer-events-none border-transparent bg-(--kb-paper) [&>*]:opacity-0!",
       )}
     >
       <ChromeButton label="Shelf" className="shrink-0" onClick={props.onShelf}>

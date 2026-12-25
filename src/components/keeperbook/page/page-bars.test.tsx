@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { KeeperbookPage } from "./index";
 import { fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
 import { ADA, atWidth, freshDevice, key, open, press } from "./test/open-page";
@@ -91,6 +92,20 @@ describe("the page's bars", () => {
     expect(rail).toHaveClass("opacity-0");
     act(() => vi.advanceTimersByTime(60));
     expect(rail).not.toHaveClass("opacity-0");
+  });
+
+  it("keeps nothing of one page over another", () => {
+    const { rerender } = open([textOn(5, "ab")]);
+    key("t");
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    expect(screen.getByRole("textbox")).toBeVisible();
+    const next = fakeSession([], { title: "Lake survey" });
+    rerender(
+      <KeeperbookPage session={next} notebookName={null} onClose={vi.fn()} onNewPage={vi.fn()} />,
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByRole("button", { name: "Rename page, Lake survey" })).toBeVisible();
+    expect(surface.props?.model).toBe(next.model);
   });
 
   it("stays when the person wants it to stay", () => {

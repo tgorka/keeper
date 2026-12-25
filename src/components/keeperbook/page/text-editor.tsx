@@ -78,6 +78,8 @@ export interface TextEditorProps {
   readonly clearTop: number;
   /** Holds, while the box is open, what ends the writing in it. */
   readonly commit: { current: (() => void) | null };
+  /** The words go on in a box with another id. */
+  onId(id: string): void;
   onTouch(id: string): void;
   onHeight(id: string, height: number | null): void;
   /** The line with the caret stands at this height of the window. */
@@ -156,6 +158,9 @@ export function TextEditor(props: TextEditorProps) {
         onTouch(now.id);
       }
       if (!sameWords(merged, mine) && !state.composing) draw(merged);
+    } else if (state.onPage && sameWords(mine, state.shown)) {
+      // Somebody took the box away and nothing was written since: it stays away.
+      return;
     } else if (mine.inner !== "") {
       // The first letter makes the box. One that somebody took away meanwhile comes back under a new id.
       const id = state.onPage ? newElementId() : state.element.id;
@@ -164,6 +169,7 @@ export function TextEditor(props: TextEditorProps) {
       steps.typed(id, () =>
         page.apply([{ kind: "add", elements: [made] }, ...growthFor(page.doc, bottom)]),
       );
+      if (id !== state.element.id) state.props.onId(id);
       state.element = made;
       state.onPage = true;
       state.shown = mine;
@@ -237,7 +243,8 @@ export function TextEditor(props: TextEditorProps) {
         const state = live.current;
         if (state.ended || change.origin === "local" || !state.onPage) return;
         const now = change.doc.elements.get(state.element.id);
-        if (now === undefined && change.origin === "undo") {
+        // Taken back, or taken away by somebody. A word that is being composed is still written, in a new box.
+        if (now === undefined && !state.composing) {
           state.ended = true;
           state.props.onDone();
         }
@@ -308,10 +315,10 @@ export function TextEditor(props: TextEditorProps) {
       }),
       on("paste", (event) => {
         // A picture is the page's; its listener takes it from here.
-        if ((event.clipboardData?.files.length ?? 0) > 0) return;
+        const text = event.clipboardData?.getData("text/plain") ?? "";
+        if (text === "" && (event.clipboardData?.files.length ?? 0) > 0) return;
         event.preventDefault();
         event.stopPropagation();
-        const text = event.clipboardData?.getData("text/plain") ?? "";
         if (text !== "") plain(text);
       }),
       on("keydown", (event) => {
