@@ -7,6 +7,7 @@
  * recording or a watch event calls nothing here, so none of them loses what is ahead.
  */
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import type { KeptOpenLeaf } from "@/lib/stores/leaf-drafts";
 import type { LinkPosition } from "../connections";
 import type { KeptTops } from "../river-stone-face";
 import type { SearchQuestion } from "../search-question";
@@ -41,8 +42,15 @@ export interface KeptRow {
   path?: readonly GraphRiverNodeVm[];
 }
 
+/** A file open on the stone, and the question of the answer it stands over. */
+export interface KeptFile extends KeptOpenLeaf {
+  over: SearchQuestion | null;
+}
+
 export interface Visit {
   stand: Stand;
+  /** The file that was open there: opening one is a step, and closing it the step back. */
+  file?: KeptFile | null;
   /**
    * The map under it: the frame asked, with its page, priority and hidden drives. Its `focus` is the
    * frame's own once one is read (the first request says `null` for the root), so the root is one
@@ -82,7 +90,7 @@ export const MOST_VISITS = 100;
 export const NO_VISITS: Visits = { back: [], forward: [] };
 
 /** What a question asks, without what it is called: two that ask the same have one answer. */
-function asks(question: SearchQuestion): string {
+export function asks(question: SearchQuestion): string {
   const set = (values: readonly string[]) => [...values].sort();
   return JSON.stringify([
     question.text,
@@ -104,13 +112,19 @@ export function sameStone(a: Visit, b: Visit): boolean {
   return b.stand.at === "map" && a.request.focus === b.request.focus;
 }
 
+/** Whether the same file is open at both, or none at either. */
+export const sameFile = (a: Visit, b: Visit): boolean =>
+  (a.file?.node.id ?? null) === (b.file?.node.id ?? null);
+
 /**
  * Whether going from one to the other goes nowhere: the same stone with the same row. Another row is
- * somewhere else, since a flag or a link may lead to a second file of the folder one stands on.
+ * somewhere else, since a flag or a link may lead to a second file of the folder one stands on. So is a
+ * file that is open.
  */
 export function sameVisit(a: Visit, b: Visit): boolean {
   return (
     sameStone(a, b) &&
+    sameFile(a, b) &&
     !!a.row?.connections === !!b.row?.connections &&
     (a.row?.id ?? null) === (b.row?.id ?? null)
   );

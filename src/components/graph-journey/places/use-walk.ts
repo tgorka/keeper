@@ -16,7 +16,15 @@ import type { Finder } from "../use-finder";
 import type { River } from "../use-river";
 import type { KeptPlace } from "./place-stone";
 import { type UseVisits, useVisits } from "./use-visits";
-import { type KeptRow, leave as leaveFrom, type Stand, type Visit, type Visits } from "./visits";
+import {
+  type KeptFile,
+  type KeptRow,
+  leave as leaveFrom,
+  type Stand,
+  sameStone,
+  type Visit,
+  type Visits,
+} from "./visits";
 
 export interface WalkView {
   frame: AtlasFrame | null;
@@ -41,6 +49,12 @@ export interface WalkView {
   } | null;
   /** The answer the map asked for that has not come: where the person is on their way to. */
   asking(): WalkView["answer"];
+  /** The file open on the stone: the one before the person, or with `under` the one an answer hides. */
+  file(under: boolean): KeptFile | null;
+  /** Opens the file a visit had, and closes the one it had not. */
+  openFile(file: KeptFile | null): void;
+  /** Goes once the open file may be left. */
+  away(go: () => void): void;
   /** Something is asked and has not answered, or stands. */
   searching: boolean;
   ask(question: SearchQuestion): void;
@@ -76,6 +90,7 @@ export interface Walk {
   forward: string | null;
   /** What Back leads to: a stone of the map, a feature or an answer. */
   backTo: Stand["at"] | null;
+  backToConnections: boolean;
   /** The row or the stone the person came back to, until they choose something else. */
   returnedTo: string | null;
   /** The person goes on from here, through a row or a stone when they left by one. */
@@ -94,6 +109,8 @@ export interface Walk {
   setOnlyFresh(only: boolean): void;
   goBack(): void;
   goForward(): void;
+  /** Off the open file to the list it was opened from, and whether that was a step back. */
+  offFile(): boolean;
   /** Something was deleted: no step leads there any more. */
   forget(gone: (visit: Visit) => boolean): void;
   /** They chose something else: nothing is marked as come back to. */
@@ -157,17 +174,21 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
           ? { at: "place", ...standing, kept: view.placeKept.current }
           : { at: "map" };
     const current = frame.path[frame.path.length - 1];
+    const file = view.file(under);
     return {
       stand,
+      file,
       request: { ...river.shown, focus: frame.focus, selected: null },
       title:
-        answer !== null
-          ? answer.title
-          : standing !== null
-            ? view.placeTitle(standing.id)
-            : view.row?.connections && view.row.node
-              ? `Connections of ${view.row.node.title}`
-              : (current?.title ?? "the map"),
+        file !== null
+          ? file.node.title
+          : answer !== null
+            ? answer.title
+            : standing !== null
+              ? view.placeTitle(standing.id)
+              : view.row?.connections && view.row.node
+                ? `Connections of ${view.row.node.title}`
+                : (current?.title ?? "the map"),
       filter:
         view.filterOpen || finder.searching
           ? {
@@ -211,6 +232,13 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     if (stand.at === "answer") view.ask(stand.question);
     else if (view.searching) view.endSearch();
     view.setRow(stand.at === "map" ? visit.row : null);
+    const file = visit.file ?? null;
+    view.openFile(file);
+    if (file !== null) {
+      // It takes the focus itself, and nothing behind it is marked.
+      setReturnedTo(null);
+      return;
+    }
     const back = visit.through ?? visit.row?.id ?? null;
     setReturnedTo(back);
     if (stand.at === "map" && visit.row?.connections) return;
@@ -302,14 +330,22 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       setReturnedTo(null);
       if (from !== null) now.current.visits.leave(from);
     };
-    const step = (way: "goBack" | "goForward") => () => {
+    const take = (way: "goBack" | "goForward") => () => {
       const from = capture();
       if (from === null) return;
       turn.current += 1;
       const to = now.current.visits[way](from);
       if (to !== null) void go(to);
     };
-    const back = step("goBack");
+    const step = (way: "goBack" | "goForward") => () => {
+      const { view, visits } = now.current;
+      const next = way === "goBack" ? visits.back : visits.forward;
+      const open = view.file(true)?.node.id;
+      // Off an answer to the file it hides, that file is not left.
+      if (open === undefined || next?.file?.node.id === open) take(way)();
+      else if (next !== null) view.away(take(way));
+    };
+    const back = take("goBack");
     return {
       leave,
       leaveUnder: () => {
@@ -355,8 +391,18 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       },
       setOnlyFresh: (onlyFresh: boolean) =>
         setStanding((held) => (held === null ? held : { ...held, onlyFresh })),
-      goBack: back,
+      goBack: step("goBack"),
       goForward: step("goForward"),
+      offFile: () => {
+        const here = capture();
+        const { back: last } = now.current.visits;
+        // Reached another way, as by a link: there is no list behind it to go back to.
+        if (here === null || last === null || last.file != null || !sameStone(last, here)) {
+          return false;
+        }
+        back();
+        return true;
+      },
       forget: (gone: (visit: Visit) => boolean) => {
         const here = capture();
         if (here !== null) now.current.visits.drop(gone, here);
@@ -381,6 +427,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     back: visits.back?.title ?? null,
     forward: visits.forward?.title ?? null,
     backTo: visits.back?.stand.at ?? null,
+    backToConnections: !!visits.back?.row?.connections,
     returnedTo,
     ...actions,
   };

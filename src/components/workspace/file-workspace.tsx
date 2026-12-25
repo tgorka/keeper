@@ -77,6 +77,11 @@ export interface FileWorkspaceProps {
    * without remounting (story 6.7: when the right to the file ends, the file closes and the room stays).
    */
   mainClosed?: boolean;
+  /**
+   * The docked panel is out of sight and out of reach, with its bar, its key and its splitter, and keeps
+   * what it holds: the file stands where another conversation is beside it (D-115).
+   */
+  asideAway?: boolean;
   /** Optional status banner rendered above the aside when `mainClosed` is true. */
   mainClosedNotice?: ReactNode;
   /** Additional classes for the outer workspace container. */
@@ -104,6 +109,7 @@ export function FileWorkspace({
   revealAsideSeq = 0,
   mainClosed = false,
   mainClosedNotice,
+  asideAway = false,
   className,
 }: FileWorkspaceProps) {
   const rootRef = useRef<HTMLElement | null>(null);
@@ -126,7 +132,7 @@ export function FileWorkspace({
   containerWidthRef.current = containerWidth;
   const lastRevealRef = useRef(revealAsideSeq);
 
-  const hasAside = aside != null;
+  const hasAside = aside != null && !asideAway;
   const isNarrow = measureIsNarrow(containerWidth);
   const maxWidth = maxAsideWidthFor(containerWidth);
   const effectiveWidth = clampAsideWidth(asideWidth, containerWidth);
@@ -357,7 +363,8 @@ export function FileWorkspace({
           />
         )}
 
-        {hasAside && (
+        {/* Away, it stays the same element: a room's draft is in it. */}
+        {aside != null && (
           <div
             className={cn(
               "journey-file-workspace-aside",
@@ -367,6 +374,7 @@ export function FileWorkspace({
             style={isNarrow || mainClosed ? undefined : { width: `${effectiveWidth}px` }}
             data-slot="file-workspace-aside"
             aria-hidden={!showAside || undefined}
+            inert={asideAway}
           >
             {!isNarrow && !mainClosed && (
               <div className="journey-file-workspace-aside-bar">
@@ -413,7 +421,7 @@ export function FileWorkspace({
         )}
       </div>
 
-      {!hasAside && asideQuiet != null && (
+      {!hasAside && !asideAway && asideQuiet != null && (
         <div className="journey-file-workspace-quiet" data-slot="file-workspace-quiet" role="note">
           {asideQuiet}
         </div>
