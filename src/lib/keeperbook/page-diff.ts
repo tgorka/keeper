@@ -18,34 +18,43 @@ function isBox(token: LineToken | null): token is Found | Husk {
   return token?.t === "husk" || (token?.t === "element" && token.element.type === "text");
 }
 
-/** A name for each line, no name twice: a closing line belongs to its band, a box is known by the id of its line. */
-function names(lines: readonly Line[]): string[] {
+type Pair = readonly [old: number, next: number];
+
+/** How strongly a line is held on to: a box holds letters of others, a closing line says nothing of its own. */
+type Rank = "box" | "named" | "closing";
+
+/** A name for each line, no name twice: a box goes by the id of its line, everything else by what it says. */
+function names(lines: readonly Line[]): { readonly rank: Rank; readonly name: string }[] {
   const times = new Map<string, number>();
-  let band = "";
   return lines.map((line) => {
     const token = soleToken(line);
+    let rank: Rank = "named";
     let name = line.text;
     if (isBox(token)) {
+      rank = "box";
       name = `box ${token.lineId}`;
+    } else if (token?.t === "close" || line.text.trim() === "") {
+      rank = "closing";
     } else if (token !== null) {
-      if (token.t === "open") band = token.value;
-      name = token.t === "close" ? `end of ${band}` : line.text.slice(token.from, token.to).trim();
+      name = line.text.slice(token.from, token.to);
     }
     const time = times.get(name) ?? 0;
     times.set(name, time + 1);
-    return `${time} ${name}`;
+    return { rank, name: `${time} ${name}` };
   });
 }
 
-/** The longest run of lines that stand in both versions in the same order, as pairs of indices. */
-function anchors(old: readonly string[], next: readonly string[]): [number, number][] {
-  const places = new Map(next.map((name, i) => [name, i]));
+/** The longest run of lines that stand in both parts in the same order. */
+function longestRun(
+  old: readonly (readonly [name: string, line: number])[],
+  next: ReadonlyMap<string, number>,
+): Pair[] {
   /** For each length the pair with which the best run of that length ends, and what comes before it. */
-  const ends: { readonly pair: [number, number]; readonly before: number }[] = [];
+  const ends: { readonly pair: Pair; readonly before: number }[] = [];
   const best: number[] = [];
-  old.forEach((name, i) => {
-    const place = places.get(name);
-    if (place === undefined) return;
+  for (const [name, i] of old) {
+    const place = next.get(name);
+    if (place === undefined) continue;
     let low = 0;
     let high = best.length;
     while (low < high) {
@@ -55,10 +64,48 @@ function anchors(old: readonly string[], next: readonly string[]): [number, numb
     }
     ends.push({ pair: [i, place], before: low === 0 ? -1 : best[low - 1] });
     best[low] = ends.length - 1;
-  });
-  const out: [number, number][] = [];
+  }
+  const out: Pair[] = [];
   for (let at = best[best.length - 1] ?? -1; at >= 0; at = ends[at].before) out.push(ends[at].pair);
   return out.reverse();
+}
+
+/**
+ * Which line became which. Boxes are found first: their lines never change places, while a band that was closed and
+ * brought back may stand on the other side of one. Then everything with a name in between, and at last closing lines,
+ * from the top down.
+ */
+function pairs(old: readonly Line[], next: readonly Line[]): Pair[] {
+  const oldNames = names(old);
+  const nextNames = names(next);
+  let known: Pair[] = [];
+  for (const rank of ["box", "named", "closing"] as const) {
+    const out: Pair[] = [];
+    let i = 0;
+    let k = 0;
+    for (const end of [...known, [old.length, next.length] as const]) {
+      const mine: [string, number][] = [];
+      const theirs = new Map<string, number>();
+      let closings = 0;
+      for (; i < end[0]; i += 1) {
+        if (oldNames[i].rank !== rank) continue;
+        mine.push([rank === "closing" ? `${closings}` : oldNames[i].name, i]);
+        closings += 1;
+      }
+      closings = 0;
+      for (; k < end[1]; k += 1) {
+        if (nextNames[k].rank !== rank) continue;
+        theirs.set(rank === "closing" ? `${closings}` : nextNames[k].name, k);
+        closings += 1;
+      }
+      out.push(...longestRun(mine, theirs));
+      if (end[0] < old.length || end[1] < next.length) out.push(end);
+      i = end[0] + 1;
+      k = end[1] + 1;
+    }
+    known = out;
+  }
+  return known;
 }
 
 /** Splices from `before` to `after`: sorted, not overlapping, in offsets of `before`. */
@@ -70,9 +117,7 @@ export function pageSplices(before: string, after: string): TextSplice[] {
   let oldLine = 0;
   let nextLine = 0;
   let at = 0;
-  const pairs = anchors(names(old), names(next));
-  pairs.push([old.length, next.length]);
-  for (const [i, k] of pairs) {
+  for (const [i, k] of [...pairs(old, next), [old.length, next.length] as const]) {
     const from = at;
     for (; oldLine < i; oldLine += 1) at += old[oldLine].text.length;
     let insert = "";
