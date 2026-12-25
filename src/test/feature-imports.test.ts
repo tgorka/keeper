@@ -86,6 +86,8 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
   "viewers/version-body": "one version of a file, whole and read only, in the viewer the file has",
   "viewers/html-view":
     "the one HTML allowlist and link rule: the river's leaf viewer reads a clicked link through it again before it acts",
+  "viewers/live/live-colors":
+    "each person's one colour in a live file: the bar of an open file on the map shows them as their cursor does (D-115)",
   "viewers/live/live-file":
     "the one lazy door to a text file several people edit at once (CV/AD-12, story 6.6)",
   "viewers/markdown-preview": "the one Markdown renderer",

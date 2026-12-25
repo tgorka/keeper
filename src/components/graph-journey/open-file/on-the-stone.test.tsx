@@ -132,7 +132,7 @@ describe("a file on the writing stone", () => {
     expect(document.querySelector('[data-place="parent"]')).not.toBeNull();
     // Its preview is not beside it, and the path ends with it.
     expect(document.querySelector("[data-preview]")).toBeNull();
-    expect(crumbs().at(-1)).toContain("Harbor walk");
+    expect(crumbs().pop()).toContain("Harbor walk");
     // The head, the path and the foot of a file in the full room are the bar's now.
     expect(inBar("Back to list")).toBeInTheDocument();
     expect(box()).toHaveTextContent("Saved");
@@ -207,7 +207,7 @@ describe("a file on the writing stone", () => {
     expect(river()).toBe(RIVER_IDS.y2026);
     fireEvent.click(forward());
     await waitFor(() => expect(room()).toBe("stone"));
-    expect(crumbs().at(-1)).toContain("Harbor walk");
+    expect(crumbs().pop()).toContain("Harbor walk");
     fireEvent.click(back());
     await waitFor(() => expect(box()).toBeNull());
     expect(river()).toBe(RIVER_IDS.y2026);
@@ -225,7 +225,7 @@ describe("a file on the writing stone", () => {
     await settle();
     fireEvent.click(back());
     await waitFor(() => expect(room()).toBe("stone"));
-    expect(crumbs().at(-1)).toContain("Harbor walk");
+    expect(crumbs().pop()).toContain("Harbor walk");
     expect(river()).toBe(RIVER_IDS.y2026);
   });
 });
@@ -596,8 +596,9 @@ describe("a file with the full room alone", () => {
     vi.mocked(filesReadonlyGet).mockResolvedValue({
       name: "north-ridge.page.html",
       media_type: "text/html",
-      size_bytes: 10n,
-    } as Awaited<ReturnType<typeof filesReadonlyGet>>);
+      size_bytes: 10,
+      fetched: false,
+    });
     await atYear();
     await waitFor(() => expect(row(LIGHT)).not.toBeNull());
     fireEvent.click(row(LIGHT));
