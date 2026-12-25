@@ -52,6 +52,7 @@ import { Filters, Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
 import { type MaybeNotebook, NO_PAGE_PARTS } from "./page-parts";
 import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
+import { ReferenceMark } from "./reference";
 import { Said } from "./said";
 import { LocationFlag } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType, type Pitch } from "./stone-face";
@@ -338,6 +339,7 @@ export function RiverStoneFace({
             <span className="journey-face-subpath">{subpath}</span>
           )}
         </span>
+        <ReferenceMark node={node} />
         <NodeDrives id={node.id} />
         {date !== null && (
           <>
@@ -467,6 +469,7 @@ export function RiverStoneFace({
               <span className="journey-face-title-button truncate" title={stone.node.title}>
                 {stone.node.title}
               </span>
+              <ReferenceMark node={stone.node} />
               {!shared && <NodeDrives id={stone.node.id} />}
             </h3>
             {notebook !== null && Notebook !== null && (

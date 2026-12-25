@@ -1,7 +1,9 @@
 /* Back and Forward at the head of the map (epic-journey-places, story 3), in the look of the
  * topline's other parts (`river-controls.css`). */
 .journey-topline {
-  --journey-visit-width: 31px;
+  /* An arrow, with the narrow part that lists what lies that way. */
+  --journey-visit-list-width: 15px;
+  --journey-visit-width: calc(31px + var(--journey-visit-list-width));
 }
 
 .journey-visits {
@@ -16,20 +18,42 @@
   color: var(--journey-ink);
 }
 
-.journey-visit {
-  display: grid;
+.journey-visit-way {
+  display: flex;
   flex: 1;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+.journey-visit,
+.journey-visit-list {
+  display: grid;
   place-items: center;
   border-radius: 7px;
   color: inherit;
 }
 
-.journey-visit:enabled:hover {
+/* The arrow keeps its own width, so nothing moves when the narrow part comes. */
+.journey-visit {
+  flex: none;
+  width: calc(var(--journey-visit-width) - var(--journey-visit-list-width));
+}
+
+.journey-visit-list {
+  flex: none;
+  width: var(--journey-visit-list-width);
+}
+
+:is(.journey-visit, .journey-visit-list):enabled:hover,
+.journey-visit-list[aria-expanded="true"] {
   background: color-mix(in srgb, var(--journey-ink) 16%, transparent);
 }
 
-.journey-visit:disabled {
+/* A press on it is its way's then, which lists what there is. */
+:is(.journey-visit, .journey-visit-list):disabled {
   opacity: 0.38;
+  pointer-events: none;
 }
 
 /* Right before the breadcrumb the two are one pill in the grid's first column, so the search field
@@ -66,6 +90,7 @@
 /* A thumb needs more than an arrow's width. */
 @media (pointer: coarse) {
   .journey-topline {
-    --journey-visit-width: 42px;
+    --journey-visit-list-width: 24px;
+    --journey-visit-width: calc(42px + var(--journey-visit-list-width));
   }
 }

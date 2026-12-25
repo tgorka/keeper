@@ -132,6 +132,22 @@ pub fn shell_registry() -> Result<ShellRegistryVm, IpcError> {
         })
 }
 
+/// The slash commands keeper has itself, without the slash (`nixi`): no command of a
+/// thing the person saved is called like one of them (MW/AD-3).
+pub(crate) fn own_slash_commands() -> Vec<String> {
+    CORE.get().map_or_else(Vec::new, |core| {
+        slash_commands(&core.runtime().shell_registry())
+    })
+}
+
+fn slash_commands(registry: &ShellRegistryVm) -> Vec<String> {
+    let aliases = registry.commands.iter().flat_map(|one| &one.aliases);
+    aliases
+        .filter_map(|alias| alias.strip_prefix('/'))
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
 /// How long a move of the registry's generation waits for the next before the
 /// page is told: a burst of rebinds (domains paired one after another) is one
 /// re-read.
@@ -273,6 +289,16 @@ fn flag_of(capabilities: &CapabilitiesVm, flag: CapabilityFlag) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slash_commands_of_keeper_itself_are_those_of_the_manifest() {
+        assert_eq!(own_slash_commands(), Vec::<String>::new(), "not started");
+        start().expect("keeper starts");
+        let own = own_slash_commands();
+        assert!(own.contains(&"nixi".to_owned()), "{own:?}");
+        assert!(own.iter().all(|name| !name.starts_with('/')), "{own:?}");
+    }
+
     use keeper_runtime_api::Condition;
 
     /// 124.1-AC3: the shell's own composition answers exactly the committed

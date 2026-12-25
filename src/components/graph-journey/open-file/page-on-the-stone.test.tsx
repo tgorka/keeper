@@ -232,6 +232,18 @@ describe("a page on the writing stone", () => {
     expect(screen.getByRole("toolbar", { name: "Writing tools" })).toBeInTheDocument();
   });
 
+  it("is a page like any other when a rename took the ending of its file's name", async () => {
+    await atBook();
+    Object.assign(file() ?? {}, { path: `wiki/notebooks/${book()}/North ridge.html` });
+    await openPage();
+    expect(room()).toBe("stone");
+    expect(bar()?.querySelector(".journey-file-badge, [data-badge]") ?? bar()).toHaveTextContent(
+      /page/i,
+    );
+    expect(bar()).not.toHaveTextContent(/html/i);
+    expect(within(bar() as HTMLElement).getByRole("button", { name: "Undo" })).toBeInTheDocument();
+  });
+
   it("each key once: the page's with the focus in it, and the bar's heard for it from the bar", async () => {
     await atBook();
     await openPage();

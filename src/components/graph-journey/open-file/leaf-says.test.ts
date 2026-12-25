@@ -5,6 +5,7 @@ import { type LeafActs, type LeafNow, leafPeople, leafSays, leafState } from "./
 const NOW: LeafNow = {
   title: "Harbor walk",
   fileName: "harbor-walk.md",
+  page: false,
   text: true,
   savable: true,
   canSave: false,
@@ -80,6 +81,10 @@ describe("what an open file says in the frame's bar", () => {
     expect(says().badge).toBe("MD");
     expect(says({ fileName: "notes" }).badge).toBeNull();
     expect(says({ fileName: "a.somethinglong" }).badge).toBeNull();
+    // A page is one also where its file's name does not say it any more.
+    expect(says({ fileName: "walk.html" }).badge).toBe("html");
+    expect(says({ fileName: "walk.html", page: true }).badge).toBe("page");
+    expect(says({ fileName: "walk.page.html" }).badge).toBe("page");
   });
 
   it("names each person once, though they have it open twice, and nobody when it is not live", () => {

@@ -7,7 +7,10 @@ import android.os.Build
 import android.os.Bundle
 import android.system.Os
 import android.view.MotionEvent
+import android.webkit.CookieManager
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
   private val penButton = PenButton()
@@ -36,8 +39,28 @@ class MainActivity : TauriActivity() {
     if (opensKeeperbook(intent)) {
       intent = if (savedInstanceState == null) shelf(intent) else Intent(Intent.ACTION_MAIN)
     }
+    // A pairing link is asked about once: Android hands it over again when the
+    // person comes back to a closed keeper from the recent apps.
+    val again = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+    if ((again || savedInstanceState != null) && intent.dataString?.startsWith(PAIRING) == true) {
+      intent = Intent(Intent.ACTION_MAIN)
+    }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    makeRoomForTheKeyboard()
+  }
+
+  /**
+   * An app that draws to the screen's edges is told where the keyboard is, and its window stays
+   * as high as it was. The page ends above the keys, as in a browser, so that what a person writes
+   * in is never behind them; what is left of the system's bars then is told to the page as before.
+   */
+  private fun makeRoomForTheKeyboard() {
+    ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { content, insets ->
+      val keys = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+      content.setPadding(0, 0, 0, keys)
+      insets.inset(0, 0, 0, keys)
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -81,6 +104,10 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     clearWetInk()
+    // The page keeps a person's small choices ("Pen only", folds, widths) in cookies, which the
+    // WebView writes to the disk up to half a minute later. A keeper behind another app may be
+    // ended at any moment, so they are written now.
+    CookieManager.getInstance().flush()
     super.onPause()
   }
 
@@ -106,6 +133,7 @@ class MainActivity : TauriActivity() {
   private companion object {
     const val KEEPERBOOK_ICON = "dev.tgorka.keeper.KeeperbookLauncher"
     const val SHELF = "keeper://view/keeperbook"
+    const val PAIRING = "keeper://agents/pair"
     /** `Intent.ACTION_CREATE_NOTE`, public since Android 14. */
     const val ACTION_CREATE_NOTE = "android.intent.action.CREATE_NOTE"
   }

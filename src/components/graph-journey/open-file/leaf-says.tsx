@@ -25,6 +25,8 @@ export interface LeafNow {
   /** What the map calls it, and the file's own name. */
   title: string;
   fileName: string;
+  /** A page of Keeperbook, one too that lost the ending of its name. */
+  page: boolean;
   /** It is a text, and here to be read. */
   text: boolean;
   /** This person may write it here; `canSave` while something is to be kept. */
@@ -163,7 +165,7 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
     },
   );
   // As in its row: what lies in a page's file is no matter of the person's.
-  const badge = isPageName(now.fileName) ? PAGE_EXTENSION : extensionOf(now.fileName);
+  const badge = now.page || isPageName(now.fileName) ? PAGE_EXTENSION : extensionOf(now.fileName);
   return {
     title: { text: now.title },
     fileName: now.fileName,

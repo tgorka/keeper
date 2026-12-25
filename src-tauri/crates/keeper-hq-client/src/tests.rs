@@ -4591,6 +4591,32 @@ async fn the_search_index_of_a_left_domain_goes_though_its_copy_is_kept() {
     hq.shutdown().await;
 }
 
+/// Known before the service starts and without the server: the credential the
+/// device holds for the address it is set to, and nothing else.
+#[test]
+fn whether_a_device_is_paired_is_read_from_the_device() {
+    let world = World::new();
+    let platform: &dyn Platform = world.platform.as_ref();
+    assert!(!crate::paired_here(platform), "no address");
+    let server = world.paired("https://agents.example.org", &[]);
+    assert!(crate::paired_here(platform));
+    let elsewhere = ServerUrl::parse("https://other.example.org")
+        .expect("parses")
+        .expect("an address");
+    keeper_core::registry::set_agents_server_url(&world.data_dir(), Some(&elsewhere))
+        .expect("stores");
+    assert!(!crate::paired_here(platform), "another server's credential");
+    keeper_core::registry::set_agents_server_url(&world.data_dir(), Some(&server)).expect("stores");
+    world
+        .platform
+        .keychain_set(&keychain_key(&server), "not a pairing")
+        .expect("keychain");
+    assert!(
+        !crate::paired_here(platform),
+        "a credential nobody can read"
+    );
+}
+
 /// Routine `claims` lease renewals must not wake `Hq::changes()` (which drives
 /// status, lists, home, connections and window reconciliation) and must only
 /// wake `Hq::live_changes()` while at least one session view is open.

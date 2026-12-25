@@ -708,6 +708,13 @@ fn current_vm() -> AccountVm {
     state::vm(&facts(&lock(&RUNTIME.inner)))
 }
 
+/// Whether the person is signed in to an organisation account on this device,
+/// as its own session says, reached or not.
+pub(crate) fn signed_in() -> bool {
+    let inner = lock(&RUNTIME.inner);
+    inner.descriptor.is_some() && inner.identity.is_some()
+}
+
 fn publish(vm: &AccountVm) {
     lock(&RUNTIME.subscribers).retain(|_, channel| channel.send(vm.clone()).is_ok());
 }

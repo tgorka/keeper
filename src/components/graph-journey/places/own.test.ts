@@ -5,10 +5,19 @@ import { placesFixture } from "../../../../dev/river-places-fixture";
 import { LIGHTS } from "../ambience.ts";
 import { driveKey } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
-import type { PlaceRow, PlaceVm } from "./contract";
-import type { Flag } from "./flags";
+import type { Pin, PlaceReading, PlaceRow, PlaceVm } from "./contract";
 import { type KeptAnswer, newSearch } from "./kept-search";
-import { askingFirst, type MapSettings, pinsPlace, searchesPlace, withMapSettings } from "./own";
+import {
+  askingFirst,
+  type MapSettings,
+  pinsPlace,
+  type SearchesPlaceInput,
+  searchesPlace,
+  withMapSettings,
+} from "./own";
+import { searchesFace, settingsFace } from "./own-faces";
+import type { PinSources } from "./pins";
+import { type PinActs, pinsFace } from "./pins-stone";
 
 const words = (text: string, more: Partial<SearchQuestion> = {}): SearchQuestion => ({
   ...NO_QUESTION,
@@ -26,17 +35,30 @@ const follow = ({ target }: PlaceRow) => {
   if (target?.to === "elsewhere") target.run();
 };
 
-const flag = (slot: number, title: string, more: Partial<Flag> = {}): Flag => ({
-  slot,
-  key: title,
-  title,
-  icon: "mic",
-  cloth: "red",
-  reading: { tone: "quiet", text: "" },
-  here: false,
-  away: null,
+const place = (id: string): Pin => ({ kind: "place", id });
+/** The features this window shows, each with what it says. */
+const showing = (
+  says: Record<string, PlaceReading>,
+  more: Partial<PinSources> = {},
+): PinSources => ({
+  places: new Map(
+    Object.entries(says).map(([id, reading]) => [
+      id,
+      {
+        ...(placesFixture(0)[0] as PlaceVm),
+        id,
+        title: id.charAt(0).toUpperCase() + id.slice(1),
+        reading,
+      },
+    ]),
+  ),
+  link: () => undefined,
+  searches: [],
+  searchReading: () => ({ tone: "quiet", text: "" }),
+  here: { place: null, search: null, links: [] },
   ...more,
 });
+const quiet: PlaceReading = { tone: "quiet", text: "" };
 
 describe("Searches", () => {
   const harbor = newSearch(words("harbor"));
@@ -48,17 +70,18 @@ describe("Searches", () => {
     "Fees",
   );
   const act = { keep: vi.fn(), forget: vi.fn(() => "No."), open: vi.fn() };
-  const place = (more: Partial<Parameters<typeof searchesPlace>[0]> = {}) =>
-    searchesPlace({
-      searches: [harbor, fees],
-      answers: { [harbor.id]: ready(24, 2), [fees.id]: ready(1, 0) },
-      recent: [
-        { question: words("crane"), found: 3 },
-        { question: words("harbor"), found: 24 },
-      ],
-      ...act,
-      ...more,
-    });
+  const asked = (more: Partial<SearchesPlaceInput>): SearchesPlaceInput => ({
+    searches: [harbor, fees],
+    answers: { [harbor.id]: ready(24, 2), [fees.id]: ready(1, 0) },
+    recent: [
+      { question: words("crane"), found: 3 },
+      { question: words("harbor"), found: 24 },
+    ],
+    ...act,
+    ...more,
+  });
+  const place = (more: Partial<SearchesPlaceInput> = {}) =>
+    searchesPlace(asked(more), searchesFace(asked(more)));
   beforeEach(() => vi.clearAllMocks());
 
   it("lists the kept first, each with its reading and what it asks, then the recent ones", async () => {
@@ -68,6 +91,8 @@ describe("Searches", () => {
       "Fees | 1 result · berth fee · Only under Work",
       "crane | Recent · 3 results",
     ]);
+    const named = place({ commands: { [`search:${fees.id}`]: "fees" } });
+    expect(lines(named)[1]).toBe("Fees | 1 result · /fees · berth fee · Only under Work");
     const [first, second, third] = vm.face.rows;
     expect(first).toMatchObject({ fresh: true, target: { to: "search", id: harbor.id } });
     expect(second).toMatchObject({ fresh: false, drive: RIVER_DOMAIN });
@@ -98,81 +123,138 @@ describe("Searches", () => {
     expect(nothing.face.empty).not.toBe("");
   });
 
-  it("forgets one whose flag is up on the second press alone", () => {
+  it("has its reading before what stands on its stone has come", () => {
+    expect(searchesPlace(asked({}), null)).toMatchObject({
+      reading: { text: "New in 1 search" },
+      face: { lead: null, rows: [] },
+    });
+  });
+
+  it("forgets one that is pinned on the second press alone", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const forget = vi.fn(() => null);
-    const press = askingFirst((id) => id !== "no flag", forget);
-    expect(press("no flag")).toBeNull();
+    const press = askingFirst((id) => id !== "no pin", forget);
+    expect(press("no pin")).toBeNull();
     expect(forget).toHaveBeenCalledTimes(1);
-    expect(press("a")).toMatch(/flag is up/);
+    expect(press("a")).toMatch(/its pin goes with it/);
     // Another's first press is no second one of this.
-    expect(press("b")).toMatch(/flag is up/);
-    expect(press("a")).toMatch(/flag is up/);
+    expect(press("b")).toMatch(/its pin goes with it/);
+    expect(press("a")).toMatch(/its pin goes with it/);
     expect(forget).toHaveBeenCalledTimes(1);
     expect(press("a")).toBeNull();
     expect(forget).toHaveBeenLastCalledWith("a");
     // A question left standing is asked again.
-    expect(press("a")).toMatch(/flag is up/);
+    expect(press("a")).toMatch(/its pin goes with it/);
     vi.advanceTimersByTime(60_000);
-    expect(press("a")).toMatch(/flag is up/);
+    expect(press("a")).toMatch(/its pin goes with it/);
     vi.useRealTimers();
   });
 });
 
-describe("Pinned places", () => {
-  it("says every slot, the empty ones too, and takes a flag down from its own", () => {
-    const takeDown = vi.fn();
-    const go = vi.fn();
-    const flags = [flag(0, "Recordings"), null, flag(2, "Harbor plan", { away: "It is gone." })];
-    const vm = pinsPlace({ flags, takeDown, go });
+describe("Pins", () => {
+  const acts = () => ({ giveFlag: vi.fn(), lower: vi.fn(() => "No."), unpin: vi.fn() });
+  const stone = (
+    doc: { pins: (Pin | null)[]; more?: Pin[] },
+    sources: PinSources,
+    on: PinActs = acts(),
+  ) => pinsPlace(doc, pinsFace(doc, sources, { current: on }));
+  const labels = (row: PlaceRow) => row.acts?.map(({ label }) => label);
+
+  it("says of each what it says now and where its flag is, and unpins every one", async () => {
+    const act = acts();
+    const vm = stone(
+      {
+        // Activity is of a feature that has its flag in keeper's main window alone.
+        pins: [place("recordings"), null, null, null, place("activity")],
+        more: [place("messages"), place("jobs")],
+      },
+      showing({
+        recordings: { tone: "live", text: "12:41" },
+        messages: { tone: "fresh", text: "3 new" },
+      }),
+      act,
+    );
     expect(lines(vm)).toEqual([
-      "Recordings | Left bank, above",
-      "No flag | Right bank, above",
-      "Harbor plan | Left bank, below · Not here now",
-      "No flag | Right bank, below",
-      "No flag | Near bank, middle",
+      "Recordings | 12:41 · Flag 1",
+      "Activity | Not in this window · Flag 5",
+      "Messages | 3 new",
+      "Jobs | Not in this window",
     ]);
-    expect(vm.reading.text).toBe("2 flags");
-    run(vm.face.rows[2], "down");
-    expect(takeDown).toHaveBeenCalledWith(2);
-    follow(vm.face.rows[0]);
-    expect(go).toHaveBeenCalledWith(0);
-    expect(vm.face.rows[1].acts).toBeUndefined();
-    expect(vm.face.rows[1].target).toBeUndefined();
+    expect(vm).toMatchObject({ title: "Pins", reading: { text: "4 pins" } });
+    expect(vm.face.rows.map(({ target }) => target)).toEqual([
+      { to: "place", id: "recordings" },
+      undefined,
+      { to: "place", id: "messages" },
+      undefined,
+    ]);
+    expect(vm.face.rows.map(labels)).toEqual([
+      ["Take the flag down", "Unpin"],
+      ["Take the flag down", "Unpin"],
+      ["Give it a flag", "Unpin"],
+      ["Unpin"],
+    ]);
+    // A refusal is said above the map, so the stone does not say it again.
+    expect(await run(vm.face.rows[1], "lower")).toBeNull();
+    expect(act.lower).toHaveBeenCalledWith(4);
+    await run(vm.face.rows[2], "flag");
+    expect(act.giveFlag).toHaveBeenCalledWith({ pin: place("messages"), title: "Messages" });
+    await run(vm.face.rows[3], "unpin");
+    expect(act.unpin).toHaveBeenCalledWith(place("jobs"));
   });
 
-  it("does not call a slot empty when this window only cannot draw its flag", () => {
-    const takeDown = vi.fn();
-    const pins = [
-      { kind: "place", id: "recordings" } as const,
-      null,
-      { kind: "node", link: "keeper://d/tgdrive/node/a", title: "Work", folder: true } as const,
-      null,
-      null,
-    ];
-    const vm = pinsPlace({ flags: [null, null, flag(2, "Work"), null, null], takeDown, pins });
-    expect(lines(vm).slice(0, 3)).toEqual([
-      "Recordings | Left bank, above · Not in this window",
-      "No flag | Right bank, above",
-      "Work | Left bank, below",
-    ]);
-    expect(vm.reading.text).toBe("2 flags");
-    run(vm.face.rows[0], "down");
-    expect(takeDown).toHaveBeenCalledWith(0);
+  it("says that nothing is pinned, and how to pin", () => {
+    const vm = stone({ pins: [null, null, null, null, null] }, showing({}));
+    expect(vm.reading.text).toBe("No pins");
+    expect(vm.face).toMatchObject({ rows: [], lead: null });
+    expect(vm.face.empty).toMatch(/^Nothing is pinned yet\. Pin /);
+  });
+
+  it("says how many there are before what stands on its stone has come", () => {
+    const vm = pinsPlace({ pins: [null, place("jobs")] }, null);
+    expect(vm).toMatchObject({ reading: { text: "1 pin" }, face: { lead: null, rows: [] } });
+  });
+
+  it("keeps the order of the slots, then that of pinning, and the drive of a search of one", () => {
+    const one = newSearch(words("fee", { drives: [driveKey(RIVER_DOMAIN)] }));
+    const all = newSearch(words("crane"));
+    const link = "keeper://d/tgdrive/node/a";
+    const { rows } = stone(
+      {
+        pins: [null, { kind: "search", id: one.id }, null, { kind: "search", id: all.id }, null],
+        more: [
+          { kind: "node", link, title: "A", folder: false },
+          { kind: "search", id: "forgotten" },
+        ],
+      },
+      showing({}, { link: () => "failed", searches: [all, one] }),
+    ).face;
+    expect(rows.map(({ title }) => title)).toEqual(["fee", "crane", "A", "A kept search"]);
+    expect(rows.map(({ drive }) => drive)).toEqual([RIVER_DOMAIN, null, null, null]);
+    // It could not be found just now: the next press may find it.
+    expect(rows[2]).toMatchObject({
+      detail: "keeper could not find it just now",
+      target: { to: "file", link },
+    });
   });
 });
 
 describe("Settings with the map's own", () => {
   const settings = placesFixture(0).find(({ id }) => id === "settings") as PlaceVm;
+  const FLOWN = { pins: [place("recordings")], more: [place("messages")] };
   const own = (more: Partial<MapSettings> = {}): MapSettings => ({
     light: "soft-shade",
     lights: LIGHTS,
     setLight: vi.fn(),
     motion: true,
     toggleMotion: vi.fn(),
-    pins: pinsPlace({ flags: [flag(0, "Recordings")], takeDown: () => null }),
+    pins: pinsPlace(
+      FLOWN,
+      pinsFace(FLOWN, showing({ recordings: quiet, messages: quiet }), { current: null }),
+    ),
     ...more,
   });
+  const stands = (settings: PlaceVm | null, map: MapSettings) =>
+    withMapSettings(settings, map, settingsFace(settings, map));
   const choice = (vm: PlaceVm, id: string) => {
     const found = vm.face.choices?.find((one) => one.id === id);
     if (found === undefined) throw new Error(`no choice ${id}`);
@@ -182,7 +264,7 @@ describe("Settings with the map's own", () => {
 
   it("puts light, motion and the flags that are up before keeper's sections", () => {
     const map = own();
-    const vm = withMapSettings(settings, map);
+    const vm = stands(settings, map);
     expect(vm.face.choices?.map(({ label }) => label)).toEqual(["Light", "Motion"]);
     expect(choice(vm, "light").options.map(({ label }) => label)).toEqual([
       "Soft shade",
@@ -196,10 +278,12 @@ describe("Settings with the map's own", () => {
       "Recording",
     ]);
     expect(vm.face.links[0]).toMatchObject({
-      title: "Pinned places",
-      detail: "1 flag",
+      title: "Pins",
+      detail: "2 pins",
       target: { to: "place", id: "pins" },
     });
+    // A press on it selects it, as on the other rows here.
+    expect(vm.face.rows[0]).not.toHaveProperty("opens");
     choice(vm, "light").choose("dusk");
     expect(map.setLight).toHaveBeenCalledWith("dusk");
     choice(vm, "motion").choose("on");
@@ -210,18 +294,24 @@ describe("Settings with the map's own", () => {
 
   it("says the light on the flag, and a press there changes it to the next", () => {
     const map = own({ light: "dusk" });
-    const { reading } = withMapSettings(settings, map);
+    const { reading } = stands(settings, map);
     expect(reading).toMatchObject({ tone: "quiet", text: "Dusk", icon: "moon" });
     expect(reading.act?.label).toBe("Change the light to Soft shade");
     expect(reading.act?.run()).toBeNull();
     expect(map.setLight).toHaveBeenCalledWith("soft-shade");
-    expect(withMapSettings(settings, own()).reading.icon).toBe("sun");
+    expect(stands(settings, own()).reading.icon).toBe("sun");
+  });
+
+  it("says the light before what stands on its stone has come", () => {
+    const vm = withMapSettings(settings, own(), null);
+    expect(vm.reading.text).toBe("Soft shade");
+    expect(vm.face).toEqual(settings.face);
   });
 
   it("keeps a warning of keeper's on the flag, and what it is about first", () => {
     const warning = { tone: "warn", text: "1 setting not applied", icon: "warning" } as const;
     const fault: PlaceRow = { id: "fault", title: "makidrive", tone: "warn", detail: "No." };
-    const vm = withMapSettings(
+    const vm = stands(
       { ...settings, reading: warning, face: { ...settings.face, rows: [fault] } },
       own(),
     );
@@ -230,7 +320,7 @@ describe("Settings with the map's own", () => {
   });
 
   it("stands alone where keeper publishes none, with no flags where none can be put up", () => {
-    const vm = withMapSettings(null, own({ pins: null }));
+    const vm = stands(null, own({ pins: null }));
     expect(vm).toMatchObject({
       id: "settings",
       title: "Settings",

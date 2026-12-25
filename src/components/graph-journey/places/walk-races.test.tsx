@@ -524,6 +524,7 @@ it("offers the flags a node's own window cannot draw when one has to give its pl
   const { port } = await opened({ places: [], doc: { ...docFixture(0), searches: [] } });
   await enter("Notes");
   fireEvent.click(within(river()).getByRole("button", { name: /^Pin Notes/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
   fireEvent.click(await within(river()).findByRole("button", { name: "Replace Messages" }));
-  await waitFor(() => expect(port.changes.map(({ kind }) => kind)).toEqual(["pin"]));
+  await waitFor(() => expect(port.changes.map(({ kind }) => kind)).toEqual(["pinMore", "pin"]));
 });

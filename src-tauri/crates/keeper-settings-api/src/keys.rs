@@ -1255,7 +1255,21 @@ pub const KEYS: &[KeySpec] = &[
         ),
         shape: Shape::Json,
         default: "",
-        summary: "What the river map keeps for the person on this device: its five flags, the kept searches and the notices already seen. Empty: the first flags stand (Recordings, Messages, Settings, Notifications).",
+        summary: "What the river map keeps for the person on this device: what they pinned, with one of the five flags or without, the kept searches, the slash command of each, and the notices already seen. Empty: the first flags stand (Recordings, Messages, Settings, Notifications).",
+        example: "",
+    },
+    KeySpec {
+        key: "ui.journey_history",
+        family: false,
+        scope: Scope::SessionState,
+        travel: TravelClass::Never,
+        settable: Settable::Never(
+            "it is where the person was on this device's river map, written as they go; they empty \
+             it and turn it off on its own stone",
+        ),
+        shape: Shape::Json,
+        default: "",
+        summary: "Where the person was on the river map of this device, the newest first, at most 500 visits. Turned off, it is empty and nothing is written.",
         example: "",
     },
     KeySpec {

@@ -383,6 +383,32 @@ describe("drive-actions operations", () => {
     );
   });
 
+  it("keeps a page of Keeperbook a page, and calls its node as the page", async () => {
+    const calls: { op: string; input: unknown }[] = [];
+    const client = stubClient((op, input) => {
+      calls.push({ op, input });
+      if (op === "graph.view_node") {
+        const locator = { kind: "internal", entry_id: "e-1", locator: null, format: null };
+        return makeView({ node: makeNode({ title: "North ridge" }), locator });
+      }
+      if (op === "files.drives") return { drives: [{ name: "main", root_id: "r" }] };
+      if (op === "files.ls") {
+        const path = "wiki/notebooks/Work/North ridge.page.html";
+        const name = "North ridge.page.html";
+        return { entries: [{ id: "e-1", name, drive: "main", path, kind: "file" }] };
+      }
+      return op === "files.move" ? { outcome: "accepted" } : { ok: true, kept: true };
+    });
+    const renamed = await renameJourneyNode(client, DOMAIN, makeNode(), "South ridge.html");
+    expect(renamed).toMatchObject({ name: "South ridge.page.html", title: "South ridge" });
+    expect(calls.find(({ op }) => op === "files.move")?.input).toMatchObject({
+      to: "wiki/notebooks/Work/South ridge.page.html",
+    });
+    expect(calls.find(({ op }) => op === "graph.edit")?.input).toMatchObject({
+      edit: { kind: "set_title", title: "South ridge" },
+    });
+  });
+
   it("gives a web page any title, for no drive has a file of that name", async () => {
     const edits: unknown[] = [];
     const source = "https";
@@ -472,6 +498,10 @@ describe("drive-actions operations", () => {
     expect(withKeptExtension("v1.2 notes", "old.md")).toBe("v1.2 notes.md");
     expect(withKeptExtension("plan.txt", "old.md")).toBe("plan.txt");
     expect(withKeptExtension("plan", "Makefile")).toBe("plan");
+    // Two dots, and one extension: a page of Keeperbook stays a page.
+    for (const typed of ["South ridge", "South ridge.html", "South ridge.PAGE.HTML"]) {
+      expect(withKeptExtension(typed, "North ridge.page.html")).toBe("South ridge.page.html");
+    }
   });
 
   it("writes a saved document's new details onto its node, and says what the map refused", async () => {

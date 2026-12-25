@@ -46,7 +46,7 @@ The magnifier on a stone is another search: it filters that stone's own list and
 | Do | What happens |
 | --- | --- |
 | click or Enter on a folder | go there; the search ends |
-| click a file | pick it; the arrow beside it opens it |
+| click a file | pick it and open its Inspector, folded; the arrow beside it opens the file |
 | double click, or Enter on a file | open it |
 | I | the inspector |
 | right click, Menu or Shift F10 | everything else: Show on the map, Only under this folder, Copy link … |
@@ -368,7 +368,7 @@ have, such as `Concept`, and one `Tag` for each tag in use. A file that is not o
 | `name`, `title` | its name; both say the same |
 | `path` | the folders down to it: `Notes/Journal/2026/Harbor walk` |
 | `description` | when it has one |
-| `extension` | a file's, in small letters: `'md'` |
+| `extension` | a file's, in small letters: `'md'`; `'page'` for a page of Keeperbook (`*.page.html`) |
 | `date` | as text: `'2026-12-18'` |
 | `priority` | `'high'`, `'normal'` or `'low'`: 0–33, 34–66 or 67–99 of its `keeper:priority`, and `'normal'` without one. The number itself is `` n.`keeper:priority` `` |
 | `tags` | a list of texts, empty when there are none |

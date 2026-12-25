@@ -113,7 +113,6 @@ async function allProperties() {
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-  fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Draft")).toBeInTheDocument());
   await allProperties();
 }
@@ -211,7 +210,8 @@ describe("reads and saves tied to their node (findings 2, 11, 13)", () => {
     await waitFor(() => expect(edits(t)).toHaveLength(1));
     // While saving, the fields cannot change.
     expect(within(panel()).getByRole("textbox", { name: "Status" })).toBeDisabled();
-    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    // A press on another file waits for the save (D-111); Enter goes on.
+    fireEvent.keyDown(rowOf(RIVER_IDS.winterLight), { key: "Enter" });
     await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
     const reads = called<ViewNode>(t, "graph.view_node").length;
     await act(async () => held.open());
@@ -760,7 +760,7 @@ describe("the re-check (one high, two mediums, four lows)", () => {
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     editStatus("Reviewed");
     save();
-    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    fireEvent.keyDown(rowOf(RIVER_IDS.winterLight), { key: "Enter" });
     searchBar().focus();
     await waitFor(() =>
       expect(within(panel()).getByRole("button", { name: "Edit" })).toBeInTheDocument(),
@@ -882,7 +882,6 @@ describe("round 3", () => {
     rig();
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(inspectorShown()).toBeInTheDocument());
     fireEvent.click(rowOf(RIVER_IDS.winterLight));
     await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());

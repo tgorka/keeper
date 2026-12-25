@@ -67,6 +67,45 @@ pub fn conflict_copy_name(
     None
 }
 
+/// The ending of a page of Keeperbook: two dots, and one ending.
+const PAGE: &str = ".page.html";
+/// What stands for it in the name of a conflict copy of one
+/// (`keeper_paths::conflict`), before the stamp, the device and `.html`.
+const PAGE_COPY: &str = ".page.sync-conflict-";
+
+/// Where the ending of a page begins in `name`; `None` for any other file. The
+/// window has the same rule (`src/lib/keeperbook/page-name.ts`).
+fn page_ending(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    let at = match lower.strip_suffix(PAGE) {
+        Some(stem) => stem.len(),
+        None => {
+            let at = lower.rfind(PAGE_COPY)?;
+            lower[at + PAGE_COPY.len()..]
+                .ends_with(".html")
+                .then_some(at)?
+        }
+    };
+    (at > 0).then_some(at)
+}
+
+/// Whether the file `name` is a page of Keeperbook, a conflict copy of one too.
+#[must_use]
+pub fn is_page(name: &str) -> bool {
+    page_ending(name).is_some()
+}
+
+/// `name` before its ending, and the ending with its dot. A name begins with no
+/// ending (`.env`), and the whole ending of a page is one: whoever numbers or
+/// changes a name between the two leaves the file what it is.
+#[must_use]
+pub fn split_ending(name: &str) -> (&str, &str) {
+    match page_ending(name).or_else(|| name.rfind('.').filter(|at| *at > 0)) {
+        Some(at) => name.split_at(at),
+        None => (name, ""),
+    }
+}
+
 /// `syncular/files.media-types.json`, the one table a name's media type
 /// comes from (decision 9, option b).
 pub const MEDIA_TYPES_JSON: &str = include_str!("../../../../syncular/files.media-types.json");
@@ -173,6 +212,42 @@ impl FileMode {
             "100644" => Ok(Self::Normal),
             "100755" => Ok(Self::Executable),
             _ => Err(Refusal::new(Code::InvalidChange)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window's `page-name.test.ts` holds the same names.
+    #[test]
+    fn the_whole_ending_of_a_page_is_one() {
+        let copy = "Tuesday.page.sync-conflict-20261225-101112-tablet.html";
+        for (name, stem) in [
+            ("North ridge.page.html", "North ridge"),
+            ("NORTH RIDGE.PAGE.HTML", "NORTH RIDGE"),
+            ("Łąka v1.2.page.html", "Łąka v1.2"),
+            (copy, "Tuesday"),
+        ] {
+            assert!(is_page(name), "{name}");
+            assert_eq!(split_ending(name), (stem, &name[stem.len()..]));
+        }
+        for (name, stem) in [
+            ("report.pdf", "report"),
+            ("South ridge.html", "South ridge"),
+            ("a.page.html.md", "a.page.html"),
+            ("a.page.htm", "a.page"),
+            (".page.html", ".page"),
+            (
+                "a.sync-conflict-20261225-101112-tablet.html",
+                "a.sync-conflict-20261225-101112-tablet",
+            ),
+            ("notes", "notes"),
+            (".env", ".env"),
+        ] {
+            assert!(!is_page(name), "{name}");
+            assert_eq!(split_ending(name), (stem, &name[stem.len()..]));
         }
     }
 }

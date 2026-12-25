@@ -1,6 +1,6 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AccountVm, HomeVm } from "@/lib/ipc/client";
+import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
 
 // Mount `App` runs `useSessionRestore`; override just `sessionRestore` with a
 // never-resolving stub so the boot hook never mutates the store (each test drives
@@ -21,7 +21,7 @@ const mockCapabilities = vi.hoisted(() => vi.fn(() => new Promise(() => {})));
 // The persisted "don't open setup when keeper starts" answer (spec *Skipping
 // setup can stick*). Pending is never the default here: every test above the
 // first-run path needs a resolved answer, since the boot decision waits for it.
-const mockFirstRunSetupSkipped = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
+const mockFirstRunSetupDone = vi.hoisted(() => vi.fn<() => Promise<boolean>>());
 // Agent surfaces' watch through the Core API (E03.1b, KD/AD-2). Pending: the app mirror starts and
 // nothing arrives.
 // This device's home. Pending: `src/test/setup.ts` settles it with none, and the
@@ -32,6 +32,8 @@ const mockHomeSubscribe = vi.hoisted(() =>
 const mockCoreWatch = vi.hoisted(() =>
   vi.fn((..._args: unknown[]) => new Promise<number>(() => {})),
 );
+// The agents server's status: `offer` names the server of a pairing link that waits.
+const mockHqStatusSubscribe = vi.hoisted(() => vi.fn());
 const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
 const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
 
@@ -50,11 +52,15 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     // Drives the first-run at-rest-encryption gate (Story 2.6); each test sets
     // the resolved value. Defaults to "chosen off" so unrelated tests see login.
     encryptionPosture: mockEncryptionPosture,
+    setEncryptionPosture: vi.fn(async () => {}),
     listenNotesOpenNote: mockListenNotesOpenNote,
     capabilities: mockCapabilities,
     telemetryStudyStop: vi.fn(async () => {}),
-    firstRunSetupSkippedGet: mockFirstRunSetupSkipped,
+    firstRunSetupDone: mockFirstRunSetupDone,
     firstRunSetupSkippedSet: vi.fn(async () => {}),
+    listenHqPairOffer: vi.fn(async () => () => {}),
+    hqStatusSubscribe: mockHqStatusSubscribe,
+    hqStatusUnsubscribe: vi.fn(async () => {}),
     coreWatch: mockCoreWatch,
     homeSubscribe: mockHomeSubscribe,
     uiStartViewGet: mockStartViewGet,
@@ -63,6 +69,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 });
 
 import { CHOICE_TITLE } from "@/components/settings/at-rest-encryption-choice";
+import { firstRunSetupSkippedSet } from "@/lib/ipc/client";
+import { openedLinkStore, openLinkTarget } from "@/lib/links/open-link";
 import { readersStore } from "@/lib/people/readers";
 import { resetA2uiAppForTest } from "@/lib/stores/a2ui-app";
 import { accountStore } from "@/lib/stores/account";
@@ -71,6 +79,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { homeStore } from "@/lib/stores/home";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { wizardStore } from "@/lib/stores/wizard";
 import { homeVm } from "@/test/home-vm";
 import App from "./App";
@@ -85,6 +94,27 @@ const account: AccountVm = {
 
 const originalMatchMedia = window.matchMedia;
 
+const NO_SERVER: HqStatusVm = {
+  server: null,
+  phase: "noServer",
+  sentence: "No server is set. What you write to your agents waits on this device.",
+  device: null,
+  databases: [],
+  waitingHere: 0,
+  devices: [],
+  offer: null,
+  signIn: { state: "unavailable", sentence: null, namePending: false },
+};
+
+/** What the agents server's status says when it is first asked. */
+function hqOffers(offer: string | null) {
+  mockHqStatusSubscribe.mockReset();
+  mockHqStatusSubscribe.mockImplementation(async (heard: (status: HqStatusVm) => void) => {
+    heard({ ...NO_SERVER, offer });
+    return "hq-status";
+  });
+}
+
 describe("App", () => {
   beforeEach(() => {
     accountsStore.getState().clear();
@@ -96,9 +126,10 @@ describe("App", () => {
     mockListenNotesOpenNote.mockClear();
     mockCapabilities.mockReset();
     mockCapabilities.mockImplementation(() => new Promise(() => {}));
-    mockFirstRunSetupSkipped.mockReset();
+    mockFirstRunSetupDone.mockReset();
     // Default: nobody has silenced setup, so first run still opens the wizard.
-    mockFirstRunSetupSkipped.mockResolvedValue(false);
+    mockFirstRunSetupDone.mockResolvedValue(false);
+    hqOffers(null);
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
     leadingDrawerStore.getState().close();
@@ -252,7 +283,7 @@ describe("App", () => {
    */
   it("does NOT open setup at startup once the device answered that it should not", async () => {
     mockEncryptionPosture.mockResolvedValue(false);
-    mockFirstRunSetupSkipped.mockResolvedValue(true);
+    mockFirstRunSetupDone.mockResolvedValue(true);
     accountsStore.getState().markHydrated();
     render(<App />);
 
@@ -262,13 +293,111 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
   });
 
+  describe("a link to a view while setup is open", () => {
+    const shelf = { kind: "view", view: "keeperbook" } as const;
+    beforeEach(() => openedLinkStore.setState({ latest: null, count: 0, held: null }));
+
+    async function openSetup() {
+      mockEncryptionPosture.mockResolvedValue(false);
+      accountsStore.getState().markHydrated();
+      render(<App />);
+      await waitFor(() => expect(wizardStore.getState().active).toBe(true));
+    }
+
+    it("opens the view once this device is set up", async () => {
+      await openSetup();
+      // The person signed in to their organisation in the setup, and pressed the Keeperbook icon.
+      act(() => wizardStore.getState().goTo("orgAccount"));
+      mockFirstRunSetupDone.mockResolvedValue(true);
+      act(() => void openLinkTarget(shelf));
+      await waitFor(() => expect(wizardStore.getState().active).toBe(false));
+      expect(await screen.findByRole("main")).toBeInTheDocument();
+    });
+
+    it("leaves the setup of a device that holds nothing yet", async () => {
+      await openSetup();
+      const asked = mockFirstRunSetupDone.mock.calls.length;
+      act(() => void openLinkTarget(shelf));
+      await waitFor(() => expect(mockFirstRunSetupDone.mock.calls.length).toBe(asked + 1));
+      await act(async () => {});
+      expect(wizardStore.getState().active).toBe(true);
+    });
+
+    it("does not take a person out of connecting their bridges", async () => {
+      await openSetup();
+      act(() => wizardStore.getState().goTo("discovery"));
+      mockFirstRunSetupDone.mockResolvedValue(true);
+      act(() => void openLinkTarget(shelf));
+      await act(async () => {});
+      expect(wizardStore.getState().active).toBe(true);
+    });
+  });
+
+  describe("a pairing link that started keeper", () => {
+    // The whole of Settings is drawn behind the question.
+    const SLOW = { timeout: 4_000 };
+    const setup = () => screen.queryByRole("region", { name: "First-run setup" });
+    beforeEach(() => {
+      settingsUiStore.getState().clearReveal();
+      mockEncryptionPosture.mockResolvedValue(false);
+      hqOffers("https://hq.example.org");
+    });
+
+    function start() {
+      accountsStore.getState().markHydrated();
+      return render(<App />).unmount;
+    }
+
+    async function expectTheQuestion() {
+      const button = { selector: "button" };
+      expect(await screen.findByText("Pair this device", button, SLOW)).toBeInTheDocument();
+      expect(primaryViewStore.getState().view).toBe("settings");
+      expect(setup()).toBeNull();
+    }
+
+    it("ends at its question once this device is set up", async () => {
+      mockFirstRunSetupDone.mockResolvedValue(true);
+      start();
+      await expectTheQuestion();
+    });
+
+    it("ends at its question before the setup, which it does not count as done", async () => {
+      start();
+      await expectTheQuestion();
+      expect(firstRunSetupSkippedSet).not.toHaveBeenCalled();
+    });
+
+    it("waits behind the encryption choice, and the setup does not cover it after", async () => {
+      mockEncryptionPosture.mockResolvedValue(null);
+      accountsStore.getState().markHydrated();
+      render(<App />);
+      expect(await screen.findByText(CHOICE_TITLE)).toBeInTheDocument();
+      await waitFor(() => expect(primaryViewStore.getState().view).toBe("settings"));
+      fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+      await expectTheQuestion();
+    });
+
+    it("is not asked about again after a no and a restart: the setup is back", async () => {
+      const close = start();
+      await expectTheQuestion();
+      close();
+      // Rust forgot the link with the "Not now", and holds it in memory alone.
+      hqOffers(null);
+      primaryViewStore.getState().setView("inbox");
+      wizardStore.setState({ active: false, dismissed: false, step: "welcome", accountId: null });
+      render(<App />);
+      await waitFor(() => expect(setup()).toBeInTheDocument());
+      expect(primaryViewStore.getState().view).toBe("inbox");
+    });
+  });
+
   it("renders the shell on a suppressed boot even if nothing records the dismissal", async () => {
     // The landing must be decided in render, not by the effect that calls
     // `finish()`: an effect commits after a paint, and the frame in between
     // would be the login screen the stored answer exists to avoid. Neutering
     // `finish` is how this test can tell the two apart.
     mockEncryptionPosture.mockResolvedValue(false);
-    mockFirstRunSetupSkipped.mockResolvedValue(true);
+    mockFirstRunSetupDone.mockResolvedValue(true);
     const realFinish = wizardStore.getState().finish;
     wizardStore.setState({ finish: () => {} });
     try {
@@ -290,7 +419,7 @@ describe("App", () => {
     vi.useFakeTimers();
     try {
       mockEncryptionPosture.mockResolvedValue(false);
-      mockFirstRunSetupSkipped.mockRejectedValue(new Error("settings unreadable"));
+      mockFirstRunSetupDone.mockRejectedValue(new Error("settings unreadable"));
       accountsStore.getState().markHydrated();
       render(<App />);
       await act(async () => {});
@@ -317,7 +446,7 @@ describe("App", () => {
         posture = resolve;
       }),
     );
-    mockFirstRunSetupSkipped.mockResolvedValue(false);
+    mockFirstRunSetupDone.mockResolvedValue(false);
     accountsStore.getState().addAccount(account);
     accountsStore.getState().markHydrated();
     const { rerender } = render(<App />);
@@ -341,7 +470,7 @@ describe("App", () => {
     // first run and throw somebody into full-frame onboarding.
     let answer: (value: boolean) => void = () => {};
     mockEncryptionPosture.mockResolvedValue(false);
-    mockFirstRunSetupSkipped.mockReturnValue(
+    mockFirstRunSetupDone.mockReturnValue(
       new Promise<boolean>((resolve) => {
         answer = resolve;
       }),
@@ -368,7 +497,7 @@ describe("App", () => {
     vi.useFakeTimers();
     try {
       mockEncryptionPosture.mockResolvedValue(false);
-      mockFirstRunSetupSkipped.mockReturnValue(new Promise(() => {}));
+      mockFirstRunSetupDone.mockReturnValue(new Promise(() => {}));
       accountsStore.getState().markHydrated();
       render(<App />);
       await act(async () => {});
@@ -387,7 +516,7 @@ describe("App", () => {
     mockEncryptionPosture.mockResolvedValue(false);
     // Never resolves: the boot decision must wait rather than open a wizard the
     // answer is about to suppress.
-    mockFirstRunSetupSkipped.mockReturnValue(new Promise(() => {}));
+    mockFirstRunSetupDone.mockReturnValue(new Promise(() => {}));
     accountsStore.getState().markHydrated();
     render(<App />);
     // Flush the resolved posture and every effect it wakes, so this asserts the

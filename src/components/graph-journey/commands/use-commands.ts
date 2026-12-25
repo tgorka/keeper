@@ -8,6 +8,7 @@ import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
 import { useShellRegistry } from "@/lib/stores/shell-registry";
 import type { JourneyCommandsShell } from "../shell-port";
 import { isCommandInput } from "./detect";
+import type { SavedInBar } from "./saved";
 
 type CommandsRuntime = typeof import("./runtime");
 
@@ -32,6 +33,8 @@ export interface UseBarCommandsOptions {
   cypher: boolean;
   unfolded: boolean;
   shell?: JourneyCommandsShell;
+  /** What the person saved, each with a command of its own (MW/AD-4). */
+  saved?: SavedInBar;
   getInput?(): HTMLInputElement | null;
   onText(text: string): void;
   onCancelSearch(): void;
@@ -84,7 +87,9 @@ export function useBarCommands(opts: UseBarCommandsOptions): BarCommandsState {
   const active = !cypher && isCommandInput(text, commands);
   const dismissed = dismissedFor === text;
   const snap =
-    cypher || rt === null ? null : rt.deriveCommands(text, commands, drivesOf, highlight, feedback);
+    cypher || rt === null
+      ? null
+      : rt.deriveCommands(text, commands, drivesOf, highlight, feedback, opts.saved);
   const open = unfolded && !cypher && !dismissed && (active || (snap?.suggestions.length ?? 0) > 0);
   const actions = { ...opts, setFeedback, setHighlight, setDismissed: setDismissedFor, runSeq };
 
@@ -113,7 +118,8 @@ export function useBarCommands(opts: UseBarCommandsOptions): BarCommandsState {
       }
       event.preventDefault();
       event.stopPropagation();
-      onCancelSearch();
+      // A command asked nothing: an answer that stands is an earlier question's.
+      if (!active) onCancelSearch();
       void load().then((mod) => {
         setRt(mod);
         mod.finishDeferredKey(event.key, text, commands, drivesOf, actions);

@@ -66,9 +66,13 @@ import type { FinderHit } from "./atlas";
 import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { NodeTimes } from "./node-times";
 import { pageAt } from "./page-at";
 import { NO_PAGE_PARTS } from "./page-parts";
+import { CommandRow, type CommandRowProps } from "./places/command-row";
 import { usePressed } from "./pressed";
+import { type PressedRowProps, usePressedRow } from "./pressed-row";
+import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -462,7 +466,7 @@ function SummaryHighlight({
 
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
-export interface WaterInspectorProps {
+export interface WaterInspectorProps extends PressedRowProps {
   /** The inspected file as the list or the search has it: it may be a page of Keeperbook. */
   file?: FinderHit | null;
   /** The inspected node, by its id in `drive`; `null` while there is none. */
@@ -514,6 +518,8 @@ export interface WaterInspectorProps {
   }): void;
   onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
+  /** The command of the inspected node, while it is saved (MW/AD-3). */
+  command?: CommandRowProps;
 }
 
 /** What the graph knows stands there without it, and its failure is in the log. */
@@ -530,6 +536,7 @@ export function WaterInspector(props: WaterInspectorProps) {
   );
   const PageFacts = usePressed(parts.facts, page !== null, NOBODY);
   const inspector = useInspector(props.drive, props.node, props.tick);
+  usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
   const heading = useId();
@@ -895,6 +902,8 @@ export function WaterInspector(props: WaterInspectorProps) {
           </div>
         )}
 
+        {props.command !== undefined && <CommandRow {...props.command} />}
+
         {model !== null &&
           shown !== null &&
           (!isExpanded ? (
@@ -1029,6 +1038,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                     </>
                   )}
                   {page !== null && PageFacts !== null && <PageFacts at={page} />}
+                  <NodeTimes times={model.times} />
                 </div>
 
                 <div className="journey-water-end">
@@ -1050,6 +1060,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   )}
                 </div>
               </div>
+              <ReferenceLine model={model} />
             </>
           ) : (
             <div className="journey-water-expanded" data-testid="journey-inspector-details">
@@ -1072,6 +1083,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   <p className="journey-water-sub">{subtitle}</p>
                 </div>
               </div>
+              <ReferenceLine model={model} />
               {model.read_only_reason != null && (
                 <p className="journey-water-quiet">{model.read_only_reason}</p>
               )}
@@ -1094,6 +1106,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       <span className="journey-value">{longDate(model.node.date)}</span>
                     </WaterField>
                   )}
+                  <NodeTimes times={model.times} properties />
                   <WaterField label="Priority" field="priority" inspector={inspector}>
                     {inspector.editing ? (
                       <select

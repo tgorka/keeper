@@ -32,6 +32,7 @@ import {
   shortDate,
   variantsLine,
 } from "./layout";
+import { ReferenceMark, referenceWords } from "./reference";
 import { Said } from "./said";
 
 export type StonePlace = "river" | "parent" | "right" | "source";
@@ -150,6 +151,7 @@ function StoneBody({
                     <Link2 className="journey-row-icon" aria-hidden />
                   )}
                   <span className="journey-row-title">{row.node.title}</span>
+                  <ReferenceMark node={row.node} />
                   {row.variants !== undefined && (
                     <span className="journey-row-variants">{variantsLine(row.variants)}</span>
                   )}
@@ -327,7 +329,11 @@ export function Stone(props: StoneProps) {
             className="journey-stone-button"
             data-stone-button={stone.node.id}
             aria-current={current || props.here ? "location" : undefined}
-            aria-label={props.eyebrow === undefined ? undefined : `${eyebrow} ${stone.node.title}`}
+            aria-label={
+              props.eyebrow === undefined
+                ? undefined
+                : `${eyebrow} ${stone.node.title}${referenceWords(stone.node)}`
+            }
             aria-describedby={lines > 0 ? said : undefined}
             onClick={(event) => {
               event.stopPropagation();
@@ -346,6 +352,7 @@ export function Stone(props: StoneProps) {
             >
               {stone.node.title}
             </span>
+            <ReferenceMark node={stone.node} />
             <NodeDrives id={stone.node.id} />
             {!current && !parent && count > 0 && (
               <span className="journey-chip">

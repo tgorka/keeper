@@ -72,7 +72,7 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
 }
 
 const joins = ({ joins: all }: Trial["ledger"]) =>
-  `${all.length} joins, slowest ${Math.max(0, ...all.map(({ ms }) => ms))} ms, wrongly offline ${all.filter(({ wrongly }) => wrongly).length}`;
+  `${all.length} joins, slowest ${Math.max(0, ...all.map(({ ms }) => ms))} ms, wrongly offline ${all.filter(({ wrongly }) => wrongly).length}, each: ${all.map(({ ms }) => ms).join(" ")}`;
 
 describe.skipIf(missing !== null)(
   `random people through ${THROUGH}${missing ? ` (${missing})` : ""}`,

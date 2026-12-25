@@ -119,14 +119,20 @@ export function useLinks(
   const key = [...new Set(wanted)].sort().join("\n");
   // A drive that has come says nothing of itself: what was away in it is looked for again.
   const missing = atlas?.missing.map((one) => one.domain).join() ?? "";
+  /** What was asked for in this round: another list of links reads only what is new in it. */
   // biome-ignore lint/correctness/useExhaustiveDependencies: each round reads what is known again.
+  const asked = useMemo(() => new Set<string>(), [client, atlas, round, missing]);
+  const current = useRef(asked);
+  current.current = asked;
   useEffect(() => {
-    if (atlas === null || key === "") return;
-    let live = true;
+    const unread = key.split("\n").filter((link) => link !== "" && !asked.has(link));
+    if (atlas === null || unread.length === 0) return;
+    for (const link of unread) asked.add(link);
     void Promise.all(
-      key.split("\n").map(async (link) => [link, await locateLink(client, atlas, link)] as const),
+      unread.map(async (link) => [link, await locateLink(client, atlas, link)] as const),
     ).then((read) => {
-      if (!live) return;
+      for (const [link, state] of read) if (state === "failed") asked.delete(link);
+      if (current.current !== asked) return;
       setKnown((held) => {
         const next = new Map(held);
         // What could not be read now keeps what it said before.
@@ -136,10 +142,7 @@ export function useLinks(
         return next;
       });
     });
-    return () => {
-      live = false;
-    };
-  }, [client, atlas, key, round, missing]);
+  }, [client, atlas, key, asked]);
 
   return useMemo(
     () => ({

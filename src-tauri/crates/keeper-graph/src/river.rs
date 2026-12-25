@@ -45,11 +45,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
+use keeper_graph_api::live::SETTINGS;
 use keeper_graph_api::{
     GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphPropertyVm, GraphRiverBankVm,
     GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
-    GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStoneMode,
-    GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, GraphWriter, River, RIVER_LIMITS,
+    GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStandsFor,
+    GraphStoneMode, GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, GraphWriter, River,
+    RIVER_LIMITS,
 };
 use keeper_ports::server::ServerUrl;
 use keeper_ports::Source;
@@ -57,16 +59,18 @@ use serde_json::{json, Map, Value};
 use tracing::field::Empty;
 
 use crate::level;
+use crate::paths;
 use crate::protocol::file_ref::{self, PROFILE_VERSION};
 use crate::protocol::locator;
 use crate::protocol::okf::{
-    admits_module, admits_priority, MAX_TAG_LEVELS, MODULE, PRIORITY, PRIORITY_MAX, TAG, VARIANT_OF,
+    admits_module, admits_priority, CONFIGURES, MAX_TAG_LEVELS, MODULE, PRIORITY, PRIORITY_MAX,
+    TAG, VARIANT_OF,
 };
 use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
 use crate::queue::{Binding, GraphQueue};
 use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
-use crate::writer;
+use crate::{times, writer};
 
 /// The relation a document's link is (`okf-profile.json`).
 pub const LINKS_TO: &str = "okf:links_to";
@@ -145,10 +149,30 @@ macro_rules! number_sql {
 }
 const NUMBER: &str = number_sql!();
 
+/// What node `n`'s edges say of what it stands for ([`stands_for`]): `configures`
+/// where it configures something, `settings` where it lies directly in a folder of
+/// the module [`SETTINGS`].
+macro_rules! place_sql {
+    () => {
+        "(CASE WHEN EXISTS (SELECT 1 FROM kg_edges sc WHERE sc.graph = n.graph \
+           AND sc.from_id = n.id AND sc.type = 'keeper:configures' \
+           AND sc.lifecycle = 'active') THEN 'configures' \
+         WHEN EXISTS (SELECT 1 FROM kg_edges sh CROSS JOIN kg_nodes sf \
+           ON sf.graph = sh.graph AND sf.id = sh.from_id \
+           WHERE sh.graph = n.graph AND sh.to_id = n.id AND sh.type = 'contains' \
+           AND sh.lifecycle = 'active' AND sf.kind = 'Collection' \
+           AND sf.lifecycle = 'active' AND sf.merged_into_id IS NULL \
+           AND json_extract(sf.properties, '$.\"keeper:module\"') = 'settings') \
+         THEN 'settings' END)"
+    };
+}
+
 /// A node's columns as the river reads them (`n`): its number only when it
 /// is a valid priority, its module and its tag only when they are a
 /// collection's text, its date only when it is text or a number, its source
-/// only when that has a kind, its view only when it is an object.
+/// only when that has a kind, its view only when it is an object. `names` is the
+/// text that would name an entry of the drive (`file_ref`), `place` what its edges
+/// say of it.
 pub(crate) const NODE: &str = concat!(
     "n.id AS id, n.kind AS kind, n.title AS title, ",
     number_sql!(),
@@ -163,6 +187,12 @@ pub(crate) const NODE: &str = concat!(
        THEN CAST(json_extract(n.properties, '$.\"okf:extra\".date') AS TEXT) END AS date, \
      CASE WHEN json_type(n.properties, '$.\"$locator\".kind') = 'text' \
        THEN json_extract(n.properties, '$.\"$locator\".kind') END AS source, \
+     CASE WHEN n.kind = 'Resource' \
+       AND json_extract(n.properties, '$.\"$locator\".kind') = 'internal' \
+       THEN json_extract(n.properties, '$.\"$locator\".locator') \
+       ELSE json_extract(n.properties, '$.\"okf:directory\"') END AS names, ",
+    place_sql!(),
+    " AS place, \
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".keeper.view') = 'object' \
        THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view"
 );
@@ -482,6 +512,54 @@ fn lock(key: &str) -> GraphLock {
     }
 }
 
+// ── what a node stands for ─────────────────────────────────────────────
+
+/// The entry of `domain` that a node of `kind` names: a `Resource` by its
+/// `internal` locator, a `Collection` by its `okf:directory`, as `names` has it.
+fn entry_of(domain: &str, kind: &str, source: Option<&str>, names: Option<&str>) -> Option<String> {
+    (kind == "Collection" || (kind == "Resource" && source == Some("internal")))
+        .then(|| names.and_then(file_ref::parse))
+        .flatten()
+        .filter(|target| target.domain == domain)
+        .map(|target| target.entry_id)
+}
+
+/// What decides what a node stands for, as [`NODE`]'s columns have it.
+struct Stands<'a> {
+    kind: &'a str,
+    module: Option<&'a str>,
+    /// Its locator's kind.
+    source: Option<&'a str>,
+    /// It has a text that would name an entry, whatever that names.
+    named: bool,
+    /// It names an entry of its own domain ([`entry_of`]).
+    entry: bool,
+    place: Option<&'a str>,
+}
+
+/// What a node stands for in its drive (D-109), the first that is so: it is
+/// outside keeper (`source` says it), a setting, a folder or a file, in the graph
+/// alone. One that names an entry nobody can find here says nothing.
+fn stands_for(node: &Stands<'_>) -> Option<GraphStandsFor> {
+    if node.source.is_some_and(|kind| kind != "internal") {
+        None
+    } else if node.place == Some("configures") {
+        Some(GraphStandsFor::Setting)
+    } else if node.entry {
+        if node.module == Some(SETTINGS) || node.place == Some("settings") {
+            Some(GraphStandsFor::Setting)
+        } else if node.kind == "Collection" {
+            Some(GraphStandsFor::Folder)
+        } else {
+            Some(GraphStandsFor::File)
+        }
+    } else if node.source.is_none() && !node.named {
+        Some(GraphStandsFor::Graph)
+    } else {
+        None
+    }
+}
+
 // ── rows read ──────────────────────────────────────────────────────────
 
 /// The tag a collection's `keeper:tag` defines: `value` as every tag is read,
@@ -501,21 +579,34 @@ impl Item {
     pub(crate) fn of(row: &Map<String, Value>, domain: &str) -> Option<Self> {
         let id = text(row, "id")?;
         let number = row.get("number").and_then(number);
+        let kind = text(row, "kind")?;
+        let module = row
+            .get("module")
+            .filter(|module| admits_module(module))
+            .and(text(row, "module"));
+        let source = text(row, "source");
+        let names = text(row, "names");
+        let stands_for = stands_for(&Stands {
+            kind: &kind,
+            module: module.as_deref(),
+            source: source.as_deref(),
+            named: row.get("names").is_some_and(|names| !names.is_null()),
+            entry: entry_of(domain, &kind, source.as_deref(), names.as_deref()).is_some(),
+            place: row.get("place").and_then(Value::as_str),
+        });
         Some(Self {
             node: GraphRiverNodeVm {
                 link: keeper_graph_api::node_link(domain, &id),
-                kind: text(row, "kind")?,
+                kind,
                 title: text(row, "title").unwrap_or_default(),
                 priority: priority(number),
                 priority_number: number,
                 importance: None,
-                module: row
-                    .get("module")
-                    .filter(|module| admits_module(module))
-                    .and(text(row, "module")),
+                module,
                 tag: text(row, "tag").and_then(|tag| defined_tag(&tag)),
                 date: text(row, "date"),
-                source: text(row, "source").filter(|kind| kind != "internal"),
+                source: source.filter(|kind| kind != "internal"),
+                stands_for,
                 id,
             },
             view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -960,9 +1051,26 @@ impl Reader<'_> {
             .collect())
     }
 
-    /// The nodes tied to `id` by `keeper:variant_of`: its variants, or with `up`
-    /// what it is one of; by title, at most `most`.
-    fn tied(&self, id: &str, up: bool, most: usize) -> Result<Vec<Item>, ReadError> {
+    /// What `id`'s edges say of what it stands for, as [`NODE`] has it.
+    fn place(&self, id: &str) -> Result<Option<String>, ReadError> {
+        let sql = concat!(
+            "SELECT ",
+            place_sql!(),
+            " AS place FROM (SELECT ?1 AS graph, ?2 AS id) n"
+        );
+        let rows = self.query(sql, &[json!(self.domain), json!(id)])?;
+        Ok(rows.first().and_then(|row| text(row, "place")))
+    }
+
+    /// The nodes tied to `id` by `relation`, or with `up` those `id` is tied to; by
+    /// title, at most `most`. Its variants are tied to a main file.
+    fn tied(
+        &self,
+        id: &str,
+        relation: &str,
+        up: bool,
+        most: usize,
+    ) -> Result<Vec<Item>, ReadError> {
         let (near, far) = if up {
             ("from_id", "to_id")
         } else {
@@ -971,7 +1079,7 @@ impl Reader<'_> {
         let sql = format!(
             "SELECT DISTINCT {NODE} FROM kg_edges e CROSS JOIN kg_nodes n \
                ON n.graph = e.graph AND n.id = e.{far} \
-             WHERE e.graph = ?1 AND e.{near} = ?2 AND e.type = '{VARIANT_OF}' \
+             WHERE e.graph = ?1 AND e.{near} = ?2 AND e.type = '{relation}' \
              AND e.lifecycle = 'active' AND {ACTIVE} AND n.id <> ?2 \
              ORDER BY n.title, n.id LIMIT ?3"
         );
@@ -1927,12 +2035,27 @@ fn locator_vm(envelope: &Value) -> GraphLocatorVm {
             .then(|| locator.as_deref().and_then(file_ref::parse))
             .flatten()
             .map(|target| target.entry_id),
+        path: None,
         kind: field("kind"),
         management: field("management"),
         format: field("format"),
         locator,
         written_by: None,
         needs_sign_in: ui::source_edits::needs_sign_in(envelope),
+    }
+}
+
+/// What a folder of a drive is named by: its `path`, once that is known.
+fn folder_vm() -> GraphLocatorVm {
+    GraphLocatorVm {
+        kind: Some("internal".to_owned()),
+        management: None,
+        locator: None,
+        entry_id: None,
+        path: None,
+        format: None,
+        written_by: None,
+        needs_sign_in: false,
     }
 }
 
@@ -2003,6 +2126,30 @@ pub fn view_node(
             None => Some(GraphWriter::Me),
         };
     }
+    let kind = locator.as_ref().and_then(|named| named.kind.clone());
+    let names = match kind.as_deref() {
+        Some("internal") if node.kind == "Resource" => {
+            value_of(locator::MEMBER).and_then(|envelope| envelope.get("locator"))
+        }
+        _ => value_of(file_ref::DIRECTORY),
+    };
+    let entry = entry_of(
+        &source.database,
+        &node.kind,
+        kind.as_deref(),
+        names.and_then(Value::as_str),
+    );
+    let stands_for = stands_for(&Stands {
+        kind: &node.kind,
+        module: module.as_deref(),
+        source: kind.as_deref(),
+        named: names.is_some_and(|names| !names.is_null()),
+        entry: entry.is_some(),
+        place: reader.place(&node.id)?.as_deref(),
+    });
+    if let Some(entry) = entry.filter(|_| outside.is_none()) {
+        locator.get_or_insert_with(folder_vm).path = paths::path_of(&reader, &entry)?;
+    }
     let parent = reader
         .holders(std::slice::from_ref(&node.id))?
         .remove(&node.id)
@@ -2021,8 +2168,9 @@ pub fn view_node(
         .collect();
     let incoming_total = reader.incoming_total(&node.id)?;
     let nodes = |items: Vec<Item>| items.into_iter().map(|item| item.node).collect::<Vec<_>>();
-    let variants = nodes(reader.tied(&node.id, false, MAX_LINKS)?);
-    let variant_of = nodes(reader.tied(&node.id, true, 1)?).pop();
+    let variants = nodes(reader.tied(&node.id, VARIANT_OF, false, MAX_LINKS)?);
+    let variant_of = nodes(reader.tied(&node.id, VARIANT_OF, true, 1)?).pop();
+    let configures = nodes(reader.tied(&node.id, CONFIGURES, true, MAX_LINKS)?);
     let keys: Map<String, Value> = properties
         .iter()
         .map(|p| (p.key.clone(), p.value.clone()))
@@ -2031,6 +2179,10 @@ pub fn view_node(
         && ui::version_edits::names_a_file(&node.kind, &keys)
         && graph.declares(VARIANT_OF);
     let parent_lock = ui::parent_locked(&keys).then(|| ui::PARENT_LOCK.to_owned());
+    let times = match node.revision {
+        Some(_) => times::of(&graph, source, &node.id)?,
+        None => None,
+    };
     // A commit may have landed since the description was read.
     let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
         .sentences
@@ -2052,11 +2204,13 @@ pub fn view_node(
             tag,
             date,
             source: outside,
+            stands_for,
         },
         description: node.description.clone(),
         sentence,
         lifecycle: node.lifecycle.clone(),
         node_revision: node.revision.clone(),
+        times,
         parent,
         tags: node.tags.iter().map(|t| t.text.clone()).collect(),
         tags_removing: node
@@ -2071,6 +2225,7 @@ pub fn view_node(
         incoming_total,
         variants,
         variant_of,
+        configures,
         can_vary,
         view,
         editable: node.editable,

@@ -8,6 +8,7 @@ import { DictationMic, insertDictatedText } from "@/components/voice/dictation-m
 import type { RegistryCommandVm } from "@/lib/ipc/gen/RegistryCommandVm";
 import type { JourneyCommandsShell } from "../shell-port";
 import { CommandMenu } from "./command-menu";
+import { isSlashSyntax } from "./detect";
 import { openNixi } from "./nixi";
 import {
   type CommandSuggestion,
@@ -17,14 +18,58 @@ import {
   type ParsedCommand,
   parseCommand,
 } from "./parser";
+import {
+  type ParsedSaved,
+  parseSaved,
+  type SavedCommand,
+  type SavedInBar,
+  savedCommands,
+  startingAs,
+} from "./saved";
 
 export { CommandMenu, commandCompletions, commandSummary, nextIndex, openNixi, parseCommand };
 
+/** One line of the list; `saved` is what a thing the person saved leads to. */
+export interface BarSuggestion extends CommandSuggestion {
+  saved?: SavedCommand;
+}
+
 export interface CommandRuntimeSnapshot {
-  parsed: ParsedCommand;
-  suggestions: readonly CommandSuggestion[];
+  parsed: ParsedCommand | ParsedSaved;
+  suggestions: readonly BarSuggestion[];
   highlight: number;
   message: { tone: "error" | "hint"; text: string } | null;
+}
+
+/** keeper's own commands come first and win; the saved ones are asked where those know no answer. */
+function read(
+  text: string,
+  commands: readonly RegistryCommandVm[],
+  drivesOf: DrivesLookup,
+  inBar: SavedInBar | undefined,
+): Pick<CommandRuntimeSnapshot, "parsed" | "suggestions"> {
+  const parsed = parseCommand(text, commands, drivesOf);
+  const suggestions = commandCompletions(text, commands, drivesOf);
+  if (inBar === undefined || !isSlashSyntax(text.trim())) return { parsed, suggestions };
+  const saved = savedCommands(inBar.places);
+  const open = parsed.kind === "incomplete";
+  const unknown = parsed.kind === "error" && parsed.code === "unknown";
+  const its = open || unknown ? parseSaved(text, saved) : null;
+  return {
+    // One that only begins so leaves keeper's own sentence.
+    parsed: its === null || (open && its.kind === "incomplete") ? parsed : its,
+    suggestions: [
+      ...suggestions,
+      ...startingAs(text, saved).map((one) => ({
+        id: `saved:${one.key}`,
+        label: `/${one.name}`,
+        hint: one.detail,
+        insert: `/${one.name}`,
+        complete: true,
+        saved: one,
+      })),
+    ],
+  };
 }
 
 export function deriveCommands(
@@ -33,12 +78,14 @@ export function deriveCommands(
   drivesOf: DrivesLookup,
   highlight: number,
   feedback: string | null,
+  inBar?: SavedInBar,
 ): CommandRuntimeSnapshot {
-  const parsed = parseCommand(text, commands, drivesOf);
-  const suggestions = commandCompletions(text, commands, drivesOf);
+  const { parsed, suggestions } = read(text, commands, drivesOf, inBar);
   const safeHighlight = suggestions.length === 0 ? 0 : Math.min(highlight, suggestions.length - 1);
+  const going = suggestions[safeHighlight]?.saved ?? (parsed.kind === "go" ? parsed.saved : null);
   let message: CommandRuntimeSnapshot["message"] = null;
   if (feedback !== null) message = { tone: "error", text: feedback };
+  else if (going !== null) message = { tone: "hint", text: `Enter goes to ${going.title}.` };
   else if (parsed.kind === "error") message = { tone: "error", text: parsed.message };
   else if (parsed.kind === "run") message = { tone: "hint", text: commandSummary(parsed) };
   else if (parsed.kind === "incomplete" && suggestions.length === 0) {
@@ -49,6 +96,7 @@ export function deriveCommands(
 
 export interface CommandActions {
   shell?: JourneyCommandsShell;
+  saved?: SavedInBar;
   onText(text: string): void;
   getInput?(): HTMLInputElement | null;
   onOpenCypher(): void;
@@ -110,6 +158,22 @@ export function executeCommand(
   actions.setFeedback(`Command ${command.module}::${command.action} has no handler here.`);
 }
 
+/** Go to a saved thing; what this window has not is said, and the bar stays. */
+function goSaved({ pin, title }: SavedCommand, actions: CommandActions): void {
+  // What an earlier command still answers is not said over this one.
+  actions.runSeq.current += 1;
+  const went = actions.saved?.go(pin) === true;
+  actions.setFeedback(went ? null : `${title} is not in this window.`);
+}
+
+/** Do what the text says, or say why not. */
+function enter(parsed: CommandRuntimeSnapshot["parsed"], actions: CommandActions): void {
+  if (parsed.kind === "run") executeCommand(parsed, actions);
+  else if (parsed.kind === "go") goSaved(parsed.saved, actions);
+  else if (parsed.kind === "incomplete") actions.setFeedback(parsed.reason);
+  else if (parsed.kind === "error") actions.setFeedback(parsed.message);
+}
+
 export function acceptSuggestion(suggestion: CommandSuggestion, actions: CommandActions): void {
   actions.setFeedback(null);
   actions.setDismissed(null);
@@ -154,9 +218,11 @@ export function handleCommandKey(
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     event.stopPropagation();
-    if (parsed.kind === "run") executeCommand(parsed, actions);
-    else if (parsed.kind === "incomplete") actions.setFeedback(parsed.reason);
-    else if (parsed.kind === "error") actions.setFeedback(parsed.message);
+    const marked = open ? suggestions[highlight]?.saved : undefined;
+    if (marked !== undefined) goSaved(marked, actions);
+    else enter(parsed, actions);
+    // What is said stands where the list does.
+    if (dismissed) actions.setDismissed(null);
     return true;
   }
   return false;
@@ -169,15 +235,12 @@ export function finishDeferredKey(
   drivesOf: DrivesLookup,
   actions: CommandActions,
 ): void {
+  const { parsed, suggestions } = read(text, commands, drivesOf, actions.saved);
   if (key === "Tab") {
-    const first = commandCompletions(text, commands, drivesOf)[0];
-    if (first !== undefined) acceptSuggestion(first, actions);
+    if (suggestions[0] !== undefined) acceptSuggestion(suggestions[0], actions);
     return;
   }
-  const parsed = parseCommand(text, commands, drivesOf);
-  if (parsed.kind === "run") executeCommand(parsed, actions);
-  else if (parsed.kind === "incomplete") actions.setFeedback(parsed.reason);
-  else if (parsed.kind === "error") actions.setFeedback(parsed.message);
+  enter(parsed, actions);
 }
 
 export function renderCommandMenu(
@@ -192,7 +255,8 @@ export function renderCommandMenu(
       suggestions: snap.suggestions,
       highlight: snap.highlight,
       message: snap.message,
-      accept: (item) => acceptSuggestion(item, actions),
+      accept: (item) =>
+        item.saved === undefined ? acceptSuggestion(item, actions) : goSaved(item.saved, actions),
     },
   });
 }
