@@ -33,7 +33,7 @@ const SEARCHES_MAX = 64;
 const QUESTION_MAX = 20 * 1024;
 const VISITS_MAX = 500;
 /** The slash commands keeper has itself. */
-const OWN = ["nixi", "recording"];
+const OWN = ["cypher", "nixi", "recording"];
 
 const FIRST: JourneyPlacesVm = {
   pins: [
