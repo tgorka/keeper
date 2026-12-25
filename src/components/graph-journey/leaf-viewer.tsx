@@ -99,7 +99,6 @@ import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import type { HostFrame, HostStand } from "./open-file/frame-store";
 import { type LeafActs, leafSays } from "./open-file/leaf-says";
-import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
 export { leafViewerKind };
@@ -350,6 +349,7 @@ type ActionDialogComponent = typeof import("./journey-action-dialog").JourneyAct
 let cachedActionDialog: ActionDialogComponent | null = null;
 type LiveStatusBarComponent = typeof import("@/components/viewers/live/live-file").LiveStatusBar;
 let cachedLiveStatusBar: LiveStatusBarComponent | null = null;
+type ContextMenuView = typeof import("./river-menu").RiverContextMenu;
 const logLeafFailure = logFailure("journey.leafViewer");
 
 async function ensurePdfCanvasViewer(): Promise<PdfCanvasViewerComponent> {
@@ -764,6 +764,16 @@ export function LeafViewer({
   const [external, setExternal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
+  /** Most who read a file never ask for its menu: the first who does loads it. */
+  const [ContextMenu, setContextMenu] = useState<ContextMenuView | null>(null);
+  useEffect(() => {
+    if (menu !== null) {
+      import("./river-menu").then(
+        ({ RiverContextMenu }) => setContextMenu(() => RiverContextMenu),
+        logLeafFailure,
+      );
+    }
+  }, [menu]);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [saves, setSaves] = useState(0);
   const [bothOpen, setBothOpen] = useState(false);
@@ -2348,7 +2358,7 @@ export function LeafViewer({
           </button>
         </footer>
       )}
-      <RiverContextMenu menu={menu} onClose={() => setMenu(null)} />
+      {ContextMenu !== null && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
       {actionDialog !== null && ActionDialogView !== null && (
         <ActionDialogView
           request={actionDialog}
