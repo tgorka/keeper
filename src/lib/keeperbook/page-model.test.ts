@@ -235,6 +235,21 @@ describe("what the model does not understand", () => {
     expect(model.doc.bands).toHaveLength(1);
   });
 
+  it("is told by band, for as long as it is there", () => {
+    const strange = '<aside data-future="7">someone\'s work, a new kind of thing</aside>\n';
+    const start = newPageText({ title: "x", bands: 3 });
+    const model = createPageModel(start);
+    expect(model.doc.unread.size).toBe(0);
+    model.acceptRemote(start.replace("</section>\n", `${strange}</section>\n`));
+    expect([...model.doc.unread]).toEqual([band(model, 0)]);
+    // An act beside it does not make a new set of it.
+    const { unread } = model.doc;
+    act(model, (m) => m.apply({ kind: "add", elements: [stroke({ band: band(m, 2) })] }));
+    expect(model.doc.unread).toBe(unread);
+    model.acceptRemote(model.text.replace(strange, ""));
+    expect(model.doc.unread.size).toBe(0);
+  });
+
   it("goes along with an element: a foreign ink and recognised words", () => {
     const line =
       '<svg id="a000000001" class="s violet" style="left:10px;top:1px" data-text="lake"><path d="m0 0 9 9"/></svg>\n';
@@ -250,6 +265,29 @@ describe("what the model does not understand", () => {
     );
     expect(model.text).toContain('class="s red"');
     expect(model.text).not.toContain("data-text");
+  });
+});
+
+describe("writing below the page's last row", () => {
+  it.each(["add", "replace"] as const)("%s and the rows it needs are one act", (kind) => {
+    const model = open(4);
+    const mine = stroke({ band: band(model, 0) });
+    if (kind === "replace") model.apply({ kind: "add", elements: [mine] });
+    const before = model.doc;
+    // Row 7 is not there yet: 190 below the top of the last one, in whatever order the act is put together.
+    const low = { ...mine, band: band(model, 3), y: 190 };
+    act(model, (m) =>
+      m.apply([
+        { kind, elements: [low] },
+        { kind: "room", before: null, count: 24 },
+      ]),
+    );
+    expect(model.doc.bands).toHaveLength(28);
+    expect(model.doc.elements.get(mine.id)).toMatchObject({ band: band(model, 7), y: 30 });
+    act(model, (m) => m.undo());
+    expect(model.doc.bands).toHaveLength(4);
+    expect([...model.doc.elements.keys()]).toEqual([...before.elements.keys()]);
+    expect(model.canUndo).toBe(kind === "replace");
   });
 });
 

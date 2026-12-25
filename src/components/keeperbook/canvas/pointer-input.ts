@@ -1,4 +1,5 @@
 import { ELEMENT_ATTRIBUTE } from "@/lib/keeperbook/tools";
+import { BAND_HEIGHT } from "@/lib/keeperbook/types";
 import {
   CarryGesture,
   EraseGesture,
@@ -87,6 +88,8 @@ export class PointerInput {
   private penSeen = false;
   private hovering = false;
   private lastPen = Number.NEGATIVE_INFINITY;
+  /** Room made by keys: no pointer holds it. */
+  private keyed: RoomGesture | null = null;
 
   constructor(private readonly stage: Stage) {
     stage.penNear = () => this.penHere();
@@ -144,6 +147,7 @@ export class PointerInput {
     if (e.pointerType === "pen") {
       this.sawPen();
     }
+    this.dropKeyed();
     if (target?.closest(`[${ROOM_HANDLE}]`)) {
       this.takeRoomHandle(e);
       return;
@@ -262,8 +266,9 @@ export class PointerInput {
       case "pen":
       case "marker": {
         stage.select([]);
-        const native = e.pointerType === "pen" && stage.input.native !== null;
-        return new StrokeGesture(stage, at, tools.tool === "marker", native);
+        const native = e.pointerType === "pen" ? stage.input.native : null;
+        const drawing = native?.drawing === true;
+        return new StrokeGesture(stage, at, tools.tool === "marker", native !== null, drawing);
       }
       case "eraser":
         return new EraseGesture(stage, at);
@@ -283,7 +288,27 @@ export class PointerInput {
     }
   }
 
+  /**
+   * A mouse or a pen that moves without touching: whatever its pointer still holds ended where it last touched, though nobody
+   * said so. The way since then is no ink and rubs out nothing.
+   */
+  private contactOver(e: PointerEvent): void {
+    const touches = e.buttons !== 0 || (e.pointerType === "pen" && e.pressure > 0);
+    if (e.pointerType === "touch" || touches) {
+      return;
+    }
+    const { writer } = this;
+    if (writer?.type === e.pointerType) {
+      this.writer = null;
+      writer.gesture.finish();
+    }
+    if (this.dragger === e.pointerId) {
+      this.stopDrag("stay");
+    }
+  }
+
   move(e: PenEvent): void {
+    this.contactOver(e);
     if (e.pointerType === "pen") {
       this.hovering = true;
       this.sawPen();
@@ -347,6 +372,21 @@ export class PointerInput {
     }
   }
 
+  /** The pointer's events go elsewhere from now on. That is no reading: the gesture ends with the last one it had. */
+  lost(e: PointerEvent): void {
+    this.palms.delete(e.pointerId);
+    if (this.writer?.id === e.pointerId) {
+      const { gesture } = this.writer;
+      this.writer = null;
+      this.touches.delete(e.pointerId);
+      gesture.finish();
+    } else if (this.touches.has(e.pointerId)) {
+      this.touchUp(e.pointerId, false);
+    } else if (this.dragger === e.pointerId) {
+      this.stopDrag("stay");
+    }
+  }
+
   /** The system took a pointer away: this one and no other. What it wrote stays (INV-1). */
   cancel(e: PointerEvent): void {
     this.palms.delete(e.pointerId);
@@ -391,7 +431,8 @@ export class PointerInput {
 
   /** Whether something was under way; then it is as if it had not begun. */
   abort(): boolean {
-    const had = this.writer !== null || this.drag !== null;
+    const had = this.writer !== null || this.drag !== null || this.keyed !== null;
+    this.dropKeyed();
     const gesture = this.writer?.gesture;
     this.writer = null;
     for (const id of this.touches.keys()) {
@@ -407,6 +448,7 @@ export class PointerInput {
 
   /** The window lost its focus or the page goes: nothing written is lost. */
   finishAll(): void {
+    this.dropKeyed();
     const gesture = this.writer?.gesture;
     this.writer = null;
     this.touches.clear();
@@ -418,6 +460,41 @@ export class PointerInput {
     if (this.drag) {
       this.stopDrag("stay");
     }
+  }
+
+  // --- making room by keys (design §8) ----------------------------------------------------------------
+
+  dropKeyed(): void {
+    const { keyed } = this;
+    this.keyed = null;
+    keyed?.drop();
+  }
+
+  /** Arrows choose the row, plus and minus how many, Enter does it; Escape is `abort`. Answers whether the key was for this. */
+  roomKey(key: string): boolean {
+    const { stage, keyed } = this;
+    const keys = ["ArrowUp", "ArrowDown", "+", "=", "-", "Enter"];
+    if (!keys.includes(key) || stage.input.tools.tool !== "room" || !stage.input.writable) {
+      return false;
+    }
+    if (!keyed) {
+      if (stage.gesture) {
+        return false;
+      }
+      stage.stopMotion();
+      const middle = stage.view.y + stage.height / 2 / stage.view.scale;
+      this.keyed = new RoomGesture(stage, { cut: Math.round(middle / BAND_HEIGHT) });
+      // It begins with one row to add; minus asks for one to go.
+      this.keyed.count(key === "-" ? -2 : 0);
+    } else if (key === "Enter") {
+      this.keyed = null;
+      keyed.finish();
+    } else if (key === "ArrowUp" || key === "ArrowDown") {
+      keyed.step(key === "ArrowUp" ? -1 : 1);
+    } else {
+      keyed.count(key === "-" ? -1 : 1);
+    }
+    return true;
   }
 
   // --- touches -----------------------------------------------------------------------------------------
@@ -432,14 +509,16 @@ export class PointerInput {
     const at = this.reading(e);
     const now = performance.now();
     if (this.writer) {
-      // A second finger: a stroke just begun was the start of a pinch, a longer one is meant.
-      if (now - this.writer.since > TENTATIVE_MS) {
-        this.palms.add(e.pointerId);
-        return;
-      }
-      const { gesture } = this.writer;
+      // A second finger always moves the page. What the first had just begun was the start of that; older ink is meant and
+      // stays as far as it was drawn.
+      const { gesture, since } = this.writer;
       this.writer = null;
-      gesture.drop();
+      const ink = gesture.kind === "stroke" || gesture.kind === "erase";
+      if (ink && now - since >= TENTATIVE_MS) {
+        gesture.finish();
+      } else {
+        gesture.drop();
+      }
     }
     this.stage.stopMotion();
     this.touches.set(e.pointerId, {

@@ -108,6 +108,11 @@ export interface PageDoc {
   readonly bands: readonly Band[];
   /** In drawing order: highlights, pictures, text, ink; within each as they stand in the file. */
   readonly elements: ReadonlyMap<string, PageElement>;
+  /**
+   * Bands with something in them that keeper cannot read. It is kept, may be somebody's work, and is not shown: when
+   * this is not empty, the page says "Some parts of this page can’t be shown."
+   */
+  readonly unread: ReadonlySet<string>;
 }
 
 /** An element without what the model fills in itself. */
@@ -116,7 +121,10 @@ export type NewElement =
   | Omit<TextElement, "id" | "rev">
   | Omit<ImageElement, "id" | "rev">;
 
-/** One act of a person; all its parts are applied and undone together. */
+/**
+ * One act of a person; all its parts are applied and undone together. An element may be given with its last known band and a
+ * `y` beyond it: it stands where that place is, also in rows that the same act puts at the end of the page.
+ */
 export type PageOp =
   | { readonly kind: "add"; readonly elements: readonly PageElement[] }
   | { readonly kind: "remove"; readonly ids: readonly string[] }
@@ -157,6 +165,11 @@ export interface PageModel {
   /** Applies one act of this person. Returns the splices (sorted, not overlapping), `[]` for none. */
   apply(op: PageOp | readonly PageOp[]): readonly TextSplice[];
   /** Undoes this person's last act by element id; never another person's work (KB/AD-9). */
+  /**
+   * For what was begun while this person could still write, when `apply` takes nothing any more (INV-1): it stands on the
+   * page here and in this device's draft, so "Save a copy" holds it, and goes to nobody. Absent where nothing is kept.
+   */
+  keep?(op: PageOp | readonly PageOp[]): readonly TextSplice[];
   undo(): readonly TextSplice[];
   redo(): readonly TextSplice[];
   /** Takes the text as others changed it. Never fails: a line it cannot read is kept as it is. */

@@ -83,6 +83,46 @@ describe("nativeWetInk", () => {
     expect(kinds().slice(4)).toEqual(["release", "start", "dried"]);
   });
 
+  it("is drawing only once the layer has said that it is up and has the style", async () => {
+    const page = await nativeWetInk();
+    expect(page?.drawing).toBe(false);
+    page?.setStyle(STYLE);
+    expect(page?.drawing).toBe(false);
+    await settle();
+    expect(page?.drawing).toBe(true);
+    page?.release();
+    expect(page?.drawing).toBe(false);
+
+    // Back from hidden: the layer does not come up again, though it still takes a look.
+    wetInk.mockImplementation(async (step) => step.kind !== "start");
+    page?.setStyle(STYLE);
+    expect(page?.drawing).toBe(false);
+    await settle();
+    expect(page?.drawing).toBe(false);
+
+    // Asked again with the next style, and there it is.
+    wetInk.mockResolvedValue(true);
+    page?.setStyle(STYLE);
+    await settle();
+    expect(page?.drawing).toBe(true);
+  });
+
+  it("is not drawing for a page another one took the layer from, nor after a style it refused", async () => {
+    const first = await nativeWetInk();
+    first?.setStyle(STYLE);
+    await settle();
+    expect(first?.drawing).toBe(true);
+    const second = await nativeWetInk();
+    expect(first?.drawing).toBe(false);
+    second?.setStyle(STYLE);
+    await settle();
+    expect(second?.drawing).toBe(true);
+    wetInk.mockRejectedValueOnce(new Error("the ink's look is not readable"));
+    second?.setStyle(STYLE);
+    await settle();
+    expect(second?.drawing).toBe(false);
+  });
+
   it("gives the layer to the page that asked last", async () => {
     const pending = nativeWetInk();
     const next = nativeWetInk();

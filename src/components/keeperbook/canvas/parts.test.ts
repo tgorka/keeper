@@ -21,6 +21,7 @@ const doc = (ids: string[], elements: PageElement[] = []): PageDoc => ({
   meta: { title: "", template: "dots", width: 1200 },
   bands: bands(...ids),
   elements: new Map(elements.map((e) => [e.id, e])),
+  unread: new Set(),
 });
 const stroke = (over: Partial<StrokeElement> = {}): StrokeElement => ({
   type: "stroke",

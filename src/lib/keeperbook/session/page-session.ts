@@ -105,6 +105,8 @@ export interface OpenedPage extends PageSession {
   readonly place: PageBirth | null;
   /** Gives the page's file another name in its folder, and the page the title. */
   rename(fileName: string, title: string): Promise<void>;
+  /** The file behind a picture of this page, for a copy in another one; `null` where this device has none. */
+  picture(src: string): Promise<Blob | null>;
   /** Whether this device's queue still has bytes of it: nobody can call them back. */
   readonly isQueued: boolean;
   /** The page was deleted on purpose: nothing of it is kept here, and nothing sent any more. */
@@ -219,6 +221,7 @@ export class Page {
       this.inner,
       (before, splices) => this.onLocal(before, splices),
       () => this.writable,
+      (before, splices) => this.onKept(before, splices),
     );
     this.made =
       this.birth === null
@@ -362,12 +365,26 @@ export class Page {
 
   // ---- What this person does ---------------------------------------------
 
-  private onLocal(before: string, splices: readonly TextSplice[]): void {
-    this.editedMs = Date.now();
-    const text = this.inner.text;
+  private count(before: string, splices: readonly TextSplice[]): void {
     for (const { from, to, insert } of splices) {
       this.bytes += bytesOf(insert).length - bytesOf(before.slice(from, to)).length;
     }
+  }
+
+  /**
+   * A stroke that was under the pen when the right to write went: it is this device's alone. Nothing is sent, neither
+   * now nor by a later save, which ask `writable` themselves.
+   */
+  private onKept(before: string, splices: readonly TextSplice[]): void {
+    this.count(before, splices);
+    this.draftSoon();
+    this.tell();
+  }
+
+  private onLocal(before: string, splices: readonly TextSplice[]): void {
+    this.editedMs = Date.now();
+    const text = this.inner.text;
+    this.count(before, splices);
     this.settled = false;
     const live = this.live;
     if (live !== null) {
@@ -916,6 +933,10 @@ export class Page {
 
   imageUrl(src: string): Promise<string | null> {
     return this.pictures.url(src);
+  }
+
+  picture(src: string): Promise<Blob | null> {
+    return this.pictures.blob(src);
   }
 
   async addImage(file: Blob): Promise<string> {
