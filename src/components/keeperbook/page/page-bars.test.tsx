@@ -153,6 +153,10 @@ describe("the page's bars", () => {
       open();
       expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: true });
       expect(penOnly()).toHaveAttribute("aria-pressed", "true");
+      press("Pen only");
+      // The finger is the pen again, and the switch did not go from under it.
+      expect(surface.props?.tools).toMatchObject({ fingerDraws: true, penOnly: false });
+      expect(penOnly()).toHaveAttribute("aria-pressed", "false");
     });
 
     it("a tablet keeps its fingers for moving the page", () => {

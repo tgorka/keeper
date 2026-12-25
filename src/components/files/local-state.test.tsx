@@ -9,6 +9,7 @@ import {
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
+import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
 import type { WriteBackVm } from "@/lib/ipc/gen/WriteBackVm";
 import {
   DOWNLOAD_LABEL,
@@ -411,17 +412,34 @@ describe("the drive card on a phone", () => {
     expect(screen.getByRole("button", { name: "Release now" })).toBeVisible();
   });
 
-  it("counts what waits for the person while it is folded", () => {
+  it("counts the files that wait for the person, not what keeper goes on with", () => {
+    const line = (problem: WriteBackProblem) => ({
+      path: `${problem}.md`,
+      escaped: null,
+      problem,
+      sentence: `Sentence of ${problem}.`,
+    });
     const { unmount } = show({ writeBack: { ...writeBack, conflicts: ["a.md"] } });
     expect(screen.getByText("1 needs attention")).toBeVisible();
     unmount();
-    show({ writeBack: { ...writeBack, conflicts: ["a.md"], error: "The folder is paused." } });
+    const offline = [line("waitingForNetwork"), line("failed"), line("changedWhileUploading")];
+    const second = show({ writeBack: { ...writeBack, problems: offline } });
+    expect(screen.queryByText(/attention/)).toBeNull();
+    second.unmount();
+    show({
+      writeBack: { ...writeBack, conflicts: ["a.md"], problems: [...offline, line("unspellable")] },
+    });
     expect(screen.getByText("2 need attention")).toBeVisible();
   });
 
-  it("never folds away what is wrong with the drive itself", () => {
-    show({ error: "The drive cannot be read.", warning: "The disk is nearly full." });
+  it("never folds away what is wrong with the drive or its folder as a whole", () => {
+    show({
+      error: "The drive cannot be read.",
+      modeSentence: "It releases nothing until keeper is updated.",
+      writeBack: { ...writeBack, warning: "The disk that holds this folder is not here." },
+    });
     expect(screen.getByRole("alert")).toBeVisible();
-    expect(screen.getByText("The disk is nearly full.")).toBeVisible();
+    expect(screen.getByText("It releases nothing until keeper is updated.")).toBeVisible();
+    expect(screen.getByText("The disk that holds this folder is not here.")).toBeVisible();
   });
 });

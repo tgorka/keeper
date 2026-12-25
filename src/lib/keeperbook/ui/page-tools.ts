@@ -64,7 +64,8 @@ export function createPageTools(account: string): PageTools {
         if (fingerDraws && get().preferences.penOnly) get().setPenOnly(false);
       },
       setPenOnly: (penOnly) => {
-        if (penOnly) set({ fingerDraws: false });
+        // A phone's finger is its pen again.
+        set({ fingerDraws: penOnly ? false : get().fingerDraws || isPhone() });
         prefer({ penOnly });
         // The rail has no "Move page" any more, and a finger moves the page again.
         const { tool, before } = get();
