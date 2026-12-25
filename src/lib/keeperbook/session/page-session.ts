@@ -159,6 +159,8 @@ export class Page {
   private draftFailed = false;
   private saving: Promise<void> | null = null;
   private closed = false;
+  /** When this window last wrote on it or was sent somebody's writing; 0 for never. */
+  editedMs = 0;
   private at: PageBirth | null;
   private picturesWait = false;
 
@@ -360,6 +362,7 @@ export class Page {
   // ---- What this person does ---------------------------------------------
 
   private onLocal(before: string, splices: readonly TextSplice[]): void {
+    this.editedMs = Date.now();
     const text = this.inner.text;
     for (const { from, to, insert } of splices) {
       this.bytes += bytesOf(insert).length - bytesOf(before.slice(from, to)).length;
@@ -386,6 +389,7 @@ export class Page {
   /** Takes a text the others have a part in; the person's own acts stay theirs to undo. */
   private accept(next: string, splices?: readonly TextSplice[]): void {
     if (next === this.inner.text) return;
+    this.editedMs = Date.now();
     this.inner.acceptRemote(next, splices ?? splicesOf(pageChangeSet(this.inner.text, next)));
     this.bytes = bytesOf(this.inner.text).length;
   }

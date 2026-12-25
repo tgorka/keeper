@@ -18,7 +18,14 @@ import {
 } from "../shelf";
 import { PAGE_SUFFIX, type PageModel, type PageSession, type PageTemplate } from "../types";
 import { draftKey, type PageDraft, type PageDrafts, pageDrafts, WINDOW_ID } from "./drafts";
-import { onPagesChanged, openedText, openPageSession, pagesChanged, presentId } from "./open-page";
+import {
+  editedHere,
+  onPagesChanged,
+  openedText,
+  openPageSession,
+  pagesChanged,
+  presentId,
+} from "./open-page";
 import {
   type CacheReads,
   type FileEntry,
@@ -227,7 +234,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
         title: pageTitle(file.name),
         notebook: bookOf(file.path),
         path: file.path,
-        changedMs: Math.max(file.changedMs, draft?.changedMs ?? 0),
+        changedMs: Math.max(file.changedMs, draft?.changedMs ?? 0, editedHere(place, file.id)),
         revision: draft === undefined ? revision : `${revision}+${draft.changedMs}`,
         state: draft === undefined ? "saved" : "unsaved",
         conflictCopy: isConflictCopy(file.name),
@@ -273,8 +280,12 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     return { server, domain, drive, id, title, path, changedMs };
   };
 
+  /** The domains this device has no map of (a phone, a tablet): asked once. */
+  const unmapped = new Set<string>();
+
   /** The drive's Markdown from the device's map; `null` where this device has none. */
   async function mapped(place: ShelfPlace): Promise<OrdinaryNote[] | null> {
+    if (unmapped.has(place.domain)) return null;
     const found: OrdinaryNote[] = [];
     const target = { server: place.server, domain: place.domain };
     let after: string | null = null;
@@ -299,7 +310,9 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       } while (after !== null);
       return found;
     } catch (error: unknown) {
-      logShelf(error);
+      const refusal = refusalOf(error);
+      if (refusal.kind === "not_held") unmapped.add(place.domain);
+      else logShelf(refusal);
       return null;
     }
   }
