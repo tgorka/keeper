@@ -7,7 +7,8 @@ import { MemoryDisk, MemoryLocks } from "./memory-store";
 import { LINGER_MS } from "./open-page";
 import { band, page, pid, stroke, strokeElement } from "./page-fixture";
 import type { OpenedPage } from "./page-session";
-import { createShelf, SHELF_LOOK_MS } from "./shelf-data";
+import { createSender, ROUND_MS } from "./send-waiting";
+import { createShelf } from "./shelf-data";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
@@ -45,6 +46,15 @@ const shelfOf = (over: Partial<Parameters<typeof createShelf>[1]> = {}): Shelf =
     ...over,
   });
 };
+/** What sends the work of closed pages, beside the shelf. */
+const senderOf = () =>
+  createSender(drive.client, {
+    store: disk,
+    locks,
+    principal: () => principal,
+    reads: drive.reads,
+    follow: () => () => {},
+  });
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 const book = async (shelf: Shelf, name: string): Promise<Notebook> => {
   const found = (await shelf.notebooks(PLACE)).find((one) => one.name === name);
@@ -237,7 +247,7 @@ describe("a new page", () => {
     expect(paths()).toHaveLength(2);
   });
 
-  it("left by an earlier start is sent when the shelf opens", async () => {
+  it("left by an earlier start is sent", async () => {
     const text = page([band("old", stroke("kept"))], "Untitled 7");
     const path = `${BOOKS}/Work/Untitled 7.page.html`;
     drive.offline = true;
@@ -248,12 +258,12 @@ describe("a new page", () => {
     await pass(100);
     expect(drive.files.size).toBe(0);
     drive.back();
-    const stop = shelfOf().subscribe(() => {});
+    const sender = senderOf();
     await pass(40_000);
     expect(paths()).toEqual([path]);
     expect([...drive.files.values()][0].text).toBe(text);
     expect(disk.work).toBe(0);
-    stop();
+    sender.stop();
   });
 });
 
@@ -377,14 +387,16 @@ describe("the shelf's acts", () => {
     const stop = shelf.subscribe(() => {
       told += 1;
     });
+    const sender = senderOf();
     await pass(1_000);
     drive.onCall = null;
     told = 0;
-    await pass(SHELF_LOOK_MS + 1_000);
+    await pass(ROUND_MS * 3);
     expect(paths()).toContain(`${BOOKS}/Work/assets/p.png`);
     expect(disk.picturesKept.size).toBe(0);
     expect(told).toBeGreaterThan(1);
     expect((await shelf.pages(PLACE, null))[0].state).toBe("saved");
+    sender.stop();
     stop();
   });
 });

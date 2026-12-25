@@ -167,6 +167,22 @@ describe("this device", () => {
     expect((await window.open()).model.text).toContain(stroke("mine"));
   });
 
+  it("a window may go only when all of it is on the disk or with the others", async () => {
+    const { mayGo } = await import("./open-page");
+    drive.offline = true;
+    const session = await window.open();
+    await pass(0);
+    expect(mayGo()).toBe(true);
+    device.disk.broken = true;
+    write(session, "mine");
+    await pass(10);
+    expect(mayGo()).toBe(false);
+    device.disk.broken = false;
+    await session.retry();
+    await pass(10);
+    expect(mayGo()).toBe(true);
+  });
+
   it("19: another account sees and sends nothing of it, the same one finds it again", async () => {
     // Killed before this device's core had any of it.
     drive.onCall = (operation) => {
@@ -181,7 +197,7 @@ describe("this device", () => {
     for (const principal of ["you", null]) {
       device.principal = principal;
       const theirs = await device.window();
-      const stop = theirs.shelf().subscribe(() => {});
+      theirs.sender();
       await pass(60_000);
       expect(onDrive() + liveText()).not.toContain(pid("mine"));
       if (principal === null) {
@@ -191,7 +207,6 @@ describe("this device", () => {
           "saved",
         );
       } else expect((await theirs.open()).model.text).not.toContain(pid("mine"));
-      stop();
       device.kill();
     }
     device.principal = "me";

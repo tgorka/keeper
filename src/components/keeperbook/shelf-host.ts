@@ -9,12 +9,14 @@ import type { OrdinaryNote, PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
 import { ensureNotesVaultsHydrated, notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { FILE_HAS_NO_NOTE_SENTENCE, openNoteForFile } from "@/lib/vault-link";
+import { keepSending } from "./keep-sending";
 
 let shelf: Shelf | null = null;
 
 /** The window's one shelf. */
 export function keeperbookShelf(): Shelf {
   shelf ??= createShelf(coreClient());
+  keepSending();
   return shelf;
 }
 
