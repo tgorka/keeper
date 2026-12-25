@@ -4,7 +4,7 @@ import type { CapabilitiesVm } from "@/lib/ipc/client";
 import { type PhoneSurface, phoneRoutesView, phoneSurfaceFor } from "@/lib/phone-surfaces";
 import { DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
-import type { PrimaryView } from "@/lib/stores/primary-view";
+import { type PrimaryView, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { homeVm } from "@/test/home-vm";
 
 /** Every capability shape: all off, each flag alone, and all on. */
@@ -67,7 +67,7 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       sidebarViews(DEFAULT_CAPABILITIES)
         .filter((entry) => phoneRoutesView(entry.view, DEFAULT_CAPABILITIES))
         .map((entry) => entry.label),
-    ).toEqual(["Home", "Sync", "Settings"]);
+    ).toEqual(["Home", "Sync", "River", "Settings"]);
     homeStore.getState().reset();
   });
 
@@ -88,6 +88,9 @@ describe("phone surfaces (Story 66.1, AD-197, AD-27)", () => {
       expect(phoneSurfaceFor(view, allOn), view).toBe(view);
       expect(rows, view).toContain(view);
     }
+    // The graph module's own view, listed once that module is bound (D-116).
+    expect(phoneSurfaceFor(RIVER_VIEW, allOn)).toBe("river");
+    expect(rows).toContain(RIVER_VIEW);
   });
 
   it("the drawer's phone filter leaves a row for every base entry on every capability shape", () => {

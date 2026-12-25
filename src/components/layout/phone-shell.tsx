@@ -1098,6 +1098,8 @@ export function PhoneShell() {
                 <FilesPhonePane />
               ) : shownSurface === "keeperbook" ? (
                 <VIEWS.keeperbook />
+              ) : shownSurface === "river" ? (
+                <VIEWS.journey />
               ) : (
                 // Exhaustive: a `PhoneSurface` member with no pane here is a
                 // type error, not a blank level.
