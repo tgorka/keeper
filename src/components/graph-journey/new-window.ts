@@ -12,7 +12,9 @@
  */
 
 import { logFailure } from "@/lib/failure";
+import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { viewLink } from "@/lib/links/keeper-link";
+import type { RiverFocus } from "./use-river";
 
 /** The journey view's id: `keeper://view/journey`. */
 export const JOURNEY_VIEW_ID = "journey";
@@ -107,4 +109,13 @@ export async function openFileWindow(node: WindowNode, open: OpenWindow): Promis
   } catch (error: unknown) {
     logged(error);
   }
+}
+
+/** The journey node a resolved link focuses: the journey view with a node focus, else `null`. */
+export function journeyFocusOf(target: LinkTargetVm | null): RiverFocus | null {
+  if (target === null || target.kind !== "view" || target.view !== "journey") return null;
+  const focus = target.focus;
+  if (focus === undefined || focus.kind !== "node") return null;
+  if (focus.domain === undefined || focus.node === undefined) return null;
+  return { domain: focus.domain, server: focus.server ?? null, node: focus.node };
 }
