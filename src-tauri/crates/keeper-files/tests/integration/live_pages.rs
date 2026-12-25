@@ -28,6 +28,10 @@ use crate::phone::{roles, transfer, Knobs, World, DRIVE, SETTLE};
 
 const PAGE: &str = "01J0000000000000000000KB01";
 const TEXT: &str = "<p id=a>one</p>\n<p id=b>two</p>\n<p id=c>three</p>\n";
+/// The same in a page that says of itself that it is one.
+const A_PAGE: &str =
+    "<!doctype html>\n<html data-keeper-page=\"1\">\n<p id=a>one</p>\n<p id=b>two</p>\n";
+const A_NOTE: &str = "one\ntwo\nthree\n";
 const SERVER: &str = "http://stand-in";
 
 fn append(session: &SharedSession, line: &str) {
@@ -587,6 +591,131 @@ fn another_opening_is_told_apart_and_told_what_the_draft_brought() {
     assert_eq!(tells_the_truth(&answer, 2), 2);
 }
 
+/// Killed with an act in its outbox, and the file closed and opened anew by others before this
+/// device is back: the server takes the old commit, since the file has a row again, but it says
+/// nothing to the new document. The act is in the text all the same, once, whoever brings it there:
+/// the person who opens the file, or the round that settles drafts. A page and an ordinary file.
+#[test]
+fn a_commit_taken_by_another_opening_has_not_arrived() {
+    for (text, opens_again) in [
+        (A_PAGE, true),
+        (A_PAGE, false),
+        (A_NOTE, true),
+        (A_NOTE, false),
+        ("", true),
+    ] {
+        let server = LiveTestServer::start("alpha");
+        server.add_file(PAGE, text);
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let other = Tablet::new(&server, "person-b", "tab-2");
+        let files = tablet.start(&server);
+        let page = open(&files);
+        if !text.is_empty() {
+            act(&page, 1, true);
+            until("the server has the first", || {
+                tick(&page);
+                let live = server.live_text(PAGE);
+                live.is_some_and(|text| text.contains("act 1."))
+            });
+        }
+        away(&server, &tablet, &page);
+        act(&page, 2, true);
+        page.lock().expect("session").suspend();
+        assert!(tablet.keeps_a_draft());
+        kill(page, files);
+        reap(&server);
+        let theirs_files = other.start(&server);
+        let theirs = open(&theirs_files);
+        append(&theirs, "<p>meanwhile</p>");
+        until("theirs is there", || {
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("meanwhile"))
+        });
+
+        server.set_offline(&tablet.token, false);
+        let source = tablet.source(&server);
+        let replica = Arc::clone(&source.replica);
+        let files = tablet.over(source);
+        until("the old commit was sent", || {
+            replica.sync_now();
+            let writes = replica.row_writes("files_live", PAGE, None);
+            writes.is_ok_and(|writes| writes.pending.is_empty())
+        });
+        let page = if opens_again {
+            let (answer, page) = join(&files);
+            let said = answer.text.as_deref().expect("a text");
+            once(said, "act 2.");
+            assert_eq!(
+                answer.holds.as_ref().and_then(|held| held.get("w1")),
+                Some(&2)
+            );
+            Some(page)
+        } else {
+            until("the draft is settled", || {
+                files.settle_live_drafts().expect("settles") == 0
+            });
+            None
+        };
+        until("the server has it", || {
+            if let Some(page) = &page {
+                tick(page);
+            }
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("act 2."))
+        });
+        let live = server.live_text(PAGE).expect("open");
+        once(&live, "act 2.");
+        once(&live, "meanwhile");
+        if !text.is_empty() {
+            once(&live, "act 1.");
+            once(&live, "one");
+        }
+    }
+}
+
+/// The same with the file still on the screen: its replica may send the old commit before the
+/// session looks, and the row of the new opening comes after that.
+#[test]
+fn a_file_on_the_screen_carries_over_what_another_opening_took() {
+    for text in [A_PAGE, A_NOTE] {
+        let server = LiveTestServer::start("alpha");
+        server.add_file(PAGE, text);
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let other = Tablet::new(&server, "person-b", "tab-2");
+        let files = tablet.start(&server);
+        let page = open(&files);
+        away(&server, &tablet, &page);
+        act(&page, 1, true);
+        reap(&server);
+        let theirs_files = other.start(&server);
+        let theirs = open(&theirs_files);
+        append(&theirs, "<p>meanwhile</p>");
+        until("theirs is there", || {
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("meanwhile"))
+        });
+        server.set_offline(&tablet.token, false);
+        // Looking all the time, to meet the moment between the server's answer and its row.
+        until("the server has both", || {
+            for _ in 0..50 {
+                page.lock().expect("session").sync_from_replica(now_ms());
+            }
+            page.lock().expect("session").source().replica.sync_now();
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("act 1."))
+        });
+        let live = server.live_text(PAGE).expect("open");
+        for line in ["act 1.", "meanwhile", "one"] {
+            once(&live, line);
+        }
+        let answer = page.lock().expect("session").join_answer();
+        assert_eq!(tells_the_truth(&answer, 1), 1);
+    }
+}
+
 /// Beside a keeper that knows nothing of it, through Undo, a save and a change of the file from
 /// outside: the text never shows it, and it goes when its window is done with it.
 #[test]
@@ -815,6 +944,8 @@ struct Faults {
     no_writes: AtomicBool,
     /// What waits in the outbox cannot be read.
     no_outbox: AtomicBool,
+    /// The server took a commit, and its row has not come back.
+    unheard: AtomicBool,
 }
 
 impl Faults {
@@ -910,6 +1041,12 @@ impl Replica for Both {
     ) -> Result<RowWrites, ReplicaError> {
         Faults::check(&self.faults.no_outbox)?;
         self.live.row_writes(table, row_id, field)
+    }
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        if self.faults.unheard.load(Ordering::SeqCst) {
+            return Ok(vec!["taken".to_owned()]);
+        }
+        self.live.row_unheard(table, row_id)
     }
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
         self.live.refused_commits(table)
@@ -1398,6 +1535,36 @@ fn a_page_that_is_left_does_not_call_saved_what_never_left_this_device() {
     assert!(!left.saved_text.contains("only here"), "{left:?}");
 }
 
+/// What the server took has not arrived before its row says so: by then the file may be another
+/// opening. It counts as waiting, a draft is kept of it, and no checkpoint is clean.
+#[test]
+fn what_the_server_took_waits_until_its_row_is_back() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    let layout = Layout::under(drive.state.path());
+    drive.faults.unheard.store(true, Ordering::SeqCst);
+    append(&page, "<p id=d>taken</p>");
+    until("the server has it", || {
+        page.lock().expect("session").source().replica.sync_now();
+        let live = drive.live.live_text(&drive.page);
+        live.is_some_and(|text| text.contains("taken"))
+    });
+    drive.saved(&text(&page));
+    {
+        let mut open = page.lock().expect("session");
+        assert_ne!(open.sync_from_replica(now_ms()).outbox_pending, 0);
+        open.suspend();
+        assert!(keeper_files::live_draft::any_kept(&layout));
+        let saved = open.checkpoint().expect("answers");
+        assert!(saved.dirty && !saved.checkpointed);
+    }
+    drive.faults.unheard.store(false, Ordering::SeqCst);
+    tick(&page);
+    assert!(!keeper_files::live_draft::any_kept(&layout));
+    let saved = page.lock().expect("session").checkpoint().expect("saves");
+    assert!(!saved.dirty && saved.checkpointed);
+}
+
 /// F5: a call without an edit applies none, and an outbox nobody can read is not empty.
 #[test]
 fn nothing_is_said_of_what_is_not_known() {
@@ -1619,6 +1786,7 @@ async fn two_windows_that_open_a_page_at_once_share_it() {
         (&a["status"], &b["status"]),
         (&json!("live"), &json!("live"))
     );
+    let _follow = [core.follow(), core.follow()];
     assert_eq!(core.live.open(), 1);
     for id in 1..=20_u64 {
         let (ours, theirs) = (format!("<p id=a{id}>a</p>"), format!("<p id=b{id}>b</p>"));
@@ -1693,6 +1861,7 @@ async fn until_saved(core: &Core) {
 async fn the_writers_remembered_are_the_last_ones() {
     let core = Core::new();
     core.join().await;
+    let _follow = core.follow();
     let mut last = Value::Null;
     for n in 0..40_u64 {
         last = core.write(Some(&format!("w{n}")), n + 1, "<i></i>").await;
