@@ -86,6 +86,26 @@ describe("what lies on the shelf", () => {
     expect(work.map((one) => one.id)).toEqual(["c", "a"]);
   });
 
+  it("puts a page first that was just written on, though its file is not saved yet", async () => {
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x")]));
+    drive.file("b", `${BOOKS}/Work/Two.page.html`, page([band("y")])).revision = 5;
+    drive.replicate("b");
+    const shelf = shelfOf();
+    const [, one] = await shelf.pages(PLACE, null);
+    expect(one.id).toBe("a");
+    const session = await shelf.open(one);
+    await pass(100);
+    session.model.apply({ kind: "add", elements: [strokeElement("mine", "x")] });
+    // Somebody else stays on it: the live text is saved to the file later.
+    const ada = { actor_id: "a", client_id: "c", display_name: "Ada", anchor: null, head: null };
+    await pass(1_000);
+    drive.follow("a", { peers: [ada] });
+    void session.close();
+    await pass(LINGER_MS + 200);
+    expect(drive.files.get("a")?.text).not.toContain(stroke("mine"));
+    expect((await shelf.pages(PLACE, null)).map(({ id }) => id)).toEqual(["a", "b"]);
+  });
+
   it("names the drives that may be written, and none where none is held", async () => {
     const roots = async () => [
       { domain: "alpha", drive: "main", writable: true },

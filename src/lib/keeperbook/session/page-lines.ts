@@ -278,16 +278,40 @@ export function mergePages(
   return lines.join("\n");
 }
 
-/** The element that stands on the line at `offset` of `text`; `null` for none. */
-export function elementAt(text: string, offset: number): string | null {
-  const start = text.lastIndexOf("\n", Math.max(0, offset - 1)) + 1;
-  const end = text.indexOf("\n", offset);
-  const line = readPageLine(text.slice(start, end === -1 ? text.length : end));
-  return line.kind === "band" ? null : line.id;
+/**
+ * The element a person is at, whose place spans its line from `anchor` to `head`; `null` for none.
+ * Their numbers may be of a text without the last lines here: then the nearest line of an element that
+ * is as long is theirs. A place that spans nothing is the line it is in.
+ */
+export function elementAt(text: string, anchor: number, head = anchor): string | null {
+  const start = text.lastIndexOf("\n", Math.max(0, head - 1)) + 1;
+  const end = text.indexOf("\n", start);
+  const here = idOn(text.slice(start, end === -1 ? text.length : end));
+  const length = head - anchor;
+  if (length <= 0 || (start === anchor && end === head)) return here;
+  let best: { id: string; far: number } | null = null;
+  for (let from = 0; from < text.length; ) {
+    const to = text.indexOf("\n", from);
+    if (to === -1) break;
+    const far = Math.abs(from - anchor);
+    if (to - from === length && (best === null || far < best.far)) {
+      const id = idOn(text.slice(from, to));
+      if (id !== null) best = { id, far };
+    }
+    from = to + 1;
+  }
+  return best?.id ?? here;
 }
 
-/** Where the line of element `id` begins in `text`; `null` when it stands nowhere. */
-export function offsetOfElement(text: string, id: string): number | null {
+function idOn(line: string): string | null {
+  const { kind, id } = readPageLine(line);
+  return kind === "band" ? null : id;
+}
+
+/** Where the line of element `id` stands in `text`, without its line end; `null` for nowhere. */
+export function lineOfElement(text: string, id: string): { from: number; to: number } | null {
   const at = text.indexOf(` id="${id}"`);
-  return at === -1 ? null : text.lastIndexOf("\n", at) + 1;
+  if (at === -1) return null;
+  const end = text.indexOf("\n", at);
+  return { from: text.lastIndexOf("\n", at) + 1, to: end === -1 ? text.length : end };
 }

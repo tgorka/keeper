@@ -360,6 +360,8 @@ export type TextDiff = (prev: string, next: string) => ChangeSet;
 
 export class CollabDocState {
   private readonly diff: TextDiff;
+  /** Told each time `shadow` becomes another text: whoever keeps places in it moves them along. */
+  onShadowChange: ((change: ChangeSet) => void) | null = null;
   private _shadow: Text;
   private _shadowVersion: number;
   private _lastAppliedEditId: number;
@@ -510,6 +512,7 @@ export class CollabDocState {
       const correction = this.diff(expectedAfterInFlight.toString(), coreText);
       const viewChange = correction.map(this._unsent, false);
       this._unsent = this._unsent.map(correction, true);
+      this.onShadowChange?.(this._inFlight.compose(correction));
       this._shadow = newShadow;
       this._shadowVersion = docVersion;
       this._lastAppliedEditId = Math.max(this._lastAppliedEditId, coreLastAppliedEditId);
@@ -536,6 +539,7 @@ export class CollabDocState {
       viewChange = remote.map(this._unsent, false);
       this._unsent = this._unsent.map(remote, true);
     }
+    this.onShadowChange?.(remote);
     this._shadow = newShadow;
     this._shadowVersion = docVersion;
     this._lastAppliedEditId = Math.max(this._lastAppliedEditId, coreLastAppliedEditId);
@@ -563,6 +567,7 @@ export class CollabDocState {
       return null;
     }
     if (ackText === null) {
+      this.onShadowChange?.(this._inFlight);
       this._shadow = this._inFlight.apply(this._shadow);
       this._shadowVersion = Math.max(this._shadowVersion, docVersion);
       this._lastAppliedEditId = Math.max(this._lastAppliedEditId, lastAppliedEditId, editId);

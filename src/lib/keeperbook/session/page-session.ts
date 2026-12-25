@@ -39,8 +39,8 @@ import {
 import {
   changeOf,
   elementAt,
+  lineOfElement,
   mergePages,
-  offsetOfElement,
   pageChangeSet,
   splicesOf,
 } from "./page-lines";
@@ -159,6 +159,8 @@ export class Page {
   private draftFailed = false;
   private saving: Promise<void> | null = null;
   private closed = false;
+  /** When this window last wrote on it or was sent somebody's writing; 0 for never. */
+  editedMs = 0;
   private at: PageBirth | null;
   private picturesWait = false;
 
@@ -315,7 +317,8 @@ export class Page {
       actorId: peer.actorId,
       clientId: peer.clientId,
       name: peer.displayName,
-      elementId: peer.head === null ? null : elementAt(live.view, peer.head),
+      elementId:
+        peer.head === null ? null : elementAt(live.view, peer.anchor ?? peer.head, peer.head),
     }));
   }
 
@@ -360,6 +363,7 @@ export class Page {
   // ---- What this person does ---------------------------------------------
 
   private onLocal(before: string, splices: readonly TextSplice[]): void {
+    this.editedMs = Date.now();
     const text = this.inner.text;
     for (const { from, to, insert } of splices) {
       this.bytes += bytesOf(insert).length - bytesOf(before.slice(from, to)).length;
@@ -386,6 +390,7 @@ export class Page {
   /** Takes a text the others have a part in; the person's own acts stay theirs to undo. */
   private accept(next: string, splices?: readonly TextSplice[]): void {
     if (next === this.inner.text) return;
+    this.editedMs = Date.now();
     this.inner.acceptRemote(next, splices ?? splicesOf(pageChangeSet(this.inner.text, next)));
     this.bytes = bytesOf(this.inner.text).length;
   }
@@ -904,8 +909,9 @@ export class Page {
   touch(elementId: string | null): void {
     const live = this.live;
     if (live === null) return;
-    const at = elementId === null ? null : offsetOfElement(live.view, elementId);
-    live.session.bridge().onCursor(at, at);
+    // The whole line: whoever has other lines before it still knows it by its length.
+    const at = elementId === null ? null : lineOfElement(live.view, elementId);
+    live.session.bridge().onCursor(at?.from ?? null, at?.to ?? null);
   }
 
   imageUrl(src: string): Promise<string | null> {

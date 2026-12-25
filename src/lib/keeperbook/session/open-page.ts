@@ -33,6 +33,8 @@ const open = new Map<string, Shared>();
 const changed = new Set<() => void>();
 /** The entry the drive gave a page that began here, by the key it had: an older handle finds it. */
 const became = new Map<string, string>();
+/** When a page was last written on in this window's sight: a file's own date comes after its live text. */
+const edited = new Map<string, number>();
 
 function moved(from: string, to: string): void {
   const shared = open.get(from);
@@ -206,6 +208,8 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
           mine.timer = setTimeout(resolve, LINGER_MS);
         });
         if (mine.users > 0 || mine.ending !== null) return;
+        const at = draftKey(options.target.server, options.target.domain, page.entryId);
+        edited.set(at, Math.max(page.editedMs, edited.get(at) ?? 0));
         mine.ending = page.close().finally(() => {
           forget();
           pagesChanged();
@@ -224,6 +228,10 @@ export async function openedText(target: DomainTarget, entryId: string): Promise
   const page = await shared.page.catch(orNull(logPage));
   return page?.model.text ?? null;
 }
+
+/** When this window last saw the page written on; 0 for never. */
+export const editedHere = (target: DomainTarget, entryId: string): number =>
+  edited.get(draftKey(target.server, target.domain, entryId)) ?? 0;
 
 /** Whether the page is open in this window. */
 export const isPageOpen = (target: DomainTarget, entryId: string): boolean =>

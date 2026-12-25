@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { applySplices, band, page, pid, stroke, words } from "./page-fixture";
 import {
   elementAt,
+  lineOfElement,
   mergePages,
-  offsetOfElement,
   pageChangeSet,
   readPageLine,
   splicesOf,
@@ -125,11 +125,18 @@ describe("the merge of two people's work", () => {
   });
 });
 
-it("names the element at an offset and finds it again", () => {
+it("names the element a person is at and finds its line again", () => {
   const text = page([band("b1", stroke("s1"), words("t1", "red"))]);
-  const at = offsetOfElement(text, pid("t1"));
-  expect(at).toBe(text.indexOf(words("t1", "red")));
-  expect(elementAt(text, (at ?? 0) + 5)).toBe(pid("t1"));
+  const at = lineOfElement(text, pid("t1"));
+  const from = text.indexOf(words("t1", "red"));
+  expect(at).toEqual({ from, to: from + words("t1", "red").length });
+  for (const offset of [from, from + 5, from + words("t1", "red").length]) {
+    expect(elementAt(text, offset), `${offset}`).toBe(pid("t1"));
+  }
   expect(elementAt(text, text.indexOf("<section") + 3)).toBeNull();
-  expect(offsetOfElement(text, "gone")).toBeNull();
+  expect(lineOfElement(text, pid("gone"))).toBeNull();
+  // Told of a text that lacked the first stroke, or by somebody whose element is gone since.
+  const early = from - stroke("s1").length - 1;
+  expect(elementAt(text, early, early + words("t1", "red").length)).toBe(pid("t1"));
+  expect(elementAt(text, 0, 3)).toBeNull();
 });

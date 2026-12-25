@@ -15,6 +15,8 @@ interface FakeFile {
   path: string;
   text: string;
   revision: number;
+  /** When somebody last wrote it; its revision stands for that until then. */
+  writtenMs?: number;
   /** What this device's replica knows of it. */
   seen: { text: string; revision: number } | null;
 }
@@ -40,6 +42,8 @@ const refusal = (code: string, reason: string, message = reason) => ({
 
 export class FakeDrive {
   readonly files = new Map<string, FakeFile>();
+  /** What was put, byte for byte, by its content: a picture is no text. */
+  readonly bodies = new Map<string, Uint8Array<ArrayBuffer>>();
   readonly folders = new Set([""]);
   readonly calls: { operation: string; input: Record<string, unknown> }[] = [];
   readonly live = new Map<string, LiveRow>();
@@ -75,6 +79,7 @@ export class FakeDrive {
     const file = this.need(id);
     file.text = text;
     file.revision += 1;
+    file.writtenMs = Date.now();
     if (!unseen) this.replicate(id);
   }
 
@@ -131,7 +136,7 @@ export class FakeDrive {
       kind: "file",
       revision: String(seen.revision),
       content_id: contentOf(seen.text),
-      mtime_ms: seen.revision,
+      mtime_ms: file.writtenMs ?? seen.revision,
     };
   }
 
@@ -206,6 +211,7 @@ export class FakeDrive {
     const bytes = Uint8Array.from(atob(String(input.content)), (one) => one.charCodeAt(0));
     const text = new TextDecoder().decode(bytes);
     const content_id = contentOf(text);
+    this.bodies.set(content_id, bytes);
     const add = (path: string): FakeFile => {
       this.made += 1;
       return this.file(`made-${this.made}`, path, text);
@@ -343,7 +349,9 @@ export class FakeDrive {
       bytes: async (_domain, id) => {
         const { seen } = this.need(id);
         if (seen === null) throw refusal("NOT_FOUND", "not_cached");
-        return new TextEncoder().encode(seen.text).buffer as ArrayBuffer;
+        return (
+          this.bodies.get(contentOf(seen.text)) ?? new TextEncoder().encode(seen.text)
+        ).slice().buffer;
       },
     };
   }
