@@ -77,7 +77,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
 
     // A finger moves the page, until the pen is the only one that may.
     touch("Pen only")
-    until("only the pen") { js("$BUTTONS.find((b) => $NAME(b) === 'Pen only')?.ariaPressed") == "\"true\"" }
+    until("only the pen") { penOnly() == "\"true\"" }
     SystemClock.sleep(500)
     val before = ink(paper)
     stroke(FINGER, 0, paper.centerX() to first + 60, paper.centerX() + 200 to first + 260)
@@ -113,13 +113,61 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     picture("walk-8-page-again")
     val rows = inkRows(paper)
     assertEquals("both lines: $rows", 2, rows.size)
-    assertEquals("\"true\"", js("$BUTTONS.find((b) => $NAME(b) === 'Pen only')?.ariaPressed"))
+    assertEquals("\"true\"", penOnly())
+  }
+
+  /** With fingers that draw and the Text tool in hand, a drag opens no box and a tap opens one, once. */
+  @Test
+  fun d_aFingerWithTheTextToolOpensABoxOnATapOnly() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
+    touch(of("document.querySelector('[data-page-tile]')"))
+    until("the page", 60_000) { has("Pen only") }
+    val paper = paper()
+    until("its ink", 30_000) { ink(paper) > 0 }
+    touch("More")
+    until("the menu") { has("Draw with finger") }
+    touch("Draw with finger")
+    SystemClock.sleep(500)
+    if (has("Draw with finger")) touch("Close")
+    until("the menu is gone") { !has("Draw with finger") }
+    assertEquals("the two switches exclude each other", "\"false\"", penOnly())
+    touch(of("document.querySelector('[data-tool=text]')"))
+    until("the Text tool") { js("document.querySelector('[data-tool=text]').ariaPressed") == "\"true\"" }
+    // Every box that opens is counted, also one that is gone again at once.
+    js(
+      """
+      window.boxes = 0;
+      new MutationObserver((all) => {
+        for (const { addedNodes } of all)
+          for (const one of addedNodes)
+            if (one instanceof Element)
+              boxes += one.matches('$BOX') ? 1 : one.querySelectorAll('$BOX').length;
+      }).observe(document.body, { childList: true, subtree: true });
+      """
+    )
+    val y = paper.top + paper.height() * 0.8f
+    stroke(FINGER, 0, paper.centerX() to y, paper.centerX() to y - 300)
+    SystemClock.sleep(1_500)
+    picture("walk-9-text-drag")
+    assertEquals("a drag opens no box", "0", js("boxes"))
+    touch(RectF(paper.centerX() - 1, y - 1, paper.centerX() + 1, y + 1))
+    until("a box under the tap", 5_000) { js("document.querySelectorAll('$BOX').length") == "1" }
+    SystemClock.sleep(1_500)
+    picture("walk-10-text-tap")
+    assertEquals("a tap opens one box", "1", js("boxes"))
+    assertEquals("and it stays", "1", js("document.querySelectorAll('$BOX').length"))
   }
 
   // --- the glass --------------------------------------------------------------
 
   private fun has(label: String, enabled: Boolean = false) =
     js("$BUTTONS.some((b) => $NAME(b).startsWith(${JSONObject.quote(label)}) && (!$enabled || !b.disabled))") == "true"
+
+  /** How the rail's switch stands. */
+  private fun penOnly() = js("$BUTTONS.find((b) => $NAME(b) === 'Pen only')?.ariaPressed")
 
   private fun saved() = js("[...document.querySelectorAll('[title]')].some((e) => /^Saved/.test(e.title))") == "true"
 
@@ -198,6 +246,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
   private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
 
   private companion object {
+    const val BOX = "[role=textbox]"
     const val BUTTONS = "[...document.querySelectorAll('button')]"
     const val NAME = "((b) => (b.ariaLabel ?? b.innerText).trim())"
   }
