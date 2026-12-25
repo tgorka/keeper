@@ -161,7 +161,7 @@ function buildStyle(): string {
     // No size and no colour: letters a merge left loose between the elements do not show.
     `section{position:relative;height:${BAND_HEIGHT}px;font-size:0;color:#0000}`,
     ".s,.t,.i{position:absolute;color:var(--ink)}",
-    ".i{z-index:1}.t{z-index:3}.s{z-index:4}.marker{z-index:2}",
+    ".i{z-index:2}.t{z-index:3}.s{z-index:4}.marker{z-index:1}",
     `.s{width:1px;height:1px;overflow:visible;pointer-events:none;fill:none;stroke:currentColor;stroke-width:${WIDTH_CLASSES[0]};stroke-linecap:round;stroke-linejoin:round}.s path{transform:scale(.1)}`,
     ...WIDTH_CLASSES.slice(1).map((width) => `.w${width}{stroke-width:${width}}`),
     ...named.map((name) => `.${name}{color:var(--${name})}`),

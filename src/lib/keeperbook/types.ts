@@ -106,7 +106,7 @@ export interface PageMeta {
 export interface PageDoc {
   readonly meta: PageMeta;
   readonly bands: readonly Band[];
-  /** In drawing order: pictures, markers, text, ink; within each as they stand in the file. */
+  /** In drawing order: highlights, pictures, text, ink; within each as they stand in the file. */
   readonly elements: ReadonlyMap<string, PageElement>;
 }
 

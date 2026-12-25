@@ -203,7 +203,7 @@ describe("acts and the text they touch", () => {
     expect(model.doc.elements.size).toBe(3);
   });
 
-  it("orders pictures, markers, text and ink", () => {
+  it("orders highlights, pictures, text and ink", () => {
     const model = open();
     const all = [stroke(), box(), stroke({ kind: "marker", ink: "mark" }), picture()].map((it) => ({
       ...it,
@@ -212,7 +212,7 @@ describe("acts and the text they touch", () => {
     model.apply({ kind: "add", elements: all });
     expect(
       [...model.doc.elements.values()].map((it) => (it.type === "stroke" ? it.kind : it.type)),
-    ).toEqual(["image", "marker", "text", "pen"]);
+    ).toEqual(["marker", "image", "text", "pen"]);
   });
 });
 

@@ -790,7 +790,7 @@ function readMeta(title: string | null, main: string | null): PageMeta {
 function inDrawingOrder(all: readonly PageElement[]): Map<string, PageElement> {
   const layers: PageElement[][] = [[], [], [], []];
   for (const it of all) {
-    const layer = it.type === "image" ? 0 : it.type === "text" ? 2 : it.kind === "marker" ? 1 : 3;
+    const layer = it.type === "image" ? 1 : it.type === "text" ? 2 : it.kind === "marker" ? 0 : 3;
     layers[layer].push(it);
   }
   const out = new Map<string, PageElement>();
