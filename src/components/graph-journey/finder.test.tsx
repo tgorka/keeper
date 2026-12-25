@@ -369,6 +369,8 @@ describe("Entries (E02-REQ-29)", () => {
     await waitFor(() => expect(within(list).getAllByRole("listitem").length).toBeGreaterThan(0));
     const scroller = list.parentElement as HTMLElement;
     const pitch = Number.parseFloat(within(list).getAllByRole("listitem")[0].style.height);
+    // One height at any width of the stone: a wider one never shows fewer rows.
+    expect(pitch).toBe(34);
     for (const after of ["30", "60", "90"]) {
       scroller.scrollTop = Number(after) * pitch;
       fireEvent.scroll(scroller);

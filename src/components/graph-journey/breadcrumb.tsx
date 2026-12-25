@@ -3,9 +3,12 @@
  * state — a frame's path when there is one, ending with the selected row when one is selected
  * (Flow A step 6); else the domain alone; else that no drive is here, once the drives answered
  * none; else a loading crumb (the drives are being read, or could not be). Each segment but the last jumps there.
+ *
+ * A path longer than its room keeps both ends, the drive and where the map is, and folds what is
+ * between them into one "…", which unfolds it.
  */
 import { ChevronRight, Database } from "lucide-react";
-import { type MouseEvent, useLayoutEffect, useRef } from "react";
+import { type MouseEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 
 export interface BreadcrumbProps {
@@ -19,6 +22,9 @@ export interface BreadcrumbProps {
   onJump(node: GraphRiverNodeVm, depth: number): void;
   onCrumbContextMenu?(event: MouseEvent<HTMLElement>, node: GraphRiverNodeVm, depth: number): void;
 }
+
+/** The crumbs that stay at the end of a folded path: the folder, and what is selected in it. */
+const FOLDED_END = 2;
 
 /** The path as one line of text, "tgdrive › Notes", for the map's landmark label. */
 export function pathLabel(path: readonly GraphRiverNodeVm[], domain: string | null): string {
@@ -39,25 +45,45 @@ export function Breadcrumb({
 }: BreadcrumbProps) {
   const crumbs = row === null ? path : [...path, row];
   const last = crumbs.length - 1;
-  // Longer than its room, the path shows its end: where the map is. Its room changes too: an
-  // unfolded search takes some of it.
   const nav = useRef<HTMLElement>(null);
-  const end = crumbs[last]?.id;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new last crumb is what scrolls it.
-  useLayoutEffect(() => {
+  const here = crumbs.map((node) => node.id).join("/");
+  // The path whose middle is folded, and the one the person unfolded: another path starts anew.
+  const [tooLong, setTooLong] = useState<string | null>(null);
+  const [unfolded, setUnfolded] = useState<string | null>(null);
+  const foldable = crumbs.length > FOLDED_END + 1 && unfolded !== here;
+  const folded = foldable && tooLong === here;
+  const settle = useCallback(() => {
     const el = nav.current;
     if (el === null) return;
-    const toEnd = () => {
-      el.scrollLeft = el.scrollWidth;
-    };
-    toEnd();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(toEnd);
-    observer.observe(el);
+    if (foldable && !folded && el.scrollWidth > el.clientWidth + 1) setTooLong(here);
+    // What still does not fit shows its end: where the map is.
+    else el.scrollLeft = el.scrollWidth;
+  }, [foldable, folded, here]);
+  useLayoutEffect(settle, [settle]);
+  // Its room changes too: an unfolded search takes some of it, and gives it back.
+  useEffect(() => {
+    const row = nav.current?.parentElement;
+    if (row == null || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (folded) setTooLong(null);
+      else settle();
+    });
+    observer.observe(row);
+    for (const part of row.children) if (part !== nav.current) observer.observe(part);
     return () => observer.disconnect();
-  }, [end]);
+  }, [settle, folded]);
+  const unfold = () => {
+    setUnfolded(here);
+    // The "…" goes with the press; the first name it stood for takes the focus.
+    requestAnimationFrame(() => nav.current?.querySelectorAll("button")[1]?.focus());
+  };
   return (
-    <nav ref={nav} aria-label="Breadcrumb" className="journey-breadcrumb min-w-0">
+    <nav
+      ref={nav}
+      aria-label="Breadcrumb"
+      className="journey-breadcrumb min-w-0"
+      data-folded={folded ? "" : undefined}
+    >
       <ol className="flex min-w-0 items-center gap-1 text-sm">
         {crumbs.length === 0 ? (
           <li className="flex items-center gap-1.5 text-muted-foreground">
@@ -65,48 +91,68 @@ export function Breadcrumb({
             <span aria-current="page">{domain ?? (noDrive ? "No drive" : "Reading drives…")}</span>
           </li>
         ) : (
-          crumbs.map((node, index) => (
-            <li key={node.id} className="flex min-w-0 items-center gap-1">
-              {index === 0 && <Database className="size-4 shrink-0" aria-hidden />}
-              {index < last ? (
-                <button
-                  type="button"
-                  className={SEGMENT_BUTTON}
-                  title={node.title}
-                  onClick={() => onJump(node, index + 1)}
-                  onContextMenu={(event) => {
-                    if (onCrumbContextMenu === undefined) return;
-                    event.stopPropagation();
-                    onCrumbContextMenu(event, node, index + 1);
-                  }}
-                  onKeyDown={(event) => {
-                    // Enter jumps here (and not again as the button's own click).
-                    if (event.key !== "Enter" || event.repeat) return;
-                    event.preventDefault();
-                    onJump(node, index + 1);
-                  }}
-                >
-                  {node.title}
-                </button>
-              ) : (
-                // biome-ignore lint/a11y/noStaticElementInteractions: context menu on the current crumb complements the button crumbs beside it (E04-REQ-08).
-                <span
-                  aria-current="page"
-                  className="truncate px-1 font-semibold"
-                  onContextMenu={(event) => {
-                    if (onCrumbContextMenu === undefined) return;
-                    event.stopPropagation();
-                    onCrumbContextMenu(event, node, index + 1);
-                  }}
-                >
-                  {node.title}
-                </span>
-              )}
-              {index < last && (
-                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-              )}
-            </li>
-          ))
+          crumbs.map((node, index) => {
+            if (folded && index > 0 && index <= last - FOLDED_END) {
+              if (index > 1) return null;
+              const between = crumbs.slice(1, last - FOLDED_END + 1).map(({ title }) => title);
+              return (
+                <li key="folded" className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    className={SEGMENT_BUTTON}
+                    aria-label={`Show the whole path: ${between.join(", ")}`}
+                    title={between.join(" › ")}
+                    onClick={unfold}
+                  >
+                    …
+                  </button>
+                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                </li>
+              );
+            }
+            return (
+              <li key={node.id} className="flex min-w-0 items-center gap-1">
+                {index === 0 && <Database className="size-4 shrink-0" aria-hidden />}
+                {index < last ? (
+                  <button
+                    type="button"
+                    className={SEGMENT_BUTTON}
+                    title={node.title}
+                    onClick={() => onJump(node, index + 1)}
+                    onContextMenu={(event) => {
+                      if (onCrumbContextMenu === undefined) return;
+                      event.stopPropagation();
+                      onCrumbContextMenu(event, node, index + 1);
+                    }}
+                    onKeyDown={(event) => {
+                      // Enter jumps here (and not again as the button's own click).
+                      if (event.key !== "Enter" || event.repeat) return;
+                      event.preventDefault();
+                      onJump(node, index + 1);
+                    }}
+                  >
+                    {node.title}
+                  </button>
+                ) : (
+                  // biome-ignore lint/a11y/noStaticElementInteractions: context menu on the current crumb complements the button crumbs beside it (E04-REQ-08).
+                  <span
+                    aria-current="page"
+                    className="truncate px-1 font-semibold"
+                    onContextMenu={(event) => {
+                      if (onCrumbContextMenu === undefined) return;
+                      event.stopPropagation();
+                      onCrumbContextMenu(event, node, index + 1);
+                    }}
+                  >
+                    {node.title}
+                  </span>
+                )}
+                {index < last && (
+                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                )}
+              </li>
+            );
+          })
         )}
       </ol>
     </nav>

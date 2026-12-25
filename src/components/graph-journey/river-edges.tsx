@@ -16,7 +16,7 @@
 import "./places/relation.css";
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useState } from "react";
 import type { GraphRiverEdgeVm } from "@/lib/core/gen/operations";
-import { edgeAnchors, edgeMiddle, edgePath, type Point, STAGE } from "./layout";
+import { edgeAnchors, edgePath, type Point, type Rect, STAGE } from "./layout";
 
 export const LINKS_TO = "okf:links_to";
 /** From the search stone to a collection that holds hits: drawn on the map, in no drive. */
@@ -77,11 +77,54 @@ export const verbOf = (name: string): string => `${name.charAt(0).toLowerCase()}
 export const relationSentence = (from: string, name: string, to: string): string =>
   `${from} ${verbOf(name)} ${to}`.replace(/\s+/g, " ").trim();
 
+/** What an edge's name may not lie over, and how large one is; in stage units. */
+export interface NameRoom {
+  /** Where controls are: the face of the opened stone. */
+  taken: Rect;
+  width(name: string): number;
+  height: number;
+}
+
+/** Where along an edge its name is tried, nearest its middle first. */
+const NAME_STEPS = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82, 0.1, 0.9];
+
+/** The point at `t` of {@link edgePath}, 0 at `from` and 1 at `to`. */
+export function edgePoint(from: Point, to: Point, t: number): Point {
+  const back = 1 - t;
+  const middle = (from.x + to.x) / 2;
+  return {
+    x: back ** 3 * from.x + 3 * back * t * middle + t ** 3 * to.x,
+    y: from.y + (to.y - from.y) * (3 * t ** 2 - 2 * t ** 3),
+  };
+}
+
+/**
+ * Where an edge's name stands: its middle, or the nearest point where it lies over no control. A
+ * name is a button, and over the stone's face it would take the presses meant for what is under it.
+ */
+export function namePoint(from: Point, to: Point, name: string, room?: NameRoom): Point {
+  const middle = edgePoint(from, to, 0.5);
+  if (room === undefined) return middle;
+  const { taken } = room;
+  const [w, h] = [room.width(name) / 2, room.height / 2];
+  const free = ({ x, y }: Point) =>
+    x + w <= taken.left ||
+    x - w >= taken.left + taken.width ||
+    y + h <= taken.top ||
+    y - h >= taken.top + taken.height;
+  for (const t of NAME_STEPS) {
+    const at = edgePoint(from, to, t);
+    if (free(at)) return at;
+  }
+  return middle;
+}
+
 /** The edges `boxes` can draw, in stage units; `rows` are the rows measured on the stage. */
 export function drawnEdges(
   edges: readonly GraphRiverEdgeVm[],
   boxes: ReadonlyMap<string, StoneBox>,
   rows: ReadonlyMap<string, RowBox> = new Map(),
+  room?: NameRoom,
 ): DrawnEdge[] {
   const toStage = (box: StoneBox): Point => ({
     x: (box.x / 100) * STAGE.width,
@@ -123,7 +166,7 @@ export function drawnEdges(
       to: edge.to,
       links,
       path: edgePath(start, end),
-      middle: edgeMiddle(start, end),
+      middle: namePoint(start, end, name, room),
       end: side,
     });
   }
