@@ -27,14 +27,18 @@
 //!
 //! # When it exists, and when it is seen
 //!
-//! Created hidden at boot by [`install`], on the desktop only, and **only
-//! when [`crate::voice_reach::present`] is true** — the one runtime answer
-//! every reach surface reads (AD-179). A port that answers `unsupported`
-//! never creates the window at all, which is AD-27's absence: no webview, no
-//! document, nothing to be inert. That is also why the window is built here
-//! rather than declared in `tauri.conf.json` beside `quick-capture`: a static
-//! declaration is created on every boot of every desktop, including the ones
-//! whose port cannot listen.
+//! Registered at boot by [`install`] on the desktop only, without creating a
+//! WebView when wake listening and `hotkey.voice` are both off (the default).
+//! The hidden WebView is created lazily — either off-thread at boot when wake
+//! or a voice hotkey is already configured, on runtime `voice_hotkey_set` via
+//! [`ensure_installed`], or on the first non-hidden turn snapshot in
+//! [`observe`] — and **only when [`crate::voice_reach::present`] is true**
+//! (AD-179). A port that answers `unsupported` never creates the window at
+//! all, which is AD-27's absence: no webview, no document, nothing to be
+//! inert. That is also why the window is built here rather than declared in
+//! `tauri.conf.json` beside `quick-capture`: a static declaration is created
+//! on every boot of every desktop, including idle sessions and ones whose
+//! port cannot listen.
 //!
 //! Shown while the turn is anywhere but idle-unarmed, hidden when it returns
 //! there. Armed-and-waiting — `idle { listeningForWake: true }` — is worth a
@@ -214,6 +218,21 @@ pub fn pill_position(size: (u32, u32), area: WorkArea, inset: u32) -> (i32, i32)
     clamp_position(wanted, size, Some(area))
 }
 
+/// Action returned by [`Pill::on_observe`] so locking stays short and the
+/// lazy-install state machine is pure and unit-testable without a WebView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserveAction {
+    /// Unsupported, or an idle-unarmed snapshot before any pill window exists.
+    Ignore,
+    /// Queued while a lazy window build is already in flight; its completion
+    /// will drain the queue in FIFO order.
+    QueuedForBuild,
+    /// Caller must spawn the off-thread reach probe + main-thread window build.
+    SpawnBuild,
+    /// Window already exists; caller must dispatch [`drain_queue`] to main.
+    DrainOnMain,
+}
+
 /// The pill's process state: what it is doing, whether it is on screen,
 /// and which glance is current.
 ///
@@ -232,6 +251,8 @@ struct Pill {
     /// Most recent snapshot seen, replayed when a lazily created webview
     /// finishes loading `voice.html` so the first turn never renders blank.
     last_snapshot: Option<VoiceStateVm>,
+    /// Whether the hidden `voice` pill WebView has been created.
+    created: bool,
     /// Whether a background reach probe + main-thread window build is running.
     building: bool,
     /// Latched when [`crate::voice_reach::present`] answers `false` so later
@@ -239,15 +260,79 @@ struct Pill {
     unsupported: bool,
 }
 
-static PILL: Mutex<Pill> = Mutex::new(Pill {
-    face: Face::Hidden,
-    visible: false,
-    generation: 0,
-    queue: VecDeque::new(),
-    last_snapshot: None,
-    building: false,
-    unsupported: false,
-});
+impl Pill {
+    const fn new() -> Self {
+        Self {
+            face: Face::Hidden,
+            visible: false,
+            generation: 0,
+            queue: VecDeque::new(),
+            last_snapshot: None,
+            created: false,
+            building: false,
+            unsupported: false,
+        }
+    }
+
+    /// Claim the one-shot lazy window build if the pill is neither already
+    /// created, currently building, nor latched unsupported. Idempotent and
+    /// race-free under [`PILL`].
+    fn begin_install(&mut self) -> bool {
+        if self.created || self.building || self.unsupported {
+            return false;
+        }
+        self.building = true;
+        true
+    }
+
+    /// Record a snapshot and decide whether to ignore it, queue it onto an
+    /// in-flight build, start the lazy build, or drain on the main thread.
+    fn on_observe(&mut self, state: &VoiceStateVm) -> ObserveAction {
+        if self.unsupported {
+            return ObserveAction::Ignore;
+        }
+        self.last_snapshot = Some(state.clone());
+        if !self.created
+            && !self.building
+            && self.queue.is_empty()
+            && face(state) == Face::Hidden
+            && self.face == Face::Hidden
+            && !self.visible
+        {
+            return ObserveAction::Ignore;
+        }
+        self.queue.push_back(state.clone());
+        if self.created {
+            ObserveAction::DrainOnMain
+        } else if self.building {
+            ObserveAction::QueuedForBuild
+        } else {
+            self.building = true;
+            ObserveAction::SpawnBuild
+        }
+    }
+
+    /// Complete an in-flight build atomically under [`PILL`].
+    fn finish_build(&mut self, created: bool) {
+        self.building = false;
+        if created {
+            self.created = true;
+        } else {
+            self.unsupported = true;
+            self.queue.clear();
+        }
+    }
+
+    /// Release an in-flight build claim after a transient dispatch failure and
+    /// drop stale queued snapshots so a subsequent idle observation cannot
+    /// trigger a delayed flash, while a later active turn can retry cleanly.
+    fn abort_build(&mut self) {
+        self.building = false;
+        self.queue.clear();
+    }
+}
+
+static PILL: Mutex<Pill> = Mutex::new(Pill::new());
 
 fn pill() -> std::sync::MutexGuard<'static, Pill> {
     PILL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -259,7 +344,7 @@ fn pill() -> std::sync::MutexGuard<'static, Pill> {
 /// listening or a global voice shortcut is configured at boot: only then is
 /// [`crate::voice_reach::present`] probed and the hidden WebView prewarmed.
 /// Otherwise no WebView is created at idle (saving 35–55 MB WebView RSS), and
-/// [`observe`] builds and shows the pill on demand on the first active turn.
+/// [`observe`] or [`ensure_installed`] builds the pill lazily on first use.
 pub fn install(app: &AppHandle) {
     let _ = APP.set(app.clone());
     let handle = app.clone();
@@ -280,16 +365,7 @@ pub fn install(app: &AppHandle) {
                 );
                 return;
             }
-            let should_probe = {
-                let mut p = pill();
-                if p.building || p.unsupported {
-                    false
-                } else {
-                    p.building = true;
-                    true
-                }
-            };
-            if should_probe {
+            if pill().begin_install() {
                 probe_and_build(handle);
             }
         });
@@ -298,32 +374,56 @@ pub fn install(app: &AppHandle) {
     }
 }
 
+/// Ensure the hidden `voice` pill WebView is created off the main thread.
+///
+/// Idempotent and race-free: safe to call when a voice hotkey is assigned at
+/// runtime (`voice_hotkey_set`) or when voice is armed after a cold boot that
+/// deferred pill creation.
+pub fn ensure_installed(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+    if window(app).is_some() {
+        pill().finish_build(true);
+        return;
+    }
+    if !pill().begin_install() {
+        return;
+    }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("keeper-voice-pill".to_owned())
+        .spawn(move || probe_and_build(handle));
+    if let Err(error) = spawned {
+        pill().abort_build();
+        tracing::warn!(%error, "voice pill: could not spawn lazy window builder");
+    }
+}
+
 /// Probe [`crate::voice_reach::present`] off the main thread, then build the
 /// hidden pill window on the main thread and drain any queued snapshots.
 fn probe_and_build(app: AppHandle) {
     if !crate::voice_reach::present() {
         tracing::debug!("voice pill: voice unsupported here; no window created");
-        let mut p = pill();
-        p.unsupported = true;
-        p.building = false;
-        p.queue.clear();
+        pill().finish_build(false);
         return;
     }
     let inner = app.clone();
     if let Err(error) = app.run_on_main_thread(move || {
-        create_hidden_window(&inner);
-        pill().building = false;
-        drain_queue(&inner);
+        let created = create_hidden_window(&inner);
+        pill().finish_build(created);
+        if created {
+            drain_queue(&inner);
+        }
     }) {
-        pill().building = false;
+        pill().abort_build();
         tracing::warn!(%error, "voice pill: could not reach the main thread");
     }
 }
 
 /// Create the hidden pill window on the main thread if it does not yet exist.
-fn create_hidden_window(app: &AppHandle) {
+/// Returns `true` when the `voice` window exists after this call.
+fn create_hidden_window(app: &AppHandle) -> bool {
     if window(app).is_some() {
-        return;
+        return true;
     }
     let built = WebviewWindowBuilder::new(
         app,
@@ -354,10 +454,7 @@ fn create_hidden_window(app: &AppHandle) {
         Ok(window) => window,
         Err(error) => {
             tracing::warn!(%error, "voice pill: could not create the window; nothing floats");
-            let mut p = pill();
-            p.unsupported = true;
-            p.queue.clear();
-            return;
+            return false;
         }
     };
     // Click-through, from the first frame it is ever shown: a click on the
@@ -367,6 +464,7 @@ fn create_hidden_window(app: &AppHandle) {
         tracing::warn!(%error, "voice pill: could not make the window click-through");
     }
     tracing::info!("voice pill: window created hidden");
+    true
 }
 
 /// Re-emit the latest snapshot once a lazily created `voice.html` finishes
@@ -394,46 +492,24 @@ pub fn observe(state: &VoiceStateVm) {
     let Some(app) = APP.get() else {
         return;
     };
-    let exists = window(app).is_some();
-    let spawn_probe = {
-        let mut p = pill();
-        if p.unsupported {
-            return;
-        }
-        p.last_snapshot = Some(state.clone());
-        if !exists
-            && face(state) == Face::Hidden
-            && p.face == Face::Hidden
-            && !p.visible
-            && !p.building
-            && p.queue.is_empty()
-        {
-            return;
-        }
-        p.queue.push_back(state.clone());
-        if !exists {
-            if p.building {
-                return;
-            }
-            p.building = true;
-            true
-        } else {
-            false
-        }
-    };
+    let action = pill().on_observe(state);
     let handle = app.clone();
-    if spawn_probe {
-        let spawned = std::thread::Builder::new()
-            .name("keeper-voice-pill".to_owned())
-            .spawn(move || probe_and_build(handle));
-        if let Err(error) = spawned {
-            pill().building = false;
-            tracing::warn!(%error, "voice pill: could not spawn lazy window builder");
+    match action {
+        ObserveAction::Ignore | ObserveAction::QueuedForBuild => {}
+        ObserveAction::SpawnBuild => {
+            let spawned = std::thread::Builder::new()
+                .name("keeper-voice-pill".to_owned())
+                .spawn(move || probe_and_build(handle));
+            if let Err(error) = spawned {
+                pill().abort_build();
+                tracing::warn!(%error, "voice pill: could not spawn lazy window builder");
+            }
         }
-        return;
-    }
-    if let Err(error) = app.run_on_main_thread(move || drain_queue(&handle)) {
-        tracing::warn!(%error, "voice pill: could not reach the main thread");
+        ObserveAction::DrainOnMain => {
+            if let Err(error) = app.run_on_main_thread(move || drain_queue(&handle)) {
+                tracing::warn!(%error, "voice pill: could not reach the main thread");
+            }
+        }
     }
 }
 
@@ -709,5 +785,89 @@ mod tests {
         assert!(should_prewarm_at_boot(true, ""));
         assert!(should_prewarm_at_boot(false, "Control+Alt+V"));
         assert!(should_prewarm_at_boot(true, "Control+Alt+V"));
+    }
+
+    #[test]
+    fn idle_unarmed_observe_defers_pill_until_voice_is_armed_or_triggered() {
+        let mut state = Pill::new();
+        // Idle-unarmed snapshots at boot never spawn the hidden WebView.
+        assert_eq!(state.on_observe(&idle(false)), ObserveAction::Ignore);
+        assert!(!state.created);
+        assert!(!state.building);
+        assert!(state.queue.is_empty());
+
+        // First active turn (e.g. `keeper://voice/talk`) spawns the build once
+        // and queues the snapshot so nothing is lost before the window opens.
+        let first = listening(Some(0.25));
+        assert_eq!(state.on_observe(&first), ObserveAction::SpawnBuild);
+        assert!(state.building);
+        assert!(!state.created);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.last_snapshot, Some(first));
+    }
+
+    #[test]
+    fn lazy_install_and_concurrent_snapshots_are_idempotent_and_race_free() {
+        let mut state = Pill::new();
+        // Hotkey configuration (or boot prewarm) claims the build once.
+        assert!(state.begin_install());
+        assert!(
+            !state.begin_install(),
+            "second install call while building is a no-op"
+        );
+
+        // Snapshots arriving while the window builds queue in FIFO order without
+        // spawning a second builder thread.
+        let first = listening(None);
+        let second = VoiceStateVm::Speaking;
+        assert_eq!(state.on_observe(&first), ObserveAction::QueuedForBuild);
+        assert_eq!(state.on_observe(&second), ObserveAction::QueuedForBuild);
+        assert_eq!(state.queue.len(), 2);
+
+        // Once built, further installs are no-ops and snapshots dispatch straight
+        // to the main thread.
+        state.finish_build(true);
+        assert!(state.created);
+        assert!(!state.building);
+        assert!(!state.begin_install(), "already-created pill is idempotent");
+        assert_eq!(state.on_observe(&idle(false)), ObserveAction::DrainOnMain);
+        assert_eq!(state.queue.len(), 3);
+    }
+
+    #[test]
+    fn unsupported_probe_latches_and_clears_queued_snapshots() {
+        let mut state = Pill::new();
+        assert_eq!(state.on_observe(&idle(true)), ObserveAction::SpawnBuild);
+        state.finish_build(false);
+        assert!(state.unsupported);
+        assert!(!state.created);
+        assert!(!state.building);
+        assert!(state.queue.is_empty());
+        assert!(!state.begin_install());
+        assert_eq!(state.on_observe(&listening(None)), ObserveAction::Ignore);
+    }
+
+    #[test]
+    fn aborted_build_allows_retry_on_next_trigger() {
+        let mut state = Pill::new();
+        assert_eq!(
+            state.on_observe(&listening(None)),
+            ObserveAction::SpawnBuild
+        );
+        assert_eq!(state.queue.len(), 1);
+        state.abort_build();
+        assert!(!state.building);
+        assert!(!state.unsupported);
+        assert!(
+            state.queue.is_empty(),
+            "aborted build drops stale queued snapshots"
+        );
+        // A subsequent idle-unarmed observation must stay ignored (no flash).
+        assert_eq!(state.on_observe(&idle(false)), ObserveAction::Ignore);
+        // A later active trigger retries the lazy build cleanly.
+        assert_eq!(
+            state.on_observe(&listening(None)),
+            ObserveAction::SpawnBuild
+        );
     }
 }

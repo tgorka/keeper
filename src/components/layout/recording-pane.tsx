@@ -39,10 +39,6 @@ import {
 import { RecordingSourcePicker } from "@/components/recording/recording-source-picker";
 import { RecordingWebcamControls } from "@/components/recording/recording-webcam-controls";
 import { RecordingSettingsControls } from "@/components/settings/recording-settings-controls";
-import {
-  TRANSCRIBE_A_FILE_LABEL,
-  transcribeAFile,
-} from "@/components/transcription/transcribe-a-file";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -58,6 +54,7 @@ import { consumeRecordingMeta } from "@/lib/stores/recording-meta";
 import { micDeviceId, micEnabled, useMicEnabled } from "@/lib/stores/recording-mic";
 import { selectedRecordingTarget, useSelectedRecordingTarget } from "@/lib/stores/recording-source";
 import { cameraDeviceId, webcamEnabled } from "@/lib/stores/recording-webcam";
+import { openTranscribeAFile, TRANSCRIBE_A_FILE_LABEL } from "@/lib/stores/transcription";
 
 /** Honest local-only subtitle (recording voice: sentence case, no exclamation
  * marks). Recording adds zero network destinations. */
@@ -285,7 +282,7 @@ export function RecordingPane() {
               size="xs"
               variant="ghost"
               className="-ml-2"
-              onClick={() => void transcribeAFile()}
+              onClick={() => void openTranscribeAFile()}
             >
               <AudioLines className="size-4" aria-hidden="true" />
               {TRANSCRIBE_A_FILE_LABEL}

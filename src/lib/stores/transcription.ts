@@ -1,7 +1,7 @@
 import { open as openFile } from "@tauri-apps/plugin-dialog";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { logFailure } from "@/lib/failure";
+import { logFailure, sayFailure } from "@/lib/failure";
 import {
   type DictionaryTermVm,
   dictionaryTerms,
@@ -34,6 +34,32 @@ export const transcriptionStore = createStore<TranscriptionState>()(() => ({
 }));
 export function useTranscriptionStore<T>(selector: (state: TranscriptionState) => T): T {
   return useStore(transcriptionStore, selector);
+}
+/** The button the Recordings and Recording panes carry for the verb. */
+export const TRANSCRIBE_A_FILE_LABEL = "Transcribe a file…";
+/** The transcript path opened by the "Transcribe a File…" toast, if any. */
+export const openTranscriptStore = createStore<{ path: string | null }>()(() => ({ path: null }));
+export function useOpenTranscriptPath(): string | null {
+  return useStore(openTranscriptStore, (s) => s.path);
+}
+let openingTranscribeAFile: Promise<void> | null = null;
+/**
+ * Lazily load and run the "Transcribe a file…" picker/toast verb, deduplicating
+ * concurrent clicks while the chunk loads or the picker is open and surfacing
+ * load/picker failures honestly.
+ */
+export function openTranscribeAFile(): Promise<void> {
+  if (openingTranscribeAFile !== null) return openingTranscribeAFile;
+  const run = import("@/components/transcription/transcribe-a-file")
+    .then((module) => module.transcribeAFile())
+    .catch(sayFailure("transcription.transcribeFile", "keeper couldn't open the file picker."))
+    .finally(() => {
+      if (openingTranscribeAFile === run) {
+        openingTranscribeAFile = null;
+      }
+    });
+  openingTranscribeAFile = run;
+  return run;
 }
 let hydration: Promise<void> | null = null;
 export function refreshTranscription(): Promise<void> {

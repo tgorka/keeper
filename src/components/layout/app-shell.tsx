@@ -1,8 +1,4 @@
-import { type MouseEvent, useCallback, useEffect, useRef } from "react";
-import { NewChatDialog } from "@/components/chat/new-chat-dialog";
-import { CheatSheetOverlay } from "@/components/cheat-sheet/cheat-sheet-overlay";
-import { CommandPalette } from "@/components/command-palette/command-palette";
-import { ExportDialog } from "@/components/export/export-dialog";
+import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
 import { ChatListPane } from "@/components/layout/chat-list-pane";
 import { ConversationPane } from "@/components/layout/conversation-pane";
@@ -12,10 +8,6 @@ import { PhoneShell } from "@/components/layout/phone-shell";
 import { HiddenRecordingBanner } from "@/components/layout/recording-pane";
 import { SIDEBAR_WIDTH_CLASS, SidebarPane } from "@/components/layout/sidebar-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
-import { SearchOverlay } from "@/components/search/search-overlay";
-import { DeviceVerificationDialog } from "@/components/settings/device-verification-dialog";
-import { KeyBackupDialog } from "@/components/settings/key-backup-dialog";
-import { TranscribeAFileHost } from "@/components/transcription/transcribe-a-file";
 import { readCookies } from "@/components/ui/cookie-writer";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -45,17 +37,79 @@ import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
+import { useCommandPaletteStore } from "@/lib/stores/command-palette";
 import { useDetailStore } from "@/lib/stores/detail-ui";
+import { useExportStore } from "@/lib/stores/export";
 import { hydrateFilesTree } from "@/lib/stores/files-tree";
 import { useHiddenViews } from "@/lib/stores/home";
+import { useKeyBackupModalOpen } from "@/lib/stores/key-backup";
+import { useNewChatStore } from "@/lib/stores/new-chat";
 import { hydratePanels, usePanelsStore } from "@/lib/stores/panels";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { useHasApprovals } from "@/lib/stores/proposed-drafts";
+import { useSearchStore } from "@/lib/stores/search";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
 import { hydrateSidebarFold, sidebarFoldStore, useSidebarFold } from "@/lib/stores/sidebar-fold";
+import { useOpenTranscriptPath } from "@/lib/stores/transcription";
+import { useVerificationModalOpen } from "@/lib/stores/verification";
 import { beginTitleBarDrag } from "@/lib/titlebar-drag";
 import { cn } from "@/lib/utils";
+
+const LazyDeviceVerificationDialog = lazy(() =>
+  import("@/components/settings/device-verification-dialog").then((module) => ({
+    default: module.DeviceVerificationDialog,
+  })),
+);
+const LazyKeyBackupDialog = lazy(() =>
+  import("@/components/settings/key-backup-dialog").then((module) => ({
+    default: module.KeyBackupDialog,
+  })),
+);
+const LazySearchOverlay = lazy(() =>
+  import("@/components/search/search-overlay").then((module) => ({
+    default: module.SearchOverlay,
+  })),
+);
+const LazyExportDialog = lazy(() =>
+  import("@/components/export/export-dialog").then((module) => ({
+    default: module.ExportDialog,
+  })),
+);
+const LazyNewChatDialog = lazy(() =>
+  import("@/components/chat/new-chat-dialog").then((module) => ({
+    default: module.NewChatDialog,
+  })),
+);
+const LazyTranscribeAFileHost = lazy(() =>
+  import("@/components/transcription/transcribe-a-file").then((module) => ({
+    default: module.TranscribeAFileHost,
+  })),
+);
+const LazyCommandPalette = lazy(() =>
+  import("@/components/command-palette/command-palette").then((module) => ({
+    default: module.CommandPalette,
+  })),
+);
+const LazyCheatSheetOverlay = lazy(() =>
+  import("@/components/cheat-sheet/cheat-sheet-overlay").then((module) => ({
+    default: module.CheatSheetOverlay,
+  })),
+);
+
+/**
+ * Latch `true` once `open` first becomes `true` so a lazily loaded dialog stays
+ * mounted after closing, preserving Radix exit transitions and focus return
+ * without unmount warnings (E02-REQ-09).
+ */
+function useEverOpened(open: boolean): boolean {
+  const [everOpened, setEverOpened] = useState(open);
+  if (open && !everOpened) {
+    setEverOpened(true);
+  }
+  return everOpened || open;
+}
 
 export function AppShell() {
   // `narrow` is the VIEWPORT's answer, not the user's. Kept under its own name
@@ -243,6 +297,26 @@ export function AppShell() {
   // `useCheatSheetShortcut()` hook stays wired above (rules-of-hooks) and makes
   // the same test; only the overlay is gated, so an unmounted overlay cannot render.
   const cheatSheet = useCapabilitiesStore((s) => s.hydrated && !isReducedCapabilityPlatform(s));
+  // Each closed-at-boot modal/overlay is lazily imported on its first open and
+  // latched mounted afterwards so exit transitions and focus return complete
+  // cleanly (E02-REQ-07, E02-REQ-09).
+  const verificationOpen = useVerificationModalOpen();
+  const keyBackupOpen = useKeyBackupModalOpen();
+  const searchOpen = useSearchStore((s) => s.isOpen);
+  const exportActive = useExportStore((s) => s.isOpen || s.job !== null);
+  const newChatOpen = useNewChatStore((s) => s.isOpen);
+  const transcriptOpen = useOpenTranscriptPath() !== null;
+  const commandPaletteOpen = useCommandPaletteStore((s) => s.isOpen);
+  const cheatSheetOpen = useCheatSheetStore((s) => s.isOpen);
+
+  const verificationMounted = useEverOpened(verificationOpen);
+  const keyBackupMounted = useEverOpened(keyBackupOpen);
+  const searchMounted = useEverOpened(searchOpen);
+  const exportMounted = useEverOpened(exportActive);
+  const newChatMounted = useEverOpened(newChatOpen);
+  const transcriptMounted = useEverOpened(transcriptOpen);
+  const commandPaletteMounted = useEverOpened(commandPaletteOpen);
+  const cheatSheetMounted = useEverOpened(cheatSheet && cheatSheetOpen);
   // Where the platform floats the window controls over the webview (desktop macOS,
   // via the macOS-only `titleBarStyle`/`hiddenTitle` keys) the app owes the window
   // its own drag region; under a real title bar the same band would be empty space
@@ -411,14 +485,46 @@ export function AppShell() {
         </div>
       </div>
 
-      <DeviceVerificationDialog />
-      <KeyBackupDialog />
-      <SearchOverlay />
-      <ExportDialog />
-      <NewChatDialog />
-      <TranscribeAFileHost />
-      <CommandPalette />
-      {cheatSheet && <CheatSheetOverlay />}
+      {verificationMounted && (
+        <Suspense fallback={null}>
+          <LazyDeviceVerificationDialog />
+        </Suspense>
+      )}
+      {keyBackupMounted && (
+        <Suspense fallback={null}>
+          <LazyKeyBackupDialog />
+        </Suspense>
+      )}
+      {searchMounted && (
+        <Suspense fallback={null}>
+          <LazySearchOverlay />
+        </Suspense>
+      )}
+      {exportMounted && (
+        <Suspense fallback={null}>
+          <LazyExportDialog />
+        </Suspense>
+      )}
+      {newChatMounted && (
+        <Suspense fallback={null}>
+          <LazyNewChatDialog />
+        </Suspense>
+      )}
+      {transcriptMounted && (
+        <Suspense fallback={null}>
+          <LazyTranscribeAFileHost />
+        </Suspense>
+      )}
+      {commandPaletteMounted && (
+        <Suspense fallback={null}>
+          <LazyCommandPalette />
+        </Suspense>
+      )}
+      {cheatSheet && cheatSheetMounted && (
+        <Suspense fallback={null}>
+          <LazyCheatSheetOverlay />
+        </Suspense>
+      )}
 
       {detailFloating && !phone && (
         <Sheet open={detailOpen} onOpenChange={handleSheetOpenChange}>

@@ -51,10 +51,6 @@ import {
   RecordingsEmptyState,
 } from "@/components/recordings/recordings-empty-state";
 import { RemoveRecordingDialog } from "@/components/recordings/remove-recording-dialog";
-import {
-  TRANSCRIBE_A_FILE_LABEL,
-  transcribeAFile,
-} from "@/components/transcription/transcribe-a-file";
 import { TranscriptDialog } from "@/components/transcription/transcript-viewer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -80,7 +76,12 @@ import {
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { primaryViewStore } from "@/lib/stores/primary-view";
-import { startTranscription, useTranscriptionStore } from "@/lib/stores/transcription";
+import {
+  openTranscribeAFile,
+  startTranscription,
+  TRANSCRIBE_A_FILE_LABEL,
+  useTranscriptionStore,
+} from "@/lib/stores/transcription";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
 
 /** Debounce (ms) before a filter change fires `searchRecordings`. */
@@ -373,7 +374,7 @@ export function RecordingsPane() {
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => void transcribeAFile()}
+              onClick={() => void openTranscribeAFile()}
             >
               <AudioLines aria-hidden="true" />
               {TRANSCRIBE_A_FILE_LABEL}
