@@ -100,7 +100,8 @@ impl std::error::Error for Interrupted {}
 /// Once a change is known, the previous generation must never be served again.
 ///
 /// What was brought until the callback answers [`Interrupted`] stays in the private
-/// stage, which nobody reads, for at most a day. The next refresh goes on from there,
+/// stage, which nobody reads, for at most a day after a manifest last admitted the
+/// device. The next refresh goes on from there,
 /// whatever the generation is by then: a file counts as brought only while its pin and
 /// size are those of the manifest. Any other error takes everything away at once.
 ///
@@ -127,6 +128,7 @@ pub fn refresh(
         Err(_) => {
             state::block(root)?;
             state::keep_stage(root)?;
+            state::drop_old_stage(root)?;
             None
         }
     };
@@ -134,7 +136,7 @@ pub fn refresh(
     let mut version = if ruled { RULED } else { PLAIN };
     let mut reply = query(manifest_request(version, previous.as_ref()));
     if ruled && reply.as_ref().is_err_and(|error| error.is::<Refused>()) {
-        if previous.as_ref().is_some_and(|held| held.is(RULED)) {
+        if previous.as_ref().is_some_and(|held| held.is(RULED)) || state::staged(root, RULED) {
             state::purge(root)?;
             previous = None;
             pending = state::pending_lease(root)?;
@@ -145,7 +147,7 @@ pub fn refresh(
     let reply = match reply {
         Ok(reply) => reply,
         Err(error) => {
-            if previous.is_none() && error.is::<Interrupted>() {
+            if previous.is_none() && error.is::<Interrupted>() && state::undenied(root) {
                 state::keep_stage(root)?;
             } else {
                 state::clean_stage(root)?;
@@ -172,7 +174,10 @@ pub fn refresh(
     })();
     match &result {
         Ok(()) => {}
-        Err(error) if error.is::<Interrupted>() && state::keep_stage(root).is_ok() => {}
+        Err(error)
+            if error.is::<Interrupted>()
+                && state::undenied(root)
+                && state::keep_stage(root).is_ok() => {}
         Err(_) => deny(root),
     }
     result

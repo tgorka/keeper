@@ -214,6 +214,97 @@ fn a_refusal_leaves_nothing_to_go_on_from() -> Result<()> {
     Ok(())
 }
 
+/// A refusal while the first question was on its way counts, though the stage was
+/// made after it and only an interruption is heard then.
+#[test]
+fn a_refusal_from_elsewhere_is_not_forgotten() -> Result<()> {
+    let dir = root()?;
+    let path = dir.path();
+    let all = docs((0..40).map(|n| (n, "text")));
+    let mut batches = 0;
+    let done = refresh(path, CLIENT, false, &mut |request| {
+        if request["kind"] == "manifest" {
+            deny(path);
+            let mut reply = manifest("one", false);
+            reply["files"] = Value::Array(all.iter().map(pin).collect());
+            return Ok(reply);
+        }
+        batches += 1;
+        if batches == 2 {
+            return Err(busy());
+        }
+        let ids: Vec<String> = serde_json::from_value(request["ids"].clone())?;
+        let files: Vec<_> = all
+            .iter()
+            .filter(|doc| ids.iter().any(|id| doc["entry_id"] == **id))
+            .collect();
+        Ok(json!({"version":2,"profile":PROFILE,"epoch":EPOCH,"files":files}))
+    });
+    assert!(done.is_err());
+    assert!(!left(path));
+    Ok(())
+}
+
+/// What was brought lies here for a day at most, also while no server is heard.
+#[test]
+fn an_old_stage_goes_without_a_server() -> Result<()> {
+    let dir = root()?;
+    let path = dir.path();
+    let all = docs((0..40).map(|n| (n, "text")));
+    let (done, _) = Server {
+        docs: &all,
+        stops: Some(2),
+        ..FIRST
+    }
+    .asked(path);
+    assert!(done.is_err() && left(path));
+    let stage = std::fs::File::options()
+        .write(true)
+        .open(path.join("staging.sqlite"))?;
+    let hours = |n: u64| std::time::SystemTime::now() - Duration::from_secs(n * 3_600);
+    stage.set_modified(hours(23))?;
+    assert!(refresh(path, CLIENT, false, &mut |_| Err(busy())).is_err());
+    assert!(left(path));
+    stage.set_modified(hours(25))?;
+    assert!(refresh(path, CLIENT, false, &mut |_| Err(busy())).is_err());
+    assert!(!left(path));
+    Ok(())
+}
+
+/// A stage with rules came from a server that knows them: where that refuses their
+/// version it means the device, whatever is heard after.
+#[test]
+fn a_stage_with_rules_goes_when_their_version_is_refused() -> Result<()> {
+    for version in [2, 3] {
+        let dir = root()?;
+        let path = dir.path();
+        let all = docs((0..40).map(|n| (n, "text")));
+        let done = refresh(path, CLIENT, version == 3, &mut |request| {
+            if request["kind"] == "files" {
+                return Err(busy());
+            }
+            let mut reply = manifest("one", false);
+            reply["version"] = json!(version);
+            if version == 3 {
+                reply["rules"] = json!([]);
+            }
+            reply["files"] = Value::Array(all.iter().map(pin).collect());
+            Ok(reply)
+        });
+        assert!(done.is_err() && left(path));
+        let done = refresh(path, CLIENT, true, &mut |request| {
+            Err(if request["version"] == 3 {
+                anyhow::Error::new(Refused)
+            } else {
+                busy()
+            })
+        });
+        assert!(done.is_err());
+        assert_eq!(left(path), version == 2, "of version {version}");
+    }
+    Ok(())
+}
+
 /// Another epoch, another device, a write cut off in the middle, and a stage older
 /// than any lease: all is asked for anew.
 #[test]

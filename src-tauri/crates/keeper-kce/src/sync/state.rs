@@ -334,9 +334,7 @@ pub(super) fn resume(root: &Path, meta: &Meta) -> Result<Option<Connection>> {
             ensure!(absent(&root.join(name)), INVALID);
         }
         let path = root.canonicalize()?.join(STAGING);
-        let written = read_private(&path)?.metadata()?.modified()?;
-        let age = SystemTime::now().duration_since(written)?;
-        ensure!(age <= Duration::from_millis(DAY_MS), INVALID);
+        ensure!(recent(&read_private(&path)?)?, INVALID);
         let db = writable(&path)?;
         ensure!(Meta::read(&db)?.same_scope(meta), INVALID);
         Ok(db)
@@ -347,12 +345,54 @@ pub(super) fn resume(root: &Path, meta: &Meta) -> Result<Option<Connection>> {
     match held() {
         Ok(db) => Ok(Some(db)),
         Err(_) => {
-            for name in [STAGING].into_iter().chain(STAGING_SIDECARS) {
-                unlink(root, name)?;
-            }
+            drop_stage(root)?;
             Ok(None)
         }
     }
+}
+
+fn drop_stage(root: &Path) -> Result<()> {
+    for name in [STAGING].into_iter().chain(STAGING_SIDECARS) {
+        unlink(root, name)?;
+    }
+    Ok(())
+}
+
+/// Whether it was written no longer ago than a lease may run.
+fn recent(stage: &File) -> Result<bool> {
+    let age = SystemTime::now().duration_since(stage.metadata()?.modified()?)?;
+    Ok(age <= Duration::from_millis(DAY_MS))
+}
+
+/// Take away a stage that is too old to go on from, whether or not the server is
+/// heard: private text does not lie here for longer than a lease would let it.
+pub(super) fn drop_old_stage(root: &Path) -> Result<()> {
+    if !absent(&root.join(STAGING))
+        && !read_private(&root.join(STAGING)).is_ok_and(|stage| recent(&stage).unwrap_or(false))
+    {
+        drop_stage(root)?;
+    }
+    Ok(())
+}
+
+/// Whether the stage an interrupted refresh left is of `version`.
+pub(super) fn staged(root: &Path, version: u8) -> bool {
+    let path = root.join(STAGING);
+    let meta = || -> Result<Meta> {
+        read_private(&path)?;
+        Meta::read(&Connection::open_with_flags(
+            root.canonicalize()?.join(STAGING),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?)
+    };
+    // One that cannot be read is nobody's: it goes, too.
+    !absent(&path) && meta().map_or(true, |meta| meta.is(version))
+}
+
+/// Whether nobody refused the device since this refresh began: a refusal takes the
+/// lease it is to write away.
+pub(super) fn undenied(root: &Path) -> bool {
+    !absent(&root.join(PART))
 }
 
 fn writable(path: &Path) -> Result<Connection> {
