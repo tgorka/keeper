@@ -108,6 +108,10 @@ const PUBLIC_ENTRIES: Readonly<Record<string, string>> = {
     "the full-frame file workspace with a docked right-hand chat slot (CV/AD-8, epic-open-and-read story 1.3/1.5), hosted over the river map",
   "workspace/open-file-workspace":
     "the lazy in-app file workspace host docking a conversation beside the open file (CV/AD-8, story 1.5)",
+  "workspace/river-talk":
+    "the conversation beside the stone, which the shell brings to the map: its props alone are read there",
+  "workspace/workspace-prefs":
+    "the one key that folds a docked conversation, the same beside a file and on the map",
   "companion-chat/lazy":
     "the lazy chunk door for the companion chat view over AG-UI (CV/AD-3, story 2.4/1.5)",
   "rooms/room-view":
@@ -270,7 +274,7 @@ describe("no feature imports another's components (124.3, MA-G12)", () => {
         !existsSync(join(COMPONENTS, `${module}.tsx`)),
     );
     expect(missing).toEqual([]);
-    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(50);
+    expect(Object.keys(PUBLIC_ENTRIES)).toHaveLength(52);
   });
 
   it("keeps the allow-list sorted, unique, and free of the edges 124.3 removed", () => {

@@ -11,7 +11,12 @@ export {
   resolveConversationAudience,
   UNKNOWN_CHAT_AUDIENCE,
 } from "./audience";
-export type { CompanionChatHandle, DraftHandover } from "./companion-chat";
+export type {
+  CompanionChatHandle,
+  CompanionChatProps,
+  DraftHandover,
+} from "./companion-chat";
+export type { ChatSubject } from "./subject";
 
 export const LazyCompanionChat = lazy(() =>
   import("./companion-chat").then((mod) => ({ default: mod.CompanionChat })),

@@ -274,6 +274,41 @@ pub struct PlatformVm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub desktop: Option<DesktopVm>,
+    /// Where this Android device keeps secrets and what protects its files
+    /// (`platform::android`). Absent on a desktop and an iPhone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub android: Option<AndroidVm>,
+}
+
+/// What an Android build tells the front about itself (Keeperbook, story 4.2).
+/// The fields a desktop has too are named as [`DesktopVm`]'s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct AndroidVm {
+    /// The first-run explanation of the at-rest passphrase: where it is kept.
+    pub encryption_explanation: String,
+    /// What protects `keeper.db` and `archive.db`, which no passphrase covers.
+    pub storage_honesty: String,
+    /// Settings' status line for Matrix stores without a passphrase.
+    pub stores_unencrypted: String,
+    /// Settings' device note on where the at-rest passphrase is kept.
+    pub store_passphrase_note: String,
+    /// The key backup dialog's control that saves the recovery key here.
+    pub recovery_key_save: String,
+    /// The same control once the recovery key is saved.
+    pub recovery_key_saved: String,
+    /// What the key backup dialog says when saving the recovery key failed.
+    pub recovery_key_not_saved: String,
+    /// Settings' line on the Local Archive and the device's backup.
+    pub archive_backup: String,
+    /// The title of the card shown once after the first sign-in.
+    pub background_sync_title: String,
+    /// What reaches this device while keeper is not in front.
+    pub background_sync: String,
+    /// What the setup code's scanner says when it may not use the camera.
+    pub camera_denied: String,
 }
 
 /// Which modifier keeper's own shortcuts use (`platform::desktop_facts`).

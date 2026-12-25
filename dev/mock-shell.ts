@@ -193,12 +193,22 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
+import ANDROID_FACTS_FIXTURE from "./android-facts-fixture.json";
 import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
 import { connectionsMockHandlers } from "./connections-fixture";
 import { deviceSourceCommands } from "./device-source-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
+import {
+  keeperbookBytes,
+  keeperbookCall,
+  keeperbookEntries,
+  keeperbookGet,
+  keeperbookHas,
+  keeperbookText,
+  keeperbookWatch,
+} from "./keeperbook-fixture";
 import { leftOutMockHandlers } from "./left-out-fixture";
 import { liveFileCall, liveFileWatch } from "./live-file-fixture";
 import { logsHandlers } from "./logs-fixture";
@@ -1404,6 +1414,7 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
           docsUrl: "https://github.com/tgorka/keeper/blob/main/docs/android.md",
           docsLabel: "What's different on Android",
         },
+        android: ANDROID_FACTS_FIXTURE,
       }
     : MOCK_PLATFORM === "phone"
       ? {
@@ -9198,6 +9209,15 @@ const MOCK_OPEN_DRIVE_ID = "files-6e65757261647269766550726f6a65637473";
 const MOCK_OPEN_TREE: Record<string, MockReadOnlyEntry[]> = {
   "": [
     {
+      id: "dir:wiki",
+      name: "wiki",
+      path: "wiki",
+      kind: "folder",
+      size: null,
+      mediaType: null,
+      mtimeMs: null,
+    },
+    {
       id: "op-designs",
       name: "Designs",
       path: "Designs",
@@ -9281,13 +9301,13 @@ function mockEmptySentence(path: string, writable: boolean): string {
 
 function mockOpenListing(path: string): ReadOnlyListingVm {
   const queued = MOCK_OPEN_QUEUED[path] ?? [];
-  const entries = MOCK_OPEN_TREE[path] ?? [];
+  const entries = keeperbookEntries(path) ?? MOCK_OPEN_TREE[path] ?? [];
   return {
     domain: MOCK_OPEN.domain,
     drive: MOCK_OPEN.drive,
     label: `${MOCK_OPEN.domain} · ${MOCK_OPEN.drive}`,
     path,
-    entries: (MOCK_OPEN_TREE[path] ?? []).map((entry) => ({
+    entries: entries.map((entry) => ({
       ...entry,
       local: mockLocal(entry),
       node: null,
@@ -10651,6 +10671,13 @@ const mockSources = sourcesFake({
   programs: new URLSearchParams(window.location.search).get("programs") === "none" ? [] : undefined,
   named: { obsidian: "Obsidian" },
 });
+/**
+ * The open drive's domain is held beside the river's where Keeperbook is looked at: with `?keeperbook`,
+ * and on a phone or a tablet, which draw no river.
+ */
+const keeperbookShown =
+  new URLSearchParams(window.location.search).has("keeperbook") ||
+  ["phone", "tablet"].includes(new URLSearchParams(window.location.search).get("platform") ?? "");
 const riverFake = riverTransport({
   answer: (operation, input) => {
     const { target, ...asked } = (input ?? {}) as { target?: { domain: string }; check?: boolean };
@@ -10810,7 +10837,9 @@ const riverFake = riverTransport({
           ? [RIVER_DOMAIN, TEAM_DOMAIN]
           : riverParam === "topics"
             ? TOPIC_DRIVES
-            : [RIVER_DOMAIN],
+            : keeperbookShown
+              ? [RIVER_DOMAIN, TEAM_DOMAIN]
+              : [RIVER_DOMAIN],
 });
 // A folder whose AGENTS.md may be copied into its rules (D-92).
 layAgents(
@@ -11005,6 +11034,8 @@ function companionCall(operation: string, input: unknown): Promise<unknown> {
 const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown> = {
   core_call: (payload) => {
     const operation = String(payload.operation);
+    const kept = keeperbookCall(operation, payload.input);
+    if (kept !== undefined) return kept;
     if (RIVER_OPERATIONS.includes(operation) || operation === "link.resolve") {
       return riverCall(operation, payload.input);
     }
@@ -11136,10 +11167,11 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
       coreWatchSeq += 1;
       const id = coreWatchSeq;
       let seq = 0;
-      const stop = liveFileWatch(payload.input, (output) => {
+      const emit = (output: unknown) => {
         seq += 1;
         channel.onmessage?.({ type: "event", seq, output });
-      });
+      };
+      const stop = keeperbookWatch(payload.input, emit) ?? liveFileWatch(payload.input, emit);
       coreWatches.set(id, stop);
       return Promise.resolve(id);
     }
@@ -11350,6 +11382,9 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     return true;
   },
   files_readonly_text: (payload) => {
+    if (keeperbookHas(payload.entryId)) {
+      return keeperbookText(String(payload.domain), String(payload.entryId));
+    }
     if (isOfRecording(String(payload.entryId))) return textOfRecording(String(payload.entryId));
     const entryId = String(payload.entryId ?? "");
     mockOpenLeafEntryId = entryId;
@@ -12238,6 +12273,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     }
     return captureSources;
   },
+  // No native layer in a browser: a Keeperbook page draws its own wet stroke.
+  wet_ink: () => ({ on: false, seq: 0 }),
   // --- Voice (Epic 62, Story 62.5) ----------------------------------------
   voice_availability: () => voiceUnavailable(),
   voice_watch: (payload) => {
@@ -13025,8 +13062,9 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
       deleteDrive: false,
     };
   },
-  files_readonly_get: ({ entryId }) => {
+  files_readonly_get: ({ domain, entryId }) => {
     const id = String(entryId ?? "");
+    if (keeperbookHas(id)) return keeperbookGet(String(domain), id);
     if (!mockRoomsCanReadFile(id)) {
       return Promise.reject({
         code: "PERMISSION_DENIED",
@@ -13048,7 +13086,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     }
     return null;
   },
-  files_readonly_bytes: () => bytesOfRecording(),
+  files_readonly_bytes: ({ domain, entryId }) =>
+    keeperbookHas(entryId) ? keeperbookBytes(String(domain), String(entryId)) : bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
     versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },

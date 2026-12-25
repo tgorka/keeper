@@ -186,9 +186,14 @@ pub struct ReplicaState {
     pub outbox: usize,
     /// Bumped whenever the replica's `clients` rows change.
     pub directory: u64,
-    /// Bumped whenever any row or window of the replica changes, locally or
-    /// from the server: what a view over its rows reads again on.
+    /// Bumped whenever any row (other than a `claims`-only heartbeat) or
+    /// window of the replica changes, locally or from the server: what a view
+    /// over its rows reads again on.
     pub rows: u64,
+    /// Bumped whenever `claims` rows change (including routine lease renewals
+    /// that touch no other table). Routed to open session views without waking
+    /// file, graph, search or job scans.
+    pub claims: u64,
     /// Bumped on every socket text frame, a presence fanout among them. A
     /// closing socket changes `link` instead, which is published anyway.
     pub presence: u64,
@@ -264,6 +269,20 @@ pub struct RowWrites {
     pub pending: Vec<String>,
     /// The standing refusals of commits that wrote it, newest first.
     pub refused: Vec<Refusal>,
+}
+
+/// A row as the server last sent it, and what was written over it here since.
+/// The row a query answers has both in one: each value written here in place of
+/// the server's, also where the server merges the two, as it does a Yjs
+/// document. Such a value alone is not the row's.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ServedRow {
+    /// The server's values; bytes as `{"$bytes": hex}`.
+    pub values: Map<String, Value>,
+    pub version: Option<i64>,
+    /// The commit and the values of each write that has not come back with the
+    /// row, oldest first. One that comes back at this moment may be in both.
+    pub waiting: Vec<(String, Map<String, Value>)>,
 }
 
 /// A commit written here that the server refused, its refusal still
@@ -562,6 +581,28 @@ pub trait Replica: Send + Sync {
         row_id: &str,
         field: Option<&str>,
     ) -> Result<RowWrites, ReplicaError>;
+    /// The commits writing `table`'s row `row_id` that the server took while
+    /// the row it made of them has not come back yet, oldest first. A server
+    /// takes a patch of any row that has the id, also of one made anew since:
+    /// what a patch became, only the row says. A replica that does not know
+    /// answers none. Answers from the file.
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        let _ = (table, row_id);
+        Ok(Vec::new())
+    }
+    /// The row with the `id` `row_id` as the server sent it, apart from what
+    /// waits over it. A replica that does not keep the two apart answers the
+    /// row it has. Answers from the file.
+    fn served_row(&self, table: &str, row_id: &str) -> Result<Option<ServedRow>, ReplicaError> {
+        let rows = self.query(
+            &format!("SELECT * FROM {table} WHERE id = ?1"),
+            &[Value::from(row_id)],
+        )?;
+        Ok(rows.into_iter().next().map(|values| ServedRow {
+            values,
+            ..ServedRow::default()
+        }))
+    }
     /// The standing refusals of commits written here that wrote a row of
     /// `table`, newest first, with what each wrote. Answers from the file.
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError>;

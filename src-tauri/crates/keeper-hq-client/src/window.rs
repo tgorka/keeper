@@ -127,11 +127,13 @@ impl Hq {
         self.changes.subscribe()
     }
 
-    /// Ticks whenever only a presence document moved — a tail of an answer
-    /// being written: what an open session reads again on beside
-    /// [`Hq::changes`]. A presence move does not reach [`Hq::changes`] or
-    /// the status, so anything else that reads presence (who is online, by
-    /// `dir:`) must follow this too; the sessions list does not re-read on it.
+    /// Ticks whenever only a presence document moved (a tail of an answer
+    /// being written), or a `claims`-only renewal landed while at least one
+    /// session view is open: what an open session reads again on beside
+    /// [`Hq::changes`]. Neither reaches [`Hq::changes`] or the status (except
+    /// `claims` while a Tier-4 approval is pending), so anything else that
+    /// reads presence (who is online, by `dir:`) must follow this too; the
+    /// sessions list does not re-read on it.
     pub fn live_changes(&self) -> watch::Receiver<u64> {
         self.live.subscribe()
     }
@@ -139,6 +141,19 @@ impl Hq {
     pub(crate) fn touch(&self) {
         self.changes
             .send_modify(|tick| *tick = tick.wrapping_add(1));
+    }
+
+    /// Whether at least one session view is currently open: only open sessions
+    /// observe `claims` heartbeats.
+    pub(crate) fn has_open_views(&self) -> bool {
+        !lock(&self.views).is_empty()
+    }
+
+    /// Whether any held database currently holds an unexpired pending Tier-4
+    /// approval. Maintained solely by [`Self::follow_windows`] so concurrent
+    /// tasks can never overwrite a fresher snapshot out of order.
+    pub(crate) fn has_pending_t4(&self) -> bool {
+        self.pending_t4.load(Ordering::Acquire)
     }
 
     /// The Agents window's rows, every held database merged.
@@ -233,9 +248,18 @@ impl Hq {
         *task = Some(tokio::spawn(async move {
             loop {
                 let Some(hq) = me.upgrade() else { return };
+                // Mark the current changes generation seen before reading the
+                // replicas so any update arriving during the blocking pass
+                // triggers a follow-up pass.
+                changes.borrow_and_update();
                 let done = tokio::task::spawn_blocking(move || {
                     hq.reconcile_windows();
                     let (sources, now) = (hq.sources(), sessions::now_ms());
+                    let has_t4 = approvals::has_pending_t4(&sources, now);
+                    let had_t4 = hq.pending_t4.swap(has_t4, Ordering::AcqRel);
+                    if has_t4 && !had_t4 {
+                        hq.touch();
+                    }
                     // A request or a grant expiring changes what is shown
                     // with no row changing.
                     [

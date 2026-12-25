@@ -107,7 +107,6 @@ pub(crate) fn serve_for_test(core: Arc<Core>) {
 }
 
 /// The app's core, when [`start`] has run; never starts it.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn started_core() -> Option<Arc<Core>> {
     CORE.get().cloned()
 }
@@ -152,12 +151,10 @@ fn slash_commands(registry: &ShellRegistryVm) -> Vec<String> {
 /// How long a move of the registry's generation waits for the next before the
 /// page is told: a burst of rebinds (domains paired one after another) is one
 /// re-read.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 const REGISTRY_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The main page's channel for registry moves; a reload's registration
 /// replaces the old one.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 static REGISTRY_FOLLOWER: std::sync::Mutex<Option<tauri::ipc::Channel<u64>>> =
     std::sync::Mutex::new(None);
 
@@ -166,7 +163,9 @@ static REGISTRY_FOLLOWER: std::sync::Mutex<Option<tauri::ipc::Channel<u64>>> =
 /// registry_changes`), so it reads `shell_registry` again without a reload: the
 /// bound `graph`'s River view (E02-REQ-48) joins a registry read before the
 /// first binding. A channel only Rust sends on, held for the `main` webview
-/// alone — no named event another window could emit. On registration it is
+/// alone — no named event another window could emit. A phone's registry is the
+/// same after every binding (`files` was on its start list), but its domains are
+/// not: a page that shows them asks `app.domains` again on each move (D-108). On registration it is
 /// told once at once: whatever moved before it was registered is read too.
 #[tauri::command]
 pub fn shell_registry_follow(
@@ -185,7 +184,6 @@ pub fn shell_registry_follow(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn follow_registry_into(on_change: tauri::ipc::Channel<u64>) {
     static FOLLOWING: OnceLock<()> = OnceLock::new();
     let Some(core) = CORE.get() else {
@@ -214,14 +212,9 @@ fn follow_registry_into(on_change: tauri::ipc::Channel<u64>) {
     });
 }
 
-/// Phones bind no domains: their registry never moves after the start.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn follow_registry_into(_on_change: tauri::ipc::Channel<u64>) {}
-
 /// Hand `deliver` the registry's generation after each move of `changes`,
 /// once `settle` has passed with no further move folded in: a burst is one
 /// delivery of its last value. Ends when the core does.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn follow_registry(
     mut changes: tokio::sync::watch::Receiver<u64>,
     settle: std::time::Duration,

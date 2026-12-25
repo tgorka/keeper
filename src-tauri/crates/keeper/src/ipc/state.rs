@@ -1389,7 +1389,9 @@ pub(crate) fn to_ipc_error(err: CoreError) -> IpcError {
         }
         CoreError::NotBuilt(_) => (IpcErrorCode::Unsupported, false),
         CoreError::Platform(PlatformError::DirUnavailable(_)) => (IpcErrorCode::Internal, false),
-        CoreError::Platform(PlatformError::Keychain(_)) => (IpcErrorCode::Internal, false),
+        CoreError::Platform(PlatformError::Keychain(_) | PlatformError::Keystore(_)) => {
+            (IpcErrorCode::Internal, false)
+        }
         // Story 14.7: backup exclusion is best-effort hardening — keeper-core logs and
         // swallows it at every call site, so it should never reach a command edge. If it
         // ever does, it is an internal, non-retriable condition (mirrors Keychain).

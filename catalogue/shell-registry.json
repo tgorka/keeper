@@ -144,6 +144,19 @@
       "web": false
     },
     {
+      "id": "keeperbook",
+      "module": "app",
+      "title": "Keeperbook",
+      "icon": "library",
+      "component": "keeperbook",
+      "documentArea": "none",
+      "condition": {
+        "capability": "notes",
+        "tier": null
+      },
+      "web": false
+    },
+    {
       "id": "graph",
       "module": "app",
       "title": "Graph",

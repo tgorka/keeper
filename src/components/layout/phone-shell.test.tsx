@@ -139,6 +139,7 @@ import {
 import { useInboxSubscription } from "@/hooks/use-inbox-subscription";
 import { isChatWindowView, phoneRoutesView } from "@/lib/phone-surfaces";
 import { homeStore } from "@/lib/stores/home";
+import { keeperbookStore } from "@/lib/stores/keeperbook";
 import { homeVm } from "@/test/home-vm";
 
 const account: AccountVm = {
@@ -1676,11 +1677,10 @@ describe("PhoneShell view surfaces (Story 66.1, AD-197)", () => {
         continue;
       }
       const level = stackLevel(1);
-      expect(
-        within(level).getByRole("button", { name: "Back to Inbox" }),
-        entry.label,
-      ).toBeVisible();
-      fireEvent.click(within(level).getByRole("button", { name: "Back to Inbox" }));
+      // Keeperbook's own bar leaves it, and says so in its own words, also while it loads.
+      const name = entry.view === "keeperbook" ? "Back to keeper" : "Back to Inbox";
+      expect(within(level).getByRole("button", { name }), entry.label).toBeVisible();
+      fireEvent.click(within(level).getByRole("button", { name }));
       await waitFor(() => expect(document.querySelector('[data-level="1"]')).toBeNull());
     }
   });
@@ -1766,6 +1766,33 @@ describe("PhoneShell Home (makidrive home, E01-REQ-04)", () => {
 });
 
 // ── The Android tablet (Epic 98, story 98.3 #5, UX-DR146) ─────────────────────
+describe("PhoneShell with Keeperbook (K3-REQ-01, KB/AD-8)", () => {
+  afterEach(() => keeperbookStore.getState().closePage());
+
+  it("gives an open page the whole level: no bar of the shell, no swipe zone at the pen's edge", () => {
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
+    render(<Phone />);
+    act(() => primaryViewStore.getState().setView("keeperbook"));
+    expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();
+    // Keeperbook draws its own bar: the shell adds none above it.
+    expect(screen.queryByRole("button", { name: "Back to Inbox" })).toBeNull();
+
+    act(() =>
+      keeperbookStore
+        .getState()
+        .openPage({ server: "https://hq.example", domain: "alpha", entryId: "e1", title: "One" }),
+    );
+    expect(within(stackLevel(1)).queryByTestId("edge-swipe-back")).toBeNull();
+
+    // Back leaves the page first, then the shelf.
+    fireEvent.keyDown(stackLevel(1), { key: "Escape" });
+    expect(keeperbookStore.getState().page).toBeNull();
+    expect(primaryViewStore.getState().view).toBe("keeperbook");
+    fireEvent.keyDown(stackLevel(1), { key: "Escape" });
+    expect(primaryViewStore.getState().view).toBe("inbox");
+  });
+});
+
 describe("PhoneShell on an Android tablet", () => {
   // Android's answer: every `cfg!(desktop)` flag false, the folder flags on;
   // whether the device is a tablet is Rust's fact (`PlatformVm.tablet`).

@@ -492,6 +492,7 @@ export type { AgentWriteLineKindVm } from "./gen/AgentWriteLineKindVm";
 export type { AgentWriteLineVm } from "./gen/AgentWriteLineVm";
 export type { AgentWritePreviewVm } from "./gen/AgentWritePreviewVm";
 export type { AgentWriteRunVm } from "./gen/AgentWriteRunVm";
+export type { AndroidVm } from "./gen/AndroidVm";
 export type { ApprovalDecision } from "./gen/ApprovalDecision";
 export type { ApprovalDraftVm } from "./gen/ApprovalDraftVm";
 export type { ApprovalScope } from "./gen/ApprovalScope";
@@ -1049,6 +1050,8 @@ import type { VoiceEventVm } from "./gen/VoiceEventVm";
 import type { VoiceStateVm } from "./gen/VoiceStateVm";
 import type { VoiceUnavailableVm } from "./gen/VoiceUnavailableVm";
 import type { VoiceWakeVm } from "./gen/VoiceWakeVm";
+import type { WetInkStateVm } from "./gen/WetInkStateVm";
+import type { WetInkStepVm } from "./gen/WetInkStepVm";
 import type { WidgetKind } from "./gen/WidgetKind";
 import type { WidgetRow } from "./gen/WidgetRow";
 import type { WireDecisionVm } from "./gen/WireDecisionVm";
@@ -8281,4 +8284,21 @@ export function graphSyncLine(domain: string): Promise<GraphSyncLineVm> {
 /** Let go of a resolved edit once its outcome was read. */
 export function graphIntentDismiss(domain: string, requestId: string): Promise<GraphPendingVm> {
   return invoke("graph_intent_dismiss", { domain, requestId });
+}
+
+/**
+ * One word to the layer that draws a Keeperbook page's wet stroke in front of it (KB/AD-16);
+ * answers how the layer stands then, which is only ever on on Android. Ask it through
+ * `nativeWetInk` in `@/lib/keeperbook/native-wet-ink`, which keeps the words in order.
+ */
+export async function wetInk(step: WetInkStepVm): Promise<WetInkStateVm> {
+  return await invoke<WetInkStateVm>("wet_ink", { step });
+}
+
+/** The event the shell sends when the wet ink layer went or came back. Must match `STATE_EVENT` in `wet_ink_ipc.rs`. */
+export const WET_INK_STATE_EVENT = "wet-ink://state";
+
+/** Subscribe to {@link WET_INK_STATE_EVENT}; resolves with an unlisten function. */
+export async function listenWetInk(onState: (state: WetInkStateVm) => void): Promise<() => void> {
+  return await listen<WetInkStateVm>(WET_INK_STATE_EVENT, (event) => onState(event.payload));
 }

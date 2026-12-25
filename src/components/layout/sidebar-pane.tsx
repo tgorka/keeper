@@ -31,7 +31,12 @@ import {
 import { usePendingDraftCount } from "@/lib/stores/drafts";
 import { useFullscreen } from "@/lib/stores/fullscreen";
 import { hiddenViews, useHiddenViews } from "@/lib/stores/home";
-import { type PrimaryView, primaryViewStore, usePrimaryView } from "@/lib/stores/primary-view";
+import {
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+  usePrimaryView,
+} from "@/lib/stores/primary-view";
 import { useDraftedCount } from "@/lib/stores/proposed-drafts";
 import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
@@ -251,6 +256,7 @@ export function SidebarPane({ collapsed, onToggleFold }: SidebarPaneProps) {
       // the footer and the offline pill below it are outside what the fold
       // hides. {@link SIDEBAR_TITLE} is what the surface calls itself.
       aria-label="Views"
+      data-river-menu={primaryView === RIVER_VIEW ? "" : undefined}
       data-fold-strip={collapsed ? FOLD_STRIP_SLOT : undefined}
       className={cn(
         "flex h-full min-h-0 shrink-0 flex-col border-border border-r bg-sidebar last:border-r-0",

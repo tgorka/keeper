@@ -255,6 +255,8 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
         }
         let module = spec.id.split_once('.').map_or(spec.id, |(m, _)| m);
         let expected = match spec.effect {
+            // CV/AD-12, KB/AD-1: the live editing of the file it shows, by name.
+            _ if spec.id.starts_with("files.live_") => true,
             // CO/AD-4: the detached Atlas reaches the companion by name.
             _ if module == keeper_companion_api::MODULE => {
                 keeper_companion_api::DETACHED_ATLAS.contains(&spec.id)
@@ -265,6 +267,7 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
                         "accounts.domains",
                         "files.compare",
                         "files.drives",
+                        "files.get",
                         "files.ls",
                         "files.versions",
                     ]
@@ -293,7 +296,11 @@ fn a_journey_window_dispatches_only_reads_and_a_persons_edits() {
             }
         }
     }
-    for id in DETACHED_READS.iter().chain(DETACHED_WRITES) {
+    for id in DETACHED_READS
+        .iter()
+        .chain(DETACHED_WRITES)
+        .chain(DETACHED_LIVE)
+    {
         assert!(
             keeper_graph_api::OPERATIONS
                 .iter()
@@ -564,6 +571,11 @@ fn a_journey_window_names_no_file_of_this_device() {
     assert!(admit_input(journey, "files.put", &inline).is_ok());
     assert!(admit_input(journey, "files.put", &named).is_err());
     assert!(admit_input("main", "files.put", &named).is_ok());
+    let read = serde_json::json!({"entry": "e", "out": null});
+    let copied = serde_json::json!({"entry": "e", "out": "/home/someone/.profile"});
+    assert!(admit_input(journey, "files.get", &read).is_ok());
+    assert!(admit_input(journey, "files.get", &copied).is_err());
+    assert!(admit_input("main", "files.get", &copied).is_ok());
 }
 
 /// An operation no catalogue lists, or one whose effect this build does not

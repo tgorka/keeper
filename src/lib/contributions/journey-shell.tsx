@@ -9,7 +9,7 @@ import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
-import { provideDictationCapture } from "@/components/voice/dictation-sound";
+import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
@@ -192,6 +192,11 @@ export const desktopJourneyShell: JourneyShell = {
       return typeof result === "string" ? result : null;
     },
   },
+  talk: {
+    panel: async () => (await import("@/components/workspace/river-talk")).RiverTalk,
+    dictates: () =>
+      platformStore.getState().desktop?.chord === "linux" && dictationCapture() !== null,
+  },
   promote: {
     target: sessionsPromoteTarget,
     panel: async () => (await import("@/components/sessions/promote-panel")).PromotePanel,
@@ -219,6 +224,7 @@ const detachedJourneyShell: JourneyShell = {
   pictures: { read: readFile },
   nodeOpen: undefined,
   promote: undefined,
+  talk: undefined,
   commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
 };
 

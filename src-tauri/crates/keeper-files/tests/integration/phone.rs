@@ -27,21 +27,21 @@ use keeper_testkit::store::StandIn;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const SERVER_URL: &str = "http://stand-in";
+pub(crate) const SERVER_URL: &str = "http://stand-in";
 const DOMAIN: &str = "alpha";
-const DRIVE: &str = "vault";
+pub(crate) const DRIVE: &str = "vault";
 const PART_BYTES: u64 = 65_536;
-const SETTLE: u64 = 1_000;
+pub(crate) const SETTLE: u64 = 1_000;
 const T0: i64 = 1_800_000_000_000;
 
-struct World {
-    server: Arc<FilesServer>,
-    store: Arc<StandIn>,
-    root: String,
+pub(crate) struct World {
+    pub(crate) server: Arc<FilesServer>,
+    pub(crate) store: Arc<StandIn>,
+    pub(crate) root: String,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let store = Arc::new(StandIn::start(DOMAIN));
         let server = FilesServer::new(DOMAIN);
         let check = Arc::clone(&store);
@@ -64,7 +64,7 @@ impl World {
         }
     }
 
-    fn file(&self, parent: &str, name: &str, bytes: &[u8]) -> String {
+    pub(crate) fn file(&self, parent: &str, name: &str, bytes: &[u8]) -> String {
         let cid = self.store.seed(bytes);
         let size = u64::try_from(bytes.len()).expect("size");
         self.server.create_file("owner", parent, name, &cid, size)
@@ -88,7 +88,7 @@ impl World {
             .collect()
     }
 
-    fn live_copies(&self) -> Vec<String> {
+    pub(crate) fn live_copies(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .server
             .entries()
@@ -102,7 +102,7 @@ impl World {
 }
 
 #[derive(Clone)]
-struct Knobs {
+pub(crate) struct Knobs {
     now: Arc<AtomicI64>,
     unknown: Arc<AtomicBool>,
 }
@@ -115,19 +115,19 @@ impl Knobs {
         }
     }
 
-    fn phone() -> Self {
+    pub(crate) fn phone() -> Self {
         Self {
             now: Arc::new(AtomicI64::new(T0)),
             unknown: Arc::new(AtomicBool::new(true)),
         }
     }
 
-    fn advance(&self, ms: u64) {
+    pub(crate) fn advance(&self, ms: u64) {
         self.now
             .fetch_add(i64::try_from(ms).expect("ms"), Ordering::SeqCst);
     }
 
-    fn probes(&self) -> Probes {
+    pub(crate) fn probes(&self) -> Probes {
         let now = Arc::clone(&self.now);
         let unknown = Arc::clone(&self.unknown);
         Probes {
@@ -169,7 +169,7 @@ impl Device {
     }
 }
 
-fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
+pub(crate) fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
     let slot = StoreSlot::default();
     slot.set(
         announced_store(
@@ -194,7 +194,7 @@ fn transfer(world: &World, state: &Path) -> Arc<dyn ScopedFileTransfer> {
     Arc::new(StoreTransfer::new(grants, &world.store.base_url(), slot, config).expect("transfer"))
 }
 
-fn roles() -> DriveRoles {
+pub(crate) fn roles() -> DriveRoles {
     let mut roles = DriveRoles::default();
     roles.set(NOTES, "notes").expect("notes");
     roles.set(SESSIONS, "sessions").expect("sessions");

@@ -1425,6 +1425,7 @@ impl FilesReplica {
             outbox: 0,
             directory: 0,
             rows: 0,
+            claims: 0,
             presence: 0,
             presence_known: false,
         });

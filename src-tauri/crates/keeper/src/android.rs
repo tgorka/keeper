@@ -112,13 +112,36 @@ impl KeyProvider for KeystoreKey {
         let answer: DataKey = handle
             .run_mobile_plugin("dataKey", serde_json::Map::new())
             .map_err(|error| {
-                CoreError::from(keeper_core::error::PlatformError::Keychain(format!(
+                CoreError::from(keeper_core::error::PlatformError::Keystore(format!(
                     "the Android Keystore did not hand over keeper's key: {error}"
                 )))
             })?;
         let key = key_from_hex(&answer.key)?;
         *held = Some(key);
         Ok(key)
+    }
+}
+
+/// End the process, as Android ends its own: at once, without the C and C++
+/// cleanup of an ordinary exit.
+///
+/// Called last, when keeper's last window has closed and everything keeper does
+/// before an end is done (`RunEvent::ExitRequested` stops the accounts' sync,
+/// `RunEvent::Exit` settles the sign-in). `tao` would then call
+/// `std::process::exit` from its own thread, which destroys the C++ globals of
+/// every library in the process, Android's among them, while Android's UI
+/// thread still uses them: "pthread_mutex_lock called on a destroyed mutex", in
+/// `libhwui.so` or `libjavacore.so`, in four of ten closings (Android 17,
+/// 2026-12-25). Android's `Process.killProcess` is this same signal.
+///
+/// Nothing is lost by it that an ordinary exit would keep: no Rust static is
+/// dropped by either, and what was written to a file or committed to a database
+/// is the system's already, not the process's.
+pub fn end_process() {
+    use rustix::process::{getpid, kill_process, Signal};
+    if let Err(error) = kill_process(getpid(), Signal::KILL) {
+        // The ordinary exit follows.
+        tracing::warn!(%error, "android: the process could not end itself at once");
     }
 }
 

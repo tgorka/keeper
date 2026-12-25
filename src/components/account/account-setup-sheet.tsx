@@ -54,6 +54,7 @@ import {
   type OrgAccountVm,
 } from "@/lib/ipc/client";
 import { accountStore, useAccountStore } from "@/lib/stores/account";
+import { ANDROID_FACTS } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export const SETUP_SHEET_TITLE = "Set up an account";
@@ -172,6 +173,7 @@ export const SCAN_SETUP_CODE_LABEL = "Scan a QR code";
 export const SCAN_HINT = "Hold the setup code up to the camera.";
 export const SCAN_STARTING = "Starting the camera…";
 export const SCAN_DENIED =
+  ANDROID_FACTS?.cameraDenied ??
   "keeper can't use the camera. Allow it in System Settings › Privacy & Security › Camera, or paste the link instead.";
 export const SCAN_OPEN_CAMERA_SETTINGS_LABEL = "Open Camera settings";
 export const SCAN_NO_CAMERA = "No camera found. Paste the link instead.";

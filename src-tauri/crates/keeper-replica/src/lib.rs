@@ -48,8 +48,8 @@ use tokio::sync::watch;
 use crate::blob_cache::{evictions, AccessLog, CachedBlob, StagedBlob, BLOB_CACHE_MAX_BYTES};
 use keeper_ports::{
     BlobBody, Covered, Delivery, LinkState, Opener, Peer, Refusal, RefusedCommit, Rejection,
-    Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, Unit, UploadRefusal,
-    WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
+    Replica, ReplicaError, ReplicaSpec, ReplicaState, RowOp, RowWrites, ServedRow, Unit,
+    UploadRefusal, WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
 };
 
 /// A round at least this often while linked without a live WebSocket.
@@ -688,6 +688,21 @@ const ROW_PENDING: &str = "SELECT o.commit_id AS commit_id FROM _syncular_outbox
      AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(json_extract(op.value, '$.values')) field WHERE field.key = ?3)) \
      GROUP BY o.seq ORDER BY o.seq";
 
+/// The commits the server took that write one row, whose row has not come back:
+/// syncular-client keeps each in `_syncular_acked_rows` until a pull covers it.
+const ROW_UNHEARD: &str = "SELECT commit_id FROM _syncular_acked_rows \
+     WHERE tbl = ?1 AND id = ?2 GROUP BY commit_id ORDER BY min(commit_seq)";
+
+/// What is written over one row and has not come back with it, oldest first: in
+/// the outbox first and then what the server took. In the order a commit goes,
+/// for one that moves on between the two is met twice and never missed.
+const ROW_WAITING_OUTBOX: &str =
+    "SELECT o.commit_id AS commit_id, op.value AS operation FROM _syncular_outbox o, json_each(o.ops_json) op \
+     WHERE json_extract(op.value, '$.table') = ?1 AND json_extract(op.value, '$.rowId') = ?2 \
+     ORDER BY o.seq, op.key";
+const ROW_WAITING_TAKEN: &str = "SELECT commit_id, op_json AS operation FROM _syncular_acked_rows \
+     WHERE tbl = ?1 AND id = ?2 ORDER BY commit_seq, idx";
+
 /// The standing refusals of commits written here that wrote a row of one
 /// table, newest first, with every operation each wrote.
 const TABLE_REFUSED: &str =
@@ -1139,6 +1154,7 @@ struct Owner {
     dirty: bool,
     directory: u64,
     rows: u64,
+    claims: u64,
     presence: u64,
     /// Whether the peers already on the watched key have arrived over this
     /// socket.
@@ -1237,6 +1253,7 @@ impl Owner {
             outbox,
             directory: 0,
             rows: 0,
+            claims: 0,
             presence: 0,
             presence_known: false,
         });
@@ -1249,6 +1266,7 @@ impl Owner {
             dirty: true,
             directory: 0,
             rows: 0,
+            claims: 0,
             presence: 0,
             gate: PresenceGate::watching(spec.watch_presence.clone()),
             rounds_on_socket: 0,
@@ -1753,17 +1771,45 @@ impl Owner {
         }
     }
 
-    /// Change batches only say what changed: any change bumps the rows'
-    /// revision, and a change of `clients` the directory's too.
+    /// Change batches only say what changed: a batch that touches only
+    /// `claims` (agent lease renewals, with no window, conflict, rejection or
+    /// outcome change) bumps `claims` alone so file, graph, search and job
+    /// readers do not rescan on every heartbeat; any other change bumps
+    /// `rows`, and a change of `clients` bumps `directory` too.
     fn absorb_changes(&mut self) {
         let batches = self.client.drain_change_batches();
         if batches.is_empty() {
             return;
         }
-        self.rows += 1;
-        let directory = batches
-            .iter()
-            .any(|batch| batch.tables.iter().any(|change| change.table == "clients"));
+        let mut non_claims = false;
+        let mut claims = false;
+        let mut directory = false;
+        for batch in &batches {
+            let claims_only = !batch.tables.is_empty()
+                && batch.tables.iter().all(|change| change.table == "claims")
+                && batch.windows.is_empty()
+                && !batch.conflicts_changed
+                && !batch.rejections_changed
+                && !batch.outcomes_changed;
+            if claims_only {
+                claims = true;
+            } else {
+                non_claims = true;
+                for change in &batch.tables {
+                    if change.table == "claims" {
+                        claims = true;
+                    } else if change.table == "clients" {
+                        directory = true;
+                    }
+                }
+            }
+        }
+        if non_claims {
+            self.rows += 1;
+        }
+        if claims {
+            self.claims += 1;
+        }
         if directory {
             self.directory += 1;
         }
@@ -2027,6 +2073,7 @@ impl Owner {
             outbox: self.client.status_snapshot().outbox,
             directory: self.directory,
             rows: self.rows,
+            claims: self.claims,
             presence: self.presence,
             presence_known: link == LinkState::Connected && self.gate.ready(),
         };
@@ -2047,6 +2094,7 @@ impl Owner {
             outbox: self.client.status_snapshot().outbox,
             directory: self.directory,
             rows: self.rows,
+            claims: self.claims,
             presence: self.presence,
             presence_known: false,
         };
@@ -2562,6 +2610,52 @@ impl Replica for SyncularReplica {
             }
         }
         Ok(RowWrites { pending, refused })
+    }
+
+    fn served_row(&self, table: &str, row_id: &str) -> Result<Option<ServedRow>, ReplicaError> {
+        // A name of the contract, so it can stand in the query.
+        declared_variables(table)?;
+        let params = [Value::from(table), Value::from(row_id)];
+        let sent = self.query(ROW_WAITING_OUTBOX, &params)?;
+        let taken = self.query(ROW_WAITING_TAKEN, &params)?;
+        // syncular-client keeps what the server sent beside what a query sees.
+        let rows = self.query(
+            &format!(
+                "SELECT *, _syncular_version AS served_version \
+                 FROM \"_syncular_base_{table}\" WHERE id = ?1"
+            ),
+            &[Value::from(row_id)],
+        )?;
+        let Some(mut values) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let version = values
+            .remove("served_version")
+            .and_then(|version| version.as_i64());
+        let mut waiting = Vec::new();
+        for row in taken.iter().chain(&sent) {
+            let mut operation = json_column::<Map<String, Value>>(row, "operation")?;
+            let commit = row.get("commit_id").and_then(Value::as_str);
+            if let (Some(commit), Some(Value::Object(written))) =
+                (commit, operation.remove("values"))
+            {
+                waiting.push((commit.to_owned(), written));
+            }
+        }
+        Ok(Some(ServedRow {
+            values,
+            version,
+            waiting,
+        }))
+    }
+
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        Ok(self
+            .query(ROW_UNHEARD, &[Value::from(table), Value::from(row_id)])?
+            .iter()
+            .filter_map(|row| row.get("commit_id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
@@ -4783,6 +4877,115 @@ pub(crate) mod tests {
             !owner.dirty,
             "repeating an unchanged window must not mark the owner dirty"
         );
+        owner.stop();
+    }
+
+    #[test]
+    fn claims_only_commits_bump_claims_without_bumping_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = local(dir.path().join("local.sqlite"));
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open(&spec, Arc::new(AtomicBool::new(true)), wake).expect("opens");
+        owner.absorb_changes();
+        let base_rows = owner.rows;
+        let base_claims = owner.claims;
+        let base_directory = owner.directory;
+
+        let claim = |renewed_at_ms: i64| {
+            let Value::Object(values) = json!({
+                "session_id": "local.1",
+                "holder_actor": "agent-a",
+                "holder_client": "agent-a.box",
+                "epoch": 1,
+                "renewed_at_ms": renewed_at_ms,
+                "released": false,
+                "author_actor": "agent-a",
+                "author_client": "agent-a.box",
+            }) else {
+                unreachable!("a literal object");
+            };
+            RowOp::Upsert {
+                table: "claims".to_owned(),
+                values,
+                base_version: None,
+            }
+        };
+        let client = |id: &str| {
+            let Value::Object(values) = json!({
+                "id": id,
+                "actor_id": "ana",
+                "kind": "device",
+                "name": id,
+                "host": "box",
+                "created_at_ms": 1_792_000_000_000_i64,
+                "revoked_at_ms": null,
+                "dir": "local",
+                "author_actor": "ana",
+                "author_client": id,
+            }) else {
+                unreachable!("a literal object");
+            };
+            RowOp::Upsert {
+                table: "clients".to_owned(),
+                values,
+                base_version: None,
+            }
+        };
+
+        // 1. A claims-only renewal bumps `claims` alone, leaving `rows` untouched.
+        ask(&mut owner, |reply| {
+            Command::Mutate(vec![mutation(claim(1_792_000_001_000))], Vec::new(), reply)
+        });
+        owner.absorb_changes();
+        owner.publish();
+        assert_eq!(owner.rows, base_rows, "claims-only must not bump rows");
+        assert_eq!(owner.claims, base_claims + 1);
+        assert_eq!(owner.directory, base_directory);
+        assert_eq!(owner.state.borrow().rows, base_rows);
+        assert_eq!(owner.state.borrow().claims, base_claims + 1);
+
+        // 2. A non-claims commit bumps `rows` without bumping `claims`.
+        ask(&mut owner, |reply| {
+            Command::Mutate(vec![mutation(message("m-claim-1"))], Vec::new(), reply)
+        });
+        owner.absorb_changes();
+        assert_eq!(owner.rows, base_rows + 1);
+        assert_eq!(owner.claims, base_claims + 1);
+
+        // 3. A mixed commit touching both `claims` and another table bumps both.
+        ask(&mut owner, |reply| {
+            Command::Mutate(
+                vec![
+                    mutation(claim(1_792_000_002_000)),
+                    mutation(message("m-claim-2")),
+                ],
+                Vec::new(),
+                reply,
+            )
+        });
+        owner.absorb_changes();
+        assert_eq!(owner.rows, base_rows + 2);
+        assert_eq!(owner.claims, base_claims + 2);
+
+        // 4. A `clients` commit bumps both `rows` and `directory`.
+        ask(&mut owner, |reply| {
+            Command::Mutate(vec![mutation(client("ana.dev"))], Vec::new(), reply)
+        });
+        owner.absorb_changes();
+        assert_eq!(owner.rows, base_rows + 3);
+        assert_eq!(owner.directory, base_directory + 1);
+        assert_eq!(owner.claims, base_claims + 2);
+
+        // 5. A window change still bumps `rows`.
+        ask(&mut owner, |reply| {
+            Command::SetWindow(
+                WindowBase::along("page"),
+                vec!["local.1/2026-10".to_owned()],
+                reply,
+            )
+        });
+        owner.absorb_changes();
+        assert_eq!(owner.rows, base_rows + 4);
         owner.stop();
     }
 }

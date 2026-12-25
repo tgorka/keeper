@@ -1,0 +1,54 @@
+/* The conversation beside the stone (`river-talk.tsx`). Its ground and colours are the river's, bound
+ * with those of the line that opens it (`graph-journey/talk/talk.css`). */
+.journey-talk {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 18px;
+  outline: none;
+}
+
+.journey-view[data-motion="full"] .journey-talk {
+  animation: journey-panel-in 180ms ease-out;
+  --journey-panel-from: 14px;
+}
+
+.journey-talk-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 8px 6px 10px;
+}
+
+.journey-talk-fold {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin-inline-start: auto;
+  border-radius: 8px;
+}
+
+.journey-talk-fold:hover {
+  background: var(--accent);
+}
+
+.journey-talk-quiet {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 18px 16px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.journey-talk-quiet button {
+  color: var(--journey-ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

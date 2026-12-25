@@ -43,6 +43,7 @@ function makeState(overrides: Partial<LiveFileState> = {}): LiveFileState {
     message: null,
     closed: false,
     roleLost: false,
+    baseRevision: null,
     ...overrides,
   };
 }

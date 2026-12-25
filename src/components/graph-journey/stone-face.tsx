@@ -84,6 +84,8 @@ export interface Pitch {
 }
 
 export interface FaceListProps<T> {
+  /** Ordinary entries on the wide writing stone use a fixed line height. */
+  reading?: boolean;
   items: readonly T[];
   /** How many there are, loaded or not. */
   total: number;
@@ -121,8 +123,14 @@ export function FaceList<T>(props: FaceListProps<T>) {
   const usable = Math.max(0, height - 20);
   const own = typeof wanted === "function";
   const ideal = own ? 0 : Math.max(wanted.least, Math.min(wanted.most, width * wanted.share));
-  const visible = own ? 0 : Math.max(1, Math.round(usable / ideal));
-  const pitch = height === 0 ? ideal : Math.max(32, usable / Math.max(1, visible));
+  const visible = own
+    ? 0
+    : Math.max(1, props.reading ? Math.floor(usable / 36) : Math.round(usable / ideal));
+  const pitch = props.reading
+    ? 36
+    : height === 0
+      ? ideal
+      : Math.max(32, usable / Math.max(1, visible));
   const heights = useMemo(
     () => (own ? items.map((item) => sizes.get(idOf(item)) ?? wanted(item)) : pitch),
     [own, items, sizes, idOf, wanted, pitch],
@@ -206,6 +214,7 @@ export function FaceList<T>(props: FaceListProps<T>) {
       <div
         className={cn(
           "journey-face-list",
+          props.reading && "writing-list",
           top > 1 && "journey-fade-above",
           below && "journey-fade-below",
         )}
