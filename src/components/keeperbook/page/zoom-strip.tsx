@@ -16,6 +16,12 @@ export function zoomBy(surface: SurfaceHandle | null, view: PageView | null, out
   surface.zoomTo(next * view.fit);
 }
 
+/** The zoom as a person reads it: 100 is Fit width. */
+export const percentOf = (view: PageView | null): number =>
+  view === null ? 100 : Math.round((view.scale / view.fit) * 100);
+export const canZoom = (percent: number, out: boolean): boolean =>
+  out ? percent > LEAST * 100 : percent < MOST * 100;
+
 export function ZoomStrip({
   view,
   hidden,
@@ -31,7 +37,7 @@ export function ZoomStrip({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const onKeyDown = useRoving(ref);
-  const percent = view === null ? 100 : Math.round((view.scale / view.fit) * 100);
+  const percent = percentOf(view);
   return (
     <div
       ref={ref}
@@ -47,7 +53,11 @@ export function ZoomStrip({
         hidden && "pointer-events-none opacity-0",
       )}
     >
-      <ChromeButton label="Zoom out" onClick={() => onZoom(true)} disabled={percent <= LEAST * 100}>
+      <ChromeButton
+        label="Zoom out"
+        onClick={() => onZoom(true)}
+        disabled={!canZoom(percent, true)}
+      >
         <Icon name="minus" className="size-4" />
       </ChromeButton>
       <ChromeButton
@@ -57,7 +67,11 @@ export function ZoomStrip({
       >
         {percent}%
       </ChromeButton>
-      <ChromeButton label="Zoom in" onClick={() => onZoom(false)} disabled={percent >= MOST * 100}>
+      <ChromeButton
+        label="Zoom in"
+        onClick={() => onZoom(false)}
+        disabled={!canZoom(percent, false)}
+      >
         <Icon name="plus" className="size-4" />
       </ChromeButton>
     </div>

@@ -237,3 +237,27 @@ it("switches day and night on the shelf, and the page follows", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Light paper" }));
   expect(document.documentElement).not.toHaveClass("dark");
 });
+
+it("in the frame of a file a new page is the frame's to open, once it is made and this one may go", async () => {
+  await show();
+  cleanup();
+  const { PageView } = await import("./page-view");
+  const { StandIn, StandInFrame } = await import("./page/test/stand-in-frame");
+  const frame = new StandIn();
+  const location = { ...TARGET, entryId: "p1", title: "One" };
+  render(
+    <StandInFrame frame={frame}>
+      <PageView location={location} fileFrame={frame} />
+    </StandInFrame>,
+  );
+  await waitFor(() => expect(frame.said?.title?.text).toBe("One"));
+  await act(async () => frame.control("new-page")?.run(document.body));
+  await waitFor(() => expect(frame.opened).toHaveLength(1));
+  expect(frame.opened[0]).toMatchObject({
+    ...TARGET,
+    drive: "main",
+    name: "Untitled 1.page.html",
+  });
+  // This page stays until the frame has the other one.
+  expect(frame.said?.title?.text).toBe("One");
+});
