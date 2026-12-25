@@ -415,6 +415,13 @@ mod tests {
         fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
             self.inner.row_unheard(table, row_id)
         }
+        fn served_row(
+            &self,
+            table: &str,
+            row_id: &str,
+        ) -> Result<Option<keeper_ports::ServedRow>, ReplicaError> {
+            self.inner.served_row(table, row_id)
+        }
         fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
             self.inner.refused_commits(table)
         }
