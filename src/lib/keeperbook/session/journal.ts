@@ -155,22 +155,19 @@ export class Journal {
     return all;
   }
 
-  /** Whether `told` names an act of which nobody can say that it is there. */
-  isClaimed({ holds, opening }: Told): boolean {
-    return (
-      holds !== null &&
-      this.acts.some(
-        (one) => claims(one, holds) && this.known(one, { holds, opening }) === "unsure",
-      )
-    );
-  }
-
   /**
-   * The live text says that it holds acts that are not in it. None of them is believed: every act gets another name, or the
-   * core would take what is said again for what it has.
+   * Gives the acts that `told` names, and that are not known to be in its text, another name: the core would take what is said
+   * again for what it has. Those are the ones of `missing`, and what was given to another opening.
    */
-  sayAnew(): void {
-    this.acts = this.acts.map((one) => ({ ...one, said: (one.said ?? 0) + 1 }));
+  sayAnew(told: Told, missing: ReadonlySet<number>): void {
+    const { holds } = told;
+    if (holds === null) return;
+    const said = crypto.randomUUID().slice(-8);
+    const again = (one: Unsent) =>
+      claims(one, holds) && (missing.has(one.g) || this.known(one, told) !== "there");
+    if (this.acts.some(again)) {
+      this.acts = this.acts.map((one) => (again(one) ? { ...one, said } : one));
+    }
   }
 
   /** The server has every act up to `g` in its live text. */

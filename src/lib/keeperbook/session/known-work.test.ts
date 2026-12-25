@@ -241,6 +241,34 @@ describe("words", () => {
     expect(liveText()).toContain(stroke("mine"));
   });
 
+  it("a stroke that is missing from a live text has no word said twice", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    write(session, "mine");
+    type(session, "red one");
+    await pass(TIMES.together + 5);
+    device.kill();
+    // Somebody erases the stroke while nobody of this device sees it, and types inside the word.
+    drive.liveEdit("p1", saying("red oxne"));
+    const again = await reopened();
+    await pass(2_000);
+    expect(said(liveText())).toBe("red oxne");
+    // Whether it was erased or never came nobody can say: it is drawn, once.
+    expect(liveText().split(` id="${pid("mine")}"`)).toHaveLength(2);
+    expect(again.model.text).toBe(liveText());
+  });
+
+  it("opens from its journal alone, where the device has no file of it and no connection", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    write(session, "mine");
+    await pass(1_000);
+    device.kill();
+    drive.offline = true;
+    drive.forget("p1");
+    expect((await reopened()).model.text).toContain(stroke("mine"));
+  });
+
   it("F3: a live text that names a stroke it does not have is not believed, and gets it once", async () => {
     const session = await window.open();
     await pass(1_000);
