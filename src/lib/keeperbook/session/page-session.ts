@@ -25,7 +25,7 @@ import {
   type PageSessionState,
   type TextSplice,
 } from "../types";
-import { draftKey, type PageBirth, type PageDraft, type PageDrafts } from "./drafts";
+import { draftKey, type PageBirth, type PageDraft, type PageDrafts, WINDOW_ID } from "./drafts";
 import {
   type CacheReads,
   type DomainTarget,
@@ -174,6 +174,8 @@ export class Page {
   private settled = true;
   private draftWrites: Promise<void> = Promise.resolve();
   private hasDraft: boolean;
+  /** Whose drafts of this page this session has in hand: its own, and the one it was opened with. */
+  private readonly writers = new Set([WINDOW_ID]);
   private bytes: number;
   private told: PageSessionState;
 
@@ -183,7 +185,7 @@ export class Page {
       model: PageModel;
       base: string;
       birth: PageBirth | null;
-      draft: boolean;
+      draft: PageDraft | null;
       trouble: Trouble;
       offline: boolean;
       stat: FileEntry | null;
@@ -204,7 +206,8 @@ export class Page {
     this.birth = opened.queued === null ? opened.birth : null;
     this.birthplace = opened.birth;
     if (opened.queued !== null) this.queued = { contentId: opened.queued, looks: 0 };
-    this.hasDraft = opened.draft;
+    this.hasDraft = opened.draft !== null;
+    if (opened.draft !== null) this.writers.add(opened.draft.writer);
     this.trouble = opened.trouble;
     this.offline = opened.offline;
     this.bytes = bytesOf(opened.model.text).length;
@@ -415,13 +418,14 @@ export class Page {
             base: this.base,
             text: this.inner.text,
             changedMs: Date.now(),
+            writer: WINDOW_ID,
             birth: this.birth ?? (this.queued === null ? null : this.birthplace),
             queued: this.queued?.contentId ?? null,
           };
           this.hasDraft = true;
           await this.drafts.put(draft);
         } else if (this.hasDraft) {
-          await this.drafts.remove(this.key);
+          await this.drafts.remove(this.key, this.writers);
           this.hasDraft = false;
         }
         this.draftFailed = false;
@@ -528,7 +532,13 @@ export class Page {
           if (live !== null && this.live === live) this.onRemote(live, change, next);
         },
       },
-      { typedBaseText: theirs, currentViewText: merged, diff: pageChangeSet },
+      {
+        typedBaseText: theirs,
+        currentViewText: merged,
+        diff: pageChangeSet,
+        // The page may be open in a window of its own too: by the clock, later is higher in both.
+        nextEditId: (last) => Math.max(last + 1, Date.now() * 1_000),
+      },
     );
     if (attached.session === null) return;
     live = { session: attached.session, view: attached.session.viewText(), state: attached.state };

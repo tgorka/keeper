@@ -17,7 +17,7 @@ import {
   type ShelfPlace,
 } from "../shelf";
 import { PAGE_SUFFIX, type PageModel, type PageSession, type PageTemplate } from "../types";
-import { draftKey, type PageDraft, type PageDrafts, pageDrafts } from "./drafts";
+import { draftKey, type PageDraft, type PageDrafts, pageDrafts, WINDOW_ID } from "./drafts";
 import { onPagesChanged, openedText, openPageSession, pagesChanged, presentId } from "./open-page";
 import {
   type CacheReads,
@@ -394,6 +394,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       text,
       changedMs,
       birth: { drive, path },
+      writer: WINDOW_ID,
     });
     usedIn(place, folder);
     // The session makes the file; nobody waits for it, and whoever opens the page has the same one.
@@ -541,6 +542,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
           const unsubscribe = session.subscribe(({ save }) => {
             if (save === "saved" || save === "failed" || save === "read_only") stop();
           });
+          // Nothing will send it: it was deleted, or may not be written any more.
+          if (!session.state.writable) stop();
         });
         await session.close();
       }

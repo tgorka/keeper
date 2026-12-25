@@ -202,7 +202,12 @@ describe("a new page", () => {
     const path = `${BOOKS}/Work/Untitled 7.page.html`;
     const key = `${TARGET.server}\n${TARGET.domain}\nnew-1`;
     const draft = { key, ...TARGET, entryId: "new-1", title: "Untitled 7", base: "", text };
-    drafts.kept.set(key, { ...draft, changedMs: 1, birth: { drive: "main", path } });
+    drafts.kept.set(key, {
+      ...draft,
+      changedMs: 1,
+      birth: { drive: "main", path },
+      writer: "an earlier start",
+    });
     const stop = shelfOf().subscribe(() => {});
     await pass(40_000);
     expect(paths()).toEqual([path]);

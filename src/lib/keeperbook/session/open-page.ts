@@ -80,7 +80,7 @@ async function openPage(options: PageSessionOptions): Promise<Page> {
   if (draft !== null && draft.birth !== null) {
     const { base, text, birth } = draft;
     const queued = draft.queued ?? null;
-    const none = { draft: true, trouble: null, offline: queued !== null, stat: null, queued };
+    const none = { draft, trouble: null, offline: queued !== null, stat: null, queued };
     return new Page(ready, { model: createModel(text), base, birth, ...none }, moved);
   }
   let read: { stat: FileEntry | null; text: string } | null = null;
@@ -113,7 +113,7 @@ async function openPage(options: PageSessionOptions): Promise<Page> {
         model: createModel(draft.text),
         base: draft.base,
         birth: null,
-        draft: true,
+        draft,
         trouble,
         offline: trouble === null,
         stat: null,
@@ -129,7 +129,7 @@ async function openPage(options: PageSessionOptions): Promise<Page> {
       model: createModel(text),
       base: read.text,
       birth: null,
-      draft: draft !== null,
+      draft,
       trouble: null,
       offline: false,
       stat: read.stat,

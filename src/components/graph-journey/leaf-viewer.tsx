@@ -1027,7 +1027,10 @@ export function LeafViewer({
   // know live files load zero live chunks and offer nothing at all.
   const textEntryId = shown.kind === "text" ? shown.entryId : null;
   useEffect(() => {
-    if (textEntryId === null) {
+    // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
+    // the first of them to leave would close it under the other. A page of Keeperbook joins again by
+    // itself; a text there is edited and saved by itself, as it always was.
+    if (textEntryId === null || standalone) {
       setLiveState(null);
       return;
     }
