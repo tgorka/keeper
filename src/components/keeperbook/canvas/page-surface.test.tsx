@@ -985,6 +985,80 @@ describe("the page and the view", () => {
   });
 });
 
+describe.each([
+  true,
+  false,
+])("the Text tool under a finger, with finger drawing %s", (fingerDraws) => {
+  const onPlaceText = vi.fn();
+  const onSelection = vi.fn();
+  const words = () => {
+    const model = new MemoryModel();
+    const view = mount(model, { fingerDraws }, { onPlaceText, onSelection });
+    draw("mouse", 1, line(300, 300, 400, 300));
+    const [{ id }] = strokes(model);
+    view.with({ fingerDraws, tool: "text" });
+    act(() => handle.select([id]));
+    onSelection.mockClear();
+    onPlaceText.mockClear();
+    return view;
+  };
+
+  it("opens one box where it was tapped, and lets go of what was selected", () => {
+    words();
+    draw("touch", 5, [[640, 500]]);
+    wait(400);
+    expect(onPlaceText.mock.calls).toEqual([[{ x: 600, y: 500 }]]);
+    expect(onSelection).toHaveBeenLastCalledWith([]);
+  });
+
+  it("moves the page, opens no box and keeps what is selected", () => {
+    words();
+    const { y } = corner();
+    draw("touch", 5, line(640, 600, 640, 300));
+    wait(400);
+    expect(corner().y).toBeGreaterThan(y);
+    expect(onPlaceText).not.toHaveBeenCalled();
+    expect(onSelection).not.toHaveBeenCalled();
+  });
+
+  it("opens no box when a second finger comes", () => {
+    words();
+    down("touch", 5, [500, 400]);
+    down("touch", 6, [700, 400]);
+    move("touch", 5, [400, 400]);
+    move("touch", 6, [800, 400]);
+    up("touch", 5, [400, 400]);
+    up("touch", 6, [800, 400]);
+    wait(400);
+    expect(onPlaceText).not.toHaveBeenCalled();
+    expect(onSelection).not.toHaveBeenCalled();
+  });
+
+  it("opens no box beside the paper, nor above it while a pull springs back", () => {
+    words();
+    draw("touch", 5, [[10, 500]]);
+    wait(400);
+    draw("touch", 6, line(640, 200, 640, 400));
+    // Caught before the page is at rest again: the desk still shows above the paper.
+    down("touch", 7, [640, 5]);
+    const { y } = handle.toPage(640, 5);
+    up("touch", 7, [640, 5]);
+    expect(y).toBeLessThan(0);
+    expect(onPlaceText).not.toHaveBeenCalled();
+  });
+
+  it("a pen and a mouse open theirs as they touch", () => {
+    words();
+    down("pen", 1, [640, 500]);
+    expect(onPlaceText).toHaveBeenCalledTimes(1);
+    up("pen", 1, [640, 500]);
+    wait(400);
+    penLeaves([640, 500]);
+    down("mouse", 2, [740, 500]);
+    expect(onPlaceText).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("the native layer", () => {
   it("gets the style before the pen comes and is told when the ink is dry", () => {
     const native = {
