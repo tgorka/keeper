@@ -1101,6 +1101,10 @@ impl Headless {
         // the keys it sets.
         let file_set: Vec<&'static str> = crate::daemon_hq::files_set().to_vec();
         crate::daemon_hq::apply_agent_layers(&store, &file_set);
+        // Home 4.4: load the last good copy of `settings/keeper.toml` after
+        // `apply_agent_layers` (so `device.name` reads from `wire/state.db`
+        // and never touches `keeper.db`) and before `Hq` or the network answers.
+        crate::daemon_hq::install_cached_drive_settings(&data_dir);
         // `wire.web` on: the manifests point at this install's host again
         // (a moved bundle, an updated tarball); a failure never fails the
         // start.
@@ -1322,6 +1326,27 @@ impl Headless {
         // OKR-2: the drives' drivers run over keeperd's `Hq`, window or none.
         if let Some(hq) = &hq {
             drives.start(hq.hq());
+            // Home 4.4: follow `settings/keeper.toml` on the person's personal
+            // drive, install it into keeperd's `keeper_core::config`, and
+            // stream it to the window over `drive_settings`.
+            let ds_hq = hq.hq();
+            let ds_host = Arc::clone(&window_host);
+            let ds_reconcile = hq.hq();
+            inner_tasks.push(tokio::spawn(keeper_hq_client::drive_settings::follow(
+                ds_hq,
+                keeper_core::org_account::layout::DeviceClass::Desktop,
+                Arc::new(crate::ports::open_files),
+                Arc::new(crate::ports::open_files_here),
+                move |layers| {
+                    ds_host.set_drive_settings(layers.clone());
+                    let reconcile = Arc::clone(&ds_reconcile);
+                    tokio::spawn(async move {
+                        if let Err(error) = reconcile.reconcile().await {
+                            tracing::warn!(target: "keeper::daemon", %error, "the agents server did not follow drive settings");
+                        }
+                    });
+                },
+            )));
         }
         Ok(Self {
             server,

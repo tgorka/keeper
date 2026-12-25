@@ -365,6 +365,30 @@ struct Choices<T> {
     device: BTreeMap<String, T>,
 }
 
+/// The entry of `devices` naming `device`: by its id, else by its name, else by
+/// its name in another case.
+///
+/// The one matching rule shared by home documents (`keeper/channels.toml`,
+/// `keeper/features.toml`) and a person's `settings/keeper.toml`.
+#[must_use]
+pub fn for_device<'a, T>(devices: &'a BTreeMap<String, T>, device: &DeviceFacts) -> Option<&'a T> {
+    let by_id = (!device.id.is_empty())
+        .then(|| devices.get(&device.id))
+        .flatten();
+    if by_id.is_some() {
+        return by_id;
+    }
+    if device.name.is_empty() {
+        return None;
+    }
+    let name = device.name.to_lowercase();
+    devices.get(&device.name).or_else(|| {
+        devices
+            .iter()
+            .find_map(|(key, entry)| (key.to_lowercase() == name).then_some(entry))
+    })
+}
+
 impl<T> Choices<T> {
     fn parse(
         doc: &Table,
@@ -399,15 +423,7 @@ impl<T> Choices<T> {
     /// The table naming `device`: by its id, else by its name, else by its
     /// name in another case.
     fn for_device(&self, device: &DeviceFacts) -> Option<&T> {
-        let name = device.name.to_lowercase();
-        self.device
-            .get(&device.id)
-            .or_else(|| self.device.get(&device.name))
-            .or_else(|| {
-                self.device
-                    .iter()
-                    .find_map(|(key, entry)| (key.to_lowercase() == name).then_some(entry))
-            })
+        for_device(&self.device, device)
     }
 
     /// What applies on `device` in `layer`'s document, weakest first.
@@ -576,7 +592,8 @@ pub struct Resolved {
 /// otherwise text that is not TOML could end its statement here and go on
 /// nesting in the parser, which builds what it can of such text too. For the
 /// same reason the dots between two brackets add up, siblings' too.
-pub(crate) fn too_deep(text: &str) -> bool {
+#[must_use]
+pub fn too_deep(text: &str) -> bool {
     let mut open = Vec::new();
     let mut depth = 0;
     for token in Source::new(text).lex() {
@@ -1708,5 +1725,26 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn for_device_matches_by_id_then_exact_name_then_case_insensitive_name() {
+        let mut map = BTreeMap::new();
+        map.insert("id-1".to_owned(), "by-id");
+        map.insert("Alpha".to_owned(), "by-exact");
+        map.insert("beta".to_owned(), "by-lower");
+        map.insert(String::new(), "empty");
+
+        let d = |id: &str, name: &str| DeviceFacts {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            class: "desktop".to_owned(),
+        };
+        assert_eq!(for_device(&map, &d("id-1", "Alpha")), Some(&"by-id"));
+        assert_eq!(for_device(&map, &d("other", "Alpha")), Some(&"by-exact"));
+        assert_eq!(for_device(&map, &d("other", "ALPHA")), Some(&"by-exact"));
+        assert_eq!(for_device(&map, &d("other", "Beta")), Some(&"by-lower"));
+        assert_eq!(for_device(&map, &d("", "")), None);
+        assert_eq!(for_device(&map, &d("other", "gamma")), None);
     }
 }

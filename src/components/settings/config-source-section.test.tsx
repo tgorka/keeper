@@ -10,13 +10,18 @@ import {
   CONFIG_SOURCE_MAIN_FOLDER_LABEL,
   CONFIG_SOURCE_TITLE,
   ConfigSourceSection,
+  DRIVE_CONTROLLED_LABEL,
   FILE_CONTROLLED_LABEL,
   FileControlled,
   fileControlledDetail,
 } from "@/components/settings/config-source-section";
 import type { ConfigLayersVm } from "@/lib/ipc/client";
 import { configLayers } from "@/lib/ipc/client";
-import { CONFIG_LAYERS_UNREADABLE, configLayersStore } from "@/lib/stores/config-layers";
+import {
+  CONFIG_LAYERS_UNREADABLE,
+  configLayersStore,
+  useSettingLocked,
+} from "@/lib/stores/config-layers";
 
 const mockLayers = vi.mocked(configLayers);
 
@@ -241,5 +246,70 @@ describe("FileControlled", () => {
 
     await screen.findByText(FILE_CONTROLLED_LABEL);
     expect(screen.getByLabelText(/Probe/)).not.toBeDisabled();
+  });
+
+  it("names settings/keeper.toml, shows next-start wording, and locks controls when the drive file decides a setting", async () => {
+    mockLayers.mockResolvedValue(
+      emptyVm({
+        overrides: [
+          {
+            key: "debug.mode",
+            tier: "driveShared",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source:
+              "settings/keeper.toml on your drive, for every device (applies at the next start)",
+          },
+          {
+            key: "hotkey.global",
+            tier: "driveDevice",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source:
+              "settings/keeper.toml on your drive, for this device (applies at the next start)",
+          },
+        ],
+        faults: [
+          {
+            kind: "multiplePersonalDomains",
+            path: "settings/keeper.toml",
+            summary:
+              "settings/keeper.toml: This device opens more than one personal drive, so settings/keeper.toml is not read from any of them.",
+          },
+        ],
+        summary:
+          "2 settings are set by a file. Changing them here will not take effect while the files set them. keeper found 1 problem in your settings files.",
+      }),
+    );
+
+    function LockedControl() {
+      const locked = useSettingLocked("debug.mode");
+      return (
+        <label htmlFor="debug-probe">
+          Debug probe
+          <FileControlled settingKey="debug.mode" />
+          <input id="debug-probe" disabled={locked} />
+        </label>
+      );
+    }
+
+    render(
+      <>
+        <ConfigSourceSection open />
+        <LockedControl />
+      </>,
+    );
+
+    const badge = await screen.findByText(DRIVE_CONTROLLED_LABEL);
+    expect(badge).toHaveAttribute(
+      "aria-label",
+      fileControlledDetail(
+        "debug.mode",
+        "settings/keeper.toml on your drive, for every device (applies at the next start)",
+        "alpha/settings/keeper.toml",
+      ),
+    );
+    expect(screen.getByLabelText(/Debug probe/)).toBeDisabled();
+    expect(screen.getByText(/This device opens more than one personal drive/)).toBeInTheDocument();
   });
 });

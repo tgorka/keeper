@@ -405,6 +405,10 @@ pub fn embedding_model_changed() {
 }
 
 pub fn embedding_provider_changed() {
+    // The service holds the vaults then; this window has none to tell.
+    if crate::hq_ipc::in_daemon_mode() {
+        return;
+    }
     for slot in registry().values() {
         let _ = slot.work.send(Work::EmbeddingProviderChanged);
     }

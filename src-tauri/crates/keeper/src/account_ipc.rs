@@ -882,6 +882,7 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
     if same {
         return false;
     }
+    let had_previous = inner.descriptor.is_some();
     let faults = std::mem::take(&mut inner.faults);
     let setups = std::mem::take(&mut inner.setups);
     *inner = Inner {
@@ -890,6 +891,9 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
         ..Inner::default()
     };
     layers::install_account_layers(None);
+    if had_previous {
+        keeper_hq_client::drive_settings::clear(&data_dir);
+    }
     let Some(d) = loaded else {
         return true;
     };
@@ -897,13 +901,18 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
     // whose stored roles no longer meet `required_role`, is refused here
     // before any layer is installed from it.
     inner.identity = match session::identity(platform, &d) {
-        Ok(identity) => identity,
+        Ok(Some(identity)) => Some(identity),
+        Ok(None) => {
+            keeper_hq_client::drive_settings::clear(&data_dir);
+            None
+        }
         Err(error) => {
             tracing::warn!(%error, "account: the stored session was not restored");
             if matches!(
                 error,
                 AccountError::NeedsSignIn(_) | AccountError::Refused(_)
             ) {
+                keeper_hq_client::drive_settings::clear(&data_dir);
                 inner.problem = problem_of(error);
             }
             None
@@ -918,6 +927,13 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
         "when the settings last synced",
     );
     if let Some(identity) = inner.identity.clone() {
+        // P2-REQ-04: a device already in use before this release counts as
+        // seeded so an upgrade changes nobody's settings. A new device whose
+        // sign-in was cut halfway is already marked `pending` and left alone.
+        let already_in_use = crate::account_move::has_moved(&data_dir, &d.id)
+            || inner.last_synced_ms.is_some()
+            || registry::get_account_restored(&data_dir, &d.id).unwrap_or(false);
+        crate::account_move::adopt_existing(&data_dir, &d.id, already_in_use);
         let device = inner
             .this_device
             .clone()
@@ -938,14 +954,106 @@ pub fn boot(platform: &dyn Platform) {
     load_local(platform, &mut inner);
 }
 
-/// Launch, second half: the background sync, once the app is up.
+/// Launch, second half: the background sync and the `Hq::changes` watcher
+/// for delayed organisation templates, once the app is up.
 pub fn kick(app: &AppHandle) {
     // A second call is ignored, and every call hands in the one app.
     let _ = RUNTIME.app.set(app.clone());
+    watch_hq(app);
     if descriptor().is_none() {
         return;
     }
     spawn_sync(app, true);
+}
+
+/// The currently signed-in account's `(data_dir, account_id)`, when both a
+/// descriptor and a verified identity are present.
+fn signed_in_account(app: &AppHandle) -> Option<(PathBuf, String)> {
+    use tauri::Manager;
+
+    let account_id = {
+        let inner = lock(&RUNTIME.inner);
+        inner.identity.as_ref()?;
+        inner.descriptor.as_ref()?.id.clone()
+    };
+    let data_dir = app.state::<AppState>().platform.data_dir().ok()?;
+    Some((data_dir, account_id))
+}
+
+/// Drive the `Hq::changes()` seeding loop until the watch channel closes,
+/// invoking `step` on start and after each debounced change tick.
+async fn drive_hq_seed_watch<F, Fut>(
+    mut changes: tokio::sync::watch::Receiver<u64>,
+    settle: std::time::Duration,
+    mut step: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    loop {
+        changes.borrow_and_update();
+        step().await;
+        if changes.changed().await.is_err() {
+            return;
+        }
+        if !settle.is_zero() {
+            tokio::time::sleep(settle).await;
+        }
+    }
+}
+
+/// React to `Hq::changes()` so a new device seeds as soon as both its personal
+/// records and the organisation's general domain `config_values` arrive — even
+/// hours after sign-in, without waiting for the daily tick or a restart.
+fn watch_hq(app: &AppHandle) {
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    if WATCHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        use std::time::{Duration, Instant};
+        use tauri::Manager;
+
+        let Some(hq) = crate::hq_ipc::wait_service().await else {
+            return;
+        };
+        let changes = hq.changes();
+        let last_attempt = Arc::new(Mutex::new(None::<Instant>));
+        drive_hq_seed_watch(changes, Duration::from_millis(150), || {
+            let app = app.clone();
+            let hq = Arc::clone(&hq);
+            let last_attempt = Arc::clone(&last_attempt);
+            async move {
+                let Some((data_dir, account_id)) = signed_in_account(&app) else {
+                    return;
+                };
+                let ready = tokio::task::spawn_blocking(move || {
+                    crate::account_move::seed_work_ready(&hq, &data_dir, &account_id)
+                })
+                .await
+                .unwrap_or(false);
+                if !ready {
+                    return;
+                }
+                {
+                    let mut guard = lock(&last_attempt);
+                    if guard.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+                        return;
+                    }
+                    *guard = Some(Instant::now());
+                }
+                // Mark dirty so a sync already holding the gate loops once
+                // more when it finishes instead of dropping this wakeup.
+                RUNTIME.dirty.store(true, Ordering::SeqCst);
+                let state = app.state::<AppState>();
+                let platform = Arc::clone(&state.platform);
+                let flows = Arc::clone(&state.account_flows);
+                Box::pin(sync(platform, flows, true)).await;
+            }
+        })
+        .await;
+    });
 }
 
 fn spawn_sync(app: &AppHandle, force: bool) {
@@ -1235,6 +1343,10 @@ async fn converge(
                         }
                         crate::account_move::forget(&data_dir, &d.id);
                     }
+                    // Mark a new sign-in pending before step 7 writes
+                    // `last_synced_ms` or `move_once` writes `moved`, so a
+                    // sign-in cut halfway is never mistaken for an upgrade.
+                    crate::account_move::mark_pending(&data_dir, &d.id);
                     // Core drops a forge item that belonged to another
                     // person when it reads it; whether one is left does not
                     // matter here.
@@ -1277,14 +1389,22 @@ async fn converge(
         let device = lock(&RUNTIME.inner).this_device.clone();
         match device {
             Some(slug) => {
-                let (platform, data_dir, id, sub) = (
+                let (app, platform, data_dir, id, sub) = (
+                    RUNTIME.app.get().cloned(),
                     Arc::clone(&platform),
                     data_dir.clone(),
                     d.id.clone(),
                     identity.sub.clone(),
                 );
                 on_blocking_pool(move || {
-                    crate::account_move::records(&platform, &data_dir, &id, &sub, &slug);
+                    crate::account_move::records(
+                        app.as_ref(),
+                        &platform,
+                        &data_dir,
+                        &id,
+                        &sub,
+                        &slug,
+                    );
                 })
                 .await
                 .ok();
@@ -1348,7 +1468,8 @@ async fn converge(
     // 5b. Story 121.2: once the person's domain is found, this device moves
     //     its part of the clone on disk into that domain's records, once.
     let moved_facts = {
-        let (platform, data_dir, clone, login, slug, id) = (
+        let (app, platform, data_dir, clone, login, slug, id) = (
+            RUNTIME.app.get().cloned(),
             Arc::clone(&platform),
             data_dir.clone(),
             clone.clone(),
@@ -1358,7 +1479,16 @@ async fn converge(
         );
         let sub = identity.sub.clone();
         on_blocking_pool(move || {
-            crate::account_move::step(&platform, &data_dir, &clone, &login, &slug, &id, &sub)
+            crate::account_move::step(
+                app.as_ref(),
+                &platform,
+                &data_dir,
+                &clone,
+                &login,
+                &slug,
+                &id,
+                &sub,
+            )
         })
         .await
         .ok()
@@ -2157,6 +2287,7 @@ pub async fn account_setup_confirm(
     descriptor::store(&path, &d).map_err(to_ipc_error)?;
     layers::install_account_layers(None);
     layers::set_account_faults(Vec::new());
+    keeper_hq_client::drive_settings::clear(&data_dir);
     // A stored session that does not restore is not a stop here — Continue
     // signs in afresh below — but it is logged, never dropped.
     let identity = session::identity(state.platform.as_ref(), &d).unwrap_or_else(|error| {
@@ -2597,6 +2728,7 @@ fn present_end_session(
 fn forget_local_state(data_dir: &Path, account_id: &str) -> Result<(), IpcError> {
     registry::clear_credential_sources(data_dir, account_id).map_err(to_ipc_error)?;
     registry::forget_account_state(data_dir, account_id).map_err(to_ipc_error)?;
+    crate::account_move::forget(data_dir, account_id);
     let local = account_dir(data_dir, account_id);
     match std::fs::remove_dir_all(&local) {
         Ok(()) => Ok(()),
@@ -2619,7 +2751,13 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     };
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
     let end_session = oidc::sign_out(state.platform.as_ref(), http, &d).await;
+    if let Ok(data_dir) = state.platform.data_dir() {
+        crate::account_move::clear_seeded(&data_dir, &d.id);
+    }
     layers::install_account_layers(None);
+    if let Ok(data_dir) = state.platform.data_dir() {
+        keeper_hq_client::drive_settings::clear(&data_dir);
+    }
     let vm = update(|inner| {
         inner.identity = None;
         inner.grant_dead = false;
@@ -2673,6 +2811,7 @@ pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, Ipc
     }
     layers::install_account_layers(None);
     layers::set_account_faults(Vec::new());
+    keeper_hq_client::drive_settings::clear(&data_dir);
     let vm = update(|inner| *inner = Inner::default());
     crate::hq_ipc::account_changed();
     // No turn models without an account (D-36): the loaded ones go now, and
@@ -3222,5 +3361,114 @@ mod tests {
         assert!(rename_in_clone(&clone, &d, &signed_in("sub-1"), "work-mac", "studio").is_err());
         assert!(clone.join("tgorka/settings.work-mac.toml").exists());
         std::fs::remove_dir_all(&clone).ok();
+    }
+
+    /// Templates arriving long after sign-in wake the `Hq::changes()` watcher
+    /// and seed without a restart or waiting for the daily tick.
+    #[tokio::test]
+    async fn delayed_templates_trigger_seeding_on_hq_changes_without_restart() {
+        use keeper_ports::{Replica, Unit};
+        use keeper_settings::seed::{self, SeedOutcome, SETTINGS};
+        use keeper_settings::{Settings, Table};
+        use keeper_testkit::hub::Hub;
+        use serde_json::{Map, Value};
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_path_buf();
+        crate::account_move::mark_pending(&data_dir, "acct");
+
+        let org = Hub::new();
+        let mut row = Map::new();
+        row.insert("key".to_owned(), Value::String(SETTINGS.to_owned()));
+        row.insert("dir".to_owned(), Value::String("alpha".to_owned()));
+        row.insert(
+            "value".to_owned(),
+            Value::String(
+                serde_json::to_string("[settings]\n\"notify.dnd_global\" = true\n")
+                    .expect("encode json"),
+            ),
+        );
+        row.insert("value_blob".to_owned(), Value::Null);
+        row.insert("revision".to_owned(), Value::from(1));
+        row.insert("issuer".to_owned(), Value::String("admin".to_owned()));
+        row.insert("updated_at_ms".to_owned(), Value::from(1_000));
+        org.put("config_values", row);
+
+        let (_org_src, org_rep) = org.source("alpha", "ana", "desk.1");
+        org_rep.subscribe(Unit::of("dir", "alpha")).expect("sub");
+        // Not pulled yet at sign-in time.
+
+        let personal = Hub::new();
+        let (personal_src, personal_rep) = personal.owner_source("beta", "ana", "desk.1");
+        Replica::sync_now(personal_rep.as_ref());
+        let settings = Arc::new(Settings::linked(personal_src, "01DEV".to_owned()));
+
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+
+        let watcher = tokio::spawn({
+            let data_dir = data_dir.clone();
+            let settings = Arc::clone(&settings);
+            let org_rep = Arc::clone(&org_rep);
+            let ticks = Arc::clone(&ticks);
+            let done_tx = Arc::clone(&done_tx);
+            async move {
+                drive_hq_seed_watch(rx, std::time::Duration::ZERO, || {
+                    let data_dir = data_dir.clone();
+                    let settings = Arc::clone(&settings);
+                    let org_rep = Arc::clone(&org_rep);
+                    let ticks = Arc::clone(&ticks);
+                    let done_tx = Arc::clone(&done_tx);
+                    async move {
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                        let table = crate::account_settings::RecordTable {
+                            data_dir: &data_dir,
+                        };
+                        let catalog = settings_sync::Catalog::default();
+                        let tr = crate::account_settings::RecordCatalog(&catalog);
+                        if let Ok(SeedOutcome::Seeded(_)) = seed::seed_once(
+                            &settings,
+                            Some((org_rep.as_ref(), "alpha")),
+                            &table,
+                            &tr,
+                            "acct",
+                            "desktop",
+                            3_600_000,
+                        ) {
+                            if let Some(tx) = lock(&done_tx).take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+        });
+
+        // Wait for the initial pass while templates are still not pulled.
+        tokio::task::yield_now().await;
+        assert!(!crate::account_move::has_seeded(&data_dir, "acct"));
+
+        // Templates arrive later and Hq::changes ticks.
+        Replica::sync_now(org_rep.as_ref());
+        tx.send_replace(1);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+            .await
+            .expect("seeded on Hq::changes tick without restart")
+            .expect("signal delivered");
+
+        drop(tx);
+        let _ = watcher.await;
+
+        let table = crate::account_settings::RecordTable {
+            data_dir: &data_dir,
+        };
+        assert!(crate::account_move::has_seeded(&data_dir, "acct"));
+        assert_eq!(table.get("notify.dnd_global").as_deref(), Some("1"));
+        assert!(ticks.load(Ordering::SeqCst) >= 2);
     }
 }

@@ -61,6 +61,7 @@ pub const STREAMS: &[&str] = &[
     "spoken_answer",
     "files_upload",
     "files_held",
+    "drive_settings",
 ];
 
 /// How often the `files_held` stream reads the held drives again with no
@@ -498,6 +499,23 @@ pub fn subscribe(
                         // default, the subscription left open.
                         Err(_) => {
                             sink.send(&home::built_in());
+                        }
+                    }
+                })
+            })
+        }
+        "drive_settings" => {
+            read_args::<NoArgs>(args)?;
+            let mut layers = host.drive_settings();
+            subscriptions.start(Mode::Latest, None, move |sink| {
+                tokio::spawn(async move {
+                    loop {
+                        let current = layers.borrow_and_update().clone();
+                        if !sink.send(&current) {
+                            return;
+                        }
+                        if layers.changed().await.is_err() {
+                            return;
                         }
                     }
                 })

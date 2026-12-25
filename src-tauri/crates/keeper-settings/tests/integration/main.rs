@@ -13,4 +13,5 @@ mod publish;
 mod records;
 mod restore;
 mod retire;
+mod seed;
 mod transcriber;

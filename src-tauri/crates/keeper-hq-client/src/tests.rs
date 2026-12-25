@@ -4536,6 +4536,8 @@ async fn discovery_sets_and_updates_store_slots_in_place() {
 
 #[path = "connections_tests.rs"]
 mod connections_tests;
+#[path = "drive_settings_tests.rs"]
+mod drive_settings_tests;
 #[path = "figures_tests.rs"]
 mod figures_tests;
 #[path = "home_choose_tests.rs"]

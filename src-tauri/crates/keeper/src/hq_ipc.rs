@@ -40,6 +40,10 @@ use tokio::sync::watch;
 /// The event a pairing link raises, so the window opens Settings on it.
 pub const PAIR_OFFER_EVENT: &str = "hq-pair-offer";
 
+/// Raised whenever the personal drive's `settings/keeper.toml` layer changes,
+/// so an open Settings surface refreshes live.
+pub const CONFIG_LAYERS_CHANGED_EVENT: &str = "config-layers-changed";
+
 /// The process's agents server service, set once by [`init`].
 static HQ: OnceLock<Arc<Hq>> = OnceLock::new();
 
@@ -290,6 +294,19 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     // A drive-write approval's card reads the file from the drive's domain
     // under the download grant (120.2).
     hq.set_card_files(Arc::new(crate::files_readonly_ipc::CardFiles));
+    // Home 4.4: follow `settings/keeper.toml` on the person's personal drive
+    // in embedded mode, applying changes live and notifying Settings.
+    let ds_hq = Arc::clone(&hq);
+    let ds_app = app.clone();
+    tauri::async_runtime::spawn(keeper_hq_client::drive_settings::follow(
+        ds_hq,
+        crate::account_ipc::device_class(),
+        std::sync::Arc::new(|hq, domain| crate::files_readonly_ipc::open(hq, domain, true)),
+        std::sync::Arc::new(crate::files_readonly_ipc::open_here),
+        move |_| {
+            let _ = ds_app.emit(CONFIG_LAYERS_CHANGED_EVENT, ());
+        },
+    ));
     let started = Arc::clone(&hq);
     let pending = PUSH_TARGET
         .lock()
@@ -554,17 +571,26 @@ pub async fn home_subscribe(channel: Channel<Relayed<HomeVm>>) -> Result<String,
     Ok(keep(None, start))
 }
 
+/// Wait until the process's [`Hq`] is set, returning it as soon as it is.
+/// Returns `None` only if the watch channel closes; in daemon mode `HQ_SET`
+/// never fires so callers sleep without polling.
+pub(crate) async fn wait_service() -> Option<Arc<Hq>> {
+    let mut set = HQ_SET.subscribe();
+    loop {
+        if let Some(hq) = service() {
+            return Some(hq);
+        }
+        if set.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
 /// [`home_subscribe`]'s stream, until `send` answers `false`: from the moment
 /// the service is there, for before it nothing is known.
 async fn follow_home(send: impl FnMut(&HomeVm) -> bool) {
-    let mut set = HQ_SET.subscribe();
-    let hq = loop {
-        if let Some(hq) = service() {
-            break hq;
-        }
-        if set.changed().await.is_err() {
-            return;
-        }
+    let Some(hq) = wait_service().await else {
+        return;
     };
     home::follow(hq, crate::account_ipc::device_class(), send).await;
 }

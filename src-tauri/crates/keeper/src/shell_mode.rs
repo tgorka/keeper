@@ -489,11 +489,49 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
         tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
     }
     crate::files_drives::daemon::follow_held();
+    follow_drive_settings(app.clone());
     follow_report(Arc::clone(&channel), data_dir.to_path_buf(), first);
     if agents_probe() {
         tauri::async_runtime::spawn(probe_agents());
     }
     Ok(channel)
+}
+
+/// Mirror `keeperd`'s resolved `settings/keeper.toml` layer into the window's
+/// own `keeper_core::config` slot (Home 4.4): every setting the window reads
+/// and Settings' source list stay in sync with `keeperd` live.
+fn follow_drive_settings(app: AppHandle) {
+    use tauri::Emitter as _;
+    tauri::async_runtime::spawn(async move {
+        let result = crate::relay::subscribe(
+            "drive_settings",
+            serde_json::json!({}),
+            move |value| {
+                match serde_json::from_value::<Option<keeper_core::config::DriveLayers>>(value) {
+                    Ok(layers) => {
+                        keeper_core::config::install_drive_layers(layers);
+                        let _ = app.emit(crate::hq_ipc::CONFIG_LAYERS_CHANGED_EVENT, ());
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "keeper::shell",
+                            %error,
+                            "could not read drive_settings snapshot from keeper's background service"
+                        );
+                    }
+                }
+                true
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(
+                target: "keeper::shell",
+                message = %error.message,
+                "could not subscribe to drive_settings from keeper's background service"
+            );
+        }
+    });
 }
 
 /// A debug build's seam (`KEEPER_TEST_AGENTS_PROBE=1`, story E05 S2): once

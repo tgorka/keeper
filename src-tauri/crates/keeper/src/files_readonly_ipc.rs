@@ -207,10 +207,20 @@ pub(crate) fn open_cached(hq: &Hq, domain: &str) -> Result<Files, String> {
 
 /// `domain` as this device holds it, linked or not: no transfer, no
 /// subscription (keeperd's `ports::open_files_here`).
-fn open_held(hq: &Hq, domain: &str) -> Option<Files> {
-    let source = hq.sources().into_iter().find(|s| s.database == domain)?;
-    let (server, state_dir) = hq.files_state(domain)?;
-    Files::new(&server, source, None, &Layout::under(&state_dir)).ok()
+pub(crate) fn open_here(hq: &Hq, domain: &str) -> Result<Files, String> {
+    let source = hq
+        .sources()
+        .into_iter()
+        .find(|s| s.database == domain)
+        .ok_or_else(|| format!("This device holds no copy of {domain}."))?;
+    let (server, state_dir) = hq
+        .files_state(domain)
+        .ok_or_else(|| format!("This device holds no copy of {domain}."))?;
+    Files::new(&server, source, None, &Layout::under(&state_dir)).map_err(|error| error.to_string())
+}
+
+fn open_held(service: &Hq, domain: &str) -> Option<Files> {
+    open_here(service, domain).ok()
 }
 
 /// `domain` to be read from its rows alone. Before the server was reached they are on

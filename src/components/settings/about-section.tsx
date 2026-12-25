@@ -35,6 +35,7 @@ import {
 } from "@/lib/ipc/client";
 import { useAccountStore } from "@/lib/stores/account";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { isUpdateBusy, type UpdatePhase, updateStore, useUpdateStore } from "@/lib/stores/update";
@@ -237,6 +238,9 @@ export function AboutSection({ open }: { open: boolean }) {
   const logUploadConfirmed = useRef<boolean | undefined>(undefined);
   const logUploadPending = useRef(false);
   const [logUploadSaving, setLogUploadSaving] = useState(false);
+  const autoUpdateLocked = useSettingLocked("update.auto");
+  const debugModeLocked = useSettingLocked("debug.mode");
+  const logUploadLocked = useSettingLocked("diagnostics.log_upload");
   const [logUploadError, setLogUploadError] = useState<string | null>(null);
   // "Send log now": in flight, Rust's answer, or why the command failed.
   const [sendingLog, setSendingLog] = useState(false);
@@ -663,12 +667,15 @@ export function AboutSection({ open }: { open: boolean }) {
             <>
               <div className="mt-0.5 flex items-center justify-between gap-2">
                 <Label htmlFor="auto-update">Update automatically</Label>
-                <Switch
-                  id="auto-update"
-                  checked={autoPlan?.enabled ?? false}
-                  disabled={autoPlan === undefined}
-                  onCheckedChange={onAutoUpdateChange}
-                />
+                <div className="flex shrink-0 items-center gap-2">
+                  <FileControlled settingKey="update.auto" />
+                  <Switch
+                    id="auto-update"
+                    checked={autoPlan?.enabled ?? false}
+                    disabled={autoPlan === undefined || autoUpdateLocked}
+                    onCheckedChange={onAutoUpdateChange}
+                  />
+                </div>
               </div>
               <p className="text-muted-foreground text-xs">{autoUpdateSentence(autoPlan)}</p>
             </>
@@ -716,12 +723,15 @@ export function AboutSection({ open }: { open: boolean }) {
       <div className="mt-1 flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-2">
           <Label htmlFor="debug-mode">Debug mode</Label>
-          <Switch
-            id="debug-mode"
-            checked={debugMode ?? false}
-            disabled={debugMode === undefined}
-            onCheckedChange={onDebugModeChange}
-          />
+          <div className="flex shrink-0 items-center gap-2">
+            <FileControlled settingKey="debug.mode" />
+            <Switch
+              id="debug-mode"
+              checked={debugMode ?? false}
+              disabled={debugMode === undefined || debugModeLocked}
+              onCheckedChange={onDebugModeChange}
+            />
+          </div>
         </div>
         <p className="text-muted-foreground text-xs">{debugModeSentence(logPath)}</p>
       </div>
@@ -734,7 +744,7 @@ export function AboutSection({ open }: { open: boolean }) {
             <Switch
               id="log-upload"
               checked={logUpload ?? false}
-              disabled={logUpload === undefined || logUploadSaving}
+              disabled={logUpload === undefined || logUploadSaving || logUploadLocked}
               onCheckedChange={onLogUploadChange}
             />
           </div>
