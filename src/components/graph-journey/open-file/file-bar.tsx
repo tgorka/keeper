@@ -4,20 +4,20 @@
  * host and its viewer (`frame-store.ts`); the bar itself knows the way back, the room and More.
  */
 import { ArrowLeft, Maximize2, Minimize2, MoreHorizontal } from "lucide-react";
-import { useRef, useState, useSyncExternalStore } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Lamp } from "@/components/ui/lamp";
 import { cn } from "@/lib/utils";
 import type { FileControl, FileRoom } from "@/lib/viewers/file-frame";
 import type { RiverMenuEntry, RiverMenuState } from "../context-menu";
 import { RiverContextMenu } from "../river-menu";
-import { fitControls, TITLE_ROOM } from "./fit-controls";
+import { fitControls, isPress, TITLE_ROOM } from "./fit-controls";
 import type { FrameStore } from "./frame-store";
 
 export interface FileBarProps {
   store: FrameStore;
   room: FileRoom;
   rooms: readonly FileRoom[];
-  /** How wide it is, in pixels. */
+  /** How wide it is on the stone, in pixels. */
   width: number;
   /** What the file is called until its host says more. */
   title: string;
@@ -79,6 +79,9 @@ function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): R
   return out;
 }
 
+/** What the way back, the state and the frame's own controls take of the one line in the full room. */
+const FIRST_LINE = 460;
+
 const joined = (...parts: RiverMenuEntry[][]): RiverMenuEntry[] =>
   parts
     .filter((part) => part.length > 0)
@@ -93,7 +96,26 @@ export function FileBar(props: FileBarProps) {
   const name = said.title?.text ?? title;
   const { rename } = said.title ?? {};
   const firsts = host.filter(({ at }) => at !== "more");
-  const { bar, more } = fitControls(viewer, width - TITLE_ROOM - (people.length > 0 ? 90 : 0));
+  const ref = useRef<HTMLElement>(null);
+  const [whole, setWhole] = useState(1024);
+  useEffect(() => {
+    const el = ref.current;
+    if (room !== "full" || el === null || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setWhole(el.offsetWidth));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [room]);
+  const left = room === "stone" ? width : whole - FIRST_LINE;
+  const { bar, more } = fitControls(viewer, left - TITLE_ROOM - (people.length > 0 ? 90 : 0));
+  /** The viewer hears its own keys; with the focus up here they are heard for it. */
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.defaultPrevented) return;
+    const meant = [...viewer, ...host].find(({ keys }) => keys && isPress(event.nativeEvent, keys));
+    if (meant === undefined) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!meant.disabled) meant.run(moreRef.current ?? event.currentTarget);
+  };
   const openMore = () => {
     const button = moreRef.current;
     if (button === null || menu !== null) {
@@ -123,10 +145,13 @@ export function FileBar(props: FileBarProps) {
   const who = people.map((person) => person.name).join(", ");
   const Who = onPeople === undefined ? "span" : "button";
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: the keys of its buttons, heard on any of them.
     <header
+      ref={ref}
       className={cn("journey-file-bar", props.className)}
       data-room={room}
       inert={said.modal === true}
+      onKeyDown={onKeyDown}
     >
       <div className="journey-file-line">
         <button type="button" className="journey-file-back" onClick={onBack}>

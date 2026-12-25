@@ -555,15 +555,11 @@ function JourneyMap(
   );
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
-  useLayoutEffect(
-    () =>
-      onFace(
-        filed && writing
-          ? { face: faceRect(writing.river, true, bottomReserve > 0), rock: writing.river }
-          : null,
-      ),
-    [filed, writing, bottomReserve, onFace],
-  );
+  useLayoutEffect(() => {
+    if (!filed || !writing) return;
+    onFace({ face: faceRect(writing.river, true, bottomReserve > 0), rock: writing.river });
+    return () => onFace(null);
+  }, [filed, writing, bottomReserve, onFace]);
   /** The open conversation stands where the preview and the neighbours do. */
   const talking = writing !== null && props.talkOpen;
   const { flags: flagBoxes, room } = useMemo(
@@ -3138,8 +3134,11 @@ export default function RiverView({
           ? beforeMenu.current
           : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ?? null);
     const next = {
-      ...{ node: { ...node, id: place.id }, place, path: resolvedPath },
-      ...{ returnTo: fromMap, over: answering },
+      node: { ...node, id: place.id },
+      place,
+      path: resolvedPath,
+      returnTo: fromMap,
+      over: answering,
       step: mapRef.current?.querySelector("[data-writing]") != null,
     };
     const put = () => {

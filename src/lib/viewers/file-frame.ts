@@ -154,7 +154,7 @@ export interface FileControl {
   readonly group?: string;
   /** One sentence under its name, under More. */
   readonly hint?: string;
-  /** For `aria-keyshortcuts`. */
+  /** For `aria-keyshortcuts`, as `Control+S`. The frame hears it for the viewer while the focus is in the bar. */
   readonly keys?: string;
   /** `"more"`: under More also where the bar has room. */
   readonly at?: "bar" | "more";

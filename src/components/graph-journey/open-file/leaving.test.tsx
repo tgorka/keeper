@@ -9,6 +9,7 @@ import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-draft
 import { leafEntryId, RIVER_DOMAIN, riverViewNode } from "../../../../dev/river-fixture";
 import { saveFileText } from "../drive-actions";
 import { LeafViewer } from "../leaf-viewer";
+import { FileBar } from "./file-bar";
 import { createFrameStore } from "./frame-store";
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
@@ -161,6 +162,36 @@ describe("whether a text may be left", () => {
     await waitFor(() => expect(answer).toBe(true));
     expect(question()).toBeNull();
     expect(store.said().state).toEqual({ words: "Saved", lamp: "live" });
+  });
+
+  it("is saved by its key from the frame's bar as well", async () => {
+    vi.mocked(saveFileText).mockResolvedValue({
+      outcome: "written",
+      sentence: "Saved.",
+      entryId: ENTRY,
+    } as never);
+    const { store } = await opened();
+    render(
+      <FileBar
+        store={store}
+        room="stone"
+        rooms={["stone", "full"]}
+        width={532}
+        title="Harbor walk"
+        back="Back to list"
+        onBack={() => {}}
+        onRoom={() => {}}
+        onViews={() => {}}
+      />,
+    );
+    write("Mine. ");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    fireEvent.keyDown(screen.getByRole("button", { name: "Back to list" }), {
+      key: "s",
+      ctrlKey: true,
+    });
+    await waitFor(() => expect(saveFileText).toHaveBeenCalledOnce());
+    await waitFor(() => expect(store.said().state?.words).toBe("Saved"));
   });
 
   it("asks after all when that save fails", async () => {

@@ -12,6 +12,23 @@ const widthOf = ({ icon, text, label }: FileControl): number => {
   return (icon === undefined ? 12 : ICON) + (word === "" ? 0 : word.length * LETTER + 6);
 };
 
+/** Whether `event` is the press `keys` names, as `Control+S`: on a Mac Command is that Control too. */
+export function isPress(
+  event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
+  keys: string,
+): boolean {
+  const parts = keys.split("+");
+  const key = (parts.pop() ?? "").toLowerCase();
+  const wants = (name: string) => parts.includes(name);
+  return (
+    (event.ctrlKey || event.metaKey) === wants("Control") &&
+    event.altKey === wants("Alt") &&
+    event.shiftKey === wants("Shift") &&
+    // Option types another letter on a Mac: there the key's place says which it is.
+    (event.key.toLowerCase() === key || event.code.toLowerCase() === `key${key}`)
+  );
+}
+
 /**
  * From the first on, as long as there is `room` in pixels. What does not fit ends the bar: a later one
  * would stand out of its order. Neighbours of one group come and go together.

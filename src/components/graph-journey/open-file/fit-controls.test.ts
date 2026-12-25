@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FileControl } from "@/lib/viewers/file-frame";
-import { fitControls } from "./fit-controls";
+import { fitControls, isPress } from "./fit-controls";
 
 const one = (id: string, more: Partial<FileControl> = {}): FileControl => ({
   id,
@@ -10,6 +10,28 @@ const one = (id: string, more: Partial<FileControl> = {}): FileControl => ({
   ...more,
 });
 const ids = (controls: readonly FileControl[]) => controls.map(({ id }) => id).join(" ");
+
+describe("a control's keys", () => {
+  const press = (key: string, held: Partial<KeyboardEvent> = {}) =>
+    ({
+      key,
+      code: "",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      ...held,
+    }) as KeyboardEvent;
+
+  it("are that press alone, with Command for Control, and by the key's place under Option", () => {
+    expect(isPress(press("s", { ctrlKey: true }), "Control+S")).toBe(true);
+    expect(isPress(press("s", { metaKey: true }), "Control+S")).toBe(true);
+    expect(isPress(press("s"), "Control+S")).toBe(false);
+    expect(isPress(press("S", { ctrlKey: true, shiftKey: true }), "Control+S")).toBe(false);
+    const held = { altKey: true, shiftKey: true };
+    expect(isPress(press("Ç", { ...held, code: "KeyC" }), "Alt+Shift+C")).toBe(true);
+  });
+});
 
 describe("what fits in the bar", () => {
   it("shows from the first on, and has the rest under More before what asks to be there", () => {

@@ -404,7 +404,7 @@ function Frame(props: OpenFileProps) {
           store={store}
           room={onStone ? "stone" : "full"}
           rooms={rooms}
-          width={onStone ? face.face.width : (box.current?.clientWidth ?? 1024)}
+          width={face?.face.width ?? 0}
           title={leaf.node.title}
           back={
             onStone
