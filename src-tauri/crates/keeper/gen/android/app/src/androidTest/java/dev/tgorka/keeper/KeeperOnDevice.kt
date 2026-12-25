@@ -182,6 +182,14 @@ abstract class KeeperOnDevice {
     }
   }
 
+  /** Waits long, and writes down how long it was. */
+  protected fun timed(what: String, holds: () -> Boolean) {
+    val began = SystemClock.uptimeMillis()
+    until(what, 20_000, holds)
+    val folder = File(app.getExternalFilesDir(null), "device-test").apply { mkdirs() }
+    File(folder, "timings.txt").appendText("$what: ${SystemClock.uptimeMillis() - began} ms\n")
+  }
+
   protected fun stroke(tool: Int, buttons: Int, from: Pair<Float, Float>, to: Pair<Float, Float>) {
     val pen = Pen(tool, buttons)
     pen.down(from.first, from.second)

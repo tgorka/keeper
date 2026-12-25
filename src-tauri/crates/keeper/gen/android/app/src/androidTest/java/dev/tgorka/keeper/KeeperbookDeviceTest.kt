@@ -372,21 +372,45 @@ class KeeperbookDeviceTest : KeeperOnDevice() {
     }
   }
 
+  /**
+   * The pen stays down until its mark shows: the layer forgets a lifted stroke after two seconds,
+   * and an emulator that draws in software can be further behind than that. How long each mark
+   * took lies in `timings.txt`.
+   */
   @Test
   fun aHighlighterIsOneFlatColour() {
     wetPage(width = 30, opacity = 0.65)
-    stroke(PEN, 0, 400f to 800f, 1_200f to 800f)
-    until("the first mark", 1_500) { pixel(600, 800) != Color.WHITE }
+    val first = Pen(PEN)
+    first.down(400f, 800f)
+    first.to(1_200f, 800f)
+    timed("the highlighter's first mark") { pixel(1_000, 800) != Color.WHITE }
     val once = pixel(600, 800)
-    stroke(PEN, 0, 800f to 500f, 800f to 1_100f)
-    until("the second mark", 1_500) { pixel(800, 1_000) != Color.WHITE }
-    val crossing = pixel(800, 800)
+    first.up()
+    val second = Pen(PEN)
+    second.down(800f, 500f)
+    second.to(800f, 1_100f)
+    timed("its second mark") { pixel(800, 1_000) != Color.WHITE }
+    val shot = screen()
+    val crossing = shot.getPixel(800, 800)
     picture("highlighter")
+    second.up()
     assertTrue("translucent over white: ${hex(once)}", Color.green(once) in 60..130)
+    assertTrue("the first is still there to be crossed", shot.getPixel(600, 800) != Color.WHITE)
     assertTrue(
       "no darker crossing: ${hex(once)} and ${hex(crossing)}",
       abs(Color.green(once) - Color.green(crossing)) <= 4,
     )
+  }
+
+  /** The same for a pen's opaque line, to compare. */
+  @Test
+  fun aPenShowsItsLine() {
+    wetPage()
+    val pen = Pen(PEN)
+    pen.down(400f, 800f)
+    pen.to(1_200f, 800f)
+    timed("the pen's line") { isInk(1_000, 800) }
+    pen.up()
   }
 
   // --- how it is asked ------------------------------------------------------
