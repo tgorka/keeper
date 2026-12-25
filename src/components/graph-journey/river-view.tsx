@@ -34,7 +34,7 @@ import "./river-controls.css";
 import "./river-search.css";
 import "./places/places.css";
 import "./places/keep-search.css";
-import { MapPin, MoreHorizontal, Pin as PinIcon, PinOff, Sun } from "lucide-react";
+import { MoreHorizontal, Sun } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -2624,47 +2624,7 @@ export default function RiverView({
       x,
       y,
       label: `${flag.title} flag`,
-      entries: [
-        {
-          kind: "item",
-          id: "flag-go",
-          label: `Go to ${flag.title}`,
-          icon: <MapPin className="size-3.5" />,
-          disabled: flag.away !== null || flag.here,
-          onSelect: () => goFlag(slot),
-        },
-        {
-          kind: "item",
-          id: "flag-down",
-          label: "Take the flag down",
-          icon: <PlaceGlyph icon="flag-down" className="size-3.5" />,
-          onSelect: () => void pinning.lower(slot),
-        },
-        {
-          kind: "item",
-          id: "flag-unpin",
-          label: "Unpin",
-          icon: <PinOff className="size-3.5" />,
-          onSelect: () => {
-            const pin = places.doc?.pins[slot];
-            if (pin != null) void pinning.unpin(pin);
-          },
-        },
-        { kind: "separator", id: "sep-flag" },
-        // By the key that goes there: where it stands is another place in a wide map than in a narrow one.
-        ...places.flags.flatMap((_, to): RiverMenuEntry[] =>
-          to === slot
-            ? []
-            : [
-                {
-                  kind: "item",
-                  id: `flag-to-${to}`,
-                  label: `Move to Alt ${to + 1}`,
-                  onSelect: () => void pinning.move(slot, to),
-                },
-              ],
-        ),
-      ],
+      entries: (build) => build(menuTools()).ofFlag(flag),
     });
   };
 
@@ -2694,19 +2654,6 @@ export default function RiverView({
     title: node.title,
     links: atlas === null ? [] : linksOf(atlas, node.id),
   });
-  const pinEntry = (what: Pinning | null): RiverMenuEntry[] => {
-    if (what === null || places.doc === null) return [];
-    const pinned = places.held(what.pin, what.links) !== null;
-    return [
-      {
-        kind: "item",
-        id: `pin-${what.title}`,
-        label: `${pinned ? "Unpin" : "Pin"} ${what.title}`,
-        icon: pinned ? <PinOff className="size-3.5" /> : <PinIcon className="size-3.5" />,
-        onSelect: () => void pinning.toggle(what),
-      },
-    ];
-  };
   const pinHere = pinnable(false);
   const pinControl = pinHere !== null && !standing && (
     <PinButton
@@ -4005,7 +3952,8 @@ export default function RiverView({
     change,
     writeRules,
     pinOf,
-    pinEntry,
+    pinning,
+    goFlag,
     topicEntry,
     laterEntry,
     setInspector,
@@ -4169,7 +4117,7 @@ export default function RiverView({
         x,
         y,
         label: `${placeHere.title} actions`,
-        entries: pinEntry(pinnable(false)),
+        entries: (build) => build(menuTools()).pinEntry(pinnable(false)),
       });
       return;
     }

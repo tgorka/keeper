@@ -16,6 +16,8 @@ import {
   MessageCircle,
   Package,
   Pencil,
+  Pin as PinIcon,
+  PinOff,
   ScrollText,
   Search,
   Sparkles,
@@ -41,8 +43,9 @@ import { DriveMark } from "./drive-marks";
 import { pathTo } from "./layout";
 import { openNodeWindow } from "./new-window";
 import { type FileOpenMode, fileOpenMenuItems } from "./open-file-mode";
+import type { Flag } from "./places/flags";
 import { PlaceGlyph } from "./places/icons";
-import type { Pinning, Places } from "./places/use-places";
+import type { Pinning, Places, usePinning } from "./places/use-places";
 import { RiverContextMenu } from "./river-menu";
 import { hitTitle } from "./search-found";
 import type { SearchQuestion } from "./search-question";
@@ -92,7 +95,8 @@ interface MenuTools {
   change(kind: "rename" | "delete" | "leave-out" | "export", node: GraphRiverNodeVm): void;
   writeRules(node: GraphRiverNodeVm): void;
   pinOf(node: GraphRiverNodeVm): Pinning;
-  pinEntry(pin: Pinning | null): RiverMenuEntry[];
+  pinning: ReturnType<typeof usePinning>;
+  goFlag(slot: number): void;
   topicEntry(node: GraphRiverNodeVm): RiverMenuEntry;
   laterEntry(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): RiverMenuEntry;
   setInspector(open: boolean): void;
@@ -136,7 +140,8 @@ function menuFor({
   change,
   writeRules,
   pinOf,
-  pinEntry,
+  pinning,
+  goFlag,
   topicEntry,
   laterEntry,
   setInspector,
@@ -159,6 +164,63 @@ function menuFor({
 }: MenuTools) {
   const windows = places.byId.get("windows")?.ties;
   const { shown } = river;
+  const ofFlag = (flag: Flag): RiverMenuEntry[] => {
+    const { slot } = flag;
+    return [
+      {
+        kind: "item",
+        id: "flag-go",
+        label: `Go to ${flag.title}`,
+        icon: <MapPin className="size-3.5" />,
+        disabled: flag.away !== null || flag.here,
+        onSelect: () => goFlag(slot),
+      },
+      {
+        kind: "item",
+        id: "flag-down",
+        label: "Take the flag down",
+        icon: <PlaceGlyph icon="flag-down" className="size-3.5" />,
+        onSelect: () => void pinning.lower(slot),
+      },
+      {
+        kind: "item",
+        id: "flag-unpin",
+        label: "Unpin",
+        icon: <PinOff className="size-3.5" />,
+        onSelect: () => {
+          const pin = places.doc?.pins[slot];
+          if (pin != null) void pinning.unpin(pin);
+        },
+      },
+      { kind: "separator", id: "sep-flag" },
+      // By the key that goes there: where it stands is another place in a wide map than in a narrow one.
+      ...places.flags.flatMap((_, to): RiverMenuEntry[] =>
+        to === slot
+          ? []
+          : [
+              {
+                kind: "item",
+                id: `flag-to-${to}`,
+                label: `Move to Alt ${to + 1}`,
+                onSelect: () => void pinning.move(slot, to),
+              },
+            ],
+      ),
+    ];
+  };
+  const pinEntry = (what: Pinning | null): RiverMenuEntry[] => {
+    if (what === null || places.doc === null) return [];
+    const pinned = places.held(what.pin, what.links) !== null;
+    return [
+      {
+        kind: "item",
+        id: `pin-${what.title}`,
+        label: `${pinned ? "Unpin" : "Pin"} ${what.title}`,
+        icon: pinned ? <PinOff className="size-3.5" /> : <PinIcon className="size-3.5" />,
+        onSelect: () => void pinning.toggle(what),
+      },
+    ];
+  };
   const copyText = (value: string) => {
     void navigator.clipboard?.writeText(value).catch(logRiverFailure);
   };
@@ -660,7 +722,7 @@ function menuFor({
     return entries;
   };
 
-  return { stone, row, crumb, found, options };
+  return { stone, row, crumb, found, options, ofFlag, pinEntry };
 }
 
 export interface MapMenuState extends Omit<RiverMenuState, "entries"> {
