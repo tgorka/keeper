@@ -1047,6 +1047,7 @@ import type { VoiceEventVm } from "./gen/VoiceEventVm";
 import type { VoiceStateVm } from "./gen/VoiceStateVm";
 import type { VoiceUnavailableVm } from "./gen/VoiceUnavailableVm";
 import type { VoiceWakeVm } from "./gen/VoiceWakeVm";
+import type { WetInkStateVm } from "./gen/WetInkStateVm";
 import type { WetInkStepVm } from "./gen/WetInkStepVm";
 import type { WidgetKind } from "./gen/WidgetKind";
 import type { WidgetRow } from "./gen/WidgetRow";
@@ -8267,9 +8268,17 @@ export function graphIntentDismiss(domain: string, requestId: string): Promise<G
 
 /**
  * One word to the layer that draws a Keeperbook page's wet stroke in front of it (KB/AD-16);
- * answers whether there is one, which is only ever so on Android. Ask it through
+ * answers how the layer stands then, which is only ever on on Android. Ask it through
  * `nativeWetInk` in `@/lib/keeperbook/native-wet-ink`, which keeps the words in order.
  */
-export async function wetInk(step: WetInkStepVm): Promise<boolean> {
-  return await invoke<boolean>("wet_ink", { step });
+export async function wetInk(step: WetInkStepVm): Promise<WetInkStateVm> {
+  return await invoke<WetInkStateVm>("wet_ink", { step });
+}
+
+/** The event the shell sends when the wet ink layer went or came back. Must match `STATE_EVENT` in `wet_ink_ipc.rs`. */
+export const WET_INK_STATE_EVENT = "wet-ink://state";
+
+/** Subscribe to {@link WET_INK_STATE_EVENT}; resolves with an unlisten function. */
+export async function listenWetInk(onState: (state: WetInkStateVm) => void): Promise<() => void> {
+  return await listen<WetInkStateVm>(WET_INK_STATE_EVENT, (event) => onState(event.payload));
 }

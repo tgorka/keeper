@@ -70,7 +70,12 @@ class WetInkLook(
  * [Frame] it is given.
  */
 @RequiresApi(Build.VERSION_CODES.Q)
-class WetInkLayer(private val activity: Activity, private val webView: WebView) {
+class WetInkLayer(
+  private val activity: Activity,
+  private val webView: WebView,
+  /** Hears each time the layer can draw from now on, or can no longer. */
+  private val told: (Boolean) -> Unit,
+) {
   private var surface: SurfaceView? = null
   private var renderer: CanvasFrontBufferedRenderer<Frame>? = null
   private var predictor: MotionEventPredictor? = null
@@ -81,6 +86,19 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
   private var pointer = 0
   private var device = 0
   private val origin = IntArray(2)
+
+  /**
+   * Whether a stroke that begins now would show: the surface is there and its
+   * renderer has not failed. The page draws the wet stroke itself while it is not.
+   */
+  var up = false
+    private set(now) {
+      if (field != now) {
+        field = now
+        told(now)
+      }
+    }
+
   private var waiting: ((Boolean) -> Unit)? = null
   private val giveUp = Runnable { ready(false) }
 
@@ -96,22 +114,32 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
       override fun surfaceCreated(holder: SurfaceHolder) {}
 
       override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // The renderer follows later changes by itself.
-        if (renderer == null && width > 0 && height > 0) {
+        if (width <= 0 || height <= 0) {
+          return
+        }
+        if (renderer == null) {
           begin()
         }
+        // The renderer follows later changes by itself, right after this call.
+        webView.post { settle() }
       }
 
       override fun surfaceDestroyed(holder: SurfaceHolder) {
         strokes.clear()
         current = null
+        up = false
       }
     }
 
+  private fun settle() {
+    up = surface?.holder?.surface?.isValid == true && renderer?.isValid() == true
+    if (up) {
+      ready(true)
+    }
+  }
+
   /** Puts the layer up; [answer] hears once whether this device can draw it. */
   fun start(answer: (Boolean) -> Unit) {
-    waiting?.invoke(false)
-    waiting = null
     look = null
     clear()
     val parent = webView.parent as? ViewGroup
@@ -119,7 +147,7 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
       answer(false)
       return
     }
-    if (renderer?.isValid() == true && surface?.parent === parent) {
+    if (up && surface?.parent === parent) {
       answer(true)
       return
     }
@@ -156,7 +184,14 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
               bufferWidth: Int,
               bufferHeight: Int,
               param: Frame,
-            ) = draw(canvas, param)
+            ) {
+              try {
+                draw(canvas, param)
+              } catch (error: RuntimeException) {
+                Log.w(TAG, "the front buffer failed, the page draws", error)
+                webView.post { if (surface === view) release() }
+              }
+            }
 
             override fun onDrawMultiBufferedLayer(
               canvas: Canvas,
@@ -168,7 +203,6 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
             }
           },
         )
-      ready(true)
     } catch (error: RuntimeException) {
       Log.w(TAG, "no front buffer on this device, the page draws", error)
       ready(false)
@@ -216,7 +250,7 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
       return
     }
     val style = look ?: return
-    if (renderer?.isValid() != true) {
+    if (!up) {
       return
     }
     webView.getLocationInWindow(origin)
@@ -392,6 +426,10 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
 
   /** Takes the layer down; the next [start] puts up a new one. */
   fun release() {
+    webView.removeCallbacks(giveUp)
+    val unanswered = waiting
+    waiting = null
+    up = false
     look = null
     strokes.clear()
     current = null
@@ -404,6 +442,7 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
       (it.parent as? ViewGroup)?.removeView(it)
     }
     surface = null
+    unanswered?.invoke(false)
   }
 
   private fun render(changed: Rect?) {

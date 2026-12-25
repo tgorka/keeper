@@ -12239,7 +12239,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     return captureSources;
   },
   // No native layer in a browser: a Keeperbook page draws its own wet stroke.
-  wet_ink: () => false,
+  wet_ink: () => ({ on: false, seq: 0 }),
   // --- Voice (Epic 62, Story 62.5) ----------------------------------------
   voice_availability: () => voiceUnavailable(),
   voice_watch: (payload) => {
