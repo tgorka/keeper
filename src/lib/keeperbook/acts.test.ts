@@ -54,6 +54,31 @@ describe("acts done again", () => {
     expect(said(replay(red("dark red"), mine.acts))).toBe("dark red ink pen");
   });
 
+  it("know letters that strayed though one of them was typed, taken back and typed again", () => {
+    const steps = [
+      "one<b>two</b> three",
+      "oXne<b>two</b> three",
+      "one<b>two</b> three",
+      "oXne<b>two</b> three",
+      "oXne<b>two</b> threeY",
+      "oXnZe<b>two</b> threeY",
+    ];
+    const mine = writing(red(steps[0]));
+    for (const html of steps.slice(1)) mine.act(type(html));
+    // Somebody moved the box: what was typed lies side by side where it had stood.
+    const moved = createPageModel(red(steps[0]));
+    const box = moved.doc.elements.get(pid("t")) as PageElement;
+    moved.apply({ kind: "replace", elements: [{ ...box, band: pid("b2") }] });
+    const husk = `<div id="${pid("t")}" class="u">`;
+    expect(moved.text).toContain(husk);
+    const text = moved.text.replace(husk, `${husk}XZY`);
+    expect(said(replay(text, mine.acts))).toBe(said(text));
+    // One that is not there either is typed once more, and only it and what came after.
+    const less = moved.text.replace(husk, `${husk}XY`);
+    expect(said(replay(less, mine.acts)).match(/Z/g)).toHaveLength(1);
+    expect(said(replay(less, mine.acts)).match(/[XY]/g)).toHaveLength(2);
+  });
+
   it("change a word where it stands, though the one before it was changed meanwhile, and only once", () => {
     const mine = writing(red("下one 上<b>two</b> three"));
     mine.act(type("下one 丏上<b>two</b> three"));
