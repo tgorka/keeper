@@ -18,7 +18,7 @@ use keeper_files_api::live_file::{
     live_key_for, live_presence_scope_key, refusal_sentence, LiveCheckpointAnswer, LiveEditAnswer,
     LiveJoinAnswer, LiveJoinStatus, LiveLeaveAnswer, LivePeerVm, LivePresenceDoc, LiveRole,
     LiveTextSplice, LiveUnsavedDraft, EDIT_TOO_LARGE_LIVE_MESSAGE, ENTRY_DELETED_LIVE_MESSAGE,
-    FILES_LIVE_LIMITS, LIVE_SCOPE_VARIABLE, LIVE_TABLE, LIVE_YJS_TEXT_NAME,
+    FILES_LIVE_LIMITS, LIVE_SCOPE_VARIABLE, LIVE_TABLE, LIVE_YJS_HOLDS_NAME, LIVE_YJS_TEXT_NAME,
     NO_ELIGIBLE_WRITER_MESSAGE, OFFLINE_LIVE_MESSAGE, READ_ONLY_LIVE_MESSAGE, RESYNC_CODE,
     ROLE_LOST_LIVE_MESSAGE, SERVER_CMD_LIVE_CHECKPOINT, SERVER_CMD_LIVE_CLOSE,
     SERVER_CMD_LIVE_OPEN, SERVER_QUERY_LIVE_STATUS, TOO_LARGE_FOR_LIVE_MESSAGE,
@@ -31,8 +31,8 @@ use ulid::Ulid;
 use yrs::types::Delta;
 use yrs::updates::decoder::Decode;
 use yrs::{
-    Doc, GetString, Observable as _, OffsetKind, Options, Origin, ReadTxn, StateVector, Text,
-    Transact, UndoManager, Update,
+    Any, Doc, GetString, Map as _, Observable as _, OffsetKind, Options, Origin, ReadTxn,
+    StateVector, Text, Transact, UndoManager, Update,
 };
 
 use crate::live_draft::{LiveDraft, LiveDrafts};
@@ -48,6 +48,8 @@ const REMOTE_ORIGIN: &str = "keeper:live:remote";
 /// Origin of what this device's files bring into the page: sent like a local edit, and no
 /// step of the person's Undo.
 const FILE_ORIGIN: &str = "keeper:live:file";
+/// Origin of what is written down beside the text: no step of the person's Undo either.
+const HOLDS_ORIGIN: &str = "keeper:live:holds";
 
 /// How long an edit may be on its way over a standing connection before it is kept as a draft.
 const OWED_GRACE: Duration = Duration::from_secs(1);
@@ -1094,6 +1096,68 @@ impl LiveCrdtDoc {
         ytext.get_string(&self.doc.transact())
     }
 
+    /// Which acts of its own a page put into the text, for each of its windows the last one
+    /// ([`keeper_files_api::live_file::LiveEditInput::holds`]).
+    #[must_use]
+    pub fn holds(&self) -> BTreeMap<String, u64> {
+        let mut held = BTreeMap::new();
+        for (key, last) in self.holds_by_device() {
+            let window = key
+                .split_once('/')
+                .map_or(key.as_str(), |(_, window)| window);
+            let most: &mut u64 = held.entry(window.to_owned()).or_default();
+            *most = (*most).max(last);
+        }
+        held
+    }
+
+    /// Those that `client` wrote down.
+    fn holds_of(&self, client: &str) -> BTreeMap<String, u64> {
+        self.holds_by_device()
+            .into_iter()
+            .filter_map(|(key, last)| {
+                let window = key.strip_prefix(client)?.strip_prefix('/')?;
+                Some((window.to_owned(), last))
+            })
+            .collect()
+    }
+
+    fn holds_by_device(&self) -> Vec<(String, u64)> {
+        let map = self.doc.get_or_insert_map(LIVE_YJS_HOLDS_NAME);
+        let txn = self.doc.transact();
+        let held = map
+            .iter(&txn)
+            .filter_map(|(key, value)| match value {
+                yrs::Out::Any(Any::Number(last)) => {
+                    let last = last.as_i64().and_then(|last| u64::try_from(last).ok())?;
+                    Some((key.to_owned(), last))
+                }
+                _ => None,
+            })
+            .collect();
+        held
+    }
+
+    /// Write down that the text holds these. A device writes under its own name only: of two that
+    /// wrote one entry, the lower number could win.
+    fn note_holds(&mut self, client: &str, holds: &BTreeMap<String, u64>) {
+        let held = self.holds_of(client);
+        let map = self.doc.get_or_insert_map(LIVE_YJS_HOLDS_NAME);
+        let mut txn = self.doc.transact_mut_with(HOLDS_ORIGIN);
+        for (window, last) in holds {
+            if *last == 0 {
+                if held.contains_key(window) {
+                    map.remove(&mut txn, &format!("{client}/{window}"));
+                }
+            } else if held.get(window).is_none_or(|before| before < last) {
+                let Ok(last) = Any::try_from(*last) else {
+                    continue;
+                };
+                map.insert(&mut txn, format!("{client}/{window}"), last);
+            }
+        }
+    }
+
     /// Current state vector of the Yjs document.
     #[must_use]
     pub fn state_vector(&self) -> StateVector {
@@ -1547,6 +1611,8 @@ impl LiveSession {
                     peers: Vec::new(),
                     doc_version: 0,
                     applied: BTreeMap::new(),
+                    holds: None,
+                    opening: None,
                     message: None,
                 },
                 None,
@@ -1573,6 +1639,8 @@ impl LiveSession {
                         peers: Vec::new(),
                         doc_version: 0,
                         applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(refusal_sentence("files_live.entry_not_found").to_owned()),
                     },
                     None,
@@ -1594,6 +1662,8 @@ impl LiveSession {
                         peers: Vec::new(),
                         doc_version: 0,
                         applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1618,6 +1688,8 @@ impl LiveSession {
                         peers: Vec::new(),
                         doc_version: 0,
                         applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1655,6 +1727,8 @@ impl LiveSession {
                             peers: Vec::new(),
                             doc_version: 0,
                             applied: BTreeMap::new(),
+                            holds: None,
+                            opening: None,
                             message: None,
                         },
                         None,
@@ -1677,6 +1751,8 @@ impl LiveSession {
                                 peers: Vec::new(),
                                 doc_version: 0,
                                 applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                             },
                             None,
@@ -1698,6 +1774,8 @@ impl LiveSession {
                                 peers: Vec::new(),
                                 doc_version: 0,
                                 applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(refusal_sentence("files_live.not_text").to_owned()),
                             },
                             None,
@@ -1719,6 +1797,8 @@ impl LiveSession {
                                 peers: Vec::new(),
                                 doc_version: 0,
                                 applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(TOO_MANY_OPEN_LIVE_MESSAGE.to_owned()),
                             },
                             None,
@@ -1740,6 +1820,8 @@ impl LiveSession {
                                 peers: Vec::new(),
                                 doc_version: 0,
                                 applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(
                                     refusal_sentence("files_live.agent_refused").to_owned(),
                                 ),
@@ -1775,6 +1857,8 @@ impl LiveSession {
                                             peers: Vec::new(),
                                             doc_version: 0,
                                             applied: BTreeMap::new(),
+                                            holds: None,
+                                            opening: None,
                                             message: Some(READ_ONLY_LIVE_MESSAGE.to_owned()),
                                         },
                                         None,
@@ -1799,6 +1883,8 @@ impl LiveSession {
                                             peers: Vec::new(),
                                             doc_version: 0,
                                             applied: BTreeMap::new(),
+                                            holds: None,
+                                            opening: None,
                                             message: None,
                                         },
                                         None,
@@ -1819,6 +1905,8 @@ impl LiveSession {
                                         peers: Vec::new(),
                                         doc_version: 0,
                                         applied: BTreeMap::new(),
+                                        holds: None,
+                                        opening: None,
                                         message: Some(READ_ONLY_LIVE_MESSAGE.to_owned()),
                                     },
                                     None,
@@ -1860,6 +1948,8 @@ impl LiveSession {
                                     peers: Vec::new(),
                                     doc_version: 0,
                                     applied: BTreeMap::new(),
+                                    holds: None,
+                                    opening: None,
                                     message: Some(OFFLINE_LIVE_MESSAGE.to_owned()),
                                 },
                                 None,
@@ -1880,6 +1970,8 @@ impl LiveSession {
                                 peers: Vec::new(),
                                 doc_version: 0,
                                 applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: extract_server_refusal_code(&err)
                                     .map(|c| refusal_sentence(c).to_owned()),
                             },
@@ -1916,6 +2008,8 @@ impl LiveSession {
                         peers: Vec::new(),
                         doc_version: 0,
                         applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(OFFLINE_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1975,6 +2069,8 @@ impl LiveSession {
                     peers: Vec::new(),
                     doc_version: 0,
                     applied: BTreeMap::new(),
+                    holds: None,
+                    opening: None,
                     message: Some(refusal_sentence("files_live.invalid_crdt").to_owned()),
                 },
                 None,
@@ -2098,6 +2194,8 @@ impl LiveSession {
             peers: self.peers(),
             doc_version: self.doc_version,
             applied: self.applied.clone(),
+            holds: Some(self.doc.holds()),
+            opening: Some(format!("{}:{}", self.opened_at_ms, self.opened_by_actor)),
             message: self.message.clone(),
         }
     }
@@ -2158,6 +2256,15 @@ impl LiveSession {
             self.refused_code = Some("files_live.too_large".to_owned());
             self.message = Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned());
             return;
+        }
+        if !merged {
+            // Its text is in this opening now, or was in the file that this one was made of.
+            let held = hex::decode(&draft.crdt)
+                .ok()
+                .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok())
+                .map(|doc| doc.holds_of(&self.source.client))
+                .unwrap_or_default();
+            self.doc.note_holds(&self.source.client, &held);
         }
         // It is there until what was just merged has arrived.
         self.draft_kept = Some((0, Instant::now()));
@@ -2461,6 +2568,14 @@ impl LiveSession {
         }
     }
 
+    /// Whether every act an edit names is in the text already; not of one that names none.
+    fn has_all(&self, holds: &BTreeMap<String, u64>) -> bool {
+        let held = self.doc.holds();
+        let mut named = holds.iter().filter(|(_, last)| **last > 0).peekable();
+        named.peek().is_some()
+            && named.all(|(window, last)| held.get(window).is_some_and(|held| held >= last))
+    }
+
     /// How many windows have the page open: what one of them writes is news to the others.
     pub fn set_windows(&mut self, windows: usize) {
         self.windows = windows;
@@ -2524,6 +2639,39 @@ impl LiveSession {
         splices: &[LiveTextSplice],
         flush: bool,
     ) -> LiveEditAnswer {
+        self.edit_holding(
+            writer,
+            base_version,
+            client_edit_id,
+            splices,
+            &BTreeMap::new(),
+            flush,
+        )
+    }
+
+    /// [`Self::edit_by`], with which of the page's own acts the text holds then. That goes into
+    /// the document in this same call, before anything is pushed or kept: whatever is on a disk
+    /// has both, or neither.
+    pub fn edit_holding(
+        &mut self,
+        writer: Option<&str>,
+        base_version: Option<u64>,
+        client_edit_id: u64,
+        splices: &[LiveTextSplice],
+        holds: &BTreeMap<String, u64>,
+        flush: bool,
+    ) -> LiveEditAnswer {
+        if !splices.is_empty() && self.role == LiveRole::Editor && self.has_all(holds) {
+            // An edit nobody waited for any longer, behind the one that brought the same acts:
+            // it is in the text, which the call below cannot know of an edit it does not see.
+            if !self.closed {
+                self.note_applied(writer, client_edit_id);
+            }
+            let mut answer =
+                self.edit_holding(writer, None, client_edit_id, &[], &BTreeMap::new(), flush);
+            answer.text = Some(self.doc.text());
+            return answer;
+        }
         if self.role != LiveRole::Editor || self.closed {
             let code = if self.role == LiveRole::Reader {
                 "files_live.not_editor"
@@ -2696,6 +2844,7 @@ impl LiveSession {
                     &rebased,
                 ));
                 self.note_applied(writer, client_edit_id);
+                self.doc.note_holds(&self.source.client, holds);
                 self.tell_the_other_windows();
                 rebased_reply_text = Some(post_text);
                 self.pending_local_edits = true;
@@ -2817,6 +2966,7 @@ impl LiveSession {
                 let scripts = splices.iter().map(script_of_splice).collect();
                 self.doc_version = self.doc_version.saturating_add(1);
                 self.note_applied(writer, client_edit_id);
+                self.doc.note_holds(&self.source.client, holds);
                 self.tell_the_other_windows();
                 self.version_history
                     .push(self.doc_version, Change::Exact(scripts));
@@ -2825,10 +2975,24 @@ impl LiveSession {
                     self.last_edit_at = Some(Instant::now());
                 }
             }
-        } else if writer.is_none() {
+        } else {
             // A call without an edit applies none. A window that names no writer has always
             // counted them.
-            self.note_applied(None, client_edit_id);
+            if writer.is_none() {
+                self.note_applied(None, client_edit_id);
+            }
+            // It says nothing of a text it did not bring; what nobody asks for any more may go.
+            let done: BTreeMap<String, u64> = self
+                .doc
+                .holds_of(&self.source.client)
+                .into_keys()
+                .filter(|window| holds.get(window) == Some(&0))
+                .map(|window| (window, 0))
+                .collect();
+            if !done.is_empty() {
+                self.doc.note_holds(&self.source.client, &done);
+                self.pending_local_edits = true;
+            }
         }
 
         let due = flush
@@ -3511,6 +3675,7 @@ impl LiveSession {
         if !splices.is_empty() {
             new_doc.apply_local_splices(&splices)?;
         }
+        new_doc.note_holds(&self.source.client, &self.doc.holds_of(&self.source.client));
         let merged_text = new_doc.text();
         let text_changed = merged_text != local_text;
 
