@@ -14,6 +14,7 @@ import {
   step,
   stepBack,
   stepForward,
+  stepTo,
   type Visit,
   type Visits,
 } from "./visits";
@@ -177,5 +178,23 @@ describe("visits", () => {
   ])("%s", (_, a, b, same) => {
     expect(sameVisit(a, b)).toBe(same);
     expect(sameVisit(b, a)).toBe(same);
+  });
+});
+
+describe("a choice of the visits that way", () => {
+  const four = ["A", "B", "C", "D"].map((title) => on(title)).reduce(leave, NO_VISITS);
+
+  it("leads straight to one of them as single steps would", () => {
+    const { visits, to } = stepTo(four, on("E"), "back", 1);
+    expect(to?.title).toBe("B");
+    expect(titles(visits)).toEqual([["A"], ["E", "D", "C"]]);
+    const again = stepTo(visits, on("B"), "forward", 0);
+    expect(again.to?.title).toBe("E");
+    expect(titles(again.visits)).toEqual([["A", "B", "C", "D"], []]);
+  });
+
+  it("moves nothing where it runs out", () => {
+    expect(stepTo(four, on("E"), "forward", 0)).toEqual({ visits: four, to: null });
+    expect(stepTo(four, on("E"), "back", -1)).toEqual({ visits: four, to: null });
   });
 });

@@ -2796,6 +2796,11 @@
   line-height: 1.4;
 }
 
+.journey-context-end {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
 .journey-context-shortcut {
   flex-shrink: 0;
   color: color-mix(in srgb, var(--river-edge-contains) 72%, var(--river-jade));

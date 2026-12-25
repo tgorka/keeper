@@ -4,7 +4,7 @@
  * the rules of a change are proved there (`keeper_settings::journey_places`).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { PlacesChange } from "@/components/graph-journey/places/contract";
+import type { Pin, PlacesChange } from "@/components/graph-journey/places/contract";
 import { NO_QUESTION } from "@/components/graph-journey/search-question";
 import type { JourneyPlacesVm } from "@/lib/ipc/gen/JourneyPlacesVm";
 
@@ -191,7 +191,7 @@ describe("what the window changes", () => {
     await both;
     await settle();
     await settle();
-    expect(doc.get()).toEqual({
+    expect(doc.get()).toMatchObject({
       ...FIRST,
       pins: [
         FIRST.pins[0],
@@ -230,5 +230,64 @@ describe("what the window changes", () => {
     const forgot = applied(doc, { kind: "forgetSearch", id: "one" });
     expect(forgot.pins[1]).toBeNull();
     expect(forgot.searches.map(({ id }) => id)).toEqual(["two"]);
+  });
+
+  it("keeps what loses its flag, gives a flag to what had none, and pins nothing twice", () => {
+    const doc = { ...FIRST, searches: [], seen: {} } as Parameters<typeof applied>[0];
+    const sync: Pin = { kind: "place", id: "sync" };
+    const steps: [PlacesChange, (string | null)[], string[]][] = [
+      [pin(0, "sync"), ["sync", "messages", null, null, null], ["recordings"]],
+      [{ kind: "pinMore", pin: sync }, ["sync", "messages", null, null, null], ["recordings"]],
+      [{ kind: "lower", slot: 0 }, [null, "messages", null, null, null], ["recordings", "sync"]],
+      [{ kind: "lower", slot: 0 }, [null, "messages", null, null, null], ["recordings", "sync"]],
+      [pin(4, "recordings"), [null, "messages", null, null, "recordings"], ["sync"]],
+      [{ kind: "unpinMore", pin: sync }, [null, "messages", null, null, "recordings"], []],
+    ];
+    let now = doc;
+    const idOf = (one: Pin | null) => (one !== null && "id" in one ? one.id : null);
+    for (const [change, flags, more] of steps) {
+      now = applied(now, change);
+      expect(now.pins.map(idOf), JSON.stringify(change)).toEqual(flags);
+      expect((now.more ?? []).map(idOf), JSON.stringify(change)).toEqual(more);
+    }
+  });
+
+  it("has a command for everything saved and for nothing else, made once", () => {
+    const link = "keeper://d/a/node/n";
+    const file = (title: string): Pin => ({ kind: "node", link, title, folder: false });
+    const doc = { ...FIRST, searches: [], seen: {} } as Parameters<typeof applied>[0];
+    const pinned = applied(doc, { kind: "pinMore", pin: file("Harbor plan.pdf") });
+    expect(pinned.commands).toEqual({
+      "place:recordings": "recordings",
+      "place:messages": "messages",
+      [`node:${link}`]: "harbor-plan",
+    });
+    const kept = { ...search("s"), name: "Harbor plan", question: NO_QUESTION };
+    const both = applied(pinned, { kind: "keepSearch", search: kept });
+    expect(both.commands?.["search:s"]).toBe("harbor-plan-2");
+    // E02-REQ-10: letters without accents, and a number for the second of a name.
+    const turtle = {
+      kind: "node",
+      link: `${link}2`,
+      title: "Żółw & plan 2026",
+      folder: true,
+    } as const;
+    const made = applied(applied(doc, { kind: "pinMore", pin: turtle }), {
+      kind: "keepSearch",
+      search: { ...kept, name: turtle.title },
+    });
+    expect(made.commands).toMatchObject({
+      [`node:${turtle.link}`]: "zolw-plan-2026",
+      "search:s": "zolw-plan-2026-2",
+    });
+    const renamed = applied(both, { kind: "pinMore", pin: file("Quay plan.pdf") });
+    expect(renamed.commands).toEqual(both.commands);
+    const gone = applied(renamed, { kind: "unpinMore", pin: file("") });
+    expect(gone.commands?.[`node:${link}`]).toBeUndefined();
+    expect(gone.commands?.["search:s"]).toBe("harbor-plan-2");
+    const named = applied(gone, { kind: "command", of: "search:s", name: " /Quay " });
+    expect(named.commands?.["search:s"]).toBe("quay");
+    const again = applied(named, { kind: "command", of: "search:s", name: "" });
+    expect(again.commands?.["search:s"]).toBe("harbor-plan");
   });
 });

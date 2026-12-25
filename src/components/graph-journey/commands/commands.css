@@ -14,10 +14,15 @@
   margin: 0;
   padding: 0;
   list-style: none;
+  max-height: min(262px, 42cqh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 .journey-commands-item {
   display: flex;
+  flex: none;
   align-items: baseline;
   justify-content: space-between;
   gap: 12px;
@@ -39,11 +44,29 @@
 }
 
 .journey-commands-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono, monospace);
   font-weight: 500;
 }
 
+/* What the person saved: its icon and its title stand beside its command. */
+.journey-commands-icon {
+  flex: none;
+  align-self: center;
+  color: var(--search-soft);
+}
+
+.journey-commands-title {
+  flex: 1 1 0%;
+  min-width: 4em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .journey-commands-hint {
+  max-width: 45%;
   color: var(--search-soft);
   font-size: 12px;
 }

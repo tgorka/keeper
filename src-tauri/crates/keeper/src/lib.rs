@@ -302,6 +302,7 @@ mod drive_readers_ipc;
 mod threads_ipc;
 // What the river map keeps for the person on this device: its flags, kept
 // searches and seen notices (epic-journey-places, JP/AD-2).
+mod journey_history;
 mod journey_places;
 // keeper's open windows and what this device uses, for the river map's Windows
 // and Activity places (JP/AD-7): the desktop's, so a phone has neither command.

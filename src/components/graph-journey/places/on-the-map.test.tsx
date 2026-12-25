@@ -299,14 +299,16 @@ describe("pinning (E06-REQ-03, 04)", () => {
     await waitFor(() => expect(port.changes.slice(-1)[0]).toEqual({ kind: "unpin", slot: 0 }));
   });
 
-  it("asks which flag gives its place when all five are up", async () => {
+  it("asks which flag gives its place once one is wanted while all five are up", async () => {
     rig();
     const { port } = await opened();
     await enter("Notes");
     fireEvent.click(within(river()).getByRole("button", { name: /^Pin Notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
     fireEvent.click(within(river()).getByRole("button", { name: /Settings/ }));
     await waitFor(() =>
       expect(port.changes).toEqual([
+        { kind: "pinMore", pin: expect.objectContaining({ kind: "node", title: "Notes" }) },
         { kind: "pin", slot: 2, pin: expect.objectContaining({ kind: "node", title: "Notes" }) },
       ]),
     );
@@ -330,13 +332,14 @@ describe("pinning (E06-REQ-03, 04)", () => {
       target: { value: "harbor" },
     });
     fireEvent.click(await screen.findByRole("button", { name: /^Pin harbor/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Give it a flag" }));
     expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
     fireEvent.click(back());
     await screen.findByRole("list", { name: "All drives entries" });
     expect(screen.queryByRole("button", { name: /^Replace/ })).toBeNull();
   });
 
-  it("asks it also of who presses Pin the moment it is drawn", async () => {
+  it("says where the pin went also to who presses Pin the moment it is drawn", async () => {
     rig();
     await opened({
       doc: {
@@ -359,7 +362,7 @@ describe("pinning (E06-REQ-03, 04)", () => {
       target: { value: "harbor" },
     });
     await waitFor(() => pressed);
-    expect(await screen.findByRole("button", { name: "Replace Sync" })).toBeInTheDocument();
+    expect(await screen.findByText("harbor stands in Pins without a flag.")).toBeInTheDocument();
   });
 
   it("says a pinned folder is not here when it is gone, and keeps its flag", async () => {
@@ -467,17 +470,16 @@ describe("what is new in a kept search (E06-REQ-31)", () => {
 });
 
 describe("every place can be found (E06-REQ-10, 40)", () => {
-  it("is in Options, flag or none, and can have its flag put up from Pinned places", async () => {
+  it("is in Options, pinned or not, and can be pinned on its stone", async () => {
     rig();
     const { port } = await opened({ doc: NO_PINS });
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
     for (const name of ["Recordings", "Messages", "Notifications", "Sync", "Activity"]) {
       expect(screen.getByRole("menuitem", { name })).toBeInTheDocument();
     }
-    fireEvent.click(screen.getByRole("menuitem", { name: "Pinned places" }));
-    await screen.findByRole("heading", { name: "Pinned places" });
-    const row = within(river()).getByText("Sync").closest(".place-row") as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: /Pin/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Sync" }));
+    await screen.findByRole("heading", { name: "Sync" });
+    fireEvent.click(within(river()).getByRole("button", { name: "Pin Sync" }));
     await waitFor(() =>
       expect(port.changes).toEqual([{ kind: "pin", slot: 0, pin: { kind: "place", id: "sync" } }]),
     );

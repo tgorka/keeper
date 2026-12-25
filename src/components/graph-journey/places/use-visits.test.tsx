@@ -168,4 +168,76 @@ describe("useVisits", () => {
     });
     expect(shown()).toEqual(["A", null]);
   });
+
+  /** The visits behind, the nearest first. */
+  const behind = (visits: UseVisits) => [...visits.all().back].reverse();
+  const all = (visits: UseVisits) => {
+    const { back, forward } = visits.all();
+    return [back, forward].map((stack) => stack.map(({ title }) => title));
+  };
+
+  it("goes straight to a listed visit, with those between ahead", () => {
+    const { result, press } = been("A", "B", "C", "D");
+    const screen = on("E");
+    expect(press((v) => [v.goBack(screen, behind(v)[2])])).toEqual(["B"]);
+    expect(all(result.current)).toEqual([["A"], ["E", "D", "C"]]);
+  });
+
+  it("does nothing for a choice that is not there any more", () => {
+    const { result, press } = been("A", "B", "C");
+    const screen = on("D");
+    const [, chosen] = behind(result.current);
+    expect(press((v) => [v.goBack(screen, chosen), v.goBack(screen, chosen)])).toEqual(["B", null]);
+    expect(all(result.current)).toEqual([["A"], ["D", "C"]]);
+    expect(press((v) => [v.goBack(on("B"), on("A"))])).toEqual([null]);
+  });
+
+  it("goes on from where a step was going, which is what is listed then", () => {
+    const { result, press } = been("A", "B", "C", "D");
+    const screen = on("E");
+    press((v) => [v.goBack(screen)]);
+    expect(behind(result.current).map(({ title }) => title)).toEqual(["C", "B", "A"]);
+    expect(press((v) => [v.goBack(screen, behind(v)[1])])).toEqual(["B"]);
+    expect(all(result.current)).toEqual([["A"], ["E", "D", "C"]]);
+  });
+
+  it("starts from the stone still on screen when the new one has not come", () => {
+    const { result, leave, press } = been("A", "B");
+    const screen = on("C");
+    leave(screen);
+    expect(behind(result.current).map(({ title }) => title)).toEqual(["C", "B", "A"]);
+    expect(press((v) => [v.goBack(screen, behind(v)[2])])).toEqual(["A"]);
+    expect(all(result.current)).toEqual([[], ["C", "B"]]);
+  });
+
+  it("passes over a chosen one that is gone to the next one farther", () => {
+    const { result, press } = been("A", "B", "gone", "C", "D");
+    const screen = on("E");
+    expect(press((v) => [v.goBack(screen, behind(v)[2]), v.passOver(on("gone"))])).toEqual([
+      "gone",
+      "B",
+    ]);
+    expect(all(result.current)).toEqual([["A"], ["E", "D", "C"]]);
+  });
+
+  it("stays, with those between behind, when nothing lies farther than the gone one", () => {
+    const { result, press } = been("gone", "C", "D");
+    const screen = on("E");
+    expect(press((v) => [v.goBack(screen, behind(v)[2]), v.passOver(on("gone"))])).toEqual([
+      "gone",
+      null,
+    ]);
+    expect(all(result.current)).toEqual([["C", "D"], []]);
+  });
+
+  it("passes over a gone one ahead in the same way", () => {
+    const { result, press } = been("A", "B", "gone", "C");
+    press((v) => [v.goBack(on("D"), behind(v)[3])]);
+    const here = on("A");
+    expect(press((v) => [v.goForward(here, v.all().forward[2]), v.passOver(on("gone"))])).toEqual([
+      "gone",
+      "C",
+    ]);
+    expect(all(result.current)).toEqual([["A", "B"], ["D"]]);
+  });
 });

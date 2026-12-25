@@ -486,9 +486,9 @@ export interface PinButtonProps {
   onToggle(): void;
 }
 
-/** On the current stone: put its flag up, or take it down. */
+/** On the current stone: pin it, or unpin it. */
 export function PinButton({ title, pinned, onToggle }: PinButtonProps) {
-  const label = pinned ? `Pinned. Take the flag of ${title} down` : `Pin ${title}`;
+  const label = pinned ? `Pinned. Unpin ${title}` : `Pin ${title}`;
   return (
     <button
       type="button"
@@ -509,7 +509,7 @@ export function PinButton({ title, pinned, onToggle }: PinButtonProps) {
 }
 
 export interface ReplaceFlagProps {
-  /** What is being pinned. */
+  /** What is to have a flag. */
   title: string;
   flags: readonly (Flag | null)[];
   onReplace(slot: number): void;

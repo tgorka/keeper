@@ -64,6 +64,7 @@ import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
+import { CommandRow, type CommandRowProps } from "./places/command-row";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
@@ -509,6 +510,8 @@ export interface WaterInspectorProps extends PressedRowProps {
   }): void;
   onRefuse?(sentence: string): void;
   agentResolver?: NodeRefResolver;
+  /** The command of the inspected node, while it is saved (MW/AD-3). */
+  command?: CommandRowProps;
 }
 
 export function WaterInspector(props: WaterInspectorProps) {
@@ -878,6 +881,8 @@ export function WaterInspector(props: WaterInspectorProps) {
             )}
           </div>
         )}
+
+        {props.command !== undefined && <CommandRow {...props.command} />}
 
         {model !== null &&
           shown !== null &&

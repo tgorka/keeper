@@ -11,6 +11,7 @@ import {
   type PlaceVm,
 } from "@/components/graph-journey/places/contract";
 import { NO_QUESTION } from "@/components/graph-journey/search-question";
+import { applied } from "@/lib/places/kept";
 
 const HQ = "https://hq.example";
 const done = () => null;
@@ -339,37 +340,6 @@ export function docFixture(now = Date.now()): PlacesDoc {
   };
 }
 
-/** Apply `change` as `journey_places_change` does. */
-export function changed(doc: PlacesDoc, change: PlacesChange): PlacesDoc {
-  const pins = [...doc.pins];
-  switch (change.kind) {
-    case "pin":
-      pins[change.slot] = change.pin;
-      return { ...doc, pins };
-    case "unpin":
-      pins[change.slot] = null;
-      return { ...doc, pins };
-    case "keepSearch": {
-      const others = doc.searches.filter(({ id }) => id !== change.search.id);
-      return { ...doc, searches: [...others, change.search] };
-    }
-    case "forgetSearch":
-      return {
-        ...doc,
-        pins: pins.map((pin) => (pin?.kind === "search" && pin.id === change.id ? null : pin)),
-        searches: doc.searches.filter(({ id }) => id !== change.id),
-      };
-    case "see":
-      return {
-        ...doc,
-        seen: {
-          ...doc.seen,
-          ...Object.fromEntries(change.notices.map((id) => [id, change.atMs])),
-        },
-      };
-  }
-}
-
 /** A port over memory: `places` as given, the doc changed as keeper would change it. */
 export function placesPort(
   places: readonly PlaceVm[] = placesFixture(),
@@ -396,7 +366,7 @@ export function placesPort(
     feeds: { get: () => feeds, subscribe },
     async change(change) {
       changes.push(change);
-      if (kept !== null) kept = changed(kept, change);
+      if (kept !== null) kept = applied(kept, change);
       say();
     },
   };
