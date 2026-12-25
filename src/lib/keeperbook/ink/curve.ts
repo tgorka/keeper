@@ -12,6 +12,7 @@ const CORNER = Math.cos((75 * Math.PI) / 180);
 const STEP_TURN = 0.18;
 const MOST_STEPS = 12;
 
+/** An even line (`null`) has the nominal width, which is what the factor gives for 0.5. */
 export function radiusOf(width: number, pressure: number | null): number {
   return (width / 2) * (pressure === null ? 1 : pressureFactor(pressure));
 }
