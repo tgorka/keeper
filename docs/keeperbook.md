@@ -126,7 +126,18 @@ It is a guess in two cases, and then the text is asked, word by word:
   file's text alone: its map is empty. This device's draft carries the numbers over if it kept one.
 - **An older core or server** that keeps no such map or no versions.
 
-A guess goes for keeping: a word may then stand twice, where somebody else wrote inside it meanwhile, but none is dropped.
+A guess goes for keeping: a word may then stand twice, where somebody else wrote inside it meanwhile.
+
+There is one thing it may drop, and it is accepted: **the same letters in the same place come out once.** Two people type the
+same there, one of them offline or with keeper killed, and the page is closed and opened anew before that one is back. The text
+cannot tell "both wrote it" from "it had arrived". The page then says what both wrote. The limits of this:
+
+- only another opening of the live file, never the same one, where the numbers of `holds` tell;
+- only the same letters, in the same place. Other letters there, and the same letters one place further, stay both;
+- never a stroke or a picture: each has an id of its own, however alike two of them are.
+
+Whatever else is dropped is a fault. `src/lib/keeperbook/real/equal.trial.ts` tries each of these limits on a real server.
+
 A stroke that somebody erased while a killed or disconnected window still had it to bring may be drawn again. And where the
 live text names a stroke that it does not have, nothing it names is believed, and everything is said once more.
 

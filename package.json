@@ -50,6 +50,7 @@
     "check:a2ui-catalog": "bun run scripts/gen-a2ui-catalog.ts --check",
     "check:a2ui-chunks": "bun run scripts/check-a2ui-chunks.ts",
     "check:art-provenance": "bun run scripts/check-art-provenance.ts",
+    "trial:keeperbook": "vitest run --config vitest.keeperbook-real.config.ts",
     "trial:keeperbook-kill": "bun run scripts/trial-keeperbook-kill.ts",
     "check:journey-chunks": "bun run scripts/check-journey-chunks.ts",
     "check:a2ui-trim": "vitest run --config vitest.a2ui-trim.config.ts",
