@@ -218,7 +218,13 @@ impl WindowHost {
     /// Publish the latest resolved `settings/keeper.toml` layer to any
     /// attached window subscribed to `drive_settings`.
     pub(crate) fn set_drive_settings(&self, layers: Option<keeper_core::config::DriveLayers>) {
-        self.drive_settings.send_replace(layers);
+        // The first look at the drive mostly finds what the window was told already: told again,
+        // it would read all of its settings anew for nothing.
+        self.drive_settings.send_if_modified(|told| {
+            let moved = *told != layers;
+            *told = layers;
+            moved
+        });
     }
 
     /// Subscribe to `keeperd`'s resolved `settings/keeper.toml` layer.

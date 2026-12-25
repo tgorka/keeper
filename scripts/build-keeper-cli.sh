@@ -83,10 +83,11 @@ WEB_HOST="$DEST_DIR/keeper-web-host-$TARGET"
 # Smoke run: the generated command line starts, and on a fresh state of its
 # own (nothing listens there) it lists the catalogue it links, in-process.
 echo "==> Smoke run"
-"$DEST" --help | grep -q 'describe' || { echo "error: keeper-cli --help does not name describe" >&2; exit 1; }
+# `grep` reads to the end here: with -q it leaves early, and the program's broken pipe fails the line.
+"$DEST" --help | grep 'describe' >/dev/null || { echo "error: keeper-cli --help does not name describe" >&2; exit 1; }
 SMOKE_STATE="$(mktemp -d)"
 trap 'rm -rf "$SMOKE_STATE"' EXIT
-"$DEST" describe --json --state "$SMOKE_STATE/state" | grep -q '"graph.apply"' \
+"$DEST" describe --json --state "$SMOKE_STATE/state" | grep '"graph.apply"' >/dev/null \
   || { echo "error: keeper-cli describe does not list graph.apply" >&2; exit 1; }
 
 # keeper-web-host answers keeper's extension only: any other caller is exit 2,
