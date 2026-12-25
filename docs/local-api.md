@@ -94,8 +94,8 @@ The webview's client is `CoreClient` (`src/lib/core/`), typed from `catalogue/mo
 | --- | --- |
 | A line, its `\n` included | 4 MiB |
 | Calls and streams in flight per connection | 64; 256 on the pair of keeper's own window, one connection for all its views |
-| Connections per listener | 16 |
-| Calls in flight per listener | 128 |
+| Connections per listener | 128, of which agents' MCP servers (`keeper-cli mcp`) may hold 112; the rest stays free for a health check, a runner or a person's command |
+| Calls in flight per listener | 256 |
 | Events waiting to be written, per stream | 256, or 4 MiB |
 | A frame not wholly written after | 10 s: the connection is closed |
 | Deadline of a query / a command (also the default) | 30 s / 120 s |
