@@ -47,6 +47,7 @@ import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } 
 
 /** What stands on the map's own stones comes with the stone, not with the map. */
 export { historyRows } from "./history-rows";
+export { searchesFace, settingsFace } from "./own-faces";
 export { pinsFace } from "./pins-stone";
 
 interface FromPlace {

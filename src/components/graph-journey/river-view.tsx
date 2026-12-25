@@ -2248,37 +2248,29 @@ export default function RiverView({
   const fileOpened = useRef<((node: GraphRiverNodeVm) => void) | null>(null);
   const own = useCallback(
     (feeds: readonly PlaceVm[], doc: PlacesDoc, pinned: PlaceFace | null): readonly PlaceVm[] => {
+      // The pins stand on their stone once it came; what stands on the other two came with it.
+      const stone = pinned === null ? null : FEATURE_STONE.get();
+      const asked = {
+        searches: doc.searches,
+        answers,
+        commands: doc.commands,
+        recent,
+        keep: async (question: SearchQuestion) => {
+          await port?.change({ kind: "keepSearch", search: newSearch(question) });
+          return null;
+        },
+        forget: forgetSearch,
+        open: (question: SearchQuestion) => askNow.current(question),
+      };
       const searches =
         port === undefined
           ? []
-          : [
-              searchesPlace({
-                searches: doc.searches,
-                answers,
-                commands: doc.commands,
-                recent,
-                keep: async (question) => {
-                  await port.change({ kind: "keepSearch", search: newSearch(question) });
-                  return null;
-                },
-                forget: forgetSearch,
-                open: (question) => askNow.current(question),
-              }),
-              ...history,
-            ];
+          : [searchesPlace(asked, stone?.searchesFace(asked) ?? null), ...history];
       const pins = port === undefined ? null : pinsPlace(doc, pinned);
       // A window of one node has no feature's flag (JP/AD-3): the light and Motion are in Options.
       const feed = feeds.find(({ id }) => id === "settings");
-      const settings =
-        feed &&
-        withMapSettings(feed, {
-          light,
-          lights: LIGHTS,
-          setLight,
-          motion,
-          toggleMotion,
-          pins,
-        });
+      const map = { light, lights: LIGHTS, setLight, motion, toggleMotion, pins };
+      const settings = feed && withMapSettings(feed, map, stone?.settingsFace(feed, map) ?? null);
       return [
         ...feeds.filter(({ id }) => id !== "settings"),
         ...(settings === undefined ? [] : [settings]),

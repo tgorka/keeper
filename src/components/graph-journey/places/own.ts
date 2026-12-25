@@ -5,41 +5,11 @@
  */
 import { LIGHT_LABEL, type Light } from "../ambience.ts";
 import type { RecentSearch } from "../recent-searches";
-import { namedFilters } from "../search-bar";
 import type { SearchQuestion } from "../search-question";
-import type {
-  PlaceAct,
-  PlaceFace,
-  PlaceLink,
-  PlaceReading,
-  PlaceRow,
-  PlacesDoc,
-  PlaceVm,
-  SavedSearch,
-} from "./contract";
-import {
-  type KeptAnswers,
-  keptOf,
-  keptReading,
-  nameOf,
-  oneDriveOf,
-  searchId,
-  UNREAD,
-} from "./kept-search";
-import { pinKey } from "./pins";
+import type { PlaceFace, PlaceReading, PlacesDoc, PlaceVm, SavedSearch } from "./contract";
+import { type KeptAnswers, keptReading, UNREAD } from "./kept-search";
 
-/**
- * An act over whatever a press is given to do: it may take its time, may throw, and a sentence it
- * answers is why it was not done. So `PlacesPort.change` can stand here as it is.
- */
-const does = (press: () => unknown): PlaceAct["run"] => {
-  return async () => {
-    const answer = await press();
-    return typeof answer === "string" ? answer : null;
-  };
-};
-
-const plural = (n: number, one: string, more: string) =>
+export const plural = (n: number, one: string, more: string) =>
   `${n.toLocaleString("en")} ${n === 1 ? one : more}`;
 
 // ── Searches ─────────────────────────────────────────────────────────────────────────────────
@@ -58,58 +28,11 @@ export interface SearchesPlaceInput {
   open(question: SearchQuestion): void;
 }
 
-/** How `question` is narrowed: its one drive as the row's mark, the rest in words. */
-export function narrowing(question: SearchQuestion): { drive: PlaceRow["drive"]; words: string[] } {
-  const drive = oneDriveOf(question);
-  return {
-    drive,
-    words: namedFilters(drive === null ? question : { ...question, drives: null }, []).map(
-      ({ label }) => label,
-    ),
-  };
-}
-
-const said = (...parts: string[]) => parts.join(" · ");
-
-export function searchesPlace(input: SearchesPlaceInput): PlaceVm {
-  const { searches, answers, commands, recent, keep, forget, open } = input;
-  const kept = searches.map(({ id, name, question }): PlaceRow => {
-    const { tone, text } = keptReading(answers[id] ?? UNREAD);
-    const { drive, words } = narrowing(question);
-    const asks = nameOf(question);
-    const command = commands?.[pinKey({ kind: "search", id })];
-    return {
-      id: `kept:${id}`,
-      title: name,
-      // Called something else, it says what it asks.
-      detail: said(
-        text,
-        ...(command ? [`/${command}`] : []),
-        ...(asks === name ? [] : [asks]),
-        ...words,
-      ),
-      drive,
-      icon: "bookmark",
-      tone,
-      fresh: tone === "fresh",
-      target: { to: "search", id },
-      acts: [{ id: "forget", label: "Forget", run: does(() => forget(id)) }],
-    };
-  });
-  const asked = recent
-    .filter(({ question }) => keptOf(searches, question) === null)
-    .map(({ question, found }): PlaceRow => {
-      const { drive, words } = narrowing(question);
-      return {
-        id: `recent:${searchId(question)}`,
-        title: nameOf(question),
-        detail: said("Recent", plural(found, "result", "results"), ...words),
-        icon: "clock",
-        drive,
-        target: { to: "elsewhere", run: () => open(question) },
-        acts: [{ id: "keep", label: "Keep", run: does(() => keep(question)) }],
-      };
-    });
+/** `face` comes with the stone ({@link searchesFace} of `own-faces.ts`), as that of the pins does. */
+export function searchesPlace(
+  { searches, answers }: Pick<SearchesPlaceInput, "searches" | "answers">,
+  face: PlaceFace | null,
+): PlaceVm {
   return {
     id: SEARCHES_PLACE,
     title: "Searches",
@@ -117,16 +40,7 @@ export function searchesPlace(input: SearchesPlaceInput): PlaceVm {
     cloth: "jade",
     folders: [],
     reading: searchesReading(searches, answers),
-    face: {
-      lead:
-        kept.length === 0 && asked.length > 0
-          ? "Keep one, and it says when something new answers it."
-          : null,
-      acts: [],
-      rows: [...kept, ...asked],
-      empty: "Nothing was asked yet. What the search bar finds is listed here, and can be kept.",
-      links: [],
-    },
+    face: face ?? { ...ALONE.face, lead: null },
     ties: [],
   };
 }
@@ -209,7 +123,7 @@ export interface MapSettings {
 }
 
 /** Settings where keeper's own cannot be shown: the map's choices are all there is. */
-const ALONE: PlaceVm = {
+export const ALONE: PlaceVm = {
   id: SETTINGS_PLACE,
   title: "Settings",
   icon: "gear",
@@ -225,25 +139,16 @@ const ALONE: PlaceVm = {
  * that have a flag, before keeper's sections. What needs the person stays first. The flag says the light and
  * changes it, unless the feed has a warning to say.
  */
-export function withMapSettings(settings: PlaceVm | null, own: MapSettings): PlaceVm {
-  const { light, lights, setLight, motion, toggleMotion, pins } = own;
+export function withMapSettings(
+  settings: PlaceVm | null,
+  own: MapSettings,
+  /** It comes with the stone ({@link settingsFace} of `own-faces.ts`). */
+  face: PlaceFace | null,
+): PlaceVm {
+  const { light, lights, setLight } = own;
   const base = settings ?? ALONE;
-  const { face, reading } = base;
+  const { reading } = base;
   const next = lights[(lights.indexOf(light) + 1) % lights.length];
-  const warns = face.rows.filter(({ tone }) => tone === "warn");
-  const shows: PlaceLink[] =
-    pins === null
-      ? []
-      : [
-          {
-            id: PINS_PLACE,
-            verb: "Shows",
-            title: pins.title,
-            detail: pins.reading.text,
-            icon: pins.icon,
-            target: { to: "place", id: PINS_PLACE },
-          },
-        ];
   return {
     ...base,
     reading:
@@ -262,42 +167,6 @@ export function withMapSettings(settings: PlaceVm | null, own: MapSettings): Pla
               },
             },
           },
-    face: {
-      ...face,
-      choices: [
-        {
-          id: "light",
-          label: "Light",
-          value: light,
-          options: lights.map((id) => ({ id, label: LIGHT_LABEL[id] })),
-          choose: (id) => {
-            const chosen = lights.find((one) => one === id);
-            if (chosen !== undefined) setLight(chosen);
-          },
-        },
-        {
-          id: "motion",
-          label: "Motion",
-          value: motion ? "on" : "off",
-          options: [
-            { id: "on", label: "On" },
-            { id: "off", label: "Off" },
-          ],
-          choose: (id) => {
-            if ((id === "on") !== motion) toggleMotion();
-          },
-        },
-        ...(face.choices ?? []),
-      ],
-      rows: [
-        ...warns,
-        // The others are on the pins' own stone. A press selects here, as on every row of Settings.
-        ...(pins?.face.rows ?? []).flatMap(({ opens: _, ...row }) =>
-          row.acts?.some(({ id }) => id === LOWER) ? [row] : [],
-        ),
-        ...face.rows.filter((row) => !warns.includes(row)),
-      ],
-      links: [...shows, ...face.links],
-    },
+    face: face ?? base.face,
   };
 }

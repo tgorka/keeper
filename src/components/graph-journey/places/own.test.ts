@@ -7,7 +7,15 @@ import { driveKey } from "../atlas";
 import { NO_QUESTION, type SearchQuestion } from "../search-question";
 import type { Pin, PlaceReading, PlaceRow, PlaceVm } from "./contract";
 import { type KeptAnswer, newSearch } from "./kept-search";
-import { askingFirst, type MapSettings, pinsPlace, searchesPlace, withMapSettings } from "./own";
+import {
+  askingFirst,
+  type MapSettings,
+  pinsPlace,
+  type SearchesPlaceInput,
+  searchesPlace,
+  withMapSettings,
+} from "./own";
+import { searchesFace, settingsFace } from "./own-faces";
 import type { PinSources } from "./pins";
 import { type PinActs, pinsFace } from "./pins-stone";
 
@@ -62,17 +70,18 @@ describe("Searches", () => {
     "Fees",
   );
   const act = { keep: vi.fn(), forget: vi.fn(() => "No."), open: vi.fn() };
-  const place = (more: Partial<Parameters<typeof searchesPlace>[0]> = {}) =>
-    searchesPlace({
-      searches: [harbor, fees],
-      answers: { [harbor.id]: ready(24, 2), [fees.id]: ready(1, 0) },
-      recent: [
-        { question: words("crane"), found: 3 },
-        { question: words("harbor"), found: 24 },
-      ],
-      ...act,
-      ...more,
-    });
+  const asked = (more: Partial<SearchesPlaceInput>): SearchesPlaceInput => ({
+    searches: [harbor, fees],
+    answers: { [harbor.id]: ready(24, 2), [fees.id]: ready(1, 0) },
+    recent: [
+      { question: words("crane"), found: 3 },
+      { question: words("harbor"), found: 24 },
+    ],
+    ...act,
+    ...more,
+  });
+  const place = (more: Partial<SearchesPlaceInput> = {}) =>
+    searchesPlace(asked(more), searchesFace(asked(more)));
   beforeEach(() => vi.clearAllMocks());
 
   it("lists the kept first, each with its reading and what it asks, then the recent ones", async () => {
@@ -112,6 +121,13 @@ describe("Searches", () => {
     expect(nothing.reading.text).toBe("None kept");
     expect(nothing.face.rows).toEqual([]);
     expect(nothing.face.empty).not.toBe("");
+  });
+
+  it("has its reading before what stands on its stone has come", () => {
+    expect(searchesPlace(asked({}), null)).toMatchObject({
+      reading: { text: "New in 1 search" },
+      face: { lead: null, rows: [] },
+    });
   });
 
   it("forgets one that is pinned on the second press alone", () => {
@@ -237,6 +253,8 @@ describe("Settings with the map's own", () => {
     ),
     ...more,
   });
+  const stands = (settings: PlaceVm | null, map: MapSettings) =>
+    withMapSettings(settings, map, settingsFace(settings, map));
   const choice = (vm: PlaceVm, id: string) => {
     const found = vm.face.choices?.find((one) => one.id === id);
     if (found === undefined) throw new Error(`no choice ${id}`);
@@ -246,7 +264,7 @@ describe("Settings with the map's own", () => {
 
   it("puts light, motion and the flags that are up before keeper's sections", () => {
     const map = own();
-    const vm = withMapSettings(settings, map);
+    const vm = stands(settings, map);
     expect(vm.face.choices?.map(({ label }) => label)).toEqual(["Light", "Motion"]);
     expect(choice(vm, "light").options.map(({ label }) => label)).toEqual([
       "Soft shade",
@@ -276,18 +294,24 @@ describe("Settings with the map's own", () => {
 
   it("says the light on the flag, and a press there changes it to the next", () => {
     const map = own({ light: "dusk" });
-    const { reading } = withMapSettings(settings, map);
+    const { reading } = stands(settings, map);
     expect(reading).toMatchObject({ tone: "quiet", text: "Dusk", icon: "moon" });
     expect(reading.act?.label).toBe("Change the light to Soft shade");
     expect(reading.act?.run()).toBeNull();
     expect(map.setLight).toHaveBeenCalledWith("soft-shade");
-    expect(withMapSettings(settings, own()).reading.icon).toBe("sun");
+    expect(stands(settings, own()).reading.icon).toBe("sun");
+  });
+
+  it("says the light before what stands on its stone has come", () => {
+    const vm = withMapSettings(settings, own(), null);
+    expect(vm.reading.text).toBe("Soft shade");
+    expect(vm.face).toEqual(settings.face);
   });
 
   it("keeps a warning of keeper's on the flag, and what it is about first", () => {
     const warning = { tone: "warn", text: "1 setting not applied", icon: "warning" } as const;
     const fault: PlaceRow = { id: "fault", title: "makidrive", tone: "warn", detail: "No." };
-    const vm = withMapSettings(
+    const vm = stands(
       { ...settings, reading: warning, face: { ...settings.face, rows: [fault] } },
       own(),
     );
@@ -296,7 +320,7 @@ describe("Settings with the map's own", () => {
   });
 
   it("stands alone where keeper publishes none, with no flags where none can be put up", () => {
-    const vm = withMapSettings(null, own({ pins: null }));
+    const vm = stands(null, own({ pins: null }));
     expect(vm).toMatchObject({
       id: "settings",
       title: "Settings",
