@@ -72,6 +72,10 @@ export async function prove(trial: Trial, people = trial.people): Promise<void> 
     if (dir) {
       const all = trial.people.flatMap(({ core }) => core.trace).sort((a, b) => a.ms - b.ms);
       writeFileSync(`${dir}/${trial.entryId}.json`, JSON.stringify(all));
+      // At once: a run that is cut off tells its reasons nowhere else.
+      const lost = people.map((page) => trial.ledger.losses(page.text));
+      const why = `${String(error)}\n${lost.map((one) => one.join("\n")).join("\n--\n")}\n`;
+      writeFileSync(`${dir}/${trial.entryId}.txt`, why);
     }
     throw error;
   }
