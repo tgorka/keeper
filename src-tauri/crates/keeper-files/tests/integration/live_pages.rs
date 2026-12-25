@@ -533,6 +533,26 @@ async fn an_open_page_outlives_a_binding() {
 struct Both {
     files: Arc<FilesReplica>,
     live: Arc<dyn Replica>,
+    faults: Arc<Faults>,
+}
+
+/// What goes wrong on this device when a test says so.
+#[derive(Default)]
+struct Faults {
+    /// Nothing can be written into the outbox.
+    no_writes: AtomicBool,
+    /// What waits in the outbox cannot be read.
+    no_outbox: AtomicBool,
+}
+
+impl Faults {
+    fn check(fault: &AtomicBool) -> Result<(), ReplicaError> {
+        if fault.load(Ordering::SeqCst) {
+            Err(ReplicaError::Client("a full disk".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Both {
@@ -543,6 +563,7 @@ impl Both {
 
 impl Replica for Both {
     fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        Faults::check(&self.faults.no_writes)?;
         self.live.mutate(ops)
     }
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
@@ -615,6 +636,7 @@ impl Replica for Both {
         row_id: &str,
         field: Option<&str>,
     ) -> Result<RowWrites, ReplicaError> {
+        Faults::check(&self.faults.no_outbox)?;
         self.live.row_writes(table, row_id, field)
     }
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
@@ -641,6 +663,7 @@ impl Replica for Both {
         ops: Vec<RowOp>,
         earlier: Vec<String>,
     ) -> Result<String, ReplicaError> {
+        Faults::check(&self.faults.no_writes)?;
         self.live.mutate_superseding(ops, earlier)
     }
     fn remote_query(
@@ -694,7 +717,8 @@ struct Drive {
     knobs: Knobs,
     folder: TempDir,
     page: String,
-    _state: TempDir,
+    state: TempDir,
+    faults: Arc<Faults>,
 }
 
 impl Drive {
@@ -719,12 +743,14 @@ impl Drive {
         let folder = TempDir::new().expect("folder");
         let source = live.open_sqlite_client(&state, "ana", "tab-1", &token);
         let knobs = Knobs::phone();
+        let faults: Arc<Faults> = Arc::default();
         let files = Files::new(
             SERVER,
             Source {
                 replica: Arc::new(Both {
                     files: Arc::clone(&replica),
                     live: source.replica,
+                    faults: Arc::clone(&faults),
                 }),
                 ..source
             },
@@ -750,7 +776,8 @@ impl Drive {
             knobs,
             folder,
             page,
-            _state: state,
+            state,
+            faults,
         };
         drive.round();
         assert_eq!(drive.on_disk(), TEXT);
@@ -941,6 +968,146 @@ fn a_waiting_put_is_in_the_page_that_opens() {
     assert!(drive.files.pending().expect("queue").is_empty());
     drive.round();
     assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------
+// When this device cannot do what it says (review 6)
+// ---------------------------------------------------------------------------
+
+fn joined(drive: &Drive) -> SharedSession {
+    let (_, page) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+    page.expect("live")
+}
+
+fn delivered(drive: &Drive, page: &SharedSession) {
+    until("the server has it", || {
+        tick(page);
+        drive.live.live_text(&drive.page).as_deref() == Some(text(page).as_str())
+    });
+}
+
+/// F4: a checkpoint says a page is in the file only of what the file holds.
+#[test]
+fn a_checkpoint_does_not_call_saved_what_never_left_this_device() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    drive.faults.no_writes.store(true, Ordering::SeqCst);
+    append(&page, "<p id=d>only here</p>");
+    let saved = page.lock().expect("session").checkpoint();
+    assert!(!drive.live.file_text(&drive.page).contains("only here"));
+    let saved = saved.expect("the server saved what it has");
+    assert!(saved.dirty && !saved.checkpointed, "{}", saved.text);
+
+    drive.faults.no_writes.store(false, Ordering::SeqCst);
+    delivered(&drive, &page);
+    let now = text(&page);
+    drive.saved(&now);
+    let saved = page.lock().expect("session").checkpoint().expect("saves");
+    assert!(!saved.dirty && saved.checkpointed);
+    assert_eq!(saved.text, now);
+    let file = drive.world.server.entry(&drive.page).expect("the file");
+    assert_eq!(saved.base_revision, file.revision);
+}
+
+/// F4: somebody else writes without a pause. Their edits do not keep this person's from being
+/// called saved, and it is called so only when the file has them.
+#[test]
+fn a_checkpoint_is_true_while_somebody_else_writes_on() {
+    let server = LiveTestServer::start("alpha");
+    let mine = server.add_actor("person-a", "dev-a", "person", "owner", "Anna");
+    let theirs = server.add_actor("person-b", "dev-b", "person", "editor", "Piotr");
+    server.add_file(PAGE, "start\n");
+    let (dir_a, dir_b) = (TempDir::new().expect("dir"), TempDir::new().expect("dir"));
+    let a = server.open_sqlite_client(&dir_a, "person-a", "dev-a", &mine);
+    let b = server.open_sqlite_client(&dir_b, "person-b", "dev-b", &theirs);
+    let (_, a) = LiveSession::join(a, PAGE, None, Duration::ZERO, &[]);
+    let (_, b) = LiveSession::join(b, PAGE, None, Duration::ZERO, &[]);
+    let (mut a, mut b) = (a.expect("a"), b.expect("b"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writing = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                b.sync_from_replica(now_ms());
+                b.edit(&[splice_at(0, "b")], true);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            b
+        })
+    };
+    let mut saved = 0;
+    for turn in 0..5 {
+        let line = format!("a{turn}\n");
+        assert!(a.edit(&[splice_at(0, &line)], true).accepted);
+        let answer = a.checkpoint().expect("the server saves");
+        if answer.checkpointed {
+            saved += 1;
+            assert!(server.file_text(PAGE).contains(&line), "said too early");
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let b = writing.join().expect("wrote");
+    assert!(saved >= 4, "only {saved} of 5 were called saved");
+    a.source().replica.close();
+    b.source().replica.close();
+}
+
+/// F4, the way through a file the server closed meanwhile.
+#[test]
+fn a_checkpoint_of_a_reopened_page_does_not_call_saved_what_never_left_this_device() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    drive.faults.no_writes.store(true, Ordering::SeqCst);
+    append(&page, "<p id=d>only here</p>");
+    let closed = drive
+        .live
+        .state
+        .lock()
+        .expect("server")
+        .close_live("ana", &drive.page, None);
+    closed.expect("closed");
+    let saved = page.lock().expect("session").checkpoint();
+    assert!(!drive.live.file_text(&drive.page).contains("only here"));
+    assert!(
+        saved.as_ref().map_or(true, |saved| saved.dirty),
+        "{saved:?}"
+    );
+    assert!(text(&page).contains("only here"));
+}
+
+/// F4: the drive's row on this device decides, and not what the server was asked to do.
+#[test]
+fn a_checkpoint_is_clean_only_once_the_files_row_says_so() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    append(&page, "<p id=d>sent</p>");
+    delivered(&drive, &page);
+    let saved = page.lock().expect("session").checkpoint().expect("saves");
+    assert!(saved.dirty, "the file's row still has the text before");
+    drive.saved(&text(&page));
+    let saved = page.lock().expect("session").checkpoint().expect("saves");
+    assert!(!saved.dirty);
+}
+
+/// The same of the last window that leaves.
+#[test]
+fn a_page_that_is_left_does_not_call_saved_what_never_left_this_device() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    drive.faults.no_writes.store(true, Ordering::SeqCst);
+    append(&page, "<p id=d>only here</p>");
+    let left = page.lock().expect("session").leave(true, &[]);
+    assert!(left.dirty, "{left:?}");
+    assert!(left.text.contains("only here"));
+    assert!(!left.saved_text.contains("only here"), "{left:?}");
+}
+
+fn splice_at(at: u32, insert: &str) -> LiveTextSplice {
+    LiveTextSplice {
+        from: at,
+        to: at,
+        insert: insert.to_owned(),
+    }
 }
 
 // ---------------------------------------------------------------------------
