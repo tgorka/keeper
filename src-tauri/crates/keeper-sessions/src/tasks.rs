@@ -28,9 +28,9 @@
 
 use keeper_agents::id::UserId;
 
-use crate::sessions::files::{check_rel, FileVerbError};
-use crate::sessions::plan::{Plan, PlanStep};
-use crate::sessions::shape::TaskStatus;
+use crate::files::{check_rel, FileVerbError};
+use crate::plan::{Plan, PlanStep};
+use crate::shape::TaskStatus;
 use keeper_agents::card::{ALLOWED_BY, SCHEDULED_BY};
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 use keeper_notes::order::{drop_order, renumbered_order, set_order_in};

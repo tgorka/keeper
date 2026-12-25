@@ -17,7 +17,7 @@ use std::time::Duration;
 #[cfg(desktop)]
 use keeper_agent::sessions::scan::scan_zone;
 #[cfg(desktop)]
-use keeper_core::sessions::vm::SessionRowVm;
+use keeper_sessions::vm::SessionRowVm;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 

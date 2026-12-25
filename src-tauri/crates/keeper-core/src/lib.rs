@@ -1,10 +1,11 @@
 //! `keeper-core` — the tauri-free, Matrix-free hexagon (AD-6).
 //!
 //! Owns keeper's IPC view models, platform ports, local archive, registry,
-//! agents, and sessions domains. It reaches the OS only through the
+//! and local agent glue. It reaches the OS only through the
 //! [`platform::Platform`] port and carries neither `tauri` nor `matrix-sdk`
 //! anywhere in its tree. The Matrix layer lives in `keeper-matrix`; the
 //! recording/transcription/voice domains live in `keeper-recordings`; the
+//! sessions domain and local session index live in `keeper-sessions`; the
 //! `keeper` shell holds only IPC/plugin/protocol glue.
 
 pub mod agents;
@@ -32,7 +33,6 @@ pub mod platform;
 pub mod providers;
 pub mod registry;
 pub mod release_check;
-pub mod sessions;
 pub mod sign_in_link;
 pub use keeper_notes::size;
 pub mod update;

@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::sessions::model::{ARTIFACTS_DIR, ATTACHMENTS_DIR, WORKSPACE_DIR};
-use crate::sessions::pool::{read_one, PoolFile};
-use crate::sessions::shape::KindTag;
+use crate::model::{ARTIFACTS_DIR, ATTACHMENTS_DIR, WORKSPACE_DIR};
+use crate::pool::{read_one, PoolFile};
+use crate::shape::KindTag;
 use keeper_agents::card;
 use keeper_agents::label::Label;
 use keeper_agents::log::reader::{read_session, SessionLog};
@@ -1224,7 +1224,7 @@ mod tests {
         fs::write(
             dir.join(session::FILE_NAME),
             include_str!(
-                "../../../keeper-agents/tests/fixtures/agents/sessions/active/2026-09-30-release-notes/agent.toml"
+                "../../keeper-agents/tests/fixtures/agents/sessions/active/2026-09-30-release-notes/agent.toml"
             ),
         )
         .expect("agent.toml");

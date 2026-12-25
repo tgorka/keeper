@@ -364,7 +364,7 @@ fn unreadable_sentence(stored: &str) -> String {
 /// frontmatter list flattens with newlines in it and a sentence carrying a
 /// newline arrives in the sidebar as two half-sentences.
 ///
-/// Public because `keeper_core::sessions::spaces` quotes `keeper.folded` and
+/// Public because `keeper_sessions::spaces` quotes `keeper.folded` and
 /// `keeper.rows` back into the same kind of sentence (Story 51.3), and the two
 /// hazards above are properties of frontmatter rather than of `sort:`. A second
 /// copy beside the second caller was the alternative, and it is how one of the

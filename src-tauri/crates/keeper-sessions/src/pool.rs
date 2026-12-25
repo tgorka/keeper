@@ -10,7 +10,7 @@
 //! folder-shaped session's log comes from `## Log` inside its README, a flat
 //! one's from its `log`-tagged files, and every caller downstream sees the same
 //! three fields either way. That is what makes the flat shape an addition
-//! rather than a rewrite — [`crate::sessions::vm::SessionLogEntryVm`] does not
+//! rather than a rewrite — [`crate::vm::SessionLogEntryVm`] does not
 //! change, and neither does anything that renders it.
 //!
 //! Pure, like the rest of the domain: the shell reads the directory and hands
@@ -21,7 +21,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::sessions::shape::{KindTag, Shape, TaskStatus};
+use crate::shape::{KindTag, Shape, TaskStatus};
 use keeper_notes::frontmatter::Frontmatter;
 use keeper_notes::index::IndexEntry;
 use keeper_notes::naming::{is_ulid, note_title};
@@ -201,8 +201,8 @@ pub struct Pool {
     /// `SessionDetailVm::unfiled` and be drawn as a badge list — no count, no
     /// fold, no row verbs, and no way to act on any of it. The residue is a
     /// *space* now: the `Untagged` entry in
-    /// [`crate::sessions::spaces::DEFAULT_SESSION_SPACES`], whose query is every
-    /// kind negated, selected by [`crate::sessions::spaces::select`] out of the
+    /// [`crate::spaces::DEFAULT_SESSION_SPACES`], whose query is every
+    /// kind negated, selected by [`crate::spaces::select`] out of the
     /// whole pool like any other saved query — so it folds, counts, and its rows
     /// carry the same menu every other space's rows carry.
     ///
@@ -441,7 +441,7 @@ pub fn log_candidates(names: &[String]) -> Vec<&str> {
 /// The session's log, whichever contract it follows.
 ///
 /// Returns `(date, title, body)` triples, **newest first**, which is
-/// [`crate::sessions::model::log_entries`]' own triple and the order the detail
+/// [`crate::model::log_entries`]' own triple and the order the detail
 /// already renders. One function, so the two contracts cannot drift into two
 /// different ideas of what a log entry is.
 ///
@@ -455,7 +455,7 @@ pub fn log_candidates(names: &[String]) -> Vec<&str> {
 pub fn log_view(shape: Shape, readme_body: &str, pool: &Pool) -> Vec<(String, String, String)> {
     match shape {
         Shape::Folder => {
-            let mut entries = crate::sessions::model::log_entries(readme_body);
+            let mut entries = crate::model::log_entries(readme_body);
             entries.reverse();
             entries
         }
@@ -748,7 +748,7 @@ mod tests {
     /// [`Pool::unfiled`] matches on [`KindTag::of`]; the `Untagged` space asks
     /// `-tag:about -tag:log -tag:prompt -tag:ref -tag:task`. Neither can see the
     /// other, and both are edited by hand, so a sixth kind added to
-    /// [`crate::sessions::shape::KINDS`] teaches the match arm at once and the
+    /// [`crate::shape::KINDS`] teaches the match arm at once and the
     /// query only if somebody remembers a string. This is where that is noticed.
     ///
     /// Compared as **sets**: which files belong is the claim, and the order they
@@ -756,7 +756,7 @@ mod tests {
     /// defined.
     #[test]
     fn the_untagged_space_selects_exactly_this_bucket() {
-        use crate::sessions::spaces;
+        use crate::spaces;
 
         let files = [
             file("about.md", "---\ntags: [about]\n---\n# About\n"),
@@ -934,7 +934,7 @@ mod tests {
     #[test]
     fn log_view_folder_shape_matches_log_entries_reversed() {
         let body = "# s\n\n## Log\n\n### 2026-08-10 — opened\n\nfirst\n\n### 2026-08-11 — closed\n\nsecond\n";
-        let mut expected = crate::sessions::model::log_entries(body);
+        let mut expected = crate::model::log_entries(body);
         expected.reverse();
 
         let got = log_view(Shape::Folder, body, &Pool::default());
@@ -1091,7 +1091,7 @@ mod tests {
 
         // The four board columns partition a status-carrying pool: exactly one
         // of them holds this card.
-        let hits = crate::sessions::shape::STATUSES
+        let hits = crate::shape::STATUSES
             .iter()
             .filter(|status| {
                 selects(

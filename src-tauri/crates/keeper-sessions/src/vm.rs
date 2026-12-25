@@ -185,12 +185,12 @@ pub struct SessionEntryVm {
     /// file target or to `sync_open_entry` and never joins a path itself.
     pub subpath: String,
     /// The same entry against the profile's local path, composed in Rust —
-    /// [`crate::vm::FilesEntryVm::absolute_path`]'s rule, and its restriction:
+    /// [`keeper_core::vm::FilesEntryVm::absolute_path`]'s rule, and its restriction:
     /// only ever an action's argument (reveal), never something rendered.
     pub absolute_path: String,
-    /// `None` for a directory — the [`crate::vm::FilesEntryVm::size`] rule: a
+    /// `None` for a directory — the [`keeper_core::vm::FilesEntryVm::size`] rule: a
     /// folder's byte count is a number keeper would have to invent.
-    pub size: Option<crate::vm::FileSizeVm>,
+    pub size: Option<keeper_core::vm::FileSizeVm>,
     /// Modification time, ms since epoch; 0 when the OS would not say.
     #[ts(type = "number")]
     pub mtime_ms: i64,
@@ -198,7 +198,7 @@ pub struct SessionEntryVm {
     /// the Files tab renders, from the same `Engine::pending` answer. A
     /// session that lives in a synced folder has a sync story, and hiding it
     /// here would make the Files tab and this tree disagree about one file.
-    pub sync: crate::vm::FilesEntrySyncVm,
+    pub sync: keeper_core::vm::FilesEntrySyncVm,
     /// Why keeper will not write here, when it will not (AD-113): the
     /// workspace fence's own refusal sentence, verbatim. `None` everywhere
     /// else. A lock with no reason is a lock people file bugs about.
@@ -256,7 +256,7 @@ pub struct SessionTreeVm {
 #[serde(rename_all = "camelCase")]
 pub struct SessionReferenceVm {
     /// `"note"`, `"recording"`, `"file"`, `"session"`, `"external"` or
-    /// `"missing"` — [`crate::sessions::refs::RefKind::as_str`]. A string
+    /// `"missing"` — [`crate::refs::RefKind::as_str`]. A string
     /// rather than a union because the set grows the way the index's `flags`
     /// grow, and `missing` is the product's existing word for the last one.
     pub kind: String,
@@ -272,7 +272,7 @@ pub struct SessionReferenceVm {
     /// What clicking opens, or `None` for a missing row and nothing to open.
     /// External URLs are not panel targets: they open in the system browser,
     /// so [`Self::url`] carries them instead.
-    pub panel_target: Option<crate::panels::PanelTargetVm>,
+    pub panel_target: Option<keeper_core::panels::PanelTargetVm>,
     /// The `http(s)` address of an external row, `None` for every other kind.
     pub url: Option<String>,
     /// Why a missing row is missing, naming the paths keeper looked in —
@@ -347,7 +347,7 @@ pub struct SessionDetailVm {
     /// That is the point — the reader changed, the rendering did not.
     pub log: Vec<SessionLogEntryVm>,
     /// Which on-disk contract this session follows: `"flat"` or `"folder"`
-    /// ([`crate::sessions::shape::Shape`]).
+    /// ([`crate::shape::Shape`]).
     ///
     /// A string rather than a bool because the set may grow and a field named
     /// `flat` cannot carry a third answer. The frontend reads it to decide what
@@ -397,7 +397,7 @@ pub struct SessionTaskVm {
     /// Session-relative path: what opens the card.
     pub rel_path: String,
     pub title: String,
-    /// The column, as [`crate::sessions::shape::TaskStatus::as_str`] spells it.
+    /// The column, as [`crate::shape::TaskStatus::as_str`] spells it.
     /// `null` when the file states a status nothing can read — the card renders
     /// as unplaced rather than silently landing in "to do".
     #[ts(type = "string | null")]
@@ -493,7 +493,7 @@ pub struct SessionRecordSkipVm {
     /// The session's own title, so the sentence names what the operator calls it
     /// rather than only where it is.
     pub title: String,
-    /// [`crate::sessions::migrate::RecordRenameError`]'s sentence, verbatim: it
+    /// [`crate::migrate::RecordRenameError`]'s sentence, verbatim: it
     /// already names both files and what to do about them, and a second wording
     /// here would be a second contract.
     pub reason: String,
@@ -565,12 +565,12 @@ pub struct SessionSpaceVm {
     /// Carried so the editor can show what the file says and send it back
     /// unchanged; the surface never composes a path out of it and never reads a
     /// kind out of it. Where a create actually lands is
-    /// [`crate::sessions::shape::kind_dir`]'s answer in Rust (AD-65), which
+    /// [`crate::shape::kind_dir`]'s answer in Rust (AD-65), which
     /// takes this as its override and keeps the session's contract as the
     /// fallback.
     ///
     /// **Nullable rather than a plain string, for
-    /// [`crate::sessions::spaces::SessionSpace::create_dir`]'s reason**: `null`
+    /// [`crate::spaces::SessionSpace::create_dir`]'s reason**: `null`
     /// is a space that inherits [`Self::create_dir_default`], and `""` is an
     /// operator who chose the session root. The editor shows one empty box for
     /// both and has to say which it is, and a request that could not spell the
@@ -586,7 +586,7 @@ pub struct SessionSpaceVm {
     /// answer: put it in the box and the next Save persists a key nobody typed,
     /// which is the rewrite AD-121 forbids; leave the box saying nothing and an
     /// empty field reads as the session root it used to mean. Composed by
-    /// [`crate::sessions::spaces::inherited`], so no surface reads
+    /// [`crate::spaces::inherited`], so no surface reads
     /// `DEFAULT_SESSION_SPACES` — the same rule that keeps `new_file_kind` from
     /// being a query parsed in TypeScript.
     pub create_dir_default: String,
@@ -600,7 +600,7 @@ pub struct SessionSpaceVm {
     /// The kind a file created from inside this space would carry, or `None`
     /// (FR-273).
     ///
-    /// Derived in Rust by [`crate::sessions::spaces::creatable_kind`] so no
+    /// Derived in Rust by [`crate::spaces::creatable_kind`] so no
     /// surface ever reads `keeper.space` itself — the rule
     /// `use-notes-actions.ts:67-73` already states for a notes space, restated
     /// here because a second reader of the query grammar in TypeScript is a
@@ -652,13 +652,13 @@ pub struct SessionSpaceFilesVm {
     /// one to offer, and when the refusal is nothing a person needs told.
     ///
     /// Two refusals reach this field, and the wording of both is Rust's
-    /// ([`crate::sessions::spaces::create_refused`]). THIS SESSION's contract
+    /// ([`crate::spaces::create_refused`]). THIS SESSION's contract
     /// keeping nowhere to put the kind is
-    /// [`crate::sessions::shape::KindHasNoHome`]'s sentence, projected rather
+    /// [`crate::shape::KindHasNoHome`]'s sentence, projected rather
     /// than restated: [`SessionSpaceVm::new_file_kind`] answers what a create
     /// here would write and is built for the ZONE, so it cannot know a shape,
     /// and this payload is per session. The QUERY asking for more than one
-    /// thing is [`crate::sessions::spaces::Refusal::ManyTerms`]'s — the field
+    /// thing is [`crate::spaces::Refusal::ManyTerms`]'s — the field
     /// used to be silent for it, because it was only computed when the query
     /// HAD produced a creatable kind, which is why the About space rendered
     /// neither a button nor a reason (Story 51.7).
@@ -675,9 +675,9 @@ pub struct SessionSpaceFilesVm {
     /// `None` when there is no repair to offer (Story 53.4, FR-319).
     ///
     /// Set exactly where `no_home` above is
-    /// [`crate::sessions::spaces::Refusal::ManyTerms`]' sentence AND the space
+    /// [`crate::spaces::Refusal::ManyTerms`]' sentence AND the space
     /// claims a default that asks for a single `tag:` term —
-    /// [`crate::sessions::spaces::CreateRefused::narrow_to`] is the one reader of
+    /// [`crate::spaces::CreateRefused::narrow_to`] is the one reader of
     /// that pairing, so the control and the sentence cannot come apart.
     ///
     /// **A whole query, composed in Rust.** The surface presses a verb with an id
@@ -864,7 +864,7 @@ pub struct SessionSpaceReq {
 #[serde(rename_all = "camelCase")]
 pub struct SessionRefCandidateVm {
     /// `"note"`, `"recording"` or `"file"` —
-    /// [`crate::sessions::refs::RefKind::as_str`], the same word the references
+    /// [`crate::refs::RefKind::as_str`], the same word the references
     /// list already prints, so the picker's icon and the list's icon are the
     /// same lookup.
     pub kind: String,

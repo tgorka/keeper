@@ -16,10 +16,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use keeper_core::sessions::files;
-use keeper_core::sessions::model::{classify, ARTIFACTS_DIR, ATTACHMENTS_DIR, WORKSPACE_DIR};
-use keeper_core::sessions::plan::{Plan, PlanStep};
 use keeper_paths::names;
+use keeper_sessions::files;
+use keeper_sessions::model::{classify, ARTIFACTS_DIR, ATTACHMENTS_DIR, WORKSPACE_DIR};
+use keeper_sessions::plan::{Plan, PlanStep};
 
 use super::exec;
 use super::verbs::VerbError;

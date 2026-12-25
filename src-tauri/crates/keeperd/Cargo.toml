@@ -48,6 +48,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 uuid = { version = "1", features = ["v4"] }
 # Story E05 S1: a paired fixture's replica, made as keeper-core lays it out.
 keeper-core = { path = "../keeper-core" }
+keeper-sessions = { path = "../keeper-sessions" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-matrix = { path = "../keeper-matrix" }
 keeper-ports = { path = "../keeper-ports" }

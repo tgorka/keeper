@@ -1,4 +1,8 @@
-//! The pure sessions domain (Phase 7, AD-108).
+//! `keeper-sessions` — the pure sessions domain (Phase 7, AD-108) and the
+//! local `.keeper/agents.db` session index (AD-365, D-21; story 89.5).
+//!
+//! One-way sibling of `keeper-core`, `keeper-notes`, and `keeper-agents`:
+//! carries neither `tauri` nor `matrix-sdk` anywhere in its tree.
 //!
 //! A session is a **directory with a contract**: `active/YYYY-MM-DD-<slug>/`
 //! or `archive/YYYY/YYYY-MM-DD-<slug>/` inside a sessions-flagged synced
@@ -20,7 +24,7 @@
 //! session nobody migrates has to keep working.
 //!
 //! Everything here is a *rule* rather than an *effect*, exactly as
-//! [`crate::notes`] is: which directory names are sessions, what folder name a
+//! [`keeper_notes`] is: which directory names are sessions, what folder name a
 //! title produces, what the README's `## Promote` table says, how two READMEs
 //! reference each other as a lineage, and what a session row derives from
 //! plain facts. It takes bytes and paths and returns values. It never opens a
@@ -38,6 +42,7 @@
 
 pub mod add_ref;
 pub mod files;
+pub mod index;
 pub mod migrate;
 pub mod model;
 pub mod offer;

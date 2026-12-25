@@ -45,12 +45,12 @@ depth: number, isDir: boolean,
 subpath: string, 
 /**
  * The same entry against the profile's local path, composed in Rust —
- * [`crate::vm::FilesEntryVm::absolute_path`]'s rule, and its restriction:
+ * [`keeper_core::vm::FilesEntryVm::absolute_path`]'s rule, and its restriction:
  * only ever an action's argument (reveal), never something rendered.
  */
 absolutePath: string, 
 /**
- * `None` for a directory — the [`crate::vm::FilesEntryVm::size`] rule: a
+ * `None` for a directory — the [`keeper_core::vm::FilesEntryVm::size`] rule: a
  * folder's byte count is a number keeper would have to invent.
  */
 size: FileSizeVm | null, 

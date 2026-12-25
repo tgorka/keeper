@@ -20,14 +20,12 @@ use std::io::Read as _;
 use std::path::Path;
 
 use keeper_agents::knowledge;
-use keeper_core::sessions::model::{ARTIFACTS_DIR, README};
-use keeper_core::sessions::offer::{
+use keeper_sessions::model::{ARTIFACTS_DIR, README};
+use keeper_sessions::offer::{
     self as offers, ArtifactOfferVm, ChoiceVm, NoteTextVm, PanelIntentVm, VaultCopyVm,
 };
-use keeper_core::sessions::plan::{sha256_hex, Emptying, PlanStep};
-use keeper_core::sessions::promote::{
-    self, PanelFacts, PromoteRow, PromoteState, SessionPromoteVm,
-};
+use keeper_sessions::plan::{sha256_hex, Emptying, PlanStep};
+use keeper_sessions::promote::{self, PanelFacts, PromoteRow, PromoteState, SessionPromoteVm};
 
 use super::{OutOf, Request, Reviewer};
 use crate::sessions::verbs::{self, VerbError};

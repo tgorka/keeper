@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use keeper_core::sessions::plan::{self, PlanStep};
-use keeper_core::sessions::vm::SessionRowVm;
+use keeper_sessions::plan::{self, PlanStep};
+use keeper_sessions::vm::SessionRowVm;
 
 use super::exec::{self, ExecError};
 use super::scan;
@@ -78,7 +78,7 @@ pub fn find(zone: &Path, session_id: &str) -> Option<SessionRowVm> {
     scan::session_dirs(zone)
         .into_iter()
         .filter_map(|rel| {
-            let status = keeper_core::sessions::model::classify(&rel)?;
+            let status = keeper_sessions::model::classify(&rel)?;
             let dir = zone.join(&rel);
             (scan::session_id(&dir, &rel) == session_id)
                 .then(|| scan::row_for(&dir, &rel, status))
@@ -180,7 +180,7 @@ pub fn create_claimed_session(
 pub fn new_session_path(zone: &Path, title: &str, now: chrono::DateTime<chrono::Local>) -> String {
     format!(
         "{}/{}",
-        keeper_core::sessions::model::ACTIVE_DIR,
+        keeper_sessions::model::ACTIVE_DIR,
         dir_name_for(zone, title.trim(), now)
     )
 }
@@ -188,7 +188,7 @@ pub fn new_session_path(zone: &Path, title: &str, now: chrono::DateTime<chrono::
 /// The folder name a session titled `title` (trimmed) gets in `zone` on
 /// `now`'s day, past the names already taken.
 fn dir_name_for(zone: &Path, title: &str, now: chrono::DateTime<chrono::Local>) -> String {
-    keeper_core::sessions::model::session_dir_name(
+    keeper_sessions::model::session_dir_name(
         title,
         &now.format("%Y-%m-%d").to_string(),
         &taken_names(zone),
@@ -203,8 +203,8 @@ fn create_with(
     extra: Vec<(String, String)>,
     may_write: &dyn Fn() -> bool,
 ) -> Result<CreateOutcome, VerbError> {
-    use keeper_core::sessions::pattern::{self, PatternKind};
-    use keeper_core::sessions::{model, plan, spaces, template};
+    use keeper_sessions::pattern::{self, PatternKind};
+    use keeper_sessions::{model, plan, spaces, template};
 
     let held = exec::hold(zone)?;
     let id = req.id.to_string();
@@ -263,8 +263,8 @@ fn create_with(
         .filter(|(rel, _)| !rel.contains('/'))
         .map(|(rel, _)| rel.clone())
         .collect();
-    let shape = keeper_core::sessions::shape::shape(&pattern_top);
-    let flat = shape == keeper_core::sessions::shape::Shape::Flat;
+    let shape = keeper_sessions::shape::shape(&pattern_top);
+    let flat = shape == keeper_sessions::shape::Shape::Flat;
 
     // The stamped record. The pattern's own headings, empty, with the title and
     // date in place — a template record that grows a section grows it for every
@@ -282,13 +282,11 @@ fn create_with(
     // written to. The choice is the domain's, because the sharp case is the
     // half-migrated one where a name picked by order picks an old signpost.
     let pattern_readme =
-        std::fs::read_to_string(pattern_dir.join(keeper_core::sessions::model::README)).ok();
+        std::fs::read_to_string(pattern_dir.join(keeper_sessions::model::README)).ok();
     let pattern_about =
-        std::fs::read_to_string(pattern_dir.join(keeper_core::sessions::shape::ABOUT)).ok();
-    let pattern_record = keeper_core::sessions::migrate::record_at(
-        pattern_readme.as_deref(),
-        pattern_about.as_deref(),
-    );
+        std::fs::read_to_string(pattern_dir.join(keeper_sessions::shape::ABOUT)).ok();
+    let pattern_record =
+        keeper_sessions::migrate::record_at(pattern_readme.as_deref(), pattern_about.as_deref());
     let body = match (pattern_record, flat) {
         (Some((_, text)), _) => {
             let (_, body_at) = keeper_notes::frontmatter::Frontmatter::parse(text);
@@ -349,18 +347,17 @@ fn create_with(
         // "Opened" logs, one of them stamped with a minute that has nothing to
         // do with it. The kind is what may not be duplicated, so the kind is
         // what is compared.
-        let carried_kinds: std::collections::BTreeSet<keeper_core::sessions::shape::KindTag> =
-            copies
-                .iter()
-                .filter_map(|(rel, _)| kinds.get(rel).copied())
-                .collect();
+        let carried_kinds: std::collections::BTreeSet<keeper_sessions::shape::KindTag> = copies
+            .iter()
+            .filter_map(|(rel, _)| kinds.get(rel).copied())
+            .collect();
         // Minted here rather than handed in: they name the seed files, not
         // the session, and nothing retries by them.
         let ulids: Vec<String> = (0..3).map(|_| crate::sessions::new_id()).collect();
         let seeds =
             template::default_template(&title, &date, &stamp, [&ulids[0], &ulids[1], &ulids[2]]);
         for file in seeds {
-            let is_contract = file.name == keeper_core::sessions::shape::AGENTS;
+            let is_contract = file.name == keeper_sessions::shape::AGENTS;
             if file.name == model::README
                 || carried.contains(file.name.as_str())
                 || file.kind.is_some_and(|kind| carried_kinds.contains(&kind))
@@ -545,7 +542,7 @@ pub fn archive_with(
         &Workspace,
     ) -> Result<(Vec<PlanStep>, plan::Emptying), VerbError>,
 ) -> Result<(), VerbError> {
-    use keeper_core::sessions::model::WORKSPACE_DIR;
+    use keeper_sessions::model::WORKSPACE_DIR;
 
     let held = exec::hold(zone)?;
     let row =
@@ -589,7 +586,7 @@ pub fn delete(zone: &Path, session_id: &str) -> Result<(), VerbError> {
     let held = exec::hold(zone)?;
     let row =
         find(zone, session_id).ok_or_else(|| VerbError::NoSuchSession(session_id.to_owned()))?;
-    let compiled = keeper_core::sessions::plan::compile_delete(&row.path, session_id);
+    let compiled = keeper_sessions::plan::compile_delete(&row.path, session_id);
     Ok(exec::run_held(compiled, &held)?)
 }
 
@@ -604,13 +601,13 @@ pub fn unarchive(zone: &Path, session_id: &str) -> Result<(), VerbError> {
             "only an archived session can be unarchived".to_owned(),
         ));
     }
-    let compiled = keeper_core::sessions::plan::compile_unarchive(&row.path);
+    let compiled = keeper_sessions::plan::compile_unarchive(&row.path);
     Ok(exec::run_held(compiled, &held)?)
 }
 
 /// The `(dir-relative path, is_dir)` facts a pattern copy needs — one walk,
 /// used for the zone's `_template/` and for a source session alike, because
-/// [`keeper_core::sessions::pattern::apply`] is what tells them apart.
+/// [`keeper_sessions::pattern::apply`] is what tells them apart.
 pub fn pattern_files(dir: &std::path::Path) -> Vec<(String, bool)> {
     fn walk(dir: &std::path::Path, prefix: &str, out: &mut Vec<(String, bool)>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -671,8 +668,8 @@ pub fn pattern_files(dir: &std::path::Path) -> Vec<(String, bool)> {
 pub fn flat_kinds(
     dir: &std::path::Path,
     files: &[(String, bool)],
-) -> std::collections::BTreeMap<String, keeper_core::sessions::shape::KindTag> {
-    use keeper_core::sessions::pool::{read_one, PoolFile};
+) -> std::collections::BTreeMap<String, keeper_sessions::shape::KindTag> {
+    use keeper_sessions::pool::{read_one, PoolFile};
 
     files
         .iter()
@@ -701,13 +698,13 @@ pub fn flat_kinds(
 ///
 /// Named rather than counted: what makes a directory under `_template/` a
 /// template of its own and not a part of the skeleton is
-/// [`keeper_core::sessions::pattern::is_named_template`]'s question, asked
+/// [`keeper_sessions::pattern::is_named_template`]'s question, asked
 /// against that directory's own top-level names. This reads them; the domain
 /// decides (AD-108).
 pub fn named_templates(zone: &std::path::Path) -> Vec<String> {
-    use keeper_core::sessions::pattern;
+    use keeper_sessions::pattern;
 
-    let template_dir = zone.join(keeper_core::sessions::model::TEMPLATE_DIR);
+    let template_dir = zone.join(keeper_sessions::model::TEMPLATE_DIR);
     let Ok(entries) = std::fs::read_dir(&template_dir) else {
         return Vec::new();
     };

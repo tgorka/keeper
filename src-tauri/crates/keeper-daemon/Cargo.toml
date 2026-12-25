@@ -40,6 +40,7 @@ sha2 = { workspace = true }
 keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
+keeper-sessions = { path = "../keeper-sessions" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 # `app.home`'s answer over keeper-core's home.

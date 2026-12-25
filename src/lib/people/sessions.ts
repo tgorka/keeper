@@ -71,7 +71,7 @@ accountsStore.subscribe(({ accounts }, before) => {
 const readAgain = () => sessionLinksStore.setState(({ round }) => ({ round: round + 1 }));
 
 const RECORD = "README.md";
-/** A session's folder in a sessions folder (`keeper-core`'s `sessions::classify`): zone, state, name. */
+/** A session's folder in a sessions folder (`keeper-sessions`'s `model::classify`): zone, state, name. */
 const SESSION = /^(?:(.*)\/)?(?:(active)|archive\/\d+)\/([^/._][^/]*)$/;
 const SESSIONS_ROLE = "sessions";
 

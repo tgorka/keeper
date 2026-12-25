@@ -701,7 +701,9 @@ fn agent_target_lines_leave_without_their_message() {
     assert!(is_agent_target("keeper_agents"));
     assert!(is_agent_target("keeper_agents::run"));
     assert!(is_agent_target("keeper_core::agents"));
-    assert!(is_agent_target("keeper_core::agents::index"));
+    assert!(is_agent_target("keeper_core::agents::seed"));
+    assert!(is_agent_target("keeper_sessions"));
+    assert!(is_agent_target("keeper_sessions::index"));
     assert!(is_agent_target("keeper_core::bots"));
     assert!(is_agent_target("keeper_core::bots::tools"));
     assert!(is_agent_target("keeper_lib::hq"));
@@ -709,6 +711,7 @@ fn agent_target_lines_leave_without_their_message() {
     assert!(is_agent_target("keeper_lib::hq_blob_protocol"));
     assert!(!is_agent_target("keeper_agent_other"));
     assert!(!is_agent_target("keeper_agents_other"));
+    assert!(!is_agent_target("keeper_sessions_other"));
     assert!(!is_agent_target("keeper_core::agents_cleanup"));
     assert!(!is_agent_target("keeper_lib::hqx"));
 }

@@ -5580,7 +5580,7 @@ mod tests {
     #[test]
     fn every_writer_of_words_overwrites_them() {
         const OTHERS: [&str; 2] = [
-            "agents/index.rs",              // an index made of a zone's own files
+            "keeper-sessions/index.rs",     // an index made of a zone's own files
             "keeper-notes/search_index.rs", // an index made of a drive's own notes
         ];
         let mut sources = crate::forges::testing::sources();
@@ -5588,6 +5588,7 @@ mod tests {
             "keeper-notes",
             "keeper-agents",
             "keeper-recordings",
+            "keeper-sessions",
             "keeper-matrix",
             "keeper-hq-client",
             "keeper-oidc",

@@ -129,7 +129,7 @@ impl RefKind {
 }
 
 /// What clicking a reference should open. The shell turns these into
-/// [`crate::panels::PanelTargetVm`]s — it holds the ids, and a vault id, a
+/// [`keeper_core::panels::PanelTargetVm`]s — it holds the ids, and a vault id, a
 /// profile id and a sessions root id are all the same string (AD-90, AD-107),
 /// which is exactly the coincidence a pure module should not be asserting.
 #[derive(Debug, Clone, PartialEq, Eq)]

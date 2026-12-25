@@ -934,7 +934,7 @@ pub fn compile_entry_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::shape::{shape, KindTag, Shape, ABOUT};
+    use crate::shape::{shape, KindTag, Shape, ABOUT};
     use keeper_notes::frontmatter::Frontmatter;
     use keeper_notes::tags::note_tags;
 
@@ -1046,7 +1046,7 @@ mod tests {
         assert_eq!(plan.session, "_template");
         assert_eq!(
             plan.steps.first(),
-            Some(&crate::sessions::plan::PlanStep::MkDir {
+            Some(&crate::plan::PlanStep::MkDir {
                 path: "_template".to_owned()
             })
         );
@@ -1055,7 +1055,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|step| match step {
-                crate::sessions::plan::PlanStep::TrashFile { path, .. } => Some(path),
+                crate::plan::PlanStep::TrashFile { path, .. } => Some(path),
                 _ => None,
             })
             .collect();
@@ -1066,7 +1066,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|step| match step {
-                crate::sessions::plan::PlanStep::WriteFile { path, .. } => Some(path),
+                crate::plan::PlanStep::WriteFile { path, .. } => Some(path),
                 _ => None,
             })
             .collect();
@@ -1104,7 +1104,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|step| match step {
-                crate::sessions::plan::PlanStep::MkDir { path } => Some(path),
+                crate::plan::PlanStep::MkDir { path } => Some(path),
                 _ => None,
             })
             .collect();
@@ -1117,7 +1117,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|step| match step {
-                crate::sessions::plan::PlanStep::TrashFile { path, .. } => Some(path),
+                crate::plan::PlanStep::TrashFile { path, .. } => Some(path),
                 _ => None,
             })
             .collect();
@@ -1132,7 +1132,7 @@ mod tests {
             .steps
             .iter()
             .filter_map(|step| match step {
-                crate::sessions::plan::PlanStep::WriteFile { path, .. } => Some(path),
+                crate::plan::PlanStep::WriteFile { path, .. } => Some(path),
                 _ => None,
             })
             .collect();
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(plan.session, "_template/interview");
         assert_eq!(
             plan.steps,
-            vec![crate::sessions::plan::PlanStep::MoveDir {
+            vec![crate::plan::PlanStep::MoveDir {
                 from: "_template/interview".to_owned(),
                 to: "_template/kick-off".to_owned(),
             }],
@@ -1253,7 +1253,7 @@ mod tests {
         assert_eq!(names, vec![AGENTS, README, "workspace", "artifacts"]);
         assert_eq!(
             &names[2..],
-            crate::sessions::pattern::standard_dirs(Shape::Flat),
+            crate::pattern::standard_dirs(Shape::Flat),
             "the skeleton's directories are the create's, not a second list"
         );
         for dir in &files[2..] {
@@ -1336,7 +1336,7 @@ mod tests {
     /// stamped into a template is one every session made from it would inherit.
     #[test]
     fn a_template_file_is_created_empty_at_the_path_asked_for() {
-        use crate::sessions::plan::PlanStep;
+        use crate::plan::PlanStep;
 
         let compiled = compile_file_new(NAMED, "notes.md").expect("a legal name");
         assert_eq!(compiled.rel, "notes.md");
@@ -1371,7 +1371,7 @@ mod tests {
     /// name and only one of them could be typed twice.
     #[test]
     fn a_nested_template_file_addresses_its_parent_and_never_mints_one() {
-        use crate::sessions::plan::PlanStep;
+        use crate::plan::PlanStep;
 
         let compiled = compile_file_new(NAMED, "refs/inputs.md").expect("a legal path");
         assert_eq!(compiled.rel, "refs/inputs.md");
@@ -1440,7 +1440,7 @@ mod tests {
     /// makes the parents.
     #[test]
     fn a_template_folder_is_one_idempotent_mkdir() {
-        use crate::sessions::plan::PlanStep;
+        use crate::plan::PlanStep;
 
         let compiled = compile_dir_new("_template", "artifacts").expect("a legal name");
         assert_eq!(compiled.rel, "artifacts");
@@ -1470,7 +1470,7 @@ mod tests {
     /// a file with no extension that no editor reads as markdown.
     #[test]
     fn a_renamed_file_folds_its_stem_and_keeps_its_extension() {
-        use crate::sessions::plan::PlanStep;
+        use crate::plan::PlanStep;
 
         let compiled = compile_entry_rename(NAMED, "about.md", "Record.md", EntryKind::File)
             .expect("a legal name");
@@ -1520,7 +1520,7 @@ mod tests {
     /// file it did not know about.
     #[test]
     fn a_renamed_template_folder_moves_the_directory_whole() {
-        use crate::sessions::plan::PlanStep;
+        use crate::plan::PlanStep;
 
         let compiled = compile_entry_rename(NAMED, "refs", "References", EntryKind::Dir)
             .expect("a legal name");
@@ -1538,7 +1538,7 @@ mod tests {
     /// and a directory recoverable whole. `remove_dir_all` appears nowhere.
     #[test]
     fn a_deleted_template_entry_goes_to_the_trash_and_never_to_an_unlink() {
-        use crate::sessions::plan::PlanStep;
+        use crate::plan::PlanStep;
 
         let file = compile_entry_delete("_template", "README.md", EntryKind::File, "01TRASH")
             .expect("a legal path");

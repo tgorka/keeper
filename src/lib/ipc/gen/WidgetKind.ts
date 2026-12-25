@@ -3,7 +3,7 @@
 /**
  * The three views a callout can name.
  *
- * Closed, like `IS_FLAGS` and `keeper_core::sessions::shape::TaskStatus`: an
+ * Closed, like `IS_FLAGS` and `keeper_sessions::shape::TaskStatus`: an
  * unknown marker is not a widget, and `> [!warning]` must keep rendering as
  * Obsidian's own callout rather than as a broken keeper block.
  */

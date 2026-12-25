@@ -10,8 +10,8 @@ use keeper_agents::id::{OwnedRoomId, OwnedUserId};
 use keeper_agents::label::{Integrity, Label, LabelBody, LabelCause, LabelCauseKind, Readers};
 use keeper_agents::log::{HostSlug, LineBody, LogLine, LINE_VERSION};
 use keeper_agents::session::{compose_session_agent_toml, SessionAgent, SessionKind};
-use keeper_core::sessions::offer::{ChoiceVm, NoteIntentVm, PanelIntentVm};
-use keeper_core::sessions::promote::PromoteState;
+use keeper_sessions::offer::{ChoiceVm, NoteIntentVm, PanelIntentVm};
+use keeper_sessions::promote::PromoteState;
 
 use super::*;
 
@@ -1023,10 +1023,10 @@ fn a_label_past_the_index_s_reach_still_binds() {
     let out = out(&profile, &vault, Some(&pinned));
     agent_session(&zone, &[TG, MARTA]);
     append_log(&zone, &label_line(&[TG, MARTA], 0));
-    let mut index = keeper_core::agents::index::Index::open(&zone).expect("index");
+    let mut index = keeper_sessions::index::Index::open(&zone).expect("index");
     index.refresh_session(SESSION, None).expect("indexed");
     let wide = label_line(&[TG, MARTA], 1);
-    let filler = (keeper_core::agents::index::REFRESH_BYTES as usize / wide.len()) + 16;
+    let filler = (keeper_sessions::index::REFRESH_BYTES as usize / wide.len()) + 16;
     let grown: String = (1..=filler as i64)
         .map(|n| label_line(&[TG, MARTA], n))
         .chain([label_line(&[TG], filler as i64 + 1)])
@@ -2841,7 +2841,7 @@ fn an_archive_refuses_a_checklist_that_changed() {
     put(&zone, "workspace/arrived.md", b"new\n", AN_HOUR);
     let refused = archive_with(&zone, &[], &read_at.revision);
     assert!(
-        matches!(&refused, Err(VerbError::Refused(sentence)) if sentence == keeper_core::sessions::offer::SNAPSHOT_CHANGED),
+        matches!(&refused, Err(VerbError::Refused(sentence)) if sentence == keeper_sessions::offer::SNAPSHOT_CHANGED),
         "{refused:?}"
     );
     assert!(zone.join(SESSION).join("workspace/a.md").exists());
@@ -3108,7 +3108,7 @@ fn the_archive_checklist_holds_everything_the_emptying_removes() {
     put(&zone, "workspace/.staging/output.md", b"staged\n", AN_HOUR);
     let refused = archive_with(&zone, &[], &empty.revision);
     assert!(
-        matches!(&refused, Err(VerbError::Refused(sentence)) if sentence == keeper_core::sessions::offer::SNAPSHOT_CHANGED),
+        matches!(&refused, Err(VerbError::Refused(sentence)) if sentence == keeper_sessions::offer::SNAPSHOT_CHANGED),
         "{refused:?}"
     );
     assert!(zone.join(SESSION).join("workspace/.draft.md").is_file());
@@ -3190,7 +3190,7 @@ fn losing_a_target_takes_the_choice_with_it() {
     put(&zone, "artifacts/report.md", b"someone else's\n", AN_HOUR);
     let refused = archive_with(&zone, &choices, &shown.revision);
     assert!(
-        matches!(&refused, Err(VerbError::Refused(sentence)) if sentence == keeper_core::sessions::offer::SNAPSHOT_CHANGED),
+        matches!(&refused, Err(VerbError::Refused(sentence)) if sentence == keeper_sessions::offer::SNAPSHOT_CHANGED),
         "{refused:?}"
     );
     assert!(zone.join(SESSION).join("workspace/report.md").is_file());
@@ -3275,7 +3275,7 @@ fn the_panel_decides_reads_and_consent() {
     assert!(vm.knowledge[0].consented);
     assert_eq!(
         vm.knowledge[0].candidate_read,
-        keeper_core::sessions::offer::ReadState::Current
+        keeper_sessions::offer::ReadState::Current
     );
     put(
         &zone,
@@ -3287,7 +3287,7 @@ fn the_panel_decides_reads_and_consent() {
     assert!(!vm.knowledge[0].consented);
     assert_eq!(
         vm.knowledge[0].candidate_read,
-        keeper_core::sessions::offer::ReadState::Stale
+        keeper_sessions::offer::ReadState::Stale
     );
     assert_eq!(vm.intent.notes[0].consent, None);
 }
@@ -3298,7 +3298,7 @@ fn the_panel_decides_reads_and_consent() {
 #[test]
 fn every_text_vector_matches() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../keeper-core/src/sessions/promote-vectors.json"
+        "../../../keeper-sessions/src/promote-vectors.json"
     ))
     .expect("vectors");
     let dir = tempfile::tempdir().expect("dir");

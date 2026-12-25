@@ -46,7 +46,7 @@ summary: string,
 log: Array<SessionLogEntryVm>, 
 /**
  * Which on-disk contract this session follows: `"flat"` or `"folder"`
- * ([`crate::sessions::shape::Shape`]).
+ * ([`crate::shape::Shape`]).
  *
  * A string rather than a bool because the set may grow and a field named
  * `flat` cannot carry a third answer. The frontend reads it to decide what

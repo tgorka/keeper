@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use keeper_companion_api::{CompanionReason, OPERATIONS};
-use keeper_core::sessions::pool::{read_one, PoolEntry, PoolFile};
-use keeper_core::sessions::shape::KindTag;
 use keeper_runtime_api::Effect;
+use keeper_sessions::pool::{read_one, PoolEntry, PoolFile};
+use keeper_sessions::shape::KindTag;
 use keeper_wire_api::{Code, Door};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};

@@ -80,12 +80,12 @@ rows: number | null,
  * Carried so the editor can show what the file says and send it back
  * unchanged; the surface never composes a path out of it and never reads a
  * kind out of it. Where a create actually lands is
- * [`crate::sessions::shape::kind_dir`]'s answer in Rust (AD-65), which
+ * [`crate::shape::kind_dir`]'s answer in Rust (AD-65), which
  * takes this as its override and keeps the session's contract as the
  * fallback.
  *
  * **Nullable rather than a plain string, for
- * [`crate::sessions::spaces::SessionSpace::create_dir`]'s reason**: `null`
+ * [`crate::spaces::SessionSpace::create_dir`]'s reason**: `null`
  * is a space that inherits [`Self::create_dir_default`], and `""` is an
  * operator who chose the session root. The editor shows one empty box for
  * both and has to say which it is, and a request that could not spell the
@@ -103,7 +103,7 @@ createDir: string | null,
  * answer: put it in the box and the next Save persists a key nobody typed,
  * which is the rewrite AD-121 forbids; leave the box saying nothing and an
  * empty field reads as the session root it used to mean. Composed by
- * [`crate::sessions::spaces::inherited`], so no surface reads
+ * [`crate::spaces::inherited`], so no surface reads
  * `DEFAULT_SESSION_SPACES` — the same rule that keeps `new_file_kind` from
  * being a query parsed in TypeScript.
  */
@@ -123,7 +123,7 @@ error: string | null,
  * The kind a file created from inside this space would carry, or `None`
  * (FR-273).
  *
- * Derived in Rust by [`crate::sessions::spaces::creatable_kind`] so no
+ * Derived in Rust by [`crate::spaces::creatable_kind`] so no
  * surface ever reads `keeper.space` itself — the rule
  * `use-notes-actions.ts:67-73` already states for a notes space, restated
  * here because a second reader of the query grammar in TypeScript is a

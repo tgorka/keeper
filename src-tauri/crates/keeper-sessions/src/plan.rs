@@ -19,7 +19,7 @@
 //!    before them costs re-running cheap steps and the window after them is
 //!    the verb having completed.
 
-use crate::sessions::model::KEY_CONTINUED_BY;
+use crate::model::KEY_CONTINUED_BY;
 use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 
 /// One primitive the executor knows how to run. Paths are zone-relative,
@@ -153,7 +153,7 @@ pub struct Emptying {
     /// Every file a choice that lets the emptying remove its source leans
     /// on — a skipped row's target, or a promoted one's — zone-relative,
     /// with what it must say: what the checklist read
-    /// ([`crate::sessions::offer::target_fact`]), or `sha256:<hex>` for a
+    /// ([`crate::offer::target_fact`]), or `sha256:<hex>` for a
     /// target this plan's own checked copy writes.
     #[serde(default)]
     pub targets: std::collections::BTreeMap<String, String>,
@@ -229,7 +229,7 @@ pub struct Plan {
 }
 
 /// Compile a **create** from a pattern (FR-238, FR-253): copy what
-/// [`crate::sessions::pattern::apply`] chose out of `pattern_root` — the
+/// [`crate::pattern::apply`] chose out of `pattern_root` — the
 /// zone's `_template`, or an existing session's zone-relative path — into
 /// `active/<dir_name>`, then write the stamped README last.
 ///
@@ -336,12 +336,11 @@ pub fn compile_create_shaped(
 
 /// What a pattern copy takes from a source session (FR-239): structure only.
 ///
-/// Kept as the one-line spelling of [`crate::sessions::pattern::apply`] for
+/// Kept as the one-line spelling of [`crate::pattern::apply`] for
 /// the session kind — the rule itself, and the *reasons* the skipped files
 /// carry, live there so the picker's preview and the plan read one value.
 pub fn pattern_copies(source_files: &[(String, bool)]) -> Vec<(String, bool)> {
-    crate::sessions::pattern::apply(crate::sessions::pattern::PatternKind::Session, source_files)
-        .copies
+    crate::pattern::apply(crate::pattern::PatternKind::Session, source_files).copies
 }
 
 /// Compile a **create-from** (FR-239, AD-112): the structural copy plus the
@@ -426,7 +425,7 @@ pub fn compile_create_from_shaped(
 /// A README's frontmatter with `id` appended to the `keeper.<key>` flow list
 /// (creating the block, the map or the key as needed), every other byte
 /// preserved (NFR-39). The canonical spelling is the flow list — see
-/// [`crate::sessions::model::KEY_CONTINUES`].
+/// [`crate::model::KEY_CONTINUES`].
 pub fn append_lineage(readme: &str, key: &str, id: &str) -> String {
     let (fm, _) = Frontmatter::parse(readme);
     let mut pairs = match fm.get("keeper") {
@@ -623,7 +622,7 @@ fn log_section_end(body: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sessions::model::lineage;
+    use crate::model::lineage;
 
     const TEMPLATE: &[(&str, bool)] = &[
         ("README.md", false),
