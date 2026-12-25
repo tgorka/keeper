@@ -52,6 +52,11 @@ export interface Shelf {
   notes(place: ShelfPlace): Promise<readonly OrdinaryNote[]>;
   /** The page's text for a thumbnail, `null` while it is not on this device. */
   pageText(page: PageEntry): Promise<string | null>;
+  /**
+   * A picture of the page (`assets/<name>`) for its thumbnail, `null` when it is not on this device. Never fetches
+   * one. Without this method thumbnails leave an empty place for pictures.
+   */
+  pageImage?(page: PageEntry, src: string): Promise<Blob | null>;
   /** The note's Markdown, `null` while it is not on this device. */
   noteText(note: OrdinaryNote): Promise<string | null>;
   createNotebook(place: ShelfPlace, name: string): Promise<Notebook>;

@@ -1,0 +1,209 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
+import { logFailure } from "@/lib/failure";
+import {
+  type Notebook,
+  type OrdinaryNote,
+  type PageEntry,
+  type Shelf,
+  ShelfFailure,
+  type ShelfPlace,
+} from "@/lib/keeperbook/shelf";
+
+/** What was read of one drive. */
+interface Contents {
+  readonly notebooks: readonly Notebook[];
+  /** All pages of the drive, latest first. */
+  readonly pages: readonly PageEntry[];
+  readonly notes: readonly OrdinaryNote[];
+}
+
+/** What the shelf looked like when it was left, so that it is there at once on return. */
+interface Remembered {
+  drives: readonly ShelfPlace[] | null;
+  place: ShelfPlace | null;
+  notebookId: string | null;
+  contents: Contents | null;
+  scrollTop: number;
+}
+
+const remembered = new WeakMap<Shelf, Remembered>();
+
+function memoryOf(shelf: Shelf): Remembered {
+  let memory = remembered.get(shelf);
+  if (memory === undefined) {
+    memory = { drives: null, place: null, notebookId: null, contents: null, scrollTop: 0 };
+    remembered.set(shelf, memory);
+  }
+  return memory;
+}
+
+export const placeKey = (place: ShelfPlace) =>
+  JSON.stringify([place.server, place.domain, place.drive]);
+
+const DRIVE_COOKIE = "keeper_keeperbook_drive";
+const YEAR = 60 * 60 * 24 * 365;
+
+function driveUsedLast(): string | null {
+  const pair = readCookies()
+    .split("; ")
+    .find((one) => one.startsWith(`${DRIVE_COOKIE}=`));
+  try {
+    return pair === undefined ? null : decodeURIComponent(pair.slice(DRIVE_COOKIE.length + 1));
+  } catch {
+    return null;
+  }
+}
+
+const latestFirst = <T extends { readonly changedMs: number; readonly id: string }>(
+  items: readonly T[],
+): T[] =>
+  [...items].sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+/** `next`, but every entry that did not change stays the object it was, and is not drawn again. */
+function keepSame<T extends { readonly id: string }>(
+  before: readonly T[] | undefined,
+  next: readonly T[],
+): readonly T[] {
+  const known = new Map(before?.map((one) => [one.id, one]));
+  return next.map((one) => {
+    const old = known.get(one.id);
+    return old !== undefined && JSON.stringify(old) === JSON.stringify(one) ? old : one;
+  });
+}
+
+export type ShelfProblem = "offline" | "failed";
+
+export interface ShelfView {
+  /** `null` until they were read once. */
+  readonly drives: readonly ShelfPlace[] | null;
+  readonly place: ShelfPlace | null;
+  readonly contents: Contents | null;
+  /** Why the last reading failed. What was read before stays. */
+  readonly problem: ShelfProblem | null;
+  /** `null` is Recent. */
+  readonly notebook: Notebook | null;
+  /** Counts the readings: something may have reached this device since the last. */
+  readonly epoch: number;
+  readonly memory: Remembered;
+  choosePlace(place: ShelfPlace): void;
+  chooseNotebook(id: string | null): void;
+  refresh(): void;
+}
+
+export function useShelf(shelf: Shelf): ShelfView {
+  const memory = memoryOf(shelf);
+  const [drives, setDrives] = useState(memory.drives);
+  const [place, setPlace] = useState(memory.place);
+  const [contents, setContents] = useState(memory.contents);
+  const [notebookId, setNotebookId] = useState(memory.notebookId);
+  const [problem, setProblem] = useState<ShelfProblem | null>(null);
+  const [epoch, setEpoch] = useState(0);
+  /** The reading that counts; an older one that answers late changes nothing. */
+  const reading = useRef(0);
+
+  const read = useCallback(
+    async (wanted: ShelfPlace | null) => {
+      reading.current += 1;
+      const own = reading.current;
+      try {
+        const all = await shelf.drives();
+        const key = wanted === null ? driveUsedLast() : placeKey(wanted);
+        const next = all.find((one) => placeKey(one) === key) ?? all[0] ?? null;
+        if (own !== reading.current) {
+          return;
+        }
+        // A new page can be made from here on, whatever becomes of the lists.
+        if (memory.place !== null && (next === null || placeKey(next) !== placeKey(memory.place))) {
+          // Nothing of one drive is ever shown under the name of another.
+          memory.contents = null;
+          setContents(null);
+        }
+        Object.assign(memory, { drives: all, place: next });
+        setDrives(all);
+        setPlace(next);
+        const found: Contents | null =
+          next === null
+            ? null
+            : await Promise.all([
+                shelf.notebooks(next),
+                shelf.pages(next, null),
+                shelf.notes(next),
+              ]).then(([notebooks, pages, notes]) => ({
+                notebooks: keepSame(memory.contents?.notebooks, notebooks),
+                pages: keepSame(memory.contents?.pages, latestFirst(pages)),
+                notes: keepSame(memory.contents?.notes, latestFirst(notes)),
+              }));
+        if (own !== reading.current) {
+          return;
+        }
+        memory.contents = found;
+        setContents(found);
+        setProblem(null);
+        setEpoch((count) => count + 1);
+      } catch (error) {
+        if (own !== reading.current) {
+          return;
+        }
+        const offline = error instanceof ShelfFailure && error.reason === "offline";
+        if (!offline) {
+          logFailure("keeperbook.shelf")(error);
+        }
+        setProblem(offline ? "offline" : "failed");
+      }
+    },
+    [shelf, memory],
+  );
+
+  const refresh = useCallback(() => void read(memory.place), [read, memory]);
+
+  useEffect(() => {
+    refresh();
+    const stop = shelf.subscribe(refresh);
+    return () => {
+      reading.current += 1;
+      stop();
+    };
+  }, [shelf, refresh]);
+
+  const chooseNotebook = useCallback(
+    (id: string | null) => {
+      memory.notebookId = id;
+      memory.scrollTop = 0;
+      setNotebookId(id);
+    },
+    [memory],
+  );
+
+  const choosePlace = useCallback(
+    (next: ShelfPlace) => {
+      writeCookie(
+        `${DRIVE_COOKIE}=${encodeURIComponent(placeKey(next))}; path=/; max-age=${YEAR}; samesite=lax`,
+      );
+      Object.assign(memory, { place: next, contents: null });
+      setPlace(next);
+      setContents(null);
+      chooseNotebook(null);
+      void read(next);
+    },
+    [memory, read, chooseNotebook],
+  );
+
+  const notebook = useMemo(
+    () => contents?.notebooks.find((one) => one.id === notebookId) ?? null,
+    [contents, notebookId],
+  );
+
+  return {
+    drives,
+    place,
+    contents,
+    problem,
+    notebook,
+    epoch,
+    memory,
+    choosePlace,
+    chooseNotebook,
+    refresh,
+  };
+}
