@@ -264,6 +264,10 @@ struct LiveServerState {
     commits: Vec<CommitLogEntry>,
     /// Offline network-cut switch per token (simulates broken line on server/network).
     offline_tokens: BTreeSet<String>,
+    /// What `files.live_status` is refused with, whoever asks.
+    status_says: Option<&'static str>,
+    /// What an edit of a live file is refused with.
+    edits_say: Option<&'static str>,
     /// Presence: scope_key -> (actor_id, client_id) -> doc
     presence: BTreeMap<String, BTreeMap<(String, String), Value>>,
     /// Connected WebSocket senders for presence fanout.
@@ -641,6 +645,16 @@ impl LiveServerState {
                             op_index,
                             code: "files_live.close_via_command".to_owned(),
                             message: "files_live.close_via_command".to_owned(),
+                            retryable: false,
+                        });
+                        failed = true;
+                        break;
+                    }
+                    if let Some(code) = self.edits_say {
+                        op_results.push(OpResult::Error {
+                            op_index,
+                            code: code.to_owned(),
+                            message: code.to_owned(),
                             retryable: false,
                         });
                         failed = true;
@@ -1039,7 +1053,8 @@ impl LiveServerState {
         }
 
         if kind == "query" && op_id == "files.live_status" {
-            if let Err(code) = self.is_reader_actor(actor_id) {
+            let refused = self.status_says.map_or(Ok(()), Err);
+            if let Err(code) = refused.and_then(|()| self.is_reader_actor(actor_id).map(|_| ())) {
                 return json!({
                     "revision": 1,
                     "kind": "error",
@@ -1203,6 +1218,8 @@ impl LiveTestServer {
             live: BTreeMap::new(),
             commits: Vec::new(),
             offline_tokens: BTreeSet::new(),
+            status_says: None,
+            edits_say: None,
             presence: BTreeMap::new(),
             ws_peers: Vec::new(),
             events: Vec::new(),
@@ -1799,6 +1816,8 @@ fn standin_matches_all_files_live_contract_vectors() {
             live: BTreeMap::new(),
             commits: Vec::new(),
             offline_tokens: BTreeSet::new(),
+            status_says: None,
+            edits_say: None,
             presence: BTreeMap::new(),
             ws_peers: Vec::new(),
             events: Vec::new(),
