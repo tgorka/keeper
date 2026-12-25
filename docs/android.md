@@ -476,9 +476,10 @@ four of ten closings ended in "pthread_mutex_lock called on a destroyed mutex" (
 **What is on disk then.** Everything keeper has answered for: rows committed to `keeper.db`,
 `archive.db`, the Matrix stores and the drives' replicas (SQLite's log is the system's once
 written, and the next start reads it), the secret file (replaced whole), and files in the drives'
-folders. A page or a note hands over its last words when the window is hidden, which comes before
-it closes. What a program loses at any end is lost here too: a call that was not answered yet. An
-ordinary `exit` would save none of it.
+folders. A Keeperbook page saves when the window is hidden, which comes before it closes. An ordinary
+note saves 400 ms after the last key and not on hiding, so what was typed in that moment before the
+last window closes is lost, as it was with the ordinary `exit`: neither end saves what the page has
+not yet handed over.
 
 ## Limitations
 
