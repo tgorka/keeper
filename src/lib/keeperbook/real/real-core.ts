@@ -384,7 +384,9 @@ export class RealCore {
   drafts(): Record<string, unknown>[] {
     const dir = path.join(this.dir, "files", "live-drafts");
     if (!existsSync(dir)) return [];
-    return readdirSync(dir).map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")));
+    // Beside them may lie one that was being written as the core was killed: it is no draft yet.
+    const kept = readdirSync(dir).filter((name) => name.endsWith(".json"));
+    return kept.map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")));
   }
 
   offline(): void {
