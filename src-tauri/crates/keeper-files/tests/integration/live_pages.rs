@@ -942,3 +942,230 @@ fn a_waiting_put_is_in_the_page_that_opens() {
     drive.round();
     assert_eq!(drive.world.live_copies(), Vec::<String>::new());
 }
+
+// ---------------------------------------------------------------------------
+// Several windows on one page
+// ---------------------------------------------------------------------------
+
+/// One core with two windows in front of it.
+struct Core {
+    server: LiveTestServer,
+    tablet: Tablet,
+    live: Arc<LiveRegistry>,
+    local: LocalDispatcher,
+    source: Source,
+}
+
+impl Core {
+    fn new() -> Self {
+        let server = world();
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let live = Arc::new(LiveRegistry::with_grace(Duration::from_millis(400)));
+        let source = tablet.source(&server);
+        let local = bound(&source, &live, tablet.layout());
+        Self {
+            server,
+            tablet,
+            live,
+            local,
+            source,
+        }
+    }
+
+    fn page(more: Value) -> Value {
+        let mut input = json!({"target": {"server": SERVER, "domain": "alpha"}, "entry_id": PAGE});
+        for (key, value) in more.as_object().expect("fields") {
+            input[key] = value.clone();
+        }
+        input
+    }
+
+    async fn join(&self) -> Value {
+        let joined = self.local.call("files.live_join", Self::page(json!({})));
+        joined.await.expect("joins")
+    }
+
+    fn follow(&self) -> keeper_runtime_api::BoxStream<'static, keeper_runtime_api::Reply> {
+        self.local.watch("files.live_follow", Self::page(json!({})))
+    }
+
+    async fn write(&self, writer: Option<&str>, id: u64, line: &str) -> Value {
+        let mut more = json!({"client_edit_id": id, "flush": true,
+            "splices": [{"from": 0, "to": 0, "insert": format!("{line}\n")}]});
+        if let Some(writer) = writer {
+            more["writer"] = json!(writer);
+        }
+        let edited = self.local.call("files.live_edit", Self::page(more));
+        edited.await.expect("edits")
+    }
+
+    async fn leave(&self) -> Value {
+        let left = self.local.call(
+            "files.live_leave",
+            Self::page(json!({"close_if_alone": true})),
+        );
+        left.await.expect("leaves")
+    }
+
+    async fn until_open(&self, files: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.live.open() != files {
+            assert!(Instant::now() < deadline, "{} open", self.live.open());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// Review 2, finding 9: the number of one window says nothing of another's, and what one writes
+/// is told to the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_window_hears_of_its_own_edits_and_of_the_others_words() {
+    let core = Core::new();
+    assert_eq!(core.join().await["applied"], json!({}));
+    let mut second = core.follow();
+    assert_eq!(next_event(&mut second).await.expect("first")["text"], TEXT);
+    core.join().await;
+    assert_eq!(core.live.open(), 1, "one session for both windows");
+
+    let edited = core.write(Some("one"), 112, "<p id=d>by one</p>").await;
+    assert_eq!(edited["applied"], json!({"one": 112}));
+    assert_eq!(
+        edited["last_applied_edit_id"], 0,
+        "of nobody without a name"
+    );
+    let told = loop {
+        let event = next_event(&mut second).await.expect("told");
+        if event["text"].is_string() {
+            break event;
+        }
+    };
+    assert!(told["text"].as_str().expect("text").contains("by one"));
+    assert_eq!(
+        told["applied"],
+        json!({"one": 112}),
+        "111 of two is not in it"
+    );
+
+    let edited = core.write(Some("two"), 111, "<p id=e>by two</p>").await;
+    assert_eq!(edited["applied"], json!({"one": 112, "two": 111}));
+    let edited = core.write(None, 7, "<p id=f>by an older window</p>").await;
+    assert_eq!(edited["last_applied_edit_id"], 7);
+    assert_eq!(edited["applied"], json!({"one": 112, "two": 111}));
+
+    let saved = core
+        .local
+        .call("files.live_checkpoint", Core::page(json!({})))
+        .await
+        .expect("saves");
+    assert_eq!(saved["applied"], json!({"one": 112, "two": 111}));
+    assert_eq!(core.join().await["applied"], saved["applied"]);
+    for line in ["by one", "by two", "by an older window", "id=a"] {
+        once(&core.server.file_text(PAGE), line);
+    }
+}
+
+/// Two windows open the page in the same moment and write at once: one session, and both edits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_windows_that_open_a_page_at_once_share_it() {
+    let core = Core::new();
+    let (a, b) = tokio::join!(core.join(), core.join());
+    assert_eq!(
+        (&a["status"], &b["status"]),
+        (&json!("live"), &json!("live"))
+    );
+    assert_eq!(core.live.open(), 1);
+    for id in 1..=20_u64 {
+        let (ours, theirs) = (format!("<p id=a{id}>a</p>"), format!("<p id=b{id}>b</p>"));
+        let (a, b) = tokio::join!(
+            core.write(Some("a"), id, &ours),
+            core.write(Some("b"), id, &theirs)
+        );
+        assert_eq!(a["applied"]["a"], id);
+        assert_eq!(b["applied"]["b"], id);
+    }
+    let left = core.leave().await;
+    assert_eq!(left["closed"], false, "the other window has it");
+    assert_eq!(core.live.open(), 1);
+    let left = core.leave().await;
+    assert_eq!(core.live.open(), 0);
+    let text = left["text"].as_str().expect("text");
+    for id in 1..=20 {
+        once(text, &format!("<p id=a{id}>"));
+        once(text, &format!("<p id=b{id}>"));
+    }
+}
+
+/// A window that crashed, or was closed without a word, does not keep the page: its stream ends
+/// with it. One that only follows anew stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_that_is_gone_does_not_keep_the_page() {
+    let core = Core::new();
+    core.join().await;
+    let mut first = core.follow();
+    next_event(&mut first).await.expect("followed");
+    core.join().await;
+    let mut second = core.follow();
+    next_event(&mut second).await.expect("followed");
+    core.write(Some("one"), 1, "<p id=d>before the crash</p>")
+        .await;
+
+    // The first crashes; the second goes on.
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(core.live.open(), 1);
+    core.write(Some("two"), 1, "<p id=e>after it</p>").await;
+
+    // The second follows anew within the grace.
+    drop(second);
+    let mut again = core.follow();
+    next_event(&mut again).await.expect("followed again");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(core.live.open(), 1);
+
+    // It crashes too: the page is left, and what was written is saved.
+    drop(again);
+    core.until_open(0).await;
+    until_saved(&core).await;
+    for line in ["before the crash", "after it"] {
+        once(&core.server.file_text(PAGE), line);
+    }
+    assert!(!core.tablet.keeps_a_draft());
+    drop(core.source);
+}
+
+async fn until_saved(core: &Core) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !core.server.file_text(PAGE).contains("after it") {
+        assert!(Instant::now() < deadline, "not saved");
+        core.source.replica.sync_now();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The names of windows are bounded, and an unknown field is refused as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writers_remembered_are_the_last_ones() {
+    let core = Core::new();
+    core.join().await;
+    let mut last = Value::Null;
+    for n in 0..40_u64 {
+        last = core.write(Some(&format!("w{n}")), n + 1, "<i></i>").await;
+    }
+    let applied = last["applied"].as_object().expect("writers").clone();
+    assert_eq!(applied.len(), 32);
+    assert!(applied.contains_key("w39") && applied.contains_key("w8"));
+    assert!(!applied.contains_key("w7"));
+
+    for more in [
+        json!({"splices": [], "writer": "w".repeat(65)}),
+        json!({"splices": [], "writer": ""}),
+        json!({"splices": [], "wrter": "w"}),
+    ] {
+        let refused = core
+            .local
+            .call("files.live_edit", Core::page(more))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.code.as_str(), "INVALID_ARGUMENT");
+    }
+}

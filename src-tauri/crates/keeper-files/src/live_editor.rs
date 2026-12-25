@@ -53,6 +53,8 @@ const FILE_ORIGIN: &str = "keeper:live:file";
 const OWED_GRACE: Duration = Duration::from_secs(1);
 /// The least time between two drafts of one page, but for the one before the app is left.
 const DRAFT_EVERY: Duration = Duration::from_secs(1);
+/// How many writers of one page are remembered.
+const WRITERS_KEPT: usize = 32;
 
 /// How long `join` / `checkpoint` waits for a freshly opened or checkpointed `files_live` row
 /// to replicate into SQLite after a server command returns.
@@ -1325,6 +1327,7 @@ enum Standing {
 pub struct LiveSyncSnapshot {
     pub doc_version: u64,
     pub last_applied_edit_id: u64,
+    pub applied: BTreeMap<String, u64>,
     pub text_changed: bool,
     /// Moves with every change of the text that is not the page's own edit: what tells a
     /// follower that it has not seen this text, whoever read the change first.
@@ -1363,6 +1366,12 @@ pub struct LiveSession {
     row_version: Option<i64>,
     doc_version: u64,
     last_applied_edit_id: u64,
+    /// The highest edit of each writer that is in the document, and the writers by when they
+    /// were last heard.
+    applied: BTreeMap<String, u64>,
+    writers: VecDeque<String>,
+    /// How many windows have the page open over this session.
+    windows: usize,
     version_history: VersionHistory,
     /// Whether the file is a Keeperbook page.
     page: bool,
@@ -1433,6 +1442,7 @@ impl LiveSession {
                     link_state: link_word,
                     peers: Vec::new(),
                     doc_version: 0,
+                    applied: BTreeMap::new(),
                     message: None,
                 },
                 None,
@@ -1458,6 +1468,7 @@ impl LiveSession {
                         link_state: link_word,
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
                         message: Some(refusal_sentence("files_live.entry_not_found").to_owned()),
                     },
                     None,
@@ -1478,6 +1489,7 @@ impl LiveSession {
                         link_state: link_word,
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
                         message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1501,6 +1513,7 @@ impl LiveSession {
                         link_state: link_word,
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
                         message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1537,6 +1550,7 @@ impl LiveSession {
                             link_state: link_word,
                             peers: Vec::new(),
                             doc_version: 0,
+                            applied: BTreeMap::new(),
                             message: None,
                         },
                         None,
@@ -1558,6 +1572,7 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
                                 message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                             },
                             None,
@@ -1578,6 +1593,7 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
                                 message: Some(refusal_sentence("files_live.not_text").to_owned()),
                             },
                             None,
@@ -1598,6 +1614,7 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
                                 message: Some(TOO_MANY_OPEN_LIVE_MESSAGE.to_owned()),
                             },
                             None,
@@ -1618,6 +1635,7 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
                                 message: Some(
                                     refusal_sentence("files_live.agent_refused").to_owned(),
                                 ),
@@ -1652,6 +1670,7 @@ impl LiveSession {
                                             link_state: link_word,
                                             peers: Vec::new(),
                                             doc_version: 0,
+                                            applied: BTreeMap::new(),
                                             message: Some(READ_ONLY_LIVE_MESSAGE.to_owned()),
                                         },
                                         None,
@@ -1675,6 +1694,7 @@ impl LiveSession {
                                             link_state: link_word,
                                             peers: Vec::new(),
                                             doc_version: 0,
+                                            applied: BTreeMap::new(),
                                             message: None,
                                         },
                                         None,
@@ -1694,6 +1714,7 @@ impl LiveSession {
                                         link_state: link_word,
                                         peers: Vec::new(),
                                         doc_version: 0,
+                                        applied: BTreeMap::new(),
                                         message: Some(READ_ONLY_LIVE_MESSAGE.to_owned()),
                                     },
                                     None,
@@ -1734,6 +1755,7 @@ impl LiveSession {
                                     link_state: link_state_word(LinkState::Offline).to_owned(),
                                     peers: Vec::new(),
                                     doc_version: 0,
+                                    applied: BTreeMap::new(),
                                     message: Some(OFFLINE_LIVE_MESSAGE.to_owned()),
                                 },
                                 None,
@@ -1753,6 +1775,7 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
                                 message: extract_server_refusal_code(&err)
                                     .map(|c| refusal_sentence(c).to_owned()),
                             },
@@ -1788,6 +1811,7 @@ impl LiveSession {
                         link_state: link_state_word(source.replica.state().link).to_owned(),
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
                         message: Some(OFFLINE_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1846,6 +1870,7 @@ impl LiveSession {
                     link_state: link_state_word(source.replica.state().link).to_owned(),
                     peers: Vec::new(),
                     doc_version: 0,
+                    applied: BTreeMap::new(),
                     message: Some(refusal_sentence("files_live.invalid_crdt").to_owned()),
                 },
                 None,
@@ -1887,6 +1912,9 @@ impl LiveSession {
             row_version: row.row_version,
             doc_version: 1,
             last_applied_edit_id: 0,
+            applied: BTreeMap::new(),
+            writers: VecDeque::new(),
+            windows: 1,
             version_history: VersionHistory::new(
                 1,
                 server_text.clone(),
@@ -1965,6 +1993,7 @@ impl LiveSession {
             link_state: link_state_word(self.source.replica.state().link).to_owned(),
             peers: self.peers(),
             doc_version: self.doc_version,
+            applied: self.applied.clone(),
             message: self.message.clone(),
         }
     }
@@ -2292,6 +2321,82 @@ impl LiveSession {
         self.edit_at(None, 0, splices, flush)
     }
 
+    /// [`Self::edit_by`] of a caller that names no writer.
+    pub fn edit_at(
+        &mut self,
+        base_version: Option<u64>,
+        client_edit_id: u64,
+        splices: &[LiveTextSplice],
+        flush: bool,
+    ) -> LiveEditAnswer {
+        self.edit_by(None, base_version, client_edit_id, splices, flush)
+    }
+
+    /// Edit `client_edit_id` of `writer` is in the document: of that writer alone, for two
+    /// windows count by themselves.
+    fn note_applied(&mut self, writer: Option<&str>, client_edit_id: u64) {
+        let Some(writer) = writer else {
+            self.last_applied_edit_id = self.last_applied_edit_id.max(client_edit_id);
+            return;
+        };
+        let held = self.applied.entry(writer.to_owned()).or_default();
+        *held = (*held).max(client_edit_id);
+        self.writers.retain(|heard| heard != writer);
+        self.writers.push_back(writer.to_owned());
+        while self.writers.len() > WRITERS_KEPT {
+            if let Some(oldest) = self.writers.pop_front() {
+                self.applied.remove(&oldest);
+            }
+        }
+    }
+
+    /// How many windows have the page open: what one of them writes is news to the others.
+    pub fn set_windows(&mut self, windows: usize) {
+        self.windows = windows;
+    }
+
+    fn tell_the_other_windows(&mut self) {
+        if self.windows > 1 {
+            self.text_seq = self.text_seq.saturating_add(1);
+        }
+    }
+
+    /// Another window opens the page over this session. `None`: the session is of no use to it
+    /// any more, and it opens the file by itself.
+    pub fn join_again(&mut self, unsaved: Option<LiveUnsavedDraft>) -> Option<LiveJoinAnswer> {
+        let _ = self.sync_from_replica(now_ms());
+        if self.closed || self.role == LiveRole::None || self.refused_code.is_some() {
+            return None;
+        }
+        if let Some(draft) = unsaved.filter(|_| self.role == LiveRole::Editor) {
+            let current = self.doc.text();
+            let splices = merge_texts(self.page, &draft.base_text, &draft.draft_text, &current);
+            if !splices.is_empty() {
+                let _ = self.edit(&splices, true);
+                self.doc.stop_undo_capture();
+            }
+        }
+        Some(self.join_answer())
+    }
+
+    /// One of several windows leaves: the others keep the page, and it takes the text with it.
+    pub fn hand_over(&mut self) -> LiveLeaveAnswer {
+        let _ = self.flush_now();
+        let text = self.doc.text();
+        let dirty = self.is_dirty_text(&text);
+        LiveLeaveAnswer {
+            saved_text: if dirty {
+                self.last_checkpointed_text.clone()
+            } else {
+                text.clone()
+            },
+            text,
+            dirty,
+            closed: false,
+            message: None,
+        }
+    }
+
     /// Applies local UTF-16 splices anchored at `base_version` with full atomic pre-validation
     /// (review Findings 1 & 2):
     /// - If `base_version` is `Some(bv)` and `bv` is no longer in the bounded version history,
@@ -2300,8 +2405,9 @@ impl LiveSession {
     ///   using [`compute_three_way_splices`] and returns `text: Some(merged_text)`.
     /// - Validates EVERY splice and the 512 KiB UTF-8 byte bound BEFORE mutating `self.doc` so
     ///   a refusal never partially applies splices or rolls back an earlier undo batch.
-    pub fn edit_at(
+    pub fn edit_by(
         &mut self,
+        writer: Option<&str>,
         base_version: Option<u64>,
         client_edit_id: u64,
         splices: &[LiveTextSplice],
@@ -2323,6 +2429,7 @@ impl LiveSession {
             return LiveEditAnswer {
                 doc_version: self.doc_version,
                 last_applied_edit_id: self.last_applied_edit_id,
+                applied: self.applied.clone(),
                 accepted: false,
                 text: Some(self.doc.text()),
                 dirty: self.is_dirty(),
@@ -2346,6 +2453,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2367,6 +2475,7 @@ impl LiveSession {
                     return LiveEditAnswer {
                         doc_version: self.doc_version,
                         last_applied_edit_id: self.last_applied_edit_id,
+                        applied: self.applied.clone(),
                         accepted: false,
                         text: Some(self.doc.text()),
                         dirty: self.is_dirty(),
@@ -2390,6 +2499,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2413,6 +2523,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(current_text),
                             dirty: self.is_dirty(),
@@ -2431,6 +2542,7 @@ impl LiveSession {
                     return LiveEditAnswer {
                         doc_version: self.doc_version,
                         last_applied_edit_id: self.last_applied_edit_id,
+                        applied: self.applied.clone(),
                         accepted: false,
                         text: Some(current_text),
                         dirty: self.is_dirty(),
@@ -2452,6 +2564,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2471,9 +2584,8 @@ impl LiveSession {
                     current_text.encode_utf16().count(),
                     &rebased,
                 ));
-                if client_edit_id > self.last_applied_edit_id {
-                    self.last_applied_edit_id = client_edit_id;
-                }
+                self.note_applied(writer, client_edit_id);
+                self.tell_the_other_windows();
                 rebased_reply_text = Some(post_text);
                 self.pending_local_edits = true;
                 if self.last_edit_at.is_none() {
@@ -2503,6 +2615,7 @@ impl LiveSession {
                             return LiveEditAnswer {
                                 doc_version: self.doc_version,
                                 last_applied_edit_id: self.last_applied_edit_id,
+                                applied: self.applied.clone(),
                                 accepted: false,
                                 text: Some(current_text),
                                 dirty: self.is_dirty(),
@@ -2522,6 +2635,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(current_text),
                             dirty: self.is_dirty(),
@@ -2542,6 +2656,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2568,6 +2683,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2589,9 +2705,8 @@ impl LiveSession {
 
                 let scripts = splices.iter().map(script_of_splice).collect();
                 self.doc_version = self.doc_version.saturating_add(1);
-                if client_edit_id > self.last_applied_edit_id {
-                    self.last_applied_edit_id = client_edit_id;
-                }
+                self.note_applied(writer, client_edit_id);
+                self.tell_the_other_windows();
                 self.version_history
                     .push(self.doc_version, Change::Exact(scripts));
                 self.pending_local_edits = true;
@@ -2599,8 +2714,8 @@ impl LiveSession {
                     self.last_edit_at = Some(Instant::now());
                 }
             }
-        } else if client_edit_id > self.last_applied_edit_id {
-            self.last_applied_edit_id = client_edit_id;
+        } else {
+            self.note_applied(writer, client_edit_id);
         }
 
         let due = flush
@@ -2623,6 +2738,7 @@ impl LiveSession {
         LiveEditAnswer {
             doc_version: self.doc_version,
             last_applied_edit_id: self.last_applied_edit_id,
+            applied: self.applied.clone(),
             accepted: true,
             text: rebased_reply_text,
             dirty,
@@ -2726,6 +2842,7 @@ impl LiveSession {
         let text = self.doc.text();
         if changed {
             self.new_version(Vec::new());
+            self.tell_the_other_windows();
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
@@ -2742,6 +2859,7 @@ impl LiveSession {
         let text = self.doc.text();
         if changed {
             self.new_version(Vec::new());
+            self.tell_the_other_windows();
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
@@ -2800,6 +2918,7 @@ impl LiveSession {
                     text,
                     doc_version: self.doc_version,
                     last_applied_edit_id: self.last_applied_edit_id,
+                    applied: self.applied.clone(),
                     dirty: false,
                     no_eligible_writer: false,
                     message: None,
@@ -2848,6 +2967,7 @@ impl LiveSession {
                                 text,
                                 doc_version: self.doc_version,
                                 last_applied_edit_id: self.last_applied_edit_id,
+                                applied: self.applied.clone(),
                                 dirty: false,
                                 no_eligible_writer: false,
                                 message: None,
@@ -3159,6 +3279,7 @@ impl LiveSession {
         LiveSyncSnapshot {
             doc_version: self.doc_version,
             last_applied_edit_id: self.last_applied_edit_id,
+            applied: self.applied.clone(),
             text_changed,
             text_seq: self.text_seq,
             text: current_text,
