@@ -40,10 +40,10 @@ use crate::protocol::tag::normalise;
 pub(crate) mod entry_edits;
 pub(crate) use entry_edits::{content_of, Item};
 pub use entry_edits::{DocumentFacts, DocumentLink, DocumentReader, DocumentRules, UNCHANGED};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 #[path = "../export.rs"]
 pub(crate) mod export;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 pub use export::port as bundle;
 #[path = "../notes.rs"]
 pub(crate) mod notes;
