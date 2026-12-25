@@ -252,7 +252,7 @@ export class LiveFileSession {
   private outbox: number | null = 0;
   private applied: number | null = null;
   private calling = false;
-  private heldEvent: RawLiveFollowEvent | null = null;
+  private heldEvents: RawLiveFollowEvent[] = [];
   private pumpPromise: Promise<void> | null = null;
   private wantImmediateFlush = false;
   private remoteChangeListeners = new Set<(change: ChangeSet) => void>();
@@ -533,7 +533,8 @@ export class LiveFileSession {
           if (this.disposed) return;
           if (this.writer !== null && this.calling) {
             // Whether it has the edit that is out, only the edit's answer tells.
-            this.heldEvent = { ...ev, text: ev.text ?? this.heldEvent?.text ?? null };
+            // One by one: the text of one is not the text of the next one's version.
+            this.heldEvents.push(ev);
             return;
           }
           this.takeEvent(ev);
@@ -666,7 +667,7 @@ export class LiveFileSession {
   private async edit(input: object): Promise<RawLiveEditAnswer> {
     const callRaw = this.client.call as (op: string, input: unknown) => Promise<unknown>;
     const asked = { target: this.target, entry_id: this.entryId, ...input };
-    // Until its answer was worked in ({@link takeHeldEvent}), not only until it came.
+    // Until its answer was worked in ({@link takeHeldEvents}), not only until it came.
     this.calling = true;
     if (this.writer !== null && !withoutWriters.has(this.client)) {
       try {
@@ -684,11 +685,11 @@ export class LiveFileSession {
   }
 
   /** What the core told while an edit was out. */
-  private takeHeldEvent(): void {
-    const { heldEvent } = this;
+  private takeHeldEvents(): void {
+    const { heldEvents } = this;
     this.calling = false;
-    this.heldEvent = null;
-    if (heldEvent !== null && !this.disposed) this.takeEvent(heldEvent);
+    this.heldEvents = [];
+    for (const event of heldEvents) if (!this.disposed) this.takeEvent(event);
   }
 
   private noteAnswer(res: RawLiveEditAnswer, edited: boolean): void {
@@ -738,7 +739,7 @@ export class LiveFileSession {
             // The follow stream tells the person; the letters stay in the core.
             logFailure("files.live_flush")(error);
           }
-          this.takeHeldEvent();
+          this.takeHeldEvents();
           // Written, or asked to be flushed, while that answer was out: nobody else would send it.
           if (this.collab.hasUnsent || this.wantImmediateFlush) continue;
         }
@@ -801,7 +802,7 @@ export class LiveFileSession {
           message: res.message ?? this.state.message,
         });
         this.dispatchRemoteViewChange(viewChange);
-        this.takeHeldEvent();
+        this.takeHeldEvents();
         continue;
       }
 
@@ -818,7 +819,7 @@ export class LiveFileSession {
           peers: this.collab.mapPeersToView(this.rawPeers),
         });
         this.dispatchRemoteViewChange(viewChange);
-        this.takeHeldEvent();
+        this.takeHeldEvents();
         resyncRetries += 1;
         if (resyncRetries <= 4) {
           continue;
@@ -854,7 +855,7 @@ export class LiveFileSession {
         roleLost: roleLost || this.state.roleLost,
       });
       this.dispatchRemoteViewChange(viewChange);
-      this.takeHeldEvent();
+      this.takeHeldEvents();
       break;
     }
   }
