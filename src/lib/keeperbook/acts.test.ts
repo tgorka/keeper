@@ -174,6 +174,22 @@ describe("two texts nobody can order", () => {
     expect(together(live, live)).toBe(live);
   });
 
+  it("put a new word beside one that begins alike, never inside it", () => {
+    const typed = (from: string, to: string, onto: string) => {
+      const [was, is] = [from, to].map((html) => parsePage(page([band("b1", words("t1", html))])));
+      const box = parsePage(
+        replay(page([band("b1", words("t1", onto))]), [actBetween(was, is, null)]),
+      ).elements.get(pid("t1"));
+      return box?.type === "text" ? box.html : "";
+    };
+    expect(typed("red wine", "red wind wine", "red old wine cellar")).toBe(
+      "red wind old wine cellar",
+    );
+    expect(typed("wine", "wind wine", "wine wine")).toBe("wind wine wine");
+    // Both typed on in one word: its letters are brought together.
+    expect(typed("red", "reds", "bred")).toBe("breds");
+  });
+
   it("join words as words: the one that holds the other, else both", () => {
     const joined = (theirs: string, mine: string) => {
       const box = parsePage(
@@ -185,6 +201,9 @@ describe("two texts nobody can order", () => {
     expect(joined("red peer wine", "red pee")).toBe("red peer wine");
     expect(joined("red cat sits", "red dog sits")).toBe("red cat dog sits");
     expect(joined("cat", "dog")).toBe("cat dog");
+    // Its letters stand there in this order, and it is lost all the same.
+    expect(joined("red one", "red ocean and me")).toBe("red one ocean and me");
+    expect(joined("a", "cat")).toBe("a cat");
     expect(joined("a <b>bold</b> one", "a <b>bold</b> one more")).toBe("a <b>bold</b> one more");
   });
 

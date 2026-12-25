@@ -28,13 +28,17 @@ export interface Recovered {
 export function recovered(file: FileText | null, kept: readonly KeptJournal[]): Recovered | null {
   let now: Recovered | null =
     file === null ? null : { text: file.text, revision: file.revision, ahead: false, erased: {} };
+  // What any of the windows saw going does not come back out of the page another one had.
+  const erased: Erased = Object.assign(
+    {},
+    ...kept.map(({ head, text }) => ({ ...text?.erased, ...head.erased })),
+  );
   for (const { text: stand } of kept) {
     if (stand === null) continue;
     if (now === null) {
-      now = stand;
+      now = { ...stand, erased };
       continue;
     }
-    const erased: Erased = { ...now.erased, ...stand.erased };
     now = { ...now, erased };
     const movedOn: boolean =
       stand.revision !== null && now.revision !== null && isLater(now.revision, stand.revision);

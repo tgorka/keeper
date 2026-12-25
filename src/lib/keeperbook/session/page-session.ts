@@ -247,11 +247,14 @@ export class Page {
     this.erased = { ...opening.erased };
     let { doc } = this.inner;
     this.inner.subscribe((change) => {
+      const gone: Record<string, number> = {};
       for (const id of change.touched ?? doc.elements.keys()) {
         const was = doc.elements.get(id);
         if (change.doc.elements.has(id)) delete this.erased[id];
-        else if (was !== undefined) this.erased[id] = was.rev;
+        else if (was !== undefined) gone[id] = was.rev;
       }
+      Object.assign(this.erased, gone);
+      if (change.origin === "remote" && Object.keys(gone).length > 0) this.journal.saw(gone);
       doc = change.doc;
     });
     this.at = opening.place;

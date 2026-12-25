@@ -86,11 +86,11 @@ function ofBand(element: PageElement, band: string): PageElement {
   return Object.assign(next, { band });
 }
 
-/** Tokens put together to whole words, each with the space before it. */
+/** Tokens put together to whole words, each with the space before it; the first one is given one ({@link fromWords}). */
 function wordTokens(html: string): string[] {
   const words: string[] = [];
   let open = false;
-  for (const token of htmlTokens(html)) {
+  for (const token of htmlTokens(` ${html}`)) {
     const tag = token.startsWith("<");
     const space = /^(?:\s|&nbsp;)$/.test(token);
     if (tag || space || !open) words.push(token);
@@ -99,6 +99,9 @@ function wordTokens(html: string): string[] {
   }
   return words;
 }
+
+/** The text of such words. */
+const fromWords = (words: readonly string[]): string => words.join("").replace(/^ /, "");
 
 /** How often each word stands in `words`, whatever space is before it. */
 function counted(words: readonly string[]): Map<string, number> {
@@ -126,7 +129,7 @@ function missingOf(
  * The words of `after`, but for those that `now` has already: whole words wherever they stand, since others write
  * between them, and letters inside a word where they were typed.
  */
-function untypedWords(before: string, after: string, now: string): string[] {
+function untypedWords(before: string, after: string, now: string): string {
   const was = wordTokens(before);
   const [had, there] = [counted(was), counted(wordTokens(now))];
   const left: string[] = [];
@@ -140,9 +143,8 @@ function untypedWords(before: string, after: string, now: string): string[] {
     at = to;
   }
   left.push(...was.slice(at));
-  return untyped(
-    ...([before, left.join(""), now].map(htmlTokens) as [string[], string[], string[]]),
-  );
+  const [letters, wanted, theirs] = [before, fromWords(left), now].map(htmlTokens);
+  return untyped(letters, wanted, theirs).join("");
 }
 
 /** The words of `after`, but for what of them `now` has already where it was typed. */
@@ -163,6 +165,21 @@ function untyped(before: readonly string[], after: readonly string[], now: reado
   return left;
 }
 
+/**
+ * What was changed from `was` to `wanted`, done on `theirs`: by whole words, so that a new word never lands inside a
+ * neighbour that begins alike; letter by letter where both changed the same word.
+ */
+function carryWords(was: string, wanted: string, theirs: string): string {
+  const words = [was, wanted, theirs].map(wordTokens);
+  const changed = (other: readonly string[]) => diffTokens(words[0], other);
+  const both = changed(words[1]).some((mine) =>
+    changed(words[2]).some((one) => one.from < mine.to && mine.from < one.to),
+  );
+  if (!both) return fromWords(carryOver(words[0], words[1], words[2]));
+  const [base, mine, there] = [was, wanted, theirs].map(htmlTokens);
+  return carryOver(base, mine, there).join("");
+}
+
 /** One act on one element, done again on it as it is `now`. */
 function again(
   before: PageElement | null,
@@ -180,10 +197,9 @@ function again(
   if (now === null) return after;
   let [from, to] = [before, after];
   if (from.type === "text" && to.type === "text" && now.type === "text") {
-    const [was, mine, theirs] = [from.html, to.html, now.html].map(htmlTokens);
     // The words by themselves, the rest of the box as any other element.
-    const wanted = mayBeThere ? untypedWords(from.html, to.html, now.html) : mine;
-    const html = carryOver(was, wanted, theirs).join("");
+    const wanted = mayBeThere ? untypedWords(from.html, to.html, now.html) : to.html;
+    const html = carryWords(from.html, wanted, now.html);
     now = { ...now, html };
     from = { ...from, html };
     to = { ...to, html };
@@ -274,16 +290,22 @@ function carriedMeta(before: PageMeta, after: PageMeta, now: PageMeta): PageMeta
   return same ? now : { title, template, width };
 }
 
-/** Whether every letter of `part` stands in `whole`, in this order. */
-function within(part: readonly string[], whole: readonly string[]): boolean {
-  let at = 0;
-  for (const letter of whole) if (at < part.length && part[at] === letter) at += 1;
-  return at === part.length;
+/** Whether each of `words` stands among `others`, as it is or typed on: `pee` in `peer`. A single letter is a word. */
+function within(words: readonly string[], others: readonly string[]): boolean {
+  const left = others.map((one) => one.trim());
+  return words.every((one) => {
+    const word = one.trim();
+    const at = left.findIndex(
+      (other) => other === word || (word.length > 1 && other.startsWith(word)),
+    );
+    if (at >= 0) left.splice(at, 1);
+    return at >= 0;
+  });
 }
 
 /**
- * The words of two texts of one box, neither known to be the newer. Where they differ the one that holds the other
- * counts, else both stand, each as a word: letters of two people mixed into one word are nobody's.
+ * The words of two texts of one box, neither known to be the newer. Where they differ the one that holds all of the
+ * other counts, else both stand, each as a word: letters of two people mixed into one word are nobody's.
  */
 function bothWords(theirs: string, mine: string): string {
   const own = wordTokens(theirs);
@@ -295,14 +317,13 @@ function bothWords(theirs: string, mine: string): string {
     const was = own.slice(from, to);
     // Words both have stand once, though in another order.
     const added = missingOf(insert, none, there);
-    const [a, b] = [was, added].map((words) => htmlTokens(words.join("")));
-    if (within(b, a)) all.push(...was);
-    else if (within(a, b)) all.push(...added);
-    else all.push(...was, /^\s/.test(added[0]) ? "" : " ", ...added);
+    if (within(added, was)) all.push(...was);
+    else if (within(was, added)) all.push(...added);
+    else all.push(...was, ...added);
     at = to;
   }
   all.push(...own.slice(at));
-  return sanitizeHtml(all.join(""));
+  return sanitizeHtml(fromWords(all));
 }
 
 /**

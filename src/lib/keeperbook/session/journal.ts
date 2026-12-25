@@ -4,7 +4,7 @@
  * a journal, and nothing else may say "saved on this device" than {@link Journal.kept}.
  */
 import { logFailure } from "@/lib/failure";
-import type { PageAct } from "../acts";
+import type { Erased, PageAct } from "../acts";
 import {
   type Handed,
   type JournalChange,
@@ -30,7 +30,7 @@ export interface Orphan extends KeptJournal {
 
 export type JournalStart = Omit<
   JournalHead,
-  "id" | "owner" | "handed" | "live" | "strays" | "changedMs"
+  "id" | "owner" | "handed" | "live" | "erased" | "strays" | "changedMs"
 >;
 
 export class Journal {
@@ -64,6 +64,7 @@ export class Journal {
     this.now = {
       handed: [],
       live: 0,
+      erased: {},
       strays: [],
       ...start,
       owner,
@@ -155,13 +156,15 @@ export class Journal {
       return { ...owed, gone: [...gone, journal] };
     }
     this.headKept = true;
-    const change: JournalChange = {
+    const change: { -readonly [K in keyof JournalChange]: JournalChange[K] } = {
       ...owed,
       heads: [this.now],
       acts: this.acts.map(({ g, act }) => ({ journal, g, act })),
     };
     if (stand === null) return change;
     this.textKept = true;
+    this.now = { ...this.now, erased: {} };
+    change.heads = [this.now];
     return { ...change, texts: [{ ...stand, id: journal }] };
   }
 
@@ -189,7 +192,8 @@ export class Journal {
     }
     if (!this.textKept) {
       this.textKept = true;
-      change = { ...change, texts: [{ ...before, id: journal }] };
+      this.now = { ...this.now, erased: {} };
+      change = { ...change, heads: [this.now], texts: [{ ...before, id: journal }] };
     }
     void this.commit(change, g);
   }
@@ -279,6 +283,13 @@ export class Journal {
 
   leftLive(): void {
     this.now = { ...this.now, live: this.last };
+    void this.writeHead();
+  }
+
+  /** These were seen to go from the page, each at its revision. */
+  saw(erased: Erased): void {
+    if (!this.holdsWork || !this.textKept) return;
+    this.now = { ...this.now, erased: { ...this.now.erased, ...erased } };
     void this.writeHead();
   }
 
