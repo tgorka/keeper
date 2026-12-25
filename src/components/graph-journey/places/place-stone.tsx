@@ -45,7 +45,8 @@ import type {
 import { PlaceGlyph } from "./icons";
 import { ActButton, type Acts, fades, PlaceRows, useActs, useNow, useScrolled } from "./place-row";
 
-/** What stands on the stone of the pins comes with the stone. */
+/** What stands on the map's own stones comes with the stone, not with the map. */
+export { historyRows } from "./history-rows";
 export { pinsFace } from "./pins-stone";
 
 interface FromPlace {

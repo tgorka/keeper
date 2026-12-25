@@ -80,7 +80,7 @@ export const MOST_VISITS = 100;
 export const NO_VISITS: Visits = { back: [], forward: [] };
 
 /** What a question asks, without what it is called: two that ask the same have one answer. */
-function asks(question: SearchQuestion): string {
+export function asks(question: SearchQuestion): string {
   const set = (values: readonly string[]) => [...values].sort();
   return JSON.stringify([
     question.text,
@@ -120,7 +120,7 @@ function put(stack: readonly Visit[], visit: Visit): Visit[] {
 }
 
 /** `stack` without the visits next in line that lead to where the person stands already. */
-function past(stack: readonly Visit[], here: Visit): Visit[] {
+export function past(stack: readonly Visit[], here: Visit): Visit[] {
   let end = stack.length;
   while (end > 0 && sameVisit(stack[end - 1], here)) end -= 1;
   return stack.slice(0, end);
@@ -139,6 +139,17 @@ export function step(visits: Visits, from: Visit, way: Way): Step {
   return way === "back"
     ? { visits: { back: ahead, forward: put(visits.forward, from) }, to }
     : { visits: { back: put(visits.back, from), forward: ahead }, to };
+}
+
+/**
+ * Straight to the visit at `at` of the stack that way, as if by single steps: the ones between lie
+ * the other way then. `null` where it runs out before that, and nothing between has moved.
+ */
+export function stepTo(visits: Visits, from: Visit, way: Way, at: number): Step {
+  const near = step(visits, from, way);
+  if (near.to === null || near.visits[way].length <= at) return near;
+  const far = stepTo(near.visits, near.to, way, at);
+  return far.to === null ? { visits, to: null } : far;
 }
 
 export const stepBack = (visits: Visits, from: Visit): Step => step(visits, from, "back");

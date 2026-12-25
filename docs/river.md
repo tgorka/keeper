@@ -28,6 +28,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
 | Pins | a stone of its own | how many there are | everything you pinned: what has a flag first, then the rest in the order you pinned it, each with its drive and what it says now; one press opens it |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
+| History | a stone of its own | how many visits are kept | where you were, by day, the newest first; each leads there again; `Remove`, `Empty the history`, and `Remember where I was`, on at first |
 
 - **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
   by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
@@ -124,6 +125,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   `Unpin` ends both. A slot keeps its place when another empties, and the same menu moves a flag.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
   bring back the filter, the row and the place in the list. Pausing, marking seen or changing the light is no step.
+- **The narrow part beside an arrow lists the places that way**, the nearest fifteen, in this window. A long press, a right
+  press or `↓` on the arrow does the same. Choosing one leads straight there; the places between lie the other way then.
+- **`Whole history`** at the end of that list is the stone History: the last 500 places you came to and files you opened, also
+  after keeper was closed. A step back or forward is not written there, nor is a search while you still write it. What is gone
+  or not here now says so when you press it.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
 - **Marking a notice seen** is about you: what caused it stays until it is settled.
 - **On a drive's node stands what is that drive's.** Activity, Sync, Jobs and Notifications say on the stone of some of your
@@ -157,8 +163,11 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   and Back leads from one person to the list.
 
 Pins, kept searches, their commands and seen notices are private to this device and shared by every window of keeper on it
-(`ui.journey_places`). A node's own window shows the flags of folders, files and kept searches; features have theirs in
-keeper's main window. The web page has no flags; Back, Forward and relationships work there.
+(`ui.journey_places`). So is the history (`ui.journey_history`): it is in no drive and on no server, no program and no agent
+can read it, and no log names what is in it. Turning it off empties it
+([D-114](decisions/D-114-a-window-steps-back-and-the-device-remembers.md)). A node's own window shows the flags of folders,
+files and kept searches; features have theirs in keeper's main window. The web page has no flags and no history; Back,
+Forward, their lists and relationships work there.
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in

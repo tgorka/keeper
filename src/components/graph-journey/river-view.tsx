@@ -215,6 +215,7 @@ import {
   usePressed,
   VARIANT_ENTRIES,
   WATER_INSPECTOR,
+  WAYS_BACK,
 } from "./pressed";
 import {
   containsEdge,
@@ -2046,6 +2047,12 @@ export default function RiverView({
       ),
     [port],
   );
+  // Nobody asked for it, so its failure is the log's.
+  const waysBack = usePressed(WAYS_BACK, frame !== null, { refuse: NEVER });
+  /** The stone of the kept history, once it is here and where one is kept. */
+  const [history, setHistory] = useState<readonly PlaceVm[]>([]);
+  /** Writes down a file that is opened. */
+  const fileOpened = useRef<((node: GraphRiverNodeVm) => void) | null>(null);
   const own = useCallback(
     (feeds: readonly PlaceVm[], doc: PlacesDoc, pinned: PlaceFace | null): readonly PlaceVm[] => {
       const searches =
@@ -2064,6 +2071,7 @@ export default function RiverView({
                 forget: forgetSearch,
                 open: (question) => askNow.current(question),
               }),
+              ...history,
             ];
       const pins = port === undefined ? null : pinsPlace(doc, pinned);
       // A window of one node has no feature's flag (JP/AD-3): the light and Motion are in Options.
@@ -2085,7 +2093,7 @@ export default function RiverView({
         ...searches,
       ];
     },
-    [port, light, setLight, motion, toggleMotion, answers, recent, forgetSearch],
+    [port, light, setLight, motion, toggleMotion, answers, recent, forgetSearch, history],
   );
   const searchReading = useCallback(
     ({ id }: SavedSearch) => keptReading(answers[id] ?? UNREAD),
@@ -2938,6 +2946,7 @@ export default function RiverView({
       gone,
     });
     if (gone()) return;
+    if (!became || became === "show") fileOpened.current?.(node);
     if (became !== "show") setRefusal(became?.refusal ?? null);
     else if (shell?.nodeOpen !== undefined) {
       const at = [{ server: drive.server, domain: drive.domain, node: id }];
@@ -2971,6 +2980,7 @@ export default function RiverView({
       return;
     }
     if (shell === undefined) return;
+    fileOpened.current?.(node);
     if (resolveFileOpenMode(mode, fileWindowsOpen, openInWindowDefault) === "window") {
       void openFileWindow(node, shell.openWindow);
       return;
@@ -4452,6 +4462,20 @@ export default function RiverView({
                   forward={walk.forward}
                   onBack={walk.goBack}
                   onForward={walk.goForward}
+                  unfold={waysBack?.waysBack({
+                    port,
+                    atlas,
+                    walk,
+                    places,
+                    search,
+                    menu: contextMenu,
+                    openButtonMenu,
+                    goTarget,
+                    askFrom,
+                    setRefusal,
+                    setHistory,
+                    fileOpened,
+                  })}
                 />
                 <Breadcrumb
                   path={crumbs}
