@@ -843,6 +843,7 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
   let husks: Map<string, string[]> | null = null;
   let band = NO_BAND;
   let early = false;
+  let unread: Set<string> | null = null;
   for (const line of lines) {
     for (const token of line.tokens) {
       if (token.t === "element") {
@@ -868,8 +869,14 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
         main = token.value;
       }
     }
+    if (line.unread) {
+      unread ??= new Set();
+      unread.add(band);
+    }
   }
   if (bands.length === 0) bands.push({ id: NO_BAND });
+  // What stands above the first band is counted there, as elements are.
+  if (unread?.delete(NO_BAND)) unread.add(bands[0].id);
   const meta = readMeta(title, main);
   for (let i = 0; early && i < homes.length && homes[i] === NO_BAND; i += 1) homes[i] = bands[0].id;
   // Nearly every page has each element once; only then is one map enough.
@@ -891,7 +898,19 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
     meta: sameMeta && old !== undefined ? old : meta,
     bands: sameBands && previous !== null ? previous.bands : bands,
     elements,
+    unread: sameIds(previous?.unread, unread),
   };
+}
+
+const NOTHING: ReadonlySet<string> = new Set();
+
+function sameIds(
+  before: ReadonlySet<string> | undefined,
+  now: ReadonlySet<string> | null,
+): ReadonlySet<string> {
+  if (now === null) return NOTHING;
+  const same = before?.size === now.size && [...now].every((id) => before.has(id));
+  return same && before !== undefined ? before : now;
 }
 
 /**

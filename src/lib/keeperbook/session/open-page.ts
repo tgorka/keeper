@@ -189,6 +189,7 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
     touch: (elementId) => page.touch(elementId),
     imageUrl: (src) => page.imageUrl(src),
     addImage: (file) => page.addImage(file),
+    picture: (src) => page.picture(src),
     flush: () => page.flush(),
     retry: () => page.retry(),
     get place() {

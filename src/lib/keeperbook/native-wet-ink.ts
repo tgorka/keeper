@@ -43,26 +43,65 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
   if (!on || holder !== self) {
     return null;
   }
+  /** Asked for: words go to the layer. */
   let up = true;
-  const mine = (step: WetInkStepVm): void => {
-    if (up && holder === self) {
-      void say(step);
-    }
+  /** The layer itself said that it is up. Only `start` tells: the layer takes a look also while it is down. */
+  let confirmed = true;
+  /** The last look sent, and whether the layer has it. */
+  let look = 0;
+  let lookTaken = false;
+  const mine = () => up && holder === self;
+
+  const start = (): void => {
+    up = true;
+    holder = self;
+    confirmed = false;
+    void say({ kind: "start" }).then((answer) => {
+      if (!mine()) {
+        return;
+      }
+      confirmed = answer;
+      if (!answer) {
+        // Down: the next style asks again.
+        up = false;
+        holder = null;
+      }
+    });
   };
+
   return {
+    get drawing() {
+      return mine() && confirmed && lookTaken;
+    },
     setStyle: (style) => {
       // A page that was hidden let the layer go and takes it again, unless another page has it.
       if (!up && holder === null) {
-        up = true;
-        holder = self;
-        void say({ kind: "start" });
+        start();
       }
-      mine(lookOf(style));
+      if (!mine()) {
+        return;
+      }
+      look += 1;
+      const sent = look;
+      lookTaken = false;
+      void say(lookOf(style)).then((answer) => {
+        if (sent === look) {
+          lookTaken = answer;
+        }
+      });
     },
-    dried: () => mine({ kind: "dried" }),
+    dried: () => {
+      if (mine()) {
+        void say({ kind: "dried" });
+      }
+    },
     release: () => {
-      mine({ kind: "release" });
+      if (mine()) {
+        void say({ kind: "release" });
+      }
       up = false;
+      confirmed = false;
+      lookTaken = false;
       if (holder === self) {
         holder = null;
       }

@@ -1,21 +1,10 @@
+import { copyClip, readClip } from "./clipboard";
 import type { PointerInput } from "./pointer-input";
-import type { LooseElement } from "./selection-ops";
 import type { Stage } from "./stage";
 import { ZOOM_STEP } from "./view";
 
 /** Pixels an arrow key moves the page. */
 const ARROW = 60;
-const CLIP_TYPE = "application/x-keeperbook-clip";
-
-/**
- * What was copied. The system's clipboard gets only a token: any page can write to it, and what it holds never
- * becomes part of a page (INV-2). Pictures and words from elsewhere are the text layer's.
- */
-let clip: {
-  readonly token: string;
-  readonly loose: readonly LooseElement[];
-  pasted: number;
-} | null = null;
 
 const isEditing = (target: EventTarget | null) =>
   target instanceof Element &&
@@ -43,7 +32,7 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
   on("pointerup", (e) => pointers.up(e));
   on("pointercancel", (e) => pointers.cancel(e));
   on("pointerleave", (e) => pointers.leave(e));
-  on("lostpointercapture", (e) => pointers.up(e));
+  on("lostpointercapture", (e) => pointers.lost(e));
   on("contextmenu", (e) => {
     // The pen's button and a long touch raise it; a text box keeps its own.
     if (!isEditing(e.target)) {
@@ -162,20 +151,74 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     if (isEditing(e.target) || stage.selected.size === 0 || !e.clipboardData) {
       return false;
     }
-    clip = { token: crypto.randomUUID(), loose: stage.selectedLoose(), pasted: 0 };
-    e.clipboardData.setData(CLIP_TYPE, clip.token);
+    copyClip(e.clipboardData, stage.page, stage.input.clipboard, stage.selectedLoose());
     e.preventDefault();
     return true;
   };
   on("paste", (e) => {
-    if (isEditing(e.target) || !clip || e.clipboardData?.getData(CLIP_TYPE) !== clip.token) {
+    if (isEditing(e.target)) {
+      return;
+    }
+    const pasted = readClip(e.clipboardData, stage.page, stage.input.clipboard);
+    if (pasted.kind === "other") {
+      // Pictures and words from elsewhere are the text layer's.
       return;
     }
     e.preventDefault();
     e.stopPropagation();
-    clip.pasted += 1;
-    stage.paste(clip.loose, clip.pasted);
+    if (!stage.input.writable) {
+      return;
+    }
+    if (pasted.kind === "refused") {
+      stage.say("This was copied somewhere else and can’t be pasted here.");
+    } else if (pasted.kind === "beside") {
+      stage.paste(pasted.loose, pasted.times);
+    } else {
+      const { page } = stage;
+      void pasted.bring().then(({ loose, missing }) => {
+        if (signal.aborted || stage.page !== page) {
+          return;
+        }
+        stage.pasteHere(loose);
+        if (missing > 0) {
+          const what = missing === 1 ? "A picture" : `${missing} pictures`;
+          stage.say(`${what} could not be copied.`);
+        }
+      });
+    }
   });
+
+  // The browser scrolls a box to show a caret, also one that hides what does not fit. The page has a view of its own, and
+  // everything on it is drawn by that alone.
+  on("scroll", () => {
+    root.scrollTop = 0;
+    root.scrollLeft = 0;
+  });
+  let caretFrame = 0;
+  const followCaret = () => {
+    cancelAnimationFrame(caretFrame);
+    caretFrame = requestAnimationFrame(() => showCaret(stage));
+  };
+  // Only at the person's own hand: when others type into the box, one who scrolled away stays there.
+  for (const name of ["input", "keyup", "focusin"] as const) {
+    on(name, followCaret);
+  }
+  window.visualViewport?.addEventListener("resize", followCaret, { signal });
+
+  // First of all listeners, before the page's own keys: plus and minus zoom there.
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      const { target } = e;
+      const here = target === document.body || (target instanceof Node && root.contains(target));
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.defaultPrevented;
+      if (here && plain && !isEditing(target) && pointers.roomKey(e.key)) {
+        e.preventDefault();
+      }
+    },
+    { capture: true, signal },
+  );
+  on("focusout", () => pointers.dropKeyed());
 
   // A stroke goes on without the focus; only keys are lost with it.
   window.addEventListener(
@@ -210,11 +253,37 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
   dark?.addEventListener("change", recolour);
 
   return () => {
+    cancelAnimationFrame(caretFrame);
     leave.abort();
     size.disconnect();
     theme.disconnect();
     dark?.removeEventListener("change", recolour);
   };
+}
+
+/** Keeps the caret of a box that is written in above the keyboard and inside the page. */
+function showCaret(stage: Stage): void {
+  const selection = document.getSelection();
+  const node = selection?.focusNode ?? null;
+  const { front, world } = stage.dom;
+  if (!selection || !node || !(front.contains(node) || world.contains(node))) {
+    return;
+  }
+  const holder = node instanceof Element ? node : node.parentElement;
+  if (!isEditing(holder)) {
+    return;
+  }
+  const range = document.createRange();
+  range.setStart(node, selection.focusOffset);
+  // An empty line has no box of its own: the element before the caret stands for it.
+  const before =
+    node instanceof Element ? node.childNodes[Math.max(0, selection.focusOffset - 1)] : null;
+  const place =
+    range.getClientRects?.()[0] ??
+    (before instanceof Element ? before : holder)?.getBoundingClientRect();
+  if (place && place.height > 0) {
+    stage.keepInSight(place);
+  }
 }
 
 function moveByKey(stage: Stage, name: string): boolean {

@@ -3,13 +3,14 @@
  * or in a window of its own. It has the page's session, and does for it what is the shelf's: a new page,
  * another name, a copy.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import type { OpenedPage } from "@/lib/keeperbook/session";
 import { NOTEBOOKS_FOLDER, type PageEntry, ShelfFailure } from "@/lib/keeperbook/shelf";
 import type { PageSession } from "@/lib/keeperbook/types";
 import { useAccountStore } from "@/lib/stores/account";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
+import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
 import { keeperbookShelf, placeOfEntry } from "./shelf-host";
@@ -101,6 +102,17 @@ function Page({
       ? null
       : { server, domain, drive: at.drive };
 
+  // A copy may go to another page of the same account and domain, and nowhere else (INV-2).
+  const clipboard = useMemo((): PageClipboard | null => {
+    if (server === undefined || domain === undefined) return null;
+    const { picture } = session as Partial<OpenedPage>;
+    return {
+      scope: [account ?? "", server, domain].join("\n"),
+      picture: async (src) => (await picture?.(src)) ?? null,
+      addPicture: (file) => session.addImage(file, "picture"),
+    };
+  }, [session, account, server, domain]);
+
   useEffect(() => {
     if (onBack === undefined) return;
     const { setWithin } = keeperbookStore.getState();
@@ -114,41 +126,43 @@ function Page({
 
   return (
     <NativeInkProvider>
-      <KeeperbookPage
-        ref={handle}
-        session={session}
-        notebookName={at === null ? null : notebookOf(at.path)}
-        account={account ?? undefined}
-        onClose={onBack}
-        onNewPage={async ({ template, title }) => {
-          const path = lies()?.path;
-          if (place === null || path === undefined) return nowhere();
-          const shelf = keeperbookShelf();
-          const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
-          const books = await shelf.notebooks(place);
-          const notebook = books.find((one) => one.path === folder) ?? null;
-          show(await shelf.createPage(place, notebook, template, title ?? undefined));
-        }}
-        onRename={
-          place === null || at === null
-            ? undefined
-            : (title) =>
-                keeperbookShelf().rename(
-                  entryAt(session as OpenedPage, place, lies()?.path ?? at.path),
-                  title,
-                )
-        }
-        onSaveCopy={
-          place === null
-            ? undefined
-            : async () => {
-                const { title } = session.model.doc.meta;
-                const copy = await keeperbookShelf().saveCopy(session, place, title);
-                if (copy === null) return nowhere();
-                show(copy);
-              }
-        }
-      />
+      <PageClipboardContext value={clipboard}>
+        <KeeperbookPage
+          ref={handle}
+          session={session}
+          notebookName={at === null ? null : notebookOf(at.path)}
+          account={account ?? undefined}
+          onClose={onBack}
+          onNewPage={async ({ template, title }) => {
+            const path = lies()?.path;
+            if (place === null || path === undefined) return nowhere();
+            const shelf = keeperbookShelf();
+            const folder = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+            const books = await shelf.notebooks(place);
+            const notebook = books.find((one) => one.path === folder) ?? null;
+            show(await shelf.createPage(place, notebook, template, title ?? undefined));
+          }}
+          onRename={
+            place === null || at === null
+              ? undefined
+              : (title) =>
+                  keeperbookShelf().rename(
+                    entryAt(session as OpenedPage, place, lies()?.path ?? at.path),
+                    title,
+                  )
+          }
+          onSaveCopy={
+            place === null
+              ? undefined
+              : async () => {
+                  const { title } = session.model.doc.meta;
+                  const copy = await keeperbookShelf().saveCopy(session, place, title);
+                  if (copy === null) return nowhere();
+                  show(copy);
+                }
+          }
+        />
+      </PageClipboardContext>
     </NativeInkProvider>
   );
 }

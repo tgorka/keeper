@@ -127,6 +127,8 @@ export function pictureFile(src: string): string | null {
 export interface PagePictures {
   add(file: Blob): Promise<string>;
   url(src: string): Promise<string | null>;
+  /** The stored file itself, from this device. */
+  blob(src: string): Promise<Blob | null>;
   /** Sends what waits; whether nothing waits any more. */
   send(): Promise<boolean>;
   /** The page has another key now: a page made here got its entry. */
@@ -221,6 +223,24 @@ export function pagePictures(of: PicturesOf): PagePictures {
         return readOnlyFileUrl(target.domain, entry);
       } catch (error: unknown) {
         // Offline, or not here yet: the page shows that, and asks again.
+        logPicture(error);
+        return null;
+      }
+    },
+    async blob(src) {
+      const name = pictureFile(src);
+      if (name === null) return null;
+      try {
+        const waiting = (await drafts.pictures(page)).find((one) => one.src === src);
+        if (waiting !== undefined) return waiting.blob;
+        if (!entries.has(name)) await list();
+        const entry = entries.get(name);
+        if (entry === undefined) return null;
+        await files.bring(entry);
+        const kind = name.slice(name.lastIndexOf(".") + 1);
+        const type = [...KEEP].find(([, ending]) => ending === kind)?.[0] ?? "image/png";
+        return new Blob([await files.bytes(entry)], { type });
+      } catch (error: unknown) {
         logPicture(error);
         return null;
       }

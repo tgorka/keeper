@@ -83,11 +83,13 @@ export interface SurfaceEvents {
   onSelectionLost?(): void;
   /** A gesture began, or `null` when it ended. */
   onGesture?(gesture: SurfaceGesture | null): void;
-  /** Rows a room gesture put in (above 0) or took out (below 0), to be announced. */
+  /** Rows that really came (above 0) or went (below 0) by a room gesture, to be announced. */
   onRoom?(rows: number): void;
   onView?(view: PageView): void;
   /** The element worked on last, for the others. */
   onTouch?(elementId: string | null): void;
+  /** A short sentence for the person, to be shown as the page shows its hints. Without a listener keeper's own toast has it. */
+  onSay?(words: string): void;
   /** Tap of the text tool on free paper, in page units; the text layer puts a box there. */
   onPlaceText?(at: { readonly x: number; readonly y: number }): void;
 }

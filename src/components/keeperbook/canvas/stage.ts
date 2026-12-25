@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { type Box, EMPTY_BOX, isEmptyBox, moveBox, unionBox } from "@/lib/keeperbook/ink/geometry";
 import { GridIndex } from "@/lib/keeperbook/ink/grid-index";
 import {
@@ -17,6 +18,7 @@ import {
   type StrokeElement,
 } from "@/lib/keeperbook/types";
 import type { NativeWetInk, WetInkRect } from "@/lib/keeperbook/wet-ink";
+import type { PageClipboard } from "./clipboard";
 import { InkLayer, type InkSource, type PlacedStroke, type Viewport } from "./ink-layer";
 import { type Anchor, anchorAt, findAnchor, PageLayout } from "./layout";
 import type { Ctx } from "./paint";
@@ -26,8 +28,8 @@ import { RoomHandle } from "./room-handle";
 import {
   cornersOf,
   frameOf,
+  heldStep,
   type LooseElement,
-  lastRowOf,
   loosen,
   moved,
   recoloured,
@@ -59,6 +61,8 @@ export interface StageDom {
   readonly front: HTMLElement;
   readonly overlay: HTMLCanvasElement;
   readonly notes: HTMLElement;
+  /** Read out, not seen. */
+  readonly spoken: HTMLElement;
 }
 
 export interface StageInput extends SurfaceEvents {
@@ -68,6 +72,7 @@ export interface StageInput extends SurfaceEvents {
   readonly railSide: "left" | "right";
   readonly native: NativeWetInk | null;
   readonly holes: readonly WetInkRect[];
+  readonly clipboard: PageClipboard | null;
   /** The paper drawn: at least down to the end of the window. */
   readonly onSheet: (height: number) => void;
 }
@@ -136,6 +141,7 @@ export class Stage {
   private followFrom: number | null = null;
   private wetClear = 0;
   private resizeWaits = false;
+  private fitWaits = false;
   private drawnOverlay = false;
   private toldView = "";
   private toldBounds = "";
@@ -201,8 +207,9 @@ export class Stage {
     this.schedule();
   }
 
-  modelIs(model: PageModel): boolean {
-    return this.model === model;
+  /** The page itself, for telling one from another. */
+  get page(): PageModel {
+    return this.model;
   }
 
   setInput(input: StageInput): void {
@@ -315,7 +322,15 @@ export class Stage {
     this.moveTo(clampView(this.view, this.extent()), ms);
   }
 
+  /** Something is held on the page: nothing may move under it but by its own hand. */
+  private get held(): boolean {
+    return this.gesture !== null && this.gesture.kind !== "pan" && this.gesture.kind !== "zoom";
+  }
+
   zoomTo(scale: number, px = this.width / 2, py = this.height / 2): void {
+    if (this.held) {
+      return;
+    }
     this.stopMotion();
     const extent = this.extent();
     this.setView(clampView(zoomAbout(this.view, clampScale(scale, extent), px, py), extent));
@@ -326,6 +341,9 @@ export class Stage {
   }
 
   scrollBy(dx: number, dy: number): void {
+    if (this.held) {
+      return;
+    }
     this.stopMotion();
     const { scale, x, y } = this.view;
     this.setView(clampView({ scale, x: x + dx / scale, y: y + dy / scale }, this.extent()));
@@ -333,13 +351,39 @@ export class Stage {
 
   scrollToElement(id: string): void {
     const box = this.boxOf(id);
-    if (!box) {
+    if (!box || this.held) {
       return;
     }
     const middle = (box.y0 + box.y1) / 2 - this.height / 2 / this.view.scale;
     const across = (box.x0 + box.x1) / 2 - this.width / 2 / this.view.scale;
     this.stopFollow();
     this.moveTo(clampView({ scale: this.view.scale, x: across, y: middle }, this.extent()), 200);
+  }
+
+  /** Moves the page just as far as a place on the screen needs to be seen, a caret above all. */
+  keepInSight(place: { left: number; right: number; top: number; bottom: number }): void {
+    const area = this.dom.root.getBoundingClientRect();
+    const seen = window.visualViewport;
+    // An open keyboard covers the lower part of the window without a resize on some devices.
+    const floor = Math.min(area.bottom, seen ? seen.offsetTop + seen.height : area.bottom);
+    const past = (from: number, to: number, low: number, high: number) =>
+      to > high ? Math.min(to - high, from - low) : from < low ? from - low : 0;
+    const dy = past(place.top, place.bottom, area.top + 8, floor - 48);
+    const dx = past(place.left, place.right, area.left + 16, area.right - 16);
+    if (dx !== 0 || dy !== 0) {
+      this.scrollBy(dx, dy);
+    }
+  }
+
+  /** Shows a height of the page that a gesture without a pointer works at. */
+  showRow(y: number): void {
+    const { scale, x, y: top } = this.view;
+    const margin = 60 / scale;
+    const below = top + this.height / scale - margin;
+    const to = y < top + margin ? y - margin : y > below ? top + y - below : top;
+    if (to !== top) {
+      this.setView(clampView({ scale, x, y: to }, this.extent()));
+    }
   }
 
   moveTo(to: View, ms: number): void {
@@ -462,7 +506,24 @@ export class Stage {
     if (this.resizeWaits) {
       this.resize();
     }
+    if (this.fitWaits) {
+      this.fitPaper();
+    }
     this.redrawOverlay();
+  }
+
+  /** Another width of paper: fitted once, at the same height (design §3). */
+  private fitPaper(): void {
+    this.fitWaits = this.held;
+    if (!this.fitWaits) {
+      const { y } = this.view;
+      this.motion = null;
+      this.setView(clampView({ scale: this.fit, x: 0, y }, this.extent()));
+    }
+  }
+
+  say(words: string): void {
+    (this.input.onSay ?? toast)(words);
   }
 
   // --- the model -------------------------------------------------------------------------------
@@ -471,8 +532,15 @@ export class Stage {
     return this.layout.doc;
   }
 
-  apply(ops: PageOp | readonly PageOp[]): void {
-    this.model.apply(ops);
+  /**
+   * Applies one act; answers whether the page took it. What was `begun` while one could still write is not lost with that right:
+   * then it is `"kept"`, on this device alone (INV-1).
+   */
+  apply(ops: PageOp | readonly PageOp[], begun = false): "taken" | "kept" | null {
+    let outcome: "taken" | "kept" | null = this.model.apply(ops).length > 0 ? "taken" : null;
+    if (outcome === null && begun && (this.model.keep?.(ops).length ?? 0) > 0) {
+      outcome = "kept";
+    }
     if (this.model.doc !== this.layout.doc) {
       this.changed({
         doc: this.model.doc,
@@ -481,6 +549,7 @@ export class Stage {
         origin: "local",
       });
     }
+    return outcome;
   }
 
   undo(): void {
@@ -497,29 +566,30 @@ export class Stage {
     }
   }
 
-  /** The paper shown may be longer than the page. Whoever writes there makes it real first. */
-  private needRow(row: number): void {
-    const missing = row + 1 - this.layout.doc.bands.length;
-    if (missing > 0) {
-      this.apply({ kind: "room", before: null, count: missing });
-    }
-  }
-
-  private growthOps(bottom: number): PageOp[] {
-    const more = growthFor(bottom, this.layout.doc.bands.length);
-    return more > 0 ? [{ kind: "room", before: null, count: more }] : [];
-  }
-
-  /** Puts elements on the page as one act; the page grows with them. */
-  put(loose: readonly LooseElement[], kind: "add" | "replace"): PageElement[] {
-    this.needRow(lastRowOf(loose));
+  /**
+   * Puts elements on the page as one act, together with the rows they need: the paper shown may be longer than the page, and
+   * the page grows before one reaches its end. Answers them as the page has them, `null` when it took none.
+   */
+  put(
+    loose: readonly LooseElement[],
+    kind: "add" | "replace",
+    begun = false,
+  ): { readonly elements: readonly PageElement[]; readonly kept: boolean } | null {
+    // Beyond the last row a place is told from that row; the model finds the band that comes with this act.
     const elements = loose.map(({ element, y }) => settle(this.layout, element, y));
+    const height = this.measure();
     let bottom = 0;
     for (const element of elements) {
-      bottom = Math.max(bottom, this.layout.box(element, this.heights().get(element.id)).y1);
+      const own = element.type === "text" ? height(element.id) : undefined;
+      bottom = Math.max(bottom, this.layout.box(element, own).y1);
     }
-    this.apply([{ kind, elements }, ...this.growthOps(bottom)]);
-    return elements;
+    const count = growthFor(bottom, this.layout.doc.bands.length);
+    const room: PageOp[] = count > 0 ? [{ kind: "room", before: null, count }] : [];
+    const outcome = this.apply([...room, { kind, elements }], begun);
+    const now = elements.flatMap((element) => this.layout.doc.elements.get(element.id) ?? []);
+    return outcome === null || now.length === 0
+      ? null
+      : { elements: now, kept: outcome === "kept" };
   }
 
   private changed(change: PageChange): void {
@@ -543,10 +613,7 @@ export class Stage {
       this.shiftRests(before);
     }
     if (change.doc.meta.width !== before.doc.meta.width) {
-      // Another width of paper: fitted once, at the same height (design §3).
-      const { y } = this.view;
-      this.motion = null;
-      this.setView(clampView({ scale: this.fit, x: 0, y }, this.extent()));
+      this.fitPaper();
     }
     if (change.touched === null) {
       this.indexAll();
@@ -557,7 +624,7 @@ export class Stage {
       }
       this.takeTouched(change.touched);
     }
-    this.selectionChanged(change.touched);
+    this.selectionChanged(change, before);
     this.gesture?.changed?.(change.touched);
     this.peerNotes.changed(change.touched);
     if (!this.gesture) {
@@ -575,7 +642,7 @@ export class Stage {
   ): void {
     const seen = this.gesture?.at?.() ?? this.view.y;
     const own = origin === "local" || origin === "undo";
-    if (own && first * BAND_HEIGHT >= this.view.y) {
+    if (own && !this.gesture && first * BAND_HEIGHT >= this.view.y) {
       return;
     }
     const anchor: Anchor | null = anchorAt(before, seen);
@@ -834,36 +901,54 @@ export class Stage {
     return heights;
   }
 
-  boxOf(id: string, heights?: ReadonlyMap<string, number>): Box | null {
+  /** The heights of text boxes for one operation: read once from the screen, and not at all when nobody asks. */
+  private measure(): (id: string) => number | undefined {
+    let all: ReadonlyMap<string, number> | null = null;
+    return (id) => {
+      all ??= this.heights();
+      return all.get(id);
+    };
+  }
+
+  boxOf(id: string, height = this.measure()): Box | null {
     const element = this.layout.doc.elements.get(id);
     if (!element) {
       return null;
     }
-    return element.type === "stroke"
-      ? (this.strokes.box(id) ?? null)
-      : this.layout.box(element, (heights ?? this.heights()).get(id));
+    if (element.type === "stroke") {
+      return this.strokes.box(id) ?? null;
+    }
+    return this.layout.box(element, element.type === "text" ? height(id) : undefined);
   }
 
   /** Text boxes and pictures, in drawing order. */
   others(): { element: PageElement; box: Box }[] {
-    const heights = this.heights();
+    const height = this.measure();
     const found: { element: PageElement; box: Box }[] = [];
     for (const element of this.layout.doc.elements.values()) {
-      if (element.type !== "stroke") {
-        found.push({ element, box: this.layout.box(element, heights.get(element.id)) });
+      const box = element.type === "stroke" ? null : this.boxOf(element.id, height);
+      if (box) {
+        found.push({ element, box });
       }
     }
     return found;
   }
 
+  /** Everything that stands on the page, for making room; a row with something keeper cannot read is full. */
   placed(): Placed[] {
-    const heights = this.heights();
+    const height = this.measure();
     const all: Placed[] = [];
     for (const element of this.layout.doc.elements.values()) {
-      const box = this.boxOf(element.id, heights);
+      const box = this.boxOf(element.id, height);
       if (box) {
         all.push({ id: element.id, row: this.layout.row(element.band) ?? 0, box });
       }
+    }
+    for (const band of this.layout.doc.unread) {
+      const row = this.layout.row(band) ?? 0;
+      const y0 = row * BAND_HEIGHT;
+      const box = { x0: 0, y0, x1: this.layout.doc.meta.width, y1: y0 + BAND_HEIGHT };
+      all.push({ id: "", row, box });
     }
     return all;
   }
@@ -880,10 +965,19 @@ export class Stage {
     this.redrawOverlay();
   }
 
-  private selectionChanged(touched: ReadonlySet<string> | null): void {
-    if ([...this.selected].some((id) => !this.layout.doc.elements.has(id))) {
+  private selectionChanged(change: PageChange, before: PageLayout): void {
+    const { elements } = change.doc;
+    const old = before.doc.elements;
+    if (![...this.selected].some((id) => elements.get(id) !== old.get(id))) {
+      return;
+    }
+    if (change.origin === "remote" && !this.held) {
+      // What was chosen is not what is there now: "Delete" would take somebody else's work (design §4).
+      this.select([]);
+      this.input.onSelectionLost?.();
+    } else if ([...this.selected].some((id) => !elements.has(id))) {
       this.select(this.selected);
-    } else if (touched === null || [...this.selected].some((id) => touched.has(id))) {
+    } else {
       this.redrawOverlay();
     }
   }
@@ -892,10 +986,10 @@ export class Stage {
     if (this.selected.size === 0) {
       return null;
     }
-    const heights = this.heights();
+    const height = this.measure();
     let box = EMPTY_BOX;
     for (const id of this.selected) {
-      box = unionBox(box, this.boxOf(id, heights) ?? EMPTY_BOX);
+      box = unionBox(box, this.boxOf(id, height) ?? EMPTY_BOX);
     }
     return isEmptyBox(box) ? null : box;
   }
@@ -908,7 +1002,9 @@ export class Stage {
 
   deleteSelection(): void {
     if (this.selected.size > 0 && this.input.writable && !this.gesture) {
-      this.apply({ kind: "remove", ids: [...this.selected] });
+      if (this.apply({ kind: "remove", ids: [...this.selected] }) === null) {
+        return;
+      }
       this.select([]);
       this.input.onTouch?.(null);
     }
@@ -931,20 +1027,37 @@ export class Stage {
 
   /** Puts copies `times` steps beside the originals and selects them. */
   paste(loose: readonly LooseElement[], times: number): void {
+    this.pasteBy(loose, () => [20 * times, 40 * times]);
+  }
+
+  /** Puts copies from another page where one looks, and selects them. */
+  pasteHere(loose: readonly LooseElement[]): void {
+    this.pasteBy(loose, (box) => [0, this.view.y + 80 / this.view.scale - box.y0]);
+  }
+
+  private pasteBy(
+    loose: readonly LooseElement[],
+    step: (box: Box) => readonly [number, number],
+  ): void {
     if (loose.length === 0 || !this.input.writable || this.gesture) {
       return;
     }
-    const heights = this.heights();
+    const height = this.measure();
     let box = EMPTY_BOX;
     for (const { element, y } of loose) {
-      const own = this.layout.box(element, heights.get(element.id));
+      const own = this.layout.box(
+        element,
+        element.type === "text" ? height(element.id) : undefined,
+      );
       const at = this.layout.top(element.band) + element.y;
       box = unionBox(box, { ...own, y0: own.y0 - at + y, y1: own.y1 - at + y });
     }
-    const right = Math.max(0, this.layout.doc.meta.width - box.x1);
-    const copies = this.put(renewed(moved(loose, Math.min(right, 20 * times), 40 * times)), "add");
-    this.select(copies.map((c) => c.id));
-    this.input.onTouch?.(copies[0].id);
+    const [dx, dy] = heldStep(box, ...step(box), this.layout.doc.meta.width);
+    const put = this.put(renewed(moved(loose, dx, dy)), "add");
+    if (put) {
+      this.select(put.elements.map((e) => e.id));
+      this.input.onTouch?.(put.elements[0].id);
+    }
   }
 
   // --- drawing --------------------------------------------------------------------------------------------

@@ -30,6 +30,11 @@ export interface WetInkRect {
 }
 
 export interface NativeWetInk {
+  /**
+   * Whether the layer draws this page's wet stroke now: it has confirmed that it is up, belongs to this page and has the last
+   * style. Read at every pen down; while it is `false` the page draws the wet stroke itself.
+   */
+  readonly drawing: boolean;
   /** Sent when the tool, the zoom or the layout changes, never while the pen is down. */
   setStyle(style: WetInkStyle): void;
   /** The dry stroke is on the page's canvas: the layer clears once that frame is on the screen. */
