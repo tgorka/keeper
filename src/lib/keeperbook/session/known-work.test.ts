@@ -584,4 +584,36 @@ describe("without evidence", () => {
     expect(onDrive().split(` id="${pid("mine")}"`)).toHaveLength(2);
     expect(onDrive()).toContain(stroke("more"));
   });
+
+  it("F4: a core that calls a page saved whose file has not moved empties no journal", async () => {
+    const { client } = window;
+    const call = client.call as (operation: string, input: unknown) => Promise<unknown>;
+    let claims = true;
+    const older = {
+      ...client,
+      call: async (operation: string, input: unknown) => {
+        if (operation !== "files.live_checkpoint" || !claims) return call(operation, input);
+        const row = drive.live.get("p1");
+        const about = { merged_outside: false, dirty: false, no_eligible_writer: false };
+        return {
+          ...about,
+          checkpointed: true,
+          text: row?.text,
+          base_revision: "1",
+          doc_version: 1,
+        };
+      },
+    } as unknown as typeof client;
+    const session = await window.open("p1", { client: older });
+    await pass(1_000);
+    write(session, "mine");
+    await pass(TIMES.file + TIMES.look * 2);
+    expect(onDrive()).not.toContain(stroke("mine"));
+    expect(device.disk.work).toBe(1);
+    // What the file shows is evidence, whatever is claimed.
+    claims = false;
+    await pass(TIMES.file + TIMES.look * 2);
+    expect(onDrive()).toContain(stroke("mine"));
+    expect(device.disk.work).toBe(0);
+  });
 });

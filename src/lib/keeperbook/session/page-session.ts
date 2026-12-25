@@ -969,17 +969,26 @@ export class Page {
   private async saveLive(live: Live): Promise<"saved" | "later" | "never"> {
     if (this.offline || !this.writable) return "later";
     const [g, proven] = [this.journal.latest, this.withOthers];
+    const { baseRevision: before } = live.state;
     try {
       const answer = await live.session.checkpoint();
       if (this.live !== live) return "later";
       if (answer.checkpointed) {
-        const { text, baseRevision } = answer;
+        const { baseRevision } = answer;
         if (this.isNews(baseRevision)) this.revision = baseRevision;
+        const file = this.journal.unsent.length === 0 ? null : await this.seenSaved(answer, before);
+        if (this.live !== live) return "later";
+        if (this.journal.unsent.length > 0) {
+          if (file === null) return "later";
+          const { text } = file;
+          if (text === live.view || this.again(text, g) === text) this.journal.confirmed(g);
+          // In the text before it was saved, and changed there by others since; unless it was torn.
+          else if (file.isLive && proven > 0 && !this.isTorn(text, proven)) {
+            this.journal.confirmed(proven);
+          }
+        }
         this.savedMs = performance.now();
         this.saveFails = 0;
-        if (text === live.view || this.again(text, g) === text) this.journal.confirmed(g);
-        // In the text before it was saved, and changed there by others since; unless it was torn.
-        else if (proven > 0 && !this.isTorn(text, proven)) this.journal.confirmed(proven);
         return "saved";
       }
     } catch (error: unknown) {
@@ -991,6 +1000,30 @@ export class Page {
     if (live.state.noEligibleWriter) return "later";
     this.saveFails += 1;
     return this.saveFails < SAVES ? "later" : "never";
+  }
+
+  /**
+   * The text of the page's file after a save, as the file itself shows it; `null` for no evidence. A core of another version
+   * than this window may call a page saved whose last edits never left the device: that it says so empties no journal.
+   */
+  private async seenSaved(
+    { text, baseRevision }: { readonly text: string; readonly baseRevision: string },
+    before: string | null,
+  ): Promise<{ readonly text: string; readonly isLive: boolean } | null> {
+    const digest = await this.files.digest(bytesOf(text));
+    for (let round = 0; round < SAVES; round += 1) {
+      const file = await this.files.stat(this.entryId);
+      if (file.contentId === digest) return { text, isLive: true };
+      if (before !== null && isLater(file.revision, before)) {
+        return {
+          text: await this.files.text(this.entryId),
+          isLive: file.revision === baseRevision,
+        };
+      }
+      // This device hears of the new version a moment after the server made it.
+      await new Promise((resolve) => setTimeout(resolve, TIMES.together * 2 ** round));
+    }
+    return null;
   }
 
   /** Whether `text` has only pieces of what acts up to `g` put on the page. */
