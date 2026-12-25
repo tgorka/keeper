@@ -9,9 +9,10 @@
  *
  * Explicit tables, not `React.lazy`: a lazy view suspends on its first render,
  * which would put a fallback frame where today's first frame is (NFR-E124-1).
- * The one exception is the graph module's River view (`journey`): its code and
+ * One exception is the graph module's River view (`journey`): its code and
  * art must stay out of every initial chunk (INV-15), so `journey-view.tsx`
- * binds it through `React.lazy` with a one-sentence fallback.
+ * binds it through `React.lazy` with a one-sentence fallback. Keeperbook (`keeperbook-view.tsx`) is
+ * the second: its canvas and its session are for the person who writes.
  *
  * `src/test/contribution-bindings.test.ts` fails on a view the registry names
  * that this table does not bind, and on a binding no view names.
@@ -29,6 +30,7 @@ import { NotesPane } from "@/components/notes/notes-pane";
 import { RecordingsPane } from "@/components/recordings/recordings-pane";
 import { DrivesSyncPane } from "@/components/sync/drives-sync-panel";
 import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
+import { LazyKeeperbookView } from "@/lib/contributions/keeperbook-view";
 import { logFailure } from "@/lib/failure";
 
 /** View component id → its pane. */
@@ -42,6 +44,7 @@ export const VIEWS: Readonly<Record<string, ComponentType>> = {
   sync: DrivesSyncPane,
   files: FilesPane,
   notes: NotesPane,
+  keeperbook: LazyKeeperbookView,
   graph: GraphPane,
   journey: DesktopJourneyView,
   settings: SettingsPane,

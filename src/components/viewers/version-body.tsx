@@ -63,6 +63,7 @@ export function VersionBody({ domain, entryId, name, kind, version }: VersionBod
     writeCaveatShort: null,
     writeRefusal: READ_ONLY,
     assetUrl: readOnlyFileUrl(domain, entryId, undefined, contentId),
+    drive: { domain, entryId, contentId },
   };
   const entry = resolveViewer(file);
   const shows = readsBody(entry);

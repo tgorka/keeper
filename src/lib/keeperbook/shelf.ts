@@ -52,6 +52,11 @@ export interface Shelf {
   notes(place: ShelfPlace): Promise<readonly OrdinaryNote[]>;
   /** The page's text for a thumbnail, `null` while it is not on this device. */
   pageText(page: PageEntry): Promise<string | null>;
+  /**
+   * A picture of the page (`assets/<name>`) for its thumbnail, `null` when it is not on this device. Never fetches
+   * one. Without this method thumbnails leave an empty place for pictures.
+   */
+  pageImage?(page: PageEntry, src: string): Promise<Blob | null>;
   /** The note's Markdown, `null` while it is not on this device. */
   noteText(note: OrdinaryNote): Promise<string | null>;
   createNotebook(place: ShelfPlace, name: string): Promise<Notebook>;
@@ -64,6 +69,11 @@ export interface Shelf {
     notebook: Notebook | null,
     template?: PageTemplate,
   ): Promise<PageEntry>;
+  /**
+   * "Save a copy": a new page with the text of `session`, unsent changes too, in a notebook of the
+   * same drive that may be written, or `null` where there is none.
+   */
+  saveCopy(session: PageSession, place: ShelfPlace, title: string): Promise<PageEntry | null>;
   rename(item: PageEntry | Notebook, name: string): Promise<void>;
   /** Moves the page to the drive's trash, as keeper does for every file. */
   remove(page: PageEntry): Promise<void>;

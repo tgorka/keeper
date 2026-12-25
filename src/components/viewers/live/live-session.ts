@@ -12,7 +12,7 @@
 import type { ChangeSet } from "@codemirror/state";
 import type { CoreClient } from "@/lib/core";
 import { logFailure, sayFailure } from "@/lib/failure";
-import { CollabDocState } from "./collab-state";
+import { CollabDocState, type TextDiff } from "./collab-state";
 import type {
   LiveEditorBridge,
   LiveFileState,
@@ -204,6 +204,8 @@ export interface LiveAttachOptions {
   readonly currentViewText?: string;
   /** Override coalesce delay (ms) for deterministic tests. */
   readonly coalesceMs?: number;
+  /** How a remote change is told, for a format whose lines must stay whole (KB/AD-2). */
+  readonly diff?: TextDiff;
 }
 
 /**
@@ -300,9 +302,16 @@ export class LiveFileSession {
     const currentView = options.currentViewText;
     const { state: collab, viewChange } =
       typedBase !== undefined && currentView !== undefined && raw.role === "editor"
-        ? CollabDocState.fromJoin(typedBase, currentView, serverText, raw.doc_version, 0)
+        ? CollabDocState.fromJoin(
+            typedBase,
+            currentView,
+            serverText,
+            raw.doc_version,
+            0,
+            options.diff,
+          )
         : {
-            state: new CollabDocState(serverText, raw.doc_version, 0),
+            state: new CollabDocState(serverText, raw.doc_version, 0, options.diff),
             viewChange: null,
           };
 
