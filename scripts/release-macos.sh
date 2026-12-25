@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Produce and upload a complete macOS release from this Mac: the signed app, the
-# dmg, and the three files the in-app updater needs — `<app>.tar.gz`, its `.sig`,
-# and `latest.json`.
+# Build the macOS app of a release on this Mac and put it into the release's draft,
+# UNSIGNED for the updater: the app, the dmg and `<app>.tar.gz`.
+#
+# Signing is not done here, on purpose. Installed apps update themselves into whatever
+# is signed with the updater's key, so the key is the owner's alone and never comes near
+# a build. The owner signs and publishes with `scripts/sign-release.py <tag>`, which
+# also writes the `.sig` and `latest.json`.
 #
 # Why this exists rather than CI. The release workflow refuses to publish an
 # unsigned build and demands seven Apple secrets, three of which are notarization
 # credentials from a paid Developer Program this project does not have (decision
-# D-1) — so that job can never pass, and every release is produced here. The
-# missing `latest.json` is what makes the app say "Update failed: Could not fetch
-# a valid release JSON from the remote": the updater fetches
-# `releases/latest/download/latest.json` and gets GitHub's 404.
+# D-1) — so that job can never pass, and every release is produced here.
 #
 # RUN IT IN A GUI SESSION ON THE MAC — Terminal.app, not a bare ssh shell. Two
 # steps reach into the login keychain and a non-GUI session cannot: `codesign`
@@ -25,14 +26,8 @@
 # then poll /tmp/release.log over ssh. That is how v0.6.5 was published.
 #
 # Usage:
-#   scripts/release-macos.sh v0.6.5              # build, sign, upload everything
-#   scripts/release-macos.sh v0.6.5 --no-upload  # build and sign only
-#
-# The updater's minisign private key comes from 1Password
-# (`op://tg/keeper-updater-signing-key/credential`), so it is readable, rotatable
-# and recoverable; its public half is committed in tauri.conf.json and therefore
-# baked into every build. Override with TAURI_SIGNING_PRIVATE_KEY /
-# TAURI_SIGNING_PRIVATE_KEY_PASSWORD if the key lives somewhere else.
+#   scripts/release-macos.sh v0.6.5              # build, upload into the draft
+#   scripts/release-macos.sh v0.6.5 --no-upload  # build only
 
 set -euo pipefail
 
@@ -54,9 +49,6 @@ BUNDLE="src-tauri/target/release/bundle"
 APP="$BUNDLE/macos/keeper.app"
 DMG="$BUNDLE/dmg/keeper_${VERSION}_aarch64.dmg"
 TARBALL="$BUNDLE/macos/keeper_${VERSION}_aarch64.app.tar.gz"
-MANIFEST="$BUNDLE/latest.json"
-OP_KEY="op://tg/keeper-updater-signing-key/credential"
-OP_PW="op://tg/keeper-updater-signing-key/password"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 fail() { printf '\033[31mFAIL:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -72,16 +64,15 @@ CONF_VERSION="$(python3 -c "import json;print(json.load(open('src-tauri/crates/k
   fail "tag $TAG disagrees with tauri.conf.json version $CONF_VERSION"
 say "version $VERSION"
 
-# --- The updater key, before a 20-minute build rather than after --------------
-if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-  command -v op > /dev/null || fail "1Password CLI not found, and TAURI_SIGNING_PRIVATE_KEY is unset"
-  say "reading the updater key from 1Password"
-  # `--no-newline`: `op read` appends one, and minisign keys are exact strings.
-  TAURI_SIGNING_PRIVATE_KEY="$(op read --no-newline "$OP_KEY")" ||
-    fail "could not read $OP_KEY — is the CLI signed in?"
-  TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(op read --no-newline "$OP_PW" 2>/dev/null || true)"
-fi
-export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+# Asked before a 20-minute build, and again before the upload.
+has_draft() {
+  [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)" = true ] ||
+    fail "$TAG has no draft: gh release create $TAG --draft --verify-tag"
+}
+[ "$UPLOAD" -eq 0 ] || has_draft
+
+# Nothing the build runs may see it, and nobody may think it is needed here.
+unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
 # --- Build, signed with a real certificate -----------------------------------
 # `build-macos-signed.sh` resolves the login keychain's Apple Development
@@ -115,7 +106,7 @@ KEEPER_BUNDLES=app,dmg bash "$SCRIPT_DIR/build-macos-signed.sh"
 # updater could not fetch `latest.json` at all — the fetch failure masked an
 # unpack failure waiting behind it.
 say "packing the updater payload"
-rm -f "$TARBALL" "$TARBALL.sig"
+rm -f "$TARBALL"
 tar --no-mac-metadata -czf "$TARBALL" -C "$(dirname "$APP")" "$(basename "$APP")"
 
 # Proof, not intent: read the archive with something that does not merge
@@ -138,48 +129,18 @@ PY
 say "checking that no file of T3 Code is in it"
 python3 "$SCRIPT_DIR/check-companion-not-shipped.py" dist "$TARBALL"
 
-say "signing it with the updater key"
-bunx tauri signer sign --private-key "$TAURI_SIGNING_PRIVATE_KEY" \
-  --password "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" "$TARBALL" > /dev/null
-[ -f "$TARBALL.sig" ] || fail "no signature at $TARBALL.sig"
-
-# The manifest the app actually fetches. `platforms` keys are Tauri's target
-# triples; this project ships Apple Silicon only.
-say "composing latest.json"
-python3 - "$VERSION" "$TAG" "$TARBALL.sig" "$MANIFEST" <<'PY'
-import datetime, json, sys
-version, tag, sig_path, out = sys.argv[1:5]
-url = (f"https://github.com/tgorka/keeper/releases/download/{tag}/"
-       f"keeper_{version}_aarch64.app.tar.gz")
-manifest = {
-    "version": version,
-    "notes": f"https://github.com/tgorka/keeper/releases/tag/{tag}",
-    "pub_date": datetime.datetime.now(datetime.timezone.utc)
-    .isoformat(timespec="seconds")
-    .replace("+00:00", "Z"),
-    "platforms": {"darwin-aarch64": {"signature": open(sig_path).read().strip(), "url": url}},
-}
-open(out, "w").write(json.dumps(manifest, indent=2) + "\n")
-PY
-cat "$MANIFEST"
-
 if [ "$UPLOAD" -eq 0 ]; then
-  say "built and signed; not uploading"
+  say "built; not uploading"
   exit 0
 fi
 
-# --- Upload ------------------------------------------------------------------
-# `--clobber` because a re-run must replace an asset rather than fail on it, and
-# because a stale dmg beside fresh notes is how a release ships a lie.
-say "uploading to $TAG"
-gh release upload "$TAG" --repo "$REPO" "$DMG" "$TARBALL" "$TARBALL.sig" "$MANIFEST" --clobber ||
-  fail "upload failed — is the release published and gh authenticated?"
-
-say "verifying the endpoint the app fetches"
-sleep 2
-if curl -sSfL "https://github.com/$REPO/releases/latest/download/latest.json" |
-  python3 -c "import json,sys; d=json.load(sys.stdin); print('latest.json says version', d['version'])"; then
-  say "done"
-else
-  fail "latest.json is still not reachable — is $TAG the newest non-prerelease release?"
-fi
+# --- Upload, into a draft only -----------------------------------------------
+# A published release is what installed apps fetch; without a signature it would give
+# every one of them an error, and with somebody else's it must not exist.
+has_draft
+# `--clobber` because a re-run must replace an asset rather than fail on it.
+say "uploading into the draft of $TAG"
+gh release upload "$TAG" --repo "$REPO" "$DMG" "$TARBALL" --clobber ||
+  fail "upload failed — is gh authenticated?"
+shasum -a 256 "$DMG" "$TARBALL"
+say "done, unsigned. The owner signs and publishes it: scripts/sign-release.py $TAG"
