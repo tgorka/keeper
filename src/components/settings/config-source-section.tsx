@@ -25,6 +25,7 @@
 import { useEffect } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { logFailure } from "@/lib/failure";
 import { listenConfigLayersChanged } from "@/lib/ipc/config-layers-events";
 import {
   CONFIG_LAYERS_UNREADABLE,
@@ -143,7 +144,7 @@ export function ConfigSourceSection({ open }: { open: boolean }) {
           stop();
         }
       })
-      .catch(() => {});
+      .catch(logFailure("settings.configLayers"));
     return () => {
       active = false;
       unlisten?.();
