@@ -105,6 +105,7 @@ pub async fn jobs_subscribe(
     let start = move |_: String| {
         tauri::async_runtime::spawn(async move {
             let mut domains = hq.domains();
+            let mut shown: Option<JobsVm> = None;
             loop {
                 let opened = Arc::clone(&hq);
                 let Ok((vm, replicas)) = tauri::async_runtime::spawn_blocking(move || {
@@ -127,8 +128,14 @@ pub async fn jobs_subscribe(
                 else {
                     return;
                 };
-                if channel.send(crate::hq_ipc::Relayed::Here(vm)).is_err() {
-                    return;
+                if shown.as_ref().is_none_or(|prev| !prev.same_display(&vm)) {
+                    if channel
+                        .send(crate::hq_ipc::Relayed::Here(vm.clone()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    shown = Some(vm);
                 }
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
                 let forwards = AbortOnDrop(

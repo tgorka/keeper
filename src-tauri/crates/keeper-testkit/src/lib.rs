@@ -133,6 +133,10 @@ impl FakeReplica {
         }
         self.state.send_modify(|state| state.presence += 1);
     }
+    /// Say that a `claims`-only heartbeat landed without touching any other table.
+    pub fn bump_claims(&self) {
+        self.state.send_modify(|state| state.claims += 1);
+    }
     /// Say `outbox` commits wait to be taken by the server.
     pub fn set_outbox(&self, outbox: usize) {
         self.state.send_modify(|state| state.outbox = outbox);
@@ -424,6 +428,7 @@ impl Opener for FakeOpener {
             outbox: 0,
             directory: 0,
             rows: 0,
+            claims: 0,
             presence: 0,
             presence_known: false,
         });

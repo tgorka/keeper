@@ -1709,3 +1709,61 @@ async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings
     drop(channel);
     drop(headless.stop().await);
 }
+
+/// Unrelated row changes in a domain's replica must not push duplicate
+/// unchanged `JobsVm` payloads over `window.next`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_stream_suppresses_duplicate_snapshots_when_unrelated_rows_change() {
+    let dir = crate::tests_replicas::private_dir();
+    let hq = crate::test_support::holding_linked(dir.path(), "alpha", |_| {}).await;
+    let headless = crate::test_support::keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+    let channel = attach(&headless, report()).await;
+    headless.subscriptions().set_bounds(Bounds {
+        wait: Duration::from_millis(300),
+        ..Bounds::default()
+    });
+    let subscription = subscribe(&channel, "jobs", json!({})).await;
+    let (seq, _first) = next_home(&channel, &subscription, 0).await;
+
+    // Mutate an unrelated table so `replica.state().rows` advances without
+    // changing any job row.
+    let replica = hq.replica("alpha").expect("held");
+    let before_rows = replica.state().rows;
+    let Value::Object(values) = json!({
+        "id": "m-jobs-dedup-1",
+        "session_id": "alpha.1",
+        "page_key": "alpha.1/2026-10",
+        "role": "person",
+        "body": "unrelated message",
+        "created_at_ms": 1_792_000_000_000_i64,
+        "author_actor": "ana",
+        "author_client": "ana.dev",
+    }) else {
+        unreachable!("object");
+    };
+    replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "messages".to_owned(),
+            values,
+            base_version: None,
+        }])
+        .expect("mutates unrelated table");
+    assert!(
+        eventually(Duration::from_secs(5), || replica.state().rows
+            > before_rows)
+        .await,
+        "unrelated mutation advances replica rows"
+    );
+
+    let quiet = next(&channel, &subscription, seq)
+        .await
+        .expect("a quiet poll");
+    assert_eq!(
+        quiet["items"],
+        json!([]),
+        "unchanged jobs list must not re-emit on unrelated row changes: {quiet}"
+    );
+    drop(channel);
+    drop(headless.stop().await);
+    drop(dir);
+}
