@@ -26,6 +26,7 @@ import {
   searchId,
   UNREAD,
 } from "./kept-search";
+import { pinKey } from "./pins";
 
 /**
  * An act over whatever a press is given to do: it may take its time, may throw, and a sentence it
@@ -48,6 +49,7 @@ export const SEARCHES_PLACE = "searches";
 export interface SearchesPlaceInput {
   searches: readonly SavedSearch[];
   answers: KeptAnswers;
+  commands?: PlacesDoc["commands"];
   /** What was asked of the bar lately; one that is kept is listed once, with the kept. */
   recent: readonly RecentSearch[];
   keep(question: SearchQuestion): unknown;
@@ -70,16 +72,22 @@ function narrowing(question: SearchQuestion): { drive: PlaceRow["drive"]; words:
 const said = (...parts: string[]) => parts.join(" · ");
 
 export function searchesPlace(input: SearchesPlaceInput): PlaceVm {
-  const { searches, answers, recent, keep, forget, open } = input;
+  const { searches, answers, commands, recent, keep, forget, open } = input;
   const kept = searches.map(({ id, name, question }): PlaceRow => {
     const { tone, text } = keptReading(answers[id] ?? UNREAD);
     const { drive, words } = narrowing(question);
     const asks = nameOf(question);
+    const command = commands?.[pinKey({ kind: "search", id })];
     return {
       id: `kept:${id}`,
       title: name,
       // Called something else, it says what it asks.
-      detail: said(text, ...(asks === name ? [] : [asks]), ...words),
+      detail: said(
+        text,
+        ...(command ? [`/${command}`] : []),
+        ...(asks === name ? [] : [asks]),
+        ...words,
+      ),
       drive,
       icon: "bookmark",
       tone,

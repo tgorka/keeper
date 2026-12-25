@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import vectors from "../../../src-tauri/crates/keeper-settings/src/journey-command-vectors.json";
-import { admitsCommand, COMMAND_MAX, commandOf, freeCommand } from "./command-name";
+import { admitsCommand, COMMAND_MAX, commandOf, folded, freeCommand } from "./command-name";
 
 describe("the command of a saved thing, as Rust makes it", () => {
   it.each(vectors.made)("%j makes /%s", (title, name) => {
     expect(commandOf(title)).toBe(name);
     expect(admitsCommand(name)).toBe(true);
+  });
+
+  it("folds what is typed the same way, its dashes kept", () => {
+    expect(folded("Żó")).toBe("zo");
+    expect(folded("Ærø-Straße-2")).toBe("aero-strasse-2");
   });
 
   it("holds a name to the same grammar", () => {

@@ -265,6 +265,21 @@ describe("what the window changes", () => {
     const kept = { ...search("s"), name: "Harbor plan", question: NO_QUESTION };
     const both = applied(pinned, { kind: "keepSearch", search: kept });
     expect(both.commands?.["search:s"]).toBe("harbor-plan-2");
+    // E02-REQ-10: letters without accents, and a number for the second of a name.
+    const turtle = {
+      kind: "node",
+      link: `${link}2`,
+      title: "Żółw & plan 2026",
+      folder: true,
+    } as const;
+    const made = applied(applied(doc, { kind: "pinMore", pin: turtle }), {
+      kind: "keepSearch",
+      search: { ...kept, name: turtle.title },
+    });
+    expect(made.commands).toMatchObject({
+      [`node:${turtle.link}`]: "zolw-plan-2026",
+      "search:s": "zolw-plan-2026-2",
+    });
     const renamed = applied(both, { kind: "pinMore", pin: file("Quay plan.pdf") });
     expect(renamed.commands).toEqual(both.commands);
     const gone = applied(renamed, { kind: "unpinMore", pin: file("") });

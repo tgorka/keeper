@@ -82,6 +82,8 @@ describe("Searches", () => {
       "Fees | 1 result · berth fee · Only under Work",
       "crane | Recent · 3 results",
     ]);
+    const named = place({ commands: { [`search:${fees.id}`]: "fees" } });
+    expect(lines(named)[1]).toBe("Fees | 1 result · /fees · berth fee · Only under Work");
     const [first, second, third] = vm.face.rows;
     expect(first).toMatchObject({ fresh: true, target: { to: "search", id: harbor.id } });
     expect(second).toMatchObject({ fresh: false, drive: RIVER_DOMAIN });
