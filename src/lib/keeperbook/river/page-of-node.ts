@@ -5,7 +5,6 @@
 import type { CoreClient } from "@/lib/core";
 import type { FilesLsAnswer } from "@/lib/core/gen/modules/files";
 import type { GraphViewNodeOutput } from "@/lib/core/gen/operations";
-import { directoryEntry } from "@/lib/drive-inbox";
 import { parsePage } from "../format";
 import { NOTEBOOKS_FOLDER, type Notebook, type Shelf } from "../shelf";
 import { TEMPLATES } from "../templates";
@@ -22,6 +21,15 @@ export interface NodeAt extends DomainTarget {
 
 const viewOf = (client: CoreClient, { server, domain }: DomainTarget, node: string) =>
   client.call("graph.view_node", { target: { server, domain }, node });
+
+/**
+ * The entry a folder's node names, as `directoryEntry` of `lib/drive-inbox.ts` reads it. That file has far more, and would
+ * come in a chunk of its own to all who open a file, if this one asked for it.
+ */
+function directoryEntry({ properties }: GraphViewNodeOutput): string | null {
+  const value = properties.find(({ key }) => key === "okf:directory")?.value;
+  return (typeof value === "string" && /^\s*files:.*\/([^/]+?)\s*$/.exec(value)?.[1]) || null;
+}
 
 const entryOf = (view: GraphViewNodeOutput): string | null => view.locator?.entry_id || null;
 

@@ -4,7 +4,6 @@
  */
 import { useMemo, useState } from "react";
 import type { NodeAt } from "@/lib/keeperbook/river/page-of-node";
-import { pageRowTitle } from "@/lib/keeperbook/river/page-row";
 import type { PageEntry, Shelf } from "@/lib/keeperbook/shelf";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
@@ -21,7 +20,7 @@ export const NOT_READ = "Couldn’t read this page";
 export interface PagePreviewProps {
   /** The row's node, by its id in its own drive (`Atlas.placesOf`). */
   readonly at: NodeAt;
-  /** The node's title, as the graph has it. */
+  /** The page's title, as its row has it. */
   readonly title: string;
   /** The row's date as the river writes it. */
   readonly date?: string | null;
@@ -32,12 +31,11 @@ export interface PagePreviewProps {
 export function PagePreview({ at, title, date, shelf = windowShelf(), draw }: PagePreviewProps) {
   const here = usePageHere(shelf, at);
   const [ruling, setRuling] = useState<PageTemplate | null>(null);
-  const name = pageRowTitle(title) ?? title;
   const words = ["Page", ruling === null ? null : TEMPLATES[ruling].name, date];
   return (
     <>
-      <Picture here={here} at={at} name={name} shelf={shelf} draw={draw} onRuling={setRuling} />
-      <h3 title={name}>{name}</h3>
+      <Picture here={here} at={at} name={title} shelf={shelf} draw={draw} onRuling={setRuling} />
+      <h3 title={title}>{title}</h3>
       <p className="writing-kind">{words.filter((one) => one != null).join(" · ")}</p>
     </>
   );

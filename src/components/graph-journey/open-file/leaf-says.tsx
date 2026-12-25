@@ -14,8 +14,7 @@ import {
 } from "lucide-react";
 import { peerColorFor } from "@/components/viewers/live/live-colors";
 import type { LiveFileState } from "@/components/viewers/live/live-file";
-import { isPageName } from "@/lib/keeperbook/page-name";
-import { PAGE_EXTENSION } from "@/lib/keeperbook/river/page-row";
+import { isPageName, PAGE_EXTENSION } from "@/lib/keeperbook/page-name";
 import type { FileControl, FilePerson, FileState } from "@/lib/viewers/file-frame";
 import { extensionOf } from "@/lib/viewers/registry";
 import type { HostSaid } from "./frame-store";

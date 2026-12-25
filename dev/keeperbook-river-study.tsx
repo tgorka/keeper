@@ -29,6 +29,7 @@ import {
 } from "@/components/keeperbook/shelf/test/fake-shelf";
 import { type CoreClient, installCoreClient } from "@/lib/core";
 import { rememberView } from "@/lib/keeperbook/river/notebook-view";
+import { pageRowTitle } from "@/lib/keeperbook/river/page-row";
 import type { Shelf } from "@/lib/keeperbook/shelf";
 import type { InkName, PageElement, PageTemplate } from "@/lib/keeperbook/types";
 
@@ -339,7 +340,7 @@ function Study() {
                   ) : (
                     <PagePreview
                       at={{ ...at, node: hit.node.id }}
-                      title={hit.node.title}
+                      title={pageRowTitle(hit.node.title) ?? hit.node.title}
                       date={shortDate(hit.node.date)}
                       shelf={shelf}
                     />

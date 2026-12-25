@@ -5,7 +5,8 @@ import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import { type Rect, shortDate } from "./layout";
-import { NO_PAGE_PARTS, pageAt } from "./page-parts";
+import { pageAt } from "./page-at";
+import { NO_PAGE_PARTS } from "./page-parts";
 import { usePressed } from "./pressed";
 import { Said } from "./said";
 import { Boulder, fileType } from "./stone-face";
@@ -40,7 +41,11 @@ export function WritingPreview({
   const { atlas, hidden, pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
   const [details, show] = useState<Details>(null);
   const folder = node.kind === "Collection";
-  const { Icon, badge } = fileType({
+  const {
+    Icon,
+    badge,
+    title = node.title,
+  } = fileType({
     title: node.title,
     extension: hit?.fileExtension,
     collection: folder,
@@ -84,7 +89,7 @@ export function WritingPreview({
       <Boulder cutout="floor-fern" />
       <div className="writing-caption">
         {page !== null && PagePreview !== null ? (
-          <PagePreview at={page} title={node.title} date={date} />
+          <PagePreview at={page} title={title} date={date} />
         ) : (
           <>
             <p className="writing-kind">
@@ -97,8 +102,8 @@ export function WritingPreview({
                 </span>
               )}
             </p>
-            <h3 title={node.title}>
-              {node.title} <NodeDrives id={node.id} />
+            <h3 title={title}>
+              {title} <NodeDrives id={node.id} />
             </h3>
             {sentence ? (
               <Said said={sentence} lines={bounds.height < 220 ? 2 : 4} hover />

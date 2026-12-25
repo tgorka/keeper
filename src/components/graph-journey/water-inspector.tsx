@@ -62,9 +62,11 @@ import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
+import type { FinderHit } from "./atlas";
 import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { pageAt } from "./page-at";
 import { NO_PAGE_PARTS } from "./page-parts";
 import { usePressed } from "./pressed";
 import { LINKS_TO } from "./river-edges";
@@ -461,8 +463,8 @@ function SummaryHighlight({
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
 export interface WaterInspectorProps {
-  /** The inspected file is a page of Keeperbook, there in its own drive. */
-  page?: { server: string; domain: string; node: string } | null;
+  /** The inspected file as the list or the search has it: it may be a page of Keeperbook. */
+  file?: FinderHit | null;
   /** The inspected node, by its id in `drive`; `null` while there is none. */
   node: string | null;
   tick: RiverTick;
@@ -519,12 +521,14 @@ const NOBODY = { refuse() {} };
 
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
-  const { drive, openAddress = openInTab, sources, page = null } = props;
-  const PageFacts = usePressed(
-    (useContext(DriveLookContext).pages ?? NO_PAGE_PARTS).facts,
-    page !== null,
-    NOBODY,
+  const { drive, openAddress = openInTab, sources } = props;
+  const { pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
+  const page = pageAt(
+    parts,
+    props.file,
+    drive === null || props.node === null ? null : { drive, id: props.node },
   );
+  const PageFacts = usePressed(parts.facts, page !== null, NOBODY);
   const inspector = useInspector(props.drive, props.node, props.tick);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;

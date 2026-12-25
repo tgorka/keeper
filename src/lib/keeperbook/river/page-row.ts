@@ -3,10 +3,7 @@
  * (`session/on-the-map.ts`), so its extension has to say what it is: `page` for a `*.page.html`. One from before may still
  * have its file's whole name. This stands in the river's own chunk: nothing here may load more.
  */
-import { isPageName, pageTitle } from "../page-name";
-
-/** What `graph.find` is to answer as the extension of a page's file. */
-export const PAGE_EXTENSION = "page";
+import { isPageName, PAGE_EXTENSION, pageTitle } from "../page-name";
 
 /** The page's title when the row is one of Keeperbook, else `null`. */
 export const pageRowTitle = (title: string, extension?: string | null): string | null =>

@@ -151,7 +151,7 @@ import {
 import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
-import { hasPageParts, maybeNotebook, pageAt, pagePartsOf } from "./page-parts";
+import { hasPageParts, maybeNotebook, pagePartsOf } from "./page-parts";
 import { Pager } from "./pager";
 import type { Opened, Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
@@ -1897,11 +1897,6 @@ export default function RiverView({
     inspectedPlaces[0] ??
     null;
   const pageParts = pagePartsOf(shell?.keeperbook);
-  const inspectedPage = pageAt(
-    pageParts,
-    standing ? picked?.placed : finder.results.hits.find(({ node }) => node.id === inspected),
-    inspectedAt,
-  );
   const inspector = useRef<Inspector | null>(null);
   const incomingShown = river.asked.selected !== null && river.asked.selected === inspected;
 
@@ -4913,7 +4908,11 @@ export default function RiverView({
                   root={depth === 1}
                   drives={inspectedPlaces.map(({ drive }) => drive)}
                   drive={inspectedAt?.drive ?? null}
-                  page={inspectedPage}
+                  file={
+                    standing
+                      ? picked?.placed
+                      : finder.results.hits.find((hit) => hit.node.id === inspected)
+                  }
                   onPickDrive={(drive) => setInspectIn(driveKey(drive))}
                   expanded={inspectorFull}
                   onSetExpanded={setInspectorFull}

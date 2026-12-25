@@ -1,6 +1,9 @@
 /** What the name of a file says of a page. Nothing here loads the rest of Keeperbook. */
 import { PAGE_SUFFIX } from "./types";
 
+/** What the map calls a page's file, where another has its extension; `graph.find` is to answer it so. */
+export const PAGE_EXTENSION = "page";
+
 /** A copy keeper kept of a page two versions of which clashed (`keeper-paths`' conflict names). */
 const CONFLICT = /^(.+)\.page\.sync-conflict-[^/]*\.html$/i;
 
