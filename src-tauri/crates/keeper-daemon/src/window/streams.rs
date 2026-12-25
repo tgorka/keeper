@@ -868,9 +868,11 @@ impl Drop for AbortOnDrop {
 }
 
 /// The person's jobs (`jobs_ipc::jobs_subscribe`): at once, then on every
-/// change of the domains or of a held replica's rows, link or outbox.
+/// change of the domains or of a held replica's rows, link or outbox, sending
+/// only when the rendered list actually moved.
 async fn jobs(hq: Arc<Hq>, sink: Sink) {
     let mut domains = hq.domains();
+    let mut shown: Option<keeper_jobs::vm::JobsVm> = None;
     loop {
         let opened = Arc::clone(&hq);
         let Ok((vm, replicas)) = tokio::task::spawn_blocking(move || {
@@ -902,8 +904,11 @@ async fn jobs(hq: Arc<Hq>, sink: Sink) {
             sink.end(None);
             return;
         };
-        if !sink.send(&vm) {
-            return;
+        if shown.as_ref().is_none_or(|prev| !prev.same_display(&vm)) {
+            if !sink.send(&vm) {
+                return;
+            }
+            shown = Some(vm);
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
         // Aborted when this loop wakes, and when the subscription's task is
