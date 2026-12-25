@@ -8,6 +8,8 @@ export const NOTICE_SENTENCE: Record<PageNotice, string | null> = {
   busy: "Someone else is writing here. Your changes are on this device.",
   too_large: "This page is too large to save. Your changes are on this device.",
   role_lost: "You can no longer edit this page. Your changes are on this device.",
+  outdated:
+    "keeper on this device is older than this window and can’t save the page. Update keeper. Your changes are on this device.",
   no_writer: "Nobody on this page can save it now. Your changes are on this device.",
   conflict: "The page changed elsewhere. Your changes are on this device.",
   deleted: "This page was deleted. Your changes are on this device.",

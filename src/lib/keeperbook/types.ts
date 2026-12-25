@@ -207,6 +207,8 @@ export type PageNotice =
   /** Too large for any save: only this device has the last changes. */
   | "too_large"
   | "role_lost"
+  /** The core of this device is older than the window, and is given nothing that it might write over others with. */
+  | "outdated"
   /** Nobody on the page may save it now. */
   | "no_writer"
   /** Two versions could not be brought together. */

@@ -234,32 +234,35 @@ describe("an ordinary save", () => {
     expect(session.state.save).toBe("saved");
   });
 
-  it("3: brings back what an older core went over", async () => {
+  it("3: an older core, which would write over whatever is there, is given nothing", async () => {
     drive.relies = false;
     const session = await window.open();
     await pass(0);
     write(session, "mine");
     drive.onCall = (operation, input) => {
-      if (operation !== "files.put" || "expected_revision" in input) return;
-      drive.onCall = null;
-      drive.outside("p1", having(first, "theirs"));
+      if (operation === "files.put" && !("expected_revision" in input)) {
+        drive.outside("p1", having(first, "theirs"));
+      }
+      if (operation === "files.versions") throw { code: "UNAVAILABLE", reason: "offline" };
     };
     await pass(TIMES.quiet + 1_000);
-    expect(onDrive()).toContain(stroke("theirs"));
+    expect(onDrive()).toBe(first);
+    expect(session.state).toMatchObject({ save: "failed", notice: "outdated" });
+    expect(device.disk.elements).toEqual([pid("mine")]);
+    // The app was brought up to date: the same work goes.
+    drive.onCall = null;
+    drive.relies = true;
+    await session.retry();
+    await pass(TIMES.quiet + 1_000);
     expect(onDrive()).toContain(stroke("mine"));
-    expect(session.state.save).toBe("saved");
+    expect(session.state).toMatchObject({ save: "saved", notice: null });
   });
 
-  it.each([
-    ["a core that makes only", true],
-    ["an older core", false],
-  ])("4: a new page never replaces a file that came just then (%s)", async (_name, relies) => {
-    drive.relies = relies;
+  it("4: a new page never replaces a file that came just then", async () => {
     const shelf = window.shelf();
     const place = { ...TARGET, drive: "main" };
-    drive.onCall = (operation, input) => {
+    drive.onCall = (operation) => {
       if (operation !== "files.put") return;
-      if (!relies && input.create === true) return;
       drive.onCall = null;
       drive.file("t1", `${FOLDER}/STRASSE.page.html`, page([band("theirs", stroke("t"))]));
     };
@@ -269,6 +272,23 @@ describe("an ordinary save", () => {
     expect(onDrive("t1")).toContain(stroke("t"));
     expect(onDrive("t1")).not.toContain(made.title);
     expect(paths()).toEqual([PATH, `${FOLDER}/STRASSE.page.html`, `${FOLDER}/Straße 2.page.html`]);
+  });
+
+  it("4: with an older core a new page waits on this device", async () => {
+    drive.relies = false;
+    const shelf = window.shelf();
+    const place = { ...TARGET, drive: "main" };
+    drive.onCall = (operation, input) => {
+      if (operation === "files.put" && input.create !== true) {
+        drive.file("t1", String(input.path), page([band("theirs", stroke("t"))]));
+      }
+      if (operation === "files.versions") throw { code: "UNAVAILABLE", reason: "offline" };
+    };
+    const [book] = await shelf.notebooks(place);
+    await shelf.createPage(place, book, "dots", "New");
+    await pass(5_000);
+    expect(paths()).toEqual([PATH]);
+    expect(device.disk.kept.map(({ head }) => head.unborn)).toEqual([true]);
   });
 
   it("5: a conflict copy somebody wrote in stays", async () => {
@@ -535,6 +555,46 @@ describe("a live page", () => {
     await pass(0);
     expect(session.state).toMatchObject({ writable: false, save: "read_only" });
     expect(write(session, "no")).toEqual([]);
+  });
+
+  it("20: whether one may write is each opening's own, though the page is one", async () => {
+    const writer = await window.open();
+    const reader = await window.open("p1", { readOnly: true });
+    await pass(0);
+    expect(reader.state).toMatchObject({ writable: false, save: "read_only", notice: null });
+    expect(write(reader, "no")).toEqual([]);
+    expect(reader.model.keep?.({ kind: "remove", ids: [pid("s1")] }) ?? []).toEqual([]);
+    expect(reader.model.undo()).toEqual([]);
+    const seen = { title: null, file: "One.page.html" };
+    await expect(reader.rename("Two.page.html", "Two", seen)).rejects.toMatchObject({
+      kind: "forbidden",
+    });
+    await expect(reader.addImage(new Blob(["x"]), "x")).rejects.toMatchObject({
+      kind: "forbidden",
+    });
+    await expect(reader.discard()).rejects.toMatchObject({ kind: "forbidden" });
+    // What is written beside it is seen there, and stays writable.
+    const heard: boolean[] = [];
+    reader.subscribe(({ writable }) => heard.push(writable));
+    expect(writer.state.writable).toBe(true);
+    write(writer, "yes");
+    await pass(TIMES.quiet + 1_000);
+    expect(reader.model.text).toContain(stroke("yes"));
+    expect(reader.model.canUndo).toBe(false);
+    expect(heard.every((writable) => !writable)).toBe(true);
+    expect(paths()).toEqual([PATH]);
+  });
+
+  it("20: opened to read first, whoever may write writes", async () => {
+    const reader = await window.open("p1", { readOnly: true });
+    await pass(0);
+    const writer = await window.open();
+    await pass(0);
+    expect(writer.state.writable).toBe(true);
+    write(writer, "yes");
+    await pass(TIMES.quiet + 1_000);
+    expect(liveText()).toContain(stroke("yes"));
+    expect(reader.state).toMatchObject({ writable: false, save: "read_only" });
   });
 
   it("24: a page that is small enough again is live again", async () => {
