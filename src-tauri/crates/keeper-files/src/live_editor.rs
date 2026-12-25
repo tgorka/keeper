@@ -36,7 +36,7 @@ use yrs::{
 };
 
 use crate::live_draft::{LiveDraft, LiveDrafts};
-use crate::page_lines::{page_ops, with_arrived, without_removed, PAGE_SUFFIX};
+use crate::page_lines::{bounded, is_page_name, page_ops, with_arrived, without_removed};
 
 /// Default coalescing interval for rapid local edits before pushing a Yjs delta to Syncular.
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(250);
@@ -78,6 +78,10 @@ pub fn apply_splices_to_str(base: &str, splices: &[LiveTextSplice]) -> Result<St
         return Ok(base.to_owned());
     }
     let mut u16_buf: Vec<u16> = base.encode_utf16().collect();
+    // A keystroke is one splice; a comparison of two pages may be thousands.
+    if splices.len() > 1 && one_after_the_other(splices) {
+        return apply_in_order(&u16_buf, splices);
+    }
     for splice in splices {
         if splice.to < splice.from {
             return Err("live edit splice has to < from".to_owned());
@@ -118,6 +122,56 @@ enum Change {
     Exact(Vec<Vec<TextOp>>),
     /// Another document took its place: two texts are all there is.
     Replaced(String),
+}
+
+/// Whether each of the sequential `splices` begins behind what the one before it put in, as those
+/// of a script do: then one walk through the text applies them all.
+fn one_after_the_other(splices: &[LiveTextSplice]) -> bool {
+    let mut behind = 0;
+    splices.iter().all(|splice| {
+        let after = splice.from >= behind && splice.to >= splice.from;
+        let put = u32::try_from(splice.insert.encode_utf16().count()).unwrap_or(u32::MAX);
+        behind = splice.from.saturating_add(put);
+        after
+    })
+}
+
+/// [`apply_splices_to_str`] of splices [`one_after_the_other`], with the same refusals.
+fn apply_in_order(base: &[u16], splices: &[LiveTextSplice]) -> Result<String, String> {
+    let mut out: Vec<u16> = Vec::with_capacity(base.len());
+    let mut at = 0;
+    for splice in splices {
+        let from = at + (splice.from as usize - out.len());
+        let to = from + (splice.to - splice.from) as usize;
+        if to > base.len() {
+            return Err(format!(
+                "live edit range {}..{} past text length {}",
+                splice.from,
+                splice.to,
+                out.len() + base.len() - at.min(base.len())
+            ));
+        }
+        out.extend_from_slice(&base[at..from]);
+        let torn = |before: Option<&u16>, behind: Option<&u16>| {
+            before.is_some_and(|unit| is_high_surrogate(*unit))
+                && behind.is_some_and(|unit| is_low_surrogate(*unit))
+        };
+        if torn(out.last(), base.get(from)) {
+            return Err("live edit splice splits UTF-16 surrogate pair at start".to_owned());
+        }
+        let before_end = if to > from {
+            base.get(to - 1)
+        } else {
+            out.last()
+        };
+        if torn(before_end, base.get(to)) {
+            return Err("live edit splice splits UTF-16 surrogate pair at end".to_owned());
+        }
+        out.extend(splice.insert.encode_utf16());
+        at = to;
+    }
+    out.extend_from_slice(&base[at..]);
+    String::from_utf16(&out).map_err(|_| "live edit produced invalid UTF-16".to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +304,22 @@ fn ops_of_splices(len: usize, splices: &[LiveTextSplice]) -> Vec<TextOp> {
     enum Piece {
         Kept(usize, usize),
         New(Vec<u16>),
+    }
+    if one_after_the_other(splices) {
+        let mut ops = Vec::new();
+        // Of the old text and of the new one: how far they are told.
+        let (mut at, mut told) = (0, 0);
+        for splice in splices {
+            let (from, to) = (splice.from as usize, splice.to as usize);
+            let put: Vec<u16> = splice.insert.encode_utf16().collect();
+            push_op(&mut ops, TextOp::Equal(from - told));
+            at += from - told + (to - from);
+            told = from + put.len();
+            push_op(&mut ops, TextOp::Insert(put));
+            push_op(&mut ops, TextOp::Delete(to - from));
+        }
+        push_op(&mut ops, TextOp::Equal(len.saturating_sub(at)));
+        return ops;
     }
     let mut pieces = vec![Piece::Kept(0, len)];
     for splice in splices {
@@ -863,19 +933,21 @@ fn merge_texts(page: bool, ancestor: &str, local: &str, current: &str) -> Vec<Li
     } else {
         ancestor
     };
-    let local_ops = diff_texts(page, ancestor, local);
-    if current == ancestor {
-        return splices_of_ops(&local_ops);
-    }
-    let current_ops = diff_texts(page, ancestor, current);
-    let splices = splices_of_ops(&transform(&local_ops, &current_ops, Same::Once));
-    if page {
-        let merged = apply_splices_to_str(current, &splices).unwrap_or_default();
-        if let Some(merged) = without_removed(ancestor, local, current, &merged) {
-            return splices_of_ops(&page_ops(current, &merged));
+    let mut ops = diff_texts(page, ancestor, local);
+    if current != ancestor {
+        let current_ops = diff_texts(page, ancestor, current);
+        ops = transform(&ops, &current_ops, Same::Once);
+        if page {
+            let merged = apply_splices_to_str(current, &splices_of_ops(&ops)).unwrap_or_default();
+            if let Some(merged) = without_removed(ancestor, local, current, &merged) {
+                ops = page_ops(current, &merged);
+            }
         }
     }
-    splices
+    if page {
+        ops = bounded(current, ops);
+    }
+    splices_of_ops(&ops)
 }
 
 /// A script as sequential splices.
@@ -1242,7 +1314,7 @@ fn is_page(replica: &dyn Replica, entry_id: &str, text: &str) -> bool {
         )
         .unwrap_or_default();
     match rows.first().and_then(|row| row.get("name")?.as_str()) {
-        Some(name) => name.ends_with(PAGE_SUFFIX),
+        Some(name) => is_page_name(name),
         None => text
             .lines()
             .take(3)
