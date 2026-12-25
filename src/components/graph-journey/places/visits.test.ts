@@ -89,6 +89,18 @@ describe("visits", () => {
     expect(stepBack(again.visits, on("Harbor")).to?.tops.entries.top).toBe(240);
   });
 
+  it("counts an open file as a step of its own, on the stone it was opened on", () => {
+    const file = (id: string) =>
+      on("Work", { title: id, file: { node: { id }, path: [], over: null } as never });
+    const opened = leave(leave(NO_VISITS, on("Notes")), on("Work"));
+    const closed = stepBack(opened, file("plan.md"));
+    expect([closed.to?.title, closed.to?.file ?? null]).toEqual(["Work", null]);
+    expect(stepForward(closed.visits, on("Work")).to?.title).toBe("plan.md");
+    // From one file to another, and back to the first.
+    expect(sameVisit(file("plan.md"), file("tide.rs"))).toBe(false);
+    expect(titles(leave(opened, file("plan.md")))[0]).toEqual(["Notes", "Work", "plan.md"]);
+  });
+
   it("keeps the last hundred: the oldest goes", () => {
     let visits = NO_VISITS;
     for (let i = 0; i <= MOST_VISITS; i += 1) visits = leave(visits, on(`stone ${i}`));

@@ -205,6 +205,10 @@ export interface JourneyShell {
    * first. Absent on the web, where the address is only shown.
    */
   sources?: SourcesPort;
+  /** The node of a drive's entry on this device's map, or `null` while it has none (`FileFrame.openFile`). */
+  nodeOfEntry?(domain: string, entryId: string): Promise<string | null>;
+  /** Close the window this map stands in; only a node's own window can. */
+  closeWindow?(): Promise<void>;
   /** The leaf viewer component (used by standalone file windows, mobile fallback and tests). */
   LeafViewer: ComponentType<LeafViewerProps>;
   /**

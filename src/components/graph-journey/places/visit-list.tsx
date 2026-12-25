@@ -44,7 +44,8 @@ function AskedDrives({ keys }: { keys: readonly string[] | null }) {
 
 /** What a visit led to: its icon, that in words, and what it is called. */
 function shown(visit: Visit, { isRoot, placeIcon }: VisitListInput) {
-  const { stand, request, title, row } = visit;
+  const { stand, request, title, row, file } = visit;
+  if (file != null) return { icon: "file" as const, kind: "File", title };
   if (stand.at === "place") {
     return { icon: placeIcon(stand.id) ?? ("pin" as const), kind: "Feature", title };
   }
@@ -65,7 +66,7 @@ export function visitEntries(input: VisitListInput): RiverMenuEntry[] {
   const { visits, choose, whole } = input;
   const entries = visits.map((visit, index): RiverMenuEntry => {
     const { icon, kind, title } = shown(visit, input);
-    const { stand, request } = visit;
+    const { stand, request, file } = visit;
     return {
       kind: "item",
       id: `visit-${index}`,
@@ -78,8 +79,13 @@ export function visitEntries(input: VisitListInput): RiverMenuEntry[] {
       end: (
         <>
           <span className="sr-only">, {kind}</span>
-          {stand.at === "map" && request.focus !== null && <NodeDrives id={request.focus} />}
-          {stand.at === "answer" && <AskedDrives keys={stand.question.drives} />}
+          {file != null ? (
+            <Marks drives={[file.place.drive]} />
+          ) : stand.at === "answer" ? (
+            <AskedDrives keys={stand.question.drives} />
+          ) : (
+            stand.at === "map" && request.focus !== null && <NodeDrives id={request.focus} />
+          )}
         </>
       ),
       onSelect: () => choose(visit),

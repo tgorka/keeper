@@ -88,8 +88,8 @@ function Keeping(ways: WaysBackProps) {
   const writer = useMemo(() => visitWriter(port?.history, how), [port, how]);
   const stands = (): Stood | null => {
     const here = walk.capture();
-    // What is on its way does not stand yet.
-    if (here === null || atlas === null || search.waiting) return null;
+    // What is on its way does not stand yet, and an open file is written as it opens.
+    if (here === null || here.file != null || atlas === null || search.waiting) return null;
     const { stand, title } = here;
     if (stand.at === "answer") return { at: "answer", question: stand.question, title };
     if (stand.at === "place") {

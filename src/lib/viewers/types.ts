@@ -20,6 +20,7 @@
 
 import type { ComponentType, ReactNode } from "react";
 import type { RecordingNoteTargetKind } from "@/lib/ipc/client";
+import type { FileFrame } from "./file-frame";
 
 /**
  * Which component renders a file — the registry's whole answer.
@@ -421,6 +422,11 @@ export interface ViewerProps {
    * too, and what travels is the rendered thing.
    */
   readonly frame?: ReactNode;
+  /**
+   * The frame of a file opened on the River's map (`file-frame.ts`): its room, and what the viewer says to
+   * its bar. Absent everywhere else, and then the viewer is on its own as ever.
+   */
+  readonly fileFrame?: FileFrame;
 }
 
 /** A viewer component: {@link ViewerProps} in, a rendered file out. */

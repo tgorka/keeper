@@ -9,6 +9,7 @@ import { oneAddress } from "@/lib/sources/program";
 import type { Atlas } from "./atlas";
 import { buildDropRequest, hitDropTarget } from "./inbox-drop-resolve";
 import { isTyping } from "./layout";
+import type { OpenFileState } from "./open-file/use-open-file";
 import type { PlaceVm } from "./places/contract";
 import type { JourneyFilesShell } from "./shell-port";
 
@@ -41,6 +42,8 @@ export interface UseInboxDropArgs {
   inFolder: PlaceVm | null;
   inboxPlace: PlaceVm | undefined;
   modalOpen: boolean;
+  /** The open file: what is pasted or dropped on it is not the map's. */
+  file?: OpenFileState;
   filesShell?: JourneyFilesShell;
   onRefuse(sentence: string): void;
   onPasteStoneAddress(node: GraphRiverNodeVm, address: string): void;
@@ -93,6 +96,7 @@ export function useInboxDrop(args: UseInboxDropArgs) {
       if (a.modalOpen || ev.type === "leave") return mark(null);
       const s = window.devicePixelRatio || 1;
       const el = document.elementFromPoint(ev.position.x / s, ev.position.y / s);
+      if (a.file?.door.current?.holds(el)) return mark(null);
       if (ev.type !== "drop") return mark(hoverElOf(el, a));
       mark(null);
       if (ev.paths.length > 0) send(el, { kind: "paths", sources: ev.paths });
@@ -113,7 +117,7 @@ export function useInboxDrop(args: UseInboxDropArgs) {
     const hear = (ev: ClipboardEvent) => {
       const a = ref.current;
       const t = ev.target;
-      if (a.modalOpen || isTyping(t) || !(t instanceof Element)) return;
+      if (a.modalOpen || a.file?.owns(ev) || isTyping(t) || !(t instanceof Element)) return;
       if (t !== document.body && !a.viewRef.current?.contains(t)) return;
       if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
       const inbox = a.placeHere?.id === "inbox";

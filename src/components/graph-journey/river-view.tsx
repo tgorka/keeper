@@ -61,11 +61,9 @@ import {
 } from "lucide-react";
 import {
   type KeyboardEvent,
-  lazy,
   type MouseEvent,
   type ReactNode,
   type RefObject,
-  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -102,7 +100,6 @@ import {
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
-import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -151,7 +148,8 @@ import {
   stoneOfRow,
   useSearchChordLabel,
 } from "./layout";
-import { canOpenWindow, openFileWindow, openNodeWindow } from "./new-window";
+import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
+import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
 import { Pager } from "./pager";
 import type {
@@ -205,6 +203,7 @@ import {
   FEATURE_STONE,
   LEAVE_OUT,
   NODE_COMPANION_ENTRIES,
+  OPEN_FILE,
   openerOf,
   PROMOTE_DIALOG,
   RELATION_NOTE,
@@ -274,10 +273,6 @@ const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
 const FOUND_STONE = "[data-search-answer]";
 /** What takes focus on whatever stands in the river: the stone's name. */
 const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
-/** In-app file workspace shell fallback when a test shell supplies no docked chat host. */
-const LazyFileWorkspace = lazy(() =>
-  import("@/components/workspace/file-workspace").then((mod) => ({ default: mod.FileWorkspace })),
-);
 /** How long a row that is come back to may take to be listed. */
 const REVEAL_MS = 1_200;
 
@@ -488,6 +483,9 @@ function JourneyMap(
       /** The conversation, where somebody can be talked to; the map gives it its room. */
       talk: Omit<TalkHostProps, "writing" | "size" | "inspector"> | null;
       talkOpen: boolean;
+      /** A file is open on the stone: the map says where its face is. */
+      filed: boolean;
+      onFace(face: FileFace | null): void;
     },
 ) {
   const {
@@ -569,6 +567,12 @@ function JourneyMap(
     [measured, id, bottomReserve, filled],
   );
   const browsing = writing !== null && found === null && place === null;
+  const { filed, onFace } = props;
+  useLayoutEffect(() => {
+    if (!filed || !writing) return;
+    onFace({ face: faceRect(writing.river, true, bottomReserve > 0), rock: writing.river });
+    return () => onFace(null);
+  }, [filed, writing, bottomReserve, onFace]);
   /** The open conversation stands where the preview and the neighbours do. */
   const talking = writing !== null && props.talkOpen;
   const { flags: flagBoxes, room } = useMemo(
@@ -1276,6 +1280,7 @@ function JourneyMap(
           if (event.pointerType === "mouse") pointRow(event.target);
         }}
         data-sunk={props.sunk ? "" : undefined}
+        data-filed={writing && filed ? "" : undefined}
         data-found={found === null && place === null ? undefined : ""}
         onTransitionEnd={measure}
       >
@@ -1284,7 +1289,7 @@ function JourneyMap(
           face={placed.filter((p) => p.place === "river").map(renderStone)}
           upstream={placed.filter((p) => p.place === "parent").map(renderStone)}
           side={
-            talking ? null : (
+            talking || (writing && filed) ? null : (
               <>
                 {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
                 {writing && previewNode && (
@@ -1346,8 +1351,8 @@ function JourneyMap(
           edges={
             <RiverEdges
               key={riverId}
-              // Their ends stand where the conversation is.
-              edges={talking ? NO_EDGES : edges}
+              // Their ends stand where the conversation is, or under the open file.
+              edges={talking || (writing && filed) ? NO_EDGES : edges}
               onName={props.onEdgeName}
               titleOf={props.edgeTitle}
             />
@@ -1602,15 +1607,6 @@ const placeOf = (el: HTMLElement): StonePlace => {
   return PLACES.find((p) => p === place) ?? "right";
 };
 
-/** The journey node a resolved link focuses: the journey view with a node focus, else `null`. */
-export function journeyFocusOf(target: LinkTargetVm | null): RiverFocus | null {
-  if (target === null || target.kind !== "view" || target.view !== "journey") return null;
-  const focus = target.focus;
-  if (focus === undefined || focus.kind !== "node") return null;
-  if (focus.domain === undefined || focus.node === undefined) return null;
-  return { domain: focus.domain, server: focus.server ?? null, node: focus.node };
-}
-
 /**
  * How many opened links (`openedLinkStore.count`) the River view has followed: each is followed
  * once, whether it arrived while the view was mounted or opened the view (D1.3's hand-off).
@@ -1707,15 +1703,11 @@ export default function RiverView({
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
   const [inspectIn, setInspectIn] = useState<string | null>(null);
   const [mapFilterOpen, setMapFilterOpen] = useState(false);
-  const [openLeaf, setOpenLeaf] = useState<{
-    node: GraphRiverNodeVm;
-    place: Place;
-    path: readonly GraphRiverNodeVm[];
-    returnTo: HTMLElement | null;
-  } | null>(() => {
-    if (detached) return null;
-    const restored = leafDraftsStore.getState().restorableOpenLeaf();
-    return restored === null ? null : { ...restored, returnTo: null };
+  const file = useOpenFile(detached);
+  const openLeaf = file.leaf;
+  const OpenFile = usePressed(OPEN_FILE, openLeaf !== null, {
+    close: () => file.open(null),
+    refuse: (sentence) => setRefusal(sentence),
   });
   /** What its module opens itself (D-77), from a row of a feature's stone. */
   const [opened, setOpened] = useState<Opened | null>(null);
@@ -1763,7 +1755,7 @@ export default function RiverView({
     until: "press",
   });
   const modalOpen =
-    openLeaf !== null ||
+    (file.covers && OpenFile !== null) ||
     (opened !== null && NodeOpen !== null) ||
     (actionDialog !== null && ActionDialog !== null) ||
     (topics !== null && topics.act !== "done" && TopicDialog !== null);
@@ -2120,8 +2112,16 @@ export default function RiverView({
     placeKept.current = kept;
   }, []);
 
+  /** The question of the answer that stands, and whether the open file stands before it. */
+  const answering = found === null ? null : askedFor(found);
+  const filed = file.shown(answering);
+  /** From an answer to the stone under it nothing is left, not even a file that is open there. */
+  const endsAnswer = (to: string | GraphRiverNodeVm) =>
+    standing && (typeof to === "string" ? to : to.id) === frame?.focus;
+
   const walk = useWalk(
     {
+      ...walkFile(file, filed),
       frame,
       river,
       finder,
@@ -2406,18 +2406,18 @@ export default function RiverView({
     askedHere.current = false;
   }, [standing, leaveUnder, settleUnder]);
   /** Stand a question's answer up from where the person is now. */
-  const askFrom = (question: SearchQuestion, through: string | null = null) => {
+  const askFrom = file.first((question: SearchQuestion, through: string | null = null) => {
     walk.leave(through);
     askedHere.current = !standing;
     walk.toMap(null);
     // A travel still on its way would end the search as it lands.
     river.stay();
     search.ask(question);
-  };
+  });
   askNow.current = askFrom;
 
   /** To a node of the map from anywhere on it: a file is shown in its folder, picked. */
-  const goNode = (hit: FinderHit, through: string | null = null) => {
+  const goNode = file.first((hit: FinderHit, through: string | null = null) => {
     if (frame === null) return;
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? frame.focus);
@@ -2437,7 +2437,7 @@ export default function RiverView({
     }
     if (folder) travelFocus.current = to;
     river.travel(to, folder ? hit.path.length + 1 : Math.max(hit.path.length, 1));
-  };
+  });
   const goLink = async (link: string, through: string | null = null) => {
     const asked = walk.press();
     const state = await places.links.read(link);
@@ -2458,7 +2458,7 @@ export default function RiverView({
     setRefusal(null);
     // Closed, it gives the focus back to what had it: a press gives a row none in a Mac's webview.
     mapRef.current?.querySelector<HTMLElement>(placeRowOf(through))?.focus({ preventScroll: true });
-    openViewer(state.hit.node, state.hit.path);
+    openViewer(state.hit.node, state.hit.path, undefined, through);
   };
   /** To a feature: the folder it lives in when that is one stone here, else its own stone. */
   const goPlace = async (
@@ -2476,8 +2476,10 @@ export default function RiverView({
         const here = await came(FEATURE_STONE, setRefusal);
         if (!here || asked !== walk.ticket()) return;
       }
-      setInspectorOpen(false);
-      walk.standAt(id, onlyFresh, through);
+      file.leave(() => {
+        setInspectorOpen(false);
+        walk.standAt(id, onlyFresh, through);
+      });
     }
   };
   useRequestedPlace(places.byId, goPlace, detached);
@@ -2537,7 +2539,8 @@ export default function RiverView({
   const goPin = (pin: Pin, onlyFresh = false) => {
     const flag = flagFor(pin);
     if (flag === null) return;
-    if (flag.here && !onlyFresh) {
+    // Its stone is under the open file: then it leads off the file.
+    if (flag.here && !onlyFresh && !filed) {
       focusAfter.current = RIVER_HOME;
       setInspectorOpen((open) => open && (onPlace === null || saved !== null));
       return;
@@ -2772,7 +2775,11 @@ export default function RiverView({
   const before =
     selection?.node ??
     (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);
-  const about = placeHere !== null || standing ? (picked?.placed?.node ?? null) : before;
+  const about = filed
+    ? (openLeaf?.node ?? null)
+    : placeHere !== null || standing
+      ? (picked?.placed?.node ?? null)
+      : before;
   const [talk, setTalk] = useState<TalkState | null>(null);
   if (talkPort === undefined && talk !== null) setTalk(null);
   /** Everything an edge may join, by its id on the map. */
@@ -2859,7 +2866,7 @@ export default function RiverView({
     search.end();
   };
 
-  const activate = (id: string, place: StonePlace) => {
+  const activate = file.first((id: string, place: StonePlace) => {
     if (frame === null) return;
     if (standing && id === frame.focus) {
       offAnswer();
@@ -2886,11 +2893,11 @@ export default function RiverView({
     }
     travelFocus.current = mapRef.current?.contains(document.activeElement) ? id : null;
     river.travel(id, stoneDepth(frame, id, place === "source"));
-  };
+  }, endsAnswer);
 
   // A crumb is the map's own travel too: the crumb activated becomes the current crumb (a span,
   // not focusable), so focus lands on the new focus stone, as after a travel from the map.
-  const jump = (node: GraphRiverNodeVm, at: number) => {
+  const jump = file.first((node: GraphRiverNodeVm, at: number) => {
     if (frame !== null && node.id === frame.focus && standing) {
       offAnswer();
       return;
@@ -2912,11 +2919,12 @@ export default function RiverView({
       return;
     }
     river.travel(node.id, at);
-  };
+  }, endsAnswer);
 
   // Keeper's window follows each journey link opened in it (D1.3's hand-off), once: to that node on
   // that domain. A detached window never does.
   const { goTo: goToNode, failures } = river;
+  const { leave: leaveFile, open: putFile } = file;
   const { leave: leaveHere } = walk;
   const goTo = useCallback(
     (to: RiverFocus) => {
@@ -2934,14 +2942,16 @@ export default function RiverView({
       followedLinks = state.count;
       const next = journeyFocusOf(state.latest);
       if (next === null) return;
-      setSelection(null);
-      openedNode.current = { ...next, failures: failures() };
-      goTo(next);
+      leaveFile(() => {
+        setSelection(null);
+        openedNode.current = { ...next, failures: failures() };
+        goTo(next);
+      });
     };
     // A link opened between the first render and this effect.
     follow(openedLinkStore.getState());
     return openedLinkStore.subscribe(follow);
-  }, [detached, failures, goTo, initial.count]);
+  }, [detached, failures, goTo, initial.count, leaveFile]);
 
   // Agent `window.show` (CV/AD-7): snapshot/restore the person's place and apply node/search/cypher
   // events in keeper's window without moving focus or piling up windows.
@@ -2950,12 +2960,7 @@ export default function RiverView({
     bankOffset: number;
     selection: Selection | null;
     searchQuestion: SearchQuestion | null;
-    openLeaf: {
-      node: GraphRiverNodeVm;
-      place: Place;
-      path: readonly GraphRiverNodeVm[];
-      returnTo: HTMLElement | null;
-    } | null;
+    openLeaf: OpenLeaf | null;
   }
   const agentShowRef = useRef({
     shown,
@@ -2989,14 +2994,7 @@ export default function RiverView({
       const cur = agentShowRef.current;
       if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
       else cur.endSearch();
-      setOpenLeaf(snap.openLeaf);
-      leafDraftsStore
-        .getState()
-        .setOpenLeaf(
-          snap.openLeaf === null
-            ? null
-            : { node: snap.openLeaf.node, place: snap.openLeaf.place, path: snap.openLeaf.path },
-        );
+      putFile(snap.openLeaf);
       setSelection(snap.selection);
       void cur.revisit(snap.request, snap.bankOffset);
     };
@@ -3020,8 +3018,7 @@ export default function RiverView({
       if (active.kind === "path") return;
       followedAgentShow = active.seq;
       const cur = agentShowRef.current;
-      setOpenLeaf(null);
-      leafDraftsStore.getState().setOpenLeaf(null);
+      putFile(null);
       if (active.kind === "node") {
         setSelection(null);
         const next: RiverFocus = {
@@ -3049,7 +3046,7 @@ export default function RiverView({
       unregister();
       unsub();
     };
-  }, [detached, failures, goTo]);
+  }, [detached, failures, goTo, putFile]);
 
   // A row picked, a filter or a search begun after a link was opened is the later choice: the map may
   // still arrive, but the link's note is not selected over it. What stood there before is not one.
@@ -3167,6 +3164,8 @@ export default function RiverView({
     target?: GraphRiverNodeVm,
     leafPath?: readonly GraphRiverNodeVm[],
     mode?: FileOpenMode,
+    /** The row of a feature's stone it is opened from. */
+    through: string | null = null,
   ) => {
     if (frame === null || atlas === null) return;
     const node =
@@ -3180,8 +3179,8 @@ export default function RiverView({
       return;
     }
     if (shell === undefined) return;
-    fileOpened.current?.(node);
     if (resolveFileOpenMode(mode, fileWindowsOpen, openInWindowDefault) === "window") {
+      fileOpened.current?.(node);
       void openFileWindow(node, shell.openWindow);
       return;
     }
@@ -3207,9 +3206,27 @@ export default function RiverView({
             mapRef.current?.contains(beforeMenu.current) === true
           ? beforeMenu.current
           : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ?? null);
-    const opened = { node: { ...node, id: place.id }, place, path: resolvedPath };
-    if (!detached) leafDraftsStore.getState().setOpenLeaf(opened);
-    setOpenLeaf({ ...opened, returnTo: fromMap });
+    const next = {
+      node: { ...node, id: place.id },
+      place,
+      path: resolvedPath,
+      returnTo: fromMap,
+      over: answering,
+      step: mapRef.current?.querySelector("[data-writing]") != null,
+    };
+    const put = () => {
+      if (next.step) {
+        const at = found?.hits.find(({ placed }) => placed?.node.id === node.id);
+        walk.leave(standing ? (at?.id ?? null) : (through ?? node.id));
+        if (!standing && through === null && selectedRow !== node.id)
+          setSelection({ id: node.id, holder: holder ?? frame.focus, node, path: fromHit });
+      }
+      file.open(next);
+      fileOpened.current?.(node);
+    };
+    // The same file, which an answer hid: it is not left, it stands before the answer now.
+    if (openLeaf?.node.id !== place.id) file.leave(put);
+    else if (!filed) put();
   };
 
   /**
@@ -3254,7 +3271,7 @@ export default function RiverView({
   };
 
   /** A search result or an entry: travel to its collection and select it (E02-REQ-28). */
-  const pick = (hit: FinderHit) => {
+  const pick = file.first((hit: FinderHit) => {
     if (frame === null) return;
     if (hit.node.kind === "Collection") {
       setSelection(null);
@@ -3277,7 +3294,7 @@ export default function RiverView({
     if (holder !== null && holder !== frame.focus) {
       river.travel(holder, Math.max(hit.path.length, 1));
     }
-  };
+  });
 
   // ── What can be done with a result (EXPERIENCE.md › Acting on a row) ──
 
@@ -3341,7 +3358,7 @@ export default function RiverView({
   };
 
   /** Travel to the collection that holds a result and show it there, picked. */
-  const showOnMap = (hit: FinderHit, drive: DomainVm) => {
+  const showOnMap = file.first((hit: FinderHit, drive: DomainVm) => {
     if (frame === null) return;
     const holder = hit.collection?.id ?? null;
     walk.leave(hit.node.id);
@@ -3353,7 +3370,7 @@ export default function RiverView({
     setReveal(hit.node.id);
     if (holder === null || holder === frame.focus) search.end();
     else river.travel(holder, Math.max(hit.path.length, 1));
-  };
+  });
 
   const inspectFound = (hit: SearchHit) => {
     if (files.holds(hit.id)) return;
@@ -3521,7 +3538,7 @@ export default function RiverView({
   );
 
   /** An incoming link's source: travel to its collection and select it (Flow B step 3). */
-  const openLink = (link: GraphRiverLinkVm) => {
+  const openLink = file.first((link: GraphRiverLinkVm) => {
     if (frame === null || atlas === null || inspectedAt === null || link.collection == null) return;
     const own = (node: GraphRiverNodeVm) => atlas.idOf(inspectedAt.drive, node.id);
     const [source, holder] = [own(link.source), own(link.collection)];
@@ -3540,7 +3557,7 @@ export default function RiverView({
       node: { ...link.source, id: source },
     });
     if (!here) river.travel(holder, stoneDepth(frame, holder, true));
-  };
+  });
 
   // The map's own travel landed (or its crumb deselected the row): if the focused stone, row or
   // crumb went with the old frame, the current stone takes focus. Focus anywhere else (the search
@@ -3573,8 +3590,15 @@ export default function RiverView({
     if (current) focusAfter.current = stoneButton(current.node.id);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (frame === null || event.defaultPrevented) return;
-    if (event.key === "Escape" && current && !standing && placeHere === null && filtering) {
+    if (frame === null || event.defaultPrevented || file.owns(event.nativeEvent)) return;
+    if (
+      event.key === "Escape" &&
+      current &&
+      !standing &&
+      placeHere === null &&
+      filtering &&
+      !filed
+    ) {
       event.preventDefault();
       closeFilter();
       return;
@@ -3687,6 +3711,10 @@ export default function RiverView({
           setInspector(false);
           return;
         }
+        if (filed) {
+          file.door.current?.back();
+          return;
+        }
         setSelection(null);
         river.showIncoming(null);
         focusStone(frame.focus);
@@ -3776,6 +3804,7 @@ export default function RiverView({
         event.preventDefault();
         // An open inspector closes first, as on the map.
         if (key === "deselect" && inspectorOpen && saved !== null) setInspector(false);
+        else if (filed) file.door.current?.back();
         else walk.toUnder();
         return true;
       case "first-child":
@@ -3800,7 +3829,7 @@ export default function RiverView({
 
   /** The view's own keys outside the map: the search chord anywhere, the menu key, and I / Esc. */
   const onViewKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (modalOpen) return;
+    if (modalOpen || file.owns(event.nativeEvent)) return;
     if (
       (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) &&
       event.target instanceof HTMLElement &&
@@ -3852,6 +3881,7 @@ export default function RiverView({
   fromNowhere.current = (event) => {
     const { target } = event;
     if (modalOpen || (target !== document.body && target !== document.documentElement)) return;
+    if (file.owns(event)) return;
     if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
     const key = placeKey(event);
     if (key === null) return;
@@ -3898,8 +3928,10 @@ export default function RiverView({
     // current stone's own holder, or the one above any stone of the path.
     if (onMap(atlas.placesOf(outcome.nodeId)).length > 1) return false;
     walk.forget(
-      ({ request, row }) =>
-        request.focus?.split("+").includes(outcome.nodeId) === true || row?.id === outcome.nodeId,
+      ({ request, row, file }) =>
+        request.focus?.split("+").includes(outcome.nodeId) === true ||
+        row?.id === outcome.nodeId ||
+        file?.node.id === outcome.nodeId,
     );
     const at = frame.path.findIndex((crumb) => crumb.id === outcome.nodeId);
     if (at <= 0) return false;
@@ -4541,8 +4573,19 @@ export default function RiverView({
       ? null
       : (rowOf(frame, selection.id) ?? selection.node);
   // A feature's own stone is at the top of the map, beside the drives' folders.
-  const crumbs = placeHere === null ? path : path.slice(0, 1);
-  const lastCrumb = placeHere === null ? row : { ...PLACE_STONE_VM.node, title: placeHere.title };
+  const above = filed && openLeaf !== null ? openLeaf.path : [];
+  const crumbs =
+    above.length > 0 && above[above.length - 1].id !== frame?.focus
+      ? above
+      : placeHere === null
+        ? path
+        : path.slice(0, 1);
+  const lastCrumb =
+    filed && openLeaf !== null
+      ? openLeaf.node
+      : placeHere === null
+        ? row
+        : { ...PLACE_STONE_VM.node, title: placeHere.title };
 
   return (
     <DriveLookContext value={look}>
@@ -4592,7 +4635,7 @@ export default function RiverView({
             role="alert"
             className="journey-error"
             inert={modalOpen}
-            aria-hidden={openLeaf !== null || undefined}
+            aria-hidden={file.covers || undefined}
           >
             <p>{refusal}</p>
             <button type="button" className="journey-error-retry" onClick={() => setRefusal(null)}>
@@ -4620,7 +4663,7 @@ export default function RiverView({
             role="alert"
             className="journey-error"
             inert={modalOpen}
-            aria-hidden={openLeaf !== null || undefined}
+            aria-hidden={file.covers || undefined}
           >
             <p>{error}</p>
             <button type="button" className="journey-error-retry" onClick={retryRead}>
@@ -4637,11 +4680,7 @@ export default function RiverView({
             onRefused={setRefusal}
           />
         )}
-        <div
-          className="journey-body"
-          inert={modalOpen}
-          aria-hidden={openLeaf !== null || undefined}
-        >
+        <div className="journey-body" inert={modalOpen} aria-hidden={file.covers || undefined}>
           <div className="journey-map-shell" {...files.handlers}>
             <nav
               ref={mapRef}
@@ -4680,6 +4719,7 @@ export default function RiverView({
                 }
                 if (
                   selectedRow !== null &&
+                  !filed &&
                   event.target instanceof Element &&
                   event.target.closest(
                     ".journey-search, .journey-stone, .journey-label, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike-layer, button, a, input, select, textarea, [role='link']",
@@ -4891,6 +4931,8 @@ export default function RiverView({
                         }
                   }
                   talkOpen={talk?.open === true}
+                  filed={filed}
+                  onFace={file.setFace}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={(id, stone) =>
@@ -5089,6 +5131,7 @@ export default function RiverView({
           inFolder={places.inFolder}
           inboxPlace={places.byId.get("inbox")}
           modalOpen={modalOpen}
+          file={file}
           filesShell={shell?.files}
           connectionsShell={shell?.connections}
           onRefuse={(sentence) => setRefusal(sentence)}
@@ -5098,117 +5141,30 @@ export default function RiverView({
         {opened !== null && NodeOpen !== null && (
           <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
         )}
-        {openLeaf !== null && atlas !== null && shell !== undefined && (
-          <Suspense fallback={null}>
-            {(() => {
-              const renderLeaf = (hooks?: {
-                commentThreadId?: string;
-                onPutCommentsInChat?: (draftText: string) => Promise<boolean>;
-                commentDestinationLabel?: string;
-                onFileResolved?: (info: { entryId: string | null; fileName?: string }) => void;
-                onFileAccessLost?: (sentence?: string) => void;
-              }) => (
-                <Suspense fallback={null}>
-                  <shell.LeafViewer
-                    domain={openLeaf.place.drive}
-                    node={openLeaf.node}
-                    path={openLeaf.path}
-                    embedded
-                    commentThreadId={hooks?.commentThreadId}
-                    onPutCommentsInChat={hooks?.onPutCommentsInChat}
-                    commentDestinationLabel={hooks?.commentDestinationLabel}
-                    onFileResolved={hooks?.onFileResolved}
-                    onFileAccessLost={hooks?.onFileAccessLost}
-                    onOpenInWindow={
-                      fileWindowsOpen
-                        ? () => {
-                            const target = openLeaf.node;
-                            const returnTo = openLeaf.returnTo;
-                            if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                            setOpenLeaf(null);
-                            void openFileWindow(target, shell.openWindow);
-                            requestAnimationFrame(() => {
-                              const dest = returnTo?.isConnected
-                                ? returnTo
-                                : (mapRef.current?.querySelector<HTMLElement>(
-                                    '[aria-current="true"]',
-                                  ) ??
-                                  mapRef.current?.querySelector<HTMLElement>(RIVER_HOME) ??
-                                  null);
-                              dest?.focus();
-                            });
-                          }
-                        : undefined
-                    }
-                    onMutated={(outcome) => {
-                      if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
-                      const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
-                      settleOutcome({ ...outcome, nodeId });
-                      refresh();
-                    }}
-                    onClose={() => {
-                      const target = openLeaf.returnTo;
-                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                      setOpenLeaf(null);
-                      requestAnimationFrame(() => {
-                        const dest = target?.isConnected
-                          ? target
-                          : (mapRef.current?.querySelector<HTMLElement>('[aria-current="true"]') ??
-                            mapRef.current?.querySelector<HTMLElement>(RIVER_HOME) ??
-                            null);
-                        dest?.focus();
-                      });
-                    }}
-                    onJump={(node, targetDepth) => {
-                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                      setOpenLeaf(null);
-                      walk.leave();
-                      walk.toMap(node.id);
-                      setSelection(null);
-                      river.travel(node.id, targetDepth);
-                    }}
-                    onKeeperLink={(link) => {
-                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                      setOpenLeaf(null);
-                      void coreClient()
-                        .call("link.resolve", { link })
-                        .then((resolved) => {
-                          const target =
-                            resolved.kind === "node" &&
-                            resolved.domain !== undefined &&
-                            resolved.node !== undefined
-                              ? { domain: resolved.domain, node: resolved.node }
-                              : journeyFocusOf(resolved);
-                          if (target !== null) goTo(target);
-                        })
-                        .catch(logRiverFailure);
-                    }}
-                  />
-                </Suspense>
-              );
-              const WorkspaceHost = shell.FileWorkspace;
-              if (WorkspaceHost !== undefined) {
-                return (
-                  <WorkspaceHost
-                    label={openLeaf.node.title}
-                    fileLink={openLeaf.node.link}
-                    domain={openLeaf.place.drive}
-                    openCompanion={shell.commands?.openCompanion}
-                    readPinnedCompanion={shell.commands?.pinnedCompanion}
-                    onCloseFile={() => {
-                      if (!detached) leafDraftsStore.getState().setOpenLeaf(null);
-                      setOpenLeaf(null);
-                    }}
-                  >
-                    {renderLeaf}
-                  </WorkspaceHost>
-                );
-              }
-              return (
-                <LazyFileWorkspace label={openLeaf.node.title}>{renderLeaf()}</LazyFileWorkspace>
-              );
-            })()}
-          </Suspense>
+        {openLeaf !== null && OpenFile !== null && atlas !== null && shell !== undefined && (
+          <OpenFile
+            file={file}
+            leaf={openLeaf}
+            // The stones sink while the bar asks, and it unfolds over them.
+            shown={filed && !search.unfolded && (frame !== null || status !== "loading")}
+            shell={shell}
+            map={mapRef}
+            talk={talk}
+            detached={detached}
+            windows={fileWindowsOpen}
+            offFile={walk.offFile}
+            onJump={jump}
+            onGo={goTo}
+            onLink={(link) => places.links.read(link)}
+            onOpen={openViewer}
+            refuse={setRefusal}
+            onMutated={(outcome) => {
+              if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
+              const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
+              settleOutcome({ ...outcome, nodeId });
+              refresh();
+            }}
+          />
         )}
       </section>
     </DriveLookContext>

@@ -35,6 +35,8 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
   const [came, setCame] = useState(NONE);
   /** What an entry is called by now, by its id. */
   const [named, setNamed] = useState<Readonly<Record<string, string>>>({});
+  /** The switches turned while it is open, by their id. */
+  const [turned, setTurned] = useState<Readonly<Record<string, boolean>>>({});
   const id = useId();
 
   useLayoutEffect(() => {
@@ -47,7 +49,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     // What comes later has its room from the start, so that nothing moves under the pointer.
     const later = menu.entries.some((entry) => entry.kind === "later") ? LATER : 0;
     const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const left = Math.max(PAD, Math.min(menu.x, vw - width - PAD));
+    const left = Math.max(PAD, Math.min(menu.end ? menu.x - width : menu.x, vw - width - PAD));
     setPos({ left, top: topFor(menu.y, (el?.offsetHeight || 200) + later) });
   }, [menu]);
   useLayoutEffect(() => {
@@ -60,6 +62,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
     let open = true;
     setCame(NONE);
     setNamed({});
+    setTurned({});
     for (const entry of menu?.entries ?? []) {
       if (entry.kind === "item") {
         entry.renamed?.().then((label) => {
@@ -160,7 +163,10 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
               type="button"
               {...(entry.checked === undefined
                 ? { role: "menuitem" }
-                : { role: "menuitemcheckbox", "aria-checked": entry.checked })}
+                : {
+                    role: "menuitemcheckbox",
+                    "aria-checked": turned[entry.id] ?? entry.checked,
+                  })}
               disabled={entry.disabled}
               {...(entry.why === undefined
                 ? {}
@@ -169,11 +175,17 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
                     "aria-label": named[entry.id] ?? entry.label,
                     "aria-describedby": `${id}-${entry.id}`,
                   })}
+              {...(entry.hint === undefined
+                ? {}
+                : { "aria-label": entry.label, "aria-describedby": `${id}-${entry.id}-hint` })}
               className="journey-context-item"
               onClick={(event) => {
                 event.stopPropagation();
                 if (entry.why !== undefined) return;
-                onClose();
+                if (entry.stays) {
+                  const on = turned[entry.id] ?? entry.checked === true;
+                  setTurned((before) => ({ ...before, [entry.id]: !on }));
+                } else onClose();
                 entry.onSelect();
               }}
             >
@@ -189,12 +201,17 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
                     {entry.why}
                   </span>
                 )}
+                {entry.hint !== undefined && (
+                  <span id={`${id}-${entry.id}-hint`} className="journey-context-why">
+                    {entry.hint}
+                  </span>
+                )}
               </span>
               {entry.end !== undefined && <span className="journey-context-end">{entry.end}</span>}
               {entry.shortcut !== undefined && (
                 <span className="journey-context-shortcut">{entry.shortcut}</span>
               )}
-              {entry.checked === true && (
+              {(turned[entry.id] ?? entry.checked) === true && (
                 <Check className="journey-context-check size-3.5" aria-hidden />
               )}
             </button>
