@@ -34,4 +34,4 @@ bound no domain. Now the shell of a phone or a tablet binds the files module, wi
   "while we are at it"; a foreground service that keeps the connection in the background.
 - **Open:** no device has run it. Whether Android tells the page in time that the app is being left is to be seen there; without
   that word the outbox and the last draft are what is on the disk.
-- **Status / owner:** decided and built 2026-12-25; the owner.
+- **Status / owner:** decided and built 2026-12-25 with story keeperbook 4.1. It was the builders' choice; the owner was told, not asked.
