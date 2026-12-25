@@ -11946,23 +11946,59 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   // reverted says why) — R410.
   //
   // `?layers=file` has a settings file decide the size of a part (graph-modules E03 S4).
-  config_layers: (): ConfigLayersVm => ({
-    overrides:
-      new URLSearchParams(window.location.search).get("layers") === "file"
-        ? [
-            {
-              key: "recording.segment_mb",
-              tier: "userGlobal",
-              path: "/Users/ada/.keeper/keeper.toml",
-              folder: null,
-              source: "your settings file, for every machine and folder",
-            },
-          ]
-        : [],
-    faults: [],
-    mainFolder: null,
-    summary: "",
-  }),
+  // `?layers=drive` shows overrides and a refused-key fault from `alpha/settings/keeper.toml` (Home 4.4).
+  config_layers: (): ConfigLayersVm => {
+    const mode = new URLSearchParams(window.location.search).get("layers");
+    if (mode === "drive") {
+      return {
+        overrides: [
+          {
+            key: "notify.previews_enabled",
+            tier: "driveShared",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source: "settings/keeper.toml on your drive, for every device",
+          },
+          {
+            key: "debug.mode",
+            tier: "driveDevice",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source:
+              "settings/keeper.toml on your drive, for this device (applies at the next start)",
+          },
+        ],
+        faults: [
+          {
+            kind: "keyRefused",
+            path: "alpha/settings/keeper.toml",
+            summary:
+              "alpha/settings/keeper.toml: sdk_encryption cannot be set by a file: the posture is keyed to a per-account passphrase in this machine's Keychain, so flipping it is a re-key of the local store, not a toggle",
+          },
+        ],
+        mainFolder: null,
+        summary:
+          "2 settings are set by a file. Changing them here will not take effect while the files set them. keeper found 1 problem in your settings files.",
+      };
+    }
+    return {
+      overrides:
+        mode === "file"
+          ? [
+              {
+                key: "recording.segment_mb",
+                tier: "userGlobal",
+                path: "/Users/ada/.keeper/keeper.toml",
+                folder: null,
+                source: "your settings file, for every machine and folder",
+              },
+            ]
+          : [],
+      faults: [],
+      mainFolder: null,
+      summary: "",
+    };
+  },
   recording_settings_get: () => {
     if (failureParam.includes("recordingRead")) {
       throw {

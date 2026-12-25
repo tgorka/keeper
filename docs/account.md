@@ -757,18 +757,29 @@ The rest of this section is what a device that has not moved does.
 
 ## Where the account's settings sit
 
-The layer files, later wins, per key:
+The layer files, later wins, per key (every file wins over what you chose in Settings):
 
 ```text
-~/.keeper/keeper.toml                  user, every machine
-~/.keeper/keeper.<host>.toml           user, THIS machine
-<clone>/<login>/keeper.toml            account, every device
-<clone>/<login>/keeper.<device>.toml   account, this device
-<main>/.keeper/keeper.toml             the main sync folder, every machine
-<main>/.keeper/keeper.<host>.toml      the main sync folder, THIS machine
-<folder>/.keeper/keeper.toml           that folder only
-<folder>/.keeper/keeper.<host>.toml    that folder, this machine
+<drive>/settings/keeper.toml                  your own drive, every device
+<drive>/settings/keeper.toml [device.<name>]  your own drive, this device
+~/.keeper/keeper.toml                         user, every machine
+~/.keeper/keeper.<host>.toml                  user, THIS machine
+<clone>/<login>/keeper.toml                   account, every device
+<clone>/<login>/keeper.<device>.toml          account, this device
+<main>/.keeper/keeper.toml                    the main sync folder, every machine
+<main>/.keeper/keeper.<host>.toml             the main sync folder, THIS machine
+<folder>/.keeper/keeper.toml                  that folder only
+<folder>/.keeper/keeper.<host>.toml           that folder, this machine
 ```
+
+**Your own drive's `settings/keeper.toml`** applies on every device of yours, or under
+`[device.<id or name>]` on one device alone (matched by device id, exact name, or name in
+another case, the same rule as home documents). It is read only from your single personal
+domain — from none if you hold more than one personal domain, and never from a group or
+general domain. A file on the device itself (`~/.keeper/`, main folder, folder) stays
+stronger than the drive's file. The last good copy is kept beside your device-local replicas
+with private permissions and used at start before the network answers or when the file does
+not parse; signing out or switching accounts drops both the values and the cached copy.
 
 **Your repository wins over this machine's hand edits in `~/.keeper`.** The main sync
 folder's files and per-folder files keep their authority over it.

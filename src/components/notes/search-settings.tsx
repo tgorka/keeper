@@ -21,6 +21,7 @@ import {
   providersList,
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useNotesSearchState } from "@/lib/stores/notes-search-state";
 
 export const NOTES_SEARCH_SETTINGS_TITLE = "Notes search";
@@ -35,6 +36,7 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
   const [choices, setChoices] = useState<Choice[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+  const serviceFilesLocked = useSettingLocked("notes.service_file_names");
   const [error, setError] = useState<string | null>(null);
   const [providerErrors, setProviderErrors] = useState<string[]>([]);
   const hydrated = useCapabilitiesStore((state) => state.hydrated);
@@ -140,7 +142,7 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
         <Input
           id="notes-service-files"
           value={names}
-          disabled={!loaded || saving}
+          disabled={!loaded || saving || serviceFilesLocked}
           onChange={(event) => setNames(event.target.value)}
           onBlur={() => void saveNames()}
           onKeyDown={(event) => {
