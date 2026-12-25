@@ -86,13 +86,15 @@ function ofBand(element: PageElement, band: string): PageElement {
   return Object.assign(next, { band });
 }
 
+const SPACE = /^(?:\s|&nbsp;)$/;
+
 /** Tokens put together to whole words, each with the space before it; the first one is given one ({@link fromWords}). */
 function wordTokens(html: string): string[] {
   const words: string[] = [];
   let open = false;
   for (const token of htmlTokens(` ${html}`)) {
     const tag = token.startsWith("<");
-    const space = /^(?:\s|&nbsp;)$/.test(token);
+    const space = SPACE.test(token);
     if (tag || space || !open) words.push(token);
     else words[words.length - 1] += token;
     open = !tag;
@@ -149,41 +151,107 @@ interface Typed {
 /**
  * How many of one writer's acts on a box's words arrived in `now`. Letters have no revision, but they arrive in the order they
  * were typed, so `now` is the box as it stood after one of these acts, with what others changed since: the state nearest to
- * it. One that holds a letter of this writer which `now` lacks does not count, however near: others wrote what is alike.
- * A person who deletes one before the file had it sees it once more, since keeping goes before losing.
+ * it. One that holds a word of this writer which `now` lacks does not count, however near: others wrote what is alike.
+ * What somebody else took out of such a word, or wrote into it, before the file had it, is not told from a word that never
+ * came: that one is written once more, since keeping goes before losing.
  */
-function arrivedWords(acts: readonly Typed[], now: readonly string[]): number {
-  let best = { acts: 0, far: length(diffTokens(acts[0].before, now)) };
-  /** Which letters of the present state are this writer's. */
-  let own: boolean[] = [];
+function arrivedWords(
+  acts: readonly Typed[],
+  now: readonly string[],
+  /** Letters that came to the place the box had stood in: they are part of its words, wherever they were typed. */
+  strayed: string,
+): number {
+  const since = diffTokens(acts[0].before, now);
+  const gone = taken(since, () => true);
+  let best = { acts: 0, far: length(since) };
+  /** Which letters of the present state are this writer's, which of them strayed, and which came from others since. */
+  let own: ("mine" | "strayed" | "others" | null)[] = [];
   let state: readonly string[] = acts[0].before;
-  const go = (next: readonly string[], mine: boolean) => {
-    const flags: boolean[] = [];
+  const theirs = wordTokens(now.join(""));
+  const go = (next: readonly string[], whose: (letters: readonly string[]) => (typeof own)[0]) => {
+    const flags: typeof own = [];
     let at = 0;
     for (const { from, to, insert } of diffTokens(state, next)) {
-      for (; at < from; at += 1) flags.push(own[at] ?? false);
+      for (; at < from; at += 1) flags.push(own[at] ?? null);
       at = to;
-      for (const _ of insert) flags.push(mine);
+      const mark = insert.length === 0 ? null : whose(insert);
+      for (const _ of insert) flags.push(mark);
     }
-    for (; at < state.length; at += 1) flags.push(own[at] ?? false);
+    for (; at < state.length; at += 1) flags.push(own[at] ?? null);
     [own, state] = [flags, next];
   };
+  /**
+   * Whether the box lacks a letter of this writer. A word that is all theirs has to be there in one piece; letters put into
+   * a word that was there are looked for within it, since others may write in the same one.
+   */
+  const lacks = (after: readonly string[]): boolean => {
+    // Without what strayed, as the box is without it at its place.
+    const kept = after.filter((_, at) => own[at] !== "strayed");
+    const flags = own.filter((flag) => flag !== "strayed").map((flag) => flag === "mine");
+    const words = wordTokens(kept.join(""));
+    let end = -1;
+    const letters = words.map((word) => {
+      const from = Math.max(0, end);
+      end += htmlTokens(word).length;
+      return { from, to: end };
+    });
+    return diffTokens(words, theirs).some(({ from, to, insert }) => {
+      const whole: string[] = [];
+      let [part, mine]: [string[], boolean[]] = [[], []];
+      for (let at = from; at < to; at += 1) {
+        const [text, its] = [
+          kept.slice(letters[at].from, letters[at].to),
+          flags.slice(letters[at].from, letters[at].to),
+        ];
+        const isWord = text.some((one) => !SPACE.test(one));
+        if (isWord && text.every((one, i) => its[i] || SPACE.test(one))) whole.push(words[at]);
+        else [part, mine] = [part.concat(text), mine.concat(its)];
+      }
+      if (!typedOn(whole, insert)) return true;
+      return (
+        mine.includes(true) &&
+        diffTokens(part, htmlTokens(insert.join(""))).some((edit) =>
+          mine.slice(edit.from, edit.to).includes(true),
+        )
+      );
+    });
+  };
+  let left = strayed;
   acts.forEach(({ before, after }, index) => {
     // What others wrote between two of the acts.
-    go(before, false);
-    go(after, true);
-    const edits = diffTokens(after, now);
-    const lacks = edits.some(({ from, to }) => own.slice(from, to).includes(true));
-    // Letters typed in one go stand together: found apart they are rather somebody else's.
-    const split = edits.filter(
-      ({ from, to, insert }) => from === to && insert.length > 0 && own[from - 1] && own[from],
-    ).length;
-    const far = length(edits) + split;
+    if (index > 0) go(before, () => "others");
+    const [flags, from] = [own, state];
+    go(after, () => "mine");
+    let missing = lacks(after);
+    if (missing && left !== "") {
+      [own, state] = [flags, from];
+      go(after, (letters) => {
+        const typed = letters.join("");
+        if (!left.includes(typed)) return "mine";
+        left = left.replace(typed, () => "");
+        return "strayed";
+      });
+      missing = lacks(after);
+    }
+    const kept = after.filter((_, at) => own[at] !== "strayed");
+    const old = own.filter((flag) => flag !== "strayed").map((flag) => flag === null);
+    const edits = diffTokens(kept, now);
+    const far = length(edits);
+    // Others took out what they took out, act or no act. If more is missing, its letters were read into others'.
+    const more = taken(edits, (at) => old[at]) > gone;
     // As near as before it: what it wrote stands at that place already, whoever wrote it.
-    if (!lacks && far <= best.far) best = { acts: index + 1, far };
+    if (!missing && !more && far <= best.far) best = { acts: index + 1, far };
   });
   return best.acts;
 }
+
+/** How many of the letters `counts` names the edits take out. */
+const taken = (edits: readonly TokenEdit[], counts: (at: number) => boolean): number =>
+  edits.reduce((sum, { from, to }) => {
+    let out = 0;
+    for (let at = from; at < to; at += 1) if (counts(at)) out += 1;
+    return sum + out;
+  }, 0);
 
 const length = (edits: readonly TokenEdit[]): number =>
   edits.reduce((sum, { from, to, insert }) => sum + to - from + insert.length, 0);
@@ -224,8 +292,8 @@ export interface Replay {
   readonly writer?: (index: number) => string;
 }
 
-/** The acts on a box that `doc` has whose words are there; by the act's place and the box's id. */
-function wordsThere(doc: PageDoc, acts: readonly PageAct[], how: Replay): Set<string> {
+/** The acts on a box of the page whose words are there; by the act's place and the box's id. */
+function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set<string> {
   const chains = new Map<string, { id: string; at: number[]; typed: Typed[] }>();
   acts.forEach((act, index) => {
     if (how.mayBeThere?.(index) === false) return;
@@ -241,9 +309,17 @@ function wordsThere(doc: PageDoc, acts: readonly PageAct[], how: Replay): Set<st
   });
   const found = new Set<string>();
   for (const { id, at, typed } of chains.values()) {
-    const now = doc.elements.get(id);
+    const now = page.doc.elements.get(id);
     if (now?.type !== "text") continue;
-    const arrived = arrivedWords(typed, htmlTokens(now.html));
+    const strayed = page.lines
+      .flatMap(({ tokens }) => tokens)
+      .flatMap((token) => (token.t === "husk" && token.id === id ? [token.html] : []))
+      .join("");
+    // The page shows them behind the box's own words.
+    const inPlace = now.html.endsWith(strayed)
+      ? now.html.slice(0, now.html.length - strayed.length)
+      : now.html;
+    const arrived = arrivedWords(typed, htmlTokens(inPlace), strayed);
     for (const index of at.slice(0, arrived)) found.add(`${index} ${id}`);
   }
   return found;
@@ -262,7 +338,7 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
   const removed = new Set<string>();
   let order: readonly string[] = [];
   let meta = start.doc.meta;
-  const words = wordsThere(start.doc, acts, how);
+  const words = wordsThere(start, acts, how);
   acts.forEach((act, index) => {
     for (const { id, before, after } of act.elements) {
       const known = now.get(id);
@@ -326,13 +402,27 @@ function carriedMeta(before: PageMeta, after: PageMeta, now: PageMeta): PageMeta
 }
 
 /** Whether each of `words` stands among `others`, as it is or typed on: `pee` in `peer`. A single letter is a word. */
-function within(words: readonly string[], others: readonly string[]): boolean {
+const within = (words: readonly string[], others: readonly string[]): boolean =>
+  eachIn(words, others, (word, other) => word.length > 1 && other.startsWith(word));
+
+/** The same where both sides may have typed on: `cat` in `concat`, not in `cart` and not in `can at`. */
+const typedOn = (words: readonly string[], others: readonly string[]): boolean =>
+  eachIn(words, others, (word, other) =>
+    // One letter of these is in many words; one of a script that writes whole words with it is not.
+    /^[a-z\d]$/i.test(word) ? other.startsWith(word) : other.includes(word),
+  );
+
+function eachIn(
+  words: readonly string[],
+  others: readonly string[],
+  holds: (word: string, other: string) => boolean,
+): boolean {
   const left = others.map((one) => one.trim());
   return words.every((one) => {
     const word = one.trim();
-    const at = left.findIndex(
-      (other) => other === word || (word.length > 1 && other.startsWith(word)),
-    );
+    if (word === "") return true;
+    const same = left.indexOf(word);
+    const at = same >= 0 ? same : left.findIndex((other) => holds(word, other));
     if (at >= 0) left.splice(at, 1);
     return at >= 0;
   });
