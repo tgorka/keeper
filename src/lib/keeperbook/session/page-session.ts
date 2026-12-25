@@ -507,6 +507,8 @@ export class Page {
         // A save under way ends first: the live file would get it as somebody else's change.
         if (this.saving !== null) await this.saving;
         if (this.closed) return void (await this.leaveUnused());
+        if (this.journal.unsent.length > 0) await this.journal.goLive();
+        if (this.closed) return void (await this.leaveUnused());
         // The answer is from before the file changed: what was erased since would come back with it.
         if (this.revision === revision && !this.isOut) {
           return this.enter(answer, LiveFileSession);
@@ -592,7 +594,7 @@ export class Page {
     if (attached.session === null) return;
     live = { session: attached.session, view: attached.session.viewText(), state: attached.state };
     this.live = live;
-    this.journal.isLive();
+    void this.journal.goLive();
     this.trouble = null;
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     this.saveTimer = null;

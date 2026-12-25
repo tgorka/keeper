@@ -221,8 +221,8 @@ export class Journal {
   }
 
   private writeHead(): Promise<boolean> {
-    // Nothing of this page is on the disk, or nothing has to be: the next act writes it.
-    if (!this.textKept || !this.holdsWork) {
+    // Nothing of this page has to be on the disk: the next act writes it.
+    if (!this.holdsWork) {
       this.headKept = false;
       return Promise.resolve(true);
     }
@@ -244,10 +244,13 @@ export class Journal {
     return this.writeHead();
   }
 
-  /** The page is live: every act from here on is given to the live file, until {@link leftLive}. */
-  isLive(): void {
+  /**
+   * The page is to be live: every act, those from before too, is given to the live file until {@link leftLive}.
+   * Settles once that is written: whoever finds this journal later has to know that they may have arrived.
+   */
+  goLive(): Promise<boolean> {
     this.now = { ...this.now, live: Number.MAX_SAFE_INTEGER };
-    void this.writeHead();
+    return this.writeHead();
   }
 
   leftLive(): void {
