@@ -79,6 +79,8 @@ export interface TextEditorProps {
   readonly clearTop: number;
   /** Holds, while the box is open, what ends the writing in it. */
   readonly commit: { current: (() => void) | null };
+  /** Holds, while the box is open, what tells its line once more. */
+  readonly tellLine: { current: (() => void) | null };
   /** The words go on in a box with another id. */
   onId(id: string): void;
   onTouch(id: string): void;
@@ -372,16 +374,13 @@ export function TextEditor(props: TextEditorProps) {
     };
   }, [sync, finish, restyle, tellCaret]);
 
-  // A keyboard that comes up or goes, and a window that is turned.
-  useEffect(() => {
-    const seen = window.visualViewport;
-    seen?.addEventListener("resize", tellCaret);
-    window.addEventListener("resize", tellCaret);
+  const { tellLine } = props;
+  useLayoutEffect(() => {
+    tellLine.current = tellCaret;
     return () => {
-      seen?.removeEventListener("resize", tellCaret);
-      window.removeEventListener("resize", tellCaret);
+      if (tellLine.current === tellCaret) tellLine.current = null;
     };
-  }, [tellCaret]);
+  }, [tellLine, tellCaret]);
 
   // Closed from outside, with the last letters still in the element.
   useLayoutEffect(() => {

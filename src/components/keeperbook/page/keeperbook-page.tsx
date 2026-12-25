@@ -488,7 +488,15 @@ function OpenPage(props: KeeperbookPageProps) {
     setBoard(null);
   }, [tools]);
 
-  const keyboard = useKeyboardRoom(root, board === null ? 64 : 12);
+  /** Tells where the line with the caret stands, while a box is open. */
+  const tellLine = useRef<(() => void) | null>(null);
+  const keyboard = useKeyboardRoom({
+    root,
+    clearTop: board === null ? 64 : 12,
+    view,
+    doc,
+    onResized: () => tellLine.current?.(),
+  });
   const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
@@ -889,6 +897,7 @@ function OpenPage(props: KeeperbookPageProps) {
                         setEdited((now) => now && { ...now, element: { ...now.element, id } })
                       }
                       onHeight={onHeight}
+                      tellLine={tellLine}
                       onCaretLine={keyboard.onCaretLine}
                       onDone={() => {
                         const focused = document.activeElement;
