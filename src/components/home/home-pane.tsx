@@ -50,6 +50,11 @@ const STAGE_NAME: Record<HomeFeature["stage"], string> = {
   off: "Hidden",
 };
 const STAGES: readonly HomeFeature["stage"][] = ["latest", "nightly", "off"];
+/** Features that have no view yet: choosing them would change nothing. */
+const WITHOUT_A_VIEW: ReadonlySet<string> = new Set(["admin", "messages"]);
+/** What a list shows while only this device has a choice and all devices have none. */
+const NOT_CHOSEN = "";
+const NOT_CHOSEN_LABEL = "Not chosen";
 
 /** Where a value was set, in a person's words. */
 function sourceSentence(home: HomeVm, from: HomeFrom): string {
@@ -171,7 +176,9 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
   const canChangeChannel = choices.channels.allowed && home.channelsAllowed.length > 1;
   const canChangeAnyFeature =
     choices.features.allowed &&
-    home.features.some((feature) => !feature.locked && feature.id !== "settings");
+    home.features.some(
+      (feature) => !feature.locked && feature.id !== "settings" && !WITHOUT_A_VIEW.has(feature.id),
+    );
   const showScopePicker = canChangeChannel || canChangeAnyFeature;
 
   const sharedReason =
@@ -205,7 +212,7 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
   const channelSelected =
     scope === "device"
       ? (choices.channelDevice ?? home.channel)
-      : (choices.channelAll ?? home.channel);
+      : (choices.channelAll ?? (home.channelFrom.kind === "device" ? NOT_CHOSEN : home.channel));
   const canResetChannel =
     canChangeChannel &&
     (scope === "device" ? choices.channelDevice !== null : choices.channelAll !== null);
@@ -264,12 +271,9 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
       <div className="flex flex-col gap-2 rounded-xl border border-border p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <p className="font-medium">{CHANNEL_NAME[home.channel]}</p>
+            <p className="font-medium">Channel: {CHANNEL_NAME[home.channel]}</p>
             <p className="text-muted-foreground text-xs">
               {sourceSentence(home, home.channelFrom)}
-              {scope === "all" && choices.channelDevice !== null && (
-                <> · This device: {CHANNEL_NAME[choices.channelDevice]}</>
-              )}
             </p>
           </div>
           {canChangeChannel && (
@@ -283,6 +287,11 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
                 }}
                 className={selectClass}
               >
+                {channelSelected === NOT_CHOSEN && (
+                  <option value={NOT_CHOSEN} disabled>
+                    {NOT_CHOSEN_LABEL}
+                  </option>
+                )}
                 {home.channelsAllowed.map((channel) => (
                   <option key={channel} value={channel}>
                     {CHANNEL_NAME[channel]}
@@ -326,11 +335,16 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
           <ChoiceNotice notice={featuresNotice} filesHidden={filesHidden} phone={phone} />
           <ul className="flex flex-col divide-y divide-border">
             {home.features.map((feature) => {
+              if (WITHOUT_A_VIEW.has(feature.id)) {
+                return null;
+              }
               const own = ownByFeature.get(feature.id);
               const isSettings = feature.id === "settings";
               const editable = choices.features.allowed && !feature.locked && !isSettings;
               const selected =
-                scope === "device" ? (own?.device ?? feature.stage) : (own?.all ?? feature.stage);
+                scope === "device"
+                  ? (own?.device ?? feature.stage)
+                  : (own?.all ?? (feature.from.kind === "device" ? NOT_CHOSEN : feature.stage));
               const canReset =
                 editable && (scope === "device" ? own?.device != null : own?.all != null);
               return (
@@ -348,7 +362,7 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
                           {sourceSentence(home, feature.from)}
                           {feature.locked && " · Locked"}
                           {scope === "all" && own?.device != null && !feature.locked && (
-                            <> · This device: {STAGE_NAME[own.device]}</>
+                            <>: {STAGE_NAME[own.device]}</>
                           )}
                         </>
                       )}
@@ -370,6 +384,11 @@ function ThisDeviceSection({ home }: { home: HomeVm }) {
                         }}
                         className={selectClass}
                       >
+                        {selected === NOT_CHOSEN && (
+                          <option value={NOT_CHOSEN} disabled>
+                            {NOT_CHOSEN_LABEL}
+                          </option>
+                        )}
                         {STAGES.map((stage) => (
                           <option key={stage} value={stage}>
                             {STAGE_NAME[stage]}

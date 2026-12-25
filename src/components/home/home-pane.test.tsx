@@ -315,6 +315,40 @@ describe("choosing channel and features (P1-REQ-01..08, INV-2)", () => {
     expect(screen.getByRole("combobox", { name: "Notes" })).toBeInTheDocument();
   });
 
+  it("never passes this device's value off as the one for all devices", () => {
+    const byDevice = { kind: "device", domain: "alpha" } as const;
+    show({
+      ...EDITABLE,
+      channel: "nightly",
+      channelFrom: byDevice,
+      features: FEATURES.map((feature) =>
+        feature.id === "notes" ? { ...feature, stage: "off", from: byDevice } : feature,
+      ),
+      choices: homeChoices({
+        channels: { allowed: true, reason: null, status: null },
+        features: { allowed: true, reason: null, status: null },
+        channelDevice: "nightly",
+        featureOwn: [{ id: "notes", all: null, device: "off" }],
+      }),
+    });
+    expect(screen.getByRole("combobox", { name: "Channel" })).toHaveDisplayValue("Not chosen");
+    expect(screen.getByRole("combobox", { name: "Notes" })).toHaveDisplayValue("Not chosen");
+    expect(screen.getByText("Set for this device: Hidden")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: "This device" }));
+    expect(screen.getByRole("combobox", { name: "Channel" })).toHaveDisplayValue("Nightly");
+    expect(screen.getByRole("combobox", { name: "Notes" })).toHaveDisplayValue("Hidden");
+  });
+
+  it("leaves out a feature that has no view yet: choosing it would change nothing", () => {
+    show({
+      ...EDITABLE,
+      features: FEATURES.map((feature) =>
+        feature.id === "messages" ? { ...feature, locked: false } : feature,
+      ),
+    });
+    expect(screen.queryByText("Messages")).toBeNull();
+  });
+
   it("shows no delegation reason before trying and renders no controls (P1-REQ-06)", () => {
     show({
       ...EDITABLE,
