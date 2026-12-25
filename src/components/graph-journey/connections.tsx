@@ -23,6 +23,7 @@ import type { Atlas, FinderHit } from "./atlas";
 import { connectionFilter, readLinks } from "./connection-read";
 import { NodeDrives } from "./drive-marks";
 import { edgePath } from "./layout";
+import { ReferenceMark, referenceOf } from "./reference";
 import { LocationFlag } from "./stone";
 import { Boulder } from "./stone-face";
 import type { WritingLayout } from "./writing-layout";
@@ -264,7 +265,7 @@ export function Connections({
           )}
         </div>
         <div className="connections-title">
-          <FileText size={21} aria-hidden />
+          {referenceOf(file) ? <ReferenceMark node={file} /> : <FileText size={21} aria-hidden />}
           <h3 title={file.title}>{file.title}</h3>
           <NodeDrives id={file.id} />
           {answer && (

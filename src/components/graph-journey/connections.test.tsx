@@ -155,6 +155,8 @@ it("walks from the filtered list through links to a sibling, and back through th
   await button(/^Incoming Links to\. 3/);
   expect(stones()).toHaveLength(3);
   expect(lines()).toHaveLength(3);
+  const heading = within(river()).getByRole("heading", { name: "Harbor walk" });
+  expect(heading.parentElement).toHaveTextContent("File in the drive");
   const incoming = lines()[0].getAttribute("d");
   expect(lines()[0]).toHaveAttribute("marker-end");
   fireEvent.click(await button(/^Outgoing Sources\. 2/));

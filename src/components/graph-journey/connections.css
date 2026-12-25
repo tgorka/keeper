@@ -35,13 +35,18 @@
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.connections-title span:last-child,
+.connections-title > span:last-child,
 .connections-group span,
 .connections-name span:last-child {
   margin-left: auto;
   color: var(--face-mist);
   white-space: nowrap;
   font-size: 13px;
+}
+.connections-title > .journey-reference {
+  width: 21px;
+  height: 21px;
+  color: var(--river-lantern);
 }
 .connections-title svg {
   flex: none;

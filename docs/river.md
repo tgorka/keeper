@@ -10,7 +10,9 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 
 On a wide map the current folder fills the **writing stone**. Point at a row or use the Up and Down keys to see
 its preview on the right without leaving the folder. A folder shows a count and its sentence or a few of its names.
-A file shows its kind, date and sentence when known. Use **Open** to go there, or **Inspect** for a file’s details.
+A file shows its kind and sentence when known. The mark beside the kind says what the node refers to.
+The date is the last change, or the creation day if only that is known. When neither is known, the file’s own
+date stands alone. Use **Open** to go there, or **Inspect** for the address and full dates.
 The arrows under the preview step through collections. **Reveal** includes the ones hidden by priority. Incoming
 links, a search answer and a place use that same bank for their neighbours.
 

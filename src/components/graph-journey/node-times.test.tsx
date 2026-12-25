@@ -49,6 +49,21 @@ describe("NodeTimes", () => {
     vi.useRealTimers();
   });
 
+  it("uses a single labelled local day in a preview and keeps older document dates", () => {
+    const preview = { date: "2026-12-08" };
+    const created_ms = at("2026-12-10T23:45:00").getTime();
+    const { container, rerender } = render(
+      <NodeTimes preview={preview} times={{ created_ms, changed_ms: NOW }} />,
+    );
+    expect(container.textContent).toBe("· Modified 21 Dec");
+    rerender(<NodeTimes preview={preview} times={{ created_ms }} />);
+    expect(container.textContent).toBe("· Created 10 Dec");
+    rerender(<NodeTimes preview={preview} times={undefined} />);
+    expect(container.textContent).toBe("· 8 Dec");
+    rerender(<NodeTimes preview={{ date: null }} times={undefined} />);
+    expect(container).toBeEmptyDOMElement();
+  });
+
   const drawn = (times: GraphNodeTimesVm | undefined, properties: boolean) => {
     const { container, unmount } = render(
       properties ? (

@@ -140,6 +140,18 @@ nav[data-river-menu] [aria-current="page"] {
   font-weight: 550;
   color: color-mix(in srgb, var(--journey-ink) 85%, var(--river-jade));
 }
+.writing-caption .writing-kind {
+  max-width: 100%;
+  white-space: nowrap;
+}
+.writing-kind > .journey-reference {
+  width: 15px;
+  height: 15px;
+}
+.writing-kind > span:not(.journey-reference) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .writing-caption h3 {
   font-size: clamp(17px, 6.75cqw, 26px);
   letter-spacing: -0.03em;

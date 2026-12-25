@@ -4,7 +4,10 @@ import type { GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operati
 import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
-import { type Rect, shortDate } from "./layout";
+import type { Rect } from "./layout";
+import { NodeTimes } from "./node-times";
+import { ReferenceMark, referenceOf } from "./reference";
+import { ReferenceLine } from "./reference-line";
 import { Said } from "./said";
 import { Boulder, fileType } from "./stone-face";
 
@@ -44,7 +47,9 @@ export function WritingPreview({
     collection: folder,
     source: node.source,
   });
-  const date = shortDate(node.date);
+  const file = details?.file;
+  const reference = referenceOf(file?.node ?? node);
+  const kind = folder ? "Folder" : (badge ?? reference?.words ?? node.source ?? node.kind);
   useEffect(() => {
     if (!atlas) return;
     let live = true;
@@ -79,9 +84,15 @@ export function WritingPreview({
       <Boulder cutout="floor-fern" />
       <div className="writing-caption">
         <p className="writing-kind">
-          <Icon size={15} aria-hidden />
-          {folder ? "Folder" : (badge ?? node.source ?? node.kind)}
-          {!folder && date && <time dateTime={node.date ?? undefined}> · {date}</time>}
+          {file && reference ? (
+            <ReferenceLine model={file} preview={kind} />
+          ) : (
+            <>
+              {reference ? <ReferenceMark node={node} /> : <Icon size={15} aria-hidden />}
+              <span>{kind}</span>
+            </>
+          )}
+          {!folder && <NodeTimes times={file?.times} preview={{ date: node.date }} />}
           {count != null && (
             <span>
               · {count} {count === 1 ? "item" : "items"}

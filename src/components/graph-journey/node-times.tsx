@@ -6,7 +6,7 @@
  */
 import { useEffect, useState } from "react";
 import type { GraphNodeTimesVm, GraphWriter } from "@/lib/core/gen/operations";
-import { longDate } from "./layout";
+import { longDate, shortDate } from "./layout";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -62,10 +62,13 @@ function useNow(): number {
   return now;
 }
 
+const localDay = (at: Date) =>
+  `${two(at.getFullYear(), 4)}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+
 function Moment({ ms, by, now }: { ms?: number; by?: GraphWriter; now: number }) {
   const at = momentOf(ms);
   if (at === null) return <span className="journey-water-quiet">Not known here</span>;
-  const day = `${two(at.getFullYear(), 4)}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+  const day = localDay(at);
   // A newer keeper may name a writer this one has no word for.
   const writer = by === undefined ? undefined : WRITERS[by];
   return (
@@ -83,15 +86,31 @@ function Moment({ ms, by, now }: { ms?: number; by?: GraphWriter; now: number })
   );
 }
 
-/** `Created` and `Modified`: two facts of the folded Inspector, or two of its `properties`. */
-export function NodeTimes({
-  times,
-  properties = false,
-}: {
+interface NodeTimesProps {
   /** Absent where an older keeper, or an edit that waits alone, says nothing. */
   times: GraphNodeTimesVm | null | undefined;
   properties?: boolean;
-}) {
+  /** Only the preview has room for just one day. Older drives can still supply a document date. */
+  preview?: { date: string | null };
+}
+
+export function NodeTimes({ preview, ...facts }: NodeTimesProps) {
+  if (!preview) return <TimeFacts {...facts} />;
+  const changed = momentOf(facts.times?.changed_ms);
+  const at = changed ?? momentOf(facts.times?.created_ms);
+  const date = at ? localDay(at) : preview.date;
+  if (!date) return null;
+  const label = at ? (changed ? "Modified " : "Created ") : "";
+  return (
+    <time dateTime={at?.toISOString() ?? date} title={label + longDate(date)}>
+      · {label}
+      {shortDate(date)}
+    </time>
+  );
+}
+
+/** `Created` and `Modified`: two facts of the folded Inspector, or two of its `properties`. */
+function TimeFacts({ times, properties }: NodeTimesProps) {
   const now = useNow();
   const rows = [
     { label: "Created", ms: times?.created_ms, by: times?.created_by },

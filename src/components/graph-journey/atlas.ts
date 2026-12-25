@@ -1506,7 +1506,7 @@ export class Atlas {
         node: at.id,
         target: { domain: drive.domain, server: drive.server },
       });
-      return { sentence: file.sentence, names: [], count: null };
+      return { file, sentence: file.sentence, names: [], count: null };
     }
     const group = this.stones.get(id);
     const stone =
