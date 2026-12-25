@@ -10,7 +10,7 @@
 //! **Privacy invariant:** never logs a single character of file text, CRDT bytes, or splice
 //! payloads.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,12 @@ const WRITERS_KEPT: usize = 32;
 /// How long `join` / `checkpoint` waits for a freshly opened or checkpointed `files_live` row
 /// to replicate into SQLite after a server command returns.
 const DEFAULT_SYNC_WAIT: Duration = Duration::from_secs(5);
+/// How long a page that is left waits for the server to take its last words.
+const LEAVE_WAIT: Duration = Duration::from_secs(2);
+/// How long the drive's row may take to say what the server saved.
+const FILE_ROW_WAIT: Duration = Duration::from_secs(2);
+/// How long the text may take to be what the file holds.
+const TEXT_WAIT: Duration = Duration::from_millis(500);
 
 /// Maximum Myers diff distance for line-level 3-way merge (mirrors `server/src/files/live.ts`).
 const MAX_MYERS_D: usize = 1024;
@@ -1346,6 +1352,32 @@ fn read_entry_size_and_revision(
     }))
 }
 
+/// The revision and the content the drive's row says a file has. `Ok(None)`: the row is not on this
+/// device. A file that was removed has none.
+fn read_file_content(
+    replica: &dyn Replica,
+    entry_id: &str,
+) -> Result<Option<FileContent>, ReplicaError> {
+    let rows = replica.query(
+        "SELECT revision, content_id, lifecycle FROM files_entries WHERE id = ?1",
+        &[Value::from(entry_id)],
+    )?;
+    Ok(rows.first().map(|row| {
+        let word = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or_default();
+        let live = word("lifecycle") == "live";
+        FileContent {
+            revision: word("revision").to_owned(),
+            content_id: if live { word("content_id") } else { "" }.to_owned(),
+        }
+    }))
+}
+
+/// What a file holds.
+struct FileContent {
+    revision: String,
+    content_id: String,
+}
+
 /// Ask for the rows of `units`, `live_key` among them. A unit the server took back with a closed
 /// file, in this process or an earlier one, is asked for again only as a new one.
 fn set_live_window(replica: &dyn Replica, live_key: &str, units: &[String]) {
@@ -2244,8 +2276,9 @@ impl LiveSession {
     }
 
     /// Merge what a file of this device says (`base` -> `mine`) into the page: sent like an
-    /// edit, shown to the page once, and no step of its Undo. `false`: not taken, and nothing
-    /// changed.
+    /// edit, shown to the page once, and no step of its Undo. `true` once it lasts: the server
+    /// has it, or this device's disk has all of the page. `false`: it is in memory at most, and
+    /// whoever gave it keeps it.
     pub(crate) fn take_in(&mut self, base: &str, mine: &str) -> bool {
         if self.role != LiveRole::Editor || self.closed {
             return false;
@@ -2254,10 +2287,10 @@ impl LiveSession {
         if self.role != LiveRole::Editor || self.closed || self.merge_text(base, mine).is_err() {
             return false;
         }
-        let _ = self.push(Vec::new());
-        // Whoever gave it lets go of it now.
-        self.keep_owed(true);
-        true
+        let pushed = self.push(Vec::new());
+        let kept = self.keep_owed(true);
+        // Too large to be sent: it does not wait to be sent again either.
+        kept && (pushed.is_ok() || self.pending_local_edits)
     }
 
     fn merge_text(&mut self, base: &str, mine: &str) -> Result<(), String> {
@@ -2364,10 +2397,11 @@ impl LiveSession {
 
     /// Keep a draft of what the server has not taken, and let go of it once it has. While the
     /// connection stands an edit arrives within moments, so nothing is written for it; `now`
-    /// writes it whatever stands.
-    fn keep_owed(&mut self, now: bool) {
+    /// writes it whatever stands. `true`: nothing is owed, or a draft of this very text is on the
+    /// disk.
+    fn keep_owed(&mut self, now: bool) -> bool {
         let Some(drafts) = self.drafts.clone() else {
-            return;
+            return false;
         };
         // Read, not counted as none when it cannot be: a draft goes only once nothing is owed.
         let Ok(writes) = self
@@ -2375,7 +2409,7 @@ impl LiveSession {
             .replica
             .row_writes(LIVE_TABLE, &self.entry_id, None)
         else {
-            return;
+            return false;
         };
         let owed: Vec<String> = writes
             .pending
@@ -2395,7 +2429,7 @@ impl LiveSession {
                 drafts.remove(&self.entry_id);
                 self.draft_kept = None;
             }
-            return;
+            return self.refused_code.is_none();
         }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
         if !now {
@@ -2405,7 +2439,7 @@ impl LiveSession {
                 version == self.doc_version || at.elapsed() < DRAFT_EVERY
             });
             if arriving || fresh {
-                return;
+                return false;
             }
         }
         let draft = LiveDraft {
@@ -2419,9 +2453,13 @@ impl LiveSession {
             commits: owed,
         };
         match drafts.save(&draft) {
-            Ok(()) => self.draft_kept = Some((self.doc_version, Instant::now())),
+            Ok(()) => {
+                self.draft_kept = Some((self.doc_version, Instant::now()));
+                true
+            }
             Err(error) => {
                 tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not kept");
+                false
             }
         }
     }
@@ -2486,12 +2524,13 @@ impl LiveSession {
         sha256_content_id(text) != self.base_content_id
     }
 
+    /// How many commits of this file wait for the server. One, when that cannot be read: what is
+    /// not known may be waiting.
     fn outbox_pending(&self) -> u32 {
         self.source
             .replica
             .row_writes(LIVE_TABLE, &self.entry_id, None)
-            .map(|rw| u32::try_from(rw.pending.len()).unwrap_or(u32::MAX))
-            .unwrap_or(0)
+            .map_or(1, |rw| u32::try_from(rw.pending.len()).unwrap_or(u32::MAX))
     }
 
     /// Applies local UTF-16 splices against the current `doc_version` (convenience wrapper over
@@ -2623,7 +2662,11 @@ impl LiveSession {
         flush: bool,
     ) -> LiveEditAnswer {
         if !splices.is_empty() && self.role == LiveRole::Editor && self.has_all(holds) {
-            // An edit nobody waited for any longer, behind the one that brought the same acts.
+            // An edit nobody waited for any longer, behind the one that brought the same acts:
+            // it is in the text, which the call below cannot know of an edit it does not see.
+            if !self.closed {
+                self.note_applied(writer, client_edit_id);
+            }
             let mut answer =
                 self.edit_holding(writer, None, client_edit_id, &[], &BTreeMap::new(), flush);
             answer.text = Some(self.doc.text());
@@ -2933,7 +2976,11 @@ impl LiveSession {
                 }
             }
         } else {
-            self.note_applied(writer, client_edit_id);
+            // A call without an edit applies none. A window that names no writer has always
+            // counted them.
+            if writer.is_none() {
+                self.note_applied(None, client_edit_id);
+            }
             // It says nothing of a text it did not bring; what nobody asks for any more may go.
             let done: BTreeMap<String, u64> = self
                 .doc
@@ -3054,8 +3101,12 @@ impl LiveSession {
                 let msg = err.to_string();
                 if msg.contains("sync.row_missing") {
                     self.pending_local_edits = true;
-                    let _ = self.recover_reopened_row(Vec::new());
-                    return Ok(0);
+                    self.recover_reopened_row(Vec::new())?;
+                    return if self.pending_local_edits {
+                        Err(msg)
+                    } else {
+                        Ok(0)
+                    };
                 }
                 self.pending_local_edits = true;
                 Err(msg)
@@ -3097,62 +3148,56 @@ impl LiveSession {
         (changed, text)
     }
 
-    /// Flushes local edits, waits briefly for outbox delivery, and asks the server to checkpoint
-    /// `files_live` through `files.put`.
+    /// Send what this device has, and wait a while for the server to take it: whether it took all
+    /// of it. What cannot be known was not taken.
+    fn deliver(&mut self, wait: Duration) -> bool {
+        let start = Instant::now();
+        let _ = self.flush_now();
+        self.wait_for_outbox_drain(wait);
+        // What came back refused is sent anew by this.
+        let _ = self.sync_from_replica(now_ms());
+        self.wait_for_outbox_drain(wait.saturating_sub(start.elapsed()));
+        self.took_all()
+    }
+
+    fn took_all(&self) -> bool {
+        !self.pending_local_edits && self.refused_code.is_none() && self.outbox_pending() == 0
+    }
+
+    /// What the file holds: the drive's row says it, or, when that row is not on this device,
+    /// what the server wrote of it into the live row. `None`: it cannot be read.
+    fn in_the_file(&self) -> Option<FileContent> {
+        read_file_content(self.source.replica.as_ref(), &self.entry_id)
+            .ok()
+            .map(|file| {
+                file.unwrap_or_else(|| FileContent {
+                    revision: self.base_revision.clone(),
+                    content_id: self.base_content_id.clone(),
+                })
+            })
+    }
+
+    /// Sends the local edits, waits briefly for their delivery, and asks the server to save the
+    /// live file through `files.put`.
+    ///
+    /// The answer is what the file holds, and not what this device has. `checkpointed`: the
+    /// server had taken everything written here, and the drive's row names a text this page had
+    /// since. `dirty`: the text answered is not what that row names.
     pub fn checkpoint(&mut self) -> Result<LiveCheckpointAnswer, String> {
         if self.role != LiveRole::Editor {
             return Err(refusal_sentence("files_live.not_editor").to_owned());
         }
-        let _ = self.flush_now();
-        self.wait_for_outbox_drain(DEFAULT_SYNC_WAIT);
-
-        // Refresh before checkpointing in case our push triggered a refusal or row-missing recovery.
-        let snap = self.sync_from_replica(now_ms());
-        if snap.role_lost {
+        let taken = self.deliver(DEFAULT_SYNC_WAIT);
+        if self.role != LiveRole::Editor {
             return Err(ROLE_LOST_LIVE_MESSAGE.to_owned());
         }
 
-        let req_id = Ulid::new().to_string();
-        let cmd_res = self.source.replica.remote_command(
-            SERVER_CMD_LIVE_CHECKPOINT,
-            &req_id,
-            live_command_envelope(&req_id, json!({ "entry_id": self.entry_id })),
-        );
-
-        match cmd_res {
-            Ok(_) => {
-                self.source.replica.sync_now();
-                // Wait briefly for the updated base_revision/checkpoint_at_ms to pull back.
-                let deadline = Instant::now() + Duration::from_millis(500);
-                let prev_rev = self.base_revision.clone();
-                while Instant::now() < deadline {
-                    let _ = self.sync_from_replica(now_ms());
-                    if self.base_revision != prev_rev || !self.is_dirty() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let text = self.doc.text();
-                self.last_checkpointed_text = text.clone();
-                self.base_content_id = sha256_content_id(&text);
-                self.checkpoint_at_ms = Some(now_ms());
-                self.no_eligible_writer = false;
-                if self.message.as_deref() == Some(NO_ELIGIBLE_WRITER_MESSAGE) {
-                    self.message = None;
-                }
-                let merged_outside = self.base_revision != prev_rev && !prev_rev.is_empty();
-                Ok(LiveCheckpointAnswer {
-                    checkpointed: true,
-                    merged_outside,
-                    base_revision: self.base_revision.clone(),
-                    text,
-                    doc_version: self.doc_version,
-                    last_applied_edit_id: self.last_applied_edit_id,
-                    applied: self.applied.clone(),
-                    dirty: false,
-                    no_eligible_writer: false,
-                    message: None,
-                })
+        let prev_rev = self.base_revision.clone();
+        match self.ask_checkpoint() {
+            Ok(()) => {
+                let mut answer = self.after_checkpoint(taken);
+                answer.merged_outside = answer.base_revision != prev_rev && !prev_rev.is_empty();
+                Ok(answer)
             }
             Err(err) => {
                 let code = extract_server_refusal_code(&err);
@@ -3170,38 +3215,11 @@ impl LiveSession {
                 if code == Some("files_live.not_open") {
                     // Row was closed while we were editing: reopen, merge local diff, checkpoint!
                     if self.recover_reopened_row(Vec::new()).is_ok() {
-                        self.wait_for_outbox_drain(DEFAULT_SYNC_WAIT);
-                        let retry_id = Ulid::new().to_string();
-                        if self
-                            .source
-                            .replica
-                            .remote_command(
-                                SERVER_CMD_LIVE_CHECKPOINT,
-                                &retry_id,
-                                live_command_envelope(
-                                    &retry_id,
-                                    json!({ "entry_id": self.entry_id }),
-                                ),
-                            )
-                            .is_ok()
-                        {
-                            let text = self.doc.text();
-                            self.last_checkpointed_text = text.clone();
-                            self.base_content_id = sha256_content_id(&text);
-                            self.checkpoint_at_ms = Some(now_ms());
-                            self.no_eligible_writer = false;
-                            return Ok(LiveCheckpointAnswer {
-                                checkpointed: true,
-                                merged_outside: true,
-                                base_revision: self.base_revision.clone(),
-                                text,
-                                doc_version: self.doc_version,
-                                last_applied_edit_id: self.last_applied_edit_id,
-                                applied: self.applied.clone(),
-                                dirty: false,
-                                no_eligible_writer: false,
-                                message: None,
-                            });
+                        let taken = self.deliver(DEFAULT_SYNC_WAIT);
+                        if self.ask_checkpoint().is_ok() {
+                            let mut answer = self.after_checkpoint(taken);
+                            answer.merged_outside = true;
+                            return Ok(answer);
                         }
                     }
                 }
@@ -3214,6 +3232,74 @@ impl LiveSession {
                     .unwrap_or("Could not save live changes to the drive.")
                     .to_owned())
             }
+        }
+    }
+
+    fn ask_checkpoint(&self) -> Result<(), ReplicaError> {
+        let req_id = Ulid::new().to_string();
+        self.source
+            .replica
+            .remote_command(
+                SERVER_CMD_LIVE_CHECKPOINT,
+                &req_id,
+                live_command_envelope(&req_id, json!({ "entry_id": self.entry_id })),
+            )
+            .map(|_| ())
+    }
+
+    /// The server saved the live file. Look at what the file holds then; `taken`: the server had
+    /// everything of this device when it was asked.
+    fn after_checkpoint(&mut self, taken: bool) -> LiveCheckpointAnswer {
+        // Every text since the server took all of this device's: each has all of it in it.
+        let mut texts = HashSet::from([sha256_content_id(&self.doc.text())]);
+        self.source.replica.sync_now();
+        let start = Instant::now();
+        let (in_file, text, same) = loop {
+            let _ = self.sync_from_replica(now_ms());
+            let text = self.doc.text();
+            let content_id = sha256_content_id(&text);
+            let in_file = self.in_the_file().filter(|file| {
+                taken && (file.content_id == content_id || texts.contains(&file.content_id))
+            });
+            let same = in_file
+                .as_ref()
+                .is_some_and(|file| file.content_id == content_id);
+            texts.insert(content_id);
+            // Somebody else may write on and on: the text need not meet the file at all.
+            let wait = if in_file.is_some() {
+                TEXT_WAIT
+            } else {
+                FILE_ROW_WAIT
+            };
+            if same || !taken || start.elapsed() >= wait {
+                break (in_file, text, same);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.checkpoint_at_ms = Some(now_ms());
+        self.no_eligible_writer = false;
+        if self.message.as_deref() == Some(NO_ELIGIBLE_WRITER_MESSAGE) {
+            self.message = None;
+        }
+        let checkpointed = in_file.is_some();
+        if let Some(file) = in_file {
+            self.base_revision = file.revision;
+            self.base_content_id = file.content_id;
+        }
+        if same {
+            self.last_checkpointed_text = text.clone();
+        }
+        LiveCheckpointAnswer {
+            checkpointed,
+            merged_outside: false,
+            base_revision: self.base_revision.clone(),
+            text,
+            doc_version: self.doc_version,
+            last_applied_edit_id: self.last_applied_edit_id,
+            applied: self.applied.clone(),
+            dirty: !same,
+            no_eligible_writer: false,
+            message: self.message.clone(),
         }
     }
 
@@ -3675,11 +3761,11 @@ impl LiveSession {
 
         let link = self.source.replica.state().link;
         if self.role == LiveRole::Editor && link == LinkState::Connected {
-            self.wait_for_outbox_drain(Duration::from_secs(2));
-            let _ = self.sync_from_replica(now_ms());
+            let taken = self.deliver(LEAVE_WAIT);
 
             let alone = self.peers().is_empty();
-            if close_if_alone && alone && !self.closed {
+            // A file closed before it has everything would refuse what still comes.
+            if close_if_alone && alone && taken && !self.closed {
                 let mut payload = Map::new();
                 payload.insert("entry_id".to_owned(), Value::from(self.entry_id.clone()));
                 if let Some(ver) = self.row_version {
@@ -3693,9 +3779,29 @@ impl LiveSession {
                 ) {
                     Ok(_) => {
                         closed_on_server = true;
+                        self.source.replica.sync_now();
                         let text = self.doc.text();
-                        self.last_checkpointed_text = text.clone();
-                        self.base_content_id = sha256_content_id(&text);
+                        let content_id = sha256_content_id(&text);
+                        let start = Instant::now();
+                        let same = loop {
+                            // Without the drive's row here, the server's word is all there is:
+                            // it had all of this and has just saved it.
+                            let same = match read_file_content(
+                                self.source.replica.as_ref(),
+                                &self.entry_id,
+                            ) {
+                                Ok(file) => file.is_none_or(|file| file.content_id == content_id),
+                                Err(_) => false,
+                            };
+                            if same || start.elapsed() >= FILE_ROW_WAIT {
+                                break same;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        if same {
+                            self.last_checkpointed_text = text;
+                            self.base_content_id = content_id;
+                        }
                     }
                     Err(err) => {
                         let code = extract_server_refusal_code(&err);
