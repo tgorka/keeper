@@ -34,11 +34,21 @@ interface Clip {
  */
 let clip: Clip | null = null;
 
+/** The scope a page was shown in last, and how often that changed: a paste under way ends with the scope it began in. */
+let shown: string | null | undefined;
+let generation = 0;
+
+/** The page itself is no pass: the same page may be open under another account now. */
 const mayTake = (kept: Clip, page: PageModel, clipboard: PageClipboard | null) =>
-  kept.page === page || (kept.scope !== null && kept.scope === clipboard?.scope);
+  kept.scope === (clipboard?.scope ?? null) && (kept.scope !== null || kept.page === page);
 
 /** A page is shown: what was copied under another account or in another domain is forgotten, not kept for later. */
 export function forgetForeignClip(page: PageModel, clipboard: PageClipboard | null): void {
+  const scope = clipboard?.scope ?? null;
+  if (scope !== shown) {
+    shown = scope;
+    generation += 1;
+  }
   if (clip !== null && !mayTake(clip, page, clipboard)) {
     clip = null;
   }
@@ -76,7 +86,12 @@ export type Pasted =
   /** From another page of the same domain, its pictures stored beside this one. */
   | {
       readonly kind: "foreign";
-      readonly bring: () => Promise<{ loose: readonly LooseElement[]; missing: number }>;
+      /**
+       * Asks before every step whether the page is still there to take it; `null` when it is not, and nothing more is stored.
+       */
+      readonly bring: (
+        open: () => boolean,
+      ) => Promise<{ loose: readonly LooseElement[]; missing: number } | null>;
     };
 
 export function readClip(
@@ -96,13 +111,20 @@ export function readClip(
     kept.pasted += 1;
     return { kind: "beside", loose: kept.loose, times: kept.pasted };
   }
-  return { kind: "foreign", bring: () => bring(kept, clipboard) };
+  const began = generation;
+  return {
+    kind: "foreign",
+    bring: (open) => bring(kept, clipboard, () => generation === began && open()),
+  };
 }
 
-async function bring(kept: Clip, clipboard: PageClipboard | null) {
+async function bring(kept: Clip, clipboard: PageClipboard | null, open: () => boolean) {
   const now = new Map<string, string | null>();
   for (const [src, file] of kept.pictures) {
     const blob = await file;
+    if (!open()) {
+      return null;
+    }
     const stored =
       blob === null || clipboard === null
         ? null
@@ -111,6 +133,9 @@ async function bring(kept: Clip, clipboard: PageClipboard | null) {
             return null;
           });
     now.set(src, stored);
+  }
+  if (!open()) {
+    return null;
   }
   let missing = 0;
   const loose = kept.loose.flatMap((one): LooseElement[] => {

@@ -107,3 +107,29 @@ export function findAnchor(anchor: Anchor, before: PageLayout, now: PageLayout):
   }
   return now.height;
 }
+
+/** A height of the page that keeps to its band while rows come and go. */
+export class Place {
+  private anchor: Anchor | null;
+
+  constructor(layout: PageLayout, y: number) {
+    this.anchor = anchorAt(layout, y);
+  }
+
+  y(layout: PageLayout): number {
+    return this.anchor ? layout.top(this.anchor.band) + this.anchor.offset : 0;
+  }
+
+  /** Answers how far it moved. */
+  follow(before: PageLayout, now: PageLayout): number {
+    if (!this.anchor || before.doc.bands === now.doc.bands) {
+      return 0;
+    }
+    const was = this.y(before);
+    const is = findAnchor(this.anchor, before, now);
+    if (now.row(this.anchor.band) === undefined) {
+      this.anchor = anchorAt(now, is);
+    }
+    return is - was;
+  }
+}

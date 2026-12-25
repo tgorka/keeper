@@ -81,6 +81,7 @@ pub async fn step(step: WetInkStepVm) -> WetInkStateVm {
         WetInkStepVm::Start => ask("start", none).await,
         WetInkStepVm::Look { look } => ask("look", serde_json::json!(look)).await,
         WetInkStepVm::Dried => ask("dried", none).await,
+        WetInkStepVm::Hide => ask("hide", none).await,
         WetInkStepVm::Release => ask("release", none).await,
     }
 }

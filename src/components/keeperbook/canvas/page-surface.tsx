@@ -123,9 +123,6 @@ export function PageSurface(
   }, [model]);
 
   useLayoutEffect(() => {
-    if (firstInput.current.tools.tool !== tools.tool) {
-      pointers.current?.dropKeyed();
-    }
     firstInput.current = input;
     stage.current?.setInput(input);
   });
@@ -137,6 +134,7 @@ export function PageSurface(
     (): SurfaceHandle => ({
       fitWidth: () => stage.current?.fitWidth(),
       zoomTo: (scale) => stage.current?.zoomTo(scale),
+      scrollBy: (dx, dy) => stage.current?.scrollBy(dx, dy),
       scrollToElement: (id) => stage.current?.scrollToElement(id),
       select: (ids) => stage.current?.select(ids),
       duplicateSelection: () => stage.current?.duplicateSelection(),

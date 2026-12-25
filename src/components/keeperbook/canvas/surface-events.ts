@@ -175,11 +175,14 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
       stage.paste(pasted.loose, pasted.times);
     } else {
       const { page } = stage;
-      void pasted.bring().then(({ loose, missing }) => {
-        if (signal.aborted || stage.page !== page) {
+      const open = () => !signal.aborted && stage.page === page && stage.input.writable;
+      void pasted.bring(open).then((brought) => {
+        if (!brought) {
           return;
         }
-        stage.pasteHere(loose);
+        const { loose, missing } = brought;
+        // Only now, so that it does not end what the hand began meanwhile.
+        stage.whenFree(() => open() && stage.pasteHere(loose));
         if (missing > 0) {
           const what = missing === 1 ? "A picture" : `${missing} pictures`;
           stage.say(`${what} could not be copied.`);
@@ -195,15 +198,24 @@ export function attachSurface(stage: Stage, pointers: PointerInput): () => void 
     root.scrollLeft = 0;
   });
   let caretFrame = 0;
-  const followCaret = () => {
+  const nextFrame = (act: () => void) => {
     cancelAnimationFrame(caretFrame);
-    caretFrame = requestAnimationFrame(() => showCaret(stage));
+    caretFrame = requestAnimationFrame(act);
   };
+  const followCaret = () => nextFrame(() => showCaret(stage));
   // Only at the person's own hand: when others type into the box, one who scrolled away stays there.
   for (const name of ["input", "keyup", "focusin"] as const) {
     on(name, followCaret);
   }
-  window.visualViewport?.addEventListener("resize", followCaret, { signal });
+  // The keyboard comes and goes: the stage measures itself, then the view is moved for the caret or given back.
+  const resized = () => {
+    if (stage.windowResized()) {
+      followCaret();
+    }
+  };
+  for (const target of [window, window.visualViewport]) {
+    target?.addEventListener("resize", () => nextFrame(resized), { signal });
+  }
 
   // First of all listeners, before the page's own keys: plus and minus zoom there.
   window.addEventListener(

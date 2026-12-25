@@ -30,6 +30,7 @@ export function PageSurface(props: PageSurfaceProps & { readonly ref?: Ref<Surfa
     return {
       fitWidth: record("fitWidth"),
       zoomTo: record("zoomTo"),
+      scrollBy: record("scrollBy"),
       scrollToElement: record("scrollToElement"),
       select: (ids) => {
         record("select")(ids);

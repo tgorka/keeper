@@ -179,6 +179,46 @@ describe("the page's bars", () => {
     expect(session.model.doc.meta.title).toBe("South shore");
   });
 
+  describe("a name somebody else changes while the field is open", () => {
+    const rename = (session: ReturnType<typeof fakeSession>, title: string) =>
+      act(() => session.elsewhere((other) => other.apply({ kind: "meta", meta: { title } })));
+
+    it("is not written back by Done when nothing was typed", async () => {
+      const onRename = vi.fn(async () => undefined);
+      const { session } = open([], { onRename });
+      press(/^Rename page/);
+      rename(session, "Theirs");
+      expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Theirs");
+      press("Done");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(onRename).not.toHaveBeenCalled();
+      expect(session.model.doc.meta.title).toBe("Theirs");
+    });
+
+    it("is replaced only when that is asked for again, and by no way out of the menu", async () => {
+      const { session } = open();
+      press(/^Rename page/);
+      const field = screen.getByRole("textbox", { name: "Name" });
+      fireEvent.change(field, { target: { value: "Mine" } });
+      rename(session, "Theirs");
+      press("Done");
+      expect(await screen.findByText("Somebody else named it: Theirs")).toBeVisible();
+      expect(field).toHaveValue("Mine");
+      expect(session.model.doc.meta.title).toBe("Theirs");
+      fireEvent.keyDown(field, { key: "Escape" });
+      expect(session.model.doc.meta.title).toBe("Theirs");
+      press(/^Rename page/);
+      fireEvent.change(screen.getByRole("textbox", { name: "Name" }), {
+        target: { value: "Mine" },
+      });
+      rename(session, "Newer");
+      press("Done");
+      await screen.findByText("Somebody else named it: Newer");
+      press("Replace it");
+      await waitFor(() => expect(session.model.doc.meta.title).toBe("Mine"));
+    });
+  });
+
   it("unwinds one thing at a time with Escape, and the page last", () => {
     const { onClose } = open([textOn(3, "words")]);
     press("More");

@@ -127,6 +127,18 @@ describe("nativeWetInk", () => {
     expect(page?.drawing).toBe(true);
   });
 
+  it("is not drawing while its style has no pen, however well it was taken", async () => {
+    const page = await nativeWetInk();
+    page?.setStyle({ ...STYLE, pen: null });
+    await settle();
+    expect(page?.drawing).toBe(false);
+    page?.setStyle(STYLE);
+    // Asked for and not yet there.
+    expect(page?.drawing).toBe(false);
+    await settle();
+    expect(page?.drawing).toBe(true);
+  });
+
   it("is not drawing for a page another one took the layer from, nor after a style it refused", async () => {
     const first = await nativeWetInk();
     first?.setStyle(STYLE);
@@ -216,6 +228,20 @@ describe("nativeWetInk", () => {
     expect(await nativeWetInk()).toBeNull();
     expect(wetInk).not.toHaveBeenCalled();
     expect(await nativeWetInk()).not.toBeNull();
+  });
+
+  it("takes the running stroke away only from its own page", async () => {
+    const first = await nativeWetInk();
+    first?.setStyle(STYLE);
+    first?.hide();
+    await settle();
+    expect(kinds()).toEqual(["start", "look", "hide"]);
+    // The layer is still there for the next stroke.
+    expect(first?.drawing).toBe(true);
+    await nativeWetInk();
+    first?.hide();
+    await settle();
+    expect(kinds()).toEqual(["start", "look", "hide", "start"]);
   });
 
   it("gives the layer to the page that asked last", async () => {

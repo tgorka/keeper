@@ -14,6 +14,7 @@ function layer() {
     drawing: true,
     setStyle: vi.fn(),
     dried: vi.fn(),
+    hide: vi.fn(),
     release: vi.fn(),
   } satisfies NativeWetInk;
 }

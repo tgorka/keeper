@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
 import { cn } from "@/lib/utils";
@@ -12,19 +13,23 @@ export function NoticeStrip({
   busy,
   writing,
   onAction,
+  ref,
 }: {
   readonly notice: Notice;
   /** The words being written are at the bottom, so the notice goes to the other edge. */
   readonly atTop: boolean;
   readonly board: boolean;
   readonly railSide: "left" | "right";
-  readonly busy: boolean;
+  /** What was asked for and has not ended: it is not asked for twice. Everything else can be. */
+  readonly busy: ReadonlySet<NoticeAction>;
   /** The pen is down: a palm on a button presses nothing. */
   readonly writing: boolean;
   onAction(action: NoticeAction): void;
+  readonly ref?: Ref<HTMLDivElement>;
 }) {
   return (
     <div
+      ref={ref}
       role={notice.tone === "fault" ? "alert" : "status"}
       className={cn(
         // Only its buttons take a press: a stroke may begin on its words.
@@ -59,7 +64,9 @@ export function NoticeStrip({
             type="button"
             variant="outline"
             className="h-11 px-4"
-            disabled={busy}
+            disabled={busy.has(action)}
+            // Writing goes on where it was: a press here takes no caret and closes no keyboard under the finger.
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => onAction(action)}
           >
             {ACTION_WORDS[action]}

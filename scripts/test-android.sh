@@ -32,6 +32,12 @@ if [ ${#CASES[@]} -eq 0 ]; then
 fi
 [ ${#CASES[@]} -gt 0 ] || { echo "no cases found" >&2; exit 1; }
 
+# How Android says keeper's process ended last, as `reason=… status=…`.
+ended() {
+  "$ADB" shell dumpsys activity exit-info dev.tgorka.keeper </dev/null | tr -d '\r' |
+    sed -n 's/.*\(reason=[0-9]* ([^)]*)\).*\(status=-*[0-9]*\).*/\1 \2/p' | head -n 1
+}
+
 FAILED=0
 for name in "${CASES[@]}"; do
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
@@ -41,7 +47,17 @@ for name in "${CASES[@]}"; do
   # closes keeper's window, and keeper's process ends with its last window, often
   # before the runner's closing words. A case that dies has no verdict, and fails.
   codes="$(sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' <<<"$answer" | tr '\n' ' ')"
-  if [ "$codes" = "1 0 " ]; then
+  if [ "$name" = closingTheLastWindowEndsTheProcess ]; then
+    # This one ends with the process: rightly by itself, never by a crash.
+    sleep 1
+    how="$(ended)"
+    if [ "$codes" = "1 " ] && [ "$how" = "reason=1 (EXIT_SELF) status=0" ]; then
+      echo "ok    $name ($((SECONDS - started)) s)"
+    else
+      FAILED=$((FAILED + 1))
+      echo "FAIL  $name: codes $codes, $how"
+    fi
+  elif [ "$codes" = "1 0 " ]; then
     echo "ok    $name ($((SECONDS - started)) s)"
   else
     FAILED=$((FAILED + 1))
