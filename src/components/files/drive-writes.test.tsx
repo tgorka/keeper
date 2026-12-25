@@ -425,8 +425,9 @@ describe("an open drive in Files", () => {
     await rowOf("notes.md");
     fireEvent.click(screen.getByRole("button", { name: UPLOAD_FILES_LABEL }));
     const panel = await screen.findByRole("region", { name: UPLOAD_LABEL });
+    const upload = await within(panel).findByRole("button", { name: UPLOAD_LABEL });
     await act(async () => {
-      fireEvent.click(await within(panel).findByRole("button", { name: UPLOAD_LABEL }));
+      fireEvent.click(upload);
     });
     expect(mock.run.mock.calls[0]?.[4]).toBe("skip");
   });

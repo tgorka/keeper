@@ -199,8 +199,9 @@ describe("the keeper:a2ui/v1 renderer catalog (INV-1)", () => {
         value: { "@path": "/draft/priority" },
       },
     ]);
+    const urgent = await screen.findByRole("checkbox", { name: "Urgent" });
     await act(async () => {
-      fireEvent.click(await screen.findByRole("checkbox", { name: "Urgent" }));
+      fireEvent.click(urgent);
     });
     await act(async () => {
       fireEvent.click(screen.getByRole("checkbox", { name: "Archive" }));

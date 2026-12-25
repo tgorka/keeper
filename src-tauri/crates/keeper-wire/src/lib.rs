@@ -58,6 +58,10 @@ pub struct Limits {
     pub per_connection: usize,
     /// Connections on the listener.
     pub connections: usize,
+    /// How many of them the agents' MCP servers may hold ([`STANDING`]). The
+    /// rest stays free for what connects, asks and goes: a health check, a
+    /// runner, a person's command.
+    pub standing: usize,
     /// Calls and streams in flight on the listener.
     pub listener_calls: usize,
     /// A line, its `\n` included, in both directions.
@@ -86,8 +90,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             per_connection: 64,
-            connections: 16,
-            listener_calls: 128,
+            connections: 128,
+            standing: 112,
+            listener_calls: 256,
             max_line_bytes: keeper_wire_api::MAX_LINE_BYTES,
             stream_events: 256,
             stream_bytes: 4 * 1024 * 1024,
@@ -100,6 +105,12 @@ impl Default for Limits {
         }
     }
 }
+
+/// What the name of a client that stays connected for as long as an agent's
+/// session lasts begins with (`keeper-cli mcp`, with or without `--context`).
+/// A client says its own name: this keeps a crowd of agents from locking the
+/// others out, and guards against nobody, for a listener serves one user.
+pub(crate) const STANDING: &str = "keeper-cli mcp";
 
 /// Calls and streams in flight on the pair of keeper's own window.
 const WINDOW_PLACES: usize = 256;
@@ -229,6 +240,8 @@ pub(crate) struct Shared {
     pub draining: watch::Sender<bool>,
     pub calls: Arc<Counter>,
     pub connections: Arc<Counter>,
+    /// Those of them held by clients that stay ([`STANDING`]).
+    pub standing: Arc<Counter>,
     pub open_streams: AtomicUsize,
     pub longest_line_held: AtomicUsize,
     /// Whether this is the person's own channel ([`serve_channel`]: the
@@ -252,6 +265,7 @@ impl Shared {
         Self {
             calls: Arc::new(Counter::new(limits.listener_calls)),
             connections: Arc::new(Counter::new(limits.connections)),
+            standing: Arc::new(Counter::new(limits.standing)),
             limits,
             hooks,
             mode: watch::channel(mode).0,

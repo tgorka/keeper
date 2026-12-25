@@ -125,7 +125,10 @@ async fn h4_concurrent_barrier_rounds_and_per_connection_ceiling() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h5_listener_ceiling_and_connection_cap_across_sixteen_connections() {
-    let served = serve_with(Fixture::new(64), limits(), Hooks::default());
+    let mut lim = limits();
+    lim.connections = 16;
+    lim.listener_calls = 128;
+    let served = serve_with(Fixture::new(64), lim, Hooks::default());
     let mut conns = Vec::with_capacity(16);
     for _ in 0..16 {
         conns.push(served.raw().await);
@@ -196,6 +199,54 @@ async fn h5_listener_ceiling_and_connection_cap_across_sixteen_connections() {
         "expected 0 calls in flight after second drain, got {}",
         served.server().calls_in_flight()
     );
+}
+
+async fn greet(served: &common::Served, client: &str) -> (Raw, Value) {
+    let mut raw = Raw::connect(&served.socket()).await;
+    raw.send(&json!({"type": "hello", "wire": ["keeper.wire.v1"], "client": client}))
+        .await;
+    let answer = raw.frame().await.expect("an answer to hello");
+    (raw, answer)
+}
+
+/// Twelve agents' sessions, two MCP servers each, once took all of a
+/// listener's places: its health check and its runners were refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crowd_of_agents_leaves_places_for_a_health_check() {
+    let mut lim = limits();
+    assert!(lim.standing >= 100 && lim.standing + 8 <= lim.connections);
+    lim.connections = 6;
+    lim.standing = 4;
+    let served = serve(lim, Hooks::default());
+    let mut agents = Vec::new();
+    for name in ["keeper-cli mcp", "keeper-cli mcp --context"].repeat(2) {
+        let (raw, answer) = greet(&served, name).await;
+        assert_eq!(answer["type"], "hello", "{answer}");
+        agents.push(raw);
+    }
+    let (_, fifth) = greet(&served, "keeper-cli mcp").await;
+    assert_eq!(fifth["type"], "close", "{fifth}");
+    assert_eq!(fifth["error"]["code"], "RESOURCE_EXHAUSTED", "{fifth}");
+
+    // Whoever asks and goes finds a place, and is answered.
+    let (mut check, answer) = greet(&served, "keeper-cli").await;
+    assert_eq!(answer["type"], "hello", "{answer}");
+    let call = id();
+    check.call(&call, "fx.echo", json!({"well": true})).await;
+    let reply = check.terminal(&call, &mut Vec::new()).await;
+    assert_eq!(reply["output"], json!({"well": true}), "{reply}");
+
+    // A session that ends gives its place to the next one.
+    drop(agents.pop());
+    let mut next = Value::Null;
+    for _ in 0..100 {
+        next = greet(&served, "keeper-cli mcp").await.1;
+        if next["type"] == "hello" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(next["type"], "hello", "{next}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
