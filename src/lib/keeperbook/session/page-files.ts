@@ -5,7 +5,7 @@
  */
 import type { CoreClient } from "@/lib/core";
 import { isCoreError } from "@/lib/core";
-import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { filesReadonlyBytes, filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
 
 export interface DomainTarget {
   readonly server: string;
@@ -139,17 +139,22 @@ function putResult(answer: unknown): PutResult {
 export interface CacheReads {
   get(domain: string, entryId: string): Promise<unknown>;
   text(domain: string, entryId: string): Promise<{ text: string }>;
+  /** What the cache holds; rejects for what is not in it, and fetches nothing. */
+  bytes(domain: string, entryId: string): Promise<ArrayBuffer>;
 }
 
 const SHELL_READS: CacheReads = {
   get: (domain, entryId) => filesReadonlyGet(domain, entryId),
   text: (domain, entryId) => filesReadonlyText(domain, entryId),
+  bytes: (domain, entryId) => filesReadonlyBytes(domain, entryId),
 };
 
 export interface PageFiles {
   /** The entry as this device knows it, its body brought here. */
   stat(entryId: string): Promise<FileEntry>;
   text(entryId: string): Promise<string>;
+  /** The body as it is on this device; `gone` or another refusal where it is not. Never fetches. */
+  bytes(entryId: string): Promise<ArrayBuffer>;
   /** Brings a file's body to this device. */
   bring(entryId: string): Promise<void>;
   drives(): Promise<{ name: string; rootId: string }[]>;
@@ -195,6 +200,7 @@ export function pageFiles(
     async text(entryId) {
       return (await told(reads.text(target.domain, entryId))).text;
     },
+    bytes: (entryId) => told(reads.bytes(target.domain, entryId)),
     async bring(entryId) {
       await told(reads.get(target.domain, entryId));
     },

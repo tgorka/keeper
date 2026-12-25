@@ -240,6 +240,22 @@ describe("the shelf's acts", () => {
     expect(drafts.kept.size).toBe(0);
   });
 
+  it("gives a page's picture as this device has it, and never fetches one", async () => {
+    const shelf = shelfOf();
+    drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x")]));
+    drive.folders.add(`${BOOKS}/Work/assets`);
+    const here = drive.file("pic", `${BOOKS}/Work/assets/abc.webp`, "bytes");
+    const [one] = await shelf.pages(PLACE, null);
+    const blob = await shelf.pageImage?.(one, "assets/abc.webp");
+    expect(blob?.type).toBe("image/webp");
+    expect(blob?.size).toBe(5);
+    here.seen = null;
+    const asked = drive.count("files.get");
+    expect(await shelf.pageImage?.(one, "assets/abc.webp")).toBeNull();
+    expect(await shelf.pageImage?.(one, "../secret.webp")).toBeNull();
+    expect(drive.count("files.get")).toBe(asked);
+  });
+
   it("saves a copy beside the page, as a page of its own, with what was not sent", async () => {
     const shelf = shelfOf();
     drive.knowsLive = false;

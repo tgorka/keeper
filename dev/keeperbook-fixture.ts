@@ -204,3 +204,6 @@ export async function keeperbookGet(domain: string, entryId: string): Promise<un
 
 export const keeperbookText = (domain: string, entryId: string): Promise<{ text: string }> =>
   drive.reads.text(domain, entryId);
+
+export const keeperbookBytes = (domain: string, entryId: string): Promise<ArrayBuffer> =>
+  drive.reads.bytes(domain, entryId);

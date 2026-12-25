@@ -200,6 +200,7 @@ import { deviceSourceCommands } from "./device-source-fixture";
 import photoFixture from "./fixtures/agent-photo.png";
 import photoThumbnail from "./fixtures/agent-photo-thumbnail.png";
 import {
+  keeperbookBytes,
   keeperbookCall,
   keeperbookEntries,
   keeperbookGet,
@@ -13081,7 +13082,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
     }
     return null;
   },
-  files_readonly_bytes: () => bytesOfRecording(),
+  files_readonly_bytes: ({ domain, entryId }) =>
+    keeperbookHas(entryId) ? keeperbookBytes(String(domain), String(entryId)) : bytesOfRecording(),
   // `?versions` has the notes vault in a drive, so a note's history is the drive's list.
   files_drive_of: () =>
     versionsParam === null ? null : { domain: RIVER_DOMAIN.domain, drive: "notes" },

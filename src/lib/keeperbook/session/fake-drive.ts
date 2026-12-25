@@ -340,6 +340,11 @@ export class FakeDrive {
         if (this.offline && file.seen === null) throw refusal("UNAVAILABLE", "offline");
       },
       text: async (_domain, id) => ({ text: this.need(id).seen?.text ?? "" }),
+      bytes: async (_domain, id) => {
+        const { seen } = this.need(id);
+        if (seen === null) throw refusal("NOT_FOUND", "not_cached");
+        return new TextEncoder().encode(seen.text).buffer as ArrayBuffer;
+      },
     };
   }
 

@@ -27,6 +27,7 @@ import {
   refusalOf,
 } from "./page-files";
 import { type OpenedPage, orNull } from "./page-session";
+import { pictureFile } from "./pictures";
 
 export const FIRST_NOTEBOOK = "My notebook";
 export const FIRST_TEMPLATE: PageTemplate = "dots";
@@ -74,6 +75,12 @@ function localMemory(): Pick<Storage, "getItem" | "setItem"> | null {
   }
 }
 
+const PICTURE_TYPE: Readonly<Record<string, string>> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+};
 const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const latestFirst = <T extends { changedMs: number; id: string }>(rows: T[]): T[] =>
   rows.sort((a, b) => b.changedMs - a.changedMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -319,6 +326,26 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     return draft?.text ?? textOf(page, id);
   }
 
+  /** A picture of a page as this device has it: waiting in the drafts, or in the cache. */
+  async function pageImage(page: PageEntry, src: string): Promise<Blob | null> {
+    const name = pictureFile(src);
+    if (name === null) return null;
+    try {
+      const key = draftKey(page.server, page.domain, presentId(page, page.id));
+      const waiting = (await drafts.pictures(key)).find((one) => one.src === src);
+      if (waiting !== undefined) return waiting.blob;
+      const path = `${parentOf(page.path)}/assets`;
+      const beside = await files(page).list({ drive: page.drive, path });
+      const entry = beside?.find((one) => !one.dir && one.name === name);
+      if (entry === undefined) return null;
+      const bytes = await files(page).bytes(entry.id);
+      return new Blob([bytes], { type: PICTURE_TYPE[name.slice(name.lastIndexOf(".") + 1)] ?? "" });
+    } catch (error: unknown) {
+      logShelf(refusalOf(error));
+      return null;
+    }
+  }
+
   async function createNotebook(place: ShelfPlace, typed: string): Promise<Notebook> {
     const name = named(typed);
     const there = await notebooks(place);
@@ -534,6 +561,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     pages,
     notes,
     pageText,
+    pageImage,
     noteText: (note) => textOf(note, note.id),
     createNotebook,
     createPage,
