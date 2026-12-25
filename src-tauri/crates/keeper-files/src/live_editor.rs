@@ -2169,8 +2169,9 @@ impl LiveSession {
     }
 
     /// Merge what a file of this device says (`base` -> `mine`) into the page: sent like an
-    /// edit, shown to the page once, and no step of its Undo. `false`: not taken, and nothing
-    /// changed.
+    /// edit, shown to the page once, and no step of its Undo. `true` once it lasts: the server
+    /// has it, or this device's disk has all of the page. `false`: it is in memory at most, and
+    /// whoever gave it keeps it.
     pub(crate) fn take_in(&mut self, base: &str, mine: &str) -> bool {
         if self.role != LiveRole::Editor || self.closed {
             return false;
@@ -2179,10 +2180,10 @@ impl LiveSession {
         if self.role != LiveRole::Editor || self.closed || self.merge_text(base, mine).is_err() {
             return false;
         }
-        let _ = self.push(Vec::new());
-        // Whoever gave it lets go of it now.
-        self.keep_owed(true);
-        true
+        let pushed = self.push(Vec::new());
+        let kept = self.keep_owed(true);
+        // Too large to be sent: it does not wait to be sent again either.
+        kept && (pushed.is_ok() || self.pending_local_edits)
     }
 
     fn merge_text(&mut self, base: &str, mine: &str) -> Result<(), String> {
@@ -2289,10 +2290,11 @@ impl LiveSession {
 
     /// Keep a draft of what the server has not taken, and let go of it once it has. While the
     /// connection stands an edit arrives within moments, so nothing is written for it; `now`
-    /// writes it whatever stands.
-    fn keep_owed(&mut self, now: bool) {
+    /// writes it whatever stands. `true`: nothing is owed, or a draft of this very text is on the
+    /// disk.
+    fn keep_owed(&mut self, now: bool) -> bool {
         let Some(drafts) = self.drafts.clone() else {
-            return;
+            return false;
         };
         // Read, not counted as none when it cannot be: a draft goes only once nothing is owed.
         let Ok(writes) = self
@@ -2300,7 +2302,7 @@ impl LiveSession {
             .replica
             .row_writes(LIVE_TABLE, &self.entry_id, None)
         else {
-            return;
+            return false;
         };
         let owed: Vec<String> = writes
             .pending
@@ -2320,7 +2322,7 @@ impl LiveSession {
                 drafts.remove(&self.entry_id);
                 self.draft_kept = None;
             }
-            return;
+            return self.refused_code.is_none();
         }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
         if !now {
@@ -2330,7 +2332,7 @@ impl LiveSession {
                 version == self.doc_version || at.elapsed() < DRAFT_EVERY
             });
             if arriving || fresh {
-                return;
+                return false;
             }
         }
         let draft = LiveDraft {
@@ -2344,9 +2346,13 @@ impl LiveSession {
             commits: owed,
         };
         match drafts.save(&draft) {
-            Ok(()) => self.draft_kept = Some((self.doc_version, Instant::now())),
+            Ok(()) => {
+                self.draft_kept = Some((self.doc_version, Instant::now()));
+                true
+            }
             Err(error) => {
                 tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not kept");
+                false
             }
         }
     }

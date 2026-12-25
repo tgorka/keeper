@@ -1152,6 +1152,52 @@ fn splice_at(at: u32, insert: &str) -> LiveTextSplice {
     }
 }
 
+/// A folder change with an old base meets an open page.
+fn a_stale_folder_change(drive: &mut Drive) -> SharedSession {
+    let page = joined(drive);
+    append(&page, "<p id=d>live</p>");
+    delivered(drive, &page);
+    let path = drive.folder.path().join("notes/day.page.html");
+    std::fs::write(&path, TEXT.replace("one", "one, from the folder")).expect("write");
+    drive.saved(&text(&page));
+    page
+}
+
+/// F10: the page took it in memory alone, for neither the outbox nor a draft can be written. The
+/// conflict copy keeps the bytes, as for a page nobody has open.
+#[test]
+fn a_put_is_let_go_only_once_the_page_has_it_on_the_disk() {
+    let mut drive = Drive::new();
+    let _page = a_stale_folder_change(&mut drive);
+    drive.faults.no_writes.store(true, Ordering::SeqCst);
+    std::fs::write(drive.state.path().join("live-drafts"), b"in the way").expect("blocked");
+    drive.round();
+    let waits = !drive.files.pending().expect("queue").is_empty();
+    assert!(
+        waits || drive.world.live_copies().len() == 1,
+        "the bytes are in memory alone"
+    );
+}
+
+/// F10: a draft on the disk is enough. It arrives later, and there is no copy.
+#[test]
+fn a_put_is_let_go_when_a_draft_keeps_it() {
+    let mut drive = Drive::new();
+    let page = a_stale_folder_change(&mut drive);
+    drive.faults.no_writes.store(true, Ordering::SeqCst);
+    drive.round();
+    assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+    assert!(keeper_files::live_draft::any_kept(&Layout::under(
+        drive.state.path()
+    )));
+    drive.faults.no_writes.store(false, Ordering::SeqCst);
+    delivered(&drive, &page);
+    once(
+        &drive.live.live_text(&drive.page).expect("open"),
+        "one, from the folder",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Several windows on one page
 // ---------------------------------------------------------------------------
