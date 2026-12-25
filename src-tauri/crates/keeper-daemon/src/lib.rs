@@ -470,6 +470,16 @@ impl Core {
         self.read(|live| live.runtime.clone())
     }
 
+    /// Whether this core's session-state slot (`wire/state.db`) is populated
+    /// (or this core has no state slot). Used in embedded mode so early
+    /// `companion.*` calls wait for `wire/state.db` to open rather than
+    /// reading the device switch as `off` before it loads (E02-REQ-03).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[must_use]
+    pub fn state_ready(&self) -> bool {
+        self.state.is_none_or(|slot| slot.get().is_some())
+    }
+
     /// The live runtime's local dispatcher: the person's door to its
     /// modules.
     #[must_use]

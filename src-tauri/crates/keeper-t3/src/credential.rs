@@ -751,9 +751,12 @@ impl T3Server {
         }
     }
 
-    /// `window_session`: what keeper remembers of the window's session.
-    pub(crate) async fn window_state(&self) -> Result<WindowSession, CompanionError> {
-        let found = self.speaking().await?;
+    /// `window_session`: what keeper remembers of the window's session for a
+    /// server already discovered.
+    pub(crate) async fn window_state_for(
+        &self,
+        found: &Found,
+    ) -> Result<WindowSession, CompanionError> {
         let window = self
             .load(&found.facts.environment_id)
             .await?
@@ -765,6 +768,12 @@ impl T3Server {
             },
             Some(_) => WindowSession::Expired,
         })
+    }
+
+    /// `window_session`: what keeper remembers of the window's session.
+    pub(crate) async fn window_state(&self) -> Result<WindowSession, CompanionError> {
+        let found = self.speaking_uncredentialed().await?;
+        self.window_state_for(&found).await
     }
 
     /// `window_code`: a one-time code that signs the window in at

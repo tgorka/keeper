@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -241,131 +242,217 @@ describe("gen-core-types (E01-REQ-05)", () => {
     }
   });
 
+  /**
+   * Strip inherited `GIT_*` variables (such as `GIT_DIR` exported by `git push`
+   * hooks in linked worktrees) so throwaway `git init`/`commit` fixtures never
+   * mutate the caller's repository.
+   */
+  function cleanGitEnv(
+    ceilingDir: string,
+    baseEnv: NodeJS.ProcessEnv = process.env,
+  ): Record<string, string> {
+    const cleaned: Record<string, string> = {};
+    for (const [key, value] of Object.entries(baseEnv)) {
+      if (value !== undefined && !key.startsWith("GIT_")) {
+        cleaned[key] = value;
+      }
+    }
+    cleaned.GIT_CEILING_DIRECTORIES = ceilingDir;
+    cleaned.GIT_CONFIG_GLOBAL = "/dev/null";
+    cleaned.GIT_CONFIG_SYSTEM = "/dev/null";
+    cleaned.GIT_CONFIG_NOSYSTEM = "1";
+    return cleaned;
+  }
+
+  it("strips inherited GIT_* variables so git hooks in worktrees never touch the caller repository", () => {
+    const base = mkdtempSync(join(tmpdir(), "gen-core-types-git-env-"));
+    try {
+      const canary = join(base, "canary");
+      const scratch = join(base, "scratch");
+      mkdirSync(canary);
+      mkdirSync(scratch);
+
+      const runGit = (cwd: string, env: Record<string, string>, ...args: string[]) =>
+        execFileSync(
+          "git",
+          [
+            "-C",
+            cwd,
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            ...args,
+          ],
+          { encoding: "utf8", env },
+        ).trim();
+
+      const safeEnv = cleanGitEnv(base);
+      runGit(canary, safeEnv, "init", "-q", "-b", "main");
+      writeFileSync(join(canary, "README.md"), "canary\n");
+      runGit(canary, safeEnv, "add", ".");
+      runGit(canary, safeEnv, "commit", "-q", "-m", "canary initial");
+      const canaryHead = runGit(canary, safeEnv, "rev-parse", "HEAD");
+
+      const polluted: NodeJS.ProcessEnv = {
+        ...process.env,
+        GIT_DIR: join(canary, ".git"),
+        GIT_WORK_TREE: canary,
+        GIT_INDEX_FILE: join(canary, ".git", "index"),
+      };
+      const isolatedEnv = cleanGitEnv(base, polluted);
+      expect(isolatedEnv.GIT_DIR).toBeUndefined();
+      expect(isolatedEnv.GIT_WORK_TREE).toBeUndefined();
+      expect(isolatedEnv.GIT_INDEX_FILE).toBeUndefined();
+
+      runGit(scratch, isolatedEnv, "init", "-q", "-b", "main");
+      writeFileSync(join(scratch, "probe.txt"), "scratch\n");
+      runGit(scratch, isolatedEnv, "add", ".");
+      runGit(scratch, isolatedEnv, "commit", "-q", "-m", "base");
+      runGit(scratch, isolatedEnv, "checkout", "-q", "-b", "branch-rooms");
+
+      expect(runGit(canary, safeEnv, "config", "--get", "core.bare")).toBe("false");
+      expect(runGit(canary, safeEnv, "rev-parse", "HEAD")).toBe(canaryHead);
+      expect(runGit(canary, safeEnv, "branch", "--format=%(refname:short)").split("\n")).toEqual([
+        "main",
+      ]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("merges parallel branches editing rooms and companion with zero conflicts (E01-REQ-05)", () => {
     const repo = mkdtempSync(join(tmpdir(), "gen-core-types-merge-"));
-    const git = (...args: string[]) =>
-      execFileSync(
-        "git",
-        [
-          "-C",
-          repo,
-          "-c",
-          "user.name=test",
-          "-c",
-          "user.email=test@example.invalid",
-          "-c",
-          "commit.gpgsign=false",
-          ...args,
-        ],
-        {
-          encoding: "utf8",
-          env: { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() },
+    try {
+      const gitEnv = cleanGitEnv(tmpdir());
+      const git = (...args: string[]) =>
+        execFileSync(
+          "git",
+          [
+            "-C",
+            repo,
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            ...args,
+          ],
+          {
+            encoding: "utf8",
+            env: gitEnv,
+          },
+        ).trim();
+
+      mkdirSync(join(repo, MODULES_DIR), { recursive: true });
+      mkdirSync(join(repo, TWINS_DIR), { recursive: true });
+
+      const realRoot = resolve(import.meta.dirname, "..");
+      // Copy all committed module snapshots and ts-rs twins so the merge exercises the full 17-module catalogue.
+      const committedModules = readdirSync(join(realRoot, MODULES_DIR))
+        .filter((name) => name.endsWith(".json"))
+        .sort();
+      expect(committedModules.length).toBeGreaterThanOrEqual(17);
+      for (const file of committedModules) {
+        writeFileSync(
+          join(repo, MODULES_DIR, file),
+          readFileSync(join(realRoot, MODULES_DIR, file), "utf8"),
+        );
+      }
+      for (const file of readdirSync(join(realRoot, TWINS_DIR)).filter((name) =>
+        name.endsWith(".ts"),
+      )) {
+        writeFileSync(
+          join(repo, TWINS_DIR, file),
+          readFileSync(join(realRoot, TWINS_DIR, file), "utf8"),
+        );
+      }
+
+      expect(run([], repo)).toBe(0);
+      git("init", "-q", "-b", "main");
+      git("add", ".");
+      git("commit", "-q", "-m", "base");
+
+      // Branch A: edit an operation in `rooms` and regenerate.
+      git("checkout", "-q", "-b", "branch-rooms");
+      const roomsPath = join(repo, MODULES_DIR, "rooms.json");
+      const roomsDoc = JSON.parse(readFileSync(roomsPath, "utf8")) as {
+        module: string;
+        operations: { id: string; summary: string; input: unknown; output: unknown }[];
+      };
+      roomsDoc.operations.push({
+        id: "rooms.zz_merge_probe",
+        summary: "branch A probe",
+        kind: "query",
+        effect: "read",
+        input: {
+          type: "object",
+          title: "RoomsMergeProbeInput",
+          properties: { room_id: { type: "string" } },
+          required: ["room_id"],
         },
-      ).trim();
+        output: {
+          type: "object",
+          title: "RoomsMergeProbeOutput",
+          properties: { ok: { type: "boolean" } },
+          required: ["ok"],
+        },
+      } as never);
+      writeFileSync(roomsPath, `${JSON.stringify(roomsDoc, null, 2)}\n`);
+      expect(run([], repo)).toBe(0);
+      const branchAFiles = git("diff", "--name-only").split("\n").filter(Boolean).sort();
+      expect(branchAFiles).toEqual([
+        "catalogue/modules/rooms.json",
+        "src/lib/core/gen/modules/rooms.ts",
+      ]);
+      git("add", ".");
+      git("commit", "-q", "-m", "edit rooms");
 
-    mkdirSync(join(repo, MODULES_DIR), { recursive: true });
-    mkdirSync(join(repo, TWINS_DIR), { recursive: true });
+      // Branch B (from main): edit an operation in `companion` and regenerate.
+      git("checkout", "-q", "-b", "branch-companion", "main");
+      const companionPath = join(repo, MODULES_DIR, "companion.json");
+      const companionDoc = JSON.parse(readFileSync(companionPath, "utf8")) as {
+        module: string;
+        operations: { id: string; summary: string; input: unknown; output: unknown }[];
+      };
+      companionDoc.operations.push({
+        id: "companion.zz_merge_probe",
+        summary: "branch B probe",
+        kind: "query",
+        effect: "read",
+        input: {
+          type: "object",
+          title: "CompanionMergeProbeInput",
+          properties: { thread_id: { type: "string" } },
+          required: ["thread_id"],
+        },
+        output: {
+          type: "object",
+          title: "CompanionMergeProbeOutput",
+          properties: { ok: { type: "boolean" } },
+          required: ["ok"],
+        },
+      } as never);
+      writeFileSync(companionPath, `${JSON.stringify(companionDoc, null, 2)}\n`);
+      expect(run([], repo)).toBe(0);
+      const branchBFiles = git("diff", "--name-only").split("\n").filter(Boolean).sort();
+      expect(branchBFiles).toEqual([
+        "catalogue/modules/companion.json",
+        "src/lib/core/gen/modules/companion.ts",
+      ]);
+      git("add", ".");
+      git("commit", "-q", "-m", "edit companion");
 
-    const realRoot = resolve(import.meta.dirname, "..");
-    // Copy all committed module snapshots and ts-rs twins so the merge exercises the full 17-module catalogue.
-    const committedModules = readdirSync(join(realRoot, MODULES_DIR))
-      .filter((name) => name.endsWith(".json"))
-      .sort();
-    expect(committedModules.length).toBeGreaterThanOrEqual(17);
-    for (const file of committedModules) {
-      writeFileSync(
-        join(repo, MODULES_DIR, file),
-        readFileSync(join(realRoot, MODULES_DIR, file), "utf8"),
-      );
+      // Merge Branch A into Branch B: strictly disjoint files, zero conflicts, --check green!
+      git("merge", "--no-edit", "branch-rooms");
+      expect(git("status", "--porcelain")).toBe("");
+      expect(run(["--check"], repo)).toBe(0);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
-    for (const file of readdirSync(join(realRoot, TWINS_DIR)).filter((name) =>
-      name.endsWith(".ts"),
-    )) {
-      writeFileSync(
-        join(repo, TWINS_DIR, file),
-        readFileSync(join(realRoot, TWINS_DIR, file), "utf8"),
-      );
-    }
-
-    expect(run([], repo)).toBe(0);
-    git("init", "-q", "-b", "main");
-    git("add", ".");
-    git("commit", "-q", "-m", "base");
-
-    // Branch A: edit an operation in `rooms` and regenerate.
-    git("checkout", "-q", "-b", "branch-rooms");
-    const roomsPath = join(repo, MODULES_DIR, "rooms.json");
-    const roomsDoc = JSON.parse(readFileSync(roomsPath, "utf8")) as {
-      module: string;
-      operations: { id: string; summary: string; input: unknown; output: unknown }[];
-    };
-    roomsDoc.operations.push({
-      id: "rooms.zz_merge_probe",
-      summary: "branch A probe",
-      kind: "query",
-      effect: "read",
-      input: {
-        type: "object",
-        title: "RoomsMergeProbeInput",
-        properties: { room_id: { type: "string" } },
-        required: ["room_id"],
-      },
-      output: {
-        type: "object",
-        title: "RoomsMergeProbeOutput",
-        properties: { ok: { type: "boolean" } },
-        required: ["ok"],
-      },
-    } as never);
-    writeFileSync(roomsPath, `${JSON.stringify(roomsDoc, null, 2)}\n`);
-    expect(run([], repo)).toBe(0);
-    const branchAFiles = git("diff", "--name-only").split("\n").filter(Boolean).sort();
-    expect(branchAFiles).toEqual([
-      "catalogue/modules/rooms.json",
-      "src/lib/core/gen/modules/rooms.ts",
-    ]);
-    git("add", ".");
-    git("commit", "-q", "-m", "edit rooms");
-
-    // Branch B (from main): edit an operation in `companion` and regenerate.
-    git("checkout", "-q", "-b", "branch-companion", "main");
-    const companionPath = join(repo, MODULES_DIR, "companion.json");
-    const companionDoc = JSON.parse(readFileSync(companionPath, "utf8")) as {
-      module: string;
-      operations: { id: string; summary: string; input: unknown; output: unknown }[];
-    };
-    companionDoc.operations.push({
-      id: "companion.zz_merge_probe",
-      summary: "branch B probe",
-      kind: "query",
-      effect: "read",
-      input: {
-        type: "object",
-        title: "CompanionMergeProbeInput",
-        properties: { thread_id: { type: "string" } },
-        required: ["thread_id"],
-      },
-      output: {
-        type: "object",
-        title: "CompanionMergeProbeOutput",
-        properties: { ok: { type: "boolean" } },
-        required: ["ok"],
-      },
-    } as never);
-    writeFileSync(companionPath, `${JSON.stringify(companionDoc, null, 2)}\n`);
-    expect(run([], repo)).toBe(0);
-    const branchBFiles = git("diff", "--name-only").split("\n").filter(Boolean).sort();
-    expect(branchBFiles).toEqual([
-      "catalogue/modules/companion.json",
-      "src/lib/core/gen/modules/companion.ts",
-    ]);
-    git("add", ".");
-    git("commit", "-q", "-m", "edit companion");
-
-    // Merge Branch A into Branch B: strictly disjoint files, zero conflicts, --check green!
-    git("merge", "--no-edit", "branch-rooms");
-    expect(git("status", "--porcelain")).toBe("");
-    expect(run(["--check"], repo)).toBe(0);
   });
 
   it("the committed files are this snapshot's", () => {

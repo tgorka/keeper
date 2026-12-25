@@ -1998,3 +1998,534 @@ async fn revoke_forgets_when_t3_is_down() {
     assert_eq!(record["token"], Value::Null);
     assert_eq!(record["owed"][0]["sessionId"], SESSION);
 }
+
+/// E02-REQ-01, E02-REQ-02, INV-2 (CO/AD-2):
+/// - First `window_open` probes `/.well-known/t3/environment` exactly once.
+/// - Repeated local `window_open` / `window_place` / `window_session` within
+///   3 s make 0 HTTP probes and 0 socket walks.
+/// - PID change, origin change, untrusted `server-runtime.json`, or > 3 s
+///   elapsed invalidates the memo immediately.
+/// - Cross-environment `LinkedThread` / `LinkedWorkflow` and every credentialed
+///   call (`snapshot`, `window_code`, `check`, etc.) NEVER read the memo and
+///   always run full `discover::discover` + `peer::connect` verification.
+#[tokio::test]
+async fn window_open_discovers_once_memoizes_and_enforces_co_ad_2() {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use keeper_ports::companion::Clock as _;
+
+    use crate::peer::{FarEnd, Sockets};
+
+    struct CountingSockets {
+        inner: Arc<dyn Sockets>,
+        listeners: AtomicUsize,
+        far_ends: AtomicUsize,
+        far_end_override: Mutex<Option<Result<FarEnd, ()>>>,
+    }
+
+    impl CountingSockets {
+        fn new(inner: Arc<dyn Sockets>) -> Self {
+            Self {
+                inner,
+                listeners: AtomicUsize::new(0),
+                far_ends: AtomicUsize::new(0),
+                far_end_override: Mutex::new(None),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.listeners.load(Ordering::SeqCst),
+                self.far_ends.load(Ordering::SeqCst),
+            )
+        }
+
+        fn set_far_end(&self, value: Option<Result<FarEnd, ()>>) {
+            *fake::lock(&self.far_end_override) = value;
+        }
+    }
+
+    impl Sockets for CountingSockets {
+        fn listeners(
+            &self,
+            to: SocketAddr,
+        ) -> keeper_ports::companion::BoxFuture<'_, Result<Vec<u32>, ()>> {
+            self.listeners.fetch_add(1, Ordering::SeqCst);
+            self.inner.listeners(to)
+        }
+
+        fn far_end(
+            &self,
+            ours: SocketAddr,
+            theirs: SocketAddr,
+        ) -> keeper_ports::companion::BoxFuture<'_, Result<FarEnd, ()>> {
+            self.far_ends.fetch_add(1, Ordering::SeqCst);
+            if let Some(forced) = *fake::lock(&self.far_end_override) {
+                return Box::pin(async move { forced });
+            }
+            self.inner.far_end(ours, theirs)
+        }
+    }
+
+    let env_probes = |scene: &Scene| -> usize {
+        scene
+            .server
+            .requests()
+            .iter()
+            .filter(|req| req.path() == "/.well-known/t3/environment")
+            .count()
+    };
+
+    let (mut scene, _) = connected().await;
+    scene.cli_says(
+        "pairing",
+        &fixture("cli-pairing-create")["stdout"].to_string(),
+        0,
+    );
+    scene.server.on_ws(|ws| {
+        while let Some(frame) = ws.recv() {
+            if frame["_tag"] != "Request" {
+                continue;
+            }
+            let id = frame["id"].as_str().unwrap_or("");
+            match frame["tag"].as_str() {
+                Some("peerLinks.names") => {
+                    ws.send(&json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": {
+                            "_tag": "Success",
+                            "value": { "links": [{ "environmentId": "env-peer-1", "label": "Peer" }] }
+                        }
+                    }));
+                }
+                Some("peerLinks.subscribeThread") => {
+                    ws.send(&json!({
+                        "_tag": "Chunk",
+                        "requestId": id,
+                        "values": [{ "kind": "snapshot" }]
+                    }));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let sockets = Arc::new(CountingSockets::new(Arc::new(crate::peer::System)));
+    let provider = scene.provider_with(Some(me()), Arc::clone(&sockets) as Arc<dyn Sockets>);
+
+    // 1. E02-REQ-01: first `window_open` discovers once (exactly 1 HTTP probe, down from 2).
+    let probes_0 = env_probes(&scene);
+    let (listeners_0, far_ends_0) = sockets.counts();
+    let (place, session) = provider
+        .window_open(WindowTarget::Thread {
+            id: "t-1".to_owned(),
+            prompt: None,
+        })
+        .await
+        .expect("first window_open");
+    assert_eq!(
+        place.url,
+        format!("http://127.0.0.1:{}/{ENVIRONMENT}/t-1", scene.server.port)
+    );
+    assert_eq!(session, WindowSession::Never);
+    assert_eq!(
+        env_probes(&scene) - probes_0,
+        1,
+        "first window_open must probe /.well-known/t3/environment exactly once"
+    );
+    let (listeners_1, far_ends_1) = sockets.counts();
+    assert_eq!(listeners_1 - listeners_0, 1);
+    assert!(far_ends_1 > far_ends_0);
+
+    // 2. E02-REQ-02: second `window_open` (plus `window_place` and `window_session`)
+    // within 3 s makes 0 HTTP probes and 0 socket walks.
+    let now = at(fake::NOW);
+    scene.clock.set(now + crate::PLACE_MEMO_MS - 1);
+    let probes_before_hit = env_probes(&scene);
+    let counts_before_hit = sockets.counts();
+    let (place2, session2) = provider
+        .window_open(WindowTarget::Thread {
+            id: "t-2".to_owned(),
+            prompt: Some("hi".to_owned()),
+        })
+        .await
+        .expect("memo hit window_open");
+    assert!(place2.url.ends_with("/t-2?prompt=hi"), "{}", place2.url);
+    assert_eq!(session2, WindowSession::Never);
+    let _ = provider
+        .window_place(WindowTarget::Home)
+        .await
+        .expect("memo hit window_place");
+    assert_eq!(provider.window_session().await, Ok(WindowSession::Never));
+    assert_eq!(
+        env_probes(&scene) - probes_before_hit,
+        0,
+        "memo hit within 3 s must make 0 HTTP probes"
+    );
+    assert_eq!(
+        sockets.counts(),
+        counts_before_hit,
+        "memo hit within 3 s must skip socket-table walks"
+    );
+
+    // 3. PID change in `server-runtime.json` invalidates immediately (1 HTTP probe).
+    let mut sleeper = std::process::Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .spawn()
+        .expect("spawn dummy live process");
+    let other_pid = i64::from(sleeper.id());
+    let mut runtime = scene.runtime_of(scene.server.port);
+    runtime["pid"] = json!(other_pid);
+    scene.write_runtime(&runtime);
+    let probes_before_pid = env_probes(&scene);
+    let (listeners_before_pid, _) = sockets.counts();
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("re-probed after pid change");
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert_eq!(
+        env_probes(&scene) - probes_before_pid,
+        1,
+        "PID change must immediately invalidate memo and re-probe once"
+    );
+    assert_eq!(sockets.counts().0 - listeners_before_pid, 1);
+
+    // Dead PID is rejected immediately with 0 HTTP probes and clears memo.
+    let probes_before_dead = env_probes(&scene);
+    assert_eq!(
+        provider.window_open(WindowTarget::Home).await,
+        Err(CompanionError::NotRunning)
+    );
+    assert_eq!(env_probes(&scene) - probes_before_dead, 0);
+
+    // Restore valid runtime -> fresh memo fill (1 probe).
+    scene.write_runtime(&scene.runtime_of(scene.server.port));
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("refilled after valid runtime");
+
+    // 4. Origin change in `server-runtime.json` (server restarted on new port)
+    // invalidates immediately (1 HTTP probe).
+    scene.server.restart();
+    scene.write_runtime(&scene.runtime_of(scene.server.port));
+    let probes_before_origin = env_probes(&scene);
+    let (restarted_place, _) = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("re-probed after origin change");
+    assert_eq!(
+        restarted_place.origin,
+        format!("http://127.0.0.1:{}", scene.server.port)
+    );
+    assert_eq!(
+        env_probes(&scene) - probes_before_origin,
+        1,
+        "origin change must immediately invalidate memo and re-probe once"
+    );
+
+    // 5. Untrusted `server-runtime.json` (world-writable) fails immediately with
+    // 0 probes and clears memo.
+    let runtime_file = scene.home.join(crate::discover::RUNTIME_FILE);
+    fake::mode(&runtime_file, 0o666);
+    let probes_before_untrusted = env_probes(&scene);
+    assert_eq!(
+        provider.window_open(WindowTarget::Home).await,
+        Err(CompanionError::NotYours)
+    );
+    assert_eq!(env_probes(&scene) - probes_before_untrusted, 0);
+    fake::mode(&runtime_file, 0o644);
+    let probes_after_restore = env_probes(&scene);
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("re-probed after trust restored");
+    assert_eq!(env_probes(&scene) - probes_after_restore, 1);
+
+    // 6. Elapsed >= 3 s expires memo (1 HTTP probe).
+    let now2 = scene.clock.now_ms();
+    scene.clock.set(now2 + crate::PLACE_MEMO_MS);
+    let probes_before_ttl = env_probes(&scene);
+    let (listeners_before_ttl, _) = sockets.counts();
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("re-probed after TTL");
+    assert_eq!(
+        env_probes(&scene) - probes_before_ttl,
+        1,
+        "TTL expiry (>= 3 s) must re-probe once"
+    );
+    assert_eq!(sockets.counts().0 - listeners_before_ttl, 1);
+
+    // 6b. Backward clock skew (`now_ms < entry.at_ms`) bypasses memo (1 HTTP probe).
+    let now3 = scene.clock.now_ms();
+    scene.clock.set(now3.saturating_sub(1));
+    let probes_before_skew = env_probes(&scene);
+    let (listeners_before_skew, _) = sockets.counts();
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("re-probed on backward clock skew");
+    assert_eq!(
+        env_probes(&scene) - probes_before_skew,
+        1,
+        "backward clock skew must bypass memo and re-probe once"
+    );
+    assert_eq!(sockets.counts().0 - listeners_before_skew, 1);
+    scene.clock.set(now3);
+
+    // 6c. CO/AD-2 (INV-2): a foreign-owned PID (`pid_owned == false`, e.g.
+    // `kill(pid, 0)` returning `EPERM`) MUST NEVER hit `place_memo`.
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("fill memo for pid_owned check");
+    let checked_owned = crate::discover::check_runtime(provider.inner()).expect("runtime check");
+    assert!(checked_owned.pid_owned);
+    assert!(
+        provider
+            .cached_place(&checked_owned, scene.clock.now_ms())
+            .is_some(),
+        "owned PID hits hot memo"
+    );
+    let mut checked_foreign = checked_owned.clone();
+    checked_foreign.pid_owned = false;
+    assert!(
+        provider
+            .cached_place(&checked_foreign, scene.clock.now_ms())
+            .is_none(),
+        "foreign-owned PID (EPERM) must never hit memo"
+    );
+    // When running non-root and PID 1 triggers EPERM, also prove end-to-end
+    // that two back-to-back calls with PID 1 bypass and never populate memo.
+    if matches!(
+        rustix::process::Pid::from_raw(1).map(rustix::process::test_kill_process),
+        Some(Err(rustix::io::Errno::PERM))
+    ) {
+        let mut foreign_rt = scene.runtime_of(scene.server.port);
+        foreign_rt["pid"] = json!(1);
+        scene.write_runtime(&foreign_rt);
+        let probes_before_p1 = env_probes(&scene);
+        let _ = provider
+            .window_open(WindowTarget::Home)
+            .await
+            .expect("first foreign-pid probe runs full discovery");
+        let _ = provider
+            .window_open(WindowTarget::Home)
+            .await
+            .expect("second foreign-pid probe also runs full discovery");
+        assert_eq!(
+            env_probes(&scene) - probes_before_p1,
+            2,
+            "EPERM foreign PID must bypass and never populate place_memo"
+        );
+        scene.write_runtime(&scene.runtime_of(scene.server.port));
+        let _ = provider
+            .window_open(WindowTarget::Home)
+            .await
+            .expect("refill memo with own pid");
+    }
+
+    // 6d. Full `found()` clears stale `place_memo` when server identity changes
+    // on the same `(pid, origin)`.
+    let alt_env = "20000000-0000-4000-8000-000000000099";
+    scene.server.on_http(move |req| {
+        if req.path() == "/.well-known/t3/environment" {
+            let mut env = body("environment");
+            env["environmentId"] = json!(alt_env);
+            return Resp::json(200, &env);
+        }
+        fake::replay_http_of(None)(req)
+    });
+    let probed = provider.probe().await.expect("probe sees new env id");
+    assert_eq!(probed.environment_id, alt_env);
+    let probes_after_env_change = env_probes(&scene);
+    let (updated_place, _) = provider
+        .window_open(WindowTarget::Thread {
+            id: "t-new-env".to_owned(),
+            prompt: None,
+        })
+        .await
+        .expect("re-probed after found() cleared stale memo");
+    assert_eq!(
+        env_probes(&scene) - probes_after_env_change,
+        1,
+        "found() identity mismatch must clear stale place_memo"
+    );
+    assert!(updated_place.url.contains(alt_env), "{}", updated_place.url);
+    // Restore default fixture server HTTP handler and refresh memo.
+    scene.server.on_http(fake::replay_http_of(None));
+    let _ = provider.probe().await.expect("probe restored env");
+    let _ = provider
+        .window_open(WindowTarget::Home)
+        .await
+        .expect("memo refilled with fixture env");
+
+    // 7. STRICT CO/AD-2 INVARIANT (INV-2): right after the memo was just filled
+    // (0 ms elapsed), cross-environment `LinkedThread`, `LinkedWorkflow`, and
+    // every credentialed call MUST run full `discover::discover` + `peer::connect`
+    // and NEVER read the memo.
+    let probes_before_linked = env_probes(&scene);
+    let (listeners_before_linked, far_ends_before_linked) = sockets.counts();
+    let (linked_place, _) = provider
+        .window_open(WindowTarget::LinkedThread {
+            environment_id: "env-peer-1".to_owned(),
+            id: "t-remote-1".to_owned(),
+            prompt: None,
+        })
+        .await
+        .expect("linked thread verified");
+    assert!(
+        linked_place.url.ends_with(&format!(
+            "/linked/{ENVIRONMENT}/env-peer-1/t-remote-1?connect=true"
+        )),
+        "{}",
+        linked_place.url
+    );
+    assert!(
+        env_probes(&scene) - probes_before_linked >= 1,
+        "LinkedThread must never use memo"
+    );
+    assert!(sockets.counts().0 - listeners_before_linked >= 1);
+    assert!(sockets.counts().1 - far_ends_before_linked >= 2);
+
+    // Same-environment `LinkedThread` also bypasses memo.
+    let probes_before_same_linked = env_probes(&scene);
+    let _ = provider
+        .window_open(WindowTarget::LinkedThread {
+            environment_id: ENVIRONMENT.to_owned(),
+            id: "t-local".to_owned(),
+            prompt: None,
+        })
+        .await
+        .expect("same-env linked thread");
+    assert_eq!(env_probes(&scene) - probes_before_same_linked, 1);
+
+    // Cross-environment `LinkedWorkflow` bypasses memo and verifies peer socket.
+    let probes_before_linked_wf = env_probes(&scene);
+    let (listeners_before_linked_wf, far_ends_before_linked_wf) = sockets.counts();
+    let (linked_wf_place, _) = provider
+        .window_open(WindowTarget::LinkedWorkflow {
+            environment_id: "env-peer-1".to_owned(),
+            run_id: "wf-remote-1".to_owned(),
+            question_id: Some("q-1".to_owned()),
+        })
+        .await
+        .expect("linked workflow verified");
+    assert!(
+        linked_wf_place
+            .url
+            .ends_with("/workflows?env=env-peer-1&run=wf-remote-1&view=queue"),
+        "{}",
+        linked_wf_place.url
+    );
+    assert!(
+        env_probes(&scene) - probes_before_linked_wf >= 1,
+        "LinkedWorkflow must never use memo"
+    );
+    assert!(sockets.counts().0 - listeners_before_linked_wf >= 1);
+    assert!(sockets.counts().1 - far_ends_before_linked_wf >= 2);
+
+    // Same-environment `LinkedWorkflow` also bypasses memo.
+    let probes_before_same_wf = env_probes(&scene);
+    let _ = provider
+        .window_open(WindowTarget::LinkedWorkflow {
+            environment_id: ENVIRONMENT.to_owned(),
+            run_id: "wf-local-1".to_owned(),
+            question_id: None,
+        })
+        .await
+        .expect("same-env linked workflow");
+    assert_eq!(env_probes(&scene) - probes_before_same_wf, 1);
+
+    // `snapshot()` bypasses memo and verifies peer socket owner.
+    let probes_before_snap = env_probes(&scene);
+    let (listeners_before_snap, far_ends_before_snap) = sockets.counts();
+    let _ = provider.snapshot().await.expect("snapshot");
+    assert_eq!(env_probes(&scene) - probes_before_snap, 1);
+    assert_eq!(sockets.counts().0 - listeners_before_snap, 1);
+    assert!(sockets.counts().1 - far_ends_before_snap >= 2);
+
+    // `check()` bypasses memo and verifies peer socket owner.
+    let probes_before_check = env_probes(&scene);
+    let (listeners_before_check, far_ends_before_check) = sockets.counts();
+    let _ = provider.check().await.expect("check");
+    assert_eq!(env_probes(&scene) - probes_before_check, 1);
+    assert_eq!(sockets.counts().0 - listeners_before_check, 1);
+    assert!(sockets.counts().1 - far_ends_before_check >= 2);
+
+    // `window_code()` bypasses memo (full discovery before & after CLI pairing).
+    let probes_before_code = env_probes(&scene);
+    let (listeners_before_code, far_ends_before_code) = sockets.counts();
+    let _ = provider.window_code().await.expect("window_code");
+    assert_eq!(env_probes(&scene) - probes_before_code, 2);
+    assert_eq!(sockets.counts().0 - listeners_before_code, 2);
+    assert!(sockets.counts().1 - far_ends_before_code >= 2);
+
+    // Adversarial CO/AD-2 proof: re-fill a hot memo before EACH check, then
+    // simulate another user taking over the port immediately (0 ms elapsed,
+    // same runtime file). Every credentialed call and cross-environment call
+    // must reject with `NotYours` and send ZERO bearer tokens or pairing CLI
+    // commands.
+    for case in [
+        "snapshot",
+        "check",
+        "window_code",
+        "linked_thread",
+        "linked_workflow",
+    ] {
+        sockets.set_far_end(None);
+        let _ = provider
+            .window_open(WindowTarget::Home)
+            .await
+            .expect("fill hot memo before hijack check");
+        let reqs_before_hijack = scene.server.requests().len();
+        let argv_before_hijack = scene.argv().len();
+        sockets.set_far_end(Some(Ok(FarEnd::Held(me() + 1))));
+
+        let result = match case {
+            "snapshot" => provider.snapshot().await.map(drop),
+            "check" => provider.check().await.map(drop),
+            "window_code" => provider.window_code().await.map(drop),
+            "linked_thread" => provider
+                .window_open(WindowTarget::LinkedThread {
+                    environment_id: "env-peer-1".to_owned(),
+                    id: "t-remote-1".to_owned(),
+                    prompt: None,
+                })
+                .await
+                .map(drop),
+            "linked_workflow" => provider
+                .window_open(WindowTarget::LinkedWorkflow {
+                    environment_id: "env-peer-1".to_owned(),
+                    run_id: "wf-remote-1".to_owned(),
+                    question_id: None,
+                })
+                .await
+                .map(drop),
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            result,
+            Err(CompanionError::NotYours),
+            "{case} must reject hijacked port even when place_memo is hot"
+        );
+        assert_eq!(
+            scene.server.requests().len(),
+            reqs_before_hijack,
+            "{case}: no HTTP byte (and no bearer token) may reach another user's process"
+        );
+        assert_eq!(
+            scene.argv().len(),
+            argv_before_hijack,
+            "{case}: no pairing code may be issued when peer ownership check fails"
+        );
+    }
+    sockets.set_far_end(None);
+}

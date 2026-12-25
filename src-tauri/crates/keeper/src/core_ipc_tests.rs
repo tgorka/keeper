@@ -423,6 +423,264 @@ async fn an_operation_reading_a_binding_waits_for_the_first_one() {
     .expect("after the wait settled, nothing waits");
 }
 
+/// E02-REQ-03: in embedded mode, every `companion.*` operation other than
+/// `companion.keep` is binding-free and succeeds in < 50 ms while `Core` is
+/// still unbound (simulating a 10 s `DaemonHq` startup stall), whereas
+/// `companion.keep` waits for `Core::bound`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn companion_operations_other_than_keep_do_not_wait_for_binding() {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    use keeper_daemon::state::StateStore;
+    use keeper_daemon::{HostState, StateSlot};
+    use keeper_ports::companion::ThreadRecord;
+    use keeper_testkit::companion::{FakeCompanionServer, Script};
+    use keeper_wire_api::DataLock;
+
+    for free in [
+        "companion.status",
+        "companion.threads",
+        "companion.next",
+        "companion.window",
+        "companion.window_sign_in",
+        "companion.organize",
+        "companion.connect",
+        "companion.disconnect",
+        "companion.save",
+        "companion.settings",
+        "companion.transcript",
+        "companion.workflows",
+    ] {
+        assert!(super::binding_free(free), "{free} should be binding-free");
+    }
+    assert!(
+        !super::binding_free("companion.keep"),
+        "companion.keep must wait for bound drives"
+    );
+
+    let dir = tempfile::tempdir().expect("dir");
+    let lock = DataLock::acquire(dir.path(), "embedded companion test").expect("lock");
+    let store = Arc::new(StateStore::open(&lock).expect("store"));
+    store
+        .set(keeper_daemon::state::COMPANION_ENABLED, "1")
+        .expect("enabled");
+    let slot = StateSlot {
+        store: Box::leak(Box::new(OnceLock::new())),
+        host: HostState::Embedded,
+    };
+    assert!(slot.store.set(store).is_ok());
+
+    let server = FakeCompanionServer::new(Script {
+        threads: vec![ThreadRecord {
+            id: "t-embed-1".to_owned(),
+            project_id: "p1".to_owned(),
+            title: "Embedded chat".to_owned(),
+            ..ThreadRecord::default()
+        }],
+        ..Script::connected()
+    });
+    let core = Arc::new(
+        keeper_daemon::Core::start(keeper_daemon::Start {
+            build: "test".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: None,
+            state: Some(slot),
+            companion: Some(Arc::new(server.clone())),
+        })
+        .expect("core starts"),
+    );
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let following = tokio::spawn(Arc::clone(&core).follow_companion(watching));
+    // Wait until the follower loads the snapshot while `core` is still unbound.
+    tokio::time::timeout(Duration::from_secs(5), server.called("snapshot", 1))
+        .await
+        .expect("follower fetched snapshot before binding");
+    // Give `index::run` a moment to install the snapshot into `Listing`.
+    let mut ready = false;
+    for _ in 0..100 {
+        if call(
+            &core.local(),
+            "companion.threads",
+            json!({"shelf": "active"}),
+        )
+        .await
+        .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(ready, "companion.threads became ready while unbound");
+
+    let wait = Duration::from_secs(10);
+
+    // `companion.status`, `companion.threads`, and `companion.window` all pass
+    // `wait_for_binding` and succeed in < 50 ms while `core` is unbound.
+    for (op, input) in [
+        ("companion.status", json!({})),
+        ("companion.threads", json!({"shelf": "active"})),
+        ("companion.window", json!({"threadId": "t-embed-1"})),
+    ] {
+        let started = Instant::now();
+        super::wait_for_binding(&core, op, wait).await;
+        let answer = call(&core.local(), op, input)
+            .await
+            .unwrap_or_else(|e| panic!("{op} failed: {e:?}"));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "{op} waited {:?}: {answer}",
+            started.elapsed()
+        );
+    }
+
+    // `companion.keep` waits on `core.bound`.
+    let keep_wait = tokio::spawn({
+        let core = Arc::clone(&core);
+        async move {
+            super::wait_for_binding(&core, "companion.keep", wait).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !keep_wait.is_finished(),
+        "companion.keep must wait for Core::bound"
+    );
+
+    core.no_binding();
+    tokio::time::timeout(Duration::from_secs(2), keep_wait)
+        .await
+        .expect("companion.keep unblocked after binding")
+        .expect("no panic");
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), following)
+        .await
+        .expect("follower stopped")
+        .expect("no panic");
+}
+
+/// E02-REQ-03 (review fix): in embedded mode, `core_ipc::ready` waits for
+/// `wire::STATE` (`wire/state.db`) to open before dispatching `companion.*` so
+/// early calls do not falsely read `StateSwitch::on() == false` (`Off`), while
+/// still NOT waiting on `Core::bound` (except for `companion.keep`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_companion_waits_for_state_store_without_waiting_for_binding() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Instant;
+
+    use keeper_daemon::state::StateStore;
+    use keeper_daemon::HostState;
+    use keeper_testkit::companion::{FakeCompanionServer, Script};
+    use keeper_wire_api::DataLock;
+
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("0700");
+    // Pre-seed `wire/state.db` on disk with `companion.enabled = 1`, then drop
+    // the temporary lock so `wire::open_state` opens it asynchronously later.
+    {
+        let seed_lock = DataLock::acquire(dir.path(), "seed state test").expect("seed lock");
+        let seed_store = StateStore::open(&seed_lock).expect("seed store");
+        seed_store
+            .set(keeper_daemon::state::COMPANION_ENABLED, "1")
+            .expect("companion enabled");
+    }
+
+    let server = FakeCompanionServer::new(Script::connected());
+    let core = Arc::new(
+        keeper_daemon::Core::start(keeper_daemon::Start {
+            build: "test".to_owned(),
+            reserved_actions: Vec::new(),
+            a2ui: None,
+            state: Some(crate::wire::state_slot(HostState::Embedded)),
+            companion: Some(Arc::new(server)),
+        })
+        .expect("core starts"),
+    );
+    assert!(
+        !core.state_ready(),
+        "wire::STATE starts empty before open_state runs"
+    );
+    crate::shell_registry::serve_for_test(Arc::clone(&core));
+
+    // Spawn early `companion.status` and `companion.window` before `open_state`.
+    let status_ready = tokio::spawn(super::ready("companion.status"));
+    let window_ready = tokio::spawn(super::ready("companion.window"));
+
+    // Unrelated binding-free op (`app.version`) does not wait for `wire::STATE`.
+    tokio::time::timeout(Duration::from_millis(100), super::ready("app.version"))
+        .await
+        .expect("app.version does not wait for state store")
+        .expect("embedded transport");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !status_ready.is_finished(),
+        "companion.status must wait for wire::STATE to open instead of returning Off"
+    );
+    assert!(
+        !window_ready.is_finished(),
+        "companion.window must wait for wire::STATE to open instead of returning Off"
+    );
+
+    // Now open `wire/state.db` while `core` remains UNBOUND (simulating a
+    // stalled `DaemonHq` startup).
+    let lock = Arc::new(DataLock::acquire(dir.path(), "open state test").expect("lock"));
+    crate::wire::open_state(lock).await;
+    assert!(core.state_ready(), "wire::STATE is now open");
+
+    let settled = Instant::now();
+    let super::Transport::Embedded(status_local) =
+        tokio::time::timeout(Duration::from_millis(200), status_ready)
+            .await
+            .expect("companion.status ready immediately after open_state")
+            .expect("no panic")
+            .expect("embedded transport")
+    else {
+        panic!("expected embedded transport");
+    };
+    let super::Transport::Embedded(window_local) =
+        tokio::time::timeout(Duration::from_millis(200), window_ready)
+            .await
+            .expect("companion.window ready immediately after open_state")
+            .expect("no panic")
+            .expect("embedded transport")
+    else {
+        panic!("expected embedded transport");
+    };
+    let status = call(&status_local, "companion.status", json!({}))
+        .await
+        .expect("companion.status succeeded");
+    assert_eq!(status["enabled"], true, "{status}");
+    assert_eq!(status["connected"], true, "{status}");
+    let window = call(&window_local, "companion.window", json!({}))
+        .await
+        .expect("companion.window succeeded");
+    assert!(window["url"].is_string(), "{window}");
+    assert!(
+        settled.elapsed() < Duration::from_millis(50),
+        "embedded companion calls after open_state took {:?}",
+        settled.elapsed()
+    );
+
+    // `companion.keep` STILL waits on `Core::bound` even after `wire::STATE` is open.
+    let keep_ready = tokio::spawn(super::ready("companion.keep"));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !keep_ready.is_finished(),
+        "companion.keep must still wait for Core::bound"
+    );
+    core.no_binding();
+    tokio::time::timeout(Duration::from_secs(2), keep_ready)
+        .await
+        .expect("companion.keep ready once binding settles")
+        .expect("no panic")
+        .expect("embedded transport");
+}
+
 /// Review (Neon, c2199e03) MED 3: a watch with no page named is refused.
 #[test]
 fn a_watch_names_its_page() {

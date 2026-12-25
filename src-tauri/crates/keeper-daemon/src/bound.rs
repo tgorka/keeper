@@ -55,6 +55,9 @@ pub struct DaemonBound {
     inner: Arc<Core>,
     /// How long a call waits for the first binding ([`BIND_WAIT`]).
     wait: Duration,
+    /// Operations of this module that answer before the first binding settles
+    /// and therefore dispatch immediately without waiting on [`Core::bound`].
+    binding_free: fn(&str) -> bool,
 }
 
 impl DaemonBound {
@@ -72,6 +75,7 @@ impl DaemonBound {
             contributions,
             inner,
             wait: BIND_WAIT,
+            binding_free: |_| false,
         }
     }
 
@@ -79,6 +83,14 @@ impl DaemonBound {
     #[must_use]
     pub fn with_wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
+        self
+    }
+
+    /// Operations for which `predicate` returns `true` dispatch on `inner`
+    /// immediately without waiting for the first binding (E02-REQ-03).
+    #[must_use]
+    pub fn with_binding_free(mut self, predicate: fn(&str) -> bool) -> Self {
+        self.binding_free = predicate;
         self
     }
 }
@@ -91,15 +103,22 @@ fn relayed(caller: &Caller) -> Relayed {
     }
 }
 
-/// A handler of class `W` that runs the call on the inner core.
-fn forward<W: Witness>(inner: &Arc<Core>, id: &'static str, wait: Duration) -> HandlerFn<W> {
+/// A handler of class `W` that runs the call on the inner core, waiting up to
+/// `wait` for the first binding when `wait` is `Some`.
+fn forward<W: Witness>(
+    inner: &Arc<Core>,
+    id: &'static str,
+    wait: Option<Duration>,
+) -> HandlerFn<W> {
     let inner = Arc::clone(inner);
     Arc::new(move |context: CallContext<W>, input| {
         let inner = Arc::clone(&inner);
         let caller = relayed(context.caller());
         Box::pin(async move {
-            if !inner.bound(wait).await {
-                return Err(domains_opening());
+            if let Some(wait) = wait {
+                if !inner.bound(wait).await {
+                    return Err(domains_opening());
+                }
             }
             inner.local().relayed(caller, id, input).await
         })
@@ -117,20 +136,24 @@ impl Module for DaemonBound {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let wait = self.wait;
         for spec in self.operations {
             let id = spec.id;
+            let wait = (!(self.binding_free)(id)).then_some(self.wait);
             let handler = if spec.kind == Kind::Stream {
                 let inner = Arc::clone(&self.inner);
                 Handler::Stream(Arc::new(move |context: CallContext<Read>, input| {
                     let caller = relayed(context.caller());
                     let inner = Arc::clone(&inner);
-                    Box::pin(Deferred::Waiting(Box::pin(async move {
-                        if !inner.bound(wait).await {
-                            return keeper_runtime_api::stream_error(domains_opening());
-                        }
+                    if let Some(wait) = wait {
+                        Box::pin(Deferred::Waiting(Box::pin(async move {
+                            if !inner.bound(wait).await {
+                                return keeper_runtime_api::stream_error(domains_opening());
+                            }
+                            inner.local().relayed_watch(caller, id, input)
+                        }))) as BoxStream<'static, Reply>
+                    } else {
                         inner.local().relayed_watch(caller, id, input)
-                    }))) as BoxStream<'static, Reply>
+                    }
                 }))
             } else {
                 match spec.effect {
@@ -249,5 +272,102 @@ mod tests {
             .await
             .unwrap_err();
         assert_ne!(ran.reason, DOMAINS_OPENING);
+    }
+
+    /// E02-REQ-03: `DaemonBound::with_binding_free` dispatches matching
+    /// operations immediately without waiting on `Core::bound`, while
+    /// non-matching operations (such as `companion.keep`) still wait.
+    #[tokio::test]
+    async fn binding_free_operations_dispatch_without_waiting_on_bound() {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+
+        use keeper_testkit::companion::{FakeCompanionServer, Script};
+        use keeper_wire_api::DataLock;
+
+        use crate::state::StateStore;
+        use crate::{HostState, StateSlot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DataLock::acquire(dir.path(), "bound test").expect("lock");
+        let store = Arc::new(StateStore::open(&lock).expect("store"));
+        store
+            .set(crate::state::COMPANION_ENABLED, "1")
+            .expect("enabled");
+        let slot = StateSlot {
+            store: Box::leak(Box::new(OnceLock::new())),
+            host: HostState::Daemon,
+        };
+        assert!(slot.store.set(store).is_ok());
+
+        let server = FakeCompanionServer::new(Script::connected());
+        let inner = Arc::new(
+            Core::start(Start {
+                build: "test".into(),
+                reserved_actions: Vec::new(),
+                a2ui: None,
+                state: Some(slot),
+                companion: Some(Arc::new(server)),
+            })
+            .expect("starts"),
+        );
+        let companion = DaemonBound::new(
+            keeper_companion_api::MODULE,
+            keeper_companion_api::OPERATIONS,
+            &Contributions::NONE,
+            Arc::clone(&inner),
+        )
+        .with_wait(Duration::from_secs(10))
+        .with_binding_free(crate::headless::companion_binding_free);
+        let modules: Vec<Arc<dyn Module>> = vec![keeper_runtime::app_module(), Arc::new(companion)];
+        let (_, local) =
+            Runtime::build(crate::info("test".into(), Vec::new(), Vec::new()), modules)
+                .expect("composes");
+
+        // While `inner` is unbound, `companion.status` and `companion.window`
+        // succeed immediately (< 50 ms).
+        let started = Instant::now();
+        let status = local
+            .call(keeper_companion_api::STATUS, json!({}))
+            .await
+            .expect("companion.status");
+        assert_eq!(status["connected"], true);
+        let window = local
+            .call(keeper_companion_api::WINDOW, json!({}))
+            .await
+            .expect("companion.window");
+        assert!(window["url"].is_string());
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "binding-free companion ops took {:?}",
+            started.elapsed()
+        );
+
+        // `companion.keep` still waits on `inner.bound`.
+        let keep_task = tokio::spawn({
+            let local = local.clone();
+            async move {
+                local
+                    .call(
+                        keeper_companion_api::KEEP,
+                        json!({"scope": "all", "drive": null, "readersSeen": []}),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !keep_task.is_finished(),
+            "companion.keep must wait for Core::bound"
+        );
+
+        // Once binding settles, `companion.keep` completes immediately.
+        inner.no_binding();
+        let kept = tokio::time::timeout(Duration::from_secs(2), keep_task)
+            .await
+            .expect("keep settled")
+            .expect("no panic")
+            .expect("keep succeeded");
+        assert_eq!(kept["connected"], true);
     }
 }

@@ -242,6 +242,10 @@ fn spec(local: &LocalDispatcher, operation: &str) -> Option<&'static OperationSp
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const A2UI_MODULE: &str = "a2ui";
 
+/// The companion module, whose device switch lives in `wire/state.db`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const COMPANION_MODULE: &str = "companion";
+
 /// How long an `a2ui.*` operation waits for the store's opening to settle:
 /// past the sync target's link wait (ten seconds, `crate::a2ui_sync`) and
 /// the open itself, so only an opening that never comes runs into it.
@@ -257,17 +261,24 @@ pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// Whether `operation` answers the same before and after keeper binds to
 /// this device's domains: the A2UI store's operations (their own wait is
-/// the store's opening), the session state's (`wire.*`, story E02 S3) and
-/// the binary's own facts. Every other operation
-/// reads a binding — a domain's or a vault's (`Scope::Domain`,
-/// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
-/// `notes.vaults`), or the list itself (`app.modules`, `app.capabilities`,
-/// and an id the start's list lacks) — so it waits for the first one.
+/// the store's opening), the session state's (`wire.*`, story E02 S3),
+/// every `companion.*` operation other than `companion.keep` (which lists
+/// and validates bound drive readers, CO/AD-13; E02-REQ-03), and the
+/// binary's own facts. Every other operation reads a binding — a domain's
+/// or a vault's (`Scope::Domain`, `Scope::Vault`), the held domains
+/// (`app.domains`, `files.drives`, `notes.vaults`), `companion.keep`, or
+/// the list itself (`app.modules`, `app.capabilities`, and an id the
+/// start's list lacks) — so it waits for the first one.
 pub(crate) fn binding_free(operation: &str) -> bool {
     let module = operation
         .split_once('.')
         .map_or(operation, |(module, _)| module);
-    module == "a2ui" || module == "wire" || BINDING_FREE.contains(&operation)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let companion_free =
+        module == COMPANION_MODULE && keeper_daemon::headless::companion_binding_free(operation);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let companion_free = false;
+    module == "a2ui" || module == "wire" || companion_free || BINDING_FREE.contains(&operation)
 }
 
 /// The `app` operations no binding changes.
@@ -291,10 +302,12 @@ pub(crate) async fn wait_for_binding(
 /// window waits (bounded) for its attach to `keeperd` (story E02 S3); in
 /// process, an `a2ui.*` operation in a process that opens the A2UI store
 /// waits for the opening to settle first (the module answers for itself
-/// after it), and any operation that reads a binding waits for the first
-/// one ([`wait_for_binding`]): a present operation dispatched against the
-/// start's list, or a binding made before the agents server's start, would
-/// answer an empty domain list.
+/// after it), a `companion.*` operation waits for `wire/state.db` to settle
+/// (`wire::state_opened`, ~1–2 ms) so `StateSwitch` does not falsely read
+/// `off` before the store opens, and any operation that reads a binding waits
+/// for the first one ([`wait_for_binding`]): a present operation dispatched
+/// against the start's list, or a binding made before the agents server's
+/// start, would answer an empty domain list.
 pub(crate) async fn ready(operation: &str) -> Result<Transport, CoreError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::shell_mode::is_shell() {
@@ -312,6 +325,9 @@ pub(crate) async fn ready(operation: &str) -> Result<Transport, CoreError> {
             let _ = crate::a2ui_store::opened(OPEN_WAIT).await;
         }
         if let Ok(core) = crate::shell_registry::core() {
+            if module == COMPANION_MODULE && !core.state_ready() {
+                let _ = crate::wire::state_opened(BIND_WAIT).await;
+            }
             wait_for_binding(&core, operation, BIND_WAIT).await;
         }
     }

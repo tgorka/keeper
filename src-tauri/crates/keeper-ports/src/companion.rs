@@ -874,6 +874,21 @@ pub trait CompanionServer: Send + Sync {
     ) -> BoxFuture<'_, Result<WindowPlace, CompanionError>>;
     /// Whether the window was signed in, and whether its 30 days passed.
     fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>>;
+    /// The address of `target` on the server that runs now, together with
+    /// whether the window was signed in. Defaults to calling
+    /// [`Self::window_place`] and [`Self::window_session`]; providers that
+    /// discover the server on each call override this to resolve both from one
+    /// discovery.
+    fn window_open(
+        &self,
+        target: WindowTarget,
+    ) -> BoxFuture<'_, Result<(WindowPlace, WindowSession), CompanionError>> {
+        Box::pin(async move {
+            let place = self.window_place(target).await?;
+            let session = self.window_session().await?;
+            Ok((place, session))
+        })
+    }
     /// Issue a one-time code that signs the window in, and remember it as
     /// the window's session.
     fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>>;
