@@ -64,6 +64,7 @@ import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
+import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
@@ -458,7 +459,7 @@ function SummaryHighlight({
 
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
-export interface WaterInspectorProps {
+export interface WaterInspectorProps extends PressedRowProps {
   /** The inspected node, by its id in `drive`; `null` while there is none. */
   node: string | null;
   tick: RiverTick;
@@ -514,6 +515,7 @@ export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
   const inspector = useInspector(props.drive, props.node, props.tick);
+  usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
   const heading = useId();

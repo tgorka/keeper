@@ -49,6 +49,11 @@ together on the right bank.
   waits on this device moves none, and a file brought from elsewhere is as old as the day its drive took it in.
   `Not known here` means that this device does not have the file or folder itself; it is never a guess
   ([D-110](decisions/D-110-a-node-s-dates-come-from-the-events-on-this-device.md)). `Date` is another thing: what the page is about.
+- **A press on a file shows what it is.** It selects the file and opens the Inspector, folded, in the river, on a small stone
+  and in a search's answer; the row keeps the focus and stays in sight. A second quick press opens that file, wherever the
+  Inspector moved its row. Closed, the Inspector stays closed until you press a file again; the arrow keys and Enter open
+  none, and a folder is entered. While you have changes in the Inspector, a press on another file leaves them there and says
+  to save or cancel first. On a phone with no room for both it stays closed: the row's menu has `Inspect`.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
 - **The map says more as you come closer.** A stone says in a sentence what it is. An opened stone says what is in it, a

@@ -8,7 +8,7 @@
  *
  * The map has the whole view: no bar above or below it. The breadcrumb, the search bar and Options
  * float over its top edge, everything else is in Options or on the stones, and the Inspector rises
- * from the water only when asked for (`I`, Options, Inspect).
+ * from the water when a file is pressed (`file-press.ts`) or when asked for (`I`, Options, Inspect).
  *
  * The bar searches every drive on the map (epic-journey-search; `use-search.ts`). While an answer
  * stands, the search stone is in the river, the current stone waits on the left bank and nobody has
@@ -127,6 +127,7 @@ import {
 } from "./context-menu";
 import { useDriveIcons } from "./drive-icons";
 import { type DriveLook, DriveLookContext, DriveMark } from "./drive-marks";
+import { useFilePress } from "./file-press";
 import { LaterInboxDrop } from "./inbox-drop-later";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
 import {
@@ -3081,7 +3082,7 @@ export default function RiverView({
     else if (shell?.nodeOpen !== undefined) {
       const at = [{ server: drive.server, domain: drive.domain, node: id }];
       setOpened({ module: SOURCE, id: node.id, title: node.title, at });
-    } else {
+    } else if (!files.holds(node.id)) {
       selectFile(node.id, path?.[path.length - 1]?.id ?? frame?.focus ?? "", node, path);
       setInspector(true);
       setInspectorFull(true);
@@ -3169,7 +3170,7 @@ export default function RiverView({
     if (river.asked.selected !== null && river.asked.selected !== id) river.showIncoming(null);
   };
 
-  /** A click selects in place; only an explicit Inspect opens the inspector. */
+  /** Selects in place, and no more: a press on a file opens the inspector too (`files`). */
   const selectFile = (
     id: string,
     holder: string,
@@ -3226,6 +3227,24 @@ export default function RiverView({
     }
   };
 
+  // ── A press on a file (`file-press.ts`, D-111) ──
+
+  const files = useFilePress({
+    inspector,
+    inspecting: inspectorOpen,
+    picked: standing ? pickedId : selectedRow,
+    open: () => {
+      if (!inspectorOpen) setInspectorFull(false);
+      setInspector(true);
+    },
+    setRefusal,
+  });
+  const pressFile: typeof selectFile = (id, ...of) => files.press(id, () => selectFile(id, ...of));
+  /** An edit under way keeps the Inspector, and with it what is picked. */
+  const pickFound = (id: string) => {
+    if (!files.holds(id)) setPickedId(id);
+  };
+
   const openFound = (hit: SearchHit) => {
     if (frame === null) return;
     if (hit.placed?.node.kind === "Collection") {
@@ -3235,10 +3254,10 @@ export default function RiverView({
       if (hit.placed.node.id === frame.focus) offAnswer(hit.id);
       else pick(hit.placed);
     } else if (hit.placed !== null) {
-      setPickedId(hit.id);
+      pickFound(hit.id);
       openViewer(hit.placed.node, hit.placed.path);
     } else if (hit.file !== null) {
-      setPickedId(hit.id);
+      pickFound(hit.id);
       const title = hitTitle(hit);
       const refused = `keeper could not open ${title} here.`;
       void shell?.openLink?.(hit.file.link).then(
@@ -3267,6 +3286,7 @@ export default function RiverView({
   };
 
   const inspectFound = (hit: SearchHit) => {
+    if (files.holds(hit.id)) return;
     setPickedId(hit.id);
     setInspector(true);
   };
@@ -3313,11 +3333,11 @@ export default function RiverView({
                 insideIcon: <BookOpen className="size-3.5" />,
                 windowIcon: <AppWindow className="size-3.5" />,
                 onOpenInside: () => {
-                  setPickedId(hit.id);
+                  pickFound(hit.id);
                   openViewer(placed.node, placed.path, "inside");
                 },
                 onOpenWindow: () => {
-                  setPickedId(hit.id);
+                  pickFound(hit.id);
                   openViewer(placed.node, placed.path, "window");
                 },
               })
@@ -4532,7 +4552,7 @@ export default function RiverView({
           inert={modalOpen}
           aria-hidden={openLeaf !== null || undefined}
         >
-          <div className="journey-map-shell">
+          <div className="journey-map-shell" {...files.handlers}>
             <nav
               ref={mapRef}
               className="journey-map"
@@ -4663,7 +4683,7 @@ export default function RiverView({
                   canOpenFound={canOpenFound}
                   onPickFound={(hit) => {
                     if (hit.placed?.node.kind === "Collection") openFound(hit);
-                    else setPickedId(hit.id);
+                    else files.press(hit.id, () => setPickedId(hit.id));
                   }}
                   onOpenFound={openFound}
                   onFoundMenu={openFoundMenu}
@@ -4768,7 +4788,10 @@ export default function RiverView({
                   talkOpen={talk?.open === true}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
-                  onSelectRow={selectFile}
+                  onSelectRow={(id, stone) =>
+                    // A link to this place may come from a folder: that row is no file.
+                    (rowOf(frame, id)?.kind === "Collection" ? selectFile : pressFile)(id, stone)
+                  }
                   onOpenRow={openViewer}
                   onStoneContextMenu={openStoneContextMenu}
                   onRowContextMenu={openRowContextMenu}
@@ -4801,7 +4824,7 @@ export default function RiverView({
                   onPickHit={(hit) =>
                     hit.node.kind === "Collection"
                       ? pick(hit)
-                      : selectFile(
+                      : pressFile(
                           hit.node.id,
                           hit.collection?.id ?? frame.focus,
                           hit.node,
@@ -4822,6 +4845,8 @@ export default function RiverView({
             </nav>
             {answerStone !== null && inspectorOpen && picked !== null && picked.placed === null && (
               <answerStone.FileInspector
+                pressed={files.pressed}
+                bank={river}
                 hit={picked}
                 canOpen={canOpenFound(picked)}
                 onOpen={() => openFound(picked)}
@@ -4834,6 +4859,8 @@ export default function RiverView({
               placeHere === null &&
               (picked === null || picked.placed !== null) && (
                 <WaterInspector
+                  pressed={files.pressed}
+                  bank={river}
                   node={inspectedAt?.id ?? null}
                   tick={river.tick}
                   held={inspector}

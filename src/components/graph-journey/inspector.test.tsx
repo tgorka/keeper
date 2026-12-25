@@ -80,7 +80,6 @@ async function allProperties() {
 async function inspectHarborWalk() {
   await at2026();
   fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-  fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
   await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
   await allProperties();
 }
@@ -161,7 +160,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
       growRiver.say(RIVER_IDS.harborWalk, { model });
       await at2026();
       fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-      fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
       await waitFor(() => expect(panel()).toHaveTextContent("Fog over the pier"));
       expect(panel().dataset.expanded).not.toBe("true");
       expect(marks()).toBe(count);
@@ -298,7 +296,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("The drive's replica could not be read.");
     expect(crumbs()).toEqual(["tgdrive", "Notes", "Journal", "2026", "Harbor walk"]);
@@ -339,7 +336,6 @@ describe("inspect (E02-REQ-23, E02-REQ-24)", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     await waitFor(() => expect(within(panel()).getByText(markup)).toBeInTheDocument());
     await allProperties();
     expect(within(panel()).getAllByText(link).length).toBeGreaterThanOrEqual(2);
@@ -798,7 +794,6 @@ describe("review fixes", () => {
     });
     await at2026();
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
-    fireEvent.keyDown(rowOf(RIVER_IDS.harborWalk), { key: "i" });
     const alert = await within(panel()).findByRole("alert");
     expect(alert).toHaveTextContent("no such operation, domain or entity");
     expect(within(alert).getByRole("button", { name: "Retry" })).toBeInTheDocument();

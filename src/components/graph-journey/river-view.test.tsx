@@ -498,7 +498,7 @@ describe("the keyboard (E02-REQ-20)", () => {
     expect(document.activeElement).toBe(rows[1]);
     fireEvent.keyDown(document.activeElement as Element, { key: "Enter" });
     expect(rows[1]).toHaveAttribute("aria-current", "true");
-    // The inspector is there only when asked for: I opens it, the first Escape closes it and keeps
+    // Enter opens no inspector, a press does: I opens it, the first Escape closes it and keeps
     // the row selected, the second deselects the row.
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
     fireEvent.keyDown(rows[1], { key: "i" });

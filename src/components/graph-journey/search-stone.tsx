@@ -27,6 +27,7 @@ import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
 import type { Rect } from "./layout";
+import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
 import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
 import { answerTitle, hitTitle, SEARCH_STONE } from "./search-found";
@@ -637,13 +638,15 @@ export function FileInspector({
   canOpen,
   onOpen,
   onClose,
-}: {
+  ...row
+}: PressedRowProps & {
   hit: SearchHit;
   canOpen: boolean;
   onOpen(): void;
   onClose(): void;
 }) {
   const heading = useId();
+  usePressedRow(row, onClose);
   return (
     <aside
       className="journey-water-inspector"

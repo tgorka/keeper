@@ -270,6 +270,34 @@ describe("a query's answer as a table (E05-REQ-16)", () => {
     expect(link("Boat")).not.toHaveAttribute("aria-describedby");
   });
 
+  it("opens the Inspector of a file that is pressed, and the file by a second press (D-111)", async () => {
+    await opened(() => ({
+      [TG]: {
+        columns: ["file", "n"],
+        rows: [
+          [node("Harbor review"), number(1)],
+          [node("Winter costs"), number(2)],
+          [node("Boat"), number(3)],
+        ],
+      },
+    }));
+    await asked();
+    await table();
+    const at = { clientX: 300, clientY: 400 };
+    fireEvent.click(link("Harbor review"), { ...at, detail: 1 });
+    expect(link("Harbor review")).toHaveAttribute("aria-current", "true");
+    expect(link("Harbor review")).toHaveFocus();
+    const panel = await screen.findByRole("complementary", { name: "Inspector" });
+    expect(panel).toHaveAttribute("data-expanded", "false");
+    expect(await within(panel).findByText("Harbor review")).toBeInTheDocument();
+    const [review, costs] = [link("Harbor review"), link("Winter costs")];
+    fireEvent.click(costs, { ...at, detail: 2 });
+    fireEvent.doubleClick(costs, { ...at, detail: 2 });
+    expect(await screen.findByTestId("file-workspace")).toHaveAccessibleName(/Harbor review/);
+    expect(review).toHaveAttribute("aria-current", "true");
+    expect(costs).not.toHaveAttribute("aria-current");
+  });
+
   it("shows three things of a list and how many more, counted from its value", async () => {
     const seven = [
       "Harbor review",
