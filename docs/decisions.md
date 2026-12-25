@@ -1,5 +1,10 @@
 # Project decisions
 
+> **Frozen at D-103 (2026-12-25).** Decisions from `D-104` onward live as one file each under
+> [`docs/decisions/`](decisions/README.md) (`docs/decisions/D-NNN-<slug>.md`, enforced by
+> `bun run check:decisions`). Never append new `## D-` sections to this file; amend an archived
+> decision by adding `amends: ["D-42"]` in the new decision file's frontmatter.
+
 Durable, project-level decisions — the ones that shape what keeper will and won't build,
 recorded so they stay discoverable instead of living only in planning artifacts. Each entry
 cross-references its source (PRD / architecture spine) so a reader can always trace a decision

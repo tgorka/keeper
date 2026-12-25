@@ -30,6 +30,8 @@ jobs:
         run: |
           bash scripts/check-crate-graph.sh
           python3 scripts/check-module-guards-test.py
+      - name: Decision archive and per-decision files
+        run: bun run check:decisions
 
   frontend:
     name: Frontend (lint, typecheck, test)
