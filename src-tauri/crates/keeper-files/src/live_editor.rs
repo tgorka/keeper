@@ -2654,7 +2654,7 @@ impl LiveSession {
             })
             .count();
         let texts = || sent[..known].iter().map(|sent| &sent.text);
-        let arrived = texts().last().map_or(synced, String::as_str);
+        let arrived = texts().next_back().map_or(synced, String::as_str);
         let mut splices = merge_arrived(self.page, synced, texts(), arrived, &current);
         if let Ok(ground) = apply_splices_to_str(&current, &splices) {
             splices.extend(merge_as(Same::Both, self.page, arrived, local, &ground));
