@@ -2,6 +2,7 @@ package dev.tgorka.keeper
 
 import android.app.Activity
 import android.app.Application
+import android.app.UiAutomation
 import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
@@ -96,6 +97,8 @@ class KeeperbookDeviceTest {
     tap(KEEPERBOOK)
     page()
     until("the shelf's link") { launchLink() == "\"$SHELF\"" }
+    SystemClock.sleep(1_500)
+    picture("keeperbook")
   }
 
   @Test
@@ -224,6 +227,69 @@ class KeeperbookDeviceTest {
   }
 
   @Test
+  fun theLayerSaysWhenItGoesAndWhenItIsBack() {
+    tap(KEEPER)
+    page()
+    // A look alone puts nothing up, and does not say it did.
+    assertTrue(ask("wet_ink", "{step:{kind:'look',look:$EMPTY_LOOK}}").contains("\"on\":false"))
+    wetPage()
+    js("window.states = []")
+    ask(
+      "plugin:event|listen",
+      "{event:'wet-ink://state',target:{kind:'Any'}," +
+        "handler:window.__TAURI_INTERNALS__.transformCallback((e) => states.push(e.payload))}",
+    )
+    app.startActivity(
+      Intent(Intent.ACTION_MAIN)
+        .addCategory(Intent.CATEGORY_HOME)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+    until("keeper is behind") { front == null }
+    SystemClock.sleep(1_000)
+    tap(KEEPER)
+    until("the layer went and is back") {
+      js("states.map((s) => s.on).join()") == "\"false,true\""
+    }
+    assertEquals("true", js("states[0].seq < states[1].seq"))
+    // With the look it had, before the page says anything.
+    SystemClock.sleep(500)
+    stroke(PEN, 0, 400f to 800f, 1_200f to 800f)
+    assertTrue("ink after coming back", isInk(800, 800))
+
+    ask("wet_ink", "{step:{kind:'release'}}")
+    until("the last word is that it is gone") { js("states.at(-1).on") == "false" }
+  }
+
+  @Test
+  fun aTurnedTabletHasInkWhereThePenIs() {
+    wetPage()
+    val pen = Pen(PEN)
+    pen.down(400f, 800f)
+    pen.to(1_200f, 800f)
+    until("wet ink") { isInk(800, 800) }
+    try {
+      instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_FREEZE_90)
+      until("an upright screen") { screen().let { it.height > it.width } }
+      SystemClock.sleep(1_000)
+      pen.cancel()
+      val shot = screen()
+      val left =
+        (0 until shot.height step 4).any { y ->
+          (0 until shot.width step 4).any { x -> red(shot.getPixel(x, y)) }
+        }
+      assertTrue("nothing of the old stroke is left", !left)
+      until("the layer can draw") {
+        ask("wet_ink", "{step:{kind:'look',look:$FULL_LOOK}}").contains("\"on\":true")
+      }
+      stroke(PEN, 0, 300f to 2_000f, 1_300f to 2_000f)
+      picture("upright")
+      assertTrue("ink under the pen", isInk(800, 2_000))
+    } finally {
+      instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_UNFREEZE)
+    }
+  }
+
+  @Test
   fun aHighlighterIsOneFlatColour() {
     wetPage(width = 30, opacity = 0.65)
     stroke(PEN, 0, 400f to 800f, 1_200f to 800f)
@@ -251,7 +317,8 @@ class KeeperbookDeviceTest {
       document.body.append(paper);
       """
     )
-    assertEquals("true", ask("wet_ink", "{step:{kind:'start'}}"))
+    val up = ask("wet_ink", "{step:{kind:'start'}}")
+    assertTrue("the layer is up: $up", up.contains("\"on\":true"))
     ask(
       "wet_ink",
       """{step:{kind:'look',look:{pen:{color:'#d00000',width:$width,opacity:$opacity,pressed:${opacity == 1.0}},
@@ -430,10 +497,10 @@ class KeeperbookDeviceTest {
   private fun pixel(x: Int, y: Int): Int = screen().getPixel(x, y)
 
   /** The test's red, which nothing of keeper's or the launcher's is. */
-  private fun isInk(x: Int, y: Int): Boolean {
-    val at = pixel(x, y)
-    return Color.red(at) > 180 && Color.green(at) < 60 && Color.blue(at) < 60
-  }
+  private fun isInk(x: Int, y: Int): Boolean = red(pixel(x, y))
+
+  private fun red(at: Int): Boolean =
+    Color.red(at) > 180 && Color.green(at) < 60 && Color.blue(at) < 60
 
   private fun hex(color: Int) = "#%06x".format(color and 0xffffff)
 
@@ -450,6 +517,10 @@ class KeeperbookDeviceTest {
     const val KEEPER = "dev.tgorka.keeper.MainActivity"
     const val KEEPERBOOK = "dev.tgorka.keeper.KeeperbookLauncher"
     const val SHELF = "keeper://view/keeperbook"
+    const val EMPTY_LOOK = "{pen:null,area:{x:0,y:0,width:0,height:0},holes:[],ratio:1}"
+    const val FULL_LOOK =
+      "{pen:{color:'#d00000',width:6,opacity:1,pressed:true}," +
+        "area:{x:0,y:0,width:innerWidth,height:innerHeight},holes:[],ratio:devicePixelRatio}"
     const val HEARD =
       "window.__TAURI_INTERNALS__.transformCallback((e) => " +
         "(window.heard ??= []).push(...[e.payload].flat()))"

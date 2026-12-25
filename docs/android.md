@@ -178,7 +178,11 @@ Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.
   WebView has shown that frame, or after two seconds without a word. A cancelled gesture,
   leaving the app, a resize, a rotation and closing the page clear it at once.
 - **Where there is none.** Below Android 10, or where the surface or its renderer cannot be
-  made within 1.5 s, the command answers `false` and the page draws the wet stroke itself.
+  made within 1.5 s, the layer stays off and the page draws the wet stroke itself.
+- **When it goes by itself.** Behind another app Android takes the surface away, and a front
+  buffer can fail. Each answer of `wet_ink` and the event `wet-ink://state` say whether a stroke
+  that begins now would show, with a number that rises: the page believes the higher one,
+  and draws the wet stroke itself while the layer is off.
 
 ## Sign and sideload
 

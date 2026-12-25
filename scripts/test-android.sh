@@ -36,8 +36,12 @@ FAILED=0
 for name in "${CASES[@]}"; do
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
   started=$SECONDS
-  answer="$("$ADB" shell timeout 90 am instrument -w -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
-  if grep -q '^OK (1 test)' <<<"$answer"; then
+  answer="$("$ADB" shell timeout 90 am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  # The case's own verdict: 1 when it began, 0 when it passed. The runner then
+  # closes keeper's window, and keeper's process ends with its last window, often
+  # before the runner's closing words. A case that dies has no verdict, and fails.
+  codes="$(sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' <<<"$answer" | tr '\n' ' ')"
+  if [ "$codes" = "1 0 " ]; then
     echo "ok    $name ($((SECONDS - started)) s)"
   else
     FAILED=$((FAILED + 1))

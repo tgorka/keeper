@@ -4,7 +4,8 @@
  * front buffer fails, {@link nativeWetInk} answers `null` and the page draws the wet stroke.
  */
 import { logFailure } from "@/lib/failure";
-import { wetInk } from "@/lib/ipc/client";
+import { listenWetInk, wetInk } from "@/lib/ipc/client";
+import type { WetInkStateVm } from "@/lib/ipc/gen/WetInkStateVm";
 import type { WetInkStepVm } from "@/lib/ipc/gen/WetInkStepVm";
 import type { NativeWetInk, WetInkStyle } from "./wet-ink";
 
@@ -12,10 +13,42 @@ import type { NativeWetInk, WetInkStyle } from "./wet-ink";
 let line: Promise<unknown> = Promise.resolve();
 
 /** The page the one layer belongs to. A page that opened later has taken it from the one before. */
-let holder: object | null = null;
+let holder: { heard(): void } | null = null;
 
+/** How the layer stands, as far as its newest word says. */
+let layer: WetInkStateVm = { on: false, seq: 0 };
+
+/** The one subscription to what the layer says of itself, for as long as the window lives. */
+let hearing: Promise<boolean> | null = null;
+
+/** Answers and events travel different ways: an older word never undoes a newer one. */
+function hear(state: WetInkStateVm): void {
+  if (state.seq >= layer.seq) {
+    layer = state;
+    holder?.heard();
+  }
+}
+
+function listening(): Promise<boolean> {
+  hearing ??= listenWetInk(hear).then(
+    () => true,
+    (raw: unknown) => {
+      logFailure("keeperbook.wetInkState")(raw);
+      hearing = null;
+      return false;
+    },
+  );
+  return hearing;
+}
+
+/** Whether the layer could draw when it had heard `step`. */
 function say(step: WetInkStepVm): Promise<boolean> {
-  const answer = line.then(() => wetInk(step));
+  const answer = line
+    .then(() => wetInk(step))
+    .then((state) => {
+      hear(state);
+      return state.on;
+    });
   line = answer.catch(logFailure("keeperbook.wetInk"));
   return answer.catch(() => false);
 }
@@ -37,58 +70,69 @@ function lookOf(style: WetInkStyle): WetInkStepVm {
  * stroke itself. The layer draws nothing before the first `setStyle`. Never rejects.
  */
 export async function nativeWetInk(): Promise<NativeWetInk | null> {
-  const self = {};
-  holder = self;
-  const on = await say({ kind: "start" });
-  if (!on || holder !== self) {
-    return null;
-  }
   /** Asked for: words go to the layer. */
   let up = true;
-  /** The layer itself said that it is up. Only `start` tells: the layer takes a look also while it is down. */
-  let confirmed = true;
-  /** The last look sent, and whether the layer has it. */
-  let look = 0;
-  let lookTaken = false;
+  /** The last style, how many were sent, and whether the layer has the last one. */
+  let style: WetInkStyle | null = null;
+  let sent = 0;
+  let taken = false;
+  let sending = false;
+  /** The layer's state when the last style went out: it is sent again once for each newer one, never in a circle. */
+  let askedAt = -1;
+
+  const self = {
+    /** The layer came back by itself, from behind another app: it is given the style it may have missed. */
+    heard: () => {
+      if (up && layer.on && !taken && !sending && style && layer.seq !== askedAt) {
+        send(style);
+      }
+    },
+  };
   const mine = () => up && holder === self;
 
-  const start = (): void => {
-    up = true;
-    holder = self;
-    confirmed = false;
-    void say({ kind: "start" }).then((answer) => {
-      if (!mine()) {
-        return;
-      }
-      confirmed = answer;
-      if (!answer) {
-        // Down: the next style asks again.
-        up = false;
-        holder = null;
+  const send = (next: WetInkStyle): void => {
+    style = next;
+    sent += 1;
+    const own = sent;
+    taken = false;
+    sending = true;
+    askedAt = layer.seq;
+    void say(lookOf(next)).then((on) => {
+      if (own === sent) {
+        sending = false;
+        taken = on;
+        self.heard();
       }
     });
   };
 
+  holder = self;
+  // Without its later words nobody would know when the layer goes: then it is not used at all.
+  const heard = await listening();
+  if (!heard || holder !== self || !(await say({ kind: "start" })) || holder !== self) {
+    return null;
+  }
+
   return {
     get drawing() {
-      return mine() && confirmed && lookTaken;
+      return mine() && layer.on && taken;
     },
-    setStyle: (style) => {
+    setStyle: (next) => {
       // A page that was hidden let the layer go and takes it again, unless another page has it.
       if (!up && holder === null) {
-        start();
+        up = true;
+        holder = self;
+        void say({ kind: "start" }).then((on) => {
+          if (!on && holder === self) {
+            // Down: the next style asks again.
+            up = false;
+            holder = null;
+          }
+        });
       }
-      if (!mine()) {
-        return;
+      if (mine()) {
+        send(next);
       }
-      look += 1;
-      const sent = look;
-      lookTaken = false;
-      void say(lookOf(style)).then((answer) => {
-        if (sent === look) {
-          lookTaken = answer;
-        }
-      });
     },
     dried: () => {
       if (mine()) {
@@ -100,8 +144,10 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
         void say({ kind: "release" });
       }
       up = false;
-      confirmed = false;
-      lookTaken = false;
+      style = null;
+      taken = false;
+      sent += 1;
+      sending = false;
       if (holder === self) {
         holder = null;
       }

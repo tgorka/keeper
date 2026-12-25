@@ -51,7 +51,7 @@ class WetInkListenArgs {
  * `MainActivity` passes it the pen's events; the page says how the ink looks and
  * when it is dry.
  *
- * Every command answers the layer's state, `{ on, seq }`: whether a stroke that
+ * Every command that is not refused answers the layer's state, `{ on, seq }`: whether a stroke that
  * begins now would show, and how often that has changed. The same goes out on the
  * channel at each change. The two travel different ways, so whoever reads them
  * keeps the one with the higher `seq`.
@@ -114,7 +114,10 @@ class WetInkPlugin(private val activity: Activity) : Plugin(activity) {
         read(invoke.parseArgs(WetInkLookArgs::class.java))
       } catch (error: IllegalArgumentException) {
         // A look keeper cannot read draws nothing rather than the last one.
-        step(invoke) { it.setLook(null) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          layer?.setLook(null)
+        }
+        invoke.reject("the ink's look is not readable: ${error.message}")
         return
       }
     step(invoke) { it.setLook(look) }
