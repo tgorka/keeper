@@ -148,14 +148,16 @@ pub struct CoreOperationVm {
     pub output_schema: Value,
 }
 
-/// What `core_describe` answers: the live runtime's version, the SHA-256 of
-/// the catalogue snapshot it was built with, and its operations by id.
+/// What `core_describe` answers: the live runtime's version, the folded
+/// SHA-256 of its per-module catalogue snapshots, the per-module digests, and
+/// its operations by id.
 #[derive(Clone, Debug, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct CoreDescriptionVm {
     pub app_version: String,
     pub catalogue_digest: String,
+    pub module_digests: BTreeMap<String, String>,
     pub operations: Vec<CoreOperationVm>,
 }
 
@@ -778,9 +780,23 @@ pub(crate) async fn describe(local: &LocalDispatcher) -> Result<CoreDescriptionV
             ))
         })
     };
+    let module_digests: BTreeMap<String, String> = version
+        .get("module_digests")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| {
+            CoreError::from(&OpError::new(
+                ErrorCode::Internal,
+                "core_describe",
+                "invalid module_digests",
+            ))
+        })?
+        .unwrap_or_default();
     Ok(CoreDescriptionVm {
         app_version: text("version")?,
         catalogue_digest: text("snapshot_digest")?,
+        module_digests,
         operations: local
             .runtime()
             .catalogue()
@@ -909,9 +925,19 @@ mod pair {
 
     pub(super) async fn describe(channel: &ShellChannel) -> Result<CoreDescriptionVm, CoreError> {
         let hello = channel.server_hello();
+        // `keeper_daemon::attach` (E02-REQ-18, `attach.rs`) refuses to attach unless
+        // `hello.catalogue_digest` equals this binary's folded digest, so the local
+        // `module_digests()` table matches `keeperd`'s exactly.
+        let module_digests = keeper_daemon::module_digests();
+        debug_assert_eq!(
+            hello.catalogue_digest,
+            keeper_daemon::fold_module_digests(&module_digests),
+            "attached ShellChannel catalogue_digest diverged from embedded module_digests"
+        );
         Ok(CoreDescriptionVm {
             app_version: hello.app_version.clone(),
             catalogue_digest: hello.catalogue_digest.clone(),
+            module_digests,
             operations: catalogue(channel)
                 .await?
                 .iter()

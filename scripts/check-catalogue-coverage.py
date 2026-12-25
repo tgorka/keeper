@@ -17,8 +17,8 @@ no contract crate of the workspace.
 A member of any other role whose source exposes operations (a `pub static` or `pub const` slice
 of `OperationSpec`) fails: a module's catalogue is a contract crate's, whatever role its crate
 is given. A crate with a catalogue names its module (`pub const MODULE: &str`), and that
-module's operations are on keeper-cli's list: catalogue/snapshot.json, which keeper-cli's test
-`the_snapshot_is_the_catalogue` holds equal to the list `compose::modules` builds.
+module's operations are on keeper-cli's list: catalogue/modules/*.json, which keeper-cli's test
+`the_module_snapshots_are_the_catalogue` holds equal to the list `compose::modules` builds.
 
 DR-14: a contract crate whose catalogue is optional resolves, with its default features, no
 keeper-runtime-api and no schemars (`cargo tree -p <crate> -e normal,build`), so keeper-hq,
@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = Path(os.environ.get("KEEPER_CATALOGUE_MANIFEST", ROOT / "src-tauri/Cargo.toml"))
 ROLES = Path(os.environ.get("KEEPER_CATALOGUE_ROLES", ROOT / "scripts/module-roles.json"))
 PENDING = Path(os.environ.get("KEEPER_CATALOGUE_PENDING", ROOT / "catalogue/pending.toml"))
-SNAPSHOT = Path(os.environ.get("KEEPER_CATALOGUE_SNAPSHOT", ROOT / "catalogue/snapshot.json"))
+SNAPSHOT = Path(os.environ.get("KEEPER_CATALOGUE_SNAPSHOT", ROOT / "catalogue/modules"))
 RUNTIME_API = "keeper-runtime-api"
 LEAN_FORBIDDEN = (RUNTIME_API, "schemars")
 SPEC_SLICE = r"&\s*(?:'static\s+)?\[\s*(?:keeper_runtime_api::)?OperationSpec\s*\]"
@@ -225,8 +225,20 @@ for name in sorted(packages):
         errors.append(f"{name}: exposes operations, but is a {roles.get(name)!r} crate; a module's "
                       "catalogue is its contract crate's (MA-G11)")
 
-on_list = {op["id"].split(".", 1)[0]
-           for op in json.loads(SNAPSHOT.read_text()).get("operations", [])}
+def listed_modules(path: Path):
+    if path.is_dir():
+        modules = set()
+        for entry in sorted(path.glob("*.json")):
+            for op in json.loads(entry.read_text(encoding="utf-8")).get("operations", []):
+                modules.add(op["id"].split(".", 1)[0])
+        return modules
+    return {
+        op["id"].split(".", 1)[0]
+        for op in json.loads(path.read_text(encoding="utf-8")).get("operations", [])
+    }
+
+
+on_list = listed_modules(SNAPSHOT)
 for name in contracts:
     if not has_catalogue[name]:
         continue

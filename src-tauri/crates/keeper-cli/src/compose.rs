@@ -4,7 +4,7 @@
 //! every time the binary starts. Every generated verb is reached through the
 //! local dispatcher this hands out, by operation id.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use keeper_accounts::module::{AccountsConfig, AccountsModule};
@@ -22,12 +22,39 @@ use keeper_runtime_api::{Module, WireHost};
 use keeper_settings::live::parts;
 use sha2::{Digest as _, Sha256};
 
-/// The one committed catalogue snapshot, embedded at build (SR-20).
-const SNAPSHOT: &[u8] = include_bytes!("../../../../catalogue/snapshot.json");
+mod catalogue_digests {
+    include!(concat!(env!("OUT_DIR"), "/catalogue_digests.rs"));
+}
 
 /// SHA-256 (hex) of `bytes`.
+#[cfg(test)]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Per-module SHA-256 (hex) digests of `catalogue/modules/<module>.json`,
+/// embedded at build time (SR-20).
+#[must_use]
+pub fn module_digests() -> BTreeMap<String, String> {
+    catalogue_digests::MODULE_DIGESTS
+        .iter()
+        .map(|&(module, hex)| (module.to_owned(), hex.to_owned()))
+        .collect()
+}
+
+/// Deterministic structural fold of per-module digests into one SHA-256 hex
+/// digest (`"<module>:<hex>\n"` lines in sorted module order), used for
+/// wire-level `catalogue_digest` / `snapshot_digest` compatibility (XR-6).
+#[must_use]
+pub fn fold_module_digests(digests: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (module, hex) in digests {
+        hasher.update(module.as_bytes());
+        hasher.update(b":");
+        hasher.update(hex.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// What the listener follows beside its modules, for what is so now; a verb that
@@ -175,10 +202,12 @@ fn files_module_for_serve(
 /// What `app.version` and `app.domains` answer for this binary: `domains`
 /// are the replicas the command line opened, one per `--database`.
 fn info(domains: &[DomainBinding]) -> AppInfo {
+    let digests = module_digests();
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         build: option_env!("KEEPER_BUILD_SHA").unwrap_or("dev").to_owned(),
-        snapshot_digest: sha256_hex(SNAPSHOT),
+        snapshot_digest: fold_module_digests(&digests),
+        module_digests: digests,
         domains: domains
             .iter()
             .map(|d| DomainVm {
@@ -289,10 +318,10 @@ pub fn serve(
     })
 }
 
-/// The digest of the snapshot this binary embeds: what a listener of the
-/// same release says in its `hello` (SR-20).
+/// The folded digest of the per-module snapshots this binary embeds: what a
+/// listener of the same release says in its `hello` (SR-20, XR-6).
 pub fn snapshot_digest() -> String {
-    sha256_hex(SNAPSHOT)
+    fold_module_digests(&module_digests())
 }
 
 /// Every operation this binary links, in module order: the in-process
@@ -377,15 +406,16 @@ mod tests {
             .block_on(future)
     }
 
-    /// The snapshot, as the catalogue of this build writes it (CR-5, CR-6),
-    /// with the app's adapter modules keeper-cli does not link (SR-3; story
-    /// 123.8): their contract crates' catalogues, read as dev-dependencies.
-    /// The a2ui module's too (A2UI/AD-1): no composition lists it before E02.
-    /// And the `wire` module's (KD/AD-18) and the `window` module's (story
-    /// E05 S2): only `keeperd` composes them. And the `companion` module's
-    /// (CO/AD-3), the `messages` module's (D-53) and the `calendar` module's
-    /// (D-62): only `keeperd` and the desktop app compose them.
-    fn snapshot(runtime: &Runtime) -> String {
+    /// The per-module snapshots, as the catalogue of this build writes them
+    /// (CR-5, CR-6), with the app's adapter modules keeper-cli does not link
+    /// (SR-3; story 123.8): their contract crates' catalogues, read as
+    /// dev-dependencies. The a2ui module's too (A2UI/AD-1): no composition
+    /// lists it before E02. And the `wire` module's (KD/AD-18) and the `window`
+    /// module's (story E05 S2): only `keeperd` composes them. And the
+    /// `companion` module's (CO/AD-3), the `messages` module's (D-53) and the
+    /// `calendar` module's (D-62): only `keeperd` and the desktop app compose
+    /// them.
+    fn module_snapshots(runtime: &Runtime) -> BTreeMap<String, String> {
         let root = repo_root();
         let digest = |path: &str| {
             let bytes = std::fs::read(root.join(path))
@@ -407,18 +437,33 @@ mod tests {
         specs.extend(keeper_calendar_api::OPERATIONS);
         specs.extend(keeper_rooms_api::OPERATIONS);
         specs.sort_by_key(|spec| spec.id);
-        let operations: Vec<Value> = specs
+
+        let mut by_module: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for spec in specs {
+            let (module, _) = spec
+                .id
+                .split_once('.')
+                .unwrap_or_else(|| panic!("operation id without module prefix: {}", spec.id));
+            by_module
+                .entry(module.to_owned())
+                .or_default()
+                .push(keeper_runtime_api::snapshot_entry(spec, &digest));
+        }
+
+        by_module
             .into_iter()
-            .map(|spec| keeper_runtime_api::snapshot_entry(spec, &digest))
-            .collect();
-        let document = json!({
-            "about": "Generated by keeper-cli's test `the_snapshot_is_the_catalogue` (story 123.2). \
-                      Regenerate with KEEPER_WRITE_CATALOGUE=1; checked by scripts/check-catalogue.py.",
-            "operations": operations,
-        });
-        let mut text = serde_json::to_string_pretty(&document).expect("json");
-        text.push('\n');
-        text
+            .map(|(module, operations)| {
+                let document = json!({
+                    "about": "Generated by keeper-cli's `the_module_snapshots_are_the_catalogue`. \
+                              Regenerate with KEEPER_WRITE_CATALOGUE=1.",
+                    "module": module,
+                    "operations": operations,
+                });
+                let mut text = serde_json::to_string_pretty(&document).expect("json");
+                text.push('\n');
+                (module, text)
+            })
+            .collect()
     }
 
     /// D-87, D-94, INV-1: of tokens and logs this binary knows nothing, and it
@@ -497,8 +542,25 @@ mod tests {
             ]})
         );
         let version = block_on(dispatcher.call("app.version", json!({}))).expect("app.version");
-        let on_disk = std::fs::read(repo_root().join("catalogue/snapshot.json")).expect("snapshot");
-        assert_eq!(version["snapshot_digest"], json!(sha256_hex(&on_disk)));
+        let mut disk_digests = BTreeMap::new();
+        for entry in std::fs::read_dir(repo_root().join("catalogue/modules")).expect("modules dir")
+        {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let module = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .expect("utf8 module name")
+                    .to_owned();
+                let bytes = std::fs::read(&path).expect("module snapshot");
+                disk_digests.insert(module, sha256_hex(&bytes));
+            }
+        }
+        assert_eq!(version["module_digests"], json!(disk_digests));
+        assert_eq!(
+            version["snapshot_digest"],
+            json!(fold_module_digests(&disk_digests))
+        );
         let domains = block_on(dispatcher.call("app.domains", json!({}))).expect("app.domains");
         assert_eq!(
             domains,
@@ -788,11 +850,21 @@ mod tests {
             ]
         );
 
-        let snapshot: Value = serde_json::from_str(&snapshot(&runtime)).expect("snapshot json");
+        let snapshots = module_snapshots(&runtime);
+        let all_ops: Vec<Value> = snapshots
+            .values()
+            .flat_map(|text| {
+                let doc: Value = serde_json::from_str(text).expect("module snapshot json");
+                doc["operations"]
+                    .as_array()
+                    .expect("operations array")
+                    .clone()
+            })
+            .collect();
         let entry = |id: &str| {
-            snapshot["operations"]
-                .as_array()
-                .and_then(|ops| ops.iter().find(|op| op["id"] == id))
+            all_ops
+                .iter()
+                .find(|op| op["id"] == id)
                 .cloned()
                 .unwrap_or_else(|| panic!("{id} in the snapshot"))
         };
@@ -855,22 +927,66 @@ mod tests {
         );
     }
 
-    /// `catalogue/snapshot.json` is this build's catalogue, byte for byte
-    /// (pinned like `docs/settings-keys.md`). `KEEPER_WRITE_CATALOGUE=1`
-    /// rewrites it.
+    /// `catalogue/modules/<module>.json` are this build's catalogue, byte for
+    /// byte (pinned like `docs/settings-keys.md`). `KEEPER_WRITE_CATALOGUE=1`
+    /// rewrites them and removes any stale module file.
     #[test]
-    fn the_snapshot_is_the_catalogue() {
+    fn the_module_snapshots_are_the_catalogue() {
         let (runtime, _) = composed();
-        let generated = snapshot(&runtime);
-        let path = repo_root().join("catalogue/snapshot.json");
-        if std::env::var_os("KEEPER_WRITE_CATALOGUE").is_some() {
-            std::fs::write(&path, &generated).expect("write the snapshot");
-        }
-        let committed = std::fs::read_to_string(&path).expect("catalogue/snapshot.json");
+        let generated = module_snapshots(&runtime);
+        let dir = repo_root().join("catalogue/modules");
         assert!(
-            committed == generated,
-            "catalogue/snapshot.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
+            !repo_root().join("catalogue/snapshot.json").exists(),
+            "legacy catalogue/snapshot.json must stay retired"
         );
+        if std::env::var_os("KEEPER_WRITE_CATALOGUE").is_some() {
+            std::fs::create_dir_all(&dir).expect("create catalogue/modules");
+            for (module, text) in &generated {
+                std::fs::write(dir.join(format!("{module}.json")), text)
+                    .expect("write module snapshot");
+            }
+            for entry in std::fs::read_dir(&dir).expect("read catalogue/modules") {
+                let path = entry.expect("dir entry").path();
+                let keep = path.extension().and_then(|e| e.to_str()) == Some("json")
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| generated.contains_key(stem));
+                if !keep {
+                    std::fs::remove_file(&path).expect("remove stale module snapshot");
+                }
+            }
+        }
+        let mut on_disk = BTreeSet::new();
+        for entry in std::fs::read_dir(&dir).expect("catalogue/modules") {
+            let path = entry.expect("dir entry").path();
+            assert_eq!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("json"),
+                "unexpected non-json file in catalogue/modules: {}",
+                path.display()
+            );
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf8 module filename")
+                .to_owned();
+            on_disk.insert(stem);
+        }
+        let expected_modules: BTreeSet<String> = generated.keys().cloned().collect();
+        assert_eq!(
+            on_disk, expected_modules,
+            "catalogue/modules/ files differ from composed modules: rerun this test with KEEPER_WRITE_CATALOGUE=1"
+        );
+        for (module, expected) in &generated {
+            let path = dir.join(format!("{module}.json"));
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(
+                committed == *expected,
+                "catalogue/modules/{module}.json is stale: rerun this test with KEEPER_WRITE_CATALOGUE=1"
+            );
+        }
     }
 
     /// The registry snapshot, as this composition builds it (story 124.1,

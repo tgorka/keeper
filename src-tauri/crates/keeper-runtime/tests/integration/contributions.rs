@@ -42,6 +42,7 @@ fn info(reserved: &[&str]) -> AppInfo {
         version: "0.12.0".into(),
         build: "test".into(),
         snapshot_digest: "0000".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: reserved.iter().copied().map(String::from).collect(),
     }

@@ -36,6 +36,7 @@ fn info() -> AppInfo {
         version: "0.14.4".into(),
         build: "test".into(),
         snapshot_digest: "0000".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     }

@@ -52,7 +52,7 @@ import {
   TRIAGE_SURFACE_ID,
   TRIAGE_TITLE,
 } from "@/components/a2ui/fixtures";
-import { CATALOGUE_DIGEST, type CoreFrame } from "@/lib/core";
+import { CATALOGUE_MODULE_DIGESTS, type CoreFrame } from "@/lib/core";
 import type { Cypher } from "@/lib/core/gen/operations";
 import type {
   AccountDeviceVm,
@@ -11196,7 +11196,12 @@ const a2uiHandlers: Record<string, (payload: Record<string, unknown>) => unknown
     coreWatches.delete(id);
     return null;
   },
-  core_describe: () => ({ appVersion: "dev", catalogueDigest: CATALOGUE_DIGEST, operations: [] }),
+  core_describe: () => ({
+    appVersion: "dev",
+    catalogueDigest: "dev",
+    moduleDigests: { ...CATALOGUE_MODULE_DIGESTS },
+    operations: [],
+  }),
   // KD/AD-8: no OS hands the browser rig a `keeper://` link: the channel is kept by nothing and
   // no target waits for the webview.
   link_listen: () => null,

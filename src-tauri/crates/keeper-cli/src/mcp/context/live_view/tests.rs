@@ -450,6 +450,7 @@ async fn only_the_mcp_proposal_reaches_the_paired_recipient() {
             version: "fixture".into(),
             build: String::new(),
             snapshot_digest: String::new(),
+            module_digests: std::collections::BTreeMap::new(),
             domains: vec![],
             reserved_actions: vec![],
         },

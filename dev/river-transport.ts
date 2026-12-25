@@ -13,7 +13,7 @@
  */
 import type { CoreFrame, CoreTransport } from "@/lib/core";
 import {
-  CATALOGUE_DIGEST,
+  CATALOGUE_MODULE_DIGESTS,
   type Cypher,
   type DomainsAnswer,
   type DomainsInput,
@@ -205,7 +205,12 @@ export function riverTransport(options: RiverTransportOptions = {}): RiverTransp
       watches.delete(watch);
     },
     async describe() {
-      return { appVersion: "dev", catalogueDigest: CATALOGUE_DIGEST, operations: [] };
+      return {
+        appVersion: "dev",
+        catalogueDigest: "dev",
+        moduleDigests: { ...CATALOGUE_MODULE_DIGESTS },
+        operations: [],
+      };
     },
   };
 }

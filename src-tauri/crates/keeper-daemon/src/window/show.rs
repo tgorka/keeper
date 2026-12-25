@@ -545,6 +545,7 @@ mod tests {
                 version: "0.0.0-test".to_owned(),
                 build: "test".to_owned(),
                 snapshot_digest: "0000".to_owned(),
+                module_digests: std::collections::BTreeMap::new(),
                 domains: Vec::new(),
                 reserved_actions: Vec::new(),
             },

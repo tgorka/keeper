@@ -77,6 +77,30 @@ def make_op(op_id, *, effect="read", vector_rel=None, vector_digest=None):
     }
 
 
+def write_module_snapshots(modules_dir: Path, ops):
+    modules_dir.mkdir(parents=True, exist_ok=True)
+    for stale in modules_dir.glob("*.json"):
+        stale.unlink()
+    by_mod = {}
+    for op in ops:
+        mod = op["id"].split(".", 1)[0]
+        by_mod.setdefault(mod, []).append(op)
+    for mod, mod_ops in sorted(by_mod.items()):
+        mod_ops = sorted(mod_ops, key=lambda o: o["id"])
+        (modules_dir / f"{mod}.json").write_text(
+            json.dumps({"module": mod, "operations": mod_ops}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
+def load_real_catalogue():
+    ops = []
+    for path in sorted((ROOT / "catalogue/modules").glob("*.json")):
+        ops.extend(json.loads(path.read_text(encoding="utf-8")).get("operations", []))
+    ops.sort(key=lambda o: o["id"])
+    return {"operations": ops}
+
+
 def run_check(root, base, expected_ok, expected_text=None, label=""):
     env = dict(os.environ, KEEPER_CATALOGUE_ROOT=str(root))
     if base is not None:
@@ -121,9 +145,7 @@ def main():
         base_path.write_text(json.dumps(base_doc, indent=2), encoding="utf-8")
 
         def write_state(ops, breaking="", classification=""):
-            (catalogue / "snapshot.json").write_text(
-                json.dumps({"operations": ops}, indent=2), encoding="utf-8"
-            )
+            write_module_snapshots(catalogue / "modules", ops)
             (catalogue / "breaking.toml").write_text(breaking, encoding="utf-8")
             (catalogue / "classification.toml").write_text(classification, encoding="utf-8")
 
@@ -403,22 +425,22 @@ def main():
         one_of(lambda branches: branches.pop(1))
         run_check(root, one_base, False, 'input variant removed: /ops/-/oneOf[op="add_tag"]', "oneOf variant removed RED")
 
-        # 12. The real catalogue: its own snapshot as base passes; retyping a
+        # 12. The real catalogue: its own sharded snapshot as base passes; retyping a
         # change op's field or removing a graph op's output member fails.
-        real = json.loads((ROOT / "catalogue/snapshot.json").read_text(encoding="utf-8"))
+        real = load_real_catalogue()
         real_root = Path(temporary) / "real"
         (real_root / "catalogue").mkdir(parents=True)
         for rel in {rel for op in real["operations"] for rel in (op.get("vectors") or {})}:
             (real_root / rel).parent.mkdir(parents=True, exist_ok=True)
             (real_root / rel).write_bytes((ROOT / rel).read_bytes())
-        real_base = Path(temporary) / "real-base.json"
-        real_base.write_text(json.dumps(real), encoding="utf-8")
+        real_base = Path(temporary) / "real-base-modules"
+        write_module_snapshots(real_base, real["operations"])
 
         def real_state(mutate):
             doc = copy.deepcopy(real)
             ops = {op["id"]: op for op in doc["operations"]}
             mutate(ops)
-            (real_root / "catalogue/snapshot.json").write_text(json.dumps(doc), encoding="utf-8")
+            write_module_snapshots(real_root / "catalogue/modules", list(ops.values()))
 
         def change_branch(op, name):
             props = op["input"]["properties"]
@@ -436,8 +458,9 @@ def main():
         real_state(lambda ops: ops["graph.apply"]["output"]["properties"].pop("outcome"))
         run_check(real_root, real_base, False, "graph.apply: output property removed: /outcome", "real removed apply outcome RED")
 
-        # 13. The base from git: no tag, a tag before the catalogue, a tag with
-        # it, a missing object and a run outside a repository.
+        # 13. The base from git: no tag, a tag before the catalogue, a legacy tag
+        # with `catalogue/snapshot.json` (E01-REQ-07 fallback), a sharded tag with
+        # `catalogue/modules/*.json`, missing objects, and a run outside a repository.
         repo = Path(temporary) / "git-repo"
         repo.mkdir()
         git_env = dict(os.environ, GIT_CEILING_DIRECTORIES=temporary)
@@ -465,7 +488,7 @@ def main():
         (repo / "catalogue/classification.toml").write_text("\n".join(all_cls), encoding="utf-8")
         (repo / "README").write_text("x\n", encoding="utf-8")
         # Outside a repository: git itself fails, so the check fails.
-        (repo / "catalogue/snapshot.json").write_text(json.dumps(base_doc), encoding="utf-8")
+        write_module_snapshots(repo / "catalogue/modules", copy.deepcopy(base_ops))
         run_git_check(False, "git tag --list v* --sort=-v:refname failed", "outside a repository RED")
         git("init", "-q")
         git("add", "README")
@@ -473,20 +496,96 @@ def main():
         run_git_check(True, "no catalogue snapshot at (no v* tag)", "no tag GREEN")
         git("tag", "v0.1.0")
         run_git_check(True, "no catalogue snapshot at v0.1.0", "tag before the catalogue GREEN")
-        git("add", "catalogue", "vectors")
-        git("commit", "-q", "-m", "catalogue")
+
+        # Legacy tag v0.2.0 carrying `catalogue/snapshot.json` only (working tree has `catalogue/modules/`).
+        (repo / "catalogue/snapshot.json").write_text(json.dumps(base_doc), encoding="utf-8")
+        git("add", "catalogue/snapshot.json", "catalogue/classification.toml", "vectors")
+        git("commit", "-q", "-m", "legacy snapshot catalogue")
         git("tag", "v0.2.0")
-        run_git_check(True, "catalogue compatibility and classification passed", "tag with the catalogue GREEN")
-        mutated = copy.deepcopy(base_doc)
-        del mutated["operations"][0]["output"]["properties"]["status"]
-        (repo / "catalogue/snapshot.json").write_text(json.dumps(mutated), encoding="utf-8")
-        run_git_check(False, "app.alpha: output property removed: /status", "base read through git RED")
-        blob = subprocess.run(
+        (repo / "catalogue/snapshot.json").unlink()
+        write_module_snapshots(repo / "catalogue/modules", copy.deepcopy(base_ops))
+        run_git_check(True, "catalogue compatibility and classification passed", "legacy tag v0.2.0 GREEN")
+        mutated = copy.deepcopy(base_ops)
+        del mutated[0]["output"]["properties"]["status"]
+        write_module_snapshots(repo / "catalogue/modules", mutated)
+        run_git_check(False, "app.alpha: output property removed: /status", "legacy tag breaking diff RED")
+
+        # Sharded tag v0.3.0 carrying `catalogue/modules/*.json` (and no legacy snapshot.json).
+        write_module_snapshots(repo / "catalogue/modules", copy.deepcopy(base_ops))
+        git("rm", "-q", "catalogue/snapshot.json")
+        git("add", "catalogue/modules")
+        git("commit", "-q", "-m", "sharded modules catalogue")
+        git("tag", "v0.3.0")
+        run_git_check(True, "catalogue compatibility and classification passed", "sharded tag v0.3.0 GREEN")
+        write_module_snapshots(repo / "catalogue/modules", mutated)
+        run_git_check(False, "app.alpha: output property removed: /status", "sharded tag breaking diff RED")
+        sharded_blob = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "v0.3.0:catalogue/modules/app.json"],
+            check=True, capture_output=True, text=True, env=git_env,
+        ).stdout.strip()
+        (repo / ".git/objects" / sharded_blob[:2] / sharded_blob[2:]).unlink()
+        run_git_check(False, "git show v0.3.0:catalogue/modules/app.json failed", "sharded missing object RED")
+
+        # Remove v0.3.0 so v0.2.0 (legacy) is latest again and verify missing legacy blob fails loudly.
+        git("tag", "-d", "v0.3.0")
+        legacy_blob = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "v0.2.0:catalogue/snapshot.json"],
             check=True, capture_output=True, text=True, env=git_env,
         ).stdout.strip()
-        (repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
-        run_git_check(False, "git show v0.2.0:catalogue/snapshot.json failed", "missing object RED")
+        (repo / ".git/objects" / legacy_blob[:2] / legacy_blob[2:]).unlink()
+        run_git_check(False, "git show v0.2.0:catalogue/snapshot.json failed", "legacy missing object RED")
+
+        # 14. Malformed per-module snapshot validation (prefix mismatch, missing/mismatched
+        # "module" field, dotless op id, duplicate op id).
+        bad_root = Path(temporary) / "malformed"
+        bad_mods = bad_root / "catalogue/modules"
+        bad_mods.mkdir(parents=True)
+        (bad_root / "vectors").mkdir()
+        (bad_root / vec_rel).write_bytes(vec_bytes)
+
+        def reset_bad():
+            write_module_snapshots(bad_mods, copy.deepcopy(base_ops))
+
+        # 14a. `rooms.*` op inside `files.json` rejected.
+        reset_bad()
+        (bad_mods / "files.json").write_text(
+            json.dumps({"module": "files", "operations": [make_op("rooms.list")]}),
+            encoding="utf-8",
+        )
+        run_check(bad_root, base_path, False, "operation 'rooms.list' does not belong to 'files'", "wrong module prefix RED")
+
+        # 14b. Missing `"module"` field rejected.
+        reset_bad()
+        (bad_mods / "app.json").write_text(
+            json.dumps({"operations": [copy.deepcopy(base_ops[0])]}),
+            encoding="utf-8",
+        )
+        run_check(bad_root, base_path, False, "module=None, expected 'app'", "missing module field RED")
+
+        # 14c. Mismatched `"module"` field rejected.
+        reset_bad()
+        (bad_mods / "app.json").write_text(
+            json.dumps({"module": "wrong", "operations": [copy.deepcopy(base_ops[0])]}),
+            encoding="utf-8",
+        )
+        run_check(bad_root, base_path, False, "module='wrong', expected 'app'", "mismatched module field RED")
+
+        # 14d. Dotless op id matching filename stem rejected.
+        reset_bad()
+        (bad_mods / "app.json").write_text(
+            json.dumps({"module": "app", "operations": [make_op("app")]}),
+            encoding="utf-8",
+        )
+        run_check(bad_root, base_path, False, "operation 'app' has no module prefix", "dotless op id RED")
+
+        # 14e. Duplicate op id rejected.
+        reset_bad()
+        dup = copy.deepcopy(base_ops[0])
+        (bad_mods / "app.json").write_text(
+            json.dumps({"module": "app", "operations": [dup, copy.deepcopy(dup)]}),
+            encoding="utf-8",
+        )
+        run_check(bad_root, base_path, False, "duplicate operation id 'app.alpha'", "duplicate op id RED")
 
     print("catalogue self-tests passed")
 

@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import SNAPSHOT from "../../../catalogue/snapshot.json";
+import { loadCatalogueOperations } from "@/test/catalogue";
 import { OUTSIDE } from "../../../dev/river-fixture";
 import { openingOf, RESOLVERS } from "./resolvers";
 
@@ -124,7 +124,7 @@ describe("the catalogue (E07-REQ-17)", () => {
   const ADDRESS = /address|url|uri|href|link|locator|scheme|browser/i;
 
   it("has no operation that opens an address: one keeps it in the graph, one reads keeper's own links", () => {
-    const takes = SNAPSHOT.operations.flatMap(({ id, input }) => {
+    const takes = loadCatalogueOperations().flatMap(({ id, input }) => {
       const named = [...new Set(members(input).filter((name) => ADDRESS.test(name)))];
       return named.length === 0 ? [] : [[id, ...named]];
     });

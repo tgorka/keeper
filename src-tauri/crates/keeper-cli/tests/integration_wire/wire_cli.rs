@@ -287,6 +287,7 @@ fn listen(
         version: "0.0.0-fixture".into(),
         build: "test".into(),
         snapshot_digest: digest.into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::<DomainVm>::new(),
         reserved_actions: Vec::new(),
     };

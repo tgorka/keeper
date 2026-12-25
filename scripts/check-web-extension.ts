@@ -22,7 +22,7 @@
  *   that is not relative;
  * - a stylesheet inlines a font as `data:` (refused by `font-src 'self'`);
  * - any built script names an agent-surface operation (every `a2ui.*` id of
- *   `catalogue/snapshot.json`, and `surface_upsert`): the a2ui renderer is not part of the extension;
+ *   `catalogue/modules/*.json`, and `surface_upsert`): the a2ui renderer is not part of the extension;
  * - any built script names a Tauri command path (`__TAURI_INTERNALS__`, `frontend_error_report`):
  *   the page reaches keeper only through its native Core API client (INV-4).
  *
@@ -37,12 +37,19 @@ import { extensionIdOfKey } from "./lib/extension-id";
  * catalogue under `root`, read at check time, and `surface_upsert`.
  */
 export function agentSurfaceMarkers(root: string): string[] {
-  const snapshot = JSON.parse(readFileSync(path.join(root, "catalogue/snapshot.json"), "utf8")) as {
-    operations: { id: string }[];
-  };
-  const ids = snapshot.operations.map((op) => op.id).filter((id) => id.startsWith("a2ui."));
+  const modulesDir = path.join(root, "catalogue/modules");
+  const ids = readdirSync(modulesDir)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .flatMap((name) => {
+      const doc = JSON.parse(readFileSync(path.join(modulesDir, name), "utf8")) as {
+        operations: { id: string }[];
+      };
+      return doc.operations.map((op) => op.id);
+    })
+    .filter((id) => id.startsWith("a2ui."));
   if (ids.length === 0) {
-    throw new Error("catalogue/snapshot.json names no a2ui.* operation: the guard would be blind");
+    throw new Error("catalogue/modules/*.json names no a2ui.* operation: the guard would be blind");
   }
   return [...ids, "surface_upsert"];
 }

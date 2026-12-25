@@ -471,6 +471,7 @@ pub fn serve_with_hooks(host: Arc<TestHost>, hooks: Hooks) -> Served {
         version: "0.0.0".into(),
         build: "test".into(),
         snapshot_digest: "digest".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: host
             .held
             .iter()

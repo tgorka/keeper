@@ -110,6 +110,7 @@ fn over(link: LinkState, seed: Seed) -> World {
         version: "test".into(),
         build: "test".into(),
         snapshot_digest: String::new(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };
