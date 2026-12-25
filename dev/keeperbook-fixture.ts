@@ -22,8 +22,25 @@ const drive = new FakeDrive(MOCK_OWN_NAME);
 drive.knowsLive = how !== "alone";
 drive.held = how !== "none";
 
+/** Ids that are the same at every load, as a page's are on a real drive: what waits on the device finds its rows again. */
+function idsOf(entryId: string): () => string {
+  const name = entryId.replace("kb-", "");
+  let last = 0;
+  return () => {
+    last += 1;
+    return name + String(last).padStart(10 - name.length, "0");
+  };
+}
+
 /** A line of made-up writing: loops of a steady hand, no letters. */
-function scribble(band: string, x: number, y: number, ink: InkName, loops: number): StrokeElement {
+function scribble(
+  id: string,
+  band: string,
+  x: number,
+  y: number,
+  ink: InkName,
+  loops: number,
+): StrokeElement {
   const points: number[] = [];
   const pressure: number[] = [];
   for (let at = 0; at <= loops * 12; at += 1) {
@@ -31,19 +48,25 @@ function scribble(band: string, x: number, y: number, ink: InkName, loops: numbe
     points.push(Math.round(at * 14 + 30 * Math.sin(turn)), Math.round(70 * (1 - Math.cos(turn))));
     pressure.push(0.35 + 0.4 * Math.abs(Math.sin(turn / 2)));
   }
-  const id = newElementId();
   return { type: "stroke", id, rev: 1, band, kind: "pen", ink, width: 2.4, x, y, points, pressure };
 }
 
-function written(title: string, template: PageTemplate, words: string, lines: number): string {
-  const model = createPageModel(newPageText({ title, template }));
+function written(
+  entryId: string,
+  title: string,
+  template: PageTemplate,
+  words: string,
+  lines: number,
+): string {
+  const newId = idsOf(entryId);
+  const model = createPageModel(newPageText({ title, template }, newId));
   const { bands } = model.doc;
   model.apply({
     kind: "add",
     elements: [
       {
         type: "text",
-        id: newElementId(),
+        id: newId(),
         rev: 1,
         band: bands[1].id,
         x: 80,
@@ -55,6 +78,7 @@ function written(title: string, template: PageTemplate, words: string, lines: nu
       },
       ...Array.from({ length: lines }, (_, at) =>
         scribble(
+          newId(),
           bands[3 + at].id,
           80 + (at % 3) * 20,
           10,
@@ -82,7 +106,7 @@ function seed(): void {
     const file = drive.file(
       id,
       `${BOOKS}/${path}.page.html`,
-      written(title, template, words, lines),
+      written(id, title, template, words, lines),
     );
     file.revision = pages.length - at;
     drive.replicate(id);
@@ -113,7 +137,7 @@ function adaWrites(id: string): void {
     const doc: PageDoc = parsePage(row.text);
     const band = doc.bands[Math.min(doc.bands.length - 1, 14 + written)];
     const model = createPageModel(row.text);
-    const stroke = scribble(band.id, 420, 8, "green", 6);
+    const stroke = scribble(newElementId(), band.id, 420, 8, "green", 6);
     model.apply({ kind: "add", elements: [stroke] });
     const at = lineOfElement(model.text, stroke.id);
     const place = { anchor: at?.from, head: at?.to, updated_at_ms: Date.now() };
