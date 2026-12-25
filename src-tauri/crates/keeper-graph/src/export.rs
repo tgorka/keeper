@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_files_api::ids::drive_key;
-use keeper_files_api::names::{admit_name, fold};
+use keeper_files_api::names::{admit_name, fold, split_ending};
 use keeper_graph_api::{EntryFile, EntryTexts, GraphExportLeftVm, GraphExportVm};
 use keeper_ports::Source;
 use serde_json::{json, Map, Value};
@@ -1044,13 +1044,7 @@ impl Bundle<'_> {
             // Only `.md` in small letters names a page.
             Some(stem) => self.add(at, What::Page(entry.clone()), known, &named[..stem], ".md"),
             None => {
-                let (stem, ending) = named.rfind('.').map_or((&*named, ""), |dot| {
-                    if dot == 0 {
-                        (&*named, "")
-                    } else {
-                        named.split_at(dot)
-                    }
-                });
+                let (stem, ending) = split_ending(&named);
                 self.add(at, What::Asset(entry.clone()), known, stem, ending)
             }
         };

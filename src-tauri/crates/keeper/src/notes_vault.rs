@@ -3047,10 +3047,7 @@ fn unique_name(name: &str, taken: &[String]) -> String {
     if !is_taken(name) {
         return name.to_owned();
     }
-    let (stem, extension) = match name.rfind('.') {
-        Some(index) if index > 0 => (&name[..index], &name[index..]),
-        _ => (name, ""),
-    };
+    let (stem, extension) = keeper_files_api::names::split_ending(name);
     for counter in 2..10_000 {
         let candidate = format!("{stem}-{counter}{extension}");
         if !is_taken(&candidate) {
@@ -4791,6 +4788,11 @@ mod tests {
         assert_eq!(
             unique_name("Shot.png", &["shot.png".to_owned()]),
             "Shot-2.png"
+        );
+        // A page of Keeperbook stays one.
+        assert_eq!(
+            unique_name("Ridge.page.html", &["Ridge.page.html".to_owned()]),
+            "Ridge-2.page.html"
         );
         // A dotfile has no extension to preserve.
         assert_eq!(

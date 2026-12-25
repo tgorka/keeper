@@ -42,6 +42,7 @@ import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import { renamedPage } from "@/lib/keeperbook/page-name";
 import { REVEAL_LABEL as PLATFORM_REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
@@ -748,7 +749,13 @@ export function useEntryWrites({
       )}
       {state.mode === "rename" &&
         nameForm(RENAME_NAME_LABEL, SAVE_LABEL, "files.rename", () =>
-          filesRename(drive.domain, drive.drive, entry.path, name),
+          filesRename(
+            drive.domain,
+            drive.drive,
+            entry.path,
+            // A page of Keeperbook stays one; any other file is called just what was typed.
+            (file ? renamedPage(name, entry.name) : null) ?? name,
+          ),
         )}
       {state.mode === "newFolder" &&
         nameForm(NEW_FOLDER_INSIDE_NAME_LABEL(entry.name), CREATE_LABEL, "files.makeFolder", () =>

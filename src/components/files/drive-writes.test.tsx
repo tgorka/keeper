@@ -479,6 +479,28 @@ describe("an open drive in Files", () => {
     expect(mock.rename).toHaveBeenCalledWith("neuradrive", "Projects", "notes.md", "minutes.md");
   });
 
+  it("keeps a page of Keeperbook a page, and calls any other file just what was typed", async () => {
+    mock.rename.mockResolvedValue("");
+    const entries = [entry("North ridge.page.html", "file"), entry("notes.md", "file")];
+    mock.list.mockResolvedValue(listing("", { entries }));
+    render(<ReadOnlyRootBrowser root={ROOT} />);
+    for (const [name, typed, sent] of [
+      ["North ridge.page.html", "South ridge", "South ridge.page.html"],
+      ["notes.md", "notes.txt", "notes.txt"],
+    ]) {
+      const row = await rowOf(name);
+      fireEvent.click(within(row).getByRole("button", { name: MORE_LABEL(name) }));
+      fireEvent.click(within(row).getByRole("button", { name: RENAME_LABEL }));
+      fireEvent.change(within(row).getByRole("textbox", { name: RENAME_NAME_LABEL }), {
+        target: { value: typed },
+      });
+      await act(async () => {
+        fireEvent.click(within(row).getByRole("button", { name: SAVE_LABEL }));
+      });
+      expect(mock.rename).toHaveBeenLastCalledWith("neuradrive", "Projects", name, sent);
+    }
+  });
+
   it("confirms a delete in Rust's words before it is sent, and refuses where Rust refuses", async () => {
     const plan: DeletePlanVm = {
       question: "Delete the folder “Designs” and everything in it?",
