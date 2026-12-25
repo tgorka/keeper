@@ -1726,6 +1726,164 @@ fn a_file_whose_row_never_comes_is_given_up() {
     assert_eq!(server.state.lock().expect("server").openings_lost, 3);
 }
 
+/// What another person wrote reached this device while an edit of its own was on its way, and then
+/// the line was cut for long. It is theirs: when the file is opened anew, their words moved
+/// meanwhile, only what this person wrote is brought there. In a page and in a note, on the screen
+/// and killed.
+fn theirs_stay_theirs(whole: &str, killed: bool) {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, whole);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let (source, faults, _world) = with_faults(tablet.source(&server));
+    let replica = Arc::clone(&source.replica);
+    let files = tablet.over(source);
+    let page = open(&files);
+    let theirs_files = other.start(&server);
+    let theirs = open(&theirs_files);
+    let change = |page: &SharedSession, old: &str, new: &str| {
+        let mut open = page.lock().expect("session");
+        let at = open.text().find(old).expect("there");
+        let from = u32::try_from(at).expect("length");
+        let to = from + u32::try_from(old.len()).expect("length");
+        let insert = new.to_owned();
+        let edit = [LiveTextSplice { from, to, insert }];
+        assert!(open.edit(&edit, true).accepted);
+    };
+    let live = || server.live_text(PAGE).unwrap_or_default();
+
+    // Mine is on its way, and stays there as far as this device knows, when theirs comes in.
+    faults.unheard.store(true, Ordering::SeqCst);
+    change(&page, "start", "startW");
+    until("the server has mine", || {
+        replica.sync_now();
+        live().contains("W")
+    });
+    until("theirs has mine", || {
+        tick(&theirs);
+        text(&theirs).contains("W")
+    });
+    change(&theirs, "start", "Qstart");
+    until("mine has theirs", || {
+        tick(&page);
+        tick(&theirs);
+        text(&page).contains("QstartW")
+    });
+
+    // Away, writing on.
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(&page);
+        replica.state().link != LinkState::Connected
+    });
+    for (before, new) in [("W", "WX"), ("X", "XY"), ("Y", "YZ")] {
+        change(&page, before, new);
+    }
+    page.lock().expect("session").suspend();
+    let mut going = Some((page, files));
+    if killed {
+        let (page, files) = going.take().expect("open");
+        kill(page, files);
+    }
+
+    // Meanwhile they take their words elsewhere, and the file is closed and opened anew.
+    if whole.starts_with("<!doctype") {
+        let was = "<div id=\"box0000001\" class=\"t\">QstartW</div>\n";
+        let husk = "<div id=\"box0000001\" class=\"u\"></div>\n";
+        let moved = "<div id=\"other00001\" class=\"t\">QstartW</div>\n";
+        change(&theirs, was, &format!("{husk}{moved}"));
+    } else {
+        change(&theirs, "QstartW\n", "\n");
+        change(&theirs, "end\n", "end\nQstartW\n");
+    }
+    until("theirs is there", || {
+        tick(&theirs);
+        live() == text(&theirs)
+    });
+    kill(theirs, theirs_files);
+    reap(&server);
+    let theirs_files = other.start(&server);
+    let theirs = open(&theirs_files);
+
+    faults.unheard.store(false, Ordering::SeqCst);
+    server.set_offline(&tablet.token, false);
+    let (page, _files) = going.unwrap_or_else(|| {
+        let files = tablet.start(&server);
+        (open(&files), files)
+    });
+    let mut said = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        tick(&page);
+        tick(&theirs);
+        let seen = page.lock().expect("session").sync_from_replica(now_ms());
+        if seen.outbox_pending == 0
+            && seen.text.contains("Z")
+            && live() == seen.text
+            && text(&theirs) == seen.text
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            panic!(
+                "{said}\nmine waits {}, refused {:?}: {}\ntheirs: {}\nthe server: {}",
+                seen.outbox_pending,
+                seen.refused_code,
+                seen.text,
+                text(&theirs),
+                live()
+            );
+        }
+        said = format!("closed {}, role lost {}", seen.closed, seen.role_lost);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let live = live();
+    for words in ["Q", "start", "W", "X", "Y", "Z"] {
+        once(&live, words);
+    }
+}
+
+/// `source`, of which a test can say what goes wrong.
+fn with_faults(source: Source) -> (Source, Arc<Faults>, World) {
+    let world = World::new();
+    let faults: Arc<Faults> = Arc::default();
+    let files = FilesReplica::new(
+        Arc::clone(&world.server),
+        "ana",
+        "tab-1",
+        keeper_accounts_api::Role::Editor,
+    );
+    let source = Source {
+        replica: Arc::new(Both {
+            files,
+            live: Arc::clone(&source.replica),
+            faults: Arc::clone(&faults),
+        }),
+        ..source
+    };
+    (source, faults, world)
+}
+
+#[test]
+fn letters_of_others_stay_theirs_in_a_page_on_the_screen() {
+    theirs_stay_theirs(A_BOX, false);
+}
+
+#[test]
+fn letters_of_others_stay_theirs_in_a_page_killed() {
+    theirs_stay_theirs(A_BOX, true);
+}
+
+#[test]
+fn letters_of_others_stay_theirs_in_a_note_on_the_screen() {
+    theirs_stay_theirs("start\nend\n", false);
+}
+
+#[test]
+fn letters_of_others_stay_theirs_in_a_note_killed() {
+    theirs_stay_theirs("start\nend\n", true);
+}
+
 /// The commits of a killed process are refused only after its next one has joined another opening
 /// and written there: they are not of this document, and nothing in it is brought again as text.
 #[test]
