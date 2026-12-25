@@ -20,12 +20,15 @@ use keeper_ports::Delivery;
 use serde_json::{json, Value};
 
 use crate::live_draft::LiveDrafts;
-use crate::live_editor::LiveSession;
+use crate::live_editor::{less_what_arrived, LiveSession};
 use crate::queue::{Pending, PendingOp};
 use crate::{Files, FilesError, Target};
 
 /// A session as its page, the folder rounds and a rebinding share it.
 pub type SharedSession = Arc<Mutex<LiveSession>>;
+
+/// How long a page waits for another keeper on the same folder to have brought its draft home.
+const ANOTHER_PROCESS_WAIT: Duration = Duration::from_secs(10);
 
 fn text_of(path: &std::path::Path) -> Option<String> {
     let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
@@ -64,6 +67,21 @@ impl Files {
             .collect()
     }
 
+    /// The lock of whoever brings the draft of `entry_id` home. A draft has one bringer: two that
+    /// read the same one would each write its words into the file as their own. The process that
+    /// has it may be killed; the draft is on the disk until its words are, so the next one finds
+    /// all there is. Whoever holds it does not take the queue's lock: a put that is merged takes
+    /// the two the other way round.
+    fn bringing(&self, entry_id: &str) -> Arc<Mutex<()>> {
+        let mut bringing = self
+            .locks
+            .bringing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        bringing.retain(|_, one| Arc::strong_count(one) > 1);
+        Arc::clone(bringing.entry(entry_id.to_owned()).or_default())
+    }
+
     /// [`LiveSession::join`], with what this device still owes the file: the draft an earlier
     /// session left, and the puts of it that wait in the queue. Both are in the text answered,
     /// or on their way into it, once.
@@ -73,20 +91,14 @@ impl Files {
         unsaved: Option<LiveUnsavedDraft>,
         coalesce_window: Duration,
     ) -> (LiveJoinAnswer, Option<SharedSession>) {
-        let (answer, session) = LiveSession::join(
-            self.source.clone(),
-            entry_id,
-            unsaved,
-            coalesce_window,
-            &self.live_keys(),
-        );
-        let Some(mut session) = session else {
+        let bringing = self.bringing(entry_id);
+        let held = bringing.lock().unwrap_or_else(PoisonError::into_inner);
+        let alone = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT);
+        let (answer, session) = self.join_held(entry_id, unsaved, coalesce_window, alone.is_ok());
+        drop((alone, held));
+        let Some(session) = session else {
             return (answer, None);
         };
-        session.keep_drafts_in(LiveDrafts::of(&self.layout));
-        let session = Arc::new(Mutex::new(session));
-        self.open_live()
-            .insert(entry_id.to_owned(), Arc::downgrade(&session));
         // After the session is there for them, and with its lock free: a waiting put whose base
         // went by is merged into it.
         if let Err(error) = self.flush_entry(entry_id) {
@@ -99,6 +111,59 @@ impl Files {
         (answer, Some(session))
     }
 
+    /// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
+    /// Later it may not: once the file is opened anew only the texts are left to compare. The
+    /// caller has the draft for itself.
+    fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
+        let Some(draft) = drafts.load(entry_id) else {
+            return;
+        };
+        if draft.actor != self.source.actor {
+            return;
+        }
+        match less_what_arrived(self.source.replica.as_ref(), &draft) {
+            Some(None) => drafts.remove(entry_id),
+            Some(Some(left)) => {
+                if let Err(error) = drafts.save(&left) {
+                    tracing::warn!(%error, "files: a live draft was not brought up to date");
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Join, and bring the file's draft home, unless another process does (`drafts` is false);
+    /// the caller holds [`Self::bringing`].
+    fn join_held(
+        &self,
+        entry_id: &str,
+        unsaved: Option<LiveUnsavedDraft>,
+        coalesce_window: Duration,
+        drafts: bool,
+    ) -> (LiveJoinAnswer, Option<SharedSession>) {
+        if drafts {
+            // Before the server is asked, which may have closed the draft's opening by now.
+            self.note_arrivals(&LiveDrafts::of(&self.layout), entry_id);
+        }
+        let (answer, session) = LiveSession::join(
+            self.source.clone(),
+            entry_id,
+            unsaved,
+            coalesce_window,
+            &self.live_keys(),
+        );
+        let Some(mut session) = session else {
+            return (answer, None);
+        };
+        if drafts {
+            session.keep_drafts_in(LiveDrafts::of(&self.layout));
+        }
+        let session = Arc::new(Mutex::new(session));
+        self.open_live()
+            .insert(entry_id.to_owned(), Arc::downgrade(&session));
+        (answer, Some(session))
+    }
+
     /// Bring the drafts home whose page nobody opened again: the process was killed, and the
     /// server had closed the file before it heard of them. Answers how many still wait. A draft
     /// whose commits are still on their way is left to them.
@@ -106,8 +171,27 @@ impl Files {
         self.guard_left()?;
         let drafts = LiveDrafts::of(&self.layout);
         let mut waiting = 0;
-        for draft in drafts.all() {
-            if draft.actor != self.source.actor || self.live_here(&draft.entry_id).is_some() {
+        for found in drafts.all() {
+            // Held until this has left: a page that opens meanwhile waits for it, and finds the
+            // draft and the file's rows as this leaves them.
+            let bringing = self.bringing(&found.entry_id);
+            let Ok(_held) = bringing.try_lock() else {
+                waiting += 1;
+                continue;
+            };
+            let Ok(_alone) = drafts.alone(&found.entry_id, Duration::ZERO) else {
+                waiting += 1;
+                continue;
+            };
+            if self.live_here(&found.entry_id).is_some() {
+                continue;
+            }
+            self.note_arrivals(&drafts, &found.entry_id);
+            // As it is now that nobody else has it.
+            let Some(draft) = drafts.load(&found.entry_id) else {
+                continue;
+            };
+            if draft.actor != self.source.actor {
                 continue;
             }
             let mut on_the_way = false;
@@ -120,7 +204,7 @@ impl Files {
             }
             // Also what the server took: another opening of the file may have, and then it is not
             // in it. In its own opening a draft that arrived changes nothing, and goes.
-            let (_, session) = self.join_live(&draft.entry_id, None, Duration::ZERO);
+            let (_, session) = self.join_held(&draft.entry_id, None, Duration::ZERO, true);
             if let Some(session) = session {
                 self.leave_live(&draft.entry_id, &session);
             }
@@ -183,25 +267,30 @@ impl Files {
         let Some(base) = base else {
             return false;
         };
-        if let Some(session) = here {
+        // Without a session here one is made for this alone, and it brings the draft home too. A
+        // page may have opened while this waited.
+        let bringing = self.bringing(entry_id);
+        let _held = here
+            .is_none()
+            .then(|| bringing.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(session) = here.or_else(|| self.live_here(entry_id)) {
             return session
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take_in(&base, &mine);
         }
-        let (_, session) = LiveSession::join(
-            self.source.clone(),
-            entry_id,
-            None,
-            Duration::ZERO,
-            &self.live_keys(),
-        );
-        let Some(mut session) = session else {
+        let Ok(_alone) = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT) else {
             return false;
         };
-        session.keep_drafts_in(LiveDrafts::of(&self.layout));
-        let taken = session.take_in(&base, &mine);
-        session.leave(false, &self.live_keys());
+        let (_, session) = self.join_held(entry_id, None, Duration::ZERO, true);
+        let Some(session) = session else {
+            return false;
+        };
+        let taken = session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_in(&base, &mine);
+        self.leave_live(entry_id, &session);
         taken
     }
 
