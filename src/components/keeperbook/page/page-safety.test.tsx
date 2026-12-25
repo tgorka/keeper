@@ -148,15 +148,12 @@ describe("what is safe to leave", () => {
 });
 
 describe("a page keeper cannot read in full", () => {
-  const spoil = (session: ReturnType<typeof fakeSession>) =>
-    act(() => {
-      const first = session.model.doc.bands[0].id;
-      const text = session.model.text.replace(
-        `<section id="${first}">\n`,
-        `<section id="${first}">\n<video id="v000000001"></video>\n`,
-      );
-      session.model.acceptRemote(text);
-    });
+  const STRANGE = '<aside data-future="7">somebody\'s work of a new kind</aside>\n';
+  const spoil = (session: ReturnType<typeof fakeSession>) => {
+    const text = session.model.text.replace("</section>\n", `${STRANGE}</section>\n`);
+    act(() => session.model.acceptRemote(text));
+    expect(session.model.text).toContain(STRANGE);
+  };
 
   it("says so, keeps the line, and is quiet after it was read", () => {
     const { session } = open([strokeOn(3, 100)]);
@@ -169,7 +166,7 @@ describe("a page keeper cannot read in full", () => {
       ).getByRole("button", { name: "Close" }),
     );
     expect(screen.queryByText("Some parts of this page can’t be shown.")).toBeNull();
-    expect(session.model.text).toContain('<video id="v000000001">');
+    expect(session.model.text).toContain(STRANGE);
   });
 
   it("tells what is not saved first", () => {
