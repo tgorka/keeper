@@ -510,7 +510,7 @@ fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStrea
 /// Companion operations that do not require `DaemonHq` drives to be bound
 /// before dispatching (E02-REQ-03): every operation except `companion.keep`,
 /// which lists and validates drive readers (CO/AD-13).
-pub(crate) fn companion_binding_free(operation: &str) -> bool {
+pub fn companion_binding_free(operation: &str) -> bool {
     operation != keeper_companion_api::KEEP
 }
 

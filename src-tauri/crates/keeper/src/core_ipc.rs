@@ -273,10 +273,12 @@ pub(crate) fn binding_free(operation: &str) -> bool {
     let module = operation
         .split_once('.')
         .map_or(operation, |(module, _)| module);
-    module == "a2ui"
-        || module == "wire"
-        || (module == "companion" && operation != "companion.keep")
-        || BINDING_FREE.contains(&operation)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let companion_free =
+        module == COMPANION_MODULE && keeper_daemon::headless::companion_binding_free(operation);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let companion_free = false;
+    module == "a2ui" || module == "wire" || companion_free || BINDING_FREE.contains(&operation)
 }
 
 /// The `app` operations no binding changes.
