@@ -353,7 +353,26 @@ button.journey-file-people:focus-visible,
   flex: 0 0 auto;
   max-width: 100%;
   min-width: 0;
-  max-height: 55%;
+  /* All of a comment's field on a low stone too, with a line or two of the text over it. */
+  max-height: calc(100% - 64px);
+  overflow-y: auto;
   border-top: 1px solid var(--border);
   border-left: 0;
+}
+
+/* The versions lie over the text, which keeps its scroll under them. One that is read has the lower part. */
+.journey-file-box[data-room="stone"] :has(> [data-slot="file-versions"]) {
+  position: relative;
+}
+
+.journey-file-box[data-room="stone"] [data-slot="file-versions"]:not(:has(~ section)) {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  max-height: none;
+  border: 0;
+}
+
+.journey-file-box[data-room="stone"] [data-slot="file-versions"]:has(~ section) {
+  max-height: 40%;
 }

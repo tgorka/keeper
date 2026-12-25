@@ -1,0 +1,614 @@
+/**
+ * An open file on the real map (D-115): its two rooms with one viewer, whose the keys are, what is asked
+ * before it goes, its place in the walk, and the conversation beside it.
+ */
+import { EditorView } from "@codemirror/view";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RiverTalkProps } from "@/components/workspace/river-talk";
+import { resetCoreClientForTest } from "@/lib/core";
+import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { platformStore } from "@/lib/stores/platform";
+import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
+import { back, crumbs, forward, rig, settle, shellWith } from "@/test/river-map-rig";
+import { RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
+import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
+import { LeafViewer, type LeafViewerProps } from "../leaf-viewer";
+import type { PlaceVm } from "../places/contract";
+import RiverView from "../river-view";
+import type { JourneyShell } from "../shell-port";
+
+vi.mock("@/lib/ipc/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+  connectionOrigin: vi.fn(async () => null),
+  filesReadonlyGet: vi.fn(),
+  filesReadonlyText: vi.fn(),
+  settingsPublication: vi.fn(async () => null),
+}));
+
+const COMPANION: PlaceVm = {
+  id: "companion",
+  title: "Companion",
+  icon: "agent",
+  cloth: "jade",
+  folders: [],
+  reading: { tone: "quiet", text: "All settled" },
+  face: { acts: [], rows: [], links: [], empty: "Nothing." },
+  ties: [],
+};
+
+/** The map's own size, which a test may change: under 940 px it has no writing stone. */
+let wide = 1260;
+const linux = platformStore.getState().desktop;
+beforeEach(() => {
+  wide = 1260;
+  platformStore.setState({ desktop: { ...linux, chord: "linux" } as typeof linux });
+  vi.stubGlobal("localStorage", undefined);
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+    return this.classList.contains("journey-plane") ? wide : 0;
+  });
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+    return this.classList.contains("journey-plane") ? 910 : 0;
+  });
+  vi.mocked(filesReadonlyGet).mockReset().mockResolvedValue(undefined);
+  vi.mocked(filesReadonlyText)
+    .mockReset()
+    .mockImplementation(async (_domain, entry) => ({
+      text: riverLeafText(entry) ?? "Sample text",
+      truncated: false,
+    }));
+});
+afterEach(() => {
+  platformStore.setState({ desktop: linux });
+  resetLeafDraftsForTest();
+  resetCoreClientForTest();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const box = () => document.querySelector<HTMLElement>(".journey-file-box");
+const room = () => box()?.dataset.room ?? null;
+const viewer = () => document.querySelector<HTMLElement>('[data-testid="journey-viewer"]');
+const list = () => document.querySelector<HTMLElement>('[data-place="river"]');
+const river = () => list()?.dataset.stone;
+const body = () => document.querySelector(".journey-body");
+const row = (id: string) =>
+  document.querySelector<HTMLElement>(`.journey-face [data-row="${id}"]`) as HTMLElement;
+const question = () => screen.queryByRole("alertdialog", { name: "Unsaved changes" });
+const WALK = RIVER_IDS.harborWalk;
+const LIGHT = RIVER_IDS.winterLight;
+
+async function atYear(more: Partial<JourneyShell> = {}) {
+  rig();
+  const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+  render(<RiverView shell={{ ...shellWith(port), LeafViewer, ...more }} />);
+  await screen.findByRole("list", { name: "All drives entries" });
+  for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+    const stone = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+      );
+      if (el === null) throw new Error(`no way to ${id}`);
+      return el;
+    });
+    if (stone.dataset.row === undefined) fireEvent.click(stone);
+    else fireEvent.doubleClick(stone);
+    if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+    await waitFor(() => expect(river()).toBe(id));
+  }
+  await screen.findByRole("list", { name: "2026 entries" });
+}
+
+async function open(id = WALK) {
+  await waitFor(() => expect(row(id)).not.toBeNull());
+  row(id).focus();
+  fireEvent.click(row(id));
+  fireEvent.doubleClick(row(id));
+  await waitFor(() => expect(room()).toBe("stone"));
+  await waitFor(() => expect(box()?.querySelector(".cm-content")).not.toBeNull());
+}
+
+function write(text: string) {
+  const view = EditorView.findFromDOM(box()?.querySelector(".cm-editor") as HTMLElement);
+  act(() => view?.dispatch({ changes: { from: view.state.doc.length, insert: text } }));
+}
+const pressEscape = (at: Element | null = viewer()) =>
+  fireEvent.keyDown(at as Element, { key: "Escape" });
+const inBar = (name: string | RegExp) => within(box() as HTMLElement).getByRole("button", { name });
+
+describe("a file on the writing stone", () => {
+  it("lies on the face with the map alive around it, and the list under it out of reach", async () => {
+    await atYear();
+    await open();
+    const { left, top, width } = (box() as HTMLElement).style;
+    expect([left, top, width].every((side) => Number.parseFloat(side) > 0)).toBe(true);
+    expect(body()).not.toHaveAttribute("inert");
+    expect(screen.getByRole("navigation", { name: /River map/ })).toBeInTheDocument();
+    expect(list()).toHaveAttribute("inert");
+    expect(screen.getByRole("group", { name: "Pinned places" })).toBeInTheDocument();
+    expect(document.querySelector('[data-place="parent"]')).not.toBeNull();
+    // Its preview is not beside it, and the path ends with it.
+    expect(document.querySelector("[data-preview]")).toBeNull();
+    expect(crumbs().at(-1)).toContain("Harbor walk");
+    // The head, the path and the foot of a file in the full room are the bar's now.
+    expect(inBar("Back to list")).toBeInTheDocument();
+    expect(box()).toHaveTextContent("Saved");
+    expect(screen.queryByRole("button", { name: "Back to river" })).toBeNull();
+  });
+
+  it("goes to the full room and back with the same viewer, its text and its cursor", async () => {
+    await atYear();
+    await open();
+    write("Mine.");
+    const was = viewer();
+    const text = box()?.querySelector(".cm-content");
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(body()).toHaveAttribute("inert");
+    expect(viewer()).toBe(was);
+    expect(box()?.querySelector(".cm-content")).toBe(text);
+    expect(screen.getByRole("button", { name: "Back to river" })).toBeInTheDocument();
+    // Escape leads to the stone it came from, and asks nothing: the file is not left.
+    pressEscape();
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(question()).toBeNull();
+    expect(viewer()).toBe(was);
+    expect(box()?.querySelector(".cm-content")).toBe(text);
+    expect(text).toHaveTextContent("Mine.");
+    expect(box()).toHaveTextContent("Unsaved");
+  });
+
+  it("takes the full room when the map becomes too small, and the stone when it is wide again", async () => {
+    const watching = new Set<() => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly heard: () => void) {}
+        observe() {
+          watching.add(this.heard);
+        }
+        unobserve() {}
+        disconnect() {
+          watching.delete(this.heard);
+        }
+      },
+    );
+    const resize = (width: number) =>
+      act(() => {
+        wide = width;
+        for (const heard of [...watching]) {
+          // Only the map's own observer reads no entry.
+          if (heard.length === 0) heard();
+        }
+      });
+    await atYear();
+    await open();
+    write("Mine.");
+    const was = viewer();
+    resize(900);
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(screen.queryByRole("button", { name: "Back to the stone" })).toBeNull();
+    resize(1260);
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(viewer()).toBe(was);
+    expect(box()).toHaveTextContent("Mine.");
+  });
+
+  it("is a step of the walk: closing leads to its row, Forward opens it, Back closes it", async () => {
+    await atYear();
+    await open();
+    pressEscape();
+    await waitFor(() => expect(box()).toBeNull());
+    expect(list()).not.toHaveAttribute("inert");
+    await waitFor(() => expect(document.activeElement).toBe(row(WALK)));
+    expect(river()).toBe(RIVER_IDS.y2026);
+    fireEvent.click(forward());
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(crumbs().at(-1)).toContain("Harbor walk");
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).toBeNull());
+    expect(river()).toBe(RIVER_IDS.y2026);
+  });
+
+  it("comes back with Back from where the person went", async () => {
+    await atYear();
+    await open();
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Pinned places" })).getAllByRole("button", {
+        name: /^Go to /,
+      })[1],
+    );
+    await waitFor(() => expect(box()).toBeNull());
+    await settle();
+    fireEvent.click(back());
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(crumbs().at(-1)).toContain("Harbor walk");
+    expect(river()).toBe(RIVER_IDS.y2026);
+  });
+});
+
+describe("the way off an open file", () => {
+  it("asks nobody who has nothing unsaved", async () => {
+    await atYear();
+    await open();
+    fireEvent.click(document.querySelector('[data-place="parent"] [data-stone-button]') as Element);
+    await waitFor(() => expect(river()).toBe(RIVER_IDS.journal));
+    expect(question()).toBeNull();
+    expect(box()).toBeNull();
+  });
+
+  it("asks over unsaved text at a stone, a crumb, a flag and Back, and stays when told to", async () => {
+    await atYear();
+    await open();
+    write("Mine.");
+    const ways: [string, () => void][] = [
+      [
+        "the parent stone",
+        () =>
+          fireEvent.click(
+            document.querySelector('[data-place="parent"] [data-stone-button]') as Element,
+          ),
+      ],
+      [
+        "a crumb",
+        () =>
+          fireEvent.click(
+            within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("button", {
+              name: "Journal",
+            }),
+          ),
+      ],
+      ["Back", () => fireEvent.click(back())],
+      [
+        "a flag",
+        () =>
+          fireEvent.click(
+            within(screen.getByRole("group", { name: "Pinned places" })).getAllByRole("button", {
+              name: /^Go to /,
+            })[1],
+          ),
+      ],
+      ["Escape", () => void pressEscape()],
+    ];
+    for (const [what, go] of ways) {
+      go();
+      await waitFor(() => expect(question(), what).not.toBeNull());
+      fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+      await settle(20);
+      expect(question(), what).toBeNull();
+      expect(room(), what).toBe("stone");
+      expect(river(), what).toBe(RIVER_IDS.y2026);
+      expect(box(), what).toHaveTextContent("Mine.");
+    }
+  });
+
+  it("takes the way that was pressed last, once the text is let go", async () => {
+    await atYear();
+    await open();
+    write("Mine.");
+    fireEvent.click(back());
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(document.querySelector('[data-place="parent"] [data-stone-button]') as Element);
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(river()).toBe(RIVER_IDS.journal));
+    expect(box()).toBeNull();
+    // Let go is let go: opened again it is the file's own text.
+    fireEvent.click(back());
+    await waitFor(() => expect(room()).toBe("stone"));
+    await waitFor(() => expect(box()?.querySelector(".cm-content")).not.toBeNull());
+    expect(box()).not.toHaveTextContent("Mine.");
+  });
+});
+
+describe("whose the keys are", () => {
+  const light = () => document.querySelector(".journey-view")?.getAttribute("data-light");
+
+  it("leaves the map silent while the focus is in the file, and heard from the map", async () => {
+    await atYear();
+    await open();
+    const was = light();
+    const inside = viewer() as HTMLElement;
+    inside.focus();
+    for (const key of ["l", "[", "Home", "i"]) fireEvent.keyDown(inside, { key });
+    fireEvent.keyDown(inside, { key: "ArrowLeft", altKey: true });
+    await settle();
+    expect(light()).toBe(was);
+    expect(room()).toBe("stone");
+    expect(document.querySelector(".journey-water-inspector")).toBeNull();
+    const parent = document.querySelector('[data-place="parent"] [data-stone-button]');
+    act(() => (parent as HTMLElement).focus());
+    fireEvent.keyDown(parent as Element, { key: "l" });
+    expect(light()).not.toBe(was);
+  });
+
+  it("is the file's with the pointer in it and the focus nowhere, until somebody goes on by key", async () => {
+    await atYear();
+    await open();
+    act(() => (document.activeElement as HTMLElement).blur());
+    fireEvent.pointerMove(viewer() as Element);
+    fireEvent.keyDown(document.body, { key: "Home" });
+    await settle();
+    expect(room()).toBe("stone");
+    const parent = document.querySelector('[data-place="parent"] [data-stone-button]');
+    act(() => (parent as HTMLElement).focus());
+    fireEvent.keyDown(parent as Element, { key: "[" });
+    await waitFor(() => expect(box()).toBeNull());
+  });
+
+  it("does not take a paste on the file for one on the map", async () => {
+    await atYear();
+    await open();
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.assign(paste, {
+      clipboardData: { files: [], getData: () => "https://harbor.example/berths" },
+    });
+    act(() => void inBar("More").dispatchEvent(paste));
+    await settle();
+    expect(paste.defaultPrevented).toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("an answer over an open file", () => {
+  it("stands before it without leaving it, though it is unsaved", async () => {
+    await atYear();
+    await open();
+    write("Mine.");
+    const was = viewer();
+    const bar = screen.getByRole("searchbox");
+    fireEvent.focus(bar);
+    fireEvent.change(bar, { target: { value: "Winter" } });
+    await waitFor(() => expect(document.querySelector("[data-search-answer]")).not.toBeNull());
+    expect(box()).toHaveAttribute("data-hidden");
+    expect(box()).toHaveAttribute("inert");
+    expect(question()).toBeNull();
+    fireEvent.keyDown(bar, { key: "Escape" });
+    fireEvent.keyDown(bar, { key: "Escape" });
+    fireEvent.click(back());
+    await waitFor(() => expect(box()).not.toHaveAttribute("data-hidden"));
+    expect(viewer()).toBe(was);
+    expect(box()).toHaveTextContent("Mine.");
+    expect(question()).toBeNull();
+  });
+});
+
+describe("the conversation beside an open file", () => {
+  /** Stands for the panel the shell brings: what is put into it lands at once. */
+  function Panel({ subject, draft }: RiverTalkProps) {
+    const [landed, land] = useState("");
+    useEffect(() => {
+      if (draft == null) return;
+      land(draft.text);
+      draft.done(null);
+    }, [draft]);
+    return (
+      <aside aria-label="Conversation">
+        about {subject?.title ?? "nothing"} <p>{landed}</p>
+      </aside>
+    );
+  }
+  const talk: JourneyShell["talk"] = { panel: async () => Panel, dictates: () => false };
+  const fold = () => fireEvent.keyDown(window, { key: "\\", code: "Backslash", altKey: true });
+
+  it("is about the file, and is the only one there", async () => {
+    await atYear({ talk });
+    await open();
+    fold();
+    const panel = await screen.findByRole("complementary", { name: "Conversation" });
+    expect(panel).toHaveTextContent("about Harbor walk");
+    expect(screen.queryByTestId("file-workspace-unfold")).toBeNull();
+    expect(document.querySelector('[data-slot="file-workspace-aside"]')).toBeNull();
+  });
+
+  it("takes the file's comments while it is open, and leaves them to the companion's window else", async () => {
+    let put: LeafViewerProps["onPutCommentsInChat"];
+    const Viewer = (props: LeafViewerProps) => {
+      put = props.onPutCommentsInChat;
+      return <div className="journey-viewer" data-testid="journey-viewer" />;
+    };
+    await atYear({ talk, LeafViewer: Viewer });
+    fireEvent.click(row(WALK));
+    fireEvent.doubleClick(row(WALK));
+    await waitFor(() => expect(viewer()).not.toBeNull());
+    expect(put).toBeUndefined();
+    fold();
+    const panel = await screen.findByRole("complementary", { name: "Conversation" });
+    await waitFor(() => expect(put).toBeDefined());
+    let placed: boolean | undefined;
+    await act(async () => {
+      void put?.("Line 3: which pier?").then((there) => (placed = there));
+    });
+    await waitFor(() => expect(placed).toBe(true));
+    expect(panel).toHaveTextContent("Line 3: which pier?");
+    fold();
+    await waitFor(() => expect(put).toBeUndefined());
+  });
+});
+
+describe("what a viewer may ask of its frame", () => {
+  /** Stands for a viewer with its own surface, as a handwritten page. */
+  function rigged() {
+    const held: { frame: FileFrame | null; mounts: number } = { frame: null, mounts: 0 };
+    function Stand({ frame, node }: LeafViewerProps) {
+      const of = frame as NonNullable<typeof frame>;
+      const stand = useSyncExternalStore(of.viewer.subscribe, of.viewer.stand);
+      useEffect(() => {
+        held.frame = of.viewer;
+        held.mounts += 1;
+      }, [of]);
+      return (
+        <div data-testid="journey-viewer" className="journey-viewer" tabIndex={-1}>
+          page of {node.title}
+          {stand.tools !== null && createPortal(<button type="button">Pen</button>, stand.tools)}
+        </div>
+      );
+    }
+    const say = (said: FileSaid | null) => act(() => held.frame?.say(said));
+    return { held, say, shell: { LeafViewer: Stand } satisfies Partial<JourneyShell> };
+  }
+  async function stood(shell: Partial<JourneyShell>, id = WALK) {
+    await atYear(shell);
+    await waitFor(() => expect(row(id)).not.toBeNull());
+    fireEvent.click(row(id));
+    fireEvent.doubleClick(row(id));
+    await waitFor(() => expect(room()).toBe("stone"));
+    await waitFor(() => expect(viewer()).not.toBeNull());
+  }
+
+  it("draws what it says in the bar, its tools on the rock, and no bar for a board", async () => {
+    const { say, shell } = rigged();
+    await stood(shell);
+    const undo = vi.fn();
+    const hung = vi.fn();
+    say({
+      title: { text: "North ridge" },
+      state: { words: "Saved here", lamp: "live" },
+      people: [
+        { id: "a", name: "Ada Stone", ink: { light: "red", dark: "pink" } },
+        { id: "b", name: "Ben", ink: { light: "red", dark: "pink" } },
+      ],
+      controls: [
+        { id: "undo", label: "Undo", icon: "u", run: undo },
+        { id: "paper", label: "Paper", at: "more", opens: "dialog", run: hung },
+        {
+          id: "pen",
+          label: "Pen only",
+          at: "more",
+          pressed: false,
+          hint: "Fingers do nothing.",
+          run() {},
+        },
+      ],
+      tools: { edge: "left", label: "Writing tools" },
+    });
+    expect(screen.getByRole("heading", { name: "North ridge" })).toBeInTheDocument();
+    expect(box()).toHaveTextContent("Saved here");
+    expect(box()).toHaveTextContent("In this file: Ada Stone, Ben");
+    fireEvent.click(inBar("Undo"));
+    expect(undo).toHaveBeenCalledOnce();
+    const tools = screen.getByRole("group", { name: "Writing tools" });
+    expect(within(tools).getByRole("button", { name: "Pen" })).toBeInTheDocument();
+    fireEvent.click(inBar("More"));
+    // A switch turns and the menu stays; what opens something closes it and hangs from More.
+    const pen = screen.getByRole("menuitemcheckbox", { name: "Pen only" });
+    expect(pen).toHaveAccessibleDescription("Fingers do nothing.");
+    fireEvent.click(pen);
+    expect(screen.getByRole("menuitemcheckbox", { name: "Pen only" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Paper" }));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(hung).toHaveBeenCalledWith(inBar("More"));
+    // The full room has its bar too, unless it is shown to a room of people.
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(screen.getByRole("heading", { name: "North ridge" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Writing tools" })).toBeNull();
+    say({ bare: true });
+    expect(screen.queryByRole("button", { name: "More" })).toBeNull();
+  });
+
+  it("changes no room under a pen, and does once it is lifted", async () => {
+    const { held, shell } = rigged();
+    await stood(shell);
+    fireEvent.pointerDown(viewer() as Element);
+    act(() => held.frame?.requestRoom("full"));
+    expect(room()).toBe("stone");
+    fireEvent.pointerUp(window);
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(held.mounts).toBe(1);
+  });
+
+  it("changes none while the viewer is busy either", async () => {
+    const { held, say, shell } = rigged();
+    await stood(shell);
+    say({ busy: true });
+    act(() => held.frame?.requestRoom("full"));
+    expect(room()).toBe("stone");
+    say({ busy: false });
+    await waitFor(() => expect(room()).toBe("full"));
+  });
+
+  it("waits for its answer at a way out, however long, and stays on a no and on a failure", async () => {
+    const { say, shell } = rigged();
+    await stood(shell);
+    let answer: (may: boolean) => void = () => {};
+    const canLeave = vi.fn(() => new Promise<boolean>((done) => (answer = done)));
+    say({ canLeave });
+    fireEvent.click(back());
+    fireEvent.click(back());
+    await settle(120);
+    expect(canLeave).toHaveBeenCalledOnce();
+    expect(room()).toBe("stone");
+    await act(async () => answer(false));
+    expect(room()).toBe("stone");
+    say({ canLeave: () => Promise.reject(new Error("no disk")) });
+    pressEscape();
+    expect(await screen.findByRole("alert")).toHaveTextContent("could not be left");
+    expect(room()).toBe("stone");
+    say({ canLeave: async () => true });
+    pressEscape();
+    await waitFor(() => expect(box()).toBeNull());
+  });
+
+  it("leaves Escape to the viewer first", async () => {
+    const { shell } = rigged();
+    await stood(shell);
+    const own = (event: Event) => event.preventDefault();
+    viewer()?.addEventListener("keydown", own);
+    pressEscape();
+    await settle();
+    expect(room()).toBe("stone");
+    viewer()?.removeEventListener("keydown", own);
+    pressEscape();
+    await waitFor(() => expect(box()).toBeNull());
+  });
+
+  it("puts another file in its place without asking, and Back leads to the first", async () => {
+    const { held, say, shell } = rigged();
+    const nodeOfEntry = vi.fn(async () => LIGHT);
+    await stood({ ...shell, nodeOfEntry });
+    const canLeave = vi.fn(async () => false);
+    say({ canLeave });
+    act(() =>
+      held.frame?.openFile({
+        server: "s",
+        domain: "tgdrive",
+        drive: "main",
+        entryId: "e-new",
+        name: "Winter light",
+      }),
+    );
+    await waitFor(() => expect(viewer()).toHaveTextContent("page of Winter light"));
+    expect(nodeOfEntry).toHaveBeenCalledWith("tgdrive", "e-new");
+    expect(canLeave).not.toHaveBeenCalled();
+    fireEvent.click(back());
+    await waitFor(() => expect(viewer()).toHaveTextContent("page of Harbor walk"));
+  });
+});
+
+describe("a file with the full room alone", () => {
+  it("opens a page of Keeperbook in its own viewer there, never as text", async () => {
+    vi.mocked(filesReadonlyGet).mockResolvedValue({
+      name: "north-ridge.page.html",
+      media_type: "text/html",
+      size_bytes: 10n,
+    } as Awaited<ReturnType<typeof filesReadonlyGet>>);
+    await atYear();
+    await waitFor(() => expect(row(LIGHT)).not.toBeNull());
+    fireEvent.click(row(LIGHT));
+    fireEvent.doubleClick(row(LIGHT));
+    await waitFor(() => expect(room()).toBe("full"));
+    await settle();
+    expect(room()).toBe("full");
+    expect(filesReadonlyText).not.toHaveBeenCalled();
+    expect(box()?.querySelector(".cm-content")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back to the stone" })).toBeNull();
+    pressEscape();
+    await waitFor(() => expect(box()).toBeNull());
+  });
+});

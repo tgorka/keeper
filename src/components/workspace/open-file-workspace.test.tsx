@@ -134,6 +134,37 @@ describe("OpenFileWorkspace (story 1.5; C1-REQ-16, C1-REQ-17, CV/AD-3, CV/AD-5, 
     expect(screen.queryByRole("separator")).toBeNull();
   });
 
+  it("has no conversation of its own on the map's stone, and keeps what stood here in the full room", async () => {
+    writeFileConversation(FILE_LINK, "t-berths");
+    const { transcriptCalls } = setupMockCompanion({});
+    const file = (alone: boolean) => (
+      <OpenFileWorkspace label="Harbor guide" fileLink={FILE_LINK} alone={alone}>
+        {({ onPutCommentsInChat }) => (
+          <div data-testid="file">{onPutCommentsInChat === undefined ? "none" : "docked"}</div>
+        )}
+      </OpenFileWorkspace>
+    );
+    const { rerender } = render(file(true));
+    const mounted = screen.getByTestId("file");
+    await new Promise((done) => setTimeout(done, 30));
+    expect(transcriptCalls).toEqual([]);
+    expect(document.querySelector('[data-slot="file-workspace-aside"]')).toBeNull();
+
+    rerender(file(false));
+    expect(await screen.findByTestId("companion-chat")).toBeInTheDocument();
+    const aside = document.querySelector('[data-slot="file-workspace-aside"]');
+    await waitFor(() => expect(mounted).toHaveTextContent("docked"));
+
+    rerender(file(true));
+    expect(aside).toHaveAttribute("inert");
+    expect(aside).toHaveAttribute("aria-hidden", "true");
+    expect(document.querySelector('[data-slot="file-workspace-aside"]')).toBe(aside);
+    expect(screen.queryByTestId("file-workspace-unfold")).toBeNull();
+    expect(mounted).toHaveTextContent("none");
+    // The file is the same element in both.
+    expect(screen.getByTestId("file")).toBe(mounted);
+  });
+
   it("picks the file's last conversation over the pinned one, shows audience above first message, and lets the user change or detach it", async () => {
     setupMockCompanion({});
     writeFileConversation(FILE_LINK, "t-dates");

@@ -70,7 +70,7 @@ function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): R
       icon,
       hint,
       disabled,
-      shortcut: keys?.replaceAll("+", " "),
+      shortcut: keys?.replace(/\+/g, " "),
       // What opens something is no switch: the menu goes, and that comes from More.
       ...(opens === undefined && pressed !== undefined ? { checked: pressed, stays: true } : {}),
       onSelect: () => run(more()),
@@ -192,7 +192,8 @@ export function FileBar(props: FileBarProps) {
                   }}
                 />
               )}
-              <span>{people[0].name}</span>
+              {/* Their first name: the whole one is said, and on the tooltip. */}
+              <span className="truncate">{people[0].name.trim().split(/\s+/)[0]}</span>
               {people.length > 1 && <span>+{people.length - 1}</span>}
             </span>
           </Who>

@@ -107,8 +107,8 @@ export function useOpenFile(detached: boolean): OpenFileState {
       door,
       leave,
       first:
-        (go, unless) =>
-        (...to) =>
+        <To extends unknown[]>(go: (...to: To) => void, unless?: (...to: To) => boolean) =>
+        (...to: To) =>
           unless?.(...to) ? go(...to) : leave(() => go(...to)),
       owns: (event) => door.current?.owns(event) ?? false,
     }),
