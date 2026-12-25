@@ -2987,11 +2987,12 @@ impl LiveSession {
     /// Send what this device has, and wait a while for the server to take it: whether it took all
     /// of it. What cannot be known was not taken.
     fn deliver(&mut self, wait: Duration) -> bool {
+        let start = Instant::now();
         let _ = self.flush_now();
         self.wait_for_outbox_drain(wait);
         // What came back refused is sent anew by this.
         let _ = self.sync_from_replica(now_ms());
-        self.wait_for_outbox_drain(wait);
+        self.wait_for_outbox_drain(wait.saturating_sub(start.elapsed()));
         self.took_all()
     }
 
@@ -3624,7 +3625,7 @@ impl LiveSession {
                                 self.source.replica.as_ref(),
                                 &self.entry_id,
                             ) {
-                                Ok(file) => file.map_or(true, |file| file.content_id == content_id),
+                                Ok(file) => file.is_none_or(|file| file.content_id == content_id),
                                 Err(_) => false,
                             };
                             if same || start.elapsed() >= FILE_ROW_WAIT {
