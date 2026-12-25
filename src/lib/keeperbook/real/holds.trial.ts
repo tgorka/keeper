@@ -15,6 +15,7 @@ const FOLLOWS = process.env.KEEPERBOOK_FOLLOWS !== "0";
 afterAll(endAll);
 
 interface Told {
+  link_state?: string;
   readonly text: string;
   readonly holds?: Record<string, number>;
   readonly opening?: string;
@@ -259,6 +260,59 @@ describe.skipIf(missing !== null)(
         // What the core itself brought over from the old opening it names.
         expect(count(later)).toEqual([1, 1, 1, 1, 1]);
         expect(later.holds?.[ann.window]).toBe(5);
+      },
+      LONG,
+    );
+
+    /** Whoever comes as the last one goes is told that the page was closed, never that they may not write. */
+    it.concurrent(
+      "one closes as the other joins and writes, forty times",
+      async () => {
+        const hands = await open("ann", "ben");
+        const [ann, ben] = hands;
+        const seen: Record<string, number> = {};
+        const unheard: string[] = [];
+        let openings = 0;
+        let last = "";
+        await ben.leave(false);
+        // Ann gives the server a while of work before she closes: there Ben comes in between, now early, now late.
+        let aim = 150;
+        for (let round = 0; round < 40; round += 1) {
+          await ann.act();
+          const from = performance.now();
+          let closed = 0;
+          const closing = ann.leave(true).then((left) => {
+            if (left.closed === true) closed = performance.now() - from;
+          });
+          await sleep(Math.max(0, aim));
+          const asked = performance.now();
+          let told = await ben.join();
+          const joined = performance.now() - from;
+          if (told.status !== "live") {
+            // Nobody is offline here: the page was closed between his being let in and his copy of it.
+            const waited = Math.round(performance.now() - asked);
+            unheard.push(
+              `round ${round}: ${told.status}, link ${told.link_state}, after ${waited} ms, closed ${closed > 0}`,
+            );
+            told = await ben.join();
+          }
+          expect(told.status).toBe("live");
+          if (told.opening !== last) openings += 1;
+          last = told.opening ?? "";
+          const { refused_code } = await ben.send(1_000 + round);
+          const said = String(refused_code ?? "taken");
+          seen[said] = (seen[said] ?? 0) + 1;
+          expect(said, `round ${round}`).not.toBe("files_live.not_editor");
+          await closing;
+          // He came too early where his being there kept it open, too late where it was closed long before.
+          aim += closed === 0 ? 25 : closed < joined ? -20 : 5;
+          await ben.leave(false).catch(() => {});
+          expect((await ann.join()).status).toBe("live");
+        }
+        console.log(
+          "holds: closed as the other wrote:",
+          JSON.stringify({ ...seen, openings, unheard }),
+        );
       },
       LONG,
     );
