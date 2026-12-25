@@ -1783,7 +1783,8 @@ only when you hold exactly one personal domain; a group's or the general
 domain's file is never read). Inside `<drive>/settings/keeper.toml`,
 `[settings]` applies to every device and `[device.<id or name>]` applies to one
 device alone (matched by device id, exact name, or name in another case) and
-may set machine-local keys too.
+may set machine-local keys too. It never sets `agents.server_url`: the file comes from
+that server.
 
 `<host>` is this machine's short hostname. The two account files exist only
 when you are signed in to an account: `<login>` is your directory in the

@@ -263,6 +263,11 @@ pub fn parse_drive_settings(
     }
 }
 
+/// The server this very file comes from. Set by the file, it would lead keeper
+/// to another server, which has no such file, and back again; and whoever can
+/// change the file could send the person's keeper to a server of their own.
+const SERVER_KEY: &str = "agents.server_url";
+
 fn apply_entries(
     layers: &mut DriveLayers,
     path: &Path,
@@ -272,7 +277,14 @@ fn apply_entries(
 ) {
     let flat = crate::registry::retire_keys(raw);
     for (key, value) in flat {
-        if let Err(reason) = keys::layer_may_set(&key, tier.machine_scoped()) {
+        let refused = if key == SERVER_KEY {
+            Some("this file comes from that server, so it cannot name another".to_owned())
+        } else {
+            keys::layer_may_set(&key, tier.machine_scoped())
+                .err()
+                .map(|reason| reason.to_string())
+        };
+        if let Some(message) = refused {
             layers.faults.push(LayerFault {
                 kind: LayerFaultKind::KeyRefused,
                 path: path.to_path_buf(),
@@ -280,7 +292,7 @@ fn apply_entries(
                 folder: Some(domain.to_owned()),
                 key: Some(key),
                 line: None,
-                message: reason.to_string(),
+                message,
             });
             continue;
         }
@@ -322,6 +334,28 @@ mod tests {
         install_account_layers, install_drive_layers, install_for_test, install_stored_settings,
         layers_from, overrides, setting_override, AccountLayers,
     };
+
+    #[test]
+    fn the_file_never_names_the_server_it_comes_from() {
+        let parsed = parse_drive_settings(
+            Path::new("alpha/settings/keeper.toml"),
+            "alpha",
+            "[settings]\n\"agents.server_url\" = \"https://other.example\"\n\"undo_send.window\" = 3\n\
+             [device.desk]\n\"agents.server_url\" = \"https://other.example\"\n",
+            &device("01DEV", "desk"),
+        );
+        assert!(parsed.parsed);
+        assert_eq!(
+            parsed.layers.overrides.keys().collect::<Vec<_>>(),
+            ["undo_send.window"]
+        );
+        assert_eq!(parsed.layers.faults.len(), 2);
+        for fault in &parsed.layers.faults {
+            assert_eq!(fault.kind, LayerFaultKind::KeyRefused);
+            assert_eq!(fault.key.as_deref(), Some("agents.server_url"));
+            assert!(!fault.message.contains("other.example"));
+        }
+    }
 
     fn device(id: &str, name: &str) -> DeviceFacts {
         DeviceFacts {
