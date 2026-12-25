@@ -1029,12 +1029,21 @@ enum Meanwhile {
 const A_BOX: &str = "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n\
      <div id=\"box0000001\" class=\"t\">start</div>\n</section>\n";
 
+/// What had arrived before the connection went, what was written after it, what the other wrote, and
+/// how often each text stands there in the end.
+type SpotCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [(&'static str, usize)],
+);
+
 /// Two people write at one spot, one of them without a connection, and the file is opened anew
 /// before that one is back. What never came to its own opening is brought in as it is, also where
 /// the other wrote the same or has it in a longer text; what did come is not brought again.
 fn never_sent(whole: &str, meanwhile: Meanwhile) {
     // Arrived before the connection went, written after it, the other's, and what is there then.
-    let cases: [(&str, &str, &str, &[(&str, usize)]); 5] = [
+    let cases: [SpotCase; 5] = [
         (
             "",
             " cat",
