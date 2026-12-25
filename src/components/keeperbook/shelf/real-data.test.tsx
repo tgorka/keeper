@@ -1,14 +1,13 @@
 /** The shelf over its real data and the session's fake drive (K3-REQ-01, K3-REQ-02, K3-REQ-03). */
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { domainsMoved } from "@/lib/domains-moved";
 import { parsePage } from "@/lib/keeperbook/format";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
 import { MemoryDisk, MemoryLocks } from "@/lib/keeperbook/session/memory-store";
 import { createShelf, type DriveRoot } from "@/lib/keeperbook/session/shelf-data";
 import type { PageEntry } from "@/lib/keeperbook/shelf";
 import type { DrawThumbnail } from "@/lib/keeperbook/thumbnail";
-import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { KeeperbookShelf } from "./index";
 import { pageText } from "./test/fake-shelf";
 
@@ -86,12 +85,10 @@ it("fills by itself when a domain is bound after it was opened, and empties when
   render(<KeeperbookShelf shelf={realShelf()} onOpenPage={vi.fn()} onLeave={null} draw={draw} />);
   await waitFor(() => expect(screen.queryByRole("button", { name: /^Tuesday/ })).toBeNull());
   roots = [{ domain: TARGET.domain, drive: "main", writable: true }];
-  // The registry is read again whenever the device's domains change; on a phone nothing in it does.
-  const registry = shellRegistryStore.getState().registry as ShellRegistryVm;
-  act(() => shellRegistryStore.getState().applyRegistry(registry));
+  act(() => domainsMoved());
   await screen.findByRole("button", { name: /^Tuesday/ });
   principal = null;
-  act(() => shellRegistryStore.getState().applyRegistry(registry));
+  act(() => domainsMoved());
   await waitFor(() => expect(screen.queryByRole("button", { name: /^Tuesday/ })).toBeNull());
 });
 
