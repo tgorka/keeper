@@ -143,7 +143,7 @@ Prerequisites the operator sets up once:
 
 ### Keeperbook on the tablet (story 4.2)
 
-What an emulator cannot say (`docs/android.md` § Keeperbook; the device tests there cover the rest). The debug APK of
+What the emulator did not say (`docs/android.md` § Device tests has what it did). The debug APK of
 `scripts/build-android-debug.sh` is enough for all of them.
 
 | id | what to do | what proves it |
@@ -152,7 +152,8 @@ What an emulator cannot say (`docs/android.md` § Keeperbook; the device tests t
 | KB-A2 | Write with the S Pen's button held; press it in the middle of a stroke; use Samsung's *Air command* setting on and off. | A stroke begun with the button held erases to its end, and no menu opens; the button in the middle changes nothing. |
 | KB-A3 | Write slowly, fast, light and hard, with a pen and with the highlighter, and look at the moment the pen lifts. | No flicker, no jump in place or width, no darker flash of the highlighter. |
 | KB-A4 | Rest the palm first, then write; turn the tablet, open split screen and go home, each in the middle of a stroke. | The palm draws nothing and ends no stroke; nothing wet is left on any screen. |
-| KB-A5 | Look at both icons in the launcher; open each cold and warm. | Two icons, each with its name; Keeperbook opens the shelf, keeper what was open. |
+| KB-A5 | Signed in, look at both icons in the launcher; open each cold and warm. | Two icons, each with its name; Keeperbook shows the shelf, also when a room was open last; keeper shows what was open. The emulator proved only that the shelf's link arrives. |
+| KB-A7 | Write on a real page: with the layer, after going to another app and back, in split screen, and with the page zoomed. | Wet ink at once each time, in the place and width of the dry one; no stroke is without wet ink. The emulator drew on a blank test page. |
 | KB-A6 | In Android's settings look for the default notes app. | Whether One UI offers keeper there at all, and that a new note from the pen opens the shelf after unlocking. |
 
 ## A NanoKVM (4)
