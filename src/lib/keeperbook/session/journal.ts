@@ -4,7 +4,7 @@
  * a journal, and nothing else may say "saved on this device" than {@link Journal.kept}.
  */
 import { logFailure } from "@/lib/failure";
-import type { Erased, PageAct } from "../acts";
+import { type Erased, type PageAct, revisionOf } from "../acts";
 import {
   type Handed,
   type JournalAct,
@@ -287,7 +287,7 @@ export class Journal {
 
   /** These were seen to go from the page, each at its revision. */
   saw(erased: Erased): void {
-    if (!this.holdsWork || !this.textKept) return;
+    if (!this.holdsWork) return;
     this.now = { ...this.now, erased: { ...this.now.erased, ...erased } };
     void this.writeHead();
   }
@@ -326,10 +326,18 @@ export class Journal {
   confirmed(g: number, since = 0): void {
     const left = (one: { g: number }) => one.g <= since || one.g > g;
     const acts = this.acts.filter(left);
+    // The kept page is from before them, and stays on the disk until the next act brings another.
+    const erased: Record<string, number> = { ...this.now.erased };
+    for (const { act } of this.acts.filter((one) => !left(one))) {
+      for (const { id, before, after } of act.elements) {
+        if (after !== null) delete erased[id];
+        else if (before !== null) erased[id] = revisionOf(before.line);
+      }
+    }
     const handed = this.now.handed.filter((one) => one.g > g || one.since < since);
     if (acts.length === this.acts.length && handed.length === this.now.handed.length) return;
     this.acts = acts;
-    this.now = { ...this.now, handed };
+    this.now = { ...this.now, handed, erased };
     if (this.unanswered !== null && this.unanswered.g <= g) this.unanswered = null;
     // The next act brings the page as it is then: one from before would hold what was erased since.
     this.textKept = false;

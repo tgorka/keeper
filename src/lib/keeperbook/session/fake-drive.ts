@@ -733,6 +733,11 @@ export class FakeDrive {
     }
     const splices = input.splices as { from: number; to: number; insert: string }[];
     const editId = Number(input.client_edit_id);
+    if (splices.length > 0 && Number(input.base_version) < 1) {
+      const refused_code = "files_live.resync";
+      const { text } = local;
+      return { ...this.liveState(id, local), accepted: false, text, flushed: false, refused_code };
+    }
     if (splices.length > 0) {
       const since = local.history.slice(Number(input.base_version) - 1);
       const length = since.length === 0 ? local.text.length : since[0].length;

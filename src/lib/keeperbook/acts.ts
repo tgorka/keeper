@@ -74,6 +74,12 @@ export function actBetween(
   return act;
 }
 
+/** The revision of the element on a line. */
+export function revisionOf(line: string): number {
+  const token = readLine(line).tokens.find((one) => one.t === "element");
+  return token?.t === "element" ? token.rev : 0;
+}
+
 /** The element of a line that was written down, in the band it stood in. */
 function read(kept: Stood | null): PageElement | null {
   if (kept === null) return null;
@@ -142,6 +148,23 @@ function carryWords(was: string, wanted: string, theirs: string): string {
   return carryOver(base, mine, there).join("");
 }
 
+interface Span {
+  readonly word: string;
+  readonly from: number;
+  readonly to: number;
+}
+
+/** The words of some letters, and where among them each stands. */
+function spansOf(letters: readonly string[]): Span[] {
+  // The space the first one is given is not among them.
+  let end = -1;
+  return wordTokens(letters.join("")).map((word) => {
+    const from = Math.max(0, end);
+    end += htmlTokens(word).length;
+    return { word, from, to: end };
+  });
+}
+
 /** One act on a box's words, as letters. */
 interface Typed {
   readonly before: readonly string[];
@@ -169,15 +192,43 @@ function arrivedWords(
   let state: readonly string[] = acts[0].before;
   const theirs = wordTokens(now.join(""));
   const go = (next: readonly string[], whose: (letters: readonly string[]) => (typeof own)[0]) => {
+    const [was, is] = [spansOf(state), spansOf(next)];
     const flags: typeof own = [];
-    let at = 0;
-    for (const { from, to, insert } of diffTokens(state, next)) {
-      for (; at < from; at += 1) flags.push(own[at] ?? null);
+    const keep = (at: number, to: number) => {
+      for (; at < to; at += 1) flags.push(own[at] ?? null);
+    };
+    const put = (letters: readonly string[]) => {
+      if (letters.length === 0) return;
+      const mark = whose(letters);
+      for (const _ of letters) flags.push(mark);
+    };
+    const same = (before: Span, after: Span) => {
+      // The first word of a box has no space before it, and gets one when another comes there.
+      const more = after.to - after.from - (before.to - before.from);
+      if (more > 0) put(next.slice(after.from, after.from + more));
+      keep(before.from + Math.max(0, -more), before.to);
+    };
+    let [at, there] = [0, 0];
+    const words = (spans: readonly Span[]) => spans.map(({ word }) => word);
+    // By whole words first, or a new one takes the letters it begins with from the next: `the` before `then`.
+    for (const { from, to, insert } of diffTokens(words(was), words(is))) {
+      for (; at < from; at += 1, there += 1) same(was[at], is[there]);
+      const place = { from: is[there]?.from ?? next.length, to: is[there + insert.length - 1]?.to };
+      const added = insert.length === 0 ? [] : next.slice(place.from, place.to);
+      const start = was[from]?.from ?? state.length;
+      let letter = start;
+      const old = from === to ? [] : state.slice(start, was[to - 1].to);
+      for (const edit of old.length === 0 ? [] : diffTokens(old, added)) {
+        keep(letter, start + edit.from);
+        letter = start + edit.to;
+        put(edit.insert);
+      }
+      if (old.length === 0) put(added);
+      else keep(letter, start + old.length);
       at = to;
-      const mark = insert.length === 0 ? null : whose(insert);
-      for (const _ of insert) flags.push(mark);
+      there += insert.length;
     }
-    for (; at < state.length; at += 1) flags.push(own[at] ?? null);
+    for (; at < was.length; at += 1, there += 1) same(was[at], is[there]);
     [own, state] = [flags, next];
   };
   /**
@@ -188,13 +239,8 @@ function arrivedWords(
     // Without what strayed, as the box is without it at its place.
     const kept = after.filter((_, at) => own[at] !== "strayed");
     const flags = own.filter((flag) => flag !== "strayed").map((flag) => flag === "mine");
-    const words = wordTokens(kept.join(""));
-    let end = -1;
-    const letters = words.map((word) => {
-      const from = Math.max(0, end);
-      end += htmlTokens(word).length;
-      return { from, to: end };
-    });
+    const letters = spansOf(kept);
+    const words = letters.map(({ word }) => word);
     return diffTokens(words, theirs).some(({ from, to, insert }) => {
       const whole: string[] = [];
       let [part, mine]: [string[], boolean[]] = [[], []];
@@ -207,7 +253,7 @@ function arrivedWords(
         if (isWord && text.every((one, i) => its[i] || SPACE.test(one))) whole.push(words[at]);
         else [part, mine] = [part.concat(text), mine.concat(its)];
       }
-      if (!typedOn(whole, insert)) return true;
+      if (!written(whole, insert)) return true;
       return (
         mine.includes(true) &&
         diffTokens(part, htmlTokens(insert.join(""))).some((edit) =>
@@ -405,12 +451,19 @@ function carriedMeta(before: PageMeta, after: PageMeta, now: PageMeta): PageMeta
 const within = (words: readonly string[], others: readonly string[]): boolean =>
   eachIn(words, others, (word, other) => word.length > 1 && other.startsWith(word));
 
-/** The same where both sides may have typed on: `cat` in `concat`, not in `cart` and not in `can at`. */
-const typedOn = (words: readonly string[], others: readonly string[]): boolean =>
-  eachIn(words, others, (word, other) =>
-    // One letter of these is in many words; one of a script that writes whole words with it is not.
-    /^[a-z\d]$/i.test(word) ? other.startsWith(word) : other.includes(word),
+/**
+ * Whether each of these words is there as it was written: `the` is not in `other`, nor in `then`. Scripts that put no space
+ * between words have it wherever its letters stand together.
+ */
+const written = (words: readonly string[], others: readonly string[]): boolean =>
+  eachIn(
+    words,
+    others,
+    (word, other) => !/[\p{L}\d]/u.test(word.replace(SPACELESS, "")) && other.includes(word),
   );
+
+const SPACELESS =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
 
 function eachIn(
   words: readonly string[],
