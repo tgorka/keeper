@@ -129,25 +129,43 @@ pub(crate) fn read_runtime(
     Err(CompanionError::NotYours)
 }
 
-/// Whether `pid` names a process that lives.
-fn alive(pid: Option<i64>) -> bool {
+/// Whether a runtime file's `pid` lives and whether this user may signal it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PidState {
+    /// No such live process (or invalid / non-positive pid).
+    Dead,
+    /// Live process that this user can signal (`kill(pid, 0) == 0`).
+    Owned,
+    /// Live process that refused `kill(pid, 0)` with `EPERM`, proving another
+    /// user owns it (CO/AD-2): never memoized so socket/peer ownership checks
+    /// fail closed with `NotYours`.
+    Foreign,
+}
+
+/// Whether `pid` names a process that lives, and whether this user owns it.
+fn pid_state(pid: Option<i64>) -> PidState {
     let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
-        return false;
+        return PidState::Dead;
     };
     #[cfg(unix)]
     {
         // 0 and below name process groups, not a process.
         let Some(pid) = rustix::process::Pid::from_raw(pid).filter(|_| pid > 0) else {
-            return false;
+            return PidState::Dead;
         };
         match rustix::process::test_kill_process(pid) {
-            Ok(()) | Err(rustix::io::Errno::PERM) => true,
-            Err(_) => false,
+            Ok(()) => PidState::Owned,
+            Err(rustix::io::Errno::PERM) => PidState::Foreign,
+            Err(_) => PidState::Dead,
         }
     }
     #[cfg(not(unix))]
     {
-        pid > 0
+        if pid > 0 {
+            PidState::Owned
+        } else {
+            PidState::Dead
+        }
     }
 }
 
@@ -278,6 +296,9 @@ pub(crate) fn facts(body: &[u8], base: &Base) -> Result<ServerFacts, CompanionEr
 pub(crate) struct RuntimeCheck {
     pub home: PathBuf,
     pub pid: i64,
+    /// `true` only when `kill(pid, 0)` succeeded (`Ok(())` on Unix), never when
+    /// it returned `EPERM` (which proves another user owns the PID, CO/AD-2).
+    pub pid_owned: bool,
     pub origin: String,
     pub places: Vec<Base>,
 }
@@ -290,14 +311,17 @@ pub(crate) fn check_runtime(inner: &Inner) -> Result<RuntimeCheck, CompanionErro
         .t3()
         .ok_or(CompanionError::NotRunning)?;
     let (home, runtime) = read_runtime(&home, inner.uid)?;
-    let Some(pid) = runtime.pid.filter(|pid| alive(Some(*pid))) else {
-        return Err(CompanionError::NotRunning);
+    let (pid, pid_owned) = match (runtime.pid, pid_state(runtime.pid)) {
+        (Some(pid), PidState::Owned) => (pid, true),
+        (Some(pid), PidState::Foreign) => (pid, false),
+        (_, PidState::Dead) | (None, _) => return Err(CompanionError::NotRunning),
     };
     let places = places(&runtime)?;
     let origin = runtime.origin.ok_or(CompanionError::NotRunning)?;
     Ok(RuntimeCheck {
         home,
         pid,
+        pid_owned,
         origin,
         places,
     })

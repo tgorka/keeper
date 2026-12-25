@@ -242,6 +242,10 @@ fn spec(local: &LocalDispatcher, operation: &str) -> Option<&'static OperationSp
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const A2UI_MODULE: &str = "a2ui";
 
+/// The companion module, whose device switch lives in `wire/state.db`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const COMPANION_MODULE: &str = "companion";
+
 /// How long an `a2ui.*` operation waits for the store's opening to settle:
 /// past the sync target's link wait (ten seconds, `crate::a2ui_sync`) and
 /// the open itself, so only an opening that never comes runs into it.
@@ -296,10 +300,12 @@ pub(crate) async fn wait_for_binding(
 /// window waits (bounded) for its attach to `keeperd` (story E02 S3); in
 /// process, an `a2ui.*` operation in a process that opens the A2UI store
 /// waits for the opening to settle first (the module answers for itself
-/// after it), and any operation that reads a binding waits for the first
-/// one ([`wait_for_binding`]): a present operation dispatched against the
-/// start's list, or a binding made before the agents server's start, would
-/// answer an empty domain list.
+/// after it), a `companion.*` operation waits for `wire/state.db` to settle
+/// (`wire::state_opened`, ~1–2 ms) so `StateSwitch` does not falsely read
+/// `off` before the store opens, and any operation that reads a binding waits
+/// for the first one ([`wait_for_binding`]): a present operation dispatched
+/// against the start's list, or a binding made before the agents server's
+/// start, would answer an empty domain list.
 pub(crate) async fn ready(operation: &str) -> Result<Transport, CoreError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::shell_mode::is_shell() {
@@ -317,6 +323,9 @@ pub(crate) async fn ready(operation: &str) -> Result<Transport, CoreError> {
             let _ = crate::a2ui_store::opened(OPEN_WAIT).await;
         }
         if let Ok(core) = crate::shell_registry::core() {
+            if module == COMPANION_MODULE && !core.state_ready() {
+                let _ = crate::wire::state_opened(BIND_WAIT).await;
+            }
             wait_for_binding(&core, operation, BIND_WAIT).await;
         }
     }

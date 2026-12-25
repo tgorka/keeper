@@ -330,7 +330,16 @@ impl T3Server {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn cached_place(&self, checked: &discover::RuntimeCheck, now_ms: u64) -> Option<Found> {
+    pub(crate) fn cached_place(
+        &self,
+        checked: &discover::RuntimeCheck,
+        now_ms: u64,
+    ) -> Option<Found> {
+        // CO/AD-2 (INV-2): a live PID that refused `kill(pid, 0)` with `EPERM`
+        // is owned by another user and must never reuse the memo.
+        if !checked.pid_owned {
+            return None;
+        }
         let memo = self
             .inner
             .place_memo
@@ -367,9 +376,21 @@ impl T3Server {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(found.facts.environment_id.clone());
-        if found.facts.protocol != PROTOCOL {
-            self.clear_place_memo();
+        let mut memo = self
+            .inner
+            .place_memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stale = found.facts.protocol != PROTOCOL
+            || memo.as_ref().is_some_and(|entry| {
+                entry.found.facts.environment_id != found.facts.environment_id
+                    || entry.found.base != found.base
+                    || entry.found.home != found.home
+            });
+        if stale {
+            *memo = None;
         }
+        drop(memo);
         Ok(found)
     }
 
@@ -379,10 +400,10 @@ impl T3Server {
     ///
     /// Always runs the local ownership, trust, liveness, and loopback URL
     /// checks on `userdata/server-runtime.json`. Reuses [`MemoFound`] only
-    /// when `(pid, origin)` matches and fewer than [`PLACE_MEMO_MS`] ms have
-    /// elapsed. Calls that carry credentials or reach linked environments
-    /// never call this and always run [`Self::speaking`] + [`peer::connect`]
-    /// (CO/AD-2).
+    /// when the PID is owned by this user (`pid_owned`), `(pid, origin)`
+    /// matches, and fewer than [`PLACE_MEMO_MS`] ms have elapsed. Calls that
+    /// carry credentials or reach linked environments never call this and
+    /// always run [`Self::speaking`] + [`peer::connect`] (CO/AD-2).
     pub(crate) async fn speaking_uncredentialed(&self) -> Result<Found, CompanionError> {
         let checked = match discover::check_runtime(&self.inner) {
             Ok(checked) => checked,
@@ -396,6 +417,7 @@ impl T3Server {
             return Ok(found);
         }
         let pid = checked.pid;
+        let pid_owned = checked.pid_owned;
         let origin = checked.origin.clone();
         let found = match bounded(
             self.inner.timing.probe,
@@ -419,17 +441,21 @@ impl T3Server {
             self.clear_place_memo();
             return Err(CompanionError::WrongVersion(found.facts.version));
         }
-        let at_ms = self.now_ms();
-        *self
-            .inner
-            .place_memo
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(MemoFound {
-            pid,
-            origin,
-            found: found.clone(),
-            at_ms,
-        });
+        if pid_owned {
+            let at_ms = self.now_ms();
+            *self
+                .inner
+                .place_memo
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(MemoFound {
+                pid,
+                origin,
+                found: found.clone(),
+                at_ms,
+            });
+        } else {
+            self.clear_place_memo();
+        }
         Ok(found)
     }
 

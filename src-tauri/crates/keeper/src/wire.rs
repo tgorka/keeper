@@ -78,6 +78,23 @@ static LOCK: OnceLock<Arc<DataLock>> = OnceLock::new();
 /// embedded core's slot (`keeper_daemon::StateSlot`).
 pub(crate) static STATE: OnceLock<Arc<keeper_daemon::state::StateStore>> = OnceLock::new();
 
+/// `true` once [`open_state`] or [`serves_nothing`] has finished settling
+/// [`STATE`]: what [`state_opened`] waits for so early embedded `companion.*`
+/// calls do not read `companion.enabled` as `false` while `wire/state.db` is
+/// still opening.
+static STATE_SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// Marks [`STATE_SETTLED`] on drop so every path out of [`open_state`] settles
+/// waiters.
+struct StateSettles;
+
+impl Drop for StateSettles {
+    fn drop(&mut self) {
+        STATE_SETTLED.send_replace(true);
+    }
+}
+
 /// The embedded core's `wire/state.db` slot, answering `host`.
 pub(crate) fn state_slot(host: keeper_daemon::HostState) -> keeper_daemon::StateSlot {
     keeper_daemon::StateSlot {
@@ -91,10 +108,24 @@ pub(crate) fn state() -> Option<Arc<keeper_daemon::state::StateStore>> {
     STATE.get().cloned()
 }
 
+/// `wire/state.db`, once its opening has settled: at once when [`STATE`] is
+/// already open, else after waiting up to `wait` for [`open_state`] or
+/// [`serves_nothing`] to finish. `None` when no store opened or `wait`
+/// elapsed.
+pub(crate) async fn state_opened(wait: Duration) -> Option<Arc<keeper_daemon::state::StateStore>> {
+    if let Some(store) = state() {
+        return Some(store);
+    }
+    let mut settled = STATE_SETTLED.subscribe();
+    let _ = tokio::time::timeout(wait, settled.wait_for(|done| *done)).await;
+    state()
+}
+
 /// Open `wire/state.db` under `lock` (its one-time migration first) into
 /// [`STATE`]. A store that does not open is logged: the switches then read
 /// off and Settings changes nothing.
 pub(crate) async fn open_state(lock: Arc<DataLock>) {
+    let _settles = StateSettles;
     let opened = tauri::async_runtime::spawn_blocking(move || {
         let store = keeper_daemon::state::StateStore::open(&lock)?;
         // Story E05 S2 (D-3): the embedded app holds the store too, so the
@@ -513,6 +544,7 @@ pub(crate) fn stop_search_for_quit() {
 /// otherwise it binds nothing. Either way a call waiting for the store or
 /// the first binding answers without waiting out its bound.
 pub(crate) fn serves_nothing(data_dir: Option<PathBuf>) {
+    STATE_SETTLED.send_replace(true);
     crate::a2ui_store::none_opens();
     let Ok(core) = crate::shell_registry::core() else {
         return;
