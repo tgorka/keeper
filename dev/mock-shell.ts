@@ -206,7 +206,10 @@ import {
   keeperbookEntries,
   keeperbookGet,
   keeperbookHas,
+  keeperbookNode,
+  keeperbookOnRiver,
   keeperbookText,
+  keeperbookView,
   keeperbookWatch,
 } from "./keeperbook-fixture";
 import { leftOutMockHandlers } from "./left-out-fixture";
@@ -11007,8 +11010,24 @@ function riverCall(operation: string, input: unknown): Promise<unknown> {
       });
     }
   }
+  if (operation === "graph.view_node") {
+    const node = String((input as { node?: unknown } | null)?.node ?? "");
+    return riverFake.call(operation, input).then((model) => keeperbookView(node, model));
+  }
   return riverFake.call(operation, input);
 }
+if (new URLSearchParams(window.location.search).has("keeperbook")) {
+  keeperbookOnRiver(() => riverFake.emit());
+}
+const graphHandlers = graphMockHandlers();
+/** With Keeperbook on the river its pages have their nodes there. */
+const mockGraphHandlers: typeof graphHandlers = {
+  ...graphHandlers,
+  graph_node_of_entry: (payload: Record<string, unknown>) => {
+    const node = keeperbookNode(String(payload.entryId ?? ""));
+    return node === null ? graphHandlers.graph_node_of_entry(payload) : { node: { id: node } };
+  },
+} as typeof graphHandlers;
 const a2uiFake = createMemoryA2uiTransport();
 const coreWatches = new Map<number, () => void>();
 let coreWatchSeq = 0;
@@ -11702,7 +11721,7 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   ...homeHandlers,
   ...wireHandlers,
   ...a2uiHandlers,
-  ...graphMockHandlers(),
+  ...mockGraphHandlers,
   ...placesMockHandlers(),
   ...logsHandlers,
   ...leftOutMockHandlers,
