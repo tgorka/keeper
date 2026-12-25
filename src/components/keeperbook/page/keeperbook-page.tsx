@@ -37,7 +37,7 @@ import {
 } from "@/lib/keeperbook/types";
 import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
 import { cn } from "@/lib/utils";
-import type { FileFrame } from "@/lib/viewers/file-frame";
+import type { FileFrame, FileRoom } from "@/lib/viewers/file-frame";
 import { PageSurface } from "../canvas/page-surface";
 import type { PeerSign } from "../canvas/peer-mark";
 import { isIdleTouch } from "../canvas/pointer-input";
@@ -543,17 +543,24 @@ function OpenPage(props: KeeperbookPageProps) {
     surface.current?.fitWidth();
   }, [doc.meta.width]);
 
+  /** The room the board was asked for in. */
+  const cameFrom = useRef<FileRoom | null>(null);
   const enterBoard = () => {
     closeMenu();
     // A board is shown to others: it takes the window if it can have it.
-    if (stand?.rooms.includes("full")) fileFrame?.requestRoom("full");
+    if (stand?.rooms.includes("full")) {
+      cameFrom.current = stand.room;
+      fileFrame?.requestRoom("full");
+    }
     setBoard("open");
   };
   const leaveBoard = useCallback(() => {
     const { tool: present, before, choose } = tools.getState();
     if (present === "pointer") choose(before);
     setBoard(null);
-  }, [tools]);
+    if (cameFrom.current === "stone") fileFrame?.requestRoom("stone");
+    cameFrom.current = null;
+  }, [tools, fileFrame]);
 
   const [noticeAtTop, setNoticeAtTop] = useState(false);
   const strip = useRef<HTMLDivElement>(null);
@@ -827,6 +834,11 @@ function OpenPage(props: KeeperbookPageProps) {
   useEffect(() => {
     if (root !== null && ready && !root.contains(document.activeElement)) focusPage();
   }, [root, ready]);
+  // What had the focus may have gone with the other room, and the frame gives it to what is around the page then.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only another room asks this
+  useEffect(() => {
+    if (stand !== null && root !== null && document.activeElement?.contains(root)) focusPage();
+  }, [stand?.room, stand?.tools]);
 
   /** `null` when it is done, else the newer name somebody gave it. Whoever writes the file compares, and only then writes. */
   const rename = async (title: string, over: string): Promise<string | null> => {
@@ -942,6 +954,8 @@ function OpenPage(props: KeeperbookPageProps) {
   useSaid(fileFrame, {
     canLeave,
     busy: fold.writing,
+    // Nothing but the page on the wall: the way out is the board's own.
+    bare: boardOn,
     state: save,
     people: people.map((person) => {
       const { ink } = person.sign;

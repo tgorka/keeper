@@ -24,13 +24,13 @@ export function barControls(of: {
 }): readonly FileControl[] {
   const { writable, percent, paper } = of;
   const history = [
-    { id: "undo", label: "Undo", back: true, can: of.canUndo, keys: "Control+Z Meta+Z" },
+    { id: "undo", label: "Undo", back: true, can: of.canUndo, keys: "Control+Z" },
     {
       id: "redo",
       label: "Redo",
       back: false,
       can: of.canRedo,
-      keys: "Control+Shift+Z Meta+Shift+Z",
+      keys: "Control+Shift+Z",
     },
   ] as const;
   return [
@@ -66,7 +66,7 @@ export function barControls(of: {
           {
             id: "zoom-in",
             label: "Zoom in",
-            keys: "+",
+            keys: "= Plus",
             group: "zoom",
             icon: <Icon name="plus" className="size-4" />,
             disabled: !canZoom(percent, false),

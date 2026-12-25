@@ -16,7 +16,7 @@ export interface NotebookBarProps {
    * Opens a page that was made this moment, before the map knows it. Its node comes by itself, and `graph.watch` tells the
    * river of it.
    */
-  readonly onOpenPage: (page: PagePlace) => void;
+  readonly onOpenPage: (page: PagePlace) => void | Promise<void>;
   /** Why no page was made, in a sentence; `null` when the next one is tried. */
   readonly onRefuse: (sentence: string | null) => void;
   readonly shelf?: Shelf;
@@ -40,7 +40,7 @@ export function NotebookBar({
     onRefuse(null);
     try {
       const page = await shelf.createPage(notebook, notebook.writable ? notebook : null);
-      onOpenPage(placeOfEntry(page));
+      await onOpenPage(placeOfEntry(page));
     } catch (error: unknown) {
       onRefuse(refusal("keeperbook.riverNewPage", "Couldn’t make a new page.", error));
     } finally {

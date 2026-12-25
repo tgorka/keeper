@@ -91,6 +91,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
+import { mayBeNotebook, pageRowTitle } from "@/lib/keeperbook/river/page-row";
 import {
   agentShown,
   registerRiverShowHost,
@@ -100,6 +101,7 @@ import {
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
+import type { PagePlace } from "@/lib/stores/keeperbook";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -150,6 +152,7 @@ import {
 import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
+import { hasPageParts, PagePartsContext, pagePartsOf } from "./page-parts";
 import { Pager } from "./pager";
 import type { Opened, Pin, PlaceTarget, PlaceVm, SavedSearch } from "./places/contract";
 import { type Flag, PinButton, PlaceFlags, ReplaceFlag } from "./places/flags";
@@ -193,6 +196,7 @@ import {
   LEAVE_OUT,
   NODE_COMPANION_ENTRIES,
   OPEN_FILE,
+  OPEN_MADE,
   openerOf,
   PROMOTE_DIALOG,
   RELATION_NOTE,
@@ -216,7 +220,7 @@ import {
   type StoneBox,
   useRowBoxes,
 } from "./river-edges";
-import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
+import { type KeptTops, type MaybeNotebook, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
 import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
@@ -458,6 +462,8 @@ function JourneyMap(
       windowsOpen: "desktop" | "mobile" | false;
       onInspectHit(hit: FinderHit): void;
       onPickHit(hit: FinderHit): void;
+      /** Opens a page of Keeperbook the map may have no node of yet. Absent where no notebook is shown. */
+      onOpenPage?(page: PagePlace): Promise<void>;
       onNewFile(stone: GraphRiverStoneVm): void;
       onNewFolder(stone: GraphRiverStoneVm): void;
       bankOffset: number;
@@ -1103,6 +1109,20 @@ function JourneyMap(
       ? ((bankMetrics.height - trackThumbHeight) * clampedThumbOffset) / maxScrollOffset
       : 0;
 
+  /** The stone `id` where it may be a notebook of Keeperbook: a folder of one drive in a folder of that name. */
+  const maybeNotebook = (id: string): MaybeNotebook | null => {
+    const { path } = frame;
+    const above = path[path.findIndex((node) => node.id === id) - 1];
+    const lies = atlas?.placesOf(id) ?? [];
+    if (props.onOpenPage === undefined || !mayBeNotebook(above?.title) || lies.length !== 1)
+      return null;
+    const [{ drive, id: node }] = lies;
+    return {
+      at: { server: drive.server, domain: drive.domain, node },
+      onOpenPage: props.onOpenPage,
+    };
+  };
+
   const renderStone = ({ stone, place: at, slot }: PlacedStone) =>
     at === "river" && found !== null && answerStone !== null ? (
       <answerStone.SearchStone
@@ -1170,6 +1190,7 @@ function JourneyMap(
         tops={tops}
         pin={props.pin}
         strip={props.strip}
+        notebook={maybeNotebook(stone.node.id)}
         returnedTo={props.returnedTo}
         reveal={props.reveal}
         onRevealed={props.onRevealed}
@@ -1890,6 +1911,21 @@ export default function RiverView({
     inspectedPlaces.find(({ drive }) => driveKey(drive) === inspectIn) ??
     inspectedPlaces[0] ??
     null;
+  const pageParts = pagePartsOf(shell?.keeperbook);
+  const inspectedHit = standing
+    ? picked?.placed
+    : finder.results.hits.find(({ node }) => node.id === inspected);
+  const inspectedPage =
+    inspectedAt !== null &&
+    inspectedHit != null &&
+    hasPageParts(pageParts) &&
+    pageRowTitle(inspectedHit.node.title, inspectedHit.fileExtension) !== null
+      ? {
+          server: inspectedAt.drive.server,
+          domain: inspectedAt.drive.domain,
+          node: inspectedAt.id,
+        }
+      : null;
   const inspector = useRef<Inspector | null>(null);
   const incomingShown = river.asked.selected !== null && river.asked.selected === inspected;
 
@@ -3154,6 +3190,25 @@ export default function RiverView({
     if (openLeaf?.node.id !== place.id) file.leave(put);
     else if (!filed) put();
   };
+
+  /** Opens a page by its entry, as one made this moment, once the map has it. */
+  const openPage = async ({ domain, entryId, title }: PagePlace) => {
+    const nodeOfEntry = shell?.nodeOfEntry;
+    const asked = walk.press();
+    const gone = () => asked !== walk.ticket();
+    if (nodeOfEntry === undefined || !(await came(OPEN_MADE, setRefusal)) || gone()) return;
+    await OPEN_MADE.get()?.({
+      at: { domain, entryId, name: title },
+      nodeOfEntry,
+      onLink: (link) => places.links.read(link),
+      onOpen: (node, path) => openedNow.current(node, path, "inside"),
+      refuse: setRefusal,
+      gone,
+    });
+  };
+  /** The map goes on while it waits: what opens the page is the newest. */
+  const openedNow = useRef(openViewer);
+  openedNow.current = openViewer;
 
   /**
    * New window (E02-REQ-32) on stone `id`: the stone a key or button is on (a row's own stone — a
@@ -4489,535 +4544,554 @@ export default function RiverView({
 
   return (
     <DriveLookContext value={look}>
-      <section
-        ref={viewRef}
-        className="journey-view"
-        data-layout="journey"
-        aria-label="River"
-        data-motion={ambience.motion ? "full" : "reduce"}
-        data-light={ambience.light}
-        data-ambient={ambience.ambient}
-        onKeyDownCapture={wentOn}
-        onPointerDownCapture={wentOn}
-        onKeyDown={onViewKeyDown}
-        onMouseUp={(event) => {
-          const step = modalOpen ? null : pointerStep(event.nativeEvent);
-          if (step === null) return;
-          event.preventDefault();
-          event.stopPropagation();
-          onPlacesKey(step);
-        }}
-        // A press gives a button no focus in a Mac's webview.
-        onPointerDown={(event) => goneTo(event.target)}
-        onFocus={(event) => {
-          if (event.target.closest(MENU) !== null && held.current?.closest(MENU) == null) {
-            beforeMenu.current = held.current;
-          }
-          held.current = event.target;
-          goneTo(event.target);
-          const wanted = focusAfter.current;
-          if (wanted !== null && !event.target.matches(wanted)) focusAfter.current = null;
-          // Nor is a row still being looked for brought to a person who is typing.
-          if (!isTyping(event.target)) return;
-          setReveal(null);
-          setRevealFound(null);
-        }}
-      >
-        {pairing && (
-          <ShareSelection
-            surface="journey"
-            pairing={pairing}
-            rows={frame && status === "ready" && !error && !modalOpen ? journeyRows : []}
-          />
-        )}
-        {refusal !== null && (
-          <div
-            role="alert"
-            className="journey-error"
-            inert={modalOpen}
-            aria-hidden={file.covers || undefined}
-          >
-            <p>{refusal}</p>
-            <button type="button" className="journey-error-retry" onClick={() => setRefusal(null)}>
-              Dismiss
-            </button>
-          </div>
-        )}
-        {/* While the file workspace or a modal stands over the map, the map behind it is inert. */}
-        {error !== null && (
-          <div
-            role="alert"
-            className="journey-error"
-            inert={modalOpen}
-            aria-hidden={file.covers || undefined}
-          >
-            <p>{error}</p>
-            <button type="button" className="journey-error-retry" onClick={retryRead}>
-              Retry
-            </button>
-          </div>
-        )}
-        {TopicDialog !== null && topics !== null && (
-          <TopicDialog
-            state={topics}
-            client={client}
-            onState={setTopics}
-            onChanged={refresh}
-            onRefused={setRefusal}
-          />
-        )}
-        <div className="journey-body" inert={modalOpen} aria-hidden={file.covers || undefined}>
-          <div className="journey-map-shell">
-            <nav
-              ref={mapRef}
-              className="journey-map"
-              aria-label={`River map, ${pathLabel(path, mapName)}`}
-              aria-busy={status === "loading"}
-              data-lantern={ambience.hot >= 0 ? "" : undefined}
-              onKeyDown={onKeyDown}
-              onContextMenu={openMapContextMenu}
-              onPointerEnter={ambience.handlers.onPointerEnter}
-              onPointerMove={ambience.handlers.onPointerMove}
-              onPointerLeave={ambience.handlers.onPointerLeave}
-              onMouseDown={(event) => {
-                foldedByPress.current = false;
-                if (event.button !== 0 || !search.unfolded || !onScenery(event.target)) return;
-                // Pressing the scenery folds the bar and does nothing else: kept from moving focus to
-                // the page, the press leaves it where Escape would.
-                event.preventDefault();
-                foldedByPress.current = true;
-                leaveBar("bar");
-              }}
-              onClick={(event) => {
-                if (foldedByPress.current) {
-                  foldedByPress.current = false;
-                  return;
-                }
-                if (search.unfolded && onScenery(event.target)) {
-                  leaveBar("bar");
-                  return;
-                }
-                ambience.handlers.onClick(event);
-                // The map's own selection waits for the search to end.
-                if (standing) {
-                  if (onScenery(event.target)) setPickedId(null);
-                  return;
-                }
-                if (
-                  selectedRow !== null &&
-                  !filed &&
-                  event.target instanceof Element &&
-                  event.target.closest(
-                    ".journey-search, .journey-stone, .journey-label, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike-layer, button, a, input, select, textarea, [role='link']",
-                  ) === null
-                ) {
-                  setSelection(null);
-                  river.showIncoming(null);
-                }
-              }}
+      <PagePartsContext value={pageParts}>
+        <section
+          ref={viewRef}
+          className="journey-view"
+          data-layout="journey"
+          aria-label="River"
+          data-motion={ambience.motion ? "full" : "reduce"}
+          data-light={ambience.light}
+          data-ambient={ambience.ambient}
+          onKeyDownCapture={wentOn}
+          onPointerDownCapture={wentOn}
+          onKeyDown={onViewKeyDown}
+          onMouseUp={(event) => {
+            const step = modalOpen ? null : pointerStep(event.nativeEvent);
+            if (step === null) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onPlacesKey(step);
+          }}
+          // A press gives a button no focus in a Mac's webview.
+          onPointerDown={(event) => goneTo(event.target)}
+          onFocus={(event) => {
+            if (event.target.closest(MENU) !== null && held.current?.closest(MENU) == null) {
+              beforeMenu.current = held.current;
+            }
+            held.current = event.target;
+            goneTo(event.target);
+            const wanted = focusAfter.current;
+            if (wanted !== null && !event.target.matches(wanted)) focusAfter.current = null;
+            // Nor is a row still being looked for brought to a person who is typing.
+            if (!isTyping(event.target)) return;
+            setReveal(null);
+            setRevealFound(null);
+          }}
+        >
+          {pairing && (
+            <ShareSelection
+              surface="journey"
+              pairing={pairing}
+              rows={frame && status === "ready" && !error && !modalOpen ? journeyRows : []}
+            />
+          )}
+          {refusal !== null && (
+            <div
+              role="alert"
+              className="journey-error"
+              inert={modalOpen}
+              aria-hidden={file.covers || undefined}
             >
-              {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
-              <h2 className="sr-only">River map</h2>
-              <div className="journey-topline" data-search={search.unfolded ? "open" : undefined}>
-                <VisitControls
-                  back={walk.back}
-                  forward={walk.forward}
-                  onBack={walk.goBack}
-                  onForward={walk.goForward}
-                />
-                <Breadcrumb
-                  path={crumbs}
-                  row={lastCrumb}
-                  domain={mapName}
-                  noDrive={status === "no-domain"}
-                  onJump={jump}
-                  onCrumbContextMenu={openCrumbContextMenu}
-                />
-                <SearchBar
-                  ref={searchRef}
-                  search={search}
-                  drives={mapDrives}
-                  current={
-                    current === null || atlas?.isRoot(current.node.id) !== false
-                      ? null
-                      : { id: current.node.id, title: current.node.title }
+              <p>{refusal}</p>
+              <button
+                type="button"
+                className="journey-error-retry"
+                onClick={() => setRefusal(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {/* While the file workspace or a modal stands over the map, the map behind it is inert. */}
+          {error !== null && (
+            <div
+              role="alert"
+              className="journey-error"
+              inert={modalOpen}
+              aria-hidden={file.covers || undefined}
+            >
+              <p>{error}</p>
+              <button type="button" className="journey-error-retry" onClick={retryRead}>
+                Retry
+              </button>
+            </div>
+          )}
+          {TopicDialog !== null && topics !== null && (
+            <TopicDialog
+              state={topics}
+              client={client}
+              onState={setTopics}
+              onChanged={refresh}
+              onRefused={setRefusal}
+            />
+          )}
+          <div className="journey-body" inert={modalOpen} aria-hidden={file.covers || undefined}>
+            <div className="journey-map-shell">
+              <nav
+                ref={mapRef}
+                className="journey-map"
+                aria-label={`River map, ${pathLabel(path, mapName)}`}
+                aria-busy={status === "loading"}
+                data-lantern={ambience.hot >= 0 ? "" : undefined}
+                onKeyDown={onKeyDown}
+                onContextMenu={openMapContextMenu}
+                onPointerEnter={ambience.handlers.onPointerEnter}
+                onPointerMove={ambience.handlers.onPointerMove}
+                onPointerLeave={ambience.handlers.onPointerLeave}
+                onMouseDown={(event) => {
+                  foldedByPress.current = false;
+                  if (event.button !== 0 || !search.unfolded || !onScenery(event.target)) return;
+                  // Pressing the scenery folds the bar and does nothing else: kept from moving focus to
+                  // the page, the press leaves it where Escape would.
+                  event.preventDefault();
+                  foldedByPress.current = true;
+                  leaveBar("bar");
+                }}
+                onClick={(event) => {
+                  if (foldedByPress.current) {
+                    foldedByPress.current = false;
+                    return;
                   }
-                  within={within}
-                  motion={ambience.motion}
-                  help={help}
-                  commands={shell?.commands}
-                  onOpenPlace={(id) => void goPlace(id)}
-                  onLeave={leaveBar}
-                />
-                <button
-                  type="button"
-                  className="journey-map-options"
-                  aria-haspopup="menu"
-                  aria-expanded={contextMenu?.label === OPTIONS}
-                  onClick={openMapContextMenu}
-                >
-                  <MoreHorizontal className="size-4" aria-hidden />
-                  <span>Options</span>
-                </button>
-              </div>
-              {status === "no-domain" && (
-                <Absent sentence="No drive is on this device." settings={!detached} />
-              )}
-              {status === "unavailable" && (
-                <Absent
-                  sentence={
-                    river.absent === null && atlas?.several
-                      ? "None of the drives' maps is on this device."
-                      : `${mapName ?? "This drive"} is not on this device.`
+                  if (search.unfolded && onScenery(event.target)) {
+                    leaveBar("bar");
+                    return;
                   }
-                  onRetry={mapName === null ? undefined : river.retry}
-                  settings={!detached}
-                />
-              )}
-              {frame === null && (status === "loading" || status === "failed") && (
-                <div className="journey-stage" data-landscape="bend">
-                  <Landscape id="bend" />
-                  {status === "loading" && (
-                    <div className="journey-skeleton">
-                      <span className="sr-only">Reading the river map…</span>
-                      <span className="journey-skeleton-line" aria-hidden />
-                      <span className="journey-skeleton-line journey-skeleton-short" aria-hidden />
-                    </div>
-                  )}
-                </div>
-              )}
-              {frame !== null && (
-                <JourneyMap
-                  onSelectionRows={pairing ? updateJourneyRows : undefined}
-                  frame={frame}
-                  atlas={atlas}
-                  found={found}
-                  search={search}
-                  mapDrives={mapDrives}
-                  sunk={search.unfolded && (found === null || cypher)}
-                  picked={picked?.id ?? null}
-                  canOpenFound={canOpenFound}
-                  onPickFound={(hit) => {
-                    if (hit.placed?.node.kind === "Collection") openFound(hit);
-                    else setPickedId(hit.id);
-                  }}
-                  onOpenFound={openFound}
-                  onFoundMenu={openFoundMenu}
-                  onButtonMenu={openButtonMenu}
-                  menuOpen={contextMenu?.label ?? null}
-                  onAsk={askAgain}
-                  onLeaveFound={() => searchRef.current?.focus()}
-                  reveal={reveal}
-                  onRevealed={onRevealed}
-                  revealFound={barOpen ? null : revealFound}
-                  onRevealedFound={onRevealedFound}
-                  selectedRow={selectedRow}
-                  flags={places.flags}
-                  ties={ties}
-                  onFlag={goFlag}
-                  onFlagReading={(slot) =>
-                    goFlag(slot, places.flags[slot]?.reading.onlyFresh === true)
+                  ambience.handlers.onClick(event);
+                  // The map's own selection waits for the search to end.
+                  if (standing) {
+                    if (onScenery(event.target)) setPickedId(null);
+                    return;
                   }
-                  onFlagMenu={openFlagMenu}
-                  place={placeHere}
-                  answerStone={answerStone}
-                  feature={feature}
-                  onlyFresh={walk.standing?.onlyFresh ?? false}
-                  onOnlyFresh={walk.setOnlyFresh}
-                  placeKept={placeKept.current}
-                  onPlaceKept={keepPlace}
-                  onTarget={(target) => goTarget(target, placeRow.current)}
-                  onNeighbour={(target) => goTarget(target)}
-                  onPlaceRow={(id) => {
-                    placeRow.current = id;
-                    walk.settle();
-                  }}
-                  pin={
-                    standing
-                      ? replaceFlag || keepControl || null
-                      : placeHere !== null
-                        ? replaceFlag || pinControl
-                        : pinControl
+                  if (
+                    selectedRow !== null &&
+                    !filed &&
+                    event.target instanceof Element &&
+                    event.target.closest(
+                      ".journey-search, .journey-stone, .journey-label, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike-layer, button, a, input, select, textarea, [role='link']",
+                    ) === null
+                  ) {
+                    setSelection(null);
+                    river.showIncoming(null);
                   }
-                  news={
-                    fresh.count > 0 &&
-                    answered !== null && <FreshSwitch fresh={fresh} all={answered.count} />
-                  }
-                  strip={
-                    <>
-                      {placeHere === null && replaceFlag}
-                      {spoken.length > 0 && (
-                        <div className="place-strip">
-                          {spoken.map(({ link, says, run }) => (
-                            <button
-                              key={link}
-                              type="button"
-                              className="place-stone-act"
-                              onClick={run}
-                            >
-                              <span className="place-stone-act-label">{says}</span>
-                              <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {feature !== null && places.inFolder !== null && (
-                        <feature.PlaceStrip
-                          // Of other drives it is another strip: what an act there was refused goes with it.
-                          key={[places.inFolder.id, ...shown.hidden].join()}
-                          place={places.inFolder}
-                          pin={null}
-                          onTarget={(target) => goTarget(target)}
-                          driveOf={(at) => driveNamed(atlas, at)}
-                          onAll={() => void goPlace(places.inFolder?.id ?? "", { own: true })}
-                        />
-                      )}
-                    </>
-                  }
-                  stripped={
-                    placeHere === null &&
-                    ((feature !== null && places.inFolder !== null) ||
-                      spoken.length > 0 ||
-                      replaceFlag !== false)
-                  }
-                  cameFrom={
-                    (placeHere === null && !standing) || walk.backTo === "map" ? null : walk.back
-                  }
-                  onCameFrom={walk.goBack}
-                  returnedTo={walk.returnedTo}
-                  tops={tops}
-                  freshLinks={fresh.links}
-                  onBankShown={river.setBankShown}
-                  onEdgeName={standing ? undefined : onEdgeName}
-                  talk={
-                    talkPort === undefined
-                      ? null
-                      : {
-                          port: talkPort,
-                          about,
-                          pinned: shell?.commands?.pinnedCompanion,
-                          covered: modalOpen,
-                          onState: setTalk,
-                          refuse: setRefusal,
-                        }
-                  }
-                  talkOpen={talk?.open === true}
-                  filed={filed}
-                  onFace={file.setFace}
-                  edgeTitle={edgeTitle}
-                  onActivate={activate}
-                  onSelectRow={selectFile}
-                  onOpenRow={openViewer}
-                  onStoneContextMenu={openStoneContextMenu}
-                  onRowContextMenu={openRowContextMenu}
-                  onVariants={(button, hit) => void openVariants(button, hit)}
-                  onAllEntries={(stone) => activate(stone.node.id, "right")}
-                  ambience={ambience}
-                  finder={finder}
-                  filterOpen={mapFilterOpen}
-                  onToggleFilter={(open) => {
-                    if (open) startFilter();
-                    else {
-                      closeFilter();
-                      if (current && current.entries + current.collections > 0)
-                        focusAfter.current = "[data-filter-toggle]";
+                }}
+              >
+                {/* The stones' headings sit under this one (heading order, E02-REQ-44). */}
+                <h2 className="sr-only">River map</h2>
+                <div className="journey-topline" data-search={search.unfolded ? "open" : undefined}>
+                  <VisitControls
+                    back={walk.back}
+                    forward={walk.forward}
+                    onBack={walk.goBack}
+                    onForward={walk.goForward}
+                  />
+                  <Breadcrumb
+                    path={crumbs}
+                    row={lastCrumb}
+                    domain={mapName}
+                    noDrive={status === "no-domain"}
+                    onJump={jump}
+                    onCrumbContextMenu={openCrumbContextMenu}
+                  />
+                  <SearchBar
+                    ref={searchRef}
+                    search={search}
+                    drives={mapDrives}
+                    current={
+                      current === null || atlas?.isRoot(current.node.id) !== false
+                        ? null
+                        : { id: current.node.id, title: current.node.title }
                     }
-                  }}
-                  onToggleDrive={river.toggleDrive}
-                  agentResolver={agentResolver}
-                  windowsOpen={
-                    shell === undefined
-                      ? false
-                      : fileWindowsOpen && openInWindowDefault
-                        ? "desktop"
-                        : "mobile"
-                  }
-                  onInspectHit={(hit) => {
-                    selectFile(hit.node.id, hit.collection?.id ?? frame.focus, hit.node, hit.path);
-                    setInspector(true);
-                  }}
-                  onPickHit={(hit) =>
-                    hit.node.kind === "Collection"
-                      ? pick(hit)
-                      : selectFile(
-                          hit.node.id,
-                          hit.collection?.id ?? frame.focus,
-                          hit.node,
-                          hit.path,
-                        )
-                  }
-                  onNewFile={(stone) => createIn("create-file", stone.node)}
-                  onNewFolder={(stone) => createIn("create-folder", stone.node)}
-                  bankOffset={river.bankOffset}
-                  bankCache={river.bankCache}
-                  revealed={shown.minPriority === "low"}
-                  onTurnPage={river.turnPage}
-                  onScrollBank={river.scrollBank}
-                  onSetBankOffset={river.setBankOffset}
-                  onReveal={river.reveal}
-                />
-              )}
-            </nav>
-            {answerStone !== null && inspectorOpen && picked !== null && picked.placed === null && (
-              <answerStone.FileInspector
-                hit={picked}
-                canOpen={canOpenFound(picked)}
-                onOpen={() => openFound(picked)}
-                onClose={() => setInspector(false)}
-              />
-            )}
-            {WaterInspector !== null &&
-              frame !== null &&
-              inspectorOpen &&
-              placeHere === null &&
-              (picked === null || picked.placed !== null) && (
-                <WaterInspector
-                  node={inspectedAt?.id ?? null}
-                  tick={river.tick}
-                  held={inspector}
-                  currentStone={current}
-                  isSelectedFile={chosen !== null}
-                  root={depth === 1}
-                  drives={inspectedPlaces.map(({ drive }) => drive)}
-                  drive={inspectedAt?.drive ?? null}
-                  onPickDrive={(drive) => setInspectIn(driveKey(drive))}
-                  expanded={inspectorFull}
-                  onSetExpanded={setInspectorFull}
-                  onClose={() => setInspector(false)}
-                  incomingShown={incomingShown}
-                  onToggleIncoming={() => {
-                    // Its links are drawn on the map: the file is shown there first.
-                    if (picked?.placed != null) showOnMap(picked.placed, picked.drive);
-                    else river.showIncoming(incomingShown ? null : inspected);
-                  }}
-                  onOpenLink={openLink}
-                  openAddress={shell?.openAddress}
-                  sources={shell?.sources}
-                  onNewFile={(node) =>
-                    setActionDialog({
-                      kind: "create-file",
-                      parentId: node.id,
-                      parentTitle: node.title,
-                      places: inspectedAt === null ? [] : [inspectedAt],
-                    })
-                  }
-                  onNewFolder={(node) =>
-                    setActionDialog({
-                      kind: "create-folder",
-                      parentId: node.id,
-                      parentTitle: node.title,
-                      places: inspectedAt === null ? [] : [inspectedAt],
-                    })
-                  }
-                  onRules={(node) =>
-                    inspectedAt !== null &&
-                    writeRules({ ...node, id: inspected ?? node.id }, inspectedAt)
-                  }
-                  onRenameNode={(node) =>
-                    inspectedAt !== null &&
-                    change("rename", { ...node, id: inspected ?? node.id }, [inspectedAt])
-                  }
-                  onDeleteNode={(node) =>
-                    inspectedAt !== null &&
-                    change("delete", { ...node, id: inspected ?? node.id }, [inspectedAt])
-                  }
-                  conversation={shell?.conversation}
-                  promote={shell?.promote}
-                  onOpenChat={(req) => setActionDialog({ kind: "chat", ...req })}
-                  onOpenPromote={(req) => setActionDialog({ kind: "promote", ...req })}
-                  onRefuse={setRefusal}
-                  agentResolver={agentResolver}
-                />
-              )}
+                    within={within}
+                    motion={ambience.motion}
+                    help={help}
+                    commands={shell?.commands}
+                    onOpenPlace={(id) => void goPlace(id)}
+                    onLeave={leaveBar}
+                  />
+                  <button
+                    type="button"
+                    className="journey-map-options"
+                    aria-haspopup="menu"
+                    aria-expanded={contextMenu?.label === OPTIONS}
+                    onClick={openMapContextMenu}
+                  >
+                    <MoreHorizontal className="size-4" aria-hidden />
+                    <span>Options</span>
+                  </button>
+                </div>
+                {status === "no-domain" && (
+                  <Absent sentence="No drive is on this device." settings={!detached} />
+                )}
+                {status === "unavailable" && (
+                  <Absent
+                    sentence={
+                      river.absent === null && atlas?.several
+                        ? "None of the drives' maps is on this device."
+                        : `${mapName ?? "This drive"} is not on this device.`
+                    }
+                    onRetry={mapName === null ? undefined : river.retry}
+                    settings={!detached}
+                  />
+                )}
+                {frame === null && (status === "loading" || status === "failed") && (
+                  <div className="journey-stage" data-landscape="bend">
+                    <Landscape id="bend" />
+                    {status === "loading" && (
+                      <div className="journey-skeleton">
+                        <span className="sr-only">Reading the river map…</span>
+                        <span className="journey-skeleton-line" aria-hidden />
+                        <span
+                          className="journey-skeleton-line journey-skeleton-short"
+                          aria-hidden
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+                {frame !== null && (
+                  <JourneyMap
+                    onSelectionRows={pairing ? updateJourneyRows : undefined}
+                    frame={frame}
+                    atlas={atlas}
+                    found={found}
+                    search={search}
+                    mapDrives={mapDrives}
+                    sunk={search.unfolded && (found === null || cypher)}
+                    picked={picked?.id ?? null}
+                    canOpenFound={canOpenFound}
+                    onPickFound={(hit) => {
+                      if (hit.placed?.node.kind === "Collection") openFound(hit);
+                      else setPickedId(hit.id);
+                    }}
+                    onOpenFound={openFound}
+                    onFoundMenu={openFoundMenu}
+                    onButtonMenu={openButtonMenu}
+                    menuOpen={contextMenu?.label ?? null}
+                    onAsk={askAgain}
+                    onLeaveFound={() => searchRef.current?.focus()}
+                    reveal={reveal}
+                    onRevealed={onRevealed}
+                    revealFound={barOpen ? null : revealFound}
+                    onRevealedFound={onRevealedFound}
+                    selectedRow={selectedRow}
+                    flags={places.flags}
+                    ties={ties}
+                    onFlag={goFlag}
+                    onFlagReading={(slot) =>
+                      goFlag(slot, places.flags[slot]?.reading.onlyFresh === true)
+                    }
+                    onFlagMenu={openFlagMenu}
+                    place={placeHere}
+                    answerStone={answerStone}
+                    feature={feature}
+                    onlyFresh={walk.standing?.onlyFresh ?? false}
+                    onOnlyFresh={walk.setOnlyFresh}
+                    placeKept={placeKept.current}
+                    onPlaceKept={keepPlace}
+                    onTarget={(target) => goTarget(target, placeRow.current)}
+                    onNeighbour={(target) => goTarget(target)}
+                    onPlaceRow={(id) => {
+                      placeRow.current = id;
+                      walk.settle();
+                    }}
+                    pin={
+                      standing
+                        ? replaceFlag || keepControl || null
+                        : placeHere !== null
+                          ? replaceFlag || pinControl
+                          : pinControl
+                    }
+                    news={
+                      fresh.count > 0 &&
+                      answered !== null && <FreshSwitch fresh={fresh} all={answered.count} />
+                    }
+                    strip={
+                      <>
+                        {placeHere === null && replaceFlag}
+                        {spoken.length > 0 && (
+                          <div className="place-strip">
+                            {spoken.map(({ link, says, run }) => (
+                              <button
+                                key={link}
+                                type="button"
+                                className="place-stone-act"
+                                onClick={run}
+                              >
+                                <span className="place-stone-act-label">{says}</span>
+                                <PlaceGlyph icon="arrow" className="place-stone-act-icon" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {feature !== null && places.inFolder !== null && (
+                          <feature.PlaceStrip
+                            // Of other drives it is another strip: what an act there was refused goes with it.
+                            key={[places.inFolder.id, ...shown.hidden].join()}
+                            place={places.inFolder}
+                            pin={null}
+                            onTarget={(target) => goTarget(target)}
+                            driveOf={(at) => driveNamed(atlas, at)}
+                            onAll={() => void goPlace(places.inFolder?.id ?? "", { own: true })}
+                          />
+                        )}
+                      </>
+                    }
+                    stripped={
+                      placeHere === null &&
+                      ((feature !== null && places.inFolder !== null) ||
+                        spoken.length > 0 ||
+                        replaceFlag !== false)
+                    }
+                    cameFrom={
+                      (placeHere === null && !standing) || walk.backTo === "map" ? null : walk.back
+                    }
+                    onCameFrom={walk.goBack}
+                    returnedTo={walk.returnedTo}
+                    tops={tops}
+                    freshLinks={fresh.links}
+                    onBankShown={river.setBankShown}
+                    onEdgeName={standing ? undefined : onEdgeName}
+                    talk={
+                      talkPort === undefined
+                        ? null
+                        : {
+                            port: talkPort,
+                            about,
+                            pinned: shell?.commands?.pinnedCompanion,
+                            covered: modalOpen,
+                            onState: setTalk,
+                            refuse: setRefusal,
+                          }
+                    }
+                    talkOpen={talk?.open === true}
+                    filed={filed}
+                    onFace={file.setFace}
+                    edgeTitle={edgeTitle}
+                    onActivate={activate}
+                    onSelectRow={selectFile}
+                    onOpenRow={openViewer}
+                    onStoneContextMenu={openStoneContextMenu}
+                    onRowContextMenu={openRowContextMenu}
+                    onVariants={(button, hit) => void openVariants(button, hit)}
+                    onAllEntries={(stone) => activate(stone.node.id, "right")}
+                    ambience={ambience}
+                    finder={finder}
+                    filterOpen={mapFilterOpen}
+                    onToggleFilter={(open) => {
+                      if (open) startFilter();
+                      else {
+                        closeFilter();
+                        if (current && current.entries + current.collections > 0)
+                          focusAfter.current = "[data-filter-toggle]";
+                      }
+                    }}
+                    onToggleDrive={river.toggleDrive}
+                    agentResolver={agentResolver}
+                    windowsOpen={
+                      shell === undefined
+                        ? false
+                        : fileWindowsOpen && openInWindowDefault
+                          ? "desktop"
+                          : "mobile"
+                    }
+                    onInspectHit={(hit) => {
+                      selectFile(
+                        hit.node.id,
+                        hit.collection?.id ?? frame.focus,
+                        hit.node,
+                        hit.path,
+                      );
+                      setInspector(true);
+                    }}
+                    onPickHit={(hit) =>
+                      hit.node.kind === "Collection"
+                        ? pick(hit)
+                        : selectFile(
+                            hit.node.id,
+                            hit.collection?.id ?? frame.focus,
+                            hit.node,
+                            hit.path,
+                          )
+                    }
+                    onOpenPage={hasPageParts(pageParts) ? openPage : undefined}
+                    onNewFile={(stone) => createIn("create-file", stone.node)}
+                    onNewFolder={(stone) => createIn("create-folder", stone.node)}
+                    bankOffset={river.bankOffset}
+                    bankCache={river.bankCache}
+                    revealed={shown.minPriority === "low"}
+                    onTurnPage={river.turnPage}
+                    onScrollBank={river.scrollBank}
+                    onSetBankOffset={river.setBankOffset}
+                    onReveal={river.reveal}
+                  />
+                )}
+              </nav>
+              {answerStone !== null &&
+                inspectorOpen &&
+                picked !== null &&
+                picked.placed === null && (
+                  <answerStone.FileInspector
+                    hit={picked}
+                    canOpen={canOpenFound(picked)}
+                    onOpen={() => openFound(picked)}
+                    onClose={() => setInspector(false)}
+                  />
+                )}
+              {WaterInspector !== null &&
+                frame !== null &&
+                inspectorOpen &&
+                placeHere === null &&
+                (picked === null || picked.placed !== null) && (
+                  <WaterInspector
+                    node={inspectedAt?.id ?? null}
+                    tick={river.tick}
+                    held={inspector}
+                    currentStone={current}
+                    isSelectedFile={chosen !== null}
+                    root={depth === 1}
+                    drives={inspectedPlaces.map(({ drive }) => drive)}
+                    drive={inspectedAt?.drive ?? null}
+                    page={inspectedPage}
+                    onPickDrive={(drive) => setInspectIn(driveKey(drive))}
+                    expanded={inspectorFull}
+                    onSetExpanded={setInspectorFull}
+                    onClose={() => setInspector(false)}
+                    incomingShown={incomingShown}
+                    onToggleIncoming={() => {
+                      // Its links are drawn on the map: the file is shown there first.
+                      if (picked?.placed != null) showOnMap(picked.placed, picked.drive);
+                      else river.showIncoming(incomingShown ? null : inspected);
+                    }}
+                    onOpenLink={openLink}
+                    openAddress={shell?.openAddress}
+                    sources={shell?.sources}
+                    onNewFile={(node) =>
+                      setActionDialog({
+                        kind: "create-file",
+                        parentId: node.id,
+                        parentTitle: node.title,
+                        places: inspectedAt === null ? [] : [inspectedAt],
+                      })
+                    }
+                    onNewFolder={(node) =>
+                      setActionDialog({
+                        kind: "create-folder",
+                        parentId: node.id,
+                        parentTitle: node.title,
+                        places: inspectedAt === null ? [] : [inspectedAt],
+                      })
+                    }
+                    onRules={(node) =>
+                      inspectedAt !== null &&
+                      writeRules({ ...node, id: inspected ?? node.id }, inspectedAt)
+                    }
+                    onRenameNode={(node) =>
+                      inspectedAt !== null &&
+                      change("rename", { ...node, id: inspected ?? node.id }, [inspectedAt])
+                    }
+                    onDeleteNode={(node) =>
+                      inspectedAt !== null &&
+                      change("delete", { ...node, id: inspected ?? node.id }, [inspectedAt])
+                    }
+                    conversation={shell?.conversation}
+                    promote={shell?.promote}
+                    onOpenChat={(req) => setActionDialog({ kind: "chat", ...req })}
+                    onOpenPromote={(req) => setActionDialog({ kind: "promote", ...req })}
+                    onRefuse={setRefusal}
+                    agentResolver={agentResolver}
+                  />
+                )}
+            </div>
           </div>
-        </div>
-        {RiverMenu !== null && (
-          <RiverMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
-        )}
-        {/* Outside the map: a key or a press on the note is the note's. */}
-        {related !== null && RelationNote !== null && (
-          <RelationNote
-            relation={related.relation}
-            anchor={related.anchor}
-            onAsk={askFrom}
-            onGo={goEnd}
-            onClose={() => setRelated(null)}
-          />
-        )}
-        {ActionDialog !== null && atlas !== null && atlas.drives.length > 0 && (
-          <ActionDialog
-            request={actionDialog}
+          {RiverMenu !== null && (
+            <RiverMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+          )}
+          {/* Outside the map: a key or a press on the note is the note's. */}
+          {related !== null && RelationNote !== null && (
+            <RelationNote
+              relation={related.relation}
+              anchor={related.anchor}
+              onAsk={askFrom}
+              onGo={goEnd}
+              onClose={() => setRelated(null)}
+            />
+          )}
+          {ActionDialog !== null && atlas !== null && atlas.drives.length > 0 && (
+            <ActionDialog
+              request={actionDialog}
+              client={client}
+              domain={atlas.drives[0]}
+              filesShell={shell?.files}
+              leftOut={shell?.leftOut}
+              pickFolder={shell?.pickFolder}
+              promote={shell?.promote}
+              conversation={shell?.conversation}
+              onClose={() => setActionDialog(null)}
+              onComplete={(outcome) => {
+                if (outcome.kind === "added") {
+                  void settleAdded(outcome);
+                  return;
+                }
+                if (outcome.kind === "ruled") {
+                  setRefusal(null);
+                  setTopics(outcome.done);
+                  return;
+                }
+                const left = settleOutcome(outcome);
+                if (!left) refresh();
+              }}
+            />
+          )}
+          <LaterInboxDrop
+            viewRef={viewRef}
             client={client}
-            domain={atlas.drives[0]}
-            filesShell={shell?.files}
-            leftOut={shell?.leftOut}
-            pickFolder={shell?.pickFolder}
-            promote={shell?.promote}
-            conversation={shell?.conversation}
-            onClose={() => setActionDialog(null)}
-            onComplete={(outcome) => {
-              if (outcome.kind === "added") {
-                void settleAdded(outcome);
-                return;
-              }
-              if (outcome.kind === "ruled") {
-                setRefusal(null);
-                setTopics(outcome.done);
-                return;
-              }
-              const left = settleOutcome(outcome);
-              if (!left) refresh();
-            }}
-          />
-        )}
-        <LaterInboxDrop
-          viewRef={viewRef}
-          client={client}
-          atlas={atlas}
-          hiddenDrives={shown.hidden}
-          stones={dropStones}
-          current={current}
-          standing={standing}
-          placeHere={placeHere}
-          inFolder={places.inFolder}
-          inboxPlace={places.byId.get("inbox")}
-          modalOpen={modalOpen}
-          file={file}
-          filesShell={shell?.files}
-          connectionsShell={shell?.connections}
-          onRefuse={(sentence) => setRefusal(sentence)}
-          onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
-          onDone={refresh}
-        />
-        {opened !== null && NodeOpen !== null && (
-          <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
-        )}
-        {openLeaf !== null && OpenFile !== null && atlas !== null && shell !== undefined && (
-          <OpenFile
+            atlas={atlas}
+            hiddenDrives={shown.hidden}
+            stones={dropStones}
+            current={current}
+            standing={standing}
+            placeHere={placeHere}
+            inFolder={places.inFolder}
+            inboxPlace={places.byId.get("inbox")}
+            modalOpen={modalOpen}
             file={file}
-            leaf={openLeaf}
-            // The stones sink while the bar asks, and it unfolds over them.
-            shown={filed && !search.unfolded && (frame !== null || status !== "loading")}
-            shell={shell}
-            map={mapRef}
-            talk={talk}
-            detached={detached}
-            windows={fileWindowsOpen}
-            offFile={walk.offFile}
-            onJump={jump}
-            onGo={goTo}
-            onLink={(link) => places.links.read(link)}
-            onOpen={openViewer}
-            refuse={setRefusal}
-            onMutated={(outcome) => {
-              if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
-              const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
-              settleOutcome({ ...outcome, nodeId });
-              refresh();
-            }}
+            filesShell={shell?.files}
+            connectionsShell={shell?.connections}
+            onRefuse={(sentence) => setRefusal(sentence)}
+            onPasteStoneAddress={(node, address) => createIn("add-page", node, address)}
+            onDone={refresh}
           />
-        )}
-      </section>
+          {opened !== null && NodeOpen !== null && (
+            <NodeOpen key={opened.id} opened={opened} onClose={closeOpened} />
+          )}
+          {openLeaf !== null && OpenFile !== null && atlas !== null && shell !== undefined && (
+            <OpenFile
+              file={file}
+              leaf={openLeaf}
+              // The stones sink while the bar asks, and it unfolds over them.
+              shown={filed && !search.unfolded && (frame !== null || status !== "loading")}
+              shell={shell}
+              map={mapRef}
+              talk={talk}
+              detached={detached}
+              windows={fileWindowsOpen}
+              offFile={walk.offFile}
+              onJump={jump}
+              onGo={goTo}
+              onLink={(link) => places.links.read(link)}
+              onOpen={openViewer}
+              refuse={setRefusal}
+              onMutated={(outcome) => {
+                if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
+                const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);
+                settleOutcome({ ...outcome, nodeId });
+                refresh();
+              }}
+            />
+          )}
+        </section>
+      </PagePartsContext>
     </DriveLookContext>
   );
 }

@@ -20,6 +20,7 @@ import type { FileFrame } from "@/lib/viewers/file-frame";
 import { type PageClipboard, PageClipboardContext } from "./canvas/clipboard";
 import { NativeInkProvider } from "./native-ink-provider";
 import { KeeperbookPage, type PageHandle } from "./page";
+import { openMade } from "./river/made-page";
 import { keeperbookShelf, placeOfEntry } from "./shelf-host";
 import { usePageSession } from "./use-page-session";
 
@@ -148,11 +149,13 @@ function Page({
   const show = useCallback(
     async (made: PageEntry) =>
       handle.current?.leave(() => {
-        // The path, the heading and the way back are the frame's, so it opens the file.
+        // The path, the heading and the way back are the frame's, so it opens the file, by the entry the drive gives it.
         if (fileFrame === undefined) return onOpen(placeOfEntry(made));
-        const { server, domain, drive, id, path } = made;
-        const name = path.slice(path.lastIndexOf("/") + 1);
-        fileFrame.openFile({ server, domain, drive, entryId: id, name });
+        return openMade(placeOfEntry(made), ({ server, domain, entryId }) => {
+          const { drive, path } = made;
+          const name = path.slice(path.lastIndexOf("/") + 1);
+          fileFrame.openFile({ server, domain, drive, entryId, name });
+        });
       }),
     [onOpen, fileFrame],
   );

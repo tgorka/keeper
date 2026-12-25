@@ -139,6 +139,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
   // In-app file workspace with docked conversation and rooms slots (stories 1.5 & 6.7, CV/AD-8, CV/AD-10).
   /\/src\/components\/workspace\/(file-workspace|open-file-workspace|file-rooms-aside)\.tsx$/,
+  // What Keeperbook draws on the map (story 3.4): a page's preview and facts, a notebook's bar and shelf.
+  /\/src\/components\/keeperbook\/river\/(page-preview|page-facts|notebook-on-stone|notebook-shelf)\.tsx$/,
 ];
 
 const KB = 1024;

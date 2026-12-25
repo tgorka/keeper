@@ -90,6 +90,8 @@ const REJOINS = 2;
 const LOCAL = "new-";
 
 export const newLocalId = (): string => `${LOCAL}${crypto.randomUUID()}`;
+/** Whether the drive has not named the page yet. */
+export const isLocalId = (entryId: string): boolean => entryId.startsWith(LOCAL);
 export const logPage = logFailure("keeperbook.session");
 /** A failure that only means "nothing there": in the log, and `null`. */
 export const orNull =

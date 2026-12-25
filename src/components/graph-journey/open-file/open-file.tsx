@@ -24,7 +24,6 @@ import {
 import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import { nodeLink } from "@/lib/links/keeper-link";
 import { cn } from "@/lib/utils";
 import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import type { JourneyActionOutcome } from "../journey-action-dialog";
@@ -35,6 +34,7 @@ import type { TalkState } from "../talk/talk-host";
 import type { RiverFocus } from "../use-river";
 import { FileBar } from "./file-bar";
 import { createFrameStore } from "./frame-store";
+import { openMade } from "./open-made";
 import type { FileDoor, OpenFileState, OpenLeaf } from "./use-open-file";
 
 /** Where a shell brings no workspace of its own, as in a test. */
@@ -44,8 +44,6 @@ const LazyFileWorkspace = lazy(() =>
 
 /** How long a viewer may think before the person is shown what it asks them. */
 const SHOW_ASKING_MS = 80;
-/** How long a file that was just made may take to come to the map. */
-const ON_THE_MAP_MS = 10_000;
 /** What tools that stand upright take of the rock, with the gap to the sheet. */
 const RAIL = 60;
 const HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
@@ -127,25 +125,19 @@ function Frame(props: OpenFileProps) {
   }, []);
 
   const [store] = useState(() => {
-    const openFile = async (at: FilePlace) => {
-      const asked = Date.now();
-      for (;;) {
-        const { shell, onLink, onOpen, refuse } = latest.current;
-        const node = (await shell.nodeOfEntry?.(at.domain, at.entryId)) ?? null;
-        const found = node === null ? "gone" : await onLink(nodeLink(at.domain, node));
-        if (!mounted.current) return;
-        if (typeof found !== "string") {
+    const openFile = (at: FilePlace) =>
+      openMade({
+        at,
+        nodeOfEntry: async (domain, entry) =>
+          (await latest.current.shell.nodeOfEntry?.(domain, entry)) ?? null,
+        onLink: (link) => latest.current.onLink(link),
+        onOpen: (node, path) => {
           latest.current.file.door.current = null;
-          onOpen(found.hit.node, found.hit.path, "inside");
-          return;
-        }
-        if (Date.now() - asked > ON_THE_MAP_MS) {
-          refuse(`“${at.name}” is on the drive, but the map does not show it yet.`);
-          return;
-        }
-        await new Promise((done) => setTimeout(done, 500));
-      }
-    };
+          latest.current.onOpen(node, path, "inside");
+        },
+        refuse: (sentence) => latest.current.refuse(sentence),
+        gone: () => !mounted.current,
+      });
     return createFrameStore({
       requestRoom: (room) => latest.current.file.want(room),
       openFile: (at) => void openFile(at).catch(logFile),

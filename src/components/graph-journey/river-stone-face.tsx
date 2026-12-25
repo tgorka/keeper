@@ -30,10 +30,20 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { type MouseEvent, type ReactNode, type RefObject, useCallback, useState } from "react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+} from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
+import type { StoneNotebook } from "@/components/keeperbook/river/river-parts";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
+import type { PagePlace } from "@/lib/stores/keeperbook";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
@@ -41,6 +51,7 @@ import { DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
+import { PagePartsContext } from "./page-parts";
 import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { Said } from "./said";
 import { LocationFlag } from "./stone";
@@ -83,6 +94,11 @@ export interface KeptTops {
 
 export const NO_TOPS: KeptTops = { entries: { key: "", top: 0 }, matches: { key: "", top: 0 } };
 
+export interface MaybeNotebook {
+  at: { server: string; domain: string; node: string };
+  onOpenPage(page: PagePlace): Promise<void>;
+}
+
 export interface RiverStoneFaceProps {
   atlas: Atlas | null;
   stone: GraphRiverStoneVm;
@@ -103,6 +119,8 @@ export interface RiverStoneFaceProps {
   pin?: ReactNode;
   /** What stands between its name and its list: a feature that lives in this folder. */
   strip?: ReactNode;
+  /** The folder may be a notebook of Keeperbook: where it lies, and what opens a page the map has no node of yet. */
+  notebook?: MaybeNotebook | null;
   /** The row the person came back to, until they choose something else. */
   returnedTo?: string | null;
   /** A row to bring into view and focus (Show on the map). */
@@ -142,6 +160,7 @@ export function RiverStoneFace({
   tops,
   pin,
   strip,
+  notebook = null,
   returnedTo = null,
   reveal,
   onRevealed,
@@ -185,7 +204,16 @@ export function RiverStoneFace({
   const Unfolding = usePressed(STONE_OVERVIEW, overview !== undefined && folded === null, {
     refuse: setFolded,
   });
-  const lost = (topic ? refusal : null) ?? folded;
+  const parts = useContext(PagePartsContext);
+  /** Why no page was made, or what a notebook is shown with did not come. */
+  const [unmade, setUnmade] = useState<string | null>(null);
+  const refuseMade = useMemo(() => ({ refuse: setUnmade }), []);
+  const Notebook = usePressed(parts.notebook, notebook !== null, refuseMade);
+  const [book, setBook] = useState<StoneNotebook | null>(null);
+  const shelved = notebook !== null && book?.view === "shelf" && !filtering && !topic;
+  // The list stands until the shelf is here, and again where it does not come.
+  const Shelf = usePressed(parts.shelf, shelved, refuseMade);
+  const lost = (topic ? refusal : null) ?? folded ?? unmade;
   const lacking = results.status === "failed" || results.partial !== null;
   const List: (props: TopicListProps) => ReactNode =
     topic && TopicList !== null ? TopicList : FaceList;
@@ -197,6 +225,13 @@ export function RiverStoneFace({
     [tops, list, key],
   );
   const kept = tops.current[list];
+  const shelfKey = `${key} shelf`;
+  const onShelfTop = useCallback(
+    (top: number) => {
+      tops.current = { ...tops.current, entries: { key: shelfKey, top } };
+    },
+    [tops, shelfKey],
+  );
   const clear = () => onToggleFilter(false);
 
   const several = atlas?.several ?? false;
@@ -218,6 +253,108 @@ export function RiverStoneFace({
     const order: SearchScope[] = ["collection", "subtree", "drive"];
     const next = order[(order.indexOf(finder.scope) + 1) % order.length];
     finder.setScope(next);
+  };
+
+  const renderRow = (hit: FinderHit) => {
+    const { node } = hit;
+    const isCollection = node.kind === "Collection";
+    const {
+      Icon,
+      tone,
+      badge,
+      title = node.title,
+    } = fileType({
+      title: node.title,
+      collection: isCollection,
+      extension: hit.fileExtension,
+      source: node.source,
+    });
+    const date = shortDate(node.date);
+    const holderId = hit.collection?.id ?? stone.node.id;
+    const subpath =
+      filtering && holderId !== stone.node.id
+        ? hit.path
+            .slice(1)
+            .map((p) => p.title)
+            .join(" › ")
+        : null;
+    const open = () => onOpenRow(node, hit.path);
+    // What is outside keeper opens in no window of keeper's, and wherever a browser is.
+    const outside = node.source !== undefined;
+    const opens = outside || windowsOpen !== false;
+    return (
+      <FaceRow
+        id={node.id}
+        of={stone.node.id}
+        tone={tone}
+        selected={node.id === selectedRow}
+        className={cn(
+          node.id === returnedTo && "journey-face-returned",
+          node.id === previewRow && node.id !== selectedRow && "writing-preview-row",
+        )}
+        onPick={() => onPickHit(hit)}
+        onOpen={!isCollection && opens ? open : undefined}
+        onContextMenu={(event) => onRowContextMenu?.(event, hit)}
+        variants={
+          hit.variants === undefined || onVariants === undefined
+            ? undefined
+            : {
+                count: hit.variants,
+                of: node.title,
+                open: (button) => onVariants(button, hit),
+              }
+        }
+        action={
+          isCollection
+            ? {
+                enter: true,
+                label: `Enter ${node.title}`,
+                title: `Enter ${node.title}`,
+                run: () => onPickHit(hit),
+              }
+            : opens
+              ? {
+                  enter: false,
+                  label: `Open ${node.title}${windowsOpen === "desktop" && !outside ? " in window" : ""}`,
+                  title: `Open ${node.title}`,
+                  run: open,
+                }
+              : null
+        }
+      >
+        <Icon className="journey-face-row-icon" aria-hidden />
+        <span className="journey-face-item">
+          <span className="journey-face-line">
+            <span className="journey-face-name">
+              {filtering && finder.text.trim() !== "" ? (
+                <Highlighted title={title} text={finder.text} />
+              ) : (
+                node.title
+              )}
+            </span>
+            {badge !== null && <span className="journey-face-ext">{badge}</span>}
+            {node.priority === "high" && (
+              <span className="journey-face-star" title="High priority">
+                <Star className="size-3 fill-current" aria-hidden />
+                <span className="sr-only">High priority</span>
+              </span>
+            )}
+          </span>
+          {subpath !== null && subpath !== "" && (
+            <span className="journey-face-subpath">{subpath}</span>
+          )}
+        </span>
+        <NodeDrives id={node.id} />
+        {date !== null && (
+          <>
+            <span className="sr-only">, </span>
+            <time className="journey-face-date" dateTime={node.date ?? undefined}>
+              {date}
+            </time>
+          </>
+        )}
+      </FaceRow>
+    );
   };
 
   return (
@@ -338,6 +475,14 @@ export function RiverStoneFace({
               </span>
               {!shared && <NodeDrives id={stone.node.id} />}
             </h3>
+            {notebook !== null && Notebook !== null && (
+              <Notebook
+                at={notebook.at}
+                onNotebook={setBook}
+                onOpenPage={notebook.onOpenPage}
+                onRefuse={setUnmade}
+              />
+            )}
           </div>
           {(shared || (several && showFilterBar)) && (
             <DriveToggles
@@ -405,6 +550,7 @@ export function RiverStoneFace({
               onClick={() => {
                 setRefusal(null);
                 setFolded(null);
+                setUnmade(null);
                 if (lacking) finder.retry();
               }}
             >
@@ -412,7 +558,8 @@ export function RiverStoneFace({
             </button>
           </div>
         )}
-        {coming || (results.hits.length === 0 && results.next === null) ? (
+        {coming ||
+        (results.hits.length === 0 && results.next === null && !(shelved && Shelf !== null)) ? (
           <p className="journey-face-empty" role="status">
             {coming || results.status === "loading"
               ? filtering
@@ -424,6 +571,26 @@ export function RiverStoneFace({
                   ? `Nothing matches this filter.`
                   : "Nothing here yet."}
           </p>
+        ) : shelved && Shelf !== null && book !== null ? (
+          <Shelf
+            key={shelfKey}
+            notebook={book.notebook}
+            stone={stone.node.id}
+            items={results.hits}
+            sort={finder.sort}
+            more={results.next !== null}
+            onMore={finder.loadMore}
+            selected={selectedRow}
+            onPick={onPickHit}
+            onOpen={(hit) => onOpenRow(hit.node, hit.path)}
+            onMenu={onRowContextMenu}
+            onOpenPage={book.openPage}
+            renderRow={renderRow}
+            dateOf={shortDate}
+            startAt={kept.key === shelfKey ? kept.top : 0}
+            onTop={onShelfTop}
+            measure={measure}
+          />
         ) : (
           <List
             key={key}
@@ -444,102 +611,7 @@ export function RiverStoneFace({
             reveal={reveal}
             onRevealed={onRevealed}
             measure={measure}
-            renderRow={(hit) => {
-              const { node } = hit;
-              const isCollection = node.kind === "Collection";
-              const { Icon, tone, badge } = fileType({
-                title: node.title,
-                collection: isCollection,
-                extension: hit.fileExtension,
-                source: node.source,
-              });
-              const date = shortDate(node.date);
-              const holderId = hit.collection?.id ?? stone.node.id;
-              const subpath =
-                filtering && holderId !== stone.node.id
-                  ? hit.path
-                      .slice(1)
-                      .map((p) => p.title)
-                      .join(" › ")
-                  : null;
-              const open = () => onOpenRow(node, hit.path);
-              // What is outside keeper opens in no window of keeper's, and wherever a browser is.
-              const outside = node.source !== undefined;
-              const opens = outside || windowsOpen !== false;
-              return (
-                <FaceRow
-                  id={node.id}
-                  of={stone.node.id}
-                  tone={tone}
-                  selected={node.id === selectedRow}
-                  className={cn(
-                    node.id === returnedTo && "journey-face-returned",
-                    node.id === previewRow && node.id !== selectedRow && "writing-preview-row",
-                  )}
-                  onPick={() => onPickHit(hit)}
-                  onOpen={!isCollection && opens ? open : undefined}
-                  onContextMenu={(event) => onRowContextMenu?.(event, hit)}
-                  variants={
-                    hit.variants === undefined || onVariants === undefined
-                      ? undefined
-                      : {
-                          count: hit.variants,
-                          of: node.title,
-                          open: (button) => onVariants(button, hit),
-                        }
-                  }
-                  action={
-                    isCollection
-                      ? {
-                          enter: true,
-                          label: `Enter ${node.title}`,
-                          title: `Enter ${node.title}`,
-                          run: () => onPickHit(hit),
-                        }
-                      : opens
-                        ? {
-                            enter: false,
-                            label: `Open ${node.title}${windowsOpen === "desktop" && !outside ? " in window" : ""}`,
-                            title: `Open ${node.title}`,
-                            run: open,
-                          }
-                        : null
-                  }
-                >
-                  <Icon className="journey-face-row-icon" aria-hidden />
-                  <span className="journey-face-item">
-                    <span className="journey-face-line">
-                      <span className="journey-face-name">
-                        {filtering && finder.text.trim() !== "" ? (
-                          <Highlighted title={node.title} text={finder.text} />
-                        ) : (
-                          node.title
-                        )}
-                      </span>
-                      {badge !== null && <span className="journey-face-ext">{badge}</span>}
-                      {node.priority === "high" && (
-                        <span className="journey-face-star" title="High priority">
-                          <Star className="size-3 fill-current" aria-hidden />
-                          <span className="sr-only">High priority</span>
-                        </span>
-                      )}
-                    </span>
-                    {subpath !== null && subpath !== "" && (
-                      <span className="journey-face-subpath">{subpath}</span>
-                    )}
-                  </span>
-                  <NodeDrives id={node.id} />
-                  {date !== null && (
-                    <>
-                      <span className="sr-only">, </span>
-                      <time className="journey-face-date" dateTime={node.date ?? undefined}>
-                        {date}
-                      </time>
-                    </>
-                  )}
-                </FaceRow>
-              );
-            }}
+            renderRow={renderRow}
           />
         )}
         {showFilterBar && agentResolver !== undefined && (

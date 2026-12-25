@@ -24,18 +24,19 @@ export function useFileStand(frame: FileFrame | undefined): FileStand | null {
   );
 }
 
-/** What of it can be seen or done, without the functions: those may be new with every render and are asked for when needed. */
-function facts({ state, people, title, controls, tools, busy }: GuestSaid): string {
-  const plain = ({ icon, run, ...rest }: FileControl) => rest;
-  const person = ({ sign, ...rest }: FilePerson) => rest;
+/**
+ * What of it can be seen or done, without the functions: those may be new with every render and are asked for when needed.
+ * Whatever is said beside what is named here counts as it is.
+ */
+function facts({ title, people, controls, canLeave, onPeople, ...rest }: GuestSaid): string {
+  const plain = ({ icon, run, ...one }: FileControl) => one;
+  const person = ({ sign, ...one }: FilePerson) => one;
   return JSON.stringify([
-    state,
-    people?.map(person),
+    rest,
     title?.text,
     title?.rename !== undefined,
+    people?.map(person),
     controls.map(plain),
-    tools,
-    busy,
   ]);
 }
 

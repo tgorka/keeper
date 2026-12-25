@@ -1840,8 +1840,7 @@ export function LeafViewer({
         selected: passageSelection !== null,
         windows: onOpenInWindow !== undefined,
         modal: modalLocked,
-        // Its tools have no place on the rock yet: then it stands there as any file (Keeperbook).
-        onlyFull: shown.kind === "asset" && shown.entry.viewer === "keeperbook-page",
+        onlyFull: false,
       },
       {
         save: act("save"),

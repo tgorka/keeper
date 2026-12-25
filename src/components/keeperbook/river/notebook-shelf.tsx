@@ -49,7 +49,7 @@ export interface NotebookShelfProps<H extends RiverHit> {
   readonly onOpen: (hit: H) => void;
   readonly onMenu?: (event: MouseEvent<HTMLElement>, hit: H) => void;
   /** Opens a page the map has no node of yet. */
-  readonly onOpenPage: (page: PagePlace) => void;
+  readonly onOpenPage: (page: PagePlace) => void | Promise<void>;
   /** A row of the river's list, for what is no page. */
   readonly renderRow: (hit: H) => ReactNode;
   /** Writes a row's date as the river does. */

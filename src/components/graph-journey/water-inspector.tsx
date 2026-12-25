@@ -31,6 +31,7 @@ import {
 import {
   type ReactNode,
   type RefObject,
+  useContext,
   useEffect,
   useId,
   useImperativeHandle,
@@ -38,6 +39,7 @@ import {
   useState,
 } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
+import { PageIcon } from "@/components/keeperbook/river/page-mark";
 import { SourceCard } from "@/components/viewers/source-card";
 import { coreClient } from "@/lib/core";
 import type {
@@ -63,6 +65,8 @@ import { AgentSlot } from "./agent-slot";
 import { DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
+import { PagePartsContext } from "./page-parts";
+import { usePressed } from "./pressed";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
@@ -457,6 +461,8 @@ function SummaryHighlight({
 type FocusWanted = "save" | "edit" | "after-save" | "saving" | null;
 
 export interface WaterInspectorProps {
+  /** The inspected file is a page of Keeperbook, there in its own drive. */
+  page?: { server: string; domain: string; node: string } | null;
   /** The inspected node, by its id in `drive`; `null` while there is none. */
   node: string | null;
   tick: RiverTick;
@@ -508,9 +514,13 @@ export interface WaterInspectorProps {
   agentResolver?: NodeRefResolver;
 }
 
+/** What the graph knows stands there without it, and its failure is in the log. */
+const NOBODY = { refuse() {} };
+
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
-  const { drive, openAddress = openInTab, sources } = props;
+  const { drive, openAddress = openInTab, sources, page = null } = props;
+  const PageFacts = usePressed(useContext(PagePartsContext).facts, page !== null, NOBODY);
   const inspector = useInspector(props.drive, props.node, props.tick);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
@@ -620,9 +630,11 @@ export function WaterInspector(props: WaterInspectorProps) {
       ? ""
       : isCollection && currentStone !== null && model.node.id === currentStone.node.id
         ? `Collection · ${countsLine(currentStone)}`
-        : [model.node.kind, model.locator?.format == null ? null : capital(model.locator.format)]
-            .filter((part) => part !== null)
-            .join(" · ");
+        : page !== null
+          ? `${model.node.kind} · Keeperbook page`
+          : [model.node.kind, model.locator?.format == null ? null : capital(model.locator.format)]
+              .filter((part) => part !== null)
+              .join(" · ");
 
   const drawableIncoming =
     model?.incoming.some((link) => link.relation === LINKS_TO && link.collection != null) ?? false;
@@ -894,6 +906,8 @@ export function WaterInspector(props: WaterInspectorProps) {
                         ) : (
                           <FolderOpen className="size-5" />
                         )
+                      ) : page !== null ? (
+                        <PageIcon className="size-5" />
                       ) : (
                         <FileText className="size-5" />
                       )}
@@ -1006,6 +1020,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                       </div>
                     </>
                   )}
+                  {page !== null && PageFacts !== null && <PageFacts at={page} />}
                 </div>
 
                 <div className="journey-water-end">

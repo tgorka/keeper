@@ -14,6 +14,8 @@ import {
 } from "lucide-react";
 import { peerColorFor } from "@/components/viewers/live/live-colors";
 import type { LiveFileState } from "@/components/viewers/live/live-file";
+import { isPageName } from "@/lib/keeperbook/page-name";
+import { PAGE_EXTENSION } from "@/lib/keeperbook/river/page-row";
 import type { FileControl, FilePerson, FileState } from "@/lib/viewers/file-frame";
 import { extensionOf } from "@/lib/viewers/registry";
 import type { HostSaid } from "./frame-store";
@@ -161,7 +163,8 @@ export function leafSays(now: LeafNow, acts: LeafActs): HostSaid {
       run: acts.remove,
     },
   );
-  const badge = extensionOf(now.fileName);
+  // As in its row: what lies in a page's file is no matter of the person's.
+  const badge = isPageName(now.fileName) ? PAGE_EXTENSION : extensionOf(now.fileName);
   return {
     title: { text: now.title },
     fileName: now.fileName,
