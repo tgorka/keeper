@@ -1,6 +1,6 @@
 /** Doing a person's acts again on another text of the page (KB/AD-2, KB/AD-9, INV-1). */
 import { describe, expect, it } from "vitest";
-import { actBetween, type PageAct, replay, together } from "./acts";
+import { actBetween, type PageAct, replay, together, without } from "./acts";
 import { pageWords, parsePage } from "./format";
 import { createPageModel } from "./page-model";
 import { randomFrom } from "./page-model-harness";
@@ -300,6 +300,18 @@ describe("two texts nobody can order", () => {
     expect(joined("red one", "red ocean and me")).toBe("red one ocean and me");
     expect(joined("a", "cat")).toBe("a cat");
     expect(joined("a <b>bold</b> one", "a <b>bold</b> one more")).toBe("a <b>bold</b> one more");
+  });
+
+  it("bring back nothing that was seen to go, from either side", () => {
+    const [with1, without1] = [page([band("b1", stroke("s1"))]), page([band("b1")])];
+    const erased = { [pid("s1")]: 1 };
+    expect(together(with1, without1, erased)).toBe(without1);
+    expect(together(without1, with1, erased)).toBe(without1);
+    expect(without(with1, erased)).toBe(without1);
+    // Drawn again by an undo it has another revision.
+    const back = page([band("b1", stroke("s1", 2))]);
+    expect(together(without1, back, erased)).toBe(back);
+    expect(without(back, erased)).toBe(back);
   });
 
   it("take the higher revision of an element and rows the other lacks", () => {

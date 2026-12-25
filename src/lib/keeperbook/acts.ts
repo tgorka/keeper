@@ -504,6 +504,18 @@ function bothWords(theirs: string, mine: string): string {
   return sanitizeHtml(fromWords(all));
 }
 
+/** The page `text` without what was seen to go from it since. */
+export function without(text: string, erased: Erased): string {
+  const lines = readLines(text);
+  const state: PageState = { text, lines, doc: assemble(lines, null) };
+  const ids = [...state.doc.elements.values()]
+    .filter(({ id, rev }) => rev <= (erased[id] ?? -1))
+    .map(({ id }) => id);
+  if (ids.length === 0) return text;
+  const context: OpContext = { newId: newElementId, goneBands: new Map() };
+  return patch(state, opSplices(state, { kind: "remove", ids }, context)).text;
+}
+
 /**
  * The page `text` with everything `shown` has beside it, where nobody can tell which of the two is the
  * newer: a file while its live text ran ahead, or a live text that has not taken a file's change in yet.
@@ -522,7 +534,7 @@ export function together(text: string, shown: string, erased: Erased = {}): stri
   for (const [id, mine] of other.elements) {
     const theirs = state.doc.elements.get(id);
     if (theirs === undefined) {
-      fresh.push(mine);
+      if (mine.rev > (erased[id] ?? -1)) fresh.push(mine);
       continue;
     }
     const newer = mine.rev > theirs.rev ? mine : theirs;

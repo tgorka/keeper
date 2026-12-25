@@ -2,7 +2,7 @@
  * A page as it is with everything this device kept of it (KB/AD-9, KB/AD-11): the drive's file, the pages the
  * journals stood on where the file may lack something of them, and the unsent acts done again on that.
  */
-import { type Erased, replay, together } from "../acts";
+import { type Erased, replay, together, without } from "../acts";
 import { wasGiven } from "./journal";
 import type { KeptJournal } from "./journal-store";
 import { isLater } from "./page-files";
@@ -33,8 +33,9 @@ export function recovered(file: FileText | null, kept: readonly KeptJournal[]): 
     {},
     ...kept.map(({ head, text }) => ({ ...text?.erased, ...head.erased })),
   );
-  for (const { text: stand } of kept) {
-    if (stand === null) continue;
+  for (const { text: page } of kept) {
+    if (page === null) continue;
+    const stand = { ...page, text: without(page.text, erased) };
     if (now === null) {
       now = { ...stand, erased };
       continue;
