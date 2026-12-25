@@ -21,6 +21,7 @@ android {
         applicationId = "dev.tgorka.keeper"
         minSdk = 24
         targetSdk = 36
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
@@ -68,8 +69,17 @@ dependencies {
     // encryption: it pulls in nothing but the Kotlin standard library, which
     // the build already resolves at a newer version.
     implementation("org.unifiedpush.android:connector:2.5.0")
+    // The wet stroke in front of the page (`WetInkLayer.kt`, Keeperbook 4.2): the
+    // front-buffer renderer (its classes need Android 10) and the guess of where
+    // the pen will be when the frame shows.
+    implementation("androidx.graphics:graphics-core:1.0.4")
+    implementation("androidx.input:input-motionprediction:1.0.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    // The device tests (`src/androidTest`, scripts/test-android.sh): in an APK of
+    // their own, never in keeper's.
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
 apply(from = "tauri.build.gradle.kts")
