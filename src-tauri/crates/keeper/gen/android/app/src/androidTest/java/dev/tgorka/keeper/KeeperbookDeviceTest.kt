@@ -47,6 +47,9 @@ class KeeperbookDeviceTest {
 
   @Volatile private var front: MainActivity? = null
 
+  /** How often keeper's window has been stopped: only then does Android take its surfaces. */
+  @Volatile private var stops = 0
+
   @Before
   fun follow() {
     if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -71,7 +74,9 @@ class KeeperbookDeviceTest {
 
         override fun onActivityStarted(activity: Activity) {}
 
-        override fun onActivityStopped(activity: Activity) {}
+        override fun onActivityStopped(activity: Activity) {
+          if (activity is MainActivity) stops++
+        }
 
         override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
 
@@ -273,8 +278,8 @@ class KeeperbookDeviceTest {
         .addCategory(Intent.CATEGORY_HOME)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     )
-    until("keeper is behind") { front == null }
-    SystemClock.sleep(1_000)
+    until("keeper is behind and stopped") { stops == 1 }
+    SystemClock.sleep(500)
     tap(KEEPER)
     until("the layer went and is back") {
       js("states.map((s) => s.on).join()") == "\"false,true\""
