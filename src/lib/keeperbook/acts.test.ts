@@ -232,6 +232,16 @@ describe("two texts nobody can order", () => {
     expect(lost.length).toBeLessThan(60);
   });
 
+  it("tell a new word from the letters of its neighbour", () => {
+    const box = (html: string) => page([band("b1", words("t1", html))]);
+    const steps = ["then we", "the then we"].map((html) => parsePage(box(html)));
+    const act = actBetween(steps[0], steps[1], null);
+    const wordsOf = (text: string) => pageWords(parsePage(replay(text, [act])));
+    // Others wrote what has all its letters, and not the word.
+    expect(wordsOf(box("other then we"))).toContain("the other then we");
+    expect(wordsOf(box("the other then we"))).toContain("Page\nthe other then we");
+  });
+
   it("know letters again that came to the place a box had stood in", () => {
     const model = createPageModel(page([band("b1", words("t1", "one two")), band("b2")]));
     const box = () => model.doc.elements.get(pid("t1")) as PageElement;
