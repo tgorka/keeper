@@ -54,6 +54,25 @@ describe("acts done again", () => {
     expect(said(replay(red("dark red"), mine.acts))).toBe("dark red ink pen");
   });
 
+  it("change a word where it stands, though the one before it was changed meanwhile, and only once", () => {
+    const mine = writing(red("下one 上<b>two</b> three"));
+    mine.act(type("下one 丏上<b>two</b> three"));
+    const theirs = "丐丑下o且ne 上<b>two</b> three丌";
+    const once = replay(red(theirs), mine.acts);
+    expect(said(once)).toBe(said(red("丐丑下o且ne 丏上<b>two</b> three丌")));
+    expect(replay(once, mine.acts)).toBe(once);
+  });
+
+  it("put a new word beside the neighbour that still stands", () => {
+    const mine = writing(red("one two"));
+    mine.act(type("one new two"));
+    expect(said(replay(red("bone two"), mine.acts))).toBe("bone new two");
+    expect(said(replay(red("one twofold"), mine.acts))).toBe("one new twofold");
+    const first = writing(red("two"));
+    first.act(type("two2"));
+    expect(said(replay(red("one two"), first.acts))).toBe("one two2");
+  });
+
   it("take an undone stroke away again from a text that has it (finding 13)", () => {
     const mine = writing(red());
     mine.act(add("s1"));
@@ -97,6 +116,18 @@ describe("acts done again", () => {
       rows: mine.model.doc.bands.map(({ id }) => id),
     });
     expect(parsePage(text).elements.get(pid("s1"))?.band).toBe(pid("b3"));
+  });
+
+  it("put it there too when nothing but the acts is left to say where the row was", () => {
+    const mine = writing(page([band("b1"), band("b2"), band("b3"), band("b4")]));
+    mine.act(add("s1", "b3"));
+    const bandIn = (...rows: string[]) => {
+      const text = replay(page(rows.map((row) => band(row))), mine.acts);
+      return parsePage(text).elements.get(pid("s1"))?.band;
+    };
+    expect(bandIn("b1", "b2", "b4")).toBe(pid("b4"));
+    expect(bandIn("b1", "b2", "b3", "b4")).toBe(pid("b3"));
+    expect(bandIn("b1", "b2")).toBe(pid("b2"));
   });
 
   it("know an element by the reader, not by whatever else is called an id (finding 14)", () => {

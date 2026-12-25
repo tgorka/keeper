@@ -207,6 +207,21 @@ function backtrack(
 }
 
 /**
+ * Where in the other text goes what `edit` puts in: beside the nearest token that is left there, the one before it if both
+ * are as near. The beginning of the text is always there, but a token that is replaced is the better place.
+ */
+function placeFor(edit: TokenEdit, place: readonly number[]): number {
+  let before = edit.from - 1;
+  while (before >= 0 && place[before] < 0) before -= 1;
+  let after = edit.from;
+  while (after < place.length && place[after] < 0) after += 1;
+  const nearer = after - edit.to < edit.from - 1 - before;
+  const replaced = before < 0 && after < edit.to;
+  if (after < place.length && (nearer || replaced)) return place[after];
+  return before < 0 ? 0 : place[before] + 1;
+}
+
+/**
  * Takes the change from `base` to `mine` over into `theirs`: what I put in is put in, what I took out is
  * taken out where it still stands, and nothing of theirs is touched.
  */
@@ -232,9 +247,7 @@ export function carryOver(
   for (const edit of diffTokens(base, mine)) {
     for (let i = edit.from; i < edit.to; i += 1) if (place[i] >= 0) gone.add(place[i]);
     if (edit.insert.length === 0) continue;
-    let before = edit.from - 1;
-    while (before >= 0 && place[before] < 0) before -= 1;
-    const to = before < 0 ? 0 : place[before] + 1;
+    const to = placeFor(edit, place);
     added.set(to, [...(added.get(to) ?? []), ...edit.insert]);
   }
   const out: string[] = [];

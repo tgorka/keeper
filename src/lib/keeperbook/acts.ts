@@ -26,6 +26,8 @@ import { carryOver, diffTokens, type TokenEdit } from "./words";
 export interface Stood {
   readonly band: string;
   readonly line: string;
+  /** How many rows stood above that band: where the element goes when nobody is left who knew the band. */
+  readonly row?: number;
 }
 
 /** What went from a page while it was watched: the revision of each when it was there last, by id. */
@@ -46,8 +48,16 @@ export interface PageAct {
   readonly meta?: { readonly before: PageMeta; readonly after: PageMeta };
 }
 
-const stood = (element: PageElement | undefined): Stood | null =>
-  element === undefined ? null : { band: element.band, line: writeElement(element) };
+/** How the elements of a page stand; it counts its rows only when it is asked for one. */
+function standing({ bands, elements }: PageDoc): (id: string) => Stood | null {
+  let rows: Map<string, number> | null = null;
+  return (id) => {
+    const element = elements.get(id);
+    if (element === undefined) return null;
+    rows ??= new Map(bands.map((band, at) => [band.id, at]));
+    return { band: element.band, line: writeElement(element), row: rows.get(element.band) };
+  };
+}
 
 /** What turned `before` into `after`; `touched` are the only elements that can differ, when known. */
 export function actBetween(
@@ -56,9 +66,10 @@ export function actBetween(
   touched: Iterable<string> | null,
 ): PageAct {
   const elements = [];
+  const [stoodBefore, standsAfter] = [standing(before), standing(after)];
   for (const id of new Set(touched ?? [...before.elements.keys(), ...after.elements.keys()])) {
     const [was, is] = [before.elements.get(id), after.elements.get(id)];
-    if (was !== is) elements.push({ id, before: stood(was), after: stood(is) });
+    if (was !== is) elements.push({ id, before: stoodBefore(id), after: standsAfter(id) });
   }
   const act: { -readonly [K in keyof PageAct]: PageAct[K] } = { elements };
   if (before.bands !== after.bands) {
@@ -454,8 +465,25 @@ export function replay(text: string, acts: readonly PageAct[], how: Replay = {})
     if (act.meta !== undefined) meta = carriedMeta(act.meta.before, act.meta.after, meta);
   });
 
+  const rowOf = new Map<string, number>();
+  for (const { elements } of acts) {
+    for (const { before, after } of elements) {
+      for (const one of [before, after]) if (one?.row !== undefined) rowOf.set(one.band, one.row);
+    }
+  }
+  const here = new Set(start.doc.bands.map(({ id }) => id));
+  /** An element whose row nobody names any more goes to the row that is as far down the page now. */
+  const placed = (element: PageElement): PageElement => {
+    const { band } = element;
+    const row = rowOf.get(band);
+    const known = here.has(band) || added.has(band) || context.goneBands.has(band);
+    if (known || row === undefined) return element;
+    return ofBand(element, start.doc.bands[Math.min(row, start.doc.bands.length - 1)].id);
+  };
+
   const [fresh, changed, gone]: [PageElement[], PageElement[], string[]] = [[], [], []];
-  for (const [id, element] of now) {
+  for (const [id, stands] of now) {
+    const element = stands === null ? null : placed(stands);
     const there = start.doc.elements.get(id);
     if (element === null) {
       if (there !== undefined) gone.push(id);
