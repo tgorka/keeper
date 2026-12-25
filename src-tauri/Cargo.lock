@@ -4236,6 +4236,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ports",
  "keeper-recorder",
+ "keeper-recordings",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4611,7 +4612,6 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "ulid 1.2.1",
- "unicode-normalization",
  "url",
 ]
 
@@ -4690,6 +4690,7 @@ dependencies = [
  "keeper-messages-api",
  "keeper-notes",
  "keeper-notes-api",
+ "keeper-oidc",
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
@@ -4922,6 +4923,7 @@ dependencies = [
  "keeper-notes",
  "keeper-oidc",
  "keeper-ports",
+ "keeper-recordings",
  "keeper-replica",
  "keeper-settings",
  "keeper-settings-api",
@@ -5048,6 +5050,7 @@ dependencies = [
  "keeper-agents",
  "keeper-core",
  "keeper-oidc",
+ "keeper-recordings",
  "matrix-sdk",
  "matrix-sdk-base",
  "matrix-sdk-crypto",
@@ -5219,10 +5222,36 @@ dependencies = [
  "dirs 6.0.0",
  "gstreamer",
  "keeper-core",
+ "keeper-recordings",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "keeper-recordings"
+version = "0.14.4"
+dependencies = [
+ "chrono",
+ "keeper-core",
+ "keeper-files-api",
+ "keeper-graph-protocol",
+ "keeper-notes",
+ "keeper-paths",
+ "keeper-ported",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+ "ts-rs",
+ "ulid 1.2.1",
+ "unicode-normalization",
 ]
 
 [[package]]

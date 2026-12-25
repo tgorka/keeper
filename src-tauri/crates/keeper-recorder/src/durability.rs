@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use keeper_core::archive::recordings::{
-    fallback_session_id, relative_session_path, RecordingRow, RecordingSegmentRow,
-};
-use keeper_core::recording::{
-    current_segment_bytes_on_disk, session_bytes_on_disk, SegmentEntry, SessionManifest,
-};
 use keeper_core::vm::{
     RecordingDestinationKind, RecordingDurabilityState, RecordingDurabilityVm, RecordingStatusVm,
+};
+use keeper_recordings::archive_recordings::recordings::{
+    fallback_session_id, relative_session_path, RecordingRow, RecordingSegmentRow,
+};
+use keeper_recordings::archive_recordings::RecordingsArchiveExt as _;
+use keeper_recordings::recording::{
+    current_segment_bytes_on_disk, session_bytes_on_disk, SegmentEntry, SessionManifest,
 };
 
 use crate::destination::RecordingDestination;

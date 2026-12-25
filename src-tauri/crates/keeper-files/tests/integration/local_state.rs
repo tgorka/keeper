@@ -448,12 +448,10 @@ fn ac6_ten_thousand_placeholders_raise_no_warning() {
     let world = World::new();
     let big_folder = world.server.mkdir("owner", &world.root, "Big");
     let cid = world.store.seed(b"abc");
-    for i in 0..10_000_u32 {
-        let name = format!("f{i:05}.txt");
-        let _ = world
-            .server
-            .create_file("owner", &big_folder, &name, &cid, 3);
-    }
+    let names: Vec<String> = (0..10_000_u32).map(|i| format!("f{i:05}.txt")).collect();
+    world
+        .server
+        .create_files("owner", &big_folder, &names, &cid, 3);
     let dev = device(&world);
 
     let listing = dev.files.list(&at("Big")).expect("list Big");

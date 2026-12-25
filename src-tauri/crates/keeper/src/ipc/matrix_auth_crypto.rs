@@ -315,6 +315,7 @@ pub async fn login_password(
             .map_err(to_ipc_error)?;
     // The account travels in the person's `matrix.toml` (Epic 84, AD-325),
     // and takes the preferences a restore kept for it (Epic 85).
+    state.accounts.clear_boot_restorable();
     crate::account_ipc::matrix_account_added(&state, &mut added);
     Ok(added)
 }
@@ -378,6 +379,7 @@ pub(crate) async fn sign_in_oidc(
     // Its sheet closes when its flow ends, by the registry's end hook
     // (`web_auth::close_sheets_when_flows_end`).
     let mut added = auth::login_oidc(&shows, homeserver, state.oauth_flows.clone(), cancel).await?;
+    state.accounts.clear_boot_restorable();
     crate::account_ipc::matrix_account_added(state, &mut added);
     Ok(added)
 }
@@ -436,6 +438,7 @@ pub async fn login_beeper(
         .login(state.platform.as_ref(), &email, &code)
         .await
         .map_err(to_ipc_error)?;
+    state.accounts.clear_boot_restorable();
     crate::account_ipc::matrix_account_added(&state, &mut added);
     Ok(added)
 }
@@ -770,7 +773,10 @@ pub async fn backup_saved_recovery_key(
 /// restores each session. Failures funnel through [`to_ipc_error`].
 #[tauri::command]
 pub async fn session_restore(state: State<'_, AppState>) -> Result<Vec<AccountVm>, IpcError> {
-    auth::find_restorable_accounts(state.platform.as_ref()).map_err(to_ipc_error)
+    state
+        .accounts
+        .restore_accounts(state.platform.as_ref())
+        .map_err(to_ipc_error)
 }
 
 /// Sign out an account locally (AD-10, Story 1.8). Delegates to the core, which

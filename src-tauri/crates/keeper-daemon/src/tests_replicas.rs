@@ -525,7 +525,7 @@ fn daemon_hq(secrets: Arc<dyn Secrets>) -> (tempfile::TempDir, DaemonHq) {
         .unwrap()
         .unwrap();
     keeper_core::registry::set_agents_server_url(dir.path(), Some(&server)).unwrap();
-    let hq = DaemonHq::open_with(dir.path(), secrets)
+    let hq = DaemonHq::open_with(dir.path(), secrets, dir.path().join("account.toml"))
         .with_retry(Duration::from_millis(20), Duration::from_millis(80));
     (dir, hq)
 }

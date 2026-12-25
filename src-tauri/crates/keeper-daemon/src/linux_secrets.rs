@@ -528,6 +528,37 @@ pub fn get_quiet(key: &str) -> Result<Option<String>, String> {
     read(STORES.primary.as_ref(), legacy(), key, true)
 }
 
+/// Read a secret as [`get`] does, asking for a locked keyring to be unlocked,
+/// but write nothing: a keyutils copy that counts is answered where it is. For
+/// what another process writes under a lock of its own (the account's session,
+/// D-102): moved without that lock, an old copy could land on a newer one. Its
+/// next write clears the keyutils copy.
+pub fn get_in_place(key: &str) -> Result<Option<String>, String> {
+    let _key = KEY_LOCKS.hold(key);
+    read(&Asking(STORES.primary.as_ref()), legacy(), key, true)
+}
+
+/// A store whose quiet read may ask as well.
+struct Asking<'a>(&'a dyn Store);
+
+impl Store for Asking<'_> {
+    fn get(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get(key)
+    }
+    fn get_quiet(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, value: &str, generation: Option<u64>) -> Result<(), String> {
+        self.0.set(key, value, generation)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.0.delete(key)
+    }
+    fn generation(&self, key: &str) -> Option<u64> {
+        self.0.generation(key)
+    }
+}
+
 /// Store a secret.
 pub fn set(key: &str, value: &str) -> Result<(), String> {
     let _key = KEY_LOCKS.hold(key);
@@ -859,6 +890,18 @@ mod tests {
         );
         assert!(ss.has("token"), "now in the Secret Service");
         assert!(!keyutils.has("token"), "and gone from keyutils");
+    }
+
+    /// What another process writes under its own lock is read without being
+    /// moved: the copy that counts answers, and both stay as they are.
+    #[test]
+    fn a_read_in_place_answers_the_newer_copy_and_writes_nothing() {
+        let ss = Fake::stamped("account/acme/session", "old", 1);
+        let keyutils = Fake::stamped("account/acme/session", "new", 2);
+        let read = |key| read(&Asking(&ss), Some(&keyutils), key, true);
+        assert_eq!(read("account/acme/session"), Ok(Some("new".to_owned())));
+        assert_eq!(ss.value("account/acme/session").as_deref(), Some("old"));
+        assert!(keyutils.has("account/acme/session"));
     }
 
     #[test]

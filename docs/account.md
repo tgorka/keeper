@@ -1219,7 +1219,8 @@ does.
 **Sign out…** (Settings › Account):
 - revokes your refresh token(s), when the provider has a revocation endpoint;
 - deletes the keychain items, whatever the network does;
-- opens the provider's sign-out page in the same browser session.
+- opens the provider's sign-out page in the same browser session. It ends there: keeper names no
+  address to come back to (`post_logout_redirect_uri`), so none has to be registered for it.
 
 The account's layer files (`keeper.toml` and `keeper.<device>.toml`) stop applying, and
 nothing syncs. Values that already synced into this device's settings stay, as if you had
@@ -1448,8 +1449,9 @@ lists nothing.
   the machine id and your sign-in's `sub`. The same machine gives another person a
   different value, and the machine id cannot be read back from it.
 - **Refresh tokens stay on their device.** Each device holds its own refresh token.
-  Rotation is handled by one refresher per device, and a rotated token is stored before
-  the new access token is used.
+  One refresh runs at a time on a device, and a rotated token is stored before the new
+  access token is used. That holds for keeper's window and its background service together:
+  both use the one session, under a lock on `<data>/account/session.lock` (D-102).
 - **Your directory, and only yours.** keeper writes only under your own `<login>/`. It
   creates files and never rewrites them, apart from the six files it keeps in step (see
   *Your settings, drives and accounts travel*), and it loads a directory only when its
@@ -1622,6 +1624,7 @@ that person's other devices of the same class has one. Both are optional and use
 | The clone | `<data>/account/<id>/repo`, removed by *Forget this account* |
 | The session | keychain `account/<id>/session` (service `dev.tgorka.keeper`) |
 | The forge session (`oauth` mode) | keychain `account/<id>/forge` |
+| Whose turn it is to refresh them | `<data>/account/session.lock`, `<data>/account/forge.lock`: empty, and kept when the account is forgotten |
 | A GitHub connection (*Connect GitHub*) | keychain `forge/<source id>/<client id>/session` |
 | Last sync time, this device's name | settings keys `account.<id>.last_synced_ms`, `account.<id>.device_slug` (keeper-owned; see `docs/settings-keys.md`) |
 | A drive or provider using the account | settings keys `sync.credential_source.<profile_id>`, `bots.provider_credential_source.<provider_id>` = `account:<id>`; in `<login>/settings.<device>.toml` as `sync.credential_source.<drive reference>`, `bots.provider_credential_source.<provider reference>` = `"account"` |

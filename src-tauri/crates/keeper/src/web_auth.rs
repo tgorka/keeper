@@ -1,6 +1,6 @@
 //! The browser leg of an account sign-in (Epic 82, AD-311).
 //!
-//! `keeper_core::org_account::oidc` builds the authorization URL, registers
+//! `keeper_oidc::oidc` builds the authorization URL, registers
 //! its `state` in the [`OAuthFlowRegistry`] and asks the platform to show the
 //! URL through [`Platform::start_web_auth`]. On iOS that is
 //! `ASWebAuthenticationSession` (`web_auth_apple.rs`): a sheet inside the app

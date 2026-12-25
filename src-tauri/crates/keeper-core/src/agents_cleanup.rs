@@ -414,7 +414,7 @@ mod tests {
         assert_eq!(registry::get_voice_target(dir.path()).expect("read"), None);
         assert_eq!(
             registry::get_voice_old_target_notice(dir.path()).expect("read"),
-            Some(crate::voice::target::OLD_ROOM_TARGET_NOTICE.to_owned())
+            Some(crate::registry::OLD_ROOM_TARGET_NOTICE.to_owned())
         );
         registry::dismiss_voice_old_target_notice(dir.path()).expect("dismissed");
         assert_eq!(

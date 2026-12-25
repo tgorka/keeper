@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use keeper_core::recording::{
+use keeper_recordings::recording::{
     recover_orphaned_sessions, CaptureTarget, ManifestStatus, MicSelection, Recorder,
     RecordingClock, RecordingEvent, RecordingSession, SegmentEntry, SessionDevices,
     SessionManifest, SessionParams, SessionState,

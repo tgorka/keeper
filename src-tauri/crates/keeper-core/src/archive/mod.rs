@@ -25,15 +25,8 @@ pub mod db;
 pub mod export;
 pub mod fts;
 mod ingest;
-pub mod recordings;
-pub mod recordings_fts;
 
 pub use fts::{search, SearchFilter};
-pub use recordings::{
-    reconcile_due, DurabilityProbe, DurabilityProbeFn, KnownRoot, RebuildOutcome, RebuildRequest,
-    RecordingRow, RecordingSegmentRow,
-};
-pub use recordings_fts::{search_recordings, RecordingFilter, RecordingHit};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,21 +114,18 @@ pub struct ArchiveEvent {
     pub rel_type: Option<String>,
 }
 
+/// Synchronous operation executed on the archive writer's sole SQLite connection.
+pub type ArchiveWriterOp = Box<dyn FnOnce(&rusqlite::Connection, &mut bool) + Send + 'static>;
+
 /// A unit of work for the single serialized archive writer (Story 5.2).
 ///
 /// All variants funnel through the *same* writer task / one `archive.db` — no
 /// second writer, no second connection. `Insert` appends a normalized row
 /// (`INSERT OR IGNORE`); `Redact` marks an existing row's `redacted_ts` without
 /// erasing its content; `DeleteAccount` purges exactly one account's rows +
-/// FTS entries and reports its outcome back on a `oneshot` completion channel.
-/// The three recording variants (Story 42.1) write the session index: a session
-/// row, one segment row, and a durability advance. They are here rather than on
-/// a writer of their own precisely so the count of writers stays one.
-///
-/// Only `Debug` is derived: the `DeleteAccount` completion sender is move-only
-/// (not `Clone`/`Eq`), which is fine — nothing depends on `Clone`/`PartialEq`/`Eq`
-/// for `ArchiveMsg`.
-#[derive(Debug)]
+/// FTS entries and reports its outcome back on a `oneshot` completion channel;
+/// `Run` executes a sibling crate's synchronous operation (such as recording
+/// index writes from `keeper-recordings`) on the writer's sole connection.
 pub enum ArchiveMsg {
     /// Append a normalized event row (idempotent on `(account_id, event_id)`).
     /// Boxed so the enum's variants stay similarly sized (the redaction variant is
@@ -160,85 +150,51 @@ pub enum ArchiveMsg {
         /// The completion channel the writer sends the purge `Result` on.
         done: oneshot::Sender<Result<(), ArchiveError>>,
     },
-    /// Write (or complete) one recording session's row (Story 42.1).
-    ///
-    /// The same variant carries both the row a session start knows and the
-    /// completed row a finalize knows: the write is `INSERT OR REPLACE` on the
-    /// session id either way, so a start-then-finalize is one row and a repeated
-    /// finalize is still one row. Boxed like `Insert`, so the enum's variants
-    /// stay similarly sized.
-    UpsertRecording(Box<RecordingRow>),
-    /// Write one closed segment's row, keyed on `(session, index, track)`
-    /// (Story 42.1).
-    UpsertRecordingSegment(Box<RecordingSegmentRow>),
-    /// Advance a session row's durability as epic 41's state climbs (Story
-    /// 42.1). Never a regression — the writer applies the floor.
-    SetRecordingDurability {
-        /// The session whose row is being advanced.
-        session_id: String,
-        /// The new state as its column word (see
-        /// [`recordings::durability_label`]).
-        durability: String,
-    },
-    /// Repoint a session's row at the folder a Story 40.4 retitle just moved it
-    /// to (Story 42.1, matrix row 11).
-    ///
-    /// Not an `UpsertRecording` carrying a fresh row, deliberately. A retitle
-    /// knows where the session went and nothing else — not the codec, not the
-    /// frame rate, neither of which any manifest carries — so rebuilding a whole
-    /// row from what it happens to have would write nulls over the two facts the
-    /// row is the only home for. The path is the one thing that changed, so the
-    /// path is the only thing sent, and `session_id` stays untouched: that is
-    /// what makes the row follow the session rather than the folder.
-    MoveRecording {
-        /// The session whose row is being repointed.
-        session_id: String,
-        /// The session folder's new path, relative to the destination root.
-        relative_path: String,
-    },
-    /// Forget one session's row, segments and search entry because a person
-    /// removed the recording. Answered on `done` — `true` when a row knew the
-    /// session — so the Recordings pane re-reads an index that no longer lists
-    /// it.
-    ForgetRecording {
-        /// The session being forgotten.
-        session_id: String,
-        /// Where the outcome is sent.
-        done: oneshot::Sender<Result<bool, ArchiveError>>,
-    },
-    /// Re-derive every recording row by walking one recordings root, and
-    /// reconcile that root's rows against what the walk found (Story 42.1; the
-    /// archive follows every recordings root).
-    ///
-    /// The message exists so the rebuild runs on the writer's connection like
-    /// every other write. A caller holding its own `Connection` would be a second
-    /// connection to `archive.db`, which is the one thing this whole module is
-    /// arranged to prevent — and a rebuild is precisely when a second writer
-    /// would be worst, because it walks and rewrites the same rows the recorder
-    /// may be appending to.
-    ///
-    /// One message per root: the plain-folder destination and each synced
-    /// folder that holds recordings are each walked and reconciled on their
-    /// own, scoped to their own rows. The request carries the root, its
-    /// probe, the session folders a recording in progress has reserved, and
-    /// every other root the archive follows (see [`RebuildRequest`]).
-    RebuildRecordings(RebuildRequest),
-    /// Forget every row of one root — with its segments and its search entries
-    /// — because keeper no longer follows that root at all: a synced folder
-    /// that was removed (the archive follows every recordings root). No walk:
-    /// the folder is not keeper's to look at any more. A paused folder is
-    /// never forgotten this way; its rows wait for it.
-    ForgetRecordingsRoot {
-        /// `"folder"` or `"profile"` — which kind of place the root was.
-        root_kind: String,
-        /// The profile whose rows go.
-        profile_id: Option<String>,
+    /// Run a sibling crate's synchronous operation on the writer's sole
+    /// `archive.db` connection. The `&mut bool` argument is the writer's
+    /// rebuild-failure latch since the previous `Settled` barrier.
+    Run {
+        /// Secret-free operation label for closed-channel warning logs.
+        label: &'static str,
+        /// Whether to execute via `block_in_place` on a multi-threaded runtime.
+        blocking: bool,
+        /// The synchronous operation applied on the writer's sole connection.
+        op: ArchiveWriterOp,
     },
     /// Answer once every message queued before this one has been handled:
-    /// `true` when every recordings rebuild since the previous barrier walked
-    /// its root to the end, `false` when one could not. Carries no work: the
-    /// writer handles messages in order, so reaching this one is the answer.
+    /// `true` when every blocking refresh since the previous barrier succeeded,
+    /// `false` when one set the failure latch.
     Settled(oneshot::Sender<bool>),
+}
+
+impl std::fmt::Debug for ArchiveMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Insert(ev) => f.debug_tuple("Insert").field(ev).finish(),
+            Self::Redact {
+                account_id,
+                event_id,
+                redacted_ts,
+            } => f
+                .debug_struct("Redact")
+                .field("account_id", account_id)
+                .field("event_id", event_id)
+                .field("redacted_ts", redacted_ts)
+                .finish(),
+            Self::DeleteAccount { account_id, .. } => f
+                .debug_struct("DeleteAccount")
+                .field("account_id", account_id)
+                .finish_non_exhaustive(),
+            Self::Run {
+                label, blocking, ..
+            } => f
+                .debug_struct("Run")
+                .field("label", label)
+                .field("blocking", blocking)
+                .finish_non_exhaustive(),
+            Self::Settled(_) => f.debug_tuple("Settled").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// The cloneable producer handle for archive ingestion (Story 5.1).
@@ -319,132 +275,48 @@ impl ArchiveHandle {
         }
     }
 
-    /// Record a session start in the archive index (Story 42.1).
-    ///
-    /// Non-blocking and infallible from the caller's view, exactly like
-    /// [`ArchiveHandle::ingest`]: the recorder must never wait on, or fail
-    /// because of, an index write. A closed channel is logged with ids only.
-    pub fn recording_started(&self, row: RecordingRow) {
-        self.send_recording_row(row);
-    }
-
-    /// Complete a session's row at finalize (Story 42.1). The same
-    /// `INSERT OR REPLACE` as [`ArchiveHandle::recording_started`] — two names
-    /// because the send sites mean two different things, one message because the
-    /// writer does one thing. A weaker `durability` on this row cannot pull the
-    /// stored one backwards (epic 41's floor, applied in the write).
-    pub fn recording_finalized(&self, row: RecordingRow) {
-        self.send_recording_row(row);
-    }
-
-    /// The shared non-blocking send behind the two row methods.
-    fn send_recording_row(&self, row: RecordingRow) {
-        if let Err(e) = self.tx.send(ArchiveMsg::UpsertRecording(Box::new(row))) {
-            log_dropped(&e.0);
-        }
-    }
-
-    /// Record one closed segment in the archive index (Story 42.1).
-    /// Non-blocking and best-effort, like every other producer-side call here.
-    pub fn recording_segment(&self, row: RecordingSegmentRow) {
-        if let Err(e) = self
-            .tx
-            .send(ArchiveMsg::UpsertRecordingSegment(Box::new(row)))
-        {
-            log_dropped(&e.0);
-        }
-    }
-
-    /// Advance a session's durability in the index as epic 41's state climbs
-    /// (Story 42.1). Takes the state itself rather than a word so a send site
-    /// cannot misspell one; the writer applies the floor, so an out-of-order or
-    /// weaker advance is a no-op rather than a regression.
-    pub fn recording_durability(
+    /// Enqueue a synchronous operation on the writer's sole `archive.db`
+    /// connection. Non-blocking and best-effort: a closed channel is logged
+    /// with `label` and dropped.
+    pub fn run_on_writer(
         &self,
-        session_id: &str,
-        state: crate::vm::RecordingDurabilityState,
+        label: &'static str,
+        op: impl FnOnce(&rusqlite::Connection, &mut bool) + Send + 'static,
     ) {
-        let msg = ArchiveMsg::SetRecordingDurability {
-            session_id: session_id.to_owned(),
-            durability: recordings::durability_label(state).to_owned(),
+        let _ = self.try_run_on_writer(label, op);
+    }
+
+    /// Enqueue a synchronous operation on the writer's sole `archive.db`
+    /// connection, returning `false` if the writer channel has already closed.
+    pub fn try_run_on_writer(
+        &self,
+        label: &'static str,
+        op: impl FnOnce(&rusqlite::Connection, &mut bool) + Send + 'static,
+    ) -> bool {
+        let msg = ArchiveMsg::Run {
+            label,
+            blocking: false,
+            op: Box::new(op),
         };
         if let Err(e) = self.tx.send(msg) {
             log_dropped(&e.0);
+            return false;
         }
+        true
     }
 
-    /// Repoint a session's row (and every one of its segment rows) at the folder
-    /// a retitle just moved it to (Story 42.1, matrix row 11).
-    ///
-    /// Best-effort like the rest of this seam: a retitle has already succeeded on
-    /// disk by the time this is sent, so a closed channel costs an index that is
-    /// briefly stale, never a rename that half happened.
-    pub fn recording_moved(&self, session_id: String, relative_path: String) {
-        let msg = ArchiveMsg::MoveRecording {
-            session_id,
-            relative_path,
-        };
-        if let Err(e) = self.tx.send(msg) {
-            log_dropped(&e.0);
-        }
-    }
-
-    /// Forget a removed recording's row, segments and search entry through the
-    /// single writer, and await it: the removal answers only once the index no
-    /// longer lists the session. A writer that stopped, or ended before it
-    /// answered, is an error — the row may still be there.
-    pub async fn forget_recording(&self, session_id: &str) -> Result<bool, ArchiveError> {
-        let (done, rx) = oneshot::channel();
-        let msg = ArchiveMsg::ForgetRecording {
-            session_id: session_id.to_owned(),
-            done,
-        };
-        if let Err(e) = self.tx.send(msg) {
-            log_dropped(&e.0);
-            return Err(ArchiveError::Sqlite(
-                "archive writer stopped; the recording's row was not forgotten".to_owned(),
-            ));
-        }
-        rx.await.unwrap_or_else(|_| {
-            Err(ArchiveError::Sqlite(
-                "could not confirm the recording's row was forgotten (writer task ended)"
-                    .to_owned(),
-            ))
-        })
-    }
-
-    /// Re-derive every recording row from the session folders under `root`,
-    /// and forget the rows of this root that no folder under it carries any
-    /// more (Story 42.1; the archive follows every recordings root).
-    ///
-    /// This is what makes "deleting `archive.db` loses nothing" a fact rather
-    /// than a claim: the manifests are the truth, and this replays them. Sent on
-    /// the ordinary channel, so it queues behind whatever the writer is already
-    /// doing and never races it.
-    ///
-    /// The request's `probe` is the shell's window onto the root's repository
-    /// — what it says about each session folder's durability — and is `None`
-    /// for the plain folder. The rebuild derives a profile root's durability
-    /// from it, never from the row it is about to replace. Its `skip` names
-    /// the session folders a recording in progress holds, which the rebuild
-    /// leaves alone, and its `followed_roots` every root the archive follows
-    /// right now, so a session copied between two of them is listed once,
-    /// under the copy whose manifest changed last.
-    pub fn rebuild_recordings(&self, request: RebuildRequest) {
-        if let Err(e) = self.tx.send(ArchiveMsg::RebuildRecordings(request)) {
-            log_dropped(&e.0);
-        }
-    }
-
-    /// Forget one root's rows — with their segments and search entries —
-    /// because keeper no longer follows the root: a synced folder that was
-    /// removed (the archive follows every recordings root). Sent on the
-    /// ordinary channel like the rebuilds, so it queues behind whatever the
-    /// writer is doing and never races it.
-    pub fn forget_recordings_root(&self, root_kind: String, profile_id: Option<String>) {
-        let msg = ArchiveMsg::ForgetRecordingsRoot {
-            root_kind,
-            profile_id,
+    /// Enqueue a potentially long-running synchronous operation (such as a
+    /// directory walk/rebuild) on the writer's sole connection, executed via
+    /// `block_in_place` when running on a multi-threaded tokio runtime.
+    pub fn run_blocking_on_writer(
+        &self,
+        label: &'static str,
+        op: impl FnOnce(&rusqlite::Connection, &mut bool) + Send + 'static,
+    ) {
+        let msg = ArchiveMsg::Run {
+            label,
+            blocking: true,
+            op: Box::new(op),
         };
         if let Err(e) = self.tx.send(msg) {
             log_dropped(&e.0);
@@ -454,9 +326,8 @@ impl ArchiveHandle {
     /// A receiver that resolves once the writer has handled everything sent
     /// before this call — the end of a refresh, for a caller that must know
     /// the index now says what the folders say. It answers whether every
-    /// recordings rebuild since the previous barrier succeeded, and errors
-    /// instead when the writer has stopped, and then nothing sent before it
-    /// is known to have landed.
+    /// rebuild since the previous barrier succeeded, and errors instead when
+    /// the writer has stopped.
     pub fn settled(&self) -> oneshot::Receiver<bool> {
         let (done, rx) = oneshot::channel();
         if let Err(e) = self.tx.send(ArchiveMsg::Settled(done)) {
@@ -488,38 +359,9 @@ fn log_dropped(msg: &ArchiveMsg) {
             account_id = %account_id,
             "archive: writer channel closed; account archive purge not performed"
         ),
-        ArchiveMsg::UpsertRecording(row) => tracing::warn!(
-            session_id = %row.session_id,
-            "archive: writer channel closed; dropping recording row"
-        ),
-        ArchiveMsg::UpsertRecordingSegment(row) => tracing::warn!(
-            session_id = %row.session_id,
-            index = row.index,
-            "archive: writer channel closed; dropping recording segment row"
-        ),
-        ArchiveMsg::SetRecordingDurability { session_id, .. } => tracing::warn!(
-            session_id = %session_id,
-            "archive: writer channel closed; dropping recording durability advance"
-        ),
-        ArchiveMsg::MoveRecording { session_id, .. } => tracing::warn!(
-            session_id = %session_id,
-            "archive: writer channel closed; dropping recording move"
-        ),
-        ArchiveMsg::ForgetRecording { session_id, .. } => tracing::warn!(
-            session_id = %session_id,
-            "archive: writer channel closed; a removed recording's row was not forgotten"
-        ),
-        ArchiveMsg::RebuildRecordings(request) => tracing::warn!(
-            root = %request.root.display(),
-            "archive: writer channel closed; the recordings index was not rebuilt"
-        ),
-        ArchiveMsg::ForgetRecordingsRoot {
-            root_kind,
-            profile_id,
-        } => tracing::warn!(
-            root_kind,
-            profile_id = profile_id.as_deref().unwrap_or("-"),
-            "archive: writer channel closed; a removed root's recordings were not forgotten"
+        ArchiveMsg::Run { label, .. } => tracing::warn!(
+            label,
+            "archive: writer channel closed; dropping archive operation"
         ),
         ArchiveMsg::Settled(_) => {
             tracing::debug!("archive: writer channel closed; nothing to wait for")
@@ -567,17 +409,32 @@ impl ArchiveWriter {
     }
 
     /// Spawn the single serialized archive writer on its dedicated background
-    /// thread and open `archive.db` there, so cold-start `AppState::new()`
-    /// never blocks the main thread on SQLite WAL, schema, or FTS disk I/O.
+    /// thread and open `archive.db` there when it already exists, so cold-start
+    /// `AppState::new()` never blocks the main thread on SQLite WAL/FTS I/O.
     ///
-    /// Messages queued on the returned [`ArchiveHandle`] before `open_archive_db`
-    /// finishes sit in the unbounded channel and drain in order as soon as the
-    /// connection opens. If opening `archive.db` fails, the error is logged and
-    /// archiving degrades to disabled without aborting startup.
+    /// On a brand-new install (`!db::db_path(data_dir).exists()`), the initial
+    /// schema creation runs synchronously once before returning so concurrent
+    /// boot read-only openers never observe a 0-byte `archive.db` before its
+    /// tables exist.
     #[must_use]
     pub fn spawn_background(data_dir: &Path) -> ArchiveHandle {
         let (tx, rx) = mpsc::unbounded_channel::<ArchiveMsg>();
         let disabled = Arc::new(AtomicBool::new(false));
+        let preopened = if !db::db_path(data_dir).exists() && data_dir.exists() {
+            match db::open_archive_db(data_dir) {
+                Ok(conn) => Some(conn),
+                Err(e) => {
+                    disabled.store(true, Ordering::Release);
+                    tracing::error!(
+                        error = %e,
+                        "could not initialize archive.db; archiving disabled"
+                    );
+                    return ArchiveHandle { tx, disabled };
+                }
+            }
+        } else {
+            None
+        };
         let disabled_for_thread = Arc::clone(&disabled);
         let dir = data_dir.to_path_buf();
         let spawned = std::thread::Builder::new()
@@ -586,18 +443,21 @@ impl ArchiveWriter {
                 if rx.is_closed() || !dir.exists() {
                     return;
                 }
-                let conn = match db::open_archive_db(&dir) {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        disabled_for_thread.store(true, Ordering::Release);
-                        if !rx.is_closed() && dir.exists() {
-                            tracing::error!(
-                                error = %e,
-                                "could not open archive.db; archiving disabled"
-                            );
+                let conn = match preopened {
+                    Some(conn) => conn,
+                    None => match db::open_archive_db(&dir) {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            disabled_for_thread.store(true, Ordering::Release);
+                            if !rx.is_closed() && dir.exists() {
+                                tracing::error!(
+                                    error = %e,
+                                    "could not open archive.db; archiving disabled"
+                                );
+                            }
+                            return;
                         }
-                        return;
-                    }
+                    },
                 };
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()

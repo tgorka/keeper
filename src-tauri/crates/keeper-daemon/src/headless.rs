@@ -654,7 +654,7 @@ struct A2uiOwned {
 /// drain, the window's wait ([`WINDOW_EXIT_WITHIN`]), the inner core and
 /// the A2UI opening ([`A2UI_STOP_WAIT`]), [`A2UI_FLUSH`], the window's
 /// uploads with the drives' drivers ([`UPLOAD_STOP_WAIT`]) and
-/// [`HQ_STOP_WITHIN`] each wait for their own bound or what is left of
+/// [`HQ_STOP_WITHIN`] and [`SETTLE_WITHIN`] each wait for their own bound or what is left of
 /// this one, first come. Inside the unit's `TimeoutStopSec=45` (story E03
 /// S1), with room to exit: a stage cut short only keeps the lock.
 pub const STOP_WITHIN: Duration = Duration::from_secs(40);
@@ -702,6 +702,10 @@ const A2UI_STOP_WAIT: Duration = Duration::from_secs(10);
 /// kept until the process exits (a replica's own thread may still hold its
 /// file; INV-1).
 const HQ_STOP_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long the stop waits, last, for what was sent to sign this device in to
+/// be answered and kept (`DaemonHq::settle`, D-102).
+const SETTLE_WITHIN: Duration = Duration::from_secs(5);
 
 /// How long keeperd's stop waits for the window's uploads to stop before
 /// their next file (story E05 S2, the security review).
@@ -1599,6 +1603,12 @@ impl Headless {
                 keep_lock = true;
                 tracing::warn!(target: "keeper::daemon", within_s = HQ_STOP_WITHIN.as_secs(), "keeper's agents server did not close its replicas within the stop's bound; keeperd keeps the data directory's lock until it exits");
             }
+            if tokio::time::timeout_at(within(SETTLE_WITHIN), hq.settle())
+                .await
+                .is_err()
+            {
+                tracing::warn!(target: "keeper::daemon", within_s = SETTLE_WITHIN.as_secs(), "what was sent to sign this device in was not answered within the stop's bound; the person may have to sign in again");
+            }
         }
         if keep_lock {
             std::mem::forget(Arc::clone(&lock));
@@ -1913,13 +1923,16 @@ mod flush_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{flush_a2ui, Flushed, DRAIN_WITHIN, HQ_STOP_WITHIN, STOP_WITHIN, UPLOAD_STOP_WAIT};
+    use super::{
+        flush_a2ui, Flushed, DRAIN_WITHIN, HQ_STOP_WITHIN, SETTLE_WITHIN, STOP_WITHIN,
+        UPLOAD_STOP_WAIT,
+    };
 
     /// Neon round 3: a drain that uses all of its share still leaves the
     /// stop the time to wait for the uploads and to close the replicas.
     #[test]
     fn a_stalled_drain_leaves_the_stores_their_stages() {
-        assert!(STOP_WITHIN - DRAIN_WITHIN >= UPLOAD_STOP_WAIT + HQ_STOP_WITHIN);
+        assert!(STOP_WITHIN - DRAIN_WITHIN >= UPLOAD_STOP_WAIT + HQ_STOP_WITHIN + SETTLE_WITHIN);
     }
 
     /// Neon round 3: the stop's A2UI flush. Written; ended without writing;

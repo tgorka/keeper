@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 use chrono::FixedOffset;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use keeper_core::error::RecordingError;
-use keeper_core::recording::path_template::{
-    PathTemplate, RelativePath, RenderCtx, DEFAULT_TEMPLATE,
-};
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-use keeper_core::recording::{ManifestStatus, RECOVERY_MAX_DEPTH, RECOVERY_MAX_VISITS};
-use keeper_core::recording::{RecordingEvent, SegmentEntry, SessionManifest};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use keeper_core::vm::RecordingSummaryVm;
 use keeper_core::vm::{IpcError, IpcErrorCode, RecordingPathPreviewVm};
+use keeper_recordings::recording::path_template::{
+    PathTemplate, RelativePath, RenderCtx, DEFAULT_TEMPLATE,
+};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use keeper_recordings::recording::{ManifestStatus, RECOVERY_MAX_DEPTH, RECOVERY_MAX_VISITS};
+use keeper_recordings::recording::{RecordingEvent, SegmentEntry, SessionManifest};
 
 use crate::error::recording_core_error_to_ipc;
 use crate::status::LiveFolderReservation;
@@ -696,7 +696,7 @@ pub fn session_acknowledgement_key<'a>(
 /// **Why a walk.** Story 40.3 made `recording_start` render the path template,
 /// whose default nests a session under `{yyyy}/`; a scan of `base`'s immediate
 /// children would surface nothing at all after a crash. The guards are
-/// `keeper_core::recording::recover_orphaned_sessions`'s:
+/// `keeper_recordings::recording::recover_orphaned_sessions`'s:
 /// - depth is counted in components below `base` (an immediate child is 1) and
 ///   capped at [`RECOVERY_MAX_DEPTH`]: a directory at the cap is still a
 ///   candidate, but nothing below it is ever read;
@@ -734,7 +734,7 @@ pub fn scan_recovered_sessions(base: &Path, acknowledged: &[String]) -> Vec<Reco
 /// [`scan_recovered_sessions`] with its visit budget as an argument, so the
 /// budget's own behaviour is provable against a tree of a dozen directories
 /// rather than one of [`RECOVERY_MAX_VISITS`] — the same split
-/// `keeper_core::recording::recover_orphaned_sessions` makes. Every shipping
+/// `keeper_recordings::recording::recover_orphaned_sessions` makes. Every shipping
 /// caller goes through the entry point above, which passes the real budget.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn scan_recovered_sessions_within(
@@ -951,7 +951,7 @@ pub fn compose_path_preview(
 pub(crate) mod tests {
     use super::*;
     use crate::error::plain_lock;
-    use keeper_core::recording::{CaptureTarget, SessionDevices};
+    use keeper_recordings::recording::{CaptureTarget, SessionDevices};
     #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
     use std::time::SystemTime;
 
@@ -1356,7 +1356,7 @@ pub(crate) mod tests {
     fn real_make(
         session_id: &str,
     ) -> impl FnMut(PathBuf) -> Result<SessionManifest, RecordingError> {
-        let meta = keeper_core::recording::SessionMeta {
+        let meta = keeper_recordings::recording::SessionMeta {
             session_id: Some(session_id.to_owned()),
             ..Default::default()
         };
@@ -1679,7 +1679,7 @@ pub(crate) mod tests {
         session_id: &str,
         started_at: &DateTime<Local>,
     ) -> impl FnMut(PathBuf) -> Result<SessionManifest, RecordingError> {
-        let meta = keeper_core::recording::SessionMeta {
+        let meta = keeper_recordings::recording::SessionMeta {
             session_id: Some(session_id.to_owned()),
             ..Default::default()
         };

@@ -12,7 +12,7 @@
 //! re-check a descriptor it was handed.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1212,6 +1212,17 @@ async fn get_descriptor(
         AccountError::Refused(format!("The account descriptor at {host} is not text."))
     })?;
     Ok(parse_json(&text)?)
+}
+
+/// Where the descriptor is: `<home>/.keeper/account.toml` (the directory a
+/// person already edits by hand), else `<data dir>/account.toml` — always on a
+/// phone, which has no home to name. One rule for keeper's window and its
+/// background service, which read the same file.
+pub fn path_in(home: Option<&Path>, data_dir: &Path) -> PathBuf {
+    match home {
+        Some(home) => home.join(".keeper").join(FILE_NAME),
+        None => data_dir.join(FILE_NAME),
+    }
 }
 
 /// Read `account.toml`. Absent is no account; anything wrong is a fault shown

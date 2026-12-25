@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use keeper_core::transcription::models as model_files;
 use keeper_hq_client::GeneralSource;
+use keeper_recordings::transcription::models as model_files;
 use keeper_replica::transfer::{BlobRouteGrants, StoreTransfer, TransferConfig};
 use keeper_settings::models::{self as set_models, ActiveSet, Group, HydrateReport};
 

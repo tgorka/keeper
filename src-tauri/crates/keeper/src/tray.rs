@@ -618,11 +618,12 @@ fn build_voice_items(app: &AppHandle) -> Option<VoiceItems> {
     if !crate::voice_reach::present() {
         return None;
     }
-    let labels = keeper_core::voice_reach::tray_voice_labels(&crate::voice_ipc::voice_snapshot());
+    let labels =
+        keeper_recordings::voice_reach::tray_voice_labels(&crate::voice_ipc::voice_snapshot());
     let listening = listening_label(app).unwrap_or_else(|| {
-        keeper_core::voice_reach::tray_listening_label(
+        keeper_recordings::voice_reach::tray_listening_label(
             false,
-            keeper_core::voice::DEFAULT_WAKE_PHRASE,
+            keeper_recordings::voice::DEFAULT_WAKE_PHRASE,
         )
     });
     Some(VoiceItems {
@@ -642,7 +643,7 @@ fn listening_label(app: &AppHandle) -> Option<String> {
     let data_dir = state.platform.data_dir().ok()?;
     let enabled = keeper_core::registry::get_voice_wake_enabled(&data_dir).ok()?;
     let phrase = keeper_core::registry::get_voice_wake_phrase(&data_dir).ok()?;
-    Some(keeper_core::voice_reach::tray_listening_label(
+    Some(keeper_recordings::voice_reach::tray_listening_label(
         enabled, &phrase,
     ))
 }
@@ -802,7 +803,9 @@ fn build_tray(app: &AppHandle) -> Option<(TrayIcon, Sections)> {
             // because its label names which of start / cancel / stop-the-
             // answer it will do. Performed in Rust — no webview in the path —
             // so it works with the window hidden.
-            VOICE_TALK_ID => crate::voice_reach::reach(keeper_core::voice_reach::ReachAsk::Toggle),
+            VOICE_TALK_ID => {
+                crate::voice_reach::reach(keeper_recordings::voice_reach::ReachAsk::Toggle)
+            }
             // The listening switch (Epic 68, AD-218): the same command the
             // palette, the native menu and the pane headers call, run off the
             // event thread because switching on may ask the OS for the
@@ -1403,7 +1406,8 @@ pub fn apply_notes_state(app: &AppHandle, model: &NotesTray) {
 /// same thing returns without touching the OS (AD-34-1). A module `static`
 /// for the notes model's reason: it outlives the slot, and a tray toggled off
 /// and on comes back saying what the turn says.
-static VOICE_MODEL: Mutex<Option<keeper_core::voice_reach::TrayVoiceLabels>> = Mutex::new(None);
+static VOICE_MODEL: Mutex<Option<keeper_recordings::voice_reach::TrayVoiceLabels>> =
+    Mutex::new(None);
 
 /// Render the voice section from the turn's snapshot (Story 63.5, FR-421).
 ///
@@ -1417,7 +1421,7 @@ static VOICE_MODEL: Mutex<Option<keeper_core::voice_reach::TrayVoiceLabels>> = M
 /// the truth and not against a label from before the recording.
 pub fn apply_voice_state(app: &AppHandle, snapshot: &VoiceStateVm) {
     let _ = app;
-    let labels = keeper_core::voice_reach::tray_voice_labels(snapshot);
+    let labels = keeper_recordings::voice_reach::tray_voice_labels(snapshot);
     {
         let mut slot = VOICE_MODEL
             .lock()

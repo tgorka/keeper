@@ -1275,7 +1275,7 @@ impl AccountManager {
             .clone()
     }
 
-    fn clear_boot_restorable(&self) {
+    pub fn clear_boot_restorable(&self) {
         let mut slot = self
             .boot_restorable
             .lock()
@@ -6288,7 +6288,7 @@ async fn activate(
     // And where the account sends nothing, it is tried again, and whoever shows what is
     // held says so.
     let changed = outbox_tx.clone();
-    let trying = sealed::keep_trying(client.clone(), move || drop(changed.tx.send(OutboxChange)));
+    let trying = sealed::keep_trying(client.clone(), move || changed.notify());
     let outbox_scheduler = tokio::spawn(
         async move {
             match drafts {

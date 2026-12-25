@@ -1,4 +1,4 @@
-//! The macOS speech engine (AD-339): `keeper_core::transcription::SpeechEngine`
+//! The macOS speech engine (AD-339): `keeper_recordings::transcription::SpeechEngine`
 //! on FluidAudio, through the vendored `tools/fluidaudio-rs` fork.
 //!
 //! One dedicated worker thread owns the FluidAudio handle for the engine's
@@ -19,8 +19,8 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use fluidaudio_rs::FluidAudio;
-use keeper_core::transcription::models::missing;
-use keeper_core::transcription::{
+use keeper_recordings::transcription::models::missing;
+use keeper_recordings::transcription::{
     AsrOutput, AsrToken, AudioTrackInfo, DiarOutput, DiarSegment, DiarSpeaker, EngineError,
     EngineUnavailable, ModelSet, SpeechEngine, TrackSelect, TranscriptionLanguage,
 };
@@ -231,7 +231,7 @@ impl Worker {
     fn load(&mut self, root: PathBuf, set: ModelSet) -> Result<(), EngineError> {
         let digest = keeper_settings::models::ready_digest(
             &root,
-            keeper_core::transcription::models::TRANSCRIPTION_GROUP,
+            keeper_recordings::transcription::models::TRANSCRIPTION_GROUP,
         );
         if self.holds(&root, &set, digest.as_deref()) {
             return Ok(());
@@ -392,7 +392,7 @@ fn macos_major() -> Option<u32> {
 mod tests {
     use super::{macos_supports_transcription, Worker};
     use crate::macos_version::parse_macos_major;
-    use keeper_core::transcription::ModelSet;
+    use keeper_recordings::transcription::ModelSet;
     use std::path::{Path, PathBuf};
 
     /// The diarizer's macOS 14 crash sets the floor: 14 and an unreadable

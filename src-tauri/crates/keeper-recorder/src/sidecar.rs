@@ -1,9 +1,9 @@
 //! The `keeper-rec` screen-recording sidecar port (Story 16.2, Epic 16, AD-24,
-//! AD-27) — the shell-side impl of [`keeper_core::recording::Recorder`].
+//! AD-27) — the shell-side impl of [`keeper_recordings::recording::Recorder`].
 //!
 //! The platform-free session machine, the tolerant NDJSON parser, and the
-//! [`Recorder`](keeper_core::recording::Recorder) trait all live in
-//! [`keeper_core::recording`]. This module holds only the platform glue: the desktop
+//! [`Recorder`](keeper_recordings::recording::Recorder) trait all live in
+//! [`keeper_recordings::recording`]. This module holds only the platform glue: the desktop
 //! impl spawns `keeper-rec` via [`Platform::sidecar_path`] and streams its stdout
 //! NDJSON through the core parser into the caller's `on_event` sink; iOS is honest
 //! about its absence and returns [`CoreError::Unsupported`].
@@ -25,8 +25,9 @@ use std::sync::Arc;
 use keeper_core::error::CoreError;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use keeper_core::platform::Platform;
+use keeper_core::vm::{RecordingCapabilitiesVm, RecordingSourcesVm, TccPermission};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use keeper_core::recording::{
+use keeper_recordings::recording::{
     capabilities_request, list_sources_request, parse_capabilities_result, parse_event, parse_log,
     parse_request_camera_result, parse_request_microphone_result,
     parse_request_screen_recording_result, parse_sources_result, request_camera_request,
@@ -34,7 +35,6 @@ use keeper_core::recording::{
     response_protocol_version, start_recording_request, stop_recording_request,
     verify_protocol_version, RecordingEvent, SessionParams, SidecarLogLevel,
 };
-use keeper_core::vm::{RecordingCapabilitiesVm, RecordingSourcesVm, TccPermission};
 
 /// The logical sidecar name for the first-party Swift capture sidecar (Story 16.1).
 /// Resolved per-arch next to the executable via [`Platform::sidecar_path`]
@@ -400,7 +400,7 @@ async fn fetch_request_camera(
     parse_request_camera_result(&line).map_err(CoreError::Recording)
 }
 
-/// The desktop (macOS) [`Recorder`](keeper_core::recording::Recorder) impl (Story
+/// The desktop (macOS) [`Recorder`](keeper_recordings::recording::Recorder) impl (Story
 /// 16.2, AD-24). `is_available` is simply whether the `keeper-rec` sidecar resolves;
 /// `run_session` spawns it via `tokio::process` on the resolved path — no
 /// `tauri-plugin-shell`, no new capability.
@@ -418,7 +418,7 @@ impl DesktopRecorder {
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-impl keeper_core::recording::Recorder for DesktopRecorder {
+impl keeper_recordings::recording::Recorder for DesktopRecorder {
     fn is_available(&self) -> bool {
         self.platform.sidecar_path(KEEPER_REC_SIDECAR_NAME).is_ok()
     }
@@ -604,7 +604,7 @@ impl keeper_core::recording::Recorder for DesktopRecorder {
     }
 }
 
-/// The phone and tablet [`Recorder`](keeper_core::recording::Recorder) impl (Story
+/// The phone and tablet [`Recorder`](keeper_recordings::recording::Recorder) impl (Story
 /// 16.2, AD-27; Android since Epic 98, story 98.3). Recording is desktop-macOS-only —
 /// an iPhone or an Android device never records, so this is honest about its
 /// absence: `is_available` is `false` and `run_session` returns
@@ -619,16 +619,16 @@ impl MobileRecorder {
     }
 }
 
-impl keeper_core::recording::Recorder for MobileRecorder {
+impl keeper_recordings::recording::Recorder for MobileRecorder {
     fn is_available(&self) -> bool {
         false
     }
 
     async fn run_session(
         &self,
-        _params: keeper_core::recording::SessionParams,
+        _params: keeper_recordings::recording::SessionParams,
         _stop: impl std::future::Future<Output = ()> + Send + 'static,
-        _on_event: Box<dyn FnMut(keeper_core::recording::RecordingEvent) + Send>,
+        _on_event: Box<dyn FnMut(keeper_recordings::recording::RecordingEvent) + Send>,
     ) -> Result<(), CoreError> {
         Err(Self::refused())
     }
@@ -657,8 +657,8 @@ impl keeper_core::recording::Recorder for MobileRecorder {
 #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
 mod tests {
     use super::*;
-    use keeper_core::recording::Recorder;
     use keeper_core::vm::NotifyTarget;
+    use keeper_recordings::recording::Recorder;
 
     struct NoSidecarPlatform;
 

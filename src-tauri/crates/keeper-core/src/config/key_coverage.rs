@@ -34,6 +34,7 @@ mod coverage {
         "keeper-core",
         "keeper-notes",
         "keeper-agents",
+        "keeper-recordings",
         "keeper-hq-client",
         "keeper-matrix",
         "keeper-oidc",

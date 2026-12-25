@@ -354,6 +354,9 @@ fn create_hidden_window(app: &AppHandle) {
         Ok(window) => window,
         Err(error) => {
             tracing::warn!(%error, "voice pill: could not create the window; nothing floats");
+            let mut p = pill();
+            p.unsupported = true;
+            p.queue.clear();
             return;
         }
     };

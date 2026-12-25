@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keeper_core::platform::Platform;
-use keeper_core::recording::{
+use keeper_core::vm::{RecordingStatusVm, RecordingTargetVm, RecordingUiState};
+use keeper_recordings::recording::{
     ApplicationTarget, CaptureTarget, DiskGuardAction, RecordingEvent, RecordingSession,
     SessionState,
 };
-use keeper_core::vm::{RecordingStatusVm, RecordingTargetVm, RecordingUiState};
 
 use crate::error::{epoch_ms_now, plain_lock, status_lock};
 
@@ -172,13 +172,13 @@ pub fn fold_recording_event(
     // exactly once per fault onset, exactly once per warning onset. Bypasses
     // DND / per-Network mute inside the entry itself (see keeper-core::notify).
     if let Some(reason) = fault_onset {
-        keeper_core::recording::notify_recording_fault(platform, &reason);
+        keeper_recordings::recording::notify_recording_fault(platform, &reason);
     }
     if let Some(message) = warning_onset {
         if waits {
-            keeper_core::recording::notify_recording_paused(platform, &message);
+            keeper_recordings::recording::notify_recording_paused(platform, &message);
         } else {
-            keeper_core::recording::notify_recording_warning(platform, &message);
+            keeper_recordings::recording::notify_recording_warning(platform, &message);
         }
     }
     true
@@ -219,7 +219,7 @@ pub fn fail_recording_snapshot(
         }
     };
     if let Some(reason) = fault_onset {
-        keeper_core::recording::notify_recording_fault(platform, &reason);
+        keeper_recordings::recording::notify_recording_fault(platform, &reason);
     }
 }
 
@@ -263,10 +263,10 @@ pub fn apply_disk_guard_action(
     // recording is still running" (true for a warn, a lie for the stop), so the
     // hard-floor stop uses the dedicated `notify_recording_stopped` entry.
     if stop {
-        keeper_core::recording::notify_recording_stopped(platform, &message);
+        keeper_recordings::recording::notify_recording_stopped(platform, &message);
         request_stop();
     } else {
-        keeper_core::recording::notify_recording_warning(platform, &message);
+        keeper_recordings::recording::notify_recording_warning(platform, &message);
     }
 }
 
@@ -352,11 +352,11 @@ pub(crate) mod tests {
     use crate::error::recording_core_error_to_ipc;
     use crate::session::tests::reserved_set;
     use keeper_core::error::{CoreError, RecordingError};
-    use keeper_core::recording::{
+    use keeper_core::vm::NotifyTarget;
+    use keeper_recordings::recording::{
         evaluate_destination, plan_disk_guard_action, DiskGuardLatch, RECORDING_MIN_FREE_BYTES,
         RECORDING_WARN_FREE_BYTES,
     };
-    use keeper_core::vm::NotifyTarget;
     use std::path::Path;
 
     #[test]

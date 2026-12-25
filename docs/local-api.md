@@ -1015,7 +1015,8 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   `wire/state.db` is the one that counts in daemon mode, and the embedded app mirrors its `keeper.db` into it while it
   holds the lock. A pasted attachment reaches keeperd as a file the window writes
   (`0600`) under `<data dir>/shell/attach/` (`0700`), which keeperd refuses anywhere else and removes once staged.
-  Pairing a code is refused in daemon mode (pair while keeper's background service is off). The forged-parent
+  Pairing a code is refused in daemon mode (pair while keeper's background service is off); signing the device in
+  with your account is keeperd's own (D-102), and `hq_account_changed` tells it that you signed in or out. The forged-parent
   residual below is unchanged: `window.*` is keeperd's, never the window's to answer, so it is still `notes` alone.
 - **Launcher frame.** With daemon mode on, `wire.sock` exists while the wire is off. Any process running as you can
   send `open_window`, which only focuses keeper's window or starts the installed one — what running `keeper` does

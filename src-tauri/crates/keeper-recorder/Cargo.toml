@@ -15,6 +15,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 keeper-core = { path = "../keeper-core" }
+keeper-recordings = { path = "../keeper-recordings" }
 chrono = { workspace = true }
 dirs = { workspace = true }
 tokio = { workspace = true }

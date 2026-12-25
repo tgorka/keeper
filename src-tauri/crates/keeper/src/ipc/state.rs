@@ -367,10 +367,14 @@ impl AppState {
         let recorder = Arc::new(keeper_recorder::DesktopRecorder::new(platform.clone()));
         #[cfg(mobile)]
         let recorder = Arc::new(keeper_recorder::MobileRecorder);
+        // The manager flags the `data_dir` root as backup-excluded through the
+        // platform port (Story 14.7, FR-65) — best-effort, never startup-fatal.
+        let accounts = AccountManager::new(platform.as_ref(), &data_dir);
+        if let Some(archive) = accounts.archive() {
+            keeper_recordings::archive_recordings::init_recordings_on_writer(&archive);
+        }
         Self {
-            // The manager flags the `data_dir` root as backup-excluded through the
-            // platform port (Story 14.7, FR-65) — best-effort, never startup-fatal.
-            accounts: AccountManager::new(platform.as_ref(), &data_dir),
+            accounts,
             platform,
             oauth_flows: Arc::new(OAuthFlowRegistry::new()),
             account_flows: Arc::new(OAuthFlowRegistry::new()),
@@ -433,6 +437,11 @@ mod os_secrets {
         }
     }
 
+    /// [`get`]: there is one store here, and a read writes nothing.
+    pub fn get_in_place(key: &str) -> Result<Option<String>, String> {
+        get(key)
+    }
+
     pub fn set(key: &str, value: &str) -> Result<(), String> {
         entry(key)?
             .set_password(value)
@@ -479,6 +488,14 @@ mod os_secrets {
         match test_store() {
             Some(store) => store.get(key).map_err(|error| error.to_string()),
             None => linux_secrets::get(key),
+        }
+    }
+
+    /// [`get`], moving nothing between the two stores.
+    pub fn get_in_place(key: &str) -> Result<Option<String>, String> {
+        match test_store() {
+            Some(store) => store.get(key).map_err(|error| error.to_string()),
+            None => linux_secrets::get_in_place(key),
         }
     }
 
@@ -619,8 +636,20 @@ pub fn set_badge_app_handle(handle: tauri::AppHandle) {
 /// writes and deletes invalidating. `ShellSyncPlatform`'s `secret_*` methods
 /// delegate to these three, so the folder-sync engine's credential reads are
 /// covered by this same instance and must NOT gain a second one.
+///
+/// One answer is never held on desktop: [`held_here`].
 #[cfg(any(desktop, target_os = "ios"))]
 static KEYCHAIN_CACHE: LazyLock<SecretCache> = LazyLock::new(SecretCache::new);
+
+/// Whether the answer for `key` may be held for the life of this process: not
+/// the account's session while keeper's background service runs beside the
+/// window (`beside`). The service refreshes it too (D-102), and each refresh
+/// spends the refresh token a held answer still names; sent once more, it ends
+/// the person's sign-in.
+#[cfg(desktop)]
+pub(super) fn held_here(key: &str, beside: bool) -> bool {
+    !(beside && keeper_core::org_account::session::is_item(key))
+}
 
 /// The opener plugin's `error` as the kind of failure it is — never its
 /// words: the `open` crate's error quotes the command it ran, page included,
@@ -673,10 +702,15 @@ impl Platform for DesktopPlatform {
     /// read** until the item's ACL trusts this exact binary. That is why a machine
     /// syncing continuously kept being asked all session long: the folder-sync
     /// credential was read again on every push and every fetch.
+    ///
+    /// The account's session in daemon mode is the exception ([`held_here`]).
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
-        KEYCHAIN_CACHE.read_through(key, || {
-            os_secrets::get(key).map_err(|e| PlatformError::Keychain(e).into())
-        })
+        let worded = |error| PlatformError::Keychain(error).into();
+        if held_here(key, crate::hq_ipc::in_daemon_mode()) {
+            KEYCHAIN_CACHE.read_through(key, || os_secrets::get(key).map_err(worded))
+        } else {
+            os_secrets::get_in_place(key).map_err(worded)
+        }
     }
 
     fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {

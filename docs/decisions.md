@@ -4685,3 +4685,48 @@ profile version 6 so every client, query, and server check validates them unifor
   or with invalid calendar dates, negative or fractional `keeper:size`, control-character, BOM, line-separator, or padded
   `keeper:author`, and non-object, `$ref`-wrapped, KG1-invalid, or oversized `keeper:meta`.
 - **Status / owner:** decided and built 2026-12-24; the owner.
+
+## D-102 — keeper's background service signs the device in itself, and the window and it share the account's one session under one lock
+
+Seen on 2026-12-24: a desktop whose keeper runs as a background service lost its agents server seven days after its last sign-in, to the
+second, and signing in again in the window did not bring it back. The service was built with no account, and in daemon mode the window builds
+no agents server, so nobody renewed the device's sign-in and nobody adopted the lapsed device.
+
+- **The service has the account, by core's rules.** `keeperd` gives its `Hq` the same `OrgAccount` the window gives its own: the descriptor from
+  `~/.keeper/account.toml`, and the session from the secret store. When to sign in, to whom, under which client id and when to renew stays one
+  set of rules, in `keeper_hq_client::signin`. The descriptor is read anew at every question, for a session read under one from before the person set
+  up another account would be deleted as somebody else's.
+- **Signing a person in and out stays the window's.** It opens the browser, writes the descriptor and the session, and then says so to the service over their
+  pair (`hq_account_changed`), at a sign-in, a sign-out, *Forget this account*, and once whenever it attaches, for a word that was lost. The service considers the sign-in at
+  once, and a renewal that waited because nobody was signed in looks again.
+- **One session, two processes, one writer at a time.** A refresh token is good once, and one sent twice ends the sign-in at the provider. So whoever
+  refreshes, replaces or deletes the session holds two locks: its own process's, as before, and the operating system's on
+  `<data dir>/account/session.lock` (`forge.lock` for the forge's). It reads the session only once it has both, stores the new refresh token before it uses the
+  new access token, and then lets go. The lock ends with the process that has it, so a crash leaves none behind. The files are empty and are never deleted. One that
+  cannot be had within six minutes refuses a refresh, which is tried again later; a sign-in and a sign-out go on without it, for they replace what is stored whatever it is.
+  Only a hold can write or delete the session in keeper's code (`Held`), and what a keychain refuses is offered to it again for a few seconds. Reading writes nothing either: in daemon mode the window
+  answers a copy in the session keyring where it is, and does not move it to the Secret Service as it does with other secrets.
+  Only macOS and Linux lock a file: elsewhere keeper is one process, and iOS ends an app that it suspends with a file locked in its shared container.
+- **Nothing remembered.** The window keeps what it once read from the keychain for its whole life. Not the account's items in daemon mode:
+  the service may have spent what it remembers.
+- **What was sent is finished.** The provider retires the old token when it is asked, so what it answers is stored even when whoever asked is
+  gone by then: another account, or a restart. The service's stop and the app's quit, close and restart wait up to five seconds for that and for an adoption on its way, whose answer is the device's
+  new credential, and from then on nothing more is refreshed or asked for. For the app that is its very last event, for a Mac's own Quit asks for no exit first.
+- **What decided nothing is tried again by itself**, after half a minute and then ever later, up to six hours: a service starts before the network does, and nobody
+  asks it again. A keyring that does not answer counts as that, and no longer as *signed out*. While nobody answered, Settings says so and shows no code field. A *new* device whose
+  answer never came is not asked for again by itself, for the server may have made one already. Somebody who signs in while another's request is on its way is tried when that one is refused.
+- **The credential's record needs no store of its own.** An adoption writes the server's keychain item, which is the one a pairing writes and which a renewal has always
+  rewritten, and what the server lists, in `hq/`, which is the service's. Only a pairing by code writes an address to `keeper.db`, so that stays refused in daemon mode (D-4
+  of story E05 S2).
+- **The log says how an attempt ended, once**: refused with the server's code, signed out, no account, no sign-in at that server, or not now and why. No line has a token.
+- **Signing out ends on the provider's own page.** keeper no longer names an address to come back to. It is optional, a provider refuses the whole page over one that is not
+  registered for keeper, and keeper cannot know whether it is.
+- **Refused:** a second reader of the session with rules of its own in the service; asking the window for a token, since the service has to do without one for weeks; a session of
+  the service's own, which would take a second sign-in from the person.
+- **Known limits.** Where neither a Secret Service nor a macOS keychain keeps the session, each login session's keyring is its own, and the service may not see what the window wrote; it then says
+  that nobody is signed in. A keyring that is locked again between reading the session and storing the new one can leave the two with different copies. The lock
+  belongs to a data directory and the keychain to the person, so two keepers with data directories of their own and one account are not kept apart. On macOS the keychain may ask
+  whether the service may read what the app wrote; that was not run on a Mac. Where the lock's file cannot be made or locked, each process has its own lock alone, and the log says so. A refresh that takes the
+  provider longer than an ending process waits is lost, and so is one whose answer cannot be read. So is one under way when the app is killed, by a signal at a logout for one, or crashes, or when a phone suspends it. Who holds the lock for more than
+  six minutes, by a keychain's question nobody answers, may store its session after the person signed out without waiting for it, or over the one of somebody who signed in. While the keyring is locked at the service's start, the agents server is not open at all, and Settings shows it as without one, the code field included.
+- **Status / owner:** decided and built 2026-12-24; the owner.

@@ -81,6 +81,7 @@ pub mod session_label;
 pub mod sessions;
 pub mod settings;
 pub mod signin;
+#[cfg(feature = "spoken")]
 pub mod spoken;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -415,6 +416,17 @@ pub struct Hq {
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
     changes: watch::Sender<u64>,
+    /// [`Hq::shutdown`] or [`Hq::settle`] ran, and no start since: nothing
+    /// signs in or opens. Not behind [`Hq::inner`], which a keychain's question
+    /// may hold for a minute: an ending process waits for no lock.
+    stopped: std::sync::atomic::AtomicBool,
+    /// Held, shared, by an enrolment from its request to its answer kept
+    /// ([`Hq::settle`]).
+    sending: Arc<tokio::sync::RwLock<()>>,
+    /// Ticks when the account may have changed under a credential that a
+    /// sign-in gave: an attestation that waits for somebody to sign in looks
+    /// again ([`Hq::reconcile`]).
+    account_moved: watch::Sender<u64>,
     /// The sessions open on screen, and their pages.
     views: Mutex<HashMap<sessions::AgentSessionRef, timeline::Opened>>,
     /// The units each replica's windows were last set to.
@@ -564,6 +576,9 @@ impl Hq {
             contacts: Arc::default(),
             status,
             changes,
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            sending: Arc::default(),
+            account_moved: watch::channel(0).0,
             live: watch::channel(0).0,
             views: Mutex::default(),
             windows: Mutex::default(),
@@ -866,6 +881,7 @@ impl Hq {
     /// does — then ask the server which of them sync.
     pub async fn start(&self) -> Result<(), HqError> {
         let _lifecycle = self.lifecycle.lock().await;
+        self.stopped.store(false, Ordering::SeqCst);
         self.restart().await?;
         self.follow_windows();
         Ok(())
@@ -904,9 +920,23 @@ impl Hq {
         let retired = {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
+            self.stopped.store(true, Ordering::SeqCst);
             Self::retire_all(&mut inner)
         };
         retire(retired).await;
+    }
+
+    /// For a process about to end: sign in no more, open nothing more, and
+    /// wait until what was sent is kept. An enrolment on its way may have
+    /// rotated this device's credential at the server, and a refresh of the
+    /// account's session has spent its token; lost, neither can be asked for
+    /// again. The caller bounds it.
+    pub async fn settle(&self) {
+        // First: an attempt that comes to its request later finds it
+        // ([`Hq::commit`]), and one that came before holds `sending`.
+        self.stopped.store(true, Ordering::SeqCst);
+        drop(self.sending.write().await);
+        keeper_core::org_account::session::settle().await;
     }
 
     fn retire_all(inner: &mut Inner) -> Retired {

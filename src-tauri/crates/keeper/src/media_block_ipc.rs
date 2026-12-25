@@ -1,6 +1,6 @@
 //! The `keeper-media` block's command surface (Epic 88, AD-351…AD-357): a
 //! call site over `keeper_notes::media_block` and
-//! `keeper_core::transcription::media`.
+//! `keeper_recordings::transcription::media`.
 //!
 //! The editor hands every command a block's body verbatim, or a note's text,
 //! and gets back a view model or text to splice. Nothing here reads a key:
@@ -13,11 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use keeper_core::platform::Platform;
-use keeper_core::recording::SessionManifest;
-use keeper_core::transcription::media::{self, MediaLookup, RecordingPlace};
-use keeper_core::transcription::plan::{transcript_paths_for, SESSION_TRANSCRIPT_JSON};
-use keeper_core::transcription::vm::MediaBlockVm;
-use keeper_core::transcription::Transcript;
 use keeper_core::vm::{IpcError, RecordingNoteTargetKind};
 use keeper_notes::frontmatter::Frontmatter;
 use keeper_notes::media_block::{
@@ -25,6 +20,11 @@ use keeper_notes::media_block::{
     MediaClipVm, MediaMarkerHitVm, MediaPickReq, Source,
 };
 use keeper_notes::recording_note::{self, SESSION_KEY};
+use keeper_recordings::recording::SessionManifest;
+use keeper_recordings::transcription::media::{self, MediaLookup, RecordingPlace};
+use keeper_recordings::transcription::plan::{transcript_paths_for, SESSION_TRANSCRIPT_JSON};
+use keeper_recordings::transcription::vm::MediaBlockVm;
+use keeper_recordings::transcription::Transcript;
 use tauri::State;
 
 use crate::ipc::AppState;

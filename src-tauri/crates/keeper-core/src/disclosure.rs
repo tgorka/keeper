@@ -15,7 +15,25 @@
 //! device does differently, and what stays on the Mac (AD-201, AD-203).
 
 use crate::vm::PlatformDisclosureVm;
-use crate::voice::platform::VoicePlatform;
+
+/// The iOS armed-listening limits sentence (AD-169, AD-193), shared with
+/// `keeper_recordings::voice::platform::VoicePlatform::IOS.limits`.
+pub const IOS_VOICE_LIMITS: &str = "Turn listening on while keeper is in front and it keeps listening when another app is in front or the screen is locked. Siri or an app that takes the microphone pauses it and keeper resumes on its own; a phone call ends it until you open keeper again. It stops when you turn it off or when keeper is force-quit. The orange microphone indicator stays on the whole time and cannot be hidden, and listening uses battery.";
+
+/// What armed listening is on Android, beside the switch and in About — one
+/// sentence for every Android device (AD-169), shared with
+/// `keeper_recordings::voice::platform::ANDROID_LIMITS`.
+pub const ANDROID_VOICE_LIMITS: &str = "Turn listening on while keeper is in front and it listens while keeper stays in front with the screen on. Switching to another app or turning the screen off stops it, and it starts again whenever keeper is back in front, after a relaunch too. Where this device has no echo canceller, keeper stops listening while it speaks, so saying the stop word over an answer does nothing and the button stops it. It stops when you turn it off. Android shows its microphone indicator the whole time, and listening uses battery.";
+
+/// The Android version voice starts from, as a person names it.
+pub const ANDROID_VOICE_FROM: &str = "Android 13";
+
+/// The Android disclosure's line about voice on a device called `noun`.
+pub fn android_voice_disclosure_line(noun: &str) -> String {
+    format!(
+        "Voice works from {ANDROID_VOICE_FROM}: speech is recognised on this {noun} and never sent to a server, and the answer is read aloud. There are no turn models here, so keeper waits for a pause after you stop. {ANDROID_VOICE_LIMITS}"
+    )
+}
 
 /// Which reduced build is speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +54,7 @@ pub enum Device {
 ///
 /// The first line's two exceptions are `NO_BACKGROUND_SYNC_SENTENCE`'s
 /// (push, AD-412; the voice banner, AD-207), in the list's voice. The eighth
-/// line IS [`VoicePlatform::IOS`]'s `limits` (AD-193): the sentence read here
+/// line IS [`IOS_VOICE_LIMITS`] (AD-193): the sentence read here
 /// before switching listening on is the sentence shown beside the switch.
 pub const IPHONE_LINES: [&str; 8] = [
     "keeper syncs and notifies about messages only while it's open. Two things still reach you while it is closed: with a build signed by your own paid Apple team and a push gateway you run, your agents' approval requests and your own agent's answers arrive as notifications through it, read on this phone (nothing else shows, and only ids pass through your gateway and Apple, never words); and a voice session you left listening answers with the screen locked and posts what it heard as a banner from this phone.",
@@ -46,7 +64,7 @@ pub const IPHONE_LINES: [&str; 8] = [
     "The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.",
     "Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.",
     "Listening for the wake phrase starts in keeper, and then keeps working with another app in front and with the screen locked; the answer is spoken there too, and saying \"stop\" (or the stop word you chose) ends it. Speech is recognised on this phone and never sent to a server.",
-    VoicePlatform::IOS.limits,
+    IOS_VOICE_LIMITS,
 ];
 
 /// The Android lines for a device called `noun` ("tablet" or "phone"):
@@ -62,7 +80,7 @@ pub fn android(noun: &str) -> Vec<String> {
         "The sessions board is here: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac.".to_owned(),
         format!("No screen recording and no transcription on this {noun}."),
         android_push_line(noun),
-        crate::voice::android::disclosure_line(noun),
+        android_voice_disclosure_line(noun),
         "Updates arrive by installing a new build, signed with your own key and sideloaded; Check for updates in About says when a new version is out.".to_owned(),
     ]
 }

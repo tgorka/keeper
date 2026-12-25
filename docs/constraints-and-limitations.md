@@ -708,7 +708,18 @@ no framework outside its pinned allowlist, each entry naming its crate):
 - Pairing a code in daemon mode is refused (D-4): `hq_pair_redeem` and `hq_pair_offer_accept`
   answer "Pair this device while keeper's background service is off (Settings › Agents › Local
   socket › Daemon mode), then turn it back on." The pairing's record is keeper-core's own keychain
-  item, and its writer writes `keeper.db`, which keeperd never does.
+  item, and its writer writes `keeper.db`, which keeperd never does. Signing the device in with the
+  account is not refused: keeperd does it itself (D-102). An adoption or a renewal writes the
+  credential's keychain item and `hq/`, never `keeper.db`; the address it signs in to is the one
+  already set.
+- The account's session (`account/<id>/session`) is written by both processes, the window and
+  keeperd, under `<data dir>/account/session.lock` (D-102). Code that refreshes, replaces or
+  deletes it (`keeper-oidc`'s refresh, sign-in and sign-out) holds both locks through
+  `keeper_core::org_account::session::hold`, and only that hold writes or deletes the item
+  (`Held::store`, `Held::delete`). A refresh runs on a task that outlives whoever asked for the token
+  (`session::UnderWay`; the app's last event and keeperd's stop wait for it, `session::settle`). Code
+  that reads the item in the window goes through `DesktopPlatform`, which in daemon mode holds no copy
+  of it and moves none between the Linux stores (`linux_secrets::get_in_place`).
 - Owed in daemon mode, each a later rung (D-5): the `keeper-hq-file://` and `keeper-hq-blob://`
   byte protocols (they answer `503`); account moves (`account_move.rs`); drive-backed notes vaults
   and the Notes Assistant's note-to-drive focus (`agent_note_drive`, `agent_session_for_note` and

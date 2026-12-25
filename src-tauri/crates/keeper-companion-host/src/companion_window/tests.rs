@@ -872,7 +872,9 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
     assert!(!shell.note("told").contains("FOREIGN"));
     assert!(windows.state.lock().await.open.is_none());
 
-    // Leg 1 (`Process::start`) fails while `sign_in` succeeds: returns `window_failed`.
+    // Leg 1 (`Process::start`) fails before `sign_in` runs: returns `window_failed`
+    // without minting an unconsumed `/pair` token or persisting `WindowSession::Holds`.
+    let before_missing = shell.sign_in_calls.load(Ordering::SeqCst);
     let valid = WindowSignInVm {
         url: format!("{ORIGIN}/pair#token=GOOD"),
         origin: ORIGIN.to_owned(),
@@ -887,6 +889,11 @@ async fn fresh_open_stops_process_and_propagates_error_when_either_leg_fails() {
         .await
         .expect_err("missing program");
     assert_eq!(err.reason, "window_failed");
+    assert_eq!(
+        missing.sign_in_calls.load(Ordering::SeqCst),
+        before_missing,
+        "boot failure must not mint a pairing code"
+    );
 
     // Once both legs are healthy, the next fresh open succeeds cleanly.
     assert_eq!(windows.open(&shell, &fresh_place).await, Ok(true));

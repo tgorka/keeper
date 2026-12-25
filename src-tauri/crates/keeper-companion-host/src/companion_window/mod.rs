@@ -329,8 +329,14 @@ impl Windows {
                 }
             }
         };
-        let (booted, minted) = tokio::join!(boot, mint);
-        let (process, data_dir, there, said) = booted.map_err(|error| Box::new((None, error)))?;
+        // Spawn the child process first so any local boot error (`data_dir`,
+        // `data::make`, `program`, `Process::start`) fails before minting a
+        // one-time `/pair` code (avoiding unconsumed tokens or false 30-day
+        // `WindowSession::Holds` state). Once spawned, the child boots WebKit /
+        // WKWebView concurrently in the OS while `host.sign_in(false)` runs.
+        let (process, data_dir, there, said) =
+            boot.await.map_err(|error| Box::new((None, error)))?;
+        let minted = mint.await;
         let mut pairing = Pairing::new(place.origin.clone(), place.url.clone());
         let first_go = match minted {
             Ok(Some(SignIn::At(code))) => match pairing.pre_sign(&code) {

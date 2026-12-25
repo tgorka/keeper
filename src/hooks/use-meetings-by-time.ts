@@ -6,7 +6,7 @@
  * (E03-REQ-07). It does not wait for the recordings to be read anew either, since the map may ask for
  * that.
  */
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
 import { tieByTime } from "@/lib/meetings";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -17,7 +17,6 @@ export const ASKED_AGAIN_MS = 5 * 60_000;
 export const INITIAL_ASK_DELAY_MS = 3_500;
 
 export function useMeetingsByTime(): void {
-  const askNowRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     let asking = false;
     let initialAsked = false;
@@ -34,11 +33,6 @@ export function useMeetingsByTime(): void {
       await tieByTime().catch(logFailure("recordings.byTime"));
       asking = false;
     };
-    askNowRef.current = () => {
-      if (!initialAsked) {
-        void ask();
-      }
-    };
     if (primaryViewStore.getState().view === "recordings") {
       void ask();
     } else {
@@ -54,7 +48,6 @@ export function useMeetingsByTime(): void {
     });
     const timer = setInterval(ask, ASKED_AGAIN_MS);
     return () => {
-      askNowRef.current = null;
       unsubscribeView();
       if (initialTimer !== null) {
         clearTimeout(initialTimer);

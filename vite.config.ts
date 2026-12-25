@@ -9,7 +9,7 @@ import { pdfjsAssetsPlugin } from "./scripts/vite-pdfjs-assets";
 const host = process.env.TAURI_DEV_HOST;
 const parsedVitePort = Number(process.env.VITE_PORT);
 const devPort =
-  Number.isInteger(parsedVitePort) && parsedVitePort > 0 && parsedVitePort <= 65535
+  Number.isInteger(parsedVitePort) && parsedVitePort > 0 && parsedVitePort <= 65534
     ? parsedVitePort
     : 1420;
 

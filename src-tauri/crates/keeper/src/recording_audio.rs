@@ -16,12 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use keeper_core::error::CoreError;
-use keeper_core::recording::{RecordingClock, RecordingEvent};
 use keeper_core::vm::{
     IpcError, RecordingAudioDestinationVm, RecordingAudioSetupVm, RecordingAudioSourceVm,
     RecordingAudioStartVm, RecordingClockVm, RecordingStatusVm, RecordingTargetVm, TccPermission,
 };
 use keeper_recorder::PauseControl;
+use keeper_recordings::recording::{RecordingClock, RecordingEvent};
 use keeper_telemetry::Telemetry;
 use tauri::State;
 
@@ -262,7 +262,7 @@ async fn hearable(state: &AppState) -> Result<Hearable, String> {
 /// and not first on a Mac.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 async fn sidecar_hearable(state: &AppState) -> Result<Hearable, String> {
-    use keeper_core::recording::Recorder as _;
+    use keeper_recordings::recording::Recorder as _;
     if !crate::macos_version::recording_supported() {
         return Err(NOT_HERE.to_owned());
     }
@@ -362,7 +362,7 @@ async fn sidecar_begin(
     telemetry: &Arc<Telemetry>,
     session: SessionStart,
 ) -> Result<RecordingStatusVm, IpcError> {
-    use keeper_core::recording::Recorder as _;
+    use keeper_recordings::recording::Recorder as _;
     if !crate::macos_version::recording_supported() {
         return Err(ipc::to_ipc_error(CoreError::Unsupported(
             NOT_HERE.to_owned(),

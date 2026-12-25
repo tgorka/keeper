@@ -15,11 +15,11 @@ use keeper_core::platform::Platform;
 use keeper_core::vm::{IpcErrorCode, NavState};
 
 use super::super::settings_platform::build_commit;
-#[cfg(desktop)]
-use super::super::state::DesktopPlatform;
 use super::super::state::{
     decode_header, now_ms, required_header, slot_get, slot_set, slot_take, to_ipc_error,
 };
+#[cfg(desktop)]
+use super::super::state::{held_here, DesktopPlatform};
 
 #[test]
 fn now_ms_is_positive() {
@@ -205,6 +205,45 @@ fn desktop_platform_data_dir_is_wired() {
         .data_dir()
         .expect("data_dir should resolve on the test host");
     assert!(dir.ends_with("dev.tgorka.keeper"));
+}
+
+/// D-102: beside keeper's background service, which refreshes the
+/// account's session too, the window never answers it from memory;
+/// alone, and for every other secret, the OS is asked once.
+#[cfg(desktop)]
+#[test]
+fn the_accounts_session_is_not_held_beside_the_service() {
+    assert!(!held_here("account/acme/session", true));
+    assert!(!held_here("account/acme/forge", true));
+    assert!(held_here("account/acme/session", false));
+    assert!(held_here("session/01H", true));
+}
+
+/// The same through the platform itself, over the debug build's file of
+/// secrets (nextest runs each test in a process of its own): what the
+/// service stored is what the window's next read answers.
+#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn the_window_reads_the_session_the_service_has_just_stored() {
+    if !cfg!(target_os = "linux") {
+        // Elsewhere the window has no such store.
+        return;
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("secrets.json");
+    let stored = |session: &str| {
+        let secrets = serde_json::json!({"account/acme/session": session, "other": session});
+        std::fs::write(&file, secrets.to_string()).expect("write");
+    };
+    stored("first");
+    std::env::set_var(keeper_daemon::secrets::TEST_SECRETS_VAR, &file);
+    crate::shell_mode::act_as_shell_for_test();
+    let read = |key: &str| DesktopPlatform.keychain_get(key).expect("read");
+    assert_eq!(read("account/acme/session").as_deref(), Some("first"));
+    assert_eq!(read("other").as_deref(), Some("first"));
+    stored("second");
+    assert_eq!(read("account/acme/session").as_deref(), Some("second"));
+    assert_eq!(read("other").as_deref(), Some("first"), "held, as ever");
 }
 
 #[test]

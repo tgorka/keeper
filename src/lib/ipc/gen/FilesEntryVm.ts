@@ -42,7 +42,7 @@ absolutePath: string,
 /**
  * What this entry is. [`RecordingNoteTargetKind::Folder`] exactly when the
  * dirent said directory; every other value is decided by extension in
- * [`crate::archive::recordings_fts::kind_for_file_name`].
+ * [`keeper_notes::file_kind::kind_for_file_name`].
  */
 kind: RecordingNoteTargetKind, 
 /**
@@ -114,7 +114,7 @@ folderRole: FilesFolderRoleVm | null,
 write: FilesWriteVm, 
 /**
  * Whether keeper can transcribe this entry here, now (AD-344): a file
- * whose extension is one of [`crate::transcription::plan::is_media_file`]'s
+ * whose extension is one of [`keeper_notes::transcription::is_media_file`]'s
  * and whose content is on this computer, or a folder holding a recording
  * session's `manifest.json` whose audio segments are all here. A pointer
  * would only be refused by the planner, so the verb is not offered.

@@ -364,7 +364,7 @@ pub(crate) fn on_voice_shortcut_event<R: Runtime>(
     event: ShortcutEvent,
 ) {
     if event.state == ShortcutState::Pressed {
-        crate::voice_reach::reach(keeper_core::voice_reach::ReachAsk::Talk);
+        crate::voice_reach::reach(keeper_recordings::voice_reach::ReachAsk::Talk);
     }
 }
 
@@ -433,6 +433,26 @@ pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
             }
             let inner = handle.clone();
             if let Err(error) = handle.run_on_main_thread(move || {
+                // Re-read the persisted accelerator on the main thread so a
+                // `voice_hotkey_clear` / `voice_hotkey_set` that landed while
+                // `voice_reach::present()` ran off-thread is never overwritten.
+                match keeper_core::registry::get_voice_hotkey(&data_dir) {
+                    Ok(current) if current == accelerator => {}
+                    Ok(_) => {
+                        tracing::debug!(
+                            accelerator,
+                            "hotkey: voice accelerator changed during boot probe; skipping stale registration"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "hotkey: could not re-read stored voice accelerator; skipping registration"
+                        );
+                        return;
+                    }
+                }
                 match inner
                     .global_shortcut()
                     .on_shortcut(shortcut, on_voice_shortcut_event)

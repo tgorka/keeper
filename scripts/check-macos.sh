@@ -54,7 +54,9 @@ trap release_remote_lock EXIT INT TERM HUP
 
 touch_remote_lock() {
   if [ "$LOCK_HELD" -eq 1 ]; then
-    ssh -o BatchMode=yes "$HOST" "date +%s > '$REMOTE_LOCK_DIR/heartbeat'" >/dev/null 2>&1 || true
+    ssh -o BatchMode=yes "$HOST" \
+      "now=\$(date +%s); printf '%s\n' \"\$now\" > '$REMOTE_LOCK_DIR/heartbeat.tmp' && mv -f '$REMOTE_LOCK_DIR/heartbeat.tmp' '$REMOTE_LOCK_DIR/heartbeat'" \
+      >/dev/null 2>&1 || true
   fi
 }
 
@@ -66,16 +68,20 @@ acquire_remote_lock() {
   while true; do
     if ssh -o BatchMode=yes "$HOST" "
       now=\$(date +%s)
-      if [ -d '$REMOTE_LOCK_DIR' ] && [ -f '$REMOTE_LOCK_DIR/heartbeat' ]; then
-        hb=\$(cat '$REMOTE_LOCK_DIR/heartbeat' 2>/dev/null || echo 0)
-        case \"\$hb\" in ''|*[!0-9]*) hb=0 ;; esac
+      if [ -d '$REMOTE_LOCK_DIR' ]; then
+        if [ -f '$REMOTE_LOCK_DIR/heartbeat' ]; then
+          hb=\$(cat '$REMOTE_LOCK_DIR/heartbeat' 2>/dev/null || echo 0)
+          case \"\$hb\" in ''|*[!0-9]*) hb=0 ;; esac
+        else
+          hb=\$(stat -f %m '$REMOTE_LOCK_DIR' 2>/dev/null || stat -c %Y '$REMOTE_LOCK_DIR' 2>/dev/null || echo 0)
+        fi
         if [ \$((now - hb)) -gt $REMOTE_LOCK_STALE_SECS ]; then
           rm -rf '$REMOTE_LOCK_DIR'
         fi
       fi
       if mkdir '$REMOTE_LOCK_DIR' 2>/dev/null; then
         printf '%s\n' '$LOCK_TOKEN' > '$REMOTE_LOCK_DIR/owner'
-        printf '%s\n' \"\$now\" > '$REMOTE_LOCK_DIR/heartbeat'
+        printf '%s\n' \"\$now\" > '$REMOTE_LOCK_DIR/heartbeat.tmp' && mv -f '$REMOTE_LOCK_DIR/heartbeat.tmp' '$REMOTE_LOCK_DIR/heartbeat'
         exit 0
       fi
       cat '$REMOTE_LOCK_DIR/owner' 2>/dev/null || echo unknown

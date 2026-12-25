@@ -63,6 +63,14 @@ mod tests {
         assert!(!is_first(Some(tauri::RESTART_EXIT_CODE), &had_its_time));
     }
 
+    /// What keeper sent to sign in is waited for at the last event there is,
+    /// which a Mac's own Quit sends too, without asking for an exit (D-102).
+    #[test]
+    fn every_end_waits_for_what_was_sent() {
+        let source = include_str!("lib.rs");
+        assert!(source.contains("tauri::RunEvent::Exit => hq_ipc::settle_for_quit(),"));
+    }
+
     /// It comes before anything of the quit is ended.
     #[test]
     fn a_quit_is_held_before_anything_stops() {

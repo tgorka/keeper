@@ -428,11 +428,9 @@ pub fn retire_keys<V: RetiredValue>(entries: Vec<(String, V)>) -> Vec<(String, V
             // Matrix rooms, which `clear_old_voice_target` then clears with
             // its notice (108.2); a pinned bot's id names nothing now.
             if new == VOICE_TARGET_KEY
-                && !value.text().is_some_and(|value| {
-                    value
-                        .trim()
-                        .starts_with(crate::voice::target::AGENT_TARGET_PREFIX)
-                })
+                && !value
+                    .text()
+                    .is_some_and(|value| value.trim().starts_with(AGENT_TARGET_PREFIX))
             {
                 return None;
             }
@@ -1573,8 +1571,45 @@ pub fn set_menu_bar_presence(data_dir: &Path, enabled: bool) -> Result<(), CoreE
 /// found on.
 const VOICE_WAKE_ENABLED_KEY: &str = "voice.wake_enabled";
 
+/// The phrase a fresh install listens for once the switch is turned on
+/// (Story 62.5, FR-404). Re-exported as `keeper_recordings::voice::DEFAULT_WAKE_PHRASE`.
+pub const DEFAULT_WAKE_PHRASE: &str = "nixie";
+
+/// The word that ends an answer mid-sentence (AD-208), on a fresh install.
+/// Re-exported as `keeper_recordings::voice::DEFAULT_STOP_PHRASE`.
+pub const DEFAULT_STOP_PHRASE: &str = "stop";
+
+/// How `voice.target` names an agent: this prefix and its actor id.
+/// Re-exported as `keeper_recordings::voice::target::AGENT_TARGET_PREFIX`.
+pub const AGENT_TARGET_PREFIX: &str = "agent:";
+
+/// The notice shown once when *Speak to* named one of the agents' old
+/// Matrix rooms (UX-DR-E108-1): the choice is read as unset.
+/// Re-exported as `keeper_recordings::voice::target::OLD_ROOM_TARGET_NOTICE`.
+pub const OLD_ROOM_TARGET_NOTICE: &str =
+    "Speak to named a conversation of your assistant on Matrix, which keeper no longer uses. Choose an agent under Speak to.";
+
+/// The agent a stored `voice.target` value names, when it names one: never
+/// one of the agents' old Matrix rooms (`agent:!room…`).
+pub fn target_agent(chosen: &str) -> Option<&str> {
+    chosen
+        .trim()
+        .strip_prefix(AGENT_TARGET_PREFIX)
+        .map(str::trim)
+        .filter(|agent| !agent.is_empty() && !agent.starts_with('!'))
+}
+
+/// Whether a stored `voice.target` value names one of the agents' old Matrix
+/// rooms, as *Speak to* stored them before 108.2.
+pub fn is_old_room_target(chosen: &str) -> bool {
+    chosen
+        .trim()
+        .strip_prefix(AGENT_TARGET_PREFIX)
+        .is_some_and(|rest| rest.trim().starts_with('!'))
+}
+
 /// The `settings` key holding the wake phrase as typed (Story 62.5, FR-404).
-/// Absent or blank = [`crate::voice::DEFAULT_WAKE_PHRASE`]. Stored raw, not
+/// Absent or blank = [`DEFAULT_WAKE_PHRASE`]. Stored raw, not
 /// normalised: the text box shows back what the person typed, and
 /// `WakePhrase::parse` decides matching form every time it is armed.
 const VOICE_WAKE_PHRASE_KEY: &str = "voice.wake_phrase";
@@ -1601,12 +1636,12 @@ pub fn set_voice_wake_enabled(data_dir: &Path, enabled: bool) -> Result<(), Core
 }
 
 /// Read the wake phrase as typed (Story 62.5, FR-404). Absent or blank ⇒
-/// [`crate::voice::DEFAULT_WAKE_PHRASE`], so the box is never empty and the
+/// [`DEFAULT_WAKE_PHRASE`], so the box is never empty and the
 /// switch has something to arm on a fresh install.
 pub fn get_voice_wake_phrase(data_dir: &Path) -> Result<String, CoreError> {
     Ok(get_setting(data_dir, VOICE_WAKE_PHRASE_KEY)?
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| crate::voice::DEFAULT_WAKE_PHRASE.to_owned()))
+        .unwrap_or_else(|| DEFAULT_WAKE_PHRASE.to_owned()))
 }
 
 /// Write the wake phrase as typed (Story 62.5, FR-404). Stored verbatim under
@@ -1744,10 +1779,7 @@ const UI_VOICE_OLD_TARGET_NOTICE_KEY: &str = "ui.voice_old_target_notice";
 /// is only ever read as no choice.
 pub fn clear_old_voice_target(data_dir: &Path) -> Result<bool, CoreError> {
     let stored = stored_settings(data_dir, &[VOICE_TARGET_KEY])?.remove(VOICE_TARGET_KEY);
-    if !stored
-        .as_deref()
-        .is_some_and(crate::voice::target::is_old_room_target)
-    {
+    if !stored.as_deref().is_some_and(is_old_room_target) {
         return Ok(false);
     }
     delete_setting(data_dir, VOICE_TARGET_KEY)?;
@@ -1760,7 +1792,7 @@ pub fn clear_old_voice_target(data_dir: &Path) -> Result<bool, CoreError> {
 pub fn get_voice_old_target_notice(data_dir: &Path) -> Result<Option<String>, CoreError> {
     Ok(
         (get_setting(data_dir, UI_VOICE_OLD_TARGET_NOTICE_KEY)?.as_deref() == Some("1"))
-            .then(|| crate::voice::target::OLD_ROOM_TARGET_NOTICE.to_owned()),
+            .then(|| OLD_ROOM_TARGET_NOTICE.to_owned()),
     )
 }
 
@@ -1771,17 +1803,17 @@ pub fn dismiss_voice_old_target_notice(data_dir: &Path) -> Result<(), CoreError>
 
 /// The `settings` key holding the stop phrase as typed (Epic 67, Story 67.3,
 /// AD-208) — the word that ends a spoken answer. Absent or blank =
-/// [`crate::voice::DEFAULT_STOP_PHRASE`]. Stored raw, like the wake phrase:
+/// [`DEFAULT_STOP_PHRASE`]. Stored raw, like the wake phrase:
 /// `WakePhrase::parse_stop` decides matching form every time it is set.
 const VOICE_STOP_PHRASE_KEY: &str = "voice.stop_phrase";
 
 /// Read the stop phrase as typed (AD-208). Absent or blank ⇒
-/// [`crate::voice::DEFAULT_STOP_PHRASE`], so an answer can always be
+/// [`DEFAULT_STOP_PHRASE`], so an answer can always be
 /// stopped by a word.
 pub fn get_voice_stop_phrase(data_dir: &Path) -> Result<String, CoreError> {
     Ok(get_setting(data_dir, VOICE_STOP_PHRASE_KEY)?
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| crate::voice::DEFAULT_STOP_PHRASE.to_owned()))
+        .unwrap_or_else(|| DEFAULT_STOP_PHRASE.to_owned()))
 }
 
 /// Write the stop phrase as typed (AD-208). Stored verbatim under
@@ -3800,7 +3832,7 @@ pub fn set_recording_destination_profile(
 /// The `settings` key holding the user's recording path template (Story 40.2,
 /// AD-65). Stored as the raw template string; absent / empty ⇒ no explicit
 /// choice — the SHELL resolves the effective default
-/// ([`DEFAULT_TEMPLATE`](crate::recording::path_template::DEFAULT_TEMPLATE)),
+/// (`keeper_recordings::recording::path_template::DEFAULT_TEMPLATE`),
 /// exactly as it resolves the destination folder above.
 const RECORDING_PATH_TEMPLATE_KEY: &str = "recording.path_template";
 
@@ -4125,18 +4157,18 @@ const TRANSCRIPTION_LANGUAGE_KEY: &str = "transcription.language";
 /// hand-edited value degrades to the documented default instead of erroring.
 pub fn get_transcription_language(
     data_dir: &Path,
-) -> Result<crate::transcription::TranscriptionLanguage, CoreError> {
+) -> Result<keeper_notes::transcription::TranscriptionLanguage, CoreError> {
     let stored = get_setting(data_dir, TRANSCRIPTION_LANGUAGE_KEY)?;
     Ok(stored
         .as_deref()
-        .and_then(crate::transcription::TranscriptionLanguage::from_wire)
+        .and_then(keeper_notes::transcription::TranscriptionLanguage::from_wire)
         .unwrap_or_default())
 }
 
 /// Write the transcription language in its wire spelling.
 pub fn set_transcription_language(
     data_dir: &Path,
-    language: crate::transcription::TranscriptionLanguage,
+    language: keeper_notes::transcription::TranscriptionLanguage,
 ) -> Result<(), CoreError> {
     set_setting(data_dir, TRANSCRIPTION_LANGUAGE_KEY, language.as_wire())
 }
@@ -4169,8 +4201,8 @@ pub fn set_transcription_diarization_model(data_dir: &Path, id: &str) -> Result<
 
 /// The `settings` keys holding the turn models picked in Settings (D-36),
 /// shaped like the speech and speaker model's.
-pub(crate) const TRANSCRIPTION_VAD_MODEL_KEY: &str = "transcription.vad_model";
-pub(crate) const TRANSCRIPTION_SMART_TURN_MODEL_KEY: &str = "transcription.smart_turn_model";
+pub const TRANSCRIPTION_VAD_MODEL_KEY: &str = "transcription.vad_model";
+pub const TRANSCRIPTION_SMART_TURN_MODEL_KEY: &str = "transcription.smart_turn_model";
 
 /// The picked voice activity and end-of-turn model, each `""` when the
 /// config repository's choice stands. Surrounding whitespace is not part of
@@ -5555,6 +5587,7 @@ mod tests {
         for sibling in [
             "keeper-notes",
             "keeper-agents",
+            "keeper-recordings",
             "keeper-matrix",
             "keeper-hq-client",
             "keeper-oidc",
@@ -7003,7 +7036,7 @@ mod tests {
 
     #[test]
     fn transcription_language_defaults_to_auto_and_degrades_to_it() {
-        use crate::transcription::TranscriptionLanguage;
+        use keeper_notes::transcription::TranscriptionLanguage;
         let dir = temp_dir();
         assert_eq!(
             get_transcription_language(&dir).expect("fresh install"),
@@ -7925,7 +7958,7 @@ mod tests {
         let dir = temp_dir();
         assert_eq!(
             get_voice_wake_phrase(&dir).expect("read default"),
-            crate::voice::DEFAULT_WAKE_PHRASE
+            DEFAULT_WAKE_PHRASE
         );
         set_voice_wake_phrase(&dir, "Hej Keeper").expect("write");
         // Verbatim: the box shows back what was typed; matching form is
@@ -7938,7 +7971,7 @@ mod tests {
         set_voice_wake_phrase(&dir, "   ").expect("write blank");
         assert_eq!(
             get_voice_wake_phrase(&dir).expect("read blank"),
-            crate::voice::DEFAULT_WAKE_PHRASE
+            DEFAULT_WAKE_PHRASE
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7988,7 +8021,7 @@ mod tests {
         let dir = temp_dir();
         assert_eq!(
             get_voice_stop_phrase(&dir).expect("read default"),
-            crate::voice::DEFAULT_STOP_PHRASE
+            DEFAULT_STOP_PHRASE
         );
         set_voice_stop_phrase(&dir, "Dość").expect("write");
         assert_eq!(get_voice_stop_phrase(&dir).expect("read back"), "Dość");
@@ -7997,7 +8030,7 @@ mod tests {
         set_voice_stop_phrase(&dir, "   ").expect("write blank");
         assert_eq!(
             get_voice_stop_phrase(&dir).expect("read blank"),
-            crate::voice::DEFAULT_STOP_PHRASE
+            DEFAULT_STOP_PHRASE
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
