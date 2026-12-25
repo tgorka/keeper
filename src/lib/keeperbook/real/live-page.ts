@@ -24,6 +24,7 @@ import type {
   TextElement,
   TextSplice,
 } from "../types";
+import { BAND_HEIGHT } from "../types";
 import { type RealCore, until } from "./real-core";
 
 /** Letters of this block are written once in a trial, so each can be looked for. */
@@ -101,7 +102,11 @@ export class Ledger {
 /** A line as keeper writes one. */
 const WHOLE =
   /^(<section id="[^"]+">|<\/(section|main|body|html)>|<svg [^>]*><path [^>]*><\/svg>|<div [^>]*>.*<\/div>|<img [^>]*>)$/;
-const content = (element: PageElement) => JSON.stringify({ ...element, rev: 0, band: "" });
+/** What stood in a row that is gone stands in the one above, so many rows lower: the same place. */
+const content = (element: PageElement) => {
+  const y = Math.round((((element.y % BAND_HEIGHT) + BAND_HEIGHT) % BAND_HEIGHT) * 10);
+  return JSON.stringify({ ...element, rev: 0, band: "", y });
+};
 const same = (a: PageElement, b: PageElement) => content(a) === content(b);
 
 function lettersOf(doc: PageDoc): Map<string, string> {

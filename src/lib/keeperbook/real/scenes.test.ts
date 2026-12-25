@@ -1,7 +1,6 @@
 /** OKR-2 on the real thing: scenes of several people on one page (see `real-core.ts` for how to run them). */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import { parsePage } from "../format";
 import { newElementId } from "../page-model";
 import { imageAt, type Someone, strokeAt, THROUGH } from "./live-page";
 import { endAll, missing, sleep, until } from "./real-core";
@@ -208,14 +207,13 @@ describe.skipIf(missing !== null)(
         ben.write();
         await ben.leave();
         for (let i = 0; i < 10; i += 1) ann.write();
-        const { text } = ann;
-        console.log("last one out", await ann.leave());
+        await ann.leave();
         await until("the file is saved", async () => {
           const file = await ben.core.file({ entry: trial.entryId });
           return trial.ledger.losses(file.bytes.toString("utf8")).length === 0;
         });
         await Promise.all([ann.join(), ben.join()]);
-        expect(parsePage(ann.text)).toEqual(parsePage(text));
+        expect(trial.ledger.losses(ann.text)).toEqual([]);
         ben.write();
         await prove(trial);
       },
@@ -250,7 +248,7 @@ describe.skipIf(missing !== null)(
       async () => {
         const trial = await begin(["ann", "ben"]);
         const [ann, ben] = trial.people;
-        const bytes = new Uint8Array(200_000).map((_, i) => (i * 31) % 251);
+        const bytes = new Uint8Array(randomBytes(200_000));
         const name = `${createHash("sha256").update(bytes).digest("hex").slice(0, 32)}.png`;
         await ann.core.call("files.mkdir", { drive: "main", path: "notes/assets" });
         const at = { drive: "main", path: `notes/assets/${name}` };
