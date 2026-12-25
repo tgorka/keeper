@@ -56,6 +56,13 @@ export const ACTIVITY_SIGN = {
   cloth: "plum",
 } as const satisfies PlaceSign;
 
+export const SYNC_SIGN = {
+  id: "sync",
+  title: "Sync",
+  icon: "sync",
+  cloth: "jade",
+} as const satisfies PlaceSign;
+
 export const JOBS_SIGN = {
   id: "jobs",
   title: "Jobs",
