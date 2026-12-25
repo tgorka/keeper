@@ -15,7 +15,7 @@ import type { LiveFileState, RawLiveJoinAnswer } from "@/components/viewers/live
 import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
-import { type Erased, type PageAct, replay, revisionOf, type Stood, together } from "../acts";
+import { type Erased, type PageAct, replay, type Stood, together, withoutErased } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
 import { foldName, isConflictCopy } from "../page-name";
@@ -31,7 +31,7 @@ import {
   type PageSessionState,
   type TextSplice,
 } from "../types";
-import { Journal, type Orphan, orphansOf } from "./journal";
+import { Journal, type Orphan, orphansOf, type Told } from "./journal";
 import type { JournalLocks, JournalStore, PageLies, Stand } from "./journal-store";
 import {
   type CacheReads,
@@ -45,8 +45,8 @@ import {
 } from "./page-files";
 import { changeOf, elementAt, lineOfElement, pageChangeSet, splicesOf } from "./page-lines";
 import { type PagePictures, type PictureTools, pagePictures } from "./pictures";
-import { type FileText, goneSince } from "./recover";
-import { NOTICE_SENTENCE } from "./sentences";
+import { contentOf, type FileText, goneSince, recovered, unlanded } from "./recover";
+import { noticeSentence } from "./sentences";
 import { watchedModel } from "./watched-model";
 
 /** When what was written is sent. It is on this device at once. */
@@ -55,7 +55,9 @@ export const TIMES = {
   quiet: 1_500,
   /** …and at the latest this long after the first. */
   latest: 10_000,
-  /** The live file is asked to let everything go this long after the last change. */
+  /** Letters typed this close together go to the others as one edit; a stroke waits no longer than this. */
+  together: 100,
+  /** The live file is asked whether it let everything go at the latest this long after a change; sooner when it says so. */
   settle: 600,
   /** A page that is not live asks this often what became of its file, and of the live service. */
   look: 15_000,
@@ -65,6 +67,8 @@ export const TIMES = {
   behind: 20_000,
   /** So long after an act a merge of the server is watched for what it tore. */
   watch: 5 * 60_000,
+  /** So long after somebody else wrote, whoever is not live with them is told that their changes come later. */
+  others: 5 * 60_000,
 } as const;
 
 /** The most bytes a page may have to be written in by several people at once. */
@@ -150,6 +154,12 @@ export interface Opening {
   readonly place: PageLies | null;
   readonly trouble: Trouble;
   readonly offline: boolean;
+  /** Its text can be read here, and nothing else: this device's core does not know the drive's files. */
+  readonly still: boolean;
+  /** What this device keeps of the page could not be read: there may be more of it than is shown. */
+  readonly unread: boolean;
+  /** {@link JournalHead.order} of the journal that begins here. */
+  readonly order: number;
   readonly orphans: readonly Orphan[];
 }
 
@@ -181,6 +191,12 @@ export class Page {
   private joining = false;
   private rejoins = 0;
   private readonly readOnly: boolean;
+  private still: boolean;
+  private unread: boolean;
+  /** The server gives this page no live place just now. */
+  private noPlace = false;
+  /** When somebody else's writing last came by way of the file, with no live file to bring it. */
+  private othersMs = Number.NEGATIVE_INFINITY;
 
   /** The version of the file that is in the page. */
   private revision: string | null;
@@ -190,7 +206,8 @@ export class Page {
   private readonly erased: Record<string, number>;
   /** The acts up to this one are in the live text on the server. The journal keeps them until the file has them. */
   private withOthers = 0;
-  private savedMs = Date.now();
+  /** Since the window began, as all that is waited for: the clock of the day may be set back. */
+  private savedMs = performance.now();
   private saveFails = 0;
   private joinFails = 0;
   /** The server closed the live file while nobody wrote: it is not opened again before somebody does. */
@@ -244,6 +261,8 @@ export class Page {
     this.files = parts.files;
     this.entryId = options.entryId;
     this.readOnly = options.readOnly ?? false;
+    this.still = opening.still;
+    this.unread = opening.unread;
     this.inner = opening.model;
     this.revision = opening.revision;
     this.ahead = opening.ahead;
@@ -277,6 +296,7 @@ export class Page {
         unborn: opening.unborn,
         gone: opening.trouble === "gone",
         mark: opening.mark,
+        order: opening.order,
       },
       () => this.tell(),
     );
@@ -321,7 +341,7 @@ export class Page {
 
   /** Whether this person only reads here. */
   private get reads(): boolean {
-    return this.readOnly || this.role === "reader";
+    return this.readOnly || this.still || this.role === "reader";
   }
 
   /** Whether there is work the drive may lack that may be sent. */
@@ -341,15 +361,21 @@ export class Page {
     return this.revision === null || isLater(revision, this.revision);
   }
 
-  /** The unsent acts up to `g`, done again on `text`, but for what somebody was seen to erase since. */
-  private again(text: string, g = this.journal.latest): string {
+  /**
+   * The unsent acts up to `g`, done again on `text`, but for what somebody was seen to erase since. `told`: it is the live
+   * text of a join, and the core says which of them it holds; without that the text itself is asked.
+   */
+  private again(text: string, g = this.journal.latest, told: Told = NOTHING_TOLD): string {
     const unsent = this.journal.unsent.filter((one) => one.g <= g);
+    const known = unsent.map((one) => this.journal.known(one, told));
     return replay(
       text,
       unsent.map(({ act }) => withoutErased(act, this.erased)),
       {
         rows: this.inner.doc.bands.map(({ id }) => id),
-        mayBeThere: (index) => this.journal.mayBeThere(unsent[index].g),
+        isThere: (index) => known[index] === "there",
+        mayBeThere: (index) => known[index] !== "not" && this.journal.mayBeThere(unsent[index].g),
+        isSure: (index) => unsent[index].g <= (this.journal.head.sure ?? 0),
         writer: (index) => unsent[index].by,
       },
     );
@@ -368,6 +394,8 @@ export class Page {
 
   private notice(unsent: boolean): PageNotice | null {
     if (this.journal.failed && unsent) return "device_failed";
+    if (this.unread) return "device_unread";
+    if (this.still) return "still";
     if (unsent && (this.trouble === "lost" || this.reads)) return "role_lost";
     if (this.trouble === "gone") return "deleted";
     if (this.tooLarge) return "too_large";
@@ -388,6 +416,7 @@ export class Page {
       if (this.trouble === "lost" || this.reads) return "read_only";
       if (this.tooLarge) return "full";
       if (unsent && (this.trouble !== null || this.journal.failed)) return "failed";
+      if (this.unread) return "failed";
       // Every other word says that at least this device has it.
       if (!this.journal.kept) return "saving";
       if (this.offline) return "offline";
@@ -402,7 +431,10 @@ export class Page {
       peers: this.offline ? [] : this.peers(),
       bytes: this.bytes,
       notice,
-      message: notice === null ? null : NOTICE_SENTENCE[notice],
+      message: notice === null ? null : noticeSentence(notice, this.journal.kept),
+      late:
+        this.live === null &&
+        (this.noPlace || (!this.liveHere && performance.now() - this.othersMs < TIMES.others)),
     };
   }
 
@@ -449,6 +481,8 @@ export class Page {
       next.writable === was.writable &&
       next.bytes === was.bytes &&
       next.notice === was.notice &&
+      next.message === was.message &&
+      next.late === was.late &&
       JSON.stringify(next.peers) === JSON.stringify(was.peers);
     if (same) return;
     this.told = next;
@@ -485,6 +519,7 @@ export class Page {
     const exact =
       splices !== undefined && before === live.view ? changeOf(splices, before.length) : null;
     const change = exact?.newLength === text.length ? exact : pageChangeSet(live.view, text);
+    live.session.holding(this.journal.holds());
     live.session.bridge().onEditChange(change);
     live.view = text;
     // Whatever was held back because this person could not write stands in it now.
@@ -562,7 +597,7 @@ export class Page {
   }
 
   private watch(act: PageAct): void {
-    const now = Date.now();
+    const now = performance.now();
     this.recent = this.recent.filter(({ at }) => now - at < TIMES.watch).slice(1 - WATCHED);
     this.recent.push({ act, at: now });
   }
@@ -588,9 +623,23 @@ export class Page {
     if (this.again(text) === text) journal.confirmed(journal.latest);
   }
 
+  /** Bytes whose answer was lost, or that others wrote over since: the file's history has them, or nobody took them. */
+  private async confirmLanded(): Promise<void> {
+    const { journal } = this;
+    const { handed } = journal.head;
+    const landed = await this.files.had(
+      this.entryId,
+      handed.flatMap((one) => contentOf(one) ?? []),
+    );
+    for (const one of handed) {
+      if (landed.has(contentOf(one) ?? "")) journal.confirmed(one.g, one.since);
+    }
+  }
+
   // ---- Live --------------------------------------------------------------
 
   private async start(): Promise<void> {
+    if (this.still) return this.lookLater();
     void this.sendPictures();
     if (!this.journal.head.unborn) await this.join();
     if (this.live === null && this.toSend) await this.save();
@@ -610,7 +659,8 @@ export class Page {
       for (let round = 0; round < REJOINS; round += 1) {
         const { revision } = this;
         const answer = await this.askToJoin();
-        if (answer === null || this.closed) return;
+        if (answer === null) return;
+        if (this.closed) return void (await this.leaveUnused());
         const { LiveFileSession } = await import("@/components/viewers/live/live-file");
         // A save under way ends first: the live file would get it as somebody else's change.
         if (this.saving !== null) await this.saving;
@@ -620,7 +670,7 @@ export class Page {
           return void (await this.leaveUnused());
         }
         this.stuck = false;
-        if (this.journal.unsent.length > 0) await this.journal.goLive();
+        if (this.journal.unsent.length > 0) await this.journal.goLive(answer.opening ?? null);
         if (this.closed) return void (await this.leaveUnused());
         // The answer is from before the file changed: what was erased since would come back with it.
         if (this.revision === revision && !this.isOut) {
@@ -659,6 +709,7 @@ export class Page {
     }
     this.joinFails = 0;
     this.overLive = answer.status === "too_large";
+    this.noPlace = answer.status === "too_many_open";
     // Neither has this device's core reached its server yet nor, for the last, held the drive.
     this.liveHere = ["live", "read_only", "offline", "unavailable"].includes(answer.status);
     this.offline = answer.status === "offline" || answer.status === "unavailable";
@@ -686,7 +737,16 @@ export class Page {
     const behind = this.isBehind(base);
     const { unsent } = this.journal;
     const acts = unsent.length > 0;
-    const known = this.again(theirs);
+    const said = { holds: answer.holds ?? null, opening: answer.opening ?? null };
+    const believed = this.standsWhatItHolds(theirs, said);
+    // Its acts are said once more, each under another name; the opening is what it is.
+    if (!believed) this.journal.sayAnew();
+    const told = believed ? said : { ...said, holds: null };
+    const known = this.again(theirs, this.journal.latest, told);
+    // What the text holds already is not named again: an edit that names nothing new would be taken for one that came twice.
+    const holds = unsent.every((one) => this.journal.known(one, told) === "there")
+      ? {}
+      : this.journal.holds();
     const next = behind ? together(known, this.inner.text, this.erased) : known;
     let live: Live | null = null;
     const attached = Session.attach(
@@ -707,13 +767,15 @@ export class Page {
         currentViewText: next,
         diff: pageChangeSet,
         // The page may be open in another window too: the core tells what arrived by this name.
+        holds,
+        coalesceMs: TIMES.together,
         writer: `${this.parts.writer.slice(0, 40)}:${newLocalId().slice(-12)}`,
       },
     );
     if (attached.session === null) return;
     live = { session: attached.session, view: attached.session.viewText(), state: attached.state };
     this.live = live;
-    void this.journal.goLive();
+    void this.journal.goLive(told.opening);
     this.trouble = null;
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     this.saveTimer = null;
@@ -726,6 +788,22 @@ export class Page {
     if (acts) void this.journal.keepText(this.stand(this.inner.text));
     if (acts || next !== theirs) this.settleSoon();
     this.onLiveState(live, live.session.currentState);
+  }
+
+  /**
+   * Whether what this device put on the page stands in a live text that says so. What somebody took away again without this
+   * page having seen it is no different from what never came: then nothing it says is believed, and it is all said again.
+   */
+  private standsWhatItHolds(text: string, told: Told): boolean {
+    const put = new Set<string>();
+    for (const one of this.journal.unsent) {
+      const there = this.journal.known(one, told) === "there";
+      for (const { id, before, after } of one.act.elements) {
+        if (after === null) put.delete(id);
+        else if (there && before === null && this.erased[id] === undefined) put.add(id);
+      }
+    }
+    return [...put].every((id) => text.includes(id));
   }
 
   /** Whether a live text that has taken in version `base` of the file lacks what this page has of it. */
@@ -755,9 +833,10 @@ export class Page {
       this.settleSoon();
     } else if (waited && state.outboxPending === 0 && this.actsToSend) {
       this.unheard = 0;
-      this.settleSoon();
+      void this.settle();
     }
     if (state.role === "reader" || state.role === "editor") this.role = state.role;
+    this.journal.compact(live.session.held);
     if (state.roleLost) {
       this.trouble = "lost";
       void this.dropLive(live);
@@ -775,10 +854,10 @@ export class Page {
     this.tell();
   }
 
+  /** Who writes on does not put it off: the work before the last stroke is safe by then. */
   private settleSoon(): void {
-    if (this.settleTimer !== null) clearTimeout(this.settleTimer);
     const wait = Math.min(5_000, TIMES.settle * 2 ** this.unheard);
-    this.settleTimer = setTimeout(() => void this.settle(), wait);
+    this.settleTimer ??= setTimeout(() => void this.settle(), wait);
   }
 
   /** Has the live file let everything go, and hears from it whether it did. */
@@ -804,8 +883,10 @@ export class Page {
       this.unheard = 0;
       this.rejoins = 0;
       this.withOthers = Math.max(this.withOthers, g);
+      this.journal.arrivedLive(g);
     } else if (!this.offline) {
-      this.unheard += 1;
+      // On its way to the server: that it arrived will be told.
+      if (live.state.outboxPending === 0) this.unheard += 1;
       this.settleSoon();
     }
   }
@@ -843,7 +924,7 @@ export class Page {
       if (answer.checkpointed) {
         const { text, baseRevision } = answer;
         if (this.isNews(baseRevision)) this.revision = baseRevision;
-        this.savedMs = Date.now();
+        this.savedMs = performance.now();
         this.saveFails = 0;
         if (text === live.view || this.again(text, g) === text) this.journal.confirmed(g);
         // In the text before it was saved, and changed there by others since; unless it was torn.
@@ -887,15 +968,15 @@ export class Page {
     const base = live.state.baseRevision;
     if (base === null || !isLater(file.revision, base)) this.behindSince = null;
     else {
-      this.behindSince ??= Date.now();
+      this.behindSince ??= performance.now();
       const full = (file.size ?? 0) > LIVE_MAX_BYTES;
       if (full) this.overLive = true;
-      if (full || Date.now() - this.behindSince >= TIMES.behind) {
+      if (full || performance.now() - this.behindSince >= TIMES.behind) {
         this.stuck = true;
         return this.goOnAlone(live);
       }
     }
-    if (this.journal.unsent.length === 0 || Date.now() - this.savedMs < TIMES.file) return;
+    if (this.journal.unsent.length === 0 || performance.now() - this.savedMs < TIMES.file) return;
     if ((await this.saveLive(live)) !== "never") return;
     this.stuck = true;
     await this.goOnAlone(live);
@@ -912,8 +993,10 @@ export class Page {
     this.ahead = true;
     this.withOthers = 0;
     this.journal.leftLive();
-    if (live.state.closed) await live.session.abandon();
-    else await live.session.leave(true);
+    if (live.state.closed) return live.session.abandon();
+    // Its last word takes this window's name out of the live text, if nobody will ask for its acts any more.
+    live.session.holding(this.journal.holds(true));
+    await atMost(live.session.leave(true));
   }
 
   private async afterClosing(): Promise<void> {
@@ -943,7 +1026,7 @@ export class Page {
 
   private saveSoon(): void {
     if (this.live !== null || this.closed || !this.toSend) return;
-    const now = Date.now();
+    const now = performance.now();
     this.dirtySince ??= now;
     if (this.saveTimer !== null) clearTimeout(this.saveTimer);
     const wait =
@@ -1040,7 +1123,7 @@ export class Page {
       if (this.tooLarge) return;
       const { revision } = this;
       const place = { entry: this.entryId, expected: revision };
-      const put = await this.give(g, () => this.files.put(place, bytes));
+      const put = await this.give(g, bytes, () => this.files.put(place, bytes));
       if (put === "refused") {
         if (await this.takeOthers()) continue;
         return this.stillWaits();
@@ -1066,9 +1149,10 @@ export class Page {
    */
   private async give<T extends Awaited<ReturnType<PageFiles["put"]>>>(
     g: number,
+    bytes: Uint8Array<ArrayBuffer>,
     put: () => Promise<T>,
   ): Promise<T | "refused"> {
-    await this.journal.hand(g);
+    await this.journal.hand(g, await this.files.digest(bytes).catch(orNull(logPage)));
     if (this.closed) throw new FileRefusal("other", "the page was closed");
     let result: T;
     try {
@@ -1141,7 +1225,7 @@ export class Page {
     this.tooLarge = bytes.length > PAGE_MAX_BYTES;
     if (this.tooLarge || this.proposed === g) return false;
     const given = this.journal.head.handed.length > 0;
-    const put = await this.give(g, () => this.files.put(place, bytes));
+    const put = await this.give(g, bytes, () => this.files.put(place, bytes));
     if (put === "refused" || put.kind === "copy") {
       const beside = (await this.files.list({ drive, path: folder })) ?? [];
       const there = beside.find((one) => foldName(one.name) === foldName(name));
@@ -1203,9 +1287,12 @@ export class Page {
     const text = await this.files.text(this.entryId);
     const file = { revision: now.revision, contentId: now.contentId, text };
     const gone = await goneSince(this.files, this.entryId, file, [this.stand("")]);
+    // Another version came to this device: there is a connection, whatever the last answer was lost to.
+    this.offline = false;
     // Live meanwhile: the live file has it, or will.
     if (this.live !== null || this.closed) return false;
     this.busy = this.overLive && this.journal.unsent.length > 0;
+    await this.confirmLanded();
     this.confirmFrom(text, now.contentId, this.ahead);
     const { journal } = this;
     // Bytes that waited and are not what is there now may come up beside the file yet.
@@ -1220,6 +1307,7 @@ export class Page {
     if (next === known) this.ahead = false;
     this.revision = now.revision;
     this.unheard = 0;
+    if (next !== this.inner.text) this.othersMs = performance.now();
     this.accept(next);
     this.mend(doc);
     return true;
@@ -1255,7 +1343,12 @@ export class Page {
   /** A page that is not live, or has something waiting, asks again. */
   private async look(): Promise<void> {
     if (this.closed) return;
-    if (this.journal.failed) await this.journal.again(this.stand(this.inner.text));
+    // The drive may be bound a while after the window came.
+    if (this.still) {
+      this.still = (await this.files.stat(this.entryId).catch(orNull(logPage))) === null;
+      if (this.still) return;
+    }
+    if (this.journal.owes) await this.journal.again(this.stand(this.inner.text));
     if (this.trouble === "lost" || this.trouble === "gone") return;
     await this.sendPictures();
     await this.adoptLate().catch(logPage);
@@ -1287,16 +1380,20 @@ export class Page {
   /** Work of a window that ended while this one has the page open. */
   private async adoptLate(): Promise<void> {
     const { store, locks, principal } = this.parts;
-    const orphans = await orphansOf(store, locks, this.journal.head.owner, principal);
-    if (orphans.length === 0) return;
+    const found = await orphansOf(store, locks, this.journal.head.owner, principal);
+    this.unread = false;
+    if (found.length === 0) return;
+    const orphans = await unlanded(this.files, this.entryId, found);
     if (this.closed) {
       for (const { release } of orphans) release();
       return;
     }
-    const theirs = orphans.flatMap((one) => one.acts);
-    const acts = theirs.map(({ act }) => act);
-    const text = replay(this.inner.text, acts, { writer: (index) => theirs[index].by });
-    // Done on a live page it may stand in the live text already, whatever the file has.
+    const acts = orphans.flatMap((one) => one.acts.map(({ act }) => act));
+    // As when the page is opened: what that window had of the page beside its acts may be nowhere else.
+    // This page has more than its file too, and none of it goes for the text of another.
+    const { revision } = this.stand("");
+    const open = { text: this.inner.text, revision, ahead: true, erased: this.erased };
+    const { text } = recovered(null, orphans, {}, open) ?? open;
     if (orphans.some((one) => one.text?.ahead === true)) this.ahead = true;
     void this.journal.adopt(orphans, this.stand(text));
     this.accept(text);
@@ -1415,12 +1512,15 @@ export class Page {
    */
   async close(): Promise<boolean> {
     if (this.closed) return true;
-    await Promise.all([this.journal.settled(), this.settle()]);
+    // The journal has it: a core that does not answer keeps nobody from opening the page again.
+    await Promise.all([this.journal.settled(), atMost(this.settle())]);
     if (this.live !== null) {
       const { live } = this;
       // The last one out has it saved on the drive, not at the server's next round.
       const waits = this.journal.unsent.length > 0;
-      if (waits || (live.state.peers.length === 0 && live.state.dirty)) await this.saveLive(live);
+      if (waits || (live.state.peers.length === 0 && live.state.dirty)) {
+        await atMost(this.saveLive(live));
+      }
       await this.dropLive(live);
     } else {
       if (this.saving !== null) await this.saving;
@@ -1472,13 +1572,18 @@ function hasPieces(text: string, element: PageElement): boolean {
 /** So many letters of one path are in no other. */
 const PIECE = 24;
 
-/** `act` without what was on the page and is seen to be gone: it is not put there again. */
-function withoutErased(act: PageAct, erased: Erased): PageAct {
-  const back = ({ id, after }: PageAct["elements"][number]) =>
-    after !== null && erased[id] !== undefined && revisionOf(after.line) <= erased[id];
-  return act.elements.some(back)
-    ? { ...act, elements: act.elements.filter((one) => !back(one)) }
-    : act;
+const NOTHING_TOLD: Told = { holds: null, opening: null };
+
+/** So long a page that closes waits for a core that does not answer. */
+const LEAVE_PATIENCE_MS = 5_000;
+async function atMost(work: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    work,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LEAVE_PATIENCE_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /** Whether an act did nothing but put something new on the page. */

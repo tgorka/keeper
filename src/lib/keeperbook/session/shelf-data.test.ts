@@ -195,6 +195,8 @@ describe("a new page", () => {
     const shelf = shelfOf();
     await shelf.createPage(PLACE, await book(shelf, "Home"));
     expect((await shelf.createPage(PLACE, null)).notebook?.name).toBe("Home");
+    // Its file is made a moment later, and would be made in the emptied drive.
+    await pass(3_000);
 
     drive.folders.clear();
     drive.folders.add("");

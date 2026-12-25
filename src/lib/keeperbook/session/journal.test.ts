@@ -163,7 +163,7 @@ describe("the one door out", () => {
     journal.act(act("a"), on("text"));
     await journal.hand(1);
     expect([...disk.headsKept.values()][0].handed).toEqual([
-      { g: 1, since: 0, contentId: null, how: "sending" },
+      { g: 1, since: 0, contentId: null, digest: null, how: "sending" },
     ]);
   });
 });

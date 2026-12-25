@@ -1,6 +1,6 @@
 /** The pages open in this window: one session for each, found again by whoever opens the page once more. */
 import { parsePage } from "../format";
-import { type Orphan, orphansOf } from "./journal";
+import { nextOrder, type Orphan, orphansOf } from "./journal";
 import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
 import {
   type DomainTarget,
@@ -19,7 +19,7 @@ import {
   type Trouble,
 } from "./page-session";
 import { onPrincipal, principalNow } from "./principal";
-import { type FileText, goneSince, recovered } from "./recover";
+import { type FileText, goneSince, recovered, unlanded } from "./recover";
 import { type OpenFailureKind, PageOpenFailure } from "./sentences";
 
 /** A page is closed this long after its last user left: one that comes right back finds it open. */
@@ -102,10 +102,14 @@ async function openPage(
   let orphans: Orphan[] = [];
   try {
     const owner = ownerOf(principal, target.server, target.domain, entryId);
+    let unread = false;
     orphans = await orphansOf(store, locks, owner, principal).catch((error: unknown): Orphan[] => {
       logPage(error);
+      // Shown without it, and said so; the page looks for it again by itself.
+      unread = true;
       return [];
     });
+    const order = await nextOrder(store, owner, principal);
     const begun = orphans.find(({ head }) => head.unborn)?.head;
     let file: FileText | null = null;
     let stat: FileEntry | null = null;
@@ -117,11 +121,17 @@ async function openPage(
         stat = await files.stat(entryId);
         const { revision, contentId } = stat;
         file = { revision, contentId, text: await files.text(entryId) };
+        orphans = await unlanded(files, entryId, orphans);
       } catch (error: unknown) {
         refusal = refusalOf(error);
       }
     }
     const kind = refusal?.kind ?? "other";
+    // The window reads a file by itself; the operations of its drive are the core's, and may not be there.
+    const still =
+      kind === "not_held" && orphans.length === 0
+        ? await files.text(entryId).catch(orNull(logPage))
+        : null;
     const gone =
       file === null
         ? {}
@@ -131,7 +141,10 @@ async function openPage(
             file,
             orphans.map(({ text }) => text),
           );
-    const now = recovered(file, orphans, gone);
+    const now =
+      still === null
+        ? recovered(file, orphans, gone)
+        : { text: still, revision: null, ahead: false, erased: {} };
     // What was written here is shown whatever became of the file.
     if (now === null) throw new PageOpenFailure(OPEN_FAILURE[kind]);
     const unborn = begun !== undefined && file === null;
@@ -144,8 +157,11 @@ async function openPage(
       unborn,
       mark: begun?.mark ?? parsePage(now.text).bands[0].id,
       place: stat ?? begun?.place ?? last?.place ?? null,
-      trouble: file !== null || unborn ? null : (TROUBLE[kind] ?? null),
+      trouble: file !== null || unborn || still !== null ? null : (TROUBLE[kind] ?? null),
       offline: file === null && kind === "offline",
+      still: still !== null,
+      unread,
+      order,
       orphans,
     };
     const parts = { principal, store, locks, files, writer, release };
