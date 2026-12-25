@@ -1,0 +1,337 @@
+/**
+ * Test only: real cores of keeper against a real keeper-hq (OKR-2). Each {@link RealCore} is a process of
+ * `page_core` (`src-tauri/crates/keeper-files/examples/page_core.rs`) with a replica, a cache and a credential of
+ * its own, spoken to through the app's own `CoreClient`. Between it and the server stands a {@link Relay} that can
+ * be cut, which is what being offline is.
+ *
+ * ```sh
+ * cargo build --manifest-path src-tauri/Cargo.toml -p keeper-files --features module --example page_core
+ * KEEPER_HQ_LIVE_URL=http://127.0.0.1:<port> KEEPER_HQ_LIVE_OPERATOR_TOKEN=… KEEPER_HQ_LIVE_DATABASES=<domain> \
+ *   bunx vitest run src/lib/keeperbook/real
+ * ```
+ *
+ * The domain is a throwaway one with a drive `main` and its people `ann`, `ben`, `cid` (who write) and `rea`
+ * (who reads). `KEEPER_HQ_LIVE_CONTROL`, optional, is a URL whose `/down` and `/up` stop and start the server.
+ */
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import {
+  type CoreClient,
+  type CoreError,
+  type CoreFrame,
+  type CoreTransport,
+  createCoreClient,
+} from "@/lib/core/client";
+import type { CacheReads } from "../session/page-files";
+
+const { KEEPER_HQ_LIVE_URL, KEEPER_HQ_LIVE_OPERATOR_TOKEN, KEEPER_HQ_LIVE_DATABASES } = process.env;
+const BINARY =
+  process.env.KEEPER_PAGE_CORE ??
+  path.resolve(import.meta.dirname, "../../../../src-tauri/target/debug/examples/page_core");
+
+/** Why the trial does not run here, in a word; `null` when it does. */
+export const missing: string | null = !KEEPER_HQ_LIVE_URL
+  ? "KEEPER_HQ_LIVE_URL is not set"
+  : !KEEPER_HQ_LIVE_OPERATOR_TOKEN
+    ? "KEEPER_HQ_LIVE_OPERATOR_TOKEN is not set"
+    : !existsSync(BINARY)
+      ? "page_core is not built"
+      : null;
+
+const SERVER = KEEPER_HQ_LIVE_URL ?? "";
+export const DOMAIN = (KEEPER_HQ_LIVE_DATABASES ?? "").split(",")[0];
+
+export const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Asks until it is so; says what did not come. */
+export async function until(
+  what: string,
+  done: () => boolean | Promise<boolean>,
+  withinMs = 20_000,
+): Promise<number> {
+  const from = performance.now();
+  while (!(await done())) {
+    if (performance.now() - from > withinMs) throw new Error(`not in ${withinMs} ms: ${what}`);
+    await sleep(10);
+  }
+  return performance.now() - from;
+}
+
+/** Stops or starts the server itself. */
+export async function control(what: "down" | "up"): Promise<void> {
+  const answer = await fetch(`${process.env.KEEPER_HQ_LIVE_CONTROL}/${what}`, { method: "POST" });
+  if (!answer.ok) throw new Error(`the server's control: ${answer.status}`);
+}
+
+/** The way from one device to the server: cut, it is a device without a network. */
+class Relay {
+  private readonly sockets = new Set<Socket>();
+  private open = true;
+  private constructor(
+    private readonly server: Server,
+    readonly url: string,
+  ) {}
+
+  static async start(): Promise<Relay> {
+    const to = new URL(SERVER);
+    let relay: Relay;
+    const server = createServer((near) => {
+      if (!relay.open) return void near.destroy();
+      const far = createConnection({ host: to.hostname, port: Number(to.port) });
+      for (const [one, other] of [
+        [near, far],
+        [far, near],
+      ]) {
+        relay.sockets.add(one);
+        one.setNoDelay(true);
+        one.on("error", () => other.destroy());
+        one.on("close", () => {
+          relay.sockets.delete(one);
+          other.destroy();
+        });
+        one.pipe(other);
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("no port");
+    relay = new Relay(server, `http://127.0.0.1:${address.port}`);
+    return relay;
+  }
+
+  cut(): void {
+    this.open = false;
+    for (const socket of this.sockets) socket.destroy();
+  }
+
+  heal(): void {
+    this.open = true;
+  }
+
+  end(): void {
+    this.cut();
+    this.server.close();
+  }
+}
+
+async function post(at: string, token: string, body: object): Promise<Record<string, string>> {
+  const answer = await fetch(`${SERVER}${at}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!answer.ok) throw new Error(`${at}: ${answer.status} ${await answer.text()}`);
+  return (await answer.json()) as Record<string, string>;
+}
+
+type Line = {
+  id?: number;
+  ready?: boolean;
+  value?: unknown;
+  error?: CoreError;
+  event?: unknown;
+  end?: CoreError | null;
+};
+
+/** One process of the core, and what is still asked of it. */
+class Process {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly waiting = new Map<number, (line: Line) => void>();
+  private next = 0;
+  readonly ready: Promise<void>;
+  readonly over: Promise<void>;
+  /** What it said on its error output. */
+  said = "";
+
+  constructor(args: readonly string[]) {
+    this.child = spawn(BINARY, args, { stdio: "pipe" });
+    this.child.stderr.on("data", (part) => {
+      this.said += String(part);
+    });
+    // Whoever was killed is written to no more.
+    this.child.stdin.on("error", () => {});
+    this.over = new Promise((resolve) => {
+      this.child.on("close", () => {
+        for (const tell of [...this.waiting.values()]) {
+          tell({ error: { code: "UNAVAILABLE", reason: "gone", message: "", retryable: true } });
+        }
+        resolve();
+      });
+    });
+    this.ready = new Promise((resolve, reject) => {
+      createInterface({ input: this.child.stdout }).on("line", (text) => {
+        const line = JSON.parse(text) as Line;
+        if (line.ready) resolve();
+        else if (line.id !== undefined) this.waiting.get(line.id)?.(line);
+      });
+      void this.over.then(() => reject(new Error(`the core ended: ${this.said}`)));
+    });
+    this.ready.catch(() => {});
+  }
+
+  private write(line: object): void {
+    this.child.stdin.write(`${JSON.stringify(line)}\n`);
+  }
+
+  ask(what: object): Promise<unknown> {
+    this.next += 1;
+    const id = this.next;
+    return new Promise((resolve, reject) => {
+      this.waiting.set(id, ({ value, error }) => {
+        this.waiting.delete(id);
+        if (error === undefined) resolve(value);
+        else reject(error);
+      });
+      this.write({ id, ...what });
+    });
+  }
+
+  watch(operation: string, input: unknown, onFrame: (frame: CoreFrame) => void): number {
+    this.next += 1;
+    const id = this.next;
+    this.waiting.set(id, (line) => {
+      if ("event" in line) return onFrame({ type: "event", seq: 0, output: line.event });
+      this.waiting.delete(id);
+      onFrame({ type: "end", error: line.end ?? line.error });
+    });
+    this.write({ id, watch: operation, input });
+    return id;
+  }
+
+  cancel(id: number): void {
+    this.waiting.delete(id);
+    this.write({ id, stop: true });
+  }
+
+  async end(signal: "SIGKILL" | null): Promise<void> {
+    if (signal === null) this.child.stdin.end();
+    else this.child.kill(signal);
+    await this.over;
+  }
+}
+
+/** Everything of a trial that has to end with it. */
+const toEnd = new Set<RealCore>();
+export async function endAll(): Promise<void> {
+  await Promise.all([...toEnd].map((core) => core.end()));
+}
+
+/** A device of a person: it can lose its network, be killed, and start again over what it left. */
+export class RealCore {
+  readonly client: CoreClient;
+  readonly target: { readonly server: string; readonly domain: string };
+  private process: Process;
+
+  private constructor(
+    readonly actor: string,
+    readonly clientId: string,
+    private readonly dir: string,
+    private readonly relay: Relay,
+  ) {
+    this.target = { server: relay.url, domain: DOMAIN };
+    this.process = this.spawn();
+    const transport: CoreTransport = {
+      call: (call, input) => this.process.ask({ call, input }),
+      watch: async (operation, input, onFrame) => this.process.watch(operation, input, onFrame),
+      cancel: async (id) => this.process.cancel(id),
+      describe: () => Promise.reject(new Error("not asked here")),
+    };
+    this.client = createCoreClient(transport);
+  }
+
+  static async open(actor: string): Promise<RealCore> {
+    const { code } = await post("/pair/start", KEEPER_HQ_LIVE_OPERATOR_TOKEN ?? "", {
+      actorId: actor,
+    });
+    const name = `${actor} trial`;
+    const { token, clientId } = await post("/pair/redeem", code, { name, host: "trial" });
+    const dir = mkdtempSync(path.join(tmpdir(), "page-core-"));
+    writeFileSync(path.join(dir, "token"), token, { mode: 0o600 });
+    const core = new RealCore(actor, clientId, dir, await Relay.start());
+    toEnd.add(core);
+    await core.process.ready;
+    await core.connected();
+    return core;
+  }
+
+  private spawn(): Process {
+    const { relay, actor, clientId, dir } = this;
+    return new Process([relay.url, DOMAIN, actor, clientId, path.join(dir, "token"), dir]);
+  }
+
+  call(operation: string, input: object = {}): Promise<Record<string, unknown>> {
+    const call = this.client.call as (operation: string, input: unknown) => Promise<unknown>;
+    return call(operation, { target: this.target, ...input }) as Promise<Record<string, unknown>>;
+  }
+
+  async state(): Promise<{ link: string; pending: number }> {
+    return (await this.process.ask({ state: true })) as { link: string; pending: number };
+  }
+
+  /** Until the replica is linked and holds the drive. */
+  async connected(): Promise<void> {
+    await until(`${this.actor}'s drive`, async () => {
+      const at = { drive: "main", path: "notes" };
+      const there = await this.call("files.ls", at).catch(() => null);
+      return there !== null && (await this.state()).link === "Connected";
+    });
+  }
+
+  offline(): void {
+    this.relay.cut();
+  }
+
+  online(): void {
+    this.relay.heal();
+  }
+
+  /** The process is gone as when the system kills it. */
+  kill(): Promise<void> {
+    return this.process.end("SIGKILL");
+  }
+
+  async startAgain(): Promise<void> {
+    this.process = this.spawn();
+    await this.process.ready;
+  }
+
+  /** A new page file, or a new version of one: the answer of `files.put`. */
+  put(at: object, body: string | Uint8Array): Promise<Record<string, unknown>> {
+    return this.call("files.put", {
+      ...at,
+      content: Buffer.from(body as Uint8Array).toString("base64"),
+      written: true,
+    });
+  }
+
+  /** The file as the drive has it, its body fetched. */
+  async file(at: object): Promise<{ revision: string; bytes: Buffer; name: string; id: string }> {
+    const { entry, file } = (await this.call("files.get", at)) as {
+      entry: { revision: string; name: string; id: string };
+      file: string;
+    };
+    return { ...entry, bytes: readFileSync(file) };
+  }
+
+  /** What the shell reads for the page: the body the device has. */
+  readonly reads: CacheReads = {
+    get: (_domain, entry) => this.call("files.get", { entry }),
+    text: async (_domain, entry) => ({ text: (await this.file({ entry })).bytes.toString("utf8") }),
+    bytes: async (_domain, entry) => {
+      const { bytes } = await this.file({ entry });
+      return new Uint8Array(bytes).buffer;
+    },
+  };
+
+  async end(): Promise<void> {
+    toEnd.delete(this);
+    this.relay.end();
+    await this.process.end("SIGKILL");
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}
