@@ -206,6 +206,48 @@ class KeeperbookDeviceTest {
     assertEquals("\"live\"", js("window.camera"))
   }
 
+  /**
+   * From the first start to the shelf without an account: the encryption choice,
+   * the setup's own step for a setup link, out of the setup, and the Keeperbook icon.
+   * It answers the questions of a first start, so it runs only when they are
+   * asked: `scripts/test-android.sh` clears keeper's data for it on an emulator.
+   */
+  @Test
+  fun theWayFromTheFirstStartToTheShelf() {
+    tap(KEEPER)
+    page()
+    until("the first start's question") { says("Encrypt your Matrix stores at rest") }
+    press("Continue")
+    until("the welcome") { says("Welcome to keeper") }
+    press("Sign in with an organisation account")
+    until("the setup link's field") { says("Paste a setup link") }
+    assertTrue("a code can be scanned", says("Scan a QR code"))
+    picture("way-setup-link")
+    press("Skip setup")
+    until("the question before leaving") { js("!!document.querySelector('[role=alertdialog]')") == "true" }
+    picture("way-skip")
+    js("[...document.querySelectorAll('[role=alertdialog] button')].at(-1).click()")
+    until("keeper itself") { !says("Paste a setup link") }
+    tap(KEEPERBOOK)
+    until("the shelf") { says("Choose a drive to start writing.") }
+    picture("way-shelf")
+  }
+
+  private fun says(words: String) =
+    js("document.body.innerText.includes(${org.json.JSONObject.quote(words)})") == "true"
+
+  private fun press(label: String) {
+    val name = org.json.JSONObject.quote(label)
+    assertEquals(
+      "a button named $label",
+      "true",
+      js(
+        "(() => { const b = [...document.querySelectorAll('button')]" +
+          ".find((b) => b.innerText.trim() === $name); b?.click(); return !!b })()"
+      ),
+    )
+  }
+
   // --- the pen --------------------------------------------------------------
 
   @Test

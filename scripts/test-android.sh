@@ -10,7 +10,8 @@
 #   ANDROID_SERIAL  the device, when several are attached (adb's own variable)
 #   PICTURES        a directory for the screenshots the cases take
 #
-# It installs over a debug build signed with the same key and keeps its data.
+# It installs over a debug build signed with the same key and keeps its data; on an
+# emulator two cases clear keeper's data first, and on any other device they are skipped.
 set -euo pipefail
 
 APP="${1:?the keeper apk}"
@@ -59,6 +60,7 @@ last_window() {
 }
 
 FAILED=0
+SKIPPED=0
 for name in "${CASES[@]}"; do
   started=$SECONDS
   if [ "$name" = closingTheLastWindowEndsTheProcess ]; then
@@ -70,6 +72,17 @@ for name in "${CASES[@]}"; do
     fi
     continue
   fi
+  case "$name" in
+    keeperShowsItsFirstPage | theWayFromTheFirstStartToTheShelf)
+      # These want a keeper nobody has used. Its data is cleared only on an emulator.
+      if [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" != 1 ]; then
+        echo "skip  $name: not on a device with somebody's keeper"
+        SKIPPED=$((SKIPPED + 1))
+        continue
+      fi
+      "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+      ;;
+  esac
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
   answer="$("$ADB" shell timeout 90 am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
@@ -88,5 +101,5 @@ if [ -n "${PICTURES:-}" ]; then
   mkdir -p "$PICTURES"
   "$ADB" pull /sdcard/Android/data/dev.tgorka.keeper/files/device-test/. "$PICTURES" </dev/null || true
 fi
-echo "$((${#CASES[@]} - FAILED)) of ${#CASES[@]} passed"
+echo "$((${#CASES[@]} - FAILED - SKIPPED)) of ${#CASES[@]} passed, $SKIPPED skipped"
 [ "$FAILED" -eq 0 ]
