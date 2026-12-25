@@ -114,6 +114,14 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     until("the page on the shelf", 30_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
     SystemClock.sleep(3_000)
     picture("walk-6-shelf")
+    // As a person leaves keeper before it is killed (`scripts/test-android.sh` stops it now).
+    app.startActivity(
+      Intent(Intent.ACTION_MAIN)
+        .addCategory(Intent.CATEGORY_HOME)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+    until("keeper is behind") { front == null }
+    SystemClock.sleep(1_000)
   }
 
   /** keeper was killed. Its icon leads to the shelf again, and the page has both lines, and the pen its switch. */
@@ -148,6 +156,7 @@ class KeeperbookWalkTest : KeeperOnDevice() {
     until("the page", 60_000) { has("Pen only") }
     val paper = paper()
     until("its ink", 30_000) { ink(paper) > 0 }
+    assertEquals("only the pen so far", "\"true\"", penOnly())
     touch("More")
     until("the menu") { has("Draw with finger") }
     touch("Draw with finger")

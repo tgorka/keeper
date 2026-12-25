@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.system.Os
 import android.view.MotionEvent
+import android.webkit.CookieManager
 import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
@@ -87,6 +88,10 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     clearWetInk()
+    // The page keeps a person's small choices ("Pen only", folds, widths) in cookies, which the
+    // WebView writes to the disk up to half a minute later. A keeper behind another app may be
+    // ended at any moment, so they are written now.
+    CookieManager.getInstance().flush()
     super.onPause()
   }
 
