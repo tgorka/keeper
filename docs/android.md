@@ -151,6 +151,14 @@ scripts/test-android.sh keeper-debug-x86_64.apk keeper-debug-tests.apk
 in through Android's input, as a digitiser's do, and it reads the real page and the
 real screen. Each case has a process of its own. It is not a CI job.
 
+With `WALK_LINK='keeper://agents/pair?server=…&code=…'` the script runs `KeeperbookWalkTest`
+instead: one person's way from a keeper nobody has used, paired with that agents server, to
+a page written with the pen, and to the same page after keeper was killed. It wants a
+throwaway server with one drive the person may write and no page in it, and it clears
+keeper's data, so it runs on an emulator only. A server on this computer is within its reach
+at `http://127.0.0.1:<port>` after `adb reverse tcp:<port> tcp:<port>`, and its object store
+the same way.
+
 ## Keeperbook
 
 Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.2).
