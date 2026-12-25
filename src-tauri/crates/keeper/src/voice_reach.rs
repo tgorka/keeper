@@ -387,6 +387,8 @@ pub fn voice_hotkey_set(
         }
         return Err(to_ipc_error(error));
     }
+    // Prewarm the hidden voice pill lazily now that a voice hotkey is configured.
+    crate::voice_window::ensure_installed(&app);
     Ok(voice_hotkey_vm(&app, accelerator, &summon, &recording))
 }
 

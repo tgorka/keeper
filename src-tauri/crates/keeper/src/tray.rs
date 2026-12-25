@@ -610,12 +610,14 @@ fn add_notes_section<'a>(
 }
 
 /// Build the voice section's items, or `None` where voice is absent (AD-179:
-/// the one `voice_availability` answer, read once per menu build like the
-/// notes capability). Built once per menu and then only mutated (AD-61). The
-/// words are `keeper_core::voice_reach`'s, composed from the turn's snapshot
-/// at build time so the fresh menu never opens saying something stale.
+/// uses [`crate::voice_ipc::port_present`] so building the tray at startup
+/// never wakes `VOICE` or blocks `.setup()` on synchronous availability
+/// probing; clicking the tray item still routes through `voice_reach::reach`
+/// on demand). Built once per menu and then only mutated (AD-61). The words
+/// are `keeper_core::voice_reach`'s, composed from the turn's snapshot at
+/// build time so the fresh menu never opens saying something stale.
 fn build_voice_items(app: &AppHandle) -> Option<VoiceItems> {
-    if !crate::voice_reach::present() {
+    if !crate::voice_ipc::port_present() {
         return None;
     }
     let labels =
