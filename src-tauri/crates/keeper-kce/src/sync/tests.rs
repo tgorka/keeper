@@ -8,6 +8,7 @@ use tempfile::TempDir;
 
 use super::*;
 
+mod resumed;
 mod rules;
 
 const CLIENT: &str = "test.00000001";

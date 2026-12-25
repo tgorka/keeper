@@ -9,7 +9,7 @@ import { lazy, type ReactNode, Suspense, useEffect } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
-import { provideDictationCapture } from "@/components/voice/dictation-sound";
+import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
 import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
@@ -27,6 +27,8 @@ import {
   filesUploadCancel,
   filesUploadPlan,
   filesUploadRun,
+  graphNodeOfEntry,
+  journeyClose,
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
@@ -172,6 +174,8 @@ export const desktopJourneyShell: JourneyShell = {
   openAddress: openUrl,
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, feeds: publishedPlaces, showing: showPlaces },
+  nodeOfEntry: async (domain, entryId) =>
+    (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
   LeafViewer,
   FileWorkspace: OpenFileWorkspace,
   nodeOpen: async (module) => (await import("@/lib/contributions/node-open")).openerFor(module),
@@ -190,6 +194,11 @@ export const desktopJourneyShell: JourneyShell = {
       const result = create.act.run();
       return typeof result === "string" ? result : null;
     },
+  },
+  talk: {
+    panel: async () => (await import("@/components/workspace/river-talk")).RiverTalk,
+    dictates: () =>
+      platformStore.getState().desktop?.chord === "linux" && dictationCapture() !== null,
   },
   promote: {
     target: sessionsPromoteTarget,
@@ -215,9 +224,12 @@ const detachedJourneyShell: JourneyShell = {
   leftOut: undefined,
   pickFolder: undefined,
   openLink: undefined,
+  nodeOfEntry: undefined,
+  closeWindow: journeyClose,
   pictures: { read: readFile },
   nodeOpen: undefined,
   promote: undefined,
+  talk: undefined,
   commands: { openCompanion: companionOpen, pinnedCompanion: ensurePinnedCompanion },
 };
 

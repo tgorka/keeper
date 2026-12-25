@@ -8,6 +8,29 @@ a place there too: a feature stands on a stone, and what a person uses most stan
 **A stone owns what can be done there. A flag keeps a stone in reach. Back remembers where you were.** Three separate
 things: pinning opens nothing, opening pins nothing, and Back works without a pin.
 
+On a wide map the current folder fills the **writing stone**. Point at a row or use the Up and Down keys to see
+its preview on the right without leaving the folder. A folder shows a count and its sentence or a few of its names.
+A file shows its kind, date and sentence when known. Use **Open** to go there, or **Inspect** for a file’s details.
+The arrows under the preview step through collections. **Reveal** includes the ones hidden by priority. Incoming
+links, a search answer and a place use that same bank for their neighbours.
+
+**A file opens on the writing stone**, over the list it stands in, and is read and written there. The map stays alive
+around it: the stone above it, the flags, the search, the Inspector, the light and `Ask`. The bar over it says whether what
+you wrote is kept and who else is in the file, and has `Save`, `Versions` and `Full screen`; the three dots hold the rest:
+comments, `Reload file`, a window of its own, `Rename…` and `Delete…`. `Full screen` gives the file the whole view, and
+`Back to the stone` or `Escape` brings it back: it is the same file all the while, with its cursor and its place. On a
+map too small for the writing stone a file has the whole view from the start, and so has a page of Keeperbook for now.
+
+`Back to list` or `Escape` closes it, with the focus on its row, in the list as you left it. An open file is a step: Back
+closes it, Forward opens it again, and Back leads to it from wherever you went. What you did not save is asked about at every
+way off it, a stone, a flag, the path, a link, Back, or another file: save it, let it go, or keep editing. Nobody is asked
+who wrote nothing, not even when others wrote in the file meanwhile. An answer in the search only covers the file, which
+stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
+
+The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
+The button by the house cycles through the same lights as **L**. On smaller maps the collections still stand
+together on the right bank.
+
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; its settings, each with whose value it is |
@@ -111,6 +134,16 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
   program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
+- **Ask** on the near bank opens your own conversation with your agent beside the stone, the pinned one first, or the one you
+  chose there last. It is there while the companion is on and connected; `Alt \` (`⌘\` on a Mac) opens and folds it, `Escape`
+  folds it, and `Options` has it too, also in a window too small for the line. What you wrote stays as a draft.
+- **A message says what it is about**: the open file, else the selected one, else the folder you are in, by its name and its `keeper://` address, as
+  its first line. It stands over the field as `About: …`, and one press takes it off. The agent gets the address, not the text of
+  the file, and reads it with the access it has. At the top of a drive a message is about nothing.
+- **Comments on a file go into that conversation** while it is open beside the file, into its draft and never sent. While it is
+  folded they go to the companion's window, as from a file with a window of its own.
+- **The microphone beside `Ask`** dictates into the draft on Linux, through T3 Code on this device. Nothing is sent before you
+  send it, and folding the conversation closes the microphone. There is no wake phrase on Linux.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
@@ -283,14 +316,38 @@ somebody can make one, so the feed itself keeps to the person's own drives. `log
   what was read last with its age.
 - In `graph.level` its part says `stands_in` for the person's own domain alone (below).
 
-What no fill opens is opened as ever: a folder is walked into, and a file has the viewer it has (`LeafViewer`, or its own window on a
-desktop), also in a folder of a module with such a fill. A node says `keeper:module` only when it is a folder, so a row of the map
+What no fill opens is opened as ever: a folder is walked into, and a file has the viewer it has (`LeafViewer` in the frame of an
+[open file](#an-open-file), or its own window on a desktop), also in a folder of a module with such a fill. A node says `keeper:module` only when it is a folder, so a row of the map
 itself never asks for a module's fill. What stands for something outside keeper is asked about before a file's window is opened, in
 `openViewer` of `river-view.tsx`.
 
 keeper asks each drive's graph for the nodes when the map is opened, without holding it up, and again when that graph moves.
 A graph with several nodes of one module gives the first in the map's order. A module no fill is called after is a plain list that keeps its
 properties, and so is every module on the web page and in a node's own window, which mount no fill.
+
+### An open file
+
+A file stands in one frame, `src/components/graph-journey/open-file/`, whatever draws it ([D-115](decisions/D-115-an-open-file-has-one-frame-and-two-rooms.md)).
+It comes with the press that opens a file (`OPEN_FILE` in `pressed.ts`); the map's own chunk has `use-open-file.ts` alone.
+
+| Who | What it knows |
+| --- | --- |
+| the map (`river-view.tsx`) | which file is open, and where the face is (`onFace`); whatever goes somewhere goes through `file.first` or `file.leave` |
+| the frame (`open-file.tsx`) | the box, the room, the door, whose a key is, the bar (`file-bar.tsx`) |
+| the file's host (`leaf-viewer.tsx`) | reading, saving, live editing, versions, comments; what it says in the bar is `leaf-says.tsx` |
+| the viewer | the file, and nothing else |
+
+To let a viewer of the registry say more than its picture, take `fileFrame` from its props. The contract is
+`src/lib/viewers/file-frame.ts`, types alone; its comment says what the frame promises. Three things to hold to:
+
+1. Call `say` in an effect when something changed, with all there is to say. What you leave out, the file's host says.
+2. Answer `canLeave` when you know that what you hold is kept, or ask the person yourself. It is asked at every way off the
+   file, not when keeper shows another view and unmounts you: keep what you have then, as ever.
+3. Draw your tools into `stand.tools` with `createPortal`, and inside the page while that is `null`.
+
+**Something new that leads somewhere on the map** has to ask the open file first: wrap its handler in `file.first`, as
+`activate` and `jump` are, unless it goes through one that is. Back and Forward ask by themselves (`use-walk.ts`). What only
+changes how the map looks asks nothing.
 
 ### A place's rules
 

@@ -55,6 +55,11 @@ export interface DictationMicProps {
   disabled?: boolean;
   /** Compact styling for tight toolbars like the river bar. */
   compact?: boolean;
+  /**
+   * Starts listening when it becomes a new number, on mount too: a person pressed a microphone that
+   * stands elsewhere. `0` and `undefined` start nothing.
+   */
+  start?: number;
   /** Optional capture implementation override for tests (never uses host mic). */
   capture?: StartDictationCapture;
   className?: string;
@@ -102,6 +107,7 @@ export function DictationMic({
   language: controlledLanguage,
   disabled = false,
   compact = false,
+  start = 0,
   capture = dictationCapture() ?? undefined,
   className,
 }: DictationMicProps) {
@@ -192,6 +198,13 @@ export function DictationMic({
       setError(microphoneSentence(rawError));
     }
   }, [capture, disabled, setPhaseSynced]);
+
+  const startedRef = useRef(0);
+  useEffect(() => {
+    if (start === 0 || start === startedRef.current) return;
+    startedRef.current = start;
+    void handleStart();
+  }, [start, handleStart]);
 
   const handleStop = useCallback(
     async (atLimit = false) => {

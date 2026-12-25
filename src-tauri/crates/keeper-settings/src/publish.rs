@@ -316,14 +316,16 @@ pub fn save(target: &Target<'_>, key: &str, text: &str, now_ms: i64) -> Result<(
 ///
 /// # Errors
 ///
-/// What was not committed still waits.
-pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), SettingsError> {
+/// What was not committed still waits. Returns `true` only when at least one
+/// waiting document was committed or withdrawn.
+pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<bool, SettingsError> {
     if !connected(source) {
-        return Ok(());
+        return Ok(false);
     }
     let connections = waiting_connections(waiting)?;
     let mut keys: Vec<&str> = documents().collect();
     keys.extend(connections.iter().map(String::as_str));
+    let mut changed = false;
     for key in keys {
         let Some(held) = held(waiting, key)? else {
             continue;
@@ -354,8 +356,9 @@ pub fn send_waiting(source: &Source, waiting: &Path, now_ms: i64) -> Result<(), 
             commit(source, key, &held.text, base, now_ms)?;
         }
         withdraw(waiting, key)?;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// How `text`, the text of the file, stands as `key` of `target`.

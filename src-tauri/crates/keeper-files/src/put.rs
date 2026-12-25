@@ -574,8 +574,16 @@ impl Files {
         Ok(reports)
     }
 
+    /// Without the `module` feature nothing is edited live here, so a conflict keeps its copy.
+    #[cfg(not(feature = "module"))]
+    #[allow(clippy::unused_self)]
+    fn merged_live(&self, _: &Pending) -> bool {
+        false
+    }
+
     /// [`Files::flush`] of the waiting puts of the file `entry_id` alone: whatever large file
     /// waits before them, a page being opened does not.
+    #[cfg(feature = "module")]
     pub(crate) fn flush_entry(&self, entry_id: &str) -> Result<(), FilesError> {
         self.guard_left()?;
         let _queue_guard = self.lock_queue();

@@ -18,24 +18,25 @@ import {
   resolveConversationAudience,
   UNKNOWN_CHAT_AUDIENCE,
 } from "@/components/companion-chat/lazy";
-import { coreClient, isCoreError } from "@/lib/core";
+import { coreClient } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { companionOpen, type PinnedConversationVm } from "@/lib/ipc/client";
-import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
-import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadsPageVm } from "@/lib/ipc/gen/ThreadsPageVm";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
-import { primaryViewStore } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { cn } from "@/lib/utils";
 import type { PutCommentsInChat } from "@/lib/viewers/comment-types";
+import {
+  type CompanionLoadState,
+  loadCompanion,
+  openCompanionSettings,
+  quietNoCompanionMessage,
+} from "./companion-load";
 import { FileConversationAside, FileConversationHeader } from "./file-conversation-aside";
 import {
   classifyPinnedLocality,
   readFileConversation,
-  resolveInitialConversation,
   type WithOptionalEnvironmentId,
   writeFileConversation,
 } from "./file-conversation-storage";
@@ -68,6 +69,11 @@ export interface OpenFileWorkspaceProps {
   initialSide?: AsideSide;
   /** Optional initial room id when opening straight into a specific room beside a file. */
   initialRoomId?: string | null;
+  /**
+   * The file stands on the map's stone, whose own conversation is beside it: no second one here, and none
+   * is looked for. What was open here stays and stands there again in the full room.
+   */
+  alone?: boolean;
   /** Optional custom aside slot (replaces both private chat and file rooms). */
   asideSlot?: ReactNode;
   /** Accessible name when a custom `asideSlot` is provided. */
@@ -96,46 +102,7 @@ export interface OpenFileWorkspaceProps {
   }) => ReactNode;
 }
 
-type CompanionLoadState =
-  | { kind: "checking" }
-  | { kind: "unavailable"; reason: CompanionStatusVm["reason"] | null; sentence: string }
-  | {
-      kind: "ready";
-      status: WithOptionalEnvironmentId<CompanionStatusVm>;
-      settings: CompanionSettingsVm | null;
-      threadsPage: WithOptionalEnvironmentId<ThreadsPageVm> | null;
-      threads: ThreadRowVm[];
-      pinned: PinnedConversationVm | null;
-    };
-
 let handoverSeq = 0;
-
-function quietNoCompanionMessage(
-  reason: CompanionStatusVm["reason"] | null,
-  sentence: string,
-): { text: string; showSettings: boolean } {
-  if (reason === "unavailable") {
-    return {
-      text: sentence || "T3 Code companion is not available in this build of keeper.",
-      showSettings: false,
-    };
-  }
-  if (reason === "off" || reason === "no_cli" || reason === "not_connected" || reason === null) {
-    return {
-      text: "No companion connected on this device — install T3 Code and turn it on in Settings › Companion to talk beside files.",
-      showSettings: true,
-    };
-  }
-  return {
-    text: `${sentence || "Companion is not connected on this device."} Open Settings › Companion to connect.`,
-    showSettings: true,
-  };
-}
-
-function openCompanionSettings(): void {
-  settingsUiStore.getState().revealSection("companion");
-  primaryViewStore.getState().setView("settings");
-}
 
 function formatAskPrivatelyDraft(payload: RoomAskPrivatelyPayload): string {
   const parts: string[] = [];
@@ -182,6 +149,7 @@ export function OpenFileWorkspace({
   fileName: propFileName,
   initialSide = "private",
   initialRoomId = null,
+  alone = false,
   asideSlot,
   asideLabel,
   asideShortLabel,
@@ -266,9 +234,12 @@ export function OpenFileWorkspace({
     setRoomsOpened(initialSide === "rooms");
   }, [fileLink, initialSide]);
 
-  // Probe local companion status, settings, recent threads, and pinned conversation when a file opens.
+  // Probe local companion status, settings, recent threads, and pinned conversation when a file opens,
+  // on the map's stone only once it is seen in the full room.
+  const [seen, setSeen] = useState(!alone);
+  if (!alone && !seen) setSeen(true);
   useEffect(() => {
-    if (asideSlot !== undefined) return;
+    if (asideSlot !== undefined || !seen) return;
     let live = true;
     rejectPendingHandovers();
     setCompanionState({ kind: "checking" });
@@ -277,62 +248,16 @@ export function OpenFileWorkspace({
     setDraftHandover(null);
     chatChunkFailedRef.current = false;
 
-    void (async () => {
-      try {
-        const status = (await coreClient().call(
-          "companion.status",
-          {},
-        )) as WithOptionalEnvironmentId<CompanionStatusVm>;
-        if (!live) return;
-        if (!status.enabled || !status.connected) {
-          setCompanionState({
-            kind: "unavailable",
-            reason: status.reason,
-            sentence: status.sentence,
-          });
-          return;
-        }
-        const [threadsRes, pinnedRes, settingsRes] = await Promise.allSettled([
-          coreClient().call("companion.threads", { shelf: "active", limit: 30 }),
-          readPinnedCompanion(),
-          coreClient().call("companion.settings", {}),
-        ]);
-        if (!live) return;
-        const threadsPage =
-          threadsRes.status === "fulfilled"
-            ? (threadsRes.value as WithOptionalEnvironmentId<ThreadsPageVm>)
-            : null;
-        const threads = threadsPage?.rows ?? [];
-        const pinned = pinnedRes.status === "fulfilled" ? pinnedRes.value : null;
-        const settings =
-          settingsRes.status === "fulfilled" ? (settingsRes.value as CompanionSettingsVm) : null;
-        const resolved = resolveInitialConversation({
-          lastThreadId: readFileConversation(fileLink),
-          pinned,
-          threadsPage,
-          status,
-          localThreads: threads,
-        });
-        setCompanionState({ kind: "ready", status, settings, threadsPage, threads, pinned });
-        setActiveThreadId(resolved.kind === "thread" ? resolved.threadId : null);
-      } catch (raw: unknown) {
-        if (!live) return;
-        if (isCoreError(raw) && raw.code === "NOT_FOUND") {
-          setCompanionState({ kind: "unavailable", reason: null, sentence: "" });
-          return;
-        }
-        setCompanionState({
-          kind: "unavailable",
-          reason: isCoreError(raw) ? (raw.reason as CompanionStatusVm["reason"]) : null,
-          sentence: isCoreError(raw) ? raw.message : "",
-        });
-      }
-    })();
+    void loadCompanion(() => readFileConversation(fileLink), readPinnedCompanion).then((read) => {
+      if (!live) return;
+      setCompanionState(read.state);
+      setActiveThreadId(read.threadId);
+    });
 
     return () => {
       live = false;
     };
-  }, [fileLink, asideSlot, readPinnedCompanion, rejectPendingHandovers]);
+  }, [fileLink, asideSlot, seen, readPinnedCompanion, rejectPendingHandovers]);
 
   const handleSelectThread = useCallback(
     (threadId: string) => {
@@ -417,13 +342,13 @@ export function OpenFileWorkspace({
         lost: true,
         sentence: sentence || "Your access to this file ended, so the file was closed.",
       });
-      if (roomsOpenedRef.current || sideRef.current === "rooms") {
+      if (!alone && (roomsOpenedRef.current || sideRef.current === "rooms")) {
         setSide("rooms");
       } else {
         onCloseFile?.();
       }
     },
-    [onCloseFile],
+    [onCloseFile, alone],
   );
 
   // Story 6.7 (C6-REQ-17): "Ask privately" from a room opens the person's own private chat
@@ -785,10 +710,11 @@ export function OpenFileWorkspace({
       revealAsideSeq={revealAsideSeq}
       mainClosed={fileClosedKeepRoom}
       mainClosedNotice={mainClosedNotice}
+      asideAway={alone}
     >
       {children({
         commentThreadId: activeThreadId ?? undefined,
-        onPutCommentsInChat: canHandOverComments ? onPutCommentsInChat : undefined,
+        onPutCommentsInChat: canHandOverComments && !alone ? onPutCommentsInChat : undefined,
         commentDestinationLabel:
           side === "rooms" && hasDomainFile ? "Put in the room" : "Put in the chat",
         onFileResolved: handleFileResolved,

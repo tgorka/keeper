@@ -160,11 +160,16 @@ describe("Files on the phone — a fenced drive's read-only root (118.4, AC6)", 
     expect(await screen.findByRole("heading", { name: ROOT.label })).toBeInTheDocument();
     expect(screen.getByText(REASON)).toBeInTheDocument();
     expect(screen.getAllByText(ROOT.label)).toHaveLength(1);
+    // The drive's state is one line that opens, and leaves an open file the room.
+    const state = () => screen.queryByText("0 files on this device · 0 pinned");
+    expect(state()).toBeVisible();
+    expect(screen.getByText("No folder on this device")).not.toBeVisible();
     fireEvent.click(await screen.findByTestId("files-read-only-row-e-dir"));
     expect(filesReadonlyList).toHaveBeenLastCalledWith("fixture", "docs", "Photos");
     fireEvent.click(await screen.findByTestId("files-read-only-row-e-beach"));
     expect(filesReadonlyGet).toHaveBeenCalledWith("fixture", "e-beach");
     const viewer = await screen.findByTestId("files-read-only-viewer");
+    expect(state()).toBeNull();
     expect(within(viewer).getByRole("img")).toHaveAttribute(
       "src",
       "keeper-hq-file://file/fixture/e-beach",

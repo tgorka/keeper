@@ -93,3 +93,12 @@ export const REVEAL_LABEL: string = DESKTOP_FACTS?.revealLabel ?? "Reveal in Fin
 export function usePlatformStore<T>(selector: (state: PlatformState) => T): T {
   return useStore(platformStore, selector);
 }
+
+/**
+ * Whether this is a phone, by Rust's facts: a reduced build that is no tablet. An iPad counts as one,
+ * as it does for the phone tier (docs/ios.md, "Orientation").
+ */
+export function isPhone(): boolean {
+  const { disclosure, tablet } = platformStore.getState();
+  return disclosure !== null && !tablet;
+}

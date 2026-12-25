@@ -318,6 +318,7 @@ impl LocalState {
             outbox: self.outbox.len(),
             directory: self.directory_rev,
             rows: self.rows_rev,
+            claims: 0,
             presence: self.presence_rev,
             presence_known: self.online && !self.closed,
         }

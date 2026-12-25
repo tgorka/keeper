@@ -70,7 +70,9 @@ mod keep;
 pub mod live;
 #[cfg(feature = "module")]
 pub mod live_draft;
+#[cfg(feature = "module")]
 pub mod live_editor;
+#[cfg(feature = "module")]
 pub mod live_join;
 mod live_tree;
 pub mod local;
@@ -83,6 +85,7 @@ mod moved;
 pub mod old_versions;
 pub mod organise;
 mod outside;
+#[cfg(feature = "module")]
 mod page_lines;
 mod put;
 pub mod queue;
@@ -285,15 +288,23 @@ impl Layout {
             local_db: state_dir.join("files.sqlite"),
         }
     }
+
+    /// Where the drafts of live files are kept. Known without the `module` feature too: whoever
+    /// leaves a domain removes them.
+    pub(crate) fn live_drafts_dir(&self) -> PathBuf {
+        self.queue_file.with_file_name("live-drafts")
+    }
 }
 
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
     /// The live files this process has open in the domain, by entry id.
+    #[cfg(feature = "module")]
     pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
     /// By entry id: held by whoever brings a live file's draft home, from reading it until it is
     /// written anew or gone.
+    #[cfg(feature = "module")]
     pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
 }
 
@@ -308,7 +319,9 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                #[cfg(feature = "module")]
                 live: Mutex::new(HashMap::new()),
+                #[cfg(feature = "module")]
                 bringing: Mutex::new(HashMap::new()),
             })
         })
