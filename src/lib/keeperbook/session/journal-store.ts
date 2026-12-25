@@ -160,6 +160,16 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
   for (const head of what.heads ?? []) heads.put(head);
   for (const text of what.texts ?? []) texts.put(text);
   for (const act of what.acts ?? []) acts.put(act);
+  // An act is found again by its journal's head alone. Where the storage was emptied under an open window that is gone,
+  // and nothing is kept: its window hears of it, and writes everything.
+  const told = new Set((what.heads ?? []).map(({ id }) => id));
+  for (const journal of new Set((what.acts ?? []).map((act) => act.journal))) {
+    if (told.has(journal)) continue;
+    const there = heads.count(journal);
+    there.onsuccess = () => {
+      if (there.result === 0) transaction.abort();
+    };
+  }
   if (what.arrived !== undefined) {
     const { journal, since, g } = what.arrived;
     acts.delete(actsOf(journal, since, g));

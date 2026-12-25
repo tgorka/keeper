@@ -1,6 +1,6 @@
 /** The connection to the device's journals: it stands in nobody's way, and says so when somebody stands in its own. */
 import { describe, expect, it, vi } from "vitest";
-import { indexedDbStore } from "./journal-store";
+import { indexedDbStore, type JournalHead } from "./journal-store";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
@@ -13,10 +13,28 @@ class Connection {
   close() {
     this.closed = true;
   }
+  /** Which journals it has a head of. */
+  readonly heads = new Set<string>();
   transaction() {
     if (this.closed) throw new Error("the connection is closed");
-    const transaction: Record<string, unknown> = { objectStore: () => ({}) };
-    setTimeout(() => (transaction.oncomplete as () => void)(), 0);
+    let aborted = false;
+    const transaction: Record<string, unknown> = {
+      error: null,
+      abort: () => {
+        aborted = true;
+      },
+      objectStore: (name: string) => ({
+        put: (one: { id: string }) => name === "heads" && this.heads.add(one.id),
+        count: (id: string) => {
+          const request: { result: number; onsuccess?: () => void } = {
+            result: this.heads.has(id) ? 1 : 0,
+          };
+          setTimeout(() => request.onsuccess?.(), 0);
+          return request;
+        },
+      }),
+    };
+    setTimeout(() => (transaction[aborted ? "onabort" : "oncomplete"] as () => void)(), 5);
     return transaction;
   }
 }
@@ -49,6 +67,24 @@ describe("the connection", () => {
     expect(requests).toHaveLength(2);
     requests[1].onsuccess?.();
     await next;
+  });
+
+  it("keeps no act without its journal: the storage was emptied under an open window", async () => {
+    const { requests, factory: databases } = factory();
+    const store = indexedDbStore(databases);
+    requests[0].onsuccess?.();
+    const head = { id: "j" } as JournalHead;
+    const acts = [{ journal: "j", g: 1, by: "w", act: { elements: [] } }];
+    await store.write({ heads: [head], acts });
+    await store.write({ acts });
+    requests[0].result.onversionchange?.();
+    const next = expect(store.write({ acts })).rejects.toThrow("not written");
+    await settle();
+    requests[1].onsuccess?.();
+    await next;
+    // Its window writes everything then.
+    await store.write({ heads: [head], acts });
+    await store.write({ acts });
   });
 
   it("says that nothing is kept while an older window blocks it, and keeps again once it is gone", async () => {
