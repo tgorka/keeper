@@ -13,8 +13,8 @@ export const BAND_HEIGHT = 40;
 export const PAGE_WIDTH = 1200;
 /** Width of a board in page units. */
 export const BOARD_WIDTH = 2400;
-/** Bands of a new page: a little over one tablet screen in portrait. */
-export const NEW_PAGE_BANDS = 48;
+/** Bands of a new page. */
+export const NEW_PAGE_BANDS = 40;
 /** Double suffix of a page file. */
 export const PAGE_SUFFIX = ".page.html";
 /** UTF-8 bytes from which keeper offers to continue on a new page (the live limit is 512 KiB). */
@@ -33,9 +33,12 @@ export type PageTemplate =
   | "todo"
   | "music";
 
-/** Named inks (KB/AD-5). The page's own style gives each a value on light and on dark paper. */
-export const INKS = ["ink", "graphite", "blue", "red", "green", "orange", "violet"] as const;
-export const MARKERS = ["sun", "mint", "sky", "rose"] as const;
+/**
+ * Named inks (KB/AD-5), in the order of the palette. The page's own style gives each a value on
+ * light and on dark paper. A name this keeper does not know is kept in the file and drawn as `ink`.
+ */
+export const INKS = ["ink", "blue", "red", "green", "orange", "ochre", "teal", "grey"] as const;
+export const MARKERS = ["mark"] as const;
 export type InkName = (typeof INKS)[number] | (typeof MARKERS)[number];
 
 export type StrokeKind = "pen" | "marker" | "shape";
@@ -58,7 +61,10 @@ export interface StrokeElement extends ElementBase {
   readonly ink: InkName;
   /** Nominal width in page units. */
   readonly width: number;
-  /** x0, y0, x1, y1, ... in tenths of a unit. */
+  /**
+   * x0, y0, x1, y1, ... in tenths of a unit from the element's `x`/`y`, which is where the nib first
+   * touched: the first point is 0, 0 and others may be negative. The stroke belongs to that band.
+   */
   readonly points: readonly number[];
   /** One value 0..1 for each point; `null` for an even line (mouse, finger, shape). */
   readonly pressure: readonly number[] | null;
@@ -69,7 +75,8 @@ export interface TextElement extends ElementBase {
   /** Width of the box in units; its height follows the words. */
   readonly w: number;
   readonly ink: InkName;
-  readonly size: "small" | "body" | "large" | "title";
+  /** 20, 26 or 36 units, on lines of 40. */
+  readonly size: "small" | "body" | "large";
   /** Allowlisted inline HTML without a line break character (KB/AD-10). */
   readonly html: string;
 }
