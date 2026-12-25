@@ -9,7 +9,8 @@ const LOOK_MS = 500;
 
 export interface OpenMade {
   readonly at: { readonly domain: string; readonly entryId: string; readonly name: string };
-  nodeOfEntry(domain: string, entryId: string): Promise<string | null>;
+  /** Absent where no core knows the drive's entries: then the file is on its way to no map. */
+  nodeOfEntry: ((domain: string, entryId: string) => Promise<string | null>) | undefined;
   onLink(link: string): Promise<LinkState>;
   onOpen(node: GraphRiverNodeVm, path: readonly GraphRiverNodeVm[]): void;
   refuse(sentence: string): void;
@@ -18,10 +19,11 @@ export interface OpenMade {
 }
 
 export async function openMade(of: OpenMade): Promise<void> {
-  const { at } = of;
+  const { at, nodeOfEntry } = of;
+  if (nodeOfEntry === undefined) return;
   const asked = Date.now();
   for (;;) {
-    const node = await of.nodeOfEntry(at.domain, at.entryId);
+    const node = await nodeOfEntry(at.domain, at.entryId);
     const found = node === null ? "gone" : await of.onLink(nodeLink(at.domain, node));
     if (of.gone()) return;
     if (typeof found !== "string") {

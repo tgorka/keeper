@@ -36,7 +36,6 @@ import {
   type RefObject,
   useCallback,
   useContext,
-  useMemo,
   useState,
 } from "react";
 import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
@@ -50,7 +49,7 @@ import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
-import { type MaybeNotebook, NO_PAGE_PARTS } from "./page-parts";
+import { type MaybeNotebook, notebookPart } from "./page-parts";
 import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { ReferenceMark } from "./reference";
 import { Said } from "./said";
@@ -199,15 +198,15 @@ export function RiverStoneFace({
   const Unfolding = usePressed(STONE_OVERVIEW, overview !== undefined && folded === null, {
     refuse: setFolded,
   });
-  const { pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
+  const { pages } = useContext(DriveLookContext);
   /** Why no page was made, or what a notebook is shown with did not come. */
   const [unmade, setUnmade] = useState<string | null>(null);
-  const refuseMade = useMemo(() => ({ refuse: setUnmade }), []);
-  const Notebook = usePressed(parts.notebook, notebook !== null, refuseMade);
+  const Notebook = usePressed(notebookPart(pages), notebook !== null, { refuse: setUnmade });
   const [book, setBook] = useState<StoneNotebook | null>(null);
-  const shelved = notebook !== null && book?.view === "shelf" && !filtering && !topic;
+  const shelved =
+    notebook !== null && book !== null && book.view === "shelf" && !filtering && !topic;
   // The list stands until the shelf is here, and again where it does not come.
-  const Shelf = usePressed(parts.shelf, shelved, refuseMade);
+  const Shelf = shelved ? book.Shelf : null;
   const lost = (topic ? refusal : null) ?? folded ?? unmade;
   const lacking = results.status === "failed" || results.partial !== null;
   const List: (props: TopicListProps) => ReactNode =
@@ -555,8 +554,7 @@ export function RiverStoneFace({
             </button>
           </div>
         )}
-        {coming ||
-        (results.hits.length === 0 && results.next === null && !(shelved && Shelf !== null)) ? (
+        {coming || (results.hits.length === 0 && results.next === null && Shelf === null) ? (
           <p className="journey-face-empty" role="status">
             {coming || results.status === "loading"
               ? filtering
@@ -568,7 +566,7 @@ export function RiverStoneFace({
                   ? `Nothing matches this filter.`
                   : "Nothing here yet."}
           </p>
-        ) : shelved && Shelf !== null && book !== null ? (
+        ) : Shelf !== null && book !== null ? (
           <Shelf
             key={shelfKey}
             notebook={book.notebook}

@@ -67,8 +67,7 @@ import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
-import { pageAt } from "./page-at";
-import { NO_PAGE_PARTS } from "./page-parts";
+import { factsPart, pageAt } from "./page-at";
 import { CommandRow, type CommandRowProps } from "./places/command-row";
 import { usePressed } from "./pressed";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
@@ -528,13 +527,13 @@ const NOBODY = { refuse() {} };
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
-  const { pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
+  const { pages } = useContext(DriveLookContext);
   const page = pageAt(
-    parts,
+    pages,
     props.file,
     drive === null || props.node === null ? null : { drive, id: props.node },
   );
-  const PageFacts = usePressed(parts.facts, page !== null, NOBODY);
+  const PageFacts = usePressed(factsPart(pages), page !== null, NOBODY);
   const inspector = useInspector(props.drive, props.node, props.tick);
   usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);

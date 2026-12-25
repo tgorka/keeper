@@ -10,38 +10,24 @@ import type { Atlas } from "./atlas";
 import { type PressedPart, pressedPart } from "./pressed";
 import type { JourneyShell } from "./shell-port";
 
-type Port = NonNullable<JourneyShell["keeperbook"]>;
-type Part<Load extends (...given: never[]) => unknown> = PressedPart<Awaited<ReturnType<Load>>>;
+export type KeeperbookPort = NonNullable<JourneyShell["keeperbook"]>;
+type Brought<Load extends keyof KeeperbookPort> = Awaited<ReturnType<KeeperbookPort[Load]>>;
 
-export interface PageParts {
-  readonly preview: Part<Port["loadPagePreview"]>;
-  readonly notebook: Part<Port["loadNotebook"]>;
-  readonly shelf: Part<Port["loadNotebookShelf"]>;
-  readonly facts: Part<Port["loadPageFacts"]>;
+/** What `load` of a port brings, as one part for each port however often the map is mounted; without a port nothing comes. */
+export function partOf<Load extends keyof KeeperbookPort>(load: Load, name: string) {
+  const made = new Map<KeeperbookPort | undefined, PressedPart<Brought<Load>>>();
+  return (port: KeeperbookPort | undefined): PressedPart<Brought<Load>> => {
+    const part =
+      made.get(port) ??
+      // Without a port nobody asks: there is no page and no notebook to be told of.
+      pressedPart(name, () => port?.[load]() as Promise<Brought<Load>>);
+    made.set(port, part);
+    return part;
+  };
 }
 
-/** Nothing brings them here, and nobody asks. */
-const never = (): Promise<never> => Promise.reject(new Error("no Keeperbook here"));
-const partsOf = (port?: Port): PageParts => ({
-  preview: pressedPart("this page", port?.loadPagePreview ?? never),
-  notebook: pressedPart("this notebook", port?.loadNotebook ?? never),
-  shelf: pressedPart("the shelf", port?.loadNotebookShelf ?? never),
-  facts: pressedPart("this page", port?.loadPageFacts ?? never),
-});
-export const NO_PAGE_PARTS = partsOf();
-
-const made = new WeakMap<Port, PageParts>();
-
-/** One set for each port, however often the map is mounted. */
-export function pagePartsOf(port: Port | undefined): PageParts {
-  if (port === undefined) return NO_PAGE_PARTS;
-  const parts = made.get(port) ?? partsOf(port);
-  made.set(port, parts);
-  return parts;
-}
-
-/** Whether there are any. */
-export const hasPageParts = (parts: PageParts): boolean => parts !== NO_PAGE_PARTS;
+/** A notebook's bar, which brings its shelf. The other parts are asked for in `page-at.ts`. */
+export const notebookPart = partOf("loadNotebook", "this notebook");
 
 export interface MaybeNotebook {
   at: { server: string; domain: string; node: string };

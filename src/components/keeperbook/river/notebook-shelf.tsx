@@ -3,7 +3,6 @@
  * rows they are, the folders and other files. What is selected is the river's own selection, so it is the same row when the
  * list comes back. The map's keys work on a tile as on a row (`data-row`): Enter selects it and then opens it.
  */
-import { ArrowUpRight } from "lucide-react";
 import {
   type KeyboardEvent,
   type MouseEvent,
@@ -332,12 +331,18 @@ function TileOf<H extends RiverHit>({
             acts.open(tile);
           }}
         >
-          <ArrowUpRight aria-hidden />
+          <Outward />
         </button>
       )}
     </li>
   );
 }
+/** The arrow of the river's rows. Taken from the icons it would be a chunk of its own, which the map had to wait for. */
+const Outward = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+    <path d="M7 7h10v10M7 17 17 7" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
 const Tile = memo(TileOf, (before, after) =>
   (Object.keys(after) as (keyof TileProps<RiverHit>)[]).every(
     // What a tile was laid from is made anew with every reading; its parts say whether it changed.

@@ -152,7 +152,7 @@ import {
 import { canOpenWindow, journeyFocusOf, openFileWindow, openNodeWindow } from "./new-window";
 import { type FileFace, type OpenLeaf, useOpenFile, walkFile } from "./open-file/use-open-file";
 import { type FileOpenMode, fileOpenMenuItems, resolveFileOpenMode } from "./open-file-mode";
-import { hasPageParts, maybeNotebook, pagePartsOf } from "./page-parts";
+import { maybeNotebook } from "./page-parts";
 import { Pager } from "./pager";
 import type {
   Opened,
@@ -1918,7 +1918,6 @@ export default function RiverView({
     inspectedPlaces.find(({ drive }) => driveKey(drive) === inspectIn) ??
     inspectedPlaces[0] ??
     null;
-  const pageParts = pagePartsOf(shell?.keeperbook);
   const inspector = useRef<Inspector | null>(null);
   const incomingShown = river.asked.selected !== null && river.asked.selected === inspected;
 
@@ -2314,9 +2313,9 @@ export default function RiverView({
       hidden: shown.hidden,
       icons,
       elsewhere: new Set(windows?.map(({ link }) => link)),
-      pages: pageParts,
+      pages: shell?.keeperbook,
     }),
-    [atlas, shown.hidden, icons, windows, pageParts],
+    [atlas, shown.hidden, icons, windows, shell?.keeperbook],
   );
   /** The feature whose own stone stands in the river. */
   const placeHere = onPlace === null ? null : (places.byId.get(onPlace) ?? null);
@@ -3239,14 +3238,13 @@ export default function RiverView({
 
   /** Opens a page by its entry, as one made this moment, once the map has it. */
   const openPage = async ({ domain, entryId, title }: PagePlace) => {
-    const nodeOfEntry = shell?.nodeOfEntry;
     const asked = walk.press();
     const gone = () => asked !== walk.ticket();
-    if (nodeOfEntry === undefined || !(await came(OPEN_MADE, setRefusal)) || gone()) return;
+    if (!(await came(OPEN_MADE, setRefusal)) || gone()) return;
     await OPEN_MADE.get()?.({
       at: { domain, entryId, name: title },
-      nodeOfEntry,
-      onLink: (link) => places.links.read(link),
+      nodeOfEntry: shell?.nodeOfEntry,
+      onLink: places.links.read,
       onOpen: (node, path) => openedNow.current(node, path, "inside"),
       refuse: setRefusal,
       gone,
@@ -5005,7 +5003,7 @@ export default function RiverView({
                           hit.path,
                         )
                   }
-                  onOpenPage={hasPageParts(pageParts) ? openPage : undefined}
+                  onOpenPage={shell?.keeperbook && openPage}
                   onNewFile={(stone) => createIn("create-file", stone.node)}
                   onNewFolder={(stone) => createIn("create-folder", stone.node)}
                   bankOffset={river.bankOffset}

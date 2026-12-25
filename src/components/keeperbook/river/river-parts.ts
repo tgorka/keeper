@@ -12,8 +12,7 @@ const withShelf = async <Part>(part: Promise<Part>): Promise<Part> => {
 
 export const loadPagePreview = () =>
   withShelf(import("./page-preview")).then((module) => module.PagePreview);
-export const loadNotebookShelf = () =>
-  withShelf(import("./notebook-shelf")).then((module) => module.NotebookShelf);
+/** The bar of a notebook; it brings its shelf when that is wanted. */
 export const loadNotebook = () =>
   withShelf(import("./notebook-on-stone")).then((module) => module.NotebookOnStone);
 export const loadPageFacts = () =>

@@ -5,8 +5,7 @@ import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import { type Rect, shortDate } from "./layout";
-import { pageAt } from "./page-at";
-import { NO_PAGE_PARTS } from "./page-parts";
+import { pageAt, previewPart } from "./page-at";
 import { usePressed } from "./pressed";
 import { Said } from "./said";
 import { Boulder, fileType } from "./stone-face";
@@ -38,7 +37,7 @@ export function WritingPreview({
   onMenu,
   onInspect,
 }: Props) {
-  const { atlas, hidden, pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
+  const { atlas, hidden, pages } = useContext(DriveLookContext);
   const [details, show] = useState<Details>(null);
   const folder = node.kind === "Collection";
   const {
@@ -67,9 +66,9 @@ export function WritingPreview({
       cancelAnimationFrame(pending);
     };
   }, [atlas, hidden, node, stone]);
-  const page = pageAt(parts, hit, atlas?.placesOf(node.id)[0] ?? null);
+  const page = pageAt(pages, hit, atlas?.placesOf(node.id)[0] ?? null);
   // Until its picture is here, and where it does not come, a page is told as any file.
-  const PagePreview = usePressed(parts.preview, page !== null, NOBODY);
+  const PagePreview = usePressed(previewPart(pages), page !== null, NOBODY);
   const count = details?.count;
   const sentence = details?.sentence ?? stone?.sentence;
   return (
