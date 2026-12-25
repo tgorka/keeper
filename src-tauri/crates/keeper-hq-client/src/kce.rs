@@ -153,6 +153,26 @@ const PATIENCE: Duration = Duration::from_millis(400);
 /// takes seconds.
 const LONG: Duration = Duration::from_secs(60);
 
+/// How long an agent's question waits for a snapshot that is being renewed. A
+/// change of a few files takes a second or two; the wire gives a query thirty.
+const SOON: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 12_000 });
+
+/// The snapshot under `root`, once whoever writes the next one is through. That one
+/// alone may be read then: a change is known, and the last one is not shown again.
+fn open_soon(root: &Path, client: &str) -> Result<rusqlite::Connection> {
+    let began = Instant::now();
+    loop {
+        // Asked before the snapshot is, and after: a renewal may end or begin between.
+        let renewing = sync::renewing(root);
+        match sync::open(root, client) {
+            Err(_) if (renewing || sync::renewing(root)) && began.elapsed() < SOON => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            opened => return opened,
+        }
+    }
+}
+
 /// How long an idle encoder stays resident before its ~860–910 MB ONNX session
 /// is released; the next caller transparently reloads it.
 const IDLE_TTL: Duration = Duration::from_secs(120);
@@ -904,7 +924,7 @@ impl Session {
         let binding = context.bind()?;
         let source = &binding.source;
         let open = || sync::open(&binding.root, &source.client);
-        let db = open()?;
+        let db = open_soon(&binding.root, &source.client)?;
         let generation = identity(&db, &source.database)?;
         let places = Rows(source);
         let mut encode = |text: &str| context.model.lend(LONG).context(UNAVAILABLE)?.query(text);
@@ -1459,6 +1479,41 @@ mod tests {
         // One without a node lies in a folder two below the garden's.
         let read = ask("context_read", json!({"entry_id": "loose"}));
         assert_eq!(read, ["Everywhere.", "In the garden."]);
+    }
+
+    /// Every change of the drive takes the snapshot away for as long as the next one
+    /// is written: a question that comes then waits for it, and one that comes after
+    /// a refusal, or while nobody writes, does not.
+    #[test]
+    fn a_question_waits_for_a_renewal_and_for_nothing_else() {
+        let (dir, source, _link) = installed();
+        let at = root(dir.path(), SERVER, &source).expect("a place");
+        bring(&at, 'a', "one");
+        assert!(open_soon(&at, "ana.1").is_ok());
+
+        // Refused, or put off by a server that is busy: nobody writes.
+        let held = at.join("denied");
+        fs::write(&held, "").expect("denied");
+        let began = Instant::now();
+        assert!(open_soon(&at, "ana.1").is_err());
+        assert!(began.elapsed() < SOON / 2);
+
+        let writer = fs::File::options()
+            .append(true)
+            .open(at.join("sync.lock"))
+            .expect("the lock");
+        writer.try_lock().expect("nobody writes");
+        // One that is not through in time is not waited for any longer.
+        let began = Instant::now();
+        assert!(open_soon(&at, "ana.1").is_err());
+        assert!(began.elapsed() >= SOON);
+        let renewal = std::thread::spawn(move || {
+            std::thread::sleep(SOON / 4);
+            fs::remove_file(held).expect("published");
+            drop(writer);
+        });
+        assert!(open_soon(&at, "ana.1").is_ok());
+        renewal.join().expect("it was through");
     }
 
     /// What was read of a snapshot is asked for again when that one changed or
