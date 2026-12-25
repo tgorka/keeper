@@ -9,8 +9,9 @@
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use keeper_ports::Replica;
-use keeper_settings::home::{read, DomainSource, HomeVm};
+use keeper_ports::{Replica, Source};
+use keeper_settings::home::{read, read_with_personal, DomainSource, HomeVm};
+use keeper_settings::publish::Target;
 use keeper_settings_api::home::DeviceFacts;
 use keeper_settings_api::write::DomainKind;
 
@@ -66,7 +67,7 @@ impl Hq {
     /// being reopened, or the server was never yet heard on which domains the
     /// person has. Blocking: it reads replica files.
     pub fn home(&self, class: DeviceClass) -> Option<HomeVm> {
-        let (generation, held) = {
+        let (generation, held, personal_info) = {
             let inner = lock(&self.inner);
             let connected = match inner.local_open {
                 LocalOpen::Opening => return None,
@@ -93,7 +94,31 @@ impl Hq {
                     })
                 })
                 .collect();
-            (inner.generation, held)
+            let personal_domains: Vec<&str> = held
+                .iter()
+                .filter(|d| d.kind == DomainKind::Personal)
+                .map(|d| d.domain.as_str())
+                .collect();
+            let personal_info = if connected && personal_domains.len() == 1 {
+                let name = personal_domains[0].to_owned();
+                let delegated = inner
+                    .authorization
+                    .delegated
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default();
+                let domains: Vec<String> = inner
+                    .domains
+                    .domains
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect();
+                let removed = inner.authorization.removed;
+                Some((name, delegated, domains, removed))
+            } else {
+                None
+            };
+            (inner.generation, held, personal_info)
         };
         if held.is_empty() {
             return Some(built_in());
@@ -107,7 +132,31 @@ impl Hq {
                 replica: held.replica.as_ref(),
             })
             .collect();
-        let home = read(&sources, &self.device_facts(class));
+        let personal_held: Option<(Source, std::path::PathBuf, Vec<String>, Vec<String>, bool)> =
+            personal_info.and_then(|(name, delegated, domains, removed)| {
+                let (source, waiting) = self.held_domain(&name)?;
+                Some((source, waiting, delegated, domains, removed))
+            });
+        let domain_refs: Vec<&str> = personal_held
+            .as_ref()
+            .map(|(_, _, _, domains, _)| domains.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let personal_target =
+            personal_held
+                .as_ref()
+                .map(|(source, waiting, delegated, _, removed)| Target {
+                    source,
+                    kind: DomainKind::Personal,
+                    delegated,
+                    domains: &domain_refs,
+                    removed: *removed,
+                    waiting,
+                });
+        let home = read_with_personal(
+            &sources,
+            &self.device_facts(class),
+            personal_target.as_ref(),
+        );
         // A restart that began during the read has its own answer.
         let inner = lock(&self.inner);
         (inner.generation == generation && !matches!(inner.local_open, LocalOpen::Opening))
@@ -116,7 +165,7 @@ impl Hq {
 
     /// This device as the documents may name it. An id that does not read
     /// leaves its name and class.
-    fn device_facts(&self, class: DeviceClass) -> DeviceFacts {
+    pub(crate) fn device_facts(&self, class: DeviceClass) -> DeviceFacts {
         static UNREAD: Once = Once::new();
         let id = self
             .data_dir()

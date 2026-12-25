@@ -481,7 +481,21 @@ fn choices_vm(
     };
 
     if !has_organisation {
-        return blocked(None);
+        return HomeChoicesVm {
+            channels: HomeChoiceStateVm {
+                allowed: false,
+                reason: None,
+                status: None,
+            },
+            features: HomeChoiceStateVm {
+                allowed: false,
+                reason: None,
+                status: None,
+            },
+            channel_all: None,
+            channel_device: None,
+            feature_own: Vec::new(),
+        };
     }
     if personal_count > 1 {
         return blocked(Some(

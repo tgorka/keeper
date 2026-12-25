@@ -1486,3 +1486,57 @@ async fn what_arrives_is_asked_of_keeperd() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+/// P1-REQ-01 in daemon mode: CLI and MCP cannot call `home_choose`; the
+/// window's `window.call` reaches `keeperd` and answers from `Hq::home_choose`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn home_choose_reaches_keeperd_from_window_alone() {
+    let dir = crate::tests_replicas::private_dir();
+    let hub = keeper_testkit::hub::Hub::new();
+    let hq = crate::test_support::holding_tgdrive_opened(
+        dir.path(),
+        |_| (),
+        crate::test_support::Discovers::open(),
+        Arc::new(Connected(hub.clone())),
+    )
+    .await;
+    let headless = crate::test_support::keeperd_over(dir.path(), Arc::clone(&hq), &[]).await;
+    let channel = attach(&headless, report()).await;
+    let wire = Client::connect(dir.path(), "keeperd-home-choose-test")
+        .await
+        .expect("connects");
+
+    let args = json!({
+        "choice": {
+            "kind": "feature",
+            "feature": "notes",
+            "scope": "all",
+            "stage": "off",
+        }
+    });
+    for d in [Door::Cli, Door::Mcp] {
+        for op in ["window.call", "home_choose", "home.choose"] {
+            let input = json!({"command": "home_choose", "args": args});
+            let refused = wire.call(op, input, door(d)).await.unwrap_err();
+            assert_eq!(refused.code, Code::NotFound, "{op} over {d:?}");
+        }
+    }
+
+    assert!(
+        eventually(Duration::from_secs(10), || hq
+            .domain_link("tgdrive")
+            .is_some())
+        .await,
+        "keeperd links tgdrive"
+    );
+    let answered = call(&channel, "home_choose", args)
+        .await
+        .expect("window.call home_choose answers");
+    assert_eq!(answered["accepted"], json!(false));
+    assert!(answered["sentence"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("No organisation"));
+    drop(channel);
+    drop(headless.stop().await);
+}

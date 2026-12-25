@@ -440,6 +440,21 @@ fn nothing_but_the_windows_save_publishes() {
     );
 }
 
+/// P1-REQ-01 (story home-2.1): changing a person's channel or features in Home
+/// is reached only from keeper's own window in embedded and daemon modes —
+/// never from the catalogue, CLI, MCP, or wire.
+#[test]
+fn nothing_but_the_window_changes_home_choices() {
+    assert_eq!(
+        callers("home_choose("),
+        [
+            "keeper-daemon/src/window/calls.rs",
+            "keeper-hq-client/src/home_choose.rs",
+            "keeper/src/home_choose_ipc.rs",
+        ]
+    );
+}
+
 /// E09-REQ-14, E09-REQ-22: how long a drive keeps old versions is changed by
 /// keeper's own window alone, and the removal started by the files module's one
 /// operation, which only that window reaches.

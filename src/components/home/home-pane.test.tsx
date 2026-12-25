@@ -1,27 +1,34 @@
-/** Home (makidrive home, E01-REQ-05, INV-3): every part of the `HomeVm`, in a person's words. */
+/** Home (makidrive home, E01-REQ-05, P1-REQ-01..08, INV-2, INV-3): every part of `HomeVm`, in a person's words. */
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const openKeeperLink = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/links/open-link", () => ({ openKeeperLink }));
 
+const homeChoose = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/ipc/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
+  return { ...actual, homeChoose };
+});
+
 import {
   HOME_DEVICE_HEADING,
   HOME_FAULTS_HEADING,
   HOME_NO_DRIVES_SENTENCE,
+  HOME_VISIBILITY_NOTE,
   HomePane,
 } from "@/components/home/home-pane";
 import type { HomeVm } from "@/lib/ipc/client";
 import { homeStore } from "@/lib/stores/home";
-import { homeVm } from "@/test/home-vm";
+import { homeChoices, homeVm } from "@/test/home-vm";
 
 const FULL = homeVm({
   channel: "nightly",
-  channelFrom: { kind: "device", domain: "tgdrive" },
+  channelFrom: { kind: "device", domain: "alpha" },
   drives: [
     {
-      domain: "tgdrive",
-      displayName: "Tomasz",
+      domain: "alpha",
+      displayName: "Ana",
       kind: "personal",
       purpose: "Your own files.",
       links: [{ title: "Start here", path: "00-start/READ ME.md" }],
@@ -38,6 +45,61 @@ const FULL = homeVm({
   ],
 });
 
+const FEATURES: HomeVm["features"] = [
+  {
+    id: "notes",
+    title: "Notes",
+    stage: "latest",
+    shown: true,
+    locked: false,
+    from: { kind: "organisation", domain: "makidrive" },
+  },
+  {
+    id: "graph",
+    title: "Graph",
+    stage: "nightly",
+    shown: false,
+    locked: false,
+    from: { kind: "group", domain: "zebradrive" },
+  },
+  {
+    id: "bridges",
+    title: "Bridges",
+    stage: "off",
+    shown: false,
+    locked: false,
+    from: { kind: "you", domain: "alpha" },
+  },
+  {
+    id: "settings",
+    title: "Settings",
+    stage: "latest",
+    shown: true,
+    locked: false,
+    from: { kind: "default", domain: null },
+  },
+  {
+    id: "messages",
+    title: "Messages",
+    stage: "off",
+    shown: false,
+    locked: true,
+    from: { kind: "organisation", domain: "makidrive" },
+  },
+];
+
+const EDITABLE = homeVm({
+  ...FULL,
+  channel: "latest",
+  channelFrom: { kind: "organisation", domain: "makidrive" },
+  features: FEATURES,
+  choices: homeChoices({
+    channels: { allowed: true, reason: null, status: null },
+    features: { allowed: true, reason: null, status: null },
+    featureOwn: [{ id: "bridges", all: "off", device: null }],
+  }),
+});
+
 const show = (home: HomeVm) => {
   homeStore.getState().applyHome(home);
   return render(<HomePane />);
@@ -46,6 +108,7 @@ const show = (home: HomeVm) => {
 beforeEach(() => {
   homeStore.getState().reset();
   openKeeperLink.mockReset().mockResolvedValue(true);
+  homeChoose.mockReset().mockResolvedValue({ accepted: true, sentence: null, file: null });
 });
 
 it("draws nothing before a home (INV-3)", () => {
@@ -78,6 +141,7 @@ describe("the drives (E01-REQ-05)", () => {
   it("shows no id, key, view id or path", () => {
     const { container } = show({
       ...FULL,
+      features: FEATURES,
       hiddenViews: ["graph"],
       faults: [{ domain: "zebradrive", key: "keeper/features.toml", sentence: "Not read." }],
     });
@@ -85,7 +149,7 @@ describe("the drives (E01-REQ-05)", () => {
       node.getAttribute("aria-label"),
     );
     expect(`${container.textContent} ${names.join(" ")}`).not.toMatch(
-      /tgdrive|zebradrive|antdrive|makidrive|\.toml|\.md|graph/,
+      /alpha|zebradrive|antdrive|makidrive|\.toml|\.md|\bgraph\b/,
     );
   });
 
@@ -98,10 +162,10 @@ describe("the drives (E01-REQ-05)", () => {
 describe("a drive's links", () => {
   it("opens the link of its own domain and path", async () => {
     show(FULL);
-    fireEvent.click(screen.getByRole("button", { name: "Start here, Tomasz" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start here, Ana" }));
     await waitFor(() =>
       expect(openKeeperLink).toHaveBeenCalledExactlyOnceWith(
-        "keeper://d/tgdrive/path/00-start/READ%20ME.md",
+        "keeper://d/alpha/path/00-start/READ%20ME.md",
       ),
     );
     expect(screen.queryByRole("alert")).toBeNull();
@@ -135,9 +199,9 @@ describe("this device's channel", () => {
 
   it("names it and where it was set", () => {
     show(FULL);
-    expect(screen.getByRole("region", { name: HOME_DEVICE_HEADING })).toHaveTextContent(
-      "NightlySet for this device",
-    );
+    const region = screen.getByRole("region", { name: HOME_DEVICE_HEADING });
+    expect(region).toHaveTextContent("Nightly");
+    expect(region).toHaveTextContent("Set for this device");
   });
 
   it.each<[HomeVm["channelFrom"], string]>([
@@ -145,9 +209,194 @@ describe("this device's channel", () => {
     [{ kind: "organisation", domain: "makidrive" }, "Set by Makispace"],
     [{ kind: "group", domain: "zebradrive" }, "Set by Zebra"],
     [{ kind: "group", domain: "gonedrive" }, "Set by one of your groups"],
-    [{ kind: "you", domain: "tgdrive" }, "Set by you"],
+    [{ kind: "you", domain: "alpha" }, "Set by you"],
   ])("%o", (from, words) => {
-    expect(says(from)).toBe(`${HOME_DEVICE_HEADING}Latest${words}`);
+    const text = says(from);
+    expect(text).toContain("Latest");
+    expect(text).toContain(words);
+  });
+});
+
+describe("choosing channel and features (P1-REQ-01..08, INV-2)", () => {
+  it("shows plain-English stage words, sources, and INV-2 note (never latest/nightly/off)", () => {
+    show(EDITABLE);
+    const device = screen.getByRole("region", { name: HOME_DEVICE_HEADING });
+    expect(device).toHaveTextContent(HOME_VISIBILITY_NOTE);
+    // Stage labels in plain English (never raw latest/nightly/off tokens).
+    const notesSelect = screen.getByRole("combobox", { name: "Notes" });
+    expect(
+      within(notesSelect)
+        .getAllByRole("option")
+        .map((o) => o.textContent),
+    ).toEqual(["Shown", "Shown on nightly only", "Hidden"]);
+    expect(device.textContent).not.toMatch(/\blatest\b|\boff\b/);
+    // Sources in plain English.
+    expect(device).toHaveTextContent("Set by Makispace");
+    expect(device).toHaveTextContent("Set by Zebra");
+    expect(device).toHaveTextContent("Set by you");
+  });
+
+  it("lets the person choose scope (all devices vs this device) and calls homeChoose", async () => {
+    show(EDITABLE);
+    // Default scope is all devices.
+    const allRadio = screen.getByRole("radio", { name: "All my devices" });
+    const deviceRadio = screen.getByRole("radio", { name: "This device" });
+    expect(allRadio).toBeChecked();
+    expect(deviceRadio).not.toBeChecked();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Channel" }), {
+      target: { value: "nightly" },
+    });
+    await waitFor(() =>
+      expect(homeChoose).toHaveBeenCalledWith({
+        kind: "channel",
+        scope: "all",
+        channel: "nightly",
+      }),
+    );
+
+    fireEvent.click(deviceRadio);
+    expect(deviceRadio).toBeChecked();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Notes" }), {
+      target: { value: "off" },
+    });
+    await waitFor(() =>
+      expect(homeChoose).toHaveBeenCalledWith({
+        kind: "feature",
+        feature: "notes",
+        scope: "device",
+        stage: "off",
+      }),
+    );
+  });
+
+  it("lets the person take a choice back (P1-REQ-04)", async () => {
+    show({
+      ...EDITABLE,
+      channelFrom: { kind: "device", domain: "alpha" },
+      choices: homeChoices({
+        channels: { allowed: true, reason: null, status: null },
+        features: { allowed: true, reason: null, status: null },
+        channelDevice: "nightly",
+        featureOwn: [{ id: "bridges", all: "off", device: null }],
+      }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset Bridges" }));
+    await waitFor(() =>
+      expect(homeChoose).toHaveBeenCalledWith({
+        kind: "feature",
+        feature: "bridges",
+        scope: "all",
+        stage: null,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("radio", { name: "This device" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset channel" }));
+    await waitFor(() =>
+      expect(homeChoose).toHaveBeenCalledWith({
+        kind: "channel",
+        scope: "device",
+        channel: null,
+      }),
+    );
+  });
+
+  it("shows locked features, Settings, and disallowed channels without controls (P1-REQ-05)", () => {
+    show({
+      ...EDITABLE,
+      channelsAllowed: ["latest"],
+    });
+    expect(screen.queryByRole("combobox", { name: "Channel" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Messages" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Settings" })).toBeNull();
+    expect(screen.getByRole("combobox", { name: "Notes" })).toBeInTheDocument();
+  });
+
+  it("shows no delegation reason before trying and renders no controls (P1-REQ-06)", () => {
+    show({
+      ...EDITABLE,
+      choices: homeChoices({
+        channels: {
+          allowed: false,
+          reason:
+            "You may not change your channel. The operator of your keeper server can allow it.",
+          status: null,
+        },
+        features: {
+          allowed: false,
+          reason:
+            "You may not change your features. The operator of your keeper server can allow it.",
+          status: null,
+        },
+      }),
+    });
+    expect(screen.queryByRole("combobox")).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.getByText(/You may not change your channel\. The operator/)).toBeInTheDocument();
+    expect(screen.getByText(/You may not change your features\. The operator/)).toBeInTheDocument();
+  });
+
+  it("shows offline waiting and server refusal statuses (P1-REQ-07)", () => {
+    const { unmount } = show({
+      ...EDITABLE,
+      choices: homeChoices({
+        channels: { allowed: true, reason: null, status: null },
+        features: {
+          allowed: true,
+          reason: null,
+          status: {
+            state: "waiting",
+            sentence: "Waiting. It is published when this device is online.",
+          },
+        },
+      }),
+    });
+    expect(
+      screen.getByText("Waiting. It is published when this device is online."),
+    ).toBeInTheDocument();
+    unmount();
+
+    show({
+      ...EDITABLE,
+      choices: homeChoices({
+        channels: { allowed: true, reason: null, status: null },
+        features: {
+          allowed: true,
+          reason: null,
+          status: {
+            state: "refused",
+            sentence: "Not published. The server did not accept this change.",
+          },
+        },
+      }),
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Not published. The server did not accept this change.",
+    );
+  });
+
+  it("points at the unpublished settings file and opens it on click (P1-REQ-08)", async () => {
+    homeChoose.mockResolvedValueOnce({
+      accepted: false,
+      sentence:
+        "Not changed. settings/alpha-features.toml has changes that are not published yet. Open it and save to publish them first.",
+      file: { domain: "alpha", path: "settings/alpha-features.toml" },
+    });
+    show(EDITABLE);
+    fireEvent.change(screen.getByRole("combobox", { name: "Notes" }), {
+      target: { value: "off" },
+    });
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("settings/alpha-features.toml");
+    fireEvent.click(screen.getByRole("button", { name: "Open settings file" }));
+    await waitFor(() =>
+      expect(openKeeperLink).toHaveBeenCalledExactlyOnceWith(
+        "keeper://d/alpha/path/settings/alpha-features.toml",
+      ),
+    );
   });
 });
 

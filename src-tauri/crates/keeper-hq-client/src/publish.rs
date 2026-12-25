@@ -200,9 +200,15 @@ impl Hq {
         let Some((source, waiting)) = self.held_domain(database) else {
             return;
         };
-        let _one = lock(&self.publishing);
-        if let Err(error) = send_waiting(&source, &waiting, sessions::now_ms()) {
-            tracing::warn!(database, %error, "a waiting settings document was not sent; it still waits");
+        let sent = {
+            let _one = lock(&self.publishing);
+            send_waiting(&source, &waiting, sessions::now_ms())
+        };
+        match sent {
+            Ok(()) => self.publish(),
+            Err(error) => {
+                tracing::warn!(database, %error, "a waiting settings document was not sent; it still waits");
+            }
         }
     }
 

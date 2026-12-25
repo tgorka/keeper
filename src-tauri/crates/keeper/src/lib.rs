@@ -126,6 +126,7 @@ mod recording_audio;
 // The `keeper-recording://` asset scheme (Story 42.4). Desktop-only for the same
 // reason `note_protocol` is: it serves the recordings a desktop records into,
 // embedded in notes a desktop syncs.
+mod home_choose_ipc;
 mod promote_ipc;
 #[cfg(desktop)]
 mod recording_protocol;

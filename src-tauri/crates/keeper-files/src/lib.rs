@@ -450,6 +450,25 @@ impl Files {
         &self.cache
     }
 
+    /// Writes `bytes` into the domain's cache under their SHA-256 content id so
+    /// a [`Files::put_by`] call (including one queued while offline) has a
+    /// durable source file to upload and flush later.
+    pub fn stage_bytes(&self, bytes: &[u8]) -> Result<PathBuf, FilesError> {
+        use sha2::{Digest as _, Sha256};
+
+        let content_id = format!("sha256:{}", hex::encode(Sha256::digest(bytes)));
+        let path = self.cache.path(&content_id)?;
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.local.forget_brought(&content_id)?;
+        if let Some(kept) = self.cache.valid(&content_id, size)? {
+            return Ok(kept);
+        }
+        let staging = path.with_extension("staged");
+        std::fs::write(&staging, bytes).map_err(|error| FilesError::storage("stage", &error))?;
+        std::fs::rename(&staging, &path).map_err(|error| FilesError::storage("stage", &error))?;
+        Ok(path)
+    }
+
     /// The puts waiting for their commit, oldest first.
     pub fn pending(&self) -> Result<Vec<queue::Pending>, FilesError> {
         self.queue.load()
