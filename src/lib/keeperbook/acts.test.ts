@@ -1,0 +1,186 @@
+/** Doing a person's acts again on another text of the page (KB/AD-2, KB/AD-9, INV-1). */
+import { describe, expect, it } from "vitest";
+import { actBetween, type PageAct, replay, together } from "./acts";
+import { pageWords, parsePage } from "./format";
+import { createPageModel } from "./page-model";
+import { band, page, pid, stroke, strokeElement, words } from "./session/page-fixture";
+import type { PageElement, PageModel, PageOp } from "./types";
+
+const red = (text = "red", ...more: string[]) =>
+  page([band("b1", words("t", text), ...more), band("b2")]);
+const ids = (text: string) => [...parsePage(text).elements.keys()].sort();
+const said = (text: string) => pageWords(parsePage(text)).replace(/^Page\n?/, "");
+
+/** A model that writes down what is done to it. */
+function writing(text: string) {
+  const model = createPageModel(text);
+  const acts: PageAct[] = [];
+  const did = (what: (model: PageModel) => unknown) => {
+    const before = model.doc;
+    what(model);
+    acts.push(actBetween(before, model.doc, null));
+  };
+  return { model, acts, did, act: (op: PageOp) => did((one) => one.apply(op)) };
+}
+const type = (html: string): PageOp => ({ kind: "text", id: pid("t"), html });
+const add = (name: string, at = "b1"): PageOp => ({
+  kind: "add",
+  elements: [strokeElement(name, at)],
+});
+
+describe("acts done again", () => {
+  it("on the text they were done on give that text, each once however often", () => {
+    const mine = writing(red());
+    mine.act(add("s1"));
+    mine.act(type("red ink"));
+    mine.act({ kind: "room", before: pid("b2"), count: 2 });
+    mine.act({ kind: "meta", meta: { title: "Tuesday", template: "grid" } });
+    const once = replay(red(), mine.acts);
+    expect(parsePage(once)).toEqual(parsePage(mine.model.text));
+    expect(replay(once, mine.acts)).toBe(once);
+    expect(replay(mine.model.text, mine.acts)).toBe(mine.model.text);
+  });
+
+  it("on a text that has some of them do the rest, and type no word twice (finding 13)", () => {
+    const mine = writing(red());
+    mine.act(type("red ink"));
+    mine.act(type("red ink pen"));
+    expect(said(replay(red("red ink"), mine.acts))).toBe("red ink pen");
+    expect(said(replay(red("red ink", stroke("peer")), mine.acts))).toBe("red ink pen");
+    expect(said(replay(red("red ink, says Ada"), mine.acts))).toContain(" pen");
+    expect(said(replay(red("red ink, says Ada"), mine.acts))).toContain(", says Ada");
+    expect(said(replay(red("dark red"), mine.acts))).toBe("dark red ink pen");
+  });
+
+  it("take an undone stroke away again from a text that has it (finding 13)", () => {
+    const mine = writing(red());
+    mine.act(add("s1"));
+    mine.did((model) => model.undo());
+    expect(ids(replay(red("red", stroke("s1"), stroke("peer")), mine.acts))).toEqual(
+      [pid("peer"), pid("t")].sort(),
+    );
+    expect(replay(red(), mine.acts)).toBe(red());
+  });
+
+  it("remove only the revision the person saw", () => {
+    const mine = writing(red("red", stroke("s1")));
+    mine.act({ kind: "remove", ids: [pid("s1")] });
+    expect(ids(replay(red("red", stroke("s1")), mine.acts))).toEqual([pid("t")]);
+    expect(ids(replay(red("red", stroke("s1", 2)), mine.acts))).toContain(pid("s1"));
+    const moved = createPageModel(red("red", stroke("s1")));
+    moved.apply({ kind: "replace", elements: [strokeElement("s1", "b2")] });
+    expect(ids(replay(moved.text, mine.acts))).toContain(pid("s1"));
+  });
+
+  it("change what I changed and leave what somebody else did to the same element", () => {
+    const mine = writing(red("red", stroke("s1")));
+    const now = mine.model.doc.elements.get(pid("s1")) as PageElement;
+    mine.act({ kind: "replace", elements: [{ ...now, ink: "red" } as PageElement] });
+    const theirs = createPageModel(red("red", stroke("s1")));
+    theirs.apply({ kind: "replace", elements: [strokeElement("s1", "b2")] });
+    const both = parsePage(replay(theirs.text, mine.acts)).elements.get(pid("s1"));
+    expect(both).toMatchObject({ ink: "red", band: pid("b2") });
+    // Removed by them, changed by me: a change beats a removal.
+    expect(ids(replay(red(), mine.acts))).toContain(pid("s1"));
+  });
+
+  it("put an element whose row is gone where that row was", () => {
+    const mine = writing(page([band("b1"), band("b2"), band("b3")]));
+    mine.act(add("s1", "b2"));
+    const text = replay(page([band("b1"), band("b3")]), mine.acts, {
+      rows: mine.model.doc.bands.map(({ id }) => id),
+    });
+    expect(parsePage(text).elements.get(pid("s1"))?.band).toBe(pid("b3"));
+  });
+
+  it("know an element by the reader, not by whatever else is called an id (finding 14)", () => {
+    const noted = (text: string) => text.replace(/<svg id=/g, '<svg data-id="same" id=');
+    const mine = writing(noted(red()));
+    mine.act(add("left"));
+    const theirs = noted(red("red", stroke("right")));
+    expect(ids(replay(theirs, mine.acts))).toEqual([pid("left"), pid("right"), pid("t")].sort());
+  });
+
+  it("leave a box that stands on two lines as it is when they do not touch it (finding 15)", () => {
+    const twice = (...more: string[]) =>
+      page([band("b1", words("t", "alpha"), words("t", "beta"), ...more), band("b2")]);
+    const mine = writing(twice());
+    mine.act(add("left"));
+    const both = replay(twice(stroke("right")), mine.acts);
+    expect(said(both)).toBe(said(twice()));
+    expect(ids(both)).toEqual([pid("left"), pid("right"), pid("t")].sort());
+  });
+
+  it("change no letter they do not have to, with CRLF, a BOM and unread lines", () => {
+    const odd = (text: string) => `\uFEFF${text.replace("</main>", "<<torn\n</main>")}`;
+    const mine = writing(odd(red()));
+    mine.act(add("left"));
+    const text = replay(odd(red("red", stroke("right"))), mine.acts);
+    expect(text).toContain("<<torn");
+    expect(text.startsWith("\uFEFF")).toBe(true);
+    const crlf = red("red", stroke("right")).replace(/\n/g, "\r\n");
+    expect(ids(replay(crlf, mine.acts))).toContain(pid("left"));
+  });
+
+  it("hold for random acts of two people, whatever part arrived already", () => {
+    let seed = 20261225;
+    const random = (below: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % below;
+    };
+    for (let round = 0; round < 250; round += 1) {
+      const start = red("red", stroke("s0"));
+      const [mine, theirs] = [writing(start), writing(start)];
+      const added: string[] = [];
+      for (const [who, name] of [
+        [mine, "m"],
+        [theirs, "h"],
+      ] as const) {
+        for (let at = 0; at < 1 + random(5); at += 1) {
+          const box = who.model.doc.elements.get(pid("t"));
+          const now = box?.type === "text" ? box.html : "";
+          const what = random(4);
+          if (what === 0) who.act(type(`${now} ${name}${at}`));
+          else if (what === 1) who.act({ kind: "room", before: pid("b2"), count: 1 });
+          else {
+            const id = `${name}${at}`;
+            added.push(pid(id));
+            who.act(add(id, random(2) === 0 ? "b1" : "b2"));
+          }
+        }
+      }
+      const upTo = random(mine.acts.length + 1);
+      const arrived = replay(theirs.model.text, mine.acts.slice(0, upTo));
+      const all = replay(arrived, mine.acts);
+      expect(ids(all), `round ${round}`).toEqual([...added, pid("s0"), pid("t")].sort());
+      expect(replay(all, mine.acts), `round ${round}`).toBe(all);
+      for (const { model } of [mine, theirs]) {
+        for (const word of said(model.text).split(" ")) {
+          expect(said(all).split(word), `round ${round}: ${word}`).toHaveLength(2);
+        }
+      }
+    }
+  });
+});
+
+describe("two texts nobody can order", () => {
+  it("keep what only one of them has, words too (findings 11, 12)", () => {
+    const file = red("red peer", stroke("outside"));
+    const live = red("red", stroke("early"));
+    const all = together(file, live);
+    expect(ids(all)).toEqual([pid("early"), pid("outside"), pid("t")].sort());
+    expect(said(all)).toBe("red peer");
+    expect(together(all, live)).toBe(all);
+    expect(together(live, live)).toBe(live);
+  });
+
+  it("take the higher revision of an element and rows the other lacks", () => {
+    const one = page([band("b1", stroke("s1")), band("b2")]);
+    const redder = stroke("s1", 3).replace("blue", "red");
+    const other = page([band("b1", redder), band("new", stroke("in")), band("b2")]);
+    const doc = parsePage(together(one, other));
+    expect(doc.elements.get(pid("s1"))).toMatchObject({ ink: "red" });
+    expect(doc.bands.map(({ id }) => id)).toEqual(["b1", "new", "b2"].map(pid));
+    expect(doc.elements.get(pid("in"))?.band).toBe(pid("new"));
+  });
+});
