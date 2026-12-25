@@ -11,6 +11,7 @@
 //! payloads.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_files_api::live_file::{
@@ -27,13 +28,15 @@ use keeper_ports::{ErrorClass, LinkState, Replica, ReplicaError, RowOp, Source, 
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
+use yrs::types::Delta;
 use yrs::updates::decoder::Decode;
 use yrs::{
-    Doc, GetString, OffsetKind, Options, Origin, ReadTxn, StateVector, Text, Transact, UndoManager,
-    Update,
+    Doc, GetString, Observable as _, OffsetKind, Options, Origin, ReadTxn, StateVector, Text,
+    Transact, UndoManager, Update,
 };
 
 use crate::live_draft::{LiveDraft, LiveDrafts};
+use crate::page_lines::{page_ops, with_arrived, without_removed, PAGE_SUFFIX};
 
 /// Default coalescing interval for rapid local edits before pushing a Yjs delta to Syncular.
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(250);
@@ -106,40 +109,39 @@ pub fn apply_splices_to_str(base: &str, splices: &[LiveTextSplice]) -> Result<St
     String::from_utf16(&u16_buf).map_err(|_| "live edit produced invalid UTF-16".to_owned())
 }
 
+/// How one version of the page became the next.
 #[derive(Debug, Clone)]
-enum VersionStep {
-    Splices {
-        version: u64,
-        splices: Vec<LiveTextSplice>,
-    },
-    Snapshot {
-        version: u64,
-        text: String,
-    },
+enum Change {
+    /// The scripts that made it, one after the other: exactly what was edited.
+    Exact(Vec<Vec<TextOp>>),
+    /// Another document took its place: two texts are all there is.
+    Replaced(String),
 }
 
-impl VersionStep {
-    fn version(&self) -> u64 {
-        match self {
-            Self::Splices { version, .. } | Self::Snapshot { version, .. } => *version,
-        }
-    }
+#[derive(Debug, Clone)]
+struct VersionStep {
+    version: u64,
+    change: Change,
 }
 
-/// Bounded per-session version history retaining compact splice deltas on the fast typing path
-/// (O(1) per keystroke on 400 KiB files) and full snapshots on remote/undo/checkpoint merges.
+/// Bounded per-session version history: the exact change that made each version, in the units of
+/// the version before it. A version that typing made costs what was typed (O(1) per keystroke on
+/// 400 KiB files), one that arrived as a Yjs update what the update changed.
 #[derive(Debug, Clone)]
 struct VersionHistory {
     cap: usize,
+    /// Whether the texts are a page's ([`page_ops`]).
+    page: bool,
     anchor_version: u64,
     anchor_text: String,
     steps: VecDeque<VersionStep>,
 }
 
 impl VersionHistory {
-    fn new(initial_version: u64, initial_text: String, cap: usize) -> Self {
+    fn new(initial_version: u64, initial_text: String, cap: usize, page: bool) -> Self {
         Self {
             cap: cap.max(1),
+            page,
             anchor_version: initial_version,
             anchor_text: initial_text,
             steps: VecDeque::new(),
@@ -154,88 +156,155 @@ impl VersionHistory {
     fn latest_version(&self) -> u64 {
         self.steps
             .back()
-            .map(VersionStep::version)
-            .unwrap_or(self.anchor_version)
+            .map_or(self.anchor_version, |step| step.version)
     }
 
-    fn push_splices(&mut self, version: u64, splices: Vec<LiveTextSplice>) {
+    fn push(&mut self, version: u64, change: Change) {
         if version <= self.latest_version() {
             return;
         }
-        self.steps
-            .push_back(VersionStep::Splices { version, splices });
-        self.trim();
-    }
-
-    fn push_snapshot(&mut self, version: u64, text: String) {
-        if version <= self.latest_version() {
-            if version == self.anchor_version && self.steps.is_empty() {
-                self.anchor_text = text;
-            }
-            return;
-        }
-        self.steps
-            .push_back(VersionStep::Snapshot { version, text });
+        self.steps.push_back(VersionStep { version, change });
         self.trim();
     }
 
     fn trim(&mut self) {
         while self.steps.len() > self.cap {
             if let Some(oldest) = self.steps.pop_front() {
-                match oldest {
-                    VersionStep::Snapshot { version, text } => {
-                        self.anchor_version = version;
-                        self.anchor_text = text;
-                    }
-                    VersionStep::Splices { version, splices } => {
-                        if let Ok(next) = apply_splices_to_str(&self.anchor_text, &splices) {
-                            self.anchor_text = next;
-                        }
-                        self.anchor_version = version;
-                    }
-                }
+                self.anchor_text = after(std::mem::take(&mut self.anchor_text), &oldest.change);
+                self.anchor_version = oldest.version;
             }
         }
     }
 
     fn contains(&self, version: u64) -> bool {
-        if version == self.anchor_version {
-            return true;
-        }
-        self.steps.iter().any(|s| s.version() == version)
+        version == self.anchor_version || self.steps.iter().any(|step| step.version == version)
     }
 
-    fn text_at(&self, target_version: u64) -> Option<String> {
-        if !self.contains(target_version) {
-            return None;
-        }
-        if target_version == self.anchor_version {
-            return Some(self.anchor_text.clone());
-        }
-        // Start from the nearest snapshot at or before `target_version`.
-        let mut start_idx = 0usize;
-        let mut base = self.anchor_text.clone();
-        for (idx, step) in self.steps.iter().enumerate() {
-            let v = step.version();
-            if v > target_version {
-                break;
-            }
-            if let VersionStep::Snapshot { text, .. } = step {
-                base = text.clone();
-                start_idx = idx + 1;
-            }
-        }
-        for step in self.steps.iter().skip(start_idx) {
-            let v = step.version();
-            if v > target_version {
-                break;
-            }
-            if let VersionStep::Splices { splices, .. } = step {
-                base = apply_splices_to_str(&base, splices).ok()?;
-            }
-        }
-        Some(base)
+    fn text_at(&self, version: u64) -> Option<String> {
+        self.contains(version).then(|| {
+            self.steps
+                .iter()
+                .take_while(|step| step.version <= version)
+                .fold(self.anchor_text.clone(), |text, step| {
+                    after(text, &step.change)
+                })
+        })
     }
+
+    /// `splices`, written on `version`, as the same edit of the latest version: carried over
+    /// every change made since, never found again by comparing texts. What two people wrote at
+    /// one place stands side by side, and what one removed takes nothing from what the other
+    /// wrote. `None`: that version is no longer kept.
+    fn carry(&self, version: u64, splices: &[LiveTextSplice]) -> Option<Vec<LiveTextSplice>> {
+        let mut text = self.text_at(version)?;
+        let mut ops = ops_of_splices(text.encode_utf16().count(), splices);
+        for step in self.steps.iter().filter(|step| step.version > version) {
+            match &step.change {
+                Change::Exact(scripts) => {
+                    for script in scripts {
+                        ops = transform(&ops, script, Same::Both);
+                    }
+                }
+                Change::Replaced(next) if self.page => {
+                    let mine = apply_splices_to_str(&text, &splices_of_ops(&ops)).ok()?;
+                    let merged = merge_texts(true, &text, &mine, next);
+                    ops = ops_of_splices(next.encode_utf16().count(), &merged);
+                }
+                Change::Replaced(next) => {
+                    ops = transform(&ops, &diff_texts(false, &text, next), Same::Once);
+                }
+            }
+            text = after(text, &step.change);
+        }
+        Some(splices_of_ops(&ops))
+    }
+}
+
+/// `text` after `change`.
+fn after(text: String, change: &Change) -> String {
+    match change {
+        Change::Replaced(next) => next.clone(),
+        Change::Exact(scripts) => scripts.iter().fold(text, |text, script| {
+            apply_splices_to_str(&text, &splices_of_ops(script)).unwrap_or(text)
+        }),
+    }
+}
+
+/// One splice as a script that says nothing of what follows it.
+fn script_of_splice(splice: &LiveTextSplice) -> Vec<TextOp> {
+    let mut ops = Vec::new();
+    push_op(&mut ops, TextOp::Equal(splice.from as usize));
+    push_op(&mut ops, TextOp::Delete((splice.to - splice.from) as usize));
+    push_op(
+        &mut ops,
+        TextOp::Insert(splice.insert.encode_utf16().collect()),
+    );
+    ops
+}
+
+/// Sequential `splices` of a text of `len` units as one script over it.
+fn ops_of_splices(len: usize, splices: &[LiveTextSplice]) -> Vec<TextOp> {
+    /// A run of the old text (from, length), or new text.
+    enum Piece {
+        Kept(usize, usize),
+        New(Vec<u16>),
+    }
+    let mut pieces = vec![Piece::Kept(0, len)];
+    for splice in splices {
+        let (from, to) = (splice.from as usize, splice.to as usize);
+        let mut next = Vec::with_capacity(pieces.len() + 2);
+        let mut written = false;
+        let mut at = 0;
+        for piece in pieces {
+            let size = match &piece {
+                Piece::Kept(_, size) => *size,
+                Piece::New(units) => units.len(),
+            };
+            let (start, end) = (at, at + size);
+            at = end;
+            // Of this piece, what lies before the replaced range and what lies behind it.
+            let head = from.clamp(start, end) - start;
+            let tail = to.clamp(start, end).max(start + head) - start;
+            let (before, behind) = match piece {
+                Piece::Kept(old, size) => {
+                    (Piece::Kept(old, head), Piece::Kept(old + tail, size - tail))
+                }
+                Piece::New(mut units) => {
+                    let behind = units.split_off(tail);
+                    units.truncate(head);
+                    (Piece::New(units), Piece::New(behind))
+                }
+            };
+            next.push(before);
+            if !written && from <= end {
+                written = true;
+                next.push(Piece::New(splice.insert.encode_utf16().collect()));
+            }
+            next.push(behind);
+        }
+        if !written {
+            next.push(Piece::New(splice.insert.encode_utf16().collect()));
+        }
+        next.retain(|piece| match piece {
+            Piece::Kept(_, size) => *size > 0,
+            Piece::New(units) => !units.is_empty(),
+        });
+        pieces = next;
+    }
+    let mut ops = Vec::new();
+    let mut at = 0;
+    for piece in pieces {
+        match piece {
+            Piece::New(units) => push_op(&mut ops, TextOp::Insert(units)),
+            Piece::Kept(from, size) => {
+                push_op(&mut ops, TextOp::Delete(from - at));
+                push_op(&mut ops, TextOp::Equal(size));
+                at = from + size;
+            }
+        }
+    }
+    push_op(&mut ops, TextOp::Delete(len - at));
+    ops
 }
 
 /// UTF-8 SHA-256 content id (`sha256:<64 hex>`), matching `files_entries.content_id`.
@@ -272,7 +341,7 @@ pub fn link_state_word(state: LinkState) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TextOp {
+pub(crate) enum TextOp {
     Equal(usize),
     Delete(usize),
     Insert(Vec<u16>),
@@ -317,7 +386,7 @@ fn common_suffix_u16(a: &[u16], b: &[u16], prefix: usize) -> usize {
     i
 }
 
-fn push_op(ops: &mut Vec<TextOp>, op: TextOp) {
+pub(crate) fn push_op(ops: &mut Vec<TextOp>, op: TextOp) {
     match op {
         TextOp::Insert(mut units) => {
             if units.is_empty() {
@@ -483,13 +552,13 @@ fn push_token_u16(buf: &mut Vec<u16>, tok: u32) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenEdit {
+pub(crate) enum TokenEdit {
     Equal(u32),
     Delete(u32),
     Insert(u32),
 }
 
-fn myers_diff_u32(a: &[u32], b: &[u32]) -> Option<Vec<TokenEdit>> {
+pub(crate) fn myers_diff_u32(a: &[u32], b: &[u32]) -> Option<Vec<TokenEdit>> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let max = (n + m).min(MAX_CHAR_MYERS_D as isize);
@@ -606,6 +675,27 @@ fn refine_hunk_u16(ops: &mut Vec<TextOp>, del_buf: &[u16], ins_buf: &[u16]) {
     push_op(ops, TextOp::Equal(s));
 }
 
+/// How much two lists have in common at their beginning and, behind that, at their end.
+pub(crate) fn common_affix<T: PartialEq>(a: &[T], b: &[T]) -> (usize, usize) {
+    let head = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (head, tail)
+}
+
+/// The script from `a` to `b` where two texts are all there is.
+fn diff_texts(page: bool, a: &str, b: &str) -> Vec<TextOp> {
+    if page {
+        return page_ops(a, b);
+    }
+    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+    diff_u16(&a, &b)
+}
+
 fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
     if a == b {
         return if a.is_empty() {
@@ -672,13 +762,19 @@ fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
     ops
 }
 
-/// Transforms `local_ops` (`ancestor -> local`) against `other_ops` (`ancestor -> other`) into an
-/// edit script over `other`, preserving both sides' non-overlapping edits and keeping both
-/// insertions at overlapping offsets.
-fn transform_against(local_ops: &[TextOp], other_ops: &[TextOp]) -> Vec<TextOp> {
-    let mut result = Vec::new();
-    let mut li = 0usize;
-    let mut oi = 0usize;
+/// What two equal insertions at one place are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Same {
+    /// One change that came by two ways: all that two texts can say.
+    Once,
+    /// Two people's, each of them exactly known.
+    Both,
+}
+
+/// Transforms `local_ops` against `other_ops`, both scripts over one text, into the same change of
+/// the text `other_ops` makes: both sides' edits stand, and where both insert, both insertions. A
+/// script that ends early leaves the rest as it is.
+fn transform(local_ops: &[TextOp], other_ops: &[TextOp], same: Same) -> Vec<TextOp> {
     let op_len = |op: Option<&TextOp>| -> usize {
         match op {
             None => 0,
@@ -686,81 +782,102 @@ fn transform_against(local_ops: &[TextOp], other_ops: &[TextOp]) -> Vec<TextOp> 
             Some(TextOp::Insert(u)) => u.len(),
         }
     };
+    let mut result = Vec::new();
+    let (mut li, mut oi) = (0usize, 0usize);
     let mut lrem = op_len(local_ops.first());
     let mut orem = op_len(other_ops.first());
-
-    while li < local_ops.len() || oi < other_ops.len() {
-        let l = local_ops.get(li);
-        let o = other_ops.get(oi);
-        if let Some(TextOp::Insert(other_ins)) = o {
-            if let Some(TextOp::Insert(local_ins)) = l {
-                push_op(&mut result, TextOp::Equal(other_ins.len()));
-                if local_ins != other_ins {
-                    push_op(&mut result, TextOp::Insert(local_ins.clone()));
+    loop {
+        match (local_ops.get(li), other_ops.get(oi)) {
+            (Some(TextOp::Insert(mine)), Some(TextOp::Insert(theirs))) => {
+                push_op(&mut result, TextOp::Equal(theirs.len()));
+                if same == Same::Both || mine != theirs {
+                    push_op(&mut result, TextOp::Insert(mine.clone()));
                 }
-                li += 1;
-                oi += 1;
+                (li, oi) = (li + 1, oi + 1);
                 lrem = op_len(local_ops.get(li));
                 orem = op_len(other_ops.get(oi));
-            } else {
-                push_op(&mut result, TextOp::Equal(other_ins.len()));
+            }
+            (_, Some(TextOp::Insert(theirs))) => {
+                push_op(&mut result, TextOp::Equal(theirs.len()));
                 oi += 1;
                 orem = op_len(other_ops.get(oi));
             }
-            continue;
-        }
-        if let Some(TextOp::Insert(local_ins)) = l {
-            push_op(&mut result, TextOp::Insert(local_ins.clone()));
-            li += 1;
-            lrem = op_len(local_ops.get(li));
-            continue;
-        }
-        let (Some(l), Some(o)) = (l, o) else {
-            break;
-        };
-        let step = lrem.min(orem);
-        match (l, o) {
-            (TextOp::Equal(_), TextOp::Equal(_)) => push_op(&mut result, TextOp::Equal(step)),
-            (TextOp::Delete(_), TextOp::Equal(_)) => push_op(&mut result, TextOp::Delete(step)),
-            // If `o` deleted these ancestor code units already, omit from `other` ops.
-            _ => {}
-        }
-        lrem -= step;
-        orem -= step;
-        if lrem == 0 {
-            li += 1;
-            lrem = op_len(local_ops.get(li));
-        }
-        if orem == 0 {
-            oi += 1;
-            orem = op_len(other_ops.get(oi));
+            (Some(TextOp::Insert(mine)), _) => {
+                push_op(&mut result, TextOp::Insert(mine.clone()));
+                li += 1;
+                lrem = op_len(local_ops.get(li));
+            }
+            // Nothing more of mine: the rest is theirs as it is.
+            (None, _) => break,
+            (Some(mine), theirs) => {
+                let step = match theirs {
+                    Some(_) => lrem.min(orem),
+                    None => lrem,
+                };
+                match (mine, theirs) {
+                    // They took these units out already.
+                    (_, Some(TextOp::Delete(_))) => {}
+                    (TextOp::Delete(_), _) => push_op(&mut result, TextOp::Delete(step)),
+                    _ => push_op(&mut result, TextOp::Equal(step)),
+                }
+                lrem -= step;
+                if lrem == 0 {
+                    li += 1;
+                    lrem = op_len(local_ops.get(li));
+                }
+                if theirs.is_some() {
+                    orem -= step;
+                    if orem == 0 {
+                        oi += 1;
+                        orem = op_len(other_ops.get(oi));
+                    }
+                }
+            }
         }
     }
     result
 }
 
-/// Computes UTF-16 splices that merge `(ancestor -> local)` onto `current`.
+/// Computes UTF-16 splices that merge `(ancestor -> local)` onto `current`, where the three texts
+/// are all there is.
 #[must_use]
 pub fn compute_three_way_splices(
     ancestor: &str,
     local: &str,
     current: &str,
 ) -> Vec<LiveTextSplice> {
+    merge_texts(false, ancestor, local, current)
+}
+
+/// [`compute_three_way_splices`]; a `page`'s texts are compared line by line ([`page_ops`]).
+fn merge_texts(page: bool, ancestor: &str, local: &str, current: &str) -> Vec<LiveTextSplice> {
     if ancestor == local || local == current {
         return Vec::new();
     }
-    let anc_u16: Vec<u16> = ancestor.encode_utf16().collect();
-    let loc_u16: Vec<u16> = local.encode_utf16().collect();
-    let cur_u16: Vec<u16> = current.encode_utf16().collect();
-
-    let local_ops = diff_u16(&anc_u16, &loc_u16);
-    let ops = if current == ancestor {
-        local_ops
+    let common;
+    let ancestor = if page {
+        common = with_arrived(ancestor, local, current);
+        &common
     } else {
-        let current_ops = diff_u16(&anc_u16, &cur_u16);
-        transform_against(&local_ops, &current_ops)
+        ancestor
     };
+    let local_ops = diff_texts(page, ancestor, local);
+    if current == ancestor {
+        return splices_of_ops(&local_ops);
+    }
+    let current_ops = diff_texts(page, ancestor, current);
+    let splices = splices_of_ops(&transform(&local_ops, &current_ops, Same::Once));
+    if page {
+        let merged = apply_splices_to_str(current, &splices).unwrap_or_default();
+        if let Some(merged) = without_removed(ancestor, local, current, &merged) {
+            return splices_of_ops(&page_ops(current, &merged));
+        }
+    }
+    splices
+}
 
+/// A script as sequential splices.
+fn splices_of_ops(ops: &[TextOp]) -> Vec<LiveTextSplice> {
     let mut splices = Vec::new();
     let mut pos = 0u32;
     let mut i = 0usize;
@@ -811,6 +928,9 @@ pub fn compute_three_way_splices(
 pub struct LiveCrdtDoc {
     doc: Doc,
     undo: UndoManager,
+    /// What was changed by anything but a local edit since it was last asked: one script a
+    /// transaction, as Yjs itself tells it.
+    changes: Arc<Mutex<Vec<Vec<TextOp>>>>,
 }
 
 impl LiveCrdtDoc {
@@ -826,7 +946,40 @@ impl LiveCrdtDoc {
         undo_opts.tracked_origins.insert(Origin::from(LOCAL_ORIGIN));
         let mut undo = UndoManager::with_options(undo_opts);
         undo.expand_scope(&doc, &ytext);
-        Self { doc, undo }
+        let changes: Arc<Mutex<Vec<Vec<TextOp>>>> = Arc::default();
+        ytext.observe("keeper:live:changes", {
+            let changes = Arc::clone(&changes);
+            move |txn, event| {
+                // Whoever makes a local edit has its splices; its script is not looked up in
+                // the whole document at every keystroke.
+                if txn.origin() == Some(&Origin::from(LOCAL_ORIGIN)) {
+                    return;
+                }
+                let mut script = Vec::new();
+                for delta in event.delta(txn) {
+                    push_op(
+                        &mut script,
+                        match delta {
+                            Delta::Retain(len, _) => TextOp::Equal(*len as usize),
+                            Delta::Deleted(len) => TextOp::Delete(*len as usize),
+                            Delta::Inserted(text, _) => {
+                                TextOp::Insert(text.clone().to_string(txn).encode_utf16().collect())
+                            }
+                        },
+                    );
+                }
+                changes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(script);
+            }
+        });
+        Self { doc, undo, changes }
+    }
+
+    /// The scripts of what changed since this was last asked, but for local edits.
+    fn take_changes(&mut self) -> Vec<Vec<TextOp>> {
+        std::mem::take(&mut *self.changes.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Loads a [`LiveCrdtDoc`] from stored server Yjs-v1 bytes.
@@ -836,6 +989,7 @@ impl LiveCrdtDoc {
             live.apply_remote_update(bytes)?;
         }
         live.undo.clear_all();
+        live.take_changes();
         Ok(live)
     }
 
@@ -849,6 +1003,7 @@ impl LiveCrdtDoc {
             ytext.insert(&mut txn, 0, text);
         }
         live.undo.clear_all();
+        live.take_changes();
         live
     }
 
@@ -1075,6 +1230,24 @@ fn set_live_window(replica: &dyn Replica, live_key: &str, units: &[String]) {
     }
 }
 
+/// Whether the file is a Keeperbook page: by its name, or by what it says of itself where the
+/// name is not here.
+fn is_page(replica: &dyn Replica, entry_id: &str, text: &str) -> bool {
+    let rows = replica
+        .query(
+            "SELECT name FROM files_entries WHERE id = ?1",
+            &[Value::from(entry_id)],
+        )
+        .unwrap_or_default();
+    match rows.first().and_then(|row| row.get("name")?.as_str()) {
+        Some(name) => name.ends_with(PAGE_SUFFIX),
+        None => text
+            .lines()
+            .take(3)
+            .any(|line| line.starts_with("<html") && line.contains(" data-keeper-page=\"")),
+    }
+}
+
 fn directory_names(replica: &dyn Replica) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Ok(rows) = replica.query("SELECT id, display_name FROM actors", &[]) else {
@@ -1191,6 +1364,8 @@ pub struct LiveSession {
     doc_version: u64,
     last_applied_edit_id: u64,
     version_history: VersionHistory,
+    /// Whether the file is a Keeperbook page.
+    page: bool,
     pending_local_edits: bool,
     last_edit_at: Option<Instant>,
     coalesce_window: Duration,
@@ -1678,6 +1853,7 @@ impl LiveSession {
         };
         let pushed_sv = doc.state_vector();
         let server_text = doc.text();
+        let page = is_page(source.replica.as_ref(), entry_id, &server_text);
         let dirty_vs_drive = sha256_content_id(&server_text) != row.base_content_id;
         let now = now_ms();
         let last_ckpt = row.checkpoint_at_ms.unwrap_or(row.opened_at_ms);
@@ -1715,7 +1891,9 @@ impl LiveSession {
                 1,
                 server_text.clone(),
                 DEFAULT_VERSION_HISTORY_CAP,
+                page,
             ),
+            page,
             pending_local_edits: false,
             last_edit_at: None,
             coalesce_window,
@@ -1749,11 +1927,8 @@ impl LiveSession {
         if role == LiveRole::Editor {
             if let Some(draft) = unsaved {
                 if draft.draft_text != draft.base_text {
-                    let splices = compute_three_way_splices(
-                        &draft.base_text,
-                        &draft.draft_text,
-                        &server_text,
-                    );
+                    let splices =
+                        merge_texts(page, &draft.base_text, &draft.draft_text, &server_text);
                     if !splices.is_empty() {
                         let _ = session.edit(&splices, true);
                         session.doc.stop_undo_capture();
@@ -1879,7 +2054,7 @@ impl LiveSession {
 
     fn merge_text(&mut self, base: &str, mine: &str) -> Result<(), String> {
         let current = self.doc.text();
-        let splices = compute_three_way_splices(base, mine, &current);
+        let splices = merge_texts(self.page, base, mine, &current);
         if splices.is_empty() {
             return Ok(());
         }
@@ -1896,11 +2071,21 @@ impl LiveSession {
 
     /// The text changed by something other than the page's own edit.
     fn text_moved(&mut self) {
-        let text = self.doc.text();
-        self.approx_utf8_len = text.len();
-        self.doc_version = self.doc_version.saturating_add(1);
+        self.approx_utf8_len = self.doc.text().len();
         self.text_seq = self.text_seq.saturating_add(1);
-        self.version_history.push_snapshot(self.doc_version, text);
+        self.new_version(Vec::new());
+    }
+
+    /// The text is another version now: `made` by a local edit, or by what the document itself
+    /// tells of.
+    fn new_version(&mut self, made: Vec<TextOp>) {
+        let mut scripts = self.doc.take_changes();
+        if !made.is_empty() {
+            scripts.push(made);
+        }
+        self.doc_version = self.doc_version.saturating_add(1);
+        self.version_history
+            .push(self.doc_version, Change::Exact(scripts));
     }
 
     /// The app is being left and may be killed: everything typed goes into the outbox, and what
@@ -2194,8 +2379,8 @@ impl LiveSession {
                     };
                 };
                 // Validate ALL splices against `base_text` atomically before any mutation.
-                let intended = match apply_splices_to_str(&base_text, splices) {
-                    Ok(t) => t,
+                match apply_splices_to_str(&base_text, splices) {
+                    Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(
                             domain = %self.source.database,
@@ -2220,7 +2405,8 @@ impl LiveSession {
                     }
                 };
                 let current_text = self.doc.text();
-                let rebased = compute_three_way_splices(&base_text, &intended, &current_text);
+                // Carried over what was changed since, not found again in the texts.
+                let rebased = self.version_history.carry(bv, splices).unwrap_or_default();
                 let post_text = match apply_splices_to_str(&current_text, &rebased) {
                     Ok(t) => t,
                     Err(_) => {
@@ -2281,12 +2467,13 @@ impl LiveSession {
                     }
                 }
                 self.approx_utf8_len = post_text.len();
-                self.doc_version = self.doc_version.saturating_add(1);
+                self.new_version(ops_of_splices(
+                    current_text.encode_utf16().count(),
+                    &rebased,
+                ));
                 if client_edit_id > self.last_applied_edit_id {
                     self.last_applied_edit_id = client_edit_id;
                 }
-                self.version_history
-                    .push_snapshot(self.doc_version, post_text.clone());
                 rebased_reply_text = Some(post_text);
                 self.pending_local_edits = true;
                 if self.last_edit_at.is_none() {
@@ -2400,12 +2587,13 @@ impl LiveSession {
                         .saturating_sub(removed_u16);
                 }
 
+                let scripts = splices.iter().map(script_of_splice).collect();
                 self.doc_version = self.doc_version.saturating_add(1);
                 if client_edit_id > self.last_applied_edit_id {
                     self.last_applied_edit_id = client_edit_id;
                 }
                 self.version_history
-                    .push_splices(self.doc_version, splices.to_vec());
+                    .push(self.doc_version, Change::Exact(scripts));
                 self.pending_local_edits = true;
                 if self.last_edit_at.is_none() {
                     self.last_edit_at = Some(Instant::now());
@@ -2537,9 +2725,7 @@ impl LiveSession {
         let changed = self.doc.undo();
         let text = self.doc.text();
         if changed {
-            self.doc_version = self.doc_version.saturating_add(1);
-            self.version_history
-                .push_snapshot(self.doc_version, text.clone());
+            self.new_version(Vec::new());
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
@@ -2555,9 +2741,7 @@ impl LiveSession {
         let changed = self.doc.redo();
         let text = self.doc.text();
         if changed {
-            self.doc_version = self.doc_version.saturating_add(1);
-            self.version_history
-                .push_snapshot(self.doc_version, text.clone());
+            self.new_version(Vec::new());
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
@@ -3045,8 +3229,12 @@ impl LiveSession {
         let mut new_doc = LiveCrdtDoc::from_crdt_bytes(&reopened.crdt)?;
         let reopened_sv = new_doc.state_vector();
         let reopened_text = new_doc.text();
-        let splices =
-            compute_three_way_splices(&self.last_synced_text, &local_text, &reopened_text);
+        let splices = merge_texts(
+            self.page,
+            &self.last_synced_text,
+            &local_text,
+            &reopened_text,
+        );
         if !splices.is_empty() {
             new_doc.apply_local_splices(&splices)?;
         }
@@ -3097,7 +3285,13 @@ impl LiveSession {
         self.last_synced_text = reopened_text;
         self.approx_utf8_len = merged_text.len();
         if text_changed {
-            self.text_moved();
+            // The new document tells nothing of the old one.
+            self.doc.take_changes();
+            self.approx_utf8_len = merged_text.len();
+            self.doc_version = self.doc_version.saturating_add(1);
+            self.text_seq = self.text_seq.saturating_add(1);
+            self.version_history
+                .push(self.doc_version, Change::Replaced(merged_text));
         }
         Ok(text_changed)
     }
@@ -3306,3 +3500,7 @@ mod tests {
         assert_eq!(doc.text(), "hello 😀");
     }
 }
+
+#[cfg(test)]
+#[path = "live_editor_page_tests.rs"]
+mod page_tests;

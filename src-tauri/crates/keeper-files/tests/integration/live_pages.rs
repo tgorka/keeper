@@ -12,6 +12,7 @@ use keeper_files::live_join::SharedSession;
 use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::writeback::WriteBack;
 use keeper_files::{Files, Layout, PutOutcome, Target};
+use keeper_files_api::local::LocalRefusal;
 use keeper_files_api::roles::DeviceUse;
 use keeper_ports::{
     BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, ReplicaError, ReplicaState,
@@ -441,6 +442,20 @@ async fn an_open_page_outlives_a_binding() {
     .expect("closed");
     let second = tablet.source(&server);
     let local = bound(&second, &live, tablet.layout());
+    // The stand-in wakes nobody: this asks for the rounds a real server's wake brings.
+    let (done, rounds) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&second.replica),
+    );
+    let asking = std::thread::spawn({
+        let done = Arc::clone(&done);
+        move || {
+            while !done.load(Ordering::Relaxed) {
+                rounds.sync_now();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
     tokio::task::spawn_blocking({
         let live = Arc::clone(&live);
         move || live.hold(SERVER, &[second])
@@ -483,6 +498,8 @@ async fn an_open_page_outlives_a_binding() {
         1,
         "what others wrote reaches the page once, and its own edit not at all"
     );
+    done.store(true, Ordering::Relaxed);
+    asking.join().expect("asked");
 
     tokio::task::spawn_blocking({
         let live = Arc::clone(&live);
@@ -684,7 +701,8 @@ impl Drive {
     fn new() -> Self {
         let world = World::new();
         let live = LiveTestServer::start("alpha");
-        let page = world.file(&world.root, "day.page.html", TEXT.as_bytes());
+        let notes = world.server.mkdir("owner", &world.root, "notes");
+        let page = world.file(&notes, "day.page.html", TEXT.as_bytes());
         live.add_file(&page, TEXT);
         let token = live.add_actor("ana", "tab-1", "person", "owner", "Ana");
         let replica = FilesReplica::new(
@@ -723,9 +741,6 @@ impl Drive {
         files
             .start_default_pins(DRIVE, DeviceUse::default())
             .expect("pins");
-        files
-            .pin(&Target::Entry(page.clone()), &mut |_| {})
-            .expect("the page is kept here");
         let mut drive = Self {
             world,
             live,
@@ -743,7 +758,7 @@ impl Drive {
     }
 
     fn on_disk(&self) -> String {
-        std::fs::read_to_string(self.folder.path().join("day.page.html")).expect("the page")
+        std::fs::read_to_string(self.folder.path().join("notes/day.page.html")).expect("the page")
     }
 
     /// The phone's round, until nothing settles any more.
@@ -753,7 +768,15 @@ impl Drive {
             let round = self.files.on_round().expect("round");
             for pinned in &round.pins {
                 assert!(pinned.failed.is_empty(), "{:?}", pinned.failed);
-                assert!(pinned.refused.is_empty(), "{:?}", pinned.refused);
+                // A file changed here waits for its put, and is not written over.
+                assert!(
+                    pinned
+                        .refused
+                        .iter()
+                        .all(|why| matches!(why, LocalRefusal::Modified { .. })),
+                    "{:?}",
+                    pinned.refused
+                );
             }
             let report = self.files.write_back(&mut self.wb).expect("write-back");
             if report.drives.iter().all(|drive| drive.settling.is_empty()) {
@@ -814,7 +837,7 @@ fn a_folder_change_with_an_old_base_goes_into_the_open_page_once() {
             .live_text(&drive.page)
             .is_some_and(|live| live.contains("id=d"))
     });
-    let path = drive.folder.path().join("day.page.html");
+    let path = drive.folder.path().join("notes/day.page.html");
     std::fs::write(&path, TEXT.replace("one", "one, from the folder")).expect("write");
     let seq = page
         .lock()
@@ -866,7 +889,7 @@ fn a_stale_put_goes_into_a_page_only_others_have_open() {
             .live_text(&drive.page)
             .is_some_and(|live| live.contains("theirs"))
     });
-    let path = drive.folder.path().join("day.page.html");
+    let path = drive.folder.path().join("notes/day.page.html");
     std::fs::write(&path, TEXT.replace("three", "three, from the folder")).expect("write");
     drive.saved(&text(&theirs));
     drive.round();
@@ -885,7 +908,7 @@ fn a_stale_put_goes_into_a_page_only_others_have_open() {
 fn a_stale_put_of_a_page_nobody_has_open_keeps_its_conflict_copy() {
     let mut drive = Drive::new();
     let mine = TEXT.replace("one", "one, from the folder");
-    std::fs::write(drive.folder.path().join("day.page.html"), &mine).expect("write");
+    std::fs::write(drive.folder.path().join("notes/day.page.html"), &mine).expect("write");
     drive.saved(&TEXT.replace("two", "two, saved elsewhere"));
     drive.round();
     assert_eq!(drive.world.live_copies().len(), 1);
