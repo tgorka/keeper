@@ -54,6 +54,27 @@ function TranscriptViewerSlot(props: ViewerProps) {
   );
 }
 
+const LazyPageViewer = lazy(() => import("@/components/keeperbook/page-viewer"));
+
+/** A page of Keeperbook: its canvas and its session load with the first one opened. */
+function KeeperbookPageSlot(props: ViewerProps) {
+  return (
+    <Suspense
+      fallback={
+        <div
+          role="status"
+          aria-busy="true"
+          className="flex h-full min-h-24 items-center justify-center p-4 text-muted-foreground text-xs"
+        >
+          Opening the page…
+        </div>
+      }
+    >
+      <LazyPageViewer {...props} />
+    </Suspense>
+  );
+}
+
 /**
  * The bindings. **Add your viewer here and nowhere else.**
  *
@@ -80,6 +101,7 @@ export const VIEWER_COMPONENTS: Partial<Record<ViewerId, ViewerComponent>> = Obj
   // viewer — with the reason Rust worded — for anything it cannot read.
   document: DocumentViewer,
   transcript: TranscriptViewerSlot,
+  "keeperbook-page": KeeperbookPageSlot,
   unknown: UnknownViewer,
 });
 

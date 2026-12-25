@@ -1,11 +1,9 @@
 /** The shelf's data over the fake drive (KB/AD-13; K3-REQ-01, K3-REQ-02, OKR-2). */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Notebook, Shelf } from "../shelf";
-import type { StrokeElement } from "../types";
 import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
-import { fakeModel } from "./fake-model";
 import { LINGER_MS } from "./open-page";
-import { band, page, stroke } from "./page-fixture";
+import { band, page, pid, stroke, strokeElement } from "./page-fixture";
 import { createShelf } from "./shelf-data";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -28,7 +26,6 @@ const shelfOf = (over: Partial<Parameters<typeof createShelf>[1]> = {}): Shelf =
   return createShelf(withDomains, {
     drafts,
     reads: drive.reads,
-    createModel: fakeModel,
     newText: ({ title }) => {
       pagesMade += 1;
       return page([band(`n${pagesMade}`)], title);
@@ -123,7 +120,7 @@ describe("a new page", () => {
     const session = await shelf.open(made);
     session.model.apply({
       kind: "add",
-      elements: [{ id: "first", band: `n${pagesMade}` } as StrokeElement],
+      elements: [strokeElement("first", `n${pagesMade}`)],
     });
     await session.flush();
     expect(drive.files.size).toBe(0);
@@ -249,7 +246,7 @@ describe("the shelf's acts", () => {
     drive.file("a", `${BOOKS}/Work/One.page.html`, page([band("x", stroke("s1"))]));
     const [one] = await shelf.pages(PLACE, null);
     const session = await shelf.open(one);
-    const elements = [{ id: "mine", band: "x" } as StrokeElement];
+    const elements = [strokeElement("mine", "x")];
     session.model.apply({ kind: "add", elements });
     const copy = await shelf.saveCopy(session, PLACE, "One");
     expect(copy?.title).toBe("One 2");
@@ -259,7 +256,7 @@ describe("the shelf's acts", () => {
     )?.text;
     expect(text).toContain(stroke("mine"));
     expect(text).toContain("<title>One 2</title>");
-    expect(text).not.toContain('<section id="x">');
+    expect(text).not.toContain(`<section id="${pid("x")}">`);
     void session.close();
     await pass(1_000);
     const none = shelfOf({ roots: async () => [] });

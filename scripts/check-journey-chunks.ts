@@ -89,6 +89,11 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason: "a file opened from the map is shown by the viewer the Files view has",
   },
   {
+    name: "Keeperbook's page",
+    module: /\/src\/components\/keeperbook\/page-viewer\.tsx$/,
+    reason: "a `*.page.html` opened from the map is written on as in Keeperbook (K3-REQ-04)",
+  },
+  {
     name: "Tauri's window calls",
     module: /\/node_modules\/@tauri-apps\/api\/window\.js$/,
     reason: "a file's own window closes itself; the page of the web has none",

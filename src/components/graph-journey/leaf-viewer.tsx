@@ -263,6 +263,7 @@ export function leafViewerFile(
   name: string,
   kind: ViewerFile["kind"] = "file",
   sizeLabel: string | null = null,
+  server?: string,
 ): ViewerFile {
   return {
     name,
@@ -276,6 +277,7 @@ export function leafViewerFile(
     writeCaveatShort: null,
     writeRefusal: null,
     assetUrl: readOnlyFileUrl(domain, entryId),
+    drive: { server, domain, entryId },
   };
 }
 
@@ -405,7 +407,7 @@ async function read(
   const name = leafFileName(node.title, locatorFormat, meta);
   const kind = leafViewerKind(viewerName, locatorFormat, meta?.media_type);
   const sizeLabel = formatBytes(meta?.size_bytes);
-  const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel);
+  const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel, domain.server);
   const entry = resolveViewer({ name: viewerName, kind });
 
   if (!readsBody(entry)) {

@@ -55,10 +55,12 @@ export class FakeDrive {
   onPut: (() => void) | null = null;
   private made = 0;
 
+  constructor(private readonly name = "main") {}
+
   file(id: string, path: string, text: string): FakeFile {
     const file: FakeFile = {
       id,
-      drive: "main",
+      drive: this.name,
       path,
       text,
       revision: 1,
@@ -140,7 +142,7 @@ export class FakeDrive {
       case "files.get":
         return { entry: this.entry(this.need(id)), file: "/cache", fetched: false };
       case "files.drives":
-        return { drives: [{ name: "main", root_id: "root" }] };
+        return { drives: [{ name: this.name, root_id: "root" }] };
       case "files.ls": {
         const path = String(input.path);
         if (!this.folders.has(path)) throw refusal("NOT_FOUND", "not_found");
@@ -154,7 +156,7 @@ export class FakeDrive {
             ...folders.map((at) => ({
               id: `dir:${at}`,
               name: at.slice(at.lastIndexOf("/") + 1),
-              drive: "main",
+              drive: this.name,
               path: at,
               kind: "dir",
               revision: "1",

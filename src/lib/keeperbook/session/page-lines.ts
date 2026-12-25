@@ -1,14 +1,11 @@
 /**
- * A page's text by its lines (KB/AD-2): the difference between two states of it and the merge of
- * two people's work, both by element id. Knows the file format of `docs/keeperbook.md`, not the
- * model: a line it cannot read is carried as it is.
- *
- * A difference never cuts a stroke or a picture: such a line is taken out and put in whole
- * (KB/AD-14). Only the words of a text box are compared letter by letter, so that two people can
- * type in one box.
+ * A page's text by its lines (KB/AD-2): the merge of two people's work by element id, and the
+ * comparison of two texts as CodeMirror's changes, which the live session counts in. The comparison
+ * itself is `page-diff.ts`: it never cuts a stroke (KB/AD-14). A line that cannot be read is carried
+ * as it is.
  */
-import { ChangeSet, type ChangeSpec, Text } from "@codemirror/state";
-import { changeSetBetweenStrings } from "@/components/viewers/live/collab-state";
+import { ChangeSet, Text } from "@codemirror/state";
+import { pageSplices } from "../page-diff";
 import type { TextSplice } from "../types";
 
 const ELEMENT = /<(svg|div|img)\b[^>]*?\bid="([^"]+)"[^>]*>/;
@@ -41,100 +38,6 @@ export function readPageLine(text: string): PageLine {
   return { kind: text.includes("</section>") ? "band-end" : "other", id: null, rev: 0, text };
 }
 
-/** The lines of `text`, each with its line end. */
-function linesOf(text: string): string[] {
-  const lines: string[] = [];
-  let start = 0;
-  while (start < text.length) {
-    const end = text.indexOf("\n", start);
-    const next = end === -1 ? text.length : end + 1;
-    lines.push(text.slice(start, next));
-    start = next;
-  }
-  return lines;
-}
-
-/** Pairs of equal lines that stand once in each text, in an order both have (patience diff). */
-function anchors(
-  a: readonly string[],
-  b: readonly string[],
-  [a0, a1, b0, b1]: Range,
-): [number, number][] {
-  const seen = new Map<string, { a: number; b: number; twice: boolean }>();
-  for (let i = a0; i < a1; i += 1) {
-    const known = seen.get(a[i]);
-    if (known === undefined) seen.set(a[i], { a: i, b: -1, twice: false });
-    else known.twice = true;
-  }
-  for (let j = b0; j < b1; j += 1) {
-    const known = seen.get(b[j]);
-    if (known === undefined) continue;
-    if (known.b === -1) known.b = j;
-    else known.twice = true;
-  }
-  const pairs = [...seen.values()].filter((one) => one.b !== -1 && !one.twice);
-  // The longest run of them that rises in `b` too.
-  const tails: number[] = [];
-  const before = new Array<number>(pairs.length).fill(-1);
-  pairs.forEach((pair, at) => {
-    let low = 0;
-    let high = tails.length;
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (pairs[tails[middle]].b < pair.b) low = middle + 1;
-      else high = middle;
-    }
-    if (low > 0) before[at] = tails[low - 1];
-    tails[low] = at;
-  });
-  const run: [number, number][] = [];
-  for (let at = tails.length === 0 ? -1 : tails[tails.length - 1]; at !== -1; at = before[at]) {
-    run.push([pairs[at].a, pairs[at].b]);
-  }
-  return run.reverse();
-}
-
-type Range = readonly [a0: number, a1: number, b0: number, b1: number];
-
-/** The parts of `a` and `b` that differ, as ranges of lines. */
-function hunks(a: readonly string[], b: readonly string[]): Range[] {
-  const found: Range[] = [];
-  const walk = (range: Range): void => {
-    let [a0, a1, b0, b1] = range;
-    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
-      a0 += 1;
-      b0 += 1;
-    }
-    while (a0 < a1 && b0 < b1 && a[a1 - 1] === b[b1 - 1]) {
-      a1 -= 1;
-      b1 -= 1;
-    }
-    if (a0 === a1 && b0 === b1) return;
-    const fixed = a0 === a1 || b0 === b1 ? [] : anchors(a, b, [a0, a1, b0, b1]);
-    if (fixed.length === 0) {
-      found.push([a0, a1, b0, b1]);
-      return;
-    }
-    let [fromA, fromB] = [a0, b0];
-    for (const [i, j] of fixed) {
-      walk([fromA, i, fromB, j]);
-      [fromA, fromB] = [i + 1, j + 1];
-    }
-    walk([fromA, a1, fromB, b1]);
-  };
-  walk([0, a.length, 0, b.length]);
-  return found;
-}
-
-/** The change of one box' words, letter by letter. */
-function wordChange(prev: string, next: string, at: number): ChangeSpec[] {
-  const specs: ChangeSpec[] = [];
-  changeSetBetweenStrings(prev, next).iterChanges((from, to, _fromB, _toB, inserted) => {
-    specs.push({ from: at + from, to: at + to, insert: inserted.toString() });
-  });
-  return specs;
-}
-
 /** An insertion as it is, `\r` too: a plain string would have its line ends read anew. */
 const exact = (insert: string): Text => Text.of(insert.split("\n"));
 
@@ -145,37 +48,9 @@ export const changeOf = (splices: readonly TextSplice[], length: number): Change
     length,
   );
 
-/** What makes `next` of `prev`: whole lines, but for the words of a text box. */
-export function pageChangeSet(prev: string, next: string): ChangeSet {
-  if (prev === next) return ChangeSet.empty(prev.length);
-  const [a, b] = [linesOf(prev), linesOf(next)];
-  const starts: number[] = [0];
-  for (const line of a) starts.push(starts[starts.length - 1] + line.length);
-  const specs: ChangeSpec[] = [];
-  for (const [a0, a1, b0, b1] of hunks(a, b)) {
-    const boxes = new Map<string, number>();
-    for (let i = a0; i < a1; i += 1) {
-      const line = readPageLine(a[i]);
-      if (line.kind === "text" && line.id !== null) boxes.set(line.id, i);
-    }
-    let [fromA, fromB] = [a0, b0];
-    const whole = (toA: number, toB: number) => {
-      if (fromA === toA && fromB === toB) return;
-      const insert = b.slice(fromB, toB).join("");
-      specs.push({ from: starts[fromA], to: starts[toA], insert: exact(insert) });
-    };
-    for (let j = b0; j < b1; j += 1) {
-      const line = readPageLine(b[j]);
-      const same = line.kind === "text" && line.id !== null ? boxes.get(line.id) : undefined;
-      if (same === undefined || same < fromA) continue;
-      whole(same, j);
-      specs.push(...wordChange(a[same], b[j], starts[same]));
-      [fromA, fromB] = [same + 1, j + 1];
-    }
-    whole(a1, b1);
-  }
-  return ChangeSet.of(specs, prev.length);
-}
+/** What makes `next` of `prev`: whole lines, but for the words of a text box ({@link pageSplices}). */
+export const pageChangeSet = (prev: string, next: string): ChangeSet =>
+  prev === next ? ChangeSet.empty(prev.length) : changeOf(pageSplices(prev, next), prev.length);
 
 /** `change` as the model takes it: offsets of the text before, sorted, not overlapping. */
 export function splicesOf(change: ChangeSet): TextSplice[] {
@@ -267,20 +142,22 @@ const samePlace = (a: Placed | undefined, b: Placed | undefined): boolean =>
   a === b ||
   (a !== undefined && b !== undefined && a.band === b.band && a.line.text === b.line.text);
 
-/** Both changed one box: the words of both, and the higher revision. */
+const OPENING = /^[\s\S]*?<div\b[^>]*>/;
+
+/** Both changed one box: the words of both, in the box of the higher revision. */
 function mergeWords(base: PageLine, local: PageLine, remote: PageLine): PageLine {
-  const mine = changeSetBetweenStrings(base.text, local.text);
-  const theirs = changeSetBetweenStrings(base.text, remote.text);
-  let text = remote.text;
-  for (const splice of splicesOf(mine.map(theirs)).reverse()) {
-    text = text.slice(0, splice.from) + splice.insert + text.slice(splice.to);
+  const newer = local.rev >= remote.rev ? local : remote;
+  const opening = OPENING.exec(newer.text)?.[0] ?? "";
+  // One opening for all three, so that only the words differ.
+  const boxed = (line: PageLine) => line.text.replace(OPENING, () => opening);
+  const [was, mine, theirs] = [boxed(base), boxed(local), boxed(remote)];
+  let text = theirs;
+  const change = pageChangeSet(was, mine).map(pageChangeSet(was, theirs));
+  for (const { from, to, insert } of splicesOf(change).reverse()) {
+    text = text.slice(0, from) + insert + text.slice(to);
   }
   const merged = readPageLine(text);
-  const whole = merged.id === base.id && text.trimEnd().endsWith("</div>");
-  const newer = local.rev >= remote.rev ? local : remote;
-  if (!whole) return newer;
-  const rev = Math.max(local.rev, remote.rev);
-  return readPageLine(text.replace(REVISION, `data-r="${rev}"`));
+  return merged.id === base.id && text.trimEnd().endsWith("</div>") ? merged : newer;
 }
 
 /** What becomes of one element both sides may have changed; `undefined` where it is gone. */

@@ -26,7 +26,7 @@ import {
   pageFiles,
   refusalOf,
 } from "./page-files";
-import type { OpenedPage } from "./page-session";
+import { type OpenedPage, orNull } from "./page-session";
 
 export const FIRST_NOTEBOOK = "My notebook";
 export const FIRST_TEMPLATE: PageTemplate = "dots";
@@ -315,7 +315,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     const id = presentId(page, page.id);
     const here = await openedText(page, id);
     if (here !== null) return here;
-    const draft = await drafts.get(draftKey(page.server, page.domain, id)).catch(() => null);
+    const draft = await drafts.get(draftKey(page.server, page.domain, id)).catch(orNull(logShelf));
     return draft?.text ?? textOf(page, id);
   }
 
@@ -475,11 +475,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
   async function remove(page: PageEntry): Promise<void> {
     try {
       const id = presentId(page, page.id);
-      const waiting = await drafts.get(draftKey(page.server, page.domain, id)).catch(() => null);
+      const waiting = await drafts
+        .get(draftKey(page.server, page.domain, id))
+        .catch(orNull(logShelf));
       // What the device's queue holds cannot be called back: the page would come again.
       if (waiting?.queued != null) throw new ShelfFailure("offline", "This needs a connection.");
       if (waiting?.birth == null) await files(page).remove(id);
-      const session = await open(page, id, page.title).catch(() => null);
+      const session = await open(page, id, page.title).catch(orNull(logShelf));
       if (session !== null) {
         await session.discard();
         // Its file was being made just then.

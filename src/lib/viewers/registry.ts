@@ -53,6 +53,7 @@
  * once per row of a virtualised tree.
  */
 
+import { isPageName } from "@/lib/keeperbook/page-name";
 import type {
   IconName,
   LanguageId,
@@ -106,6 +107,14 @@ const TRANSCRIPT_ENTRY = row({
   viewer: "transcript",
   format: "transcript",
   label: "Transcript",
+  icon: "file-text",
+  writable: true,
+});
+
+const KEEPERBOOK_ENTRY = row({
+  viewer: "keeperbook-page",
+  format: "keeperbook-page",
+  label: "Keeperbook page",
   icon: "file-text",
   writable: true,
 });
@@ -410,6 +419,10 @@ export function resolveViewer(file: ViewerSubject): ViewerEntry {
   if (baseName === "transcript.json" || baseName.endsWith(".transcript.json")) {
     return TRANSCRIPT_ENTRY;
   }
+  // A page of Keeperbook and a conflict copy of one: a page wherever it is opened (K3-REQ-04).
+  if (isPageName(baseName)) {
+    return KEEPERBOOK_ENTRY;
+  }
   if (baseName === "dockerfile" || baseName.startsWith("dockerfile.")) {
     return DOCKERFILE_ENTRY;
   }
@@ -423,7 +436,11 @@ export function resolveViewer(file: ViewerSubject): ViewerEntry {
 /** Every viewer id the table can produce — what a bindings table must cover,
  *  asserted rather than kept in step by hand. */
 export function registeredViewerIds(): ReadonlySet<ViewerId> {
-  const ids = new Set<ViewerId>([UNKNOWN_ENTRY.viewer, TRANSCRIPT_ENTRY.viewer]);
+  const ids = new Set<ViewerId>([
+    UNKNOWN_ENTRY.viewer,
+    TRANSCRIPT_ENTRY.viewer,
+    KEEPERBOOK_ENTRY.viewer,
+  ]);
   for (const entry of Object.values(KIND_ENTRIES)) {
     ids.add(entry.viewer);
   }

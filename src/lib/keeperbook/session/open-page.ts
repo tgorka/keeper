@@ -10,6 +10,7 @@ import { mergePages } from "./page-lines";
 import {
   logPage,
   type OpenedPage,
+  orNull,
   Page,
   type PageSessionOptions,
   type Trouble,
@@ -220,7 +221,7 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
 export async function openedText(target: DomainTarget, entryId: string): Promise<string | null> {
   const shared = open.get(draftKey(target.server, target.domain, entryId));
   if (shared === undefined) return null;
-  const page = await shared.page.catch(() => null);
+  const page = await shared.page.catch(orNull(logPage));
   return page?.model.text ?? null;
 }
 
