@@ -9,6 +9,9 @@
 #   ADB             the adb to use (default: adb)
 #   ANDROID_SERIAL  the device, when several are attached (adb's own variable)
 #   PICTURES        a directory for the screenshots the cases take
+#   WALK_LINK       a pairing link (keeper://agents/pair?…) of a throwaway agents server
+#                   with one drive and no page: runs `KeeperbookWalkTest` instead, on an
+#                   emulator only, because it begins with keeper's data cleared
 #
 # It installs over a debug build signed with the same key and keeps its data; on an
 # emulator two cases clear keeper's data first, and on any other device they are skipped.
@@ -23,6 +26,15 @@ RUNNER=dev.tgorka.keeper.test/androidx.test.runner.AndroidJUnitRunner
 
 "$ADB" install -r -t "$APP"
 "$ADB" install -r -t "$TESTS"
+
+if [ -n "${WALK_LINK:-}" ]; then
+  [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" = 1 ] ||
+    { echo "the walk clears keeper's data, so it runs on an emulator only" >&2; exit 1; }
+  CLASS=dev.tgorka.keeper.KeeperbookWalkTest
+  "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+  # The shell on the device reads the line again: the link goes in its quotes.
+  RUNNER="-e walkLink '${WALK_LINK//\'/}' $RUNNER"
+fi
 
 CASES=("$@")
 if [ ${#CASES[@]} -eq 0 ]; then
@@ -84,7 +96,7 @@ for name in "${CASES[@]}"; do
       ;;
   esac
   "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
-  answer="$("$ADB" shell timeout 90 am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  answer="$("$ADB" shell timeout "${WALK_LINK:+3}90" am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
   # The case's own verdict: 1 when it began, 0 when it passed. The runner then
   # closes keeper's window, and keeper's process ends with its last window, often
   # before the runner's closing words. A case that dies has no verdict, and fails.

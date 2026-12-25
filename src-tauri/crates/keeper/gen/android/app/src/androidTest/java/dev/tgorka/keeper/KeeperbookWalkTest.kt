@@ -1,0 +1,204 @@
+package dev.tgorka.keeper
+
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PointF
+import android.graphics.RectF
+import android.net.Uri
+import android.os.SystemClock
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeNotNull
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * One person's way through Keeperbook on a device: paired with an agents server,
+ * a page made and written with the pen, and all of it there after keeper was
+ * killed. Every press is a finger on the glass and every line a pen's.
+ *
+ * It needs a server with a drive that may be written, so it runs only when it is
+ * given a pairing link (`scripts/test-android.sh`, `WALK_LINK`), and in the order of its
+ * cases' names, each in a process of its own.
+ */
+@RunWith(AndroidJUnit4::class)
+class KeeperbookWalkTest : KeeperOnDevice() {
+  private val link: String? = InstrumentationRegistry.getArguments().getString("walkLink")
+
+  /** From a keeper nobody has used: the link leads out of the setup to the question, and a touch pairs. */
+  @Test
+  fun a_aPairingLinkPairsAnEmptyKeeper() {
+    assumeNotNull(link)
+    tap(KEEPER)
+    page()
+    until("the first start's question") { says("Encrypt your Matrix stores at rest") }
+    touch("Continue")
+    until("the welcome") { says("Welcome to keeper") }
+    app.startActivity(
+      Intent(Intent.ACTION_VIEW, Uri.parse(link))
+        .setPackage(app.packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+    until("the question whether to pair") { has("Pair this device") }
+    picture("walk-1-pair")
+    touch("Pair this device")
+    until("a paired device", 60_000) {
+      !has("Pair this device") && ask("first_run_setup_done", "{}") == "true"
+    }
+    SystemClock.sleep(3_000)
+    picture("walk-2-paired")
+  }
+
+  /** The next start goes past the setup, to the shelf, where the drive arrives and a page is made and written. */
+  @Test
+  fun b_theIconLeadsToTheShelfAndAPageIsWritten() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("the shelf with a drive", 90_000) { has("New page", enabled = true) }
+    assertTrue("no setup in between", !says("Welcome to keeper"))
+    picture("walk-3-shelf")
+    touch("New page")
+    until("a page to write on", 60_000) { has("Pen only") }
+    until("the page is made", 60_000) { saved() }
+    SystemClock.sleep(1_000)
+    val paper = paper()
+    touch("Pen 3, ")
+    assertEquals("an empty page", 0, ink(paper))
+
+    val first = paper.top + paper.height() * 0.35f
+    write(paper, first)
+    until("the line on the page", 5_000) { ink(paper) > 0 }
+    picture("walk-4-written")
+
+    // A finger moves the page, until the pen is the only one that may.
+    touch("Pen only")
+    until("only the pen") { js("$BUTTONS.find((b) => $NAME(b) === 'Pen only')?.ariaPressed") == "\"true\"" }
+    SystemClock.sleep(500)
+    val before = ink(paper)
+    stroke(FINGER, 0, paper.centerX() to first + 60, paper.centerX() + 200 to first + 260)
+    SystemClock.sleep(1_500)
+    val after = ink(paper)
+    assertTrue("a finger moves nothing and draws nothing: $before, $after", after in before - 5..before + 5)
+    write(paper, first + 160)
+    until("the second line", 5_000) { ink(paper) > before * 3 / 2 }
+    picture("walk-5-pen-only")
+
+    until("all of it saved", 60_000) { saved() }
+    touch("Shelf")
+    until("the page on the shelf", 30_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
+    SystemClock.sleep(3_000)
+    picture("walk-6-shelf")
+  }
+
+  /** keeper was killed. Its icon leads to the shelf again, and the page has both lines, and the pen its switch. */
+  @Test
+  fun c_everythingIsThereAfterwards() {
+    assumeNotNull(link)
+    tap(KEEPERBOOK)
+    page()
+    until("the page on the shelf", 60_000) { js("document.querySelectorAll('[data-page-tile]').length") == "1" }
+    assertTrue("no setup in between", !says("Welcome to keeper"))
+    SystemClock.sleep(3_000)
+    picture("walk-7-shelf-again")
+    touch(of("document.querySelector('[data-page-tile]')"))
+    until("the page", 60_000) { has("Pen only") }
+    val paper = paper()
+    until("its ink", 30_000) { ink(paper) > 0 }
+    SystemClock.sleep(1_000)
+    picture("walk-8-page-again")
+    val rows = inkRows(paper)
+    assertEquals("both lines: $rows", 2, rows.size)
+    assertEquals("\"true\"", js("$BUTTONS.find((b) => $NAME(b) === 'Pen only')?.ariaPressed"))
+  }
+
+  // --- the glass --------------------------------------------------------------
+
+  private fun has(label: String, enabled: Boolean = false) =
+    js("$BUTTONS.some((b) => $NAME(b).startsWith(${JSONObject.quote(label)}) && (!$enabled || !b.disabled))") == "true"
+
+  private fun saved() = js("[...document.querySelectorAll('[title]')].some((e) => /^Saved/.test(e.title))") == "true"
+
+  /** A finger on the middle of the button whose name begins so. */
+  private fun touch(label: String) {
+    val button = "$BUTTONS.find((b) => $NAME(b).startsWith(${JSONObject.quote(label)}))"
+    js("$button?.scrollIntoView({block:'nearest'})")
+    SystemClock.sleep(200)
+    touch(of(button))
+  }
+
+  private fun touch(at: RectF) {
+    val finger = Pen(FINGER)
+    finger.down(at.centerX(), at.centerY())
+    SystemClock.sleep(60)
+    finger.up()
+    SystemClock.sleep(300)
+  }
+
+  /** Where an element of the page lies on the glass, in its pixels. */
+  private fun of(element: String): RectF {
+    val found =
+      js("(() => { const r = ($element)?.getBoundingClientRect(); const d = devicePixelRatio;" +
+        " return r ? [r.left * d, r.top * d, r.right * d, r.bottom * d] : null })()")
+    assertTrue("on the page: $element", found != "null")
+    val side = JSONArray(found)
+    val corner = IntArray(2)
+    instrumentation.runOnMainSync { web()!!.getLocationOnScreen(corner) }
+    return RectF(
+        side.getDouble(0).toFloat(),
+        side.getDouble(1).toFloat(),
+        side.getDouble(2).toFloat(),
+        side.getDouble(3).toFloat(),
+      )
+      .apply { offset(corner[0].toFloat(), corner[1].toFloat()) }
+  }
+
+  /** The part of the writing area that no bar lies over. */
+  private fun paper(): RectF =
+    of("document.querySelector('[aria-label=\"Writing area\"]')").apply {
+      inset(width() * 0.12f, height() * 0.12f)
+    }
+
+  /** A wave a hand could have written, from one side to the other. */
+  private fun write(paper: RectF, y: Float) {
+    val pen = Pen(PEN)
+    val from = PointF(paper.left + paper.width() * 0.2f, y)
+    pen.down(from.x, from.y)
+    for (step in 1..6) pen.to(from.x + step * paper.width() * 0.1f, y + if (step % 2 == 0) 0f else 40f)
+    pen.up()
+    SystemClock.sleep(300)
+  }
+
+  private fun ink(paper: RectF): Int = inkByRow(paper).sum()
+
+  private fun inkByRow(paper: RectF): List<Int> {
+    val shot = screen()
+    return (paper.top.toInt() until paper.bottom.toInt() step 2).map { y ->
+      (paper.left.toInt() until paper.right.toInt() step 2).count { x -> reddish(shot.getPixel(x, y)) }
+    }
+  }
+
+  /** The bands of rows with ink in them, parted by at least 40 pixels without. */
+  private fun inkRows(paper: RectF): List<IntRange> {
+    val bands = mutableListOf<IntRange>()
+    inkByRow(paper).forEachIndexed { row, count ->
+      if (count == 0) return@forEachIndexed
+      val last = bands.lastOrNull()
+      if (last != null && row - last.last < 20) bands[bands.size - 1] = last.first..row
+      else bands += row..row
+    }
+    return bands
+  }
+
+  /** The third pen's red, on light paper and on dark. */
+  private fun reddish(at: Int) = Color.red(at) - maxOf(Color.green(at), Color.blue(at)) > 70
+
+  private companion object {
+    const val BUTTONS = "[...document.querySelectorAll('button')]"
+    const val NAME = "((b) => (b.ariaLabel ?? b.innerText).trim())"
+  }
+}
