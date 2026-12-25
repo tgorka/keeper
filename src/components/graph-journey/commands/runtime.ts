@@ -223,7 +223,7 @@ export function renderNixiDictation(
   if (!unfolded || !isNixiDraft(text, snap)) return null;
   return createElement(DictationMic, {
     compact: true,
-    className: "px-1 py-1",
+    className: "journey-dictation px-1 py-1",
     onDictated: (spoken: string) => {
       const el = actions.getInput?.() ?? null;
       const current = el ? el.value : text;

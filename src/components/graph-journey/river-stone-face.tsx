@@ -59,9 +59,12 @@ const SEARCH_SORT_OPTIONS = [
   { id: "date", label: "Date" },
 ] as const;
 
-/** Rows of the stone's own list, and of what its filter finds (a result says where it is). */
-const ENTRY_PITCH: Pitch = { share: 0.077, least: 34, most: 49 };
-const MATCH_PITCH: Pitch = { share: 0.096, least: 44, most: 58 };
+/**
+ * Rows of the stone's own list, and of what its filter finds (a result says where it is). One height
+ * whatever the stone's width, the least a small map had: a wider stone must never show fewer rows.
+ */
+const ENTRY_PITCH: Pitch = { share: 0, least: 34, most: 34 };
+const MATCH_PITCH: Pitch = { share: 0, least: 48, most: 48 };
 const PAGER = { next: "Next files", first: "Back to first file" };
 
 const idOf = (hit: FinderHit) => hit.node.id;

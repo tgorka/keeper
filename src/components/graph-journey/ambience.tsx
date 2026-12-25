@@ -10,23 +10,41 @@
  * the water (`water.tsx`; the backdrop, in the art's own coordinates) · the river's rings (`water.tsx`) · edges ·
  * stones · {@link Calico} (the stones' plane, following the stones).
  */
-import { type CSSProperties, useId } from "react";
+import { type CSSProperties, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { type Light, POSES, type Pose, SCENES, type SceneId } from "./ambience.ts";
 import { artSources } from "./art";
 import SLOTS from "./slots.json";
 
 const { width: W, height: H } = SLOTS.stage;
 
+/** How long one light takes to dissolve into the next (`.journey-light-soft`, `river.css`). */
+export const LIGHT_DISSOLVE_MS = 600;
+
 /**
  * The light (E02-REQ-36; DESIGN.md › Light): Soft shade is a green shadow over the forest with the
  * open water and the lit windows masked out (feathered), Dusk a cooler, darker veil over all,
- * Original nothing. Only the light shown is mounted, so the feathered mask (a blur over the whole
- * stage) is painted under Soft shade alone and Original paints no overlay at all; a light fades in
- * by `opacity` when it is chosen.
+ * Original nothing. One light dissolves into the next: the one that leaves stays mounted until it has
+ * faded ({@link LIGHT_DISSOLVE_MS}), and goes at once while Motion is off (`still`). At rest only the
+ * light shown is mounted, so the feathered mask (a blur over the whole stage) is painted under Soft
+ * shade alone and Original paints no overlay at all.
  */
-export function LightOverlay({ scene, light }: { scene: SceneId; light: Light }) {
+export function LightOverlay(props: { scene: SceneId; light: Light; still?: boolean }) {
+  const { scene, light, still = false } = props;
   const id = `journey-light-${useId().replace(/[^\w-]/g, "")}`;
-  if (light === "original") return null;
+  const [shown, setShown] = useState(light);
+  const [leaving, setLeaving] = useState<readonly Light[]>([]);
+  if (shown !== light) {
+    setShown(light);
+    const faded = [...leaving, shown].filter((one) => one !== light && one !== "original");
+    setLeaving(still ? [] : faded);
+  }
+  useEffect(() => {
+    if (leaving.length === 0) return;
+    const gone = setTimeout(() => setLeaving([]), still ? 0 : LIGHT_DISSOLVE_MS);
+    return () => clearTimeout(gone);
+  }, [leaving, still]);
+  const drawn = (one: Light) => light === one || leaving.includes(one);
+  if (!drawn("soft-shade") && !drawn("dusk")) return null;
   const data = SCENES[scene];
   const water = data.water.map(([x, y]) => `${(x * W) / 100},${(y * H) / 100}`).join(" ");
   return (
@@ -37,7 +55,7 @@ export function LightOverlay({ scene, light }: { scene: SceneId; light: Light })
       aria-hidden="true"
       focusable="false"
     >
-      {light === "soft-shade" && (
+      {drawn("soft-shade") && (
         <defs>
           <filter id={`${id}-feather`} x="-5%" y="-5%" width="110%" height="110%">
             <feGaussianBlur stdDeviation="14" />
@@ -58,12 +76,36 @@ export function LightOverlay({ scene, light }: { scene: SceneId; light: Light })
           </mask>
         </defs>
       )}
-      {light === "soft-shade" ? (
-        <rect className="journey-light-soft" width={W} height={H} mask={`url(#${id}-open)`} />
-      ) : (
-        <rect className="journey-light-dusk" width={W} height={H} />
+      {drawn("soft-shade") && (
+        <Tint
+          className="journey-light-soft"
+          lit={light === "soft-shade"}
+          mask={`url(#${id}-open)`}
+        />
       )}
+      {drawn("dusk") && <Tint className="journey-light-dusk" lit={light === "dusk"} />}
     </svg>
+  );
+}
+
+/** One light over the whole stage; `lit` rises or sinks by `opacity` from wherever it is. */
+function Tint({ className, lit, mask }: { className: string; lit: boolean; mask?: string }) {
+  const rect = useRef<SVGRectElement>(null);
+  const [up, setUp] = useState(false);
+  useLayoutEffect(() => {
+    // Read once unlit, so a tint that was just mounted has something to rise from.
+    if (rect.current !== null) void getComputedStyle(rect.current).opacity;
+    setUp(lit);
+  }, [lit]);
+  return (
+    <rect
+      ref={rect}
+      className={className}
+      data-lit={up ? "" : undefined}
+      width={W}
+      height={H}
+      mask={mask}
+    />
   );
 }
 
