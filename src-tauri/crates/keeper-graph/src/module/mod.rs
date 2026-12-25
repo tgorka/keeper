@@ -408,6 +408,12 @@ macro_rules! bind {
     }};
 }
 
+// Below the macro it binds with.
+mod map;
+#[cfg(test)]
+mod map_tests;
+pub use map::{GraphMap, READS as MAP_READS};
+
 impl Module for GraphModule {
     fn manifest(&self) -> Manifest {
         Manifest {
