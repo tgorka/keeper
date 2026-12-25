@@ -1579,6 +1579,39 @@ fn what_its_own_opening_had_is_not_looked_for_again() {
     once(&said, "two");
 }
 
+/// The server let this person in, and somebody closed the file before its row was here: the
+/// connection stands, so nobody is told that they are offline. The server is asked once more.
+#[test]
+fn a_file_closed_between_the_answer_and_its_row_is_asked_for_again() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    server.state.lock().expect("server").openings_lost = 1;
+    let (answer, page) = files.join_live(PAGE, None, Duration::ZERO);
+    assert_eq!(answer.status, LiveJoinStatus::Live, "{:?}", answer.message);
+    assert_eq!(answer.text.as_deref(), Some(TEXT));
+    let page = page.expect("a session");
+    append(&page, "<p id=d>written</p>");
+    until("the server has it", || {
+        tick(&page);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("written"))
+    });
+}
+
+/// Once, and not for ever: when that row does not come either, the page hears it.
+#[test]
+fn a_file_whose_row_never_comes_is_given_up() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    server.state.lock().expect("server").openings_lost = 5;
+    let (answer, page) = files.join_live(PAGE, None, Duration::ZERO);
+    assert_eq!(answer.status, LiveJoinStatus::Offline);
+    assert!(page.is_none());
+    assert_eq!(server.state.lock().expect("server").openings_lost, 3);
+}
+
 /// The commits of a killed process are refused only after its next one has joined another opening
 /// and written there: they are not of this document, and nothing in it is brought again as text.
 #[test]

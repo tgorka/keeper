@@ -1957,6 +1957,27 @@ impl LiveSession {
         coalesce_window: Duration,
         active_live_keys: &[String],
     ) -> (LiveJoinAnswer, Option<Self>) {
+        Self::join_or_again(
+            source,
+            entry_id,
+            unsaved,
+            coalesce_window,
+            active_live_keys,
+            true,
+        )
+    }
+
+    /// [`Self::join`]; `again`: the server is asked once more when it let this person in, and the
+    /// row did not come although the connection stands. Whoever left last may have closed the
+    /// file between the two, and then that row never comes; the next opening has its own.
+    fn join_or_again(
+        source: Source,
+        entry_id: &str,
+        unsaved: Option<LiveUnsavedDraft>,
+        coalesce_window: Duration,
+        active_live_keys: &[String],
+        again: bool,
+    ) -> (LiveJoinAnswer, Option<Self>) {
         let link = source.replica.state().link;
         let link_word = link_state_word(link).to_owned();
         if matches!(
@@ -2359,6 +2380,16 @@ impl LiveSession {
 
         let row = match Self::wait_for_live_row(&source, entry_id, DEFAULT_SYNC_WAIT) {
             Some(row) => row,
+            None if again && source.replica.state().link == LinkState::Connected => {
+                return Self::join_or_again(
+                    source,
+                    entry_id,
+                    unsaved,
+                    coalesce_window,
+                    active_live_keys,
+                    false,
+                );
+            }
             None => {
                 return (
                     LiveJoinAnswer {

@@ -268,6 +268,8 @@ struct LiveServerState {
     status_says: Option<&'static str>,
     /// What an edit of a live file is refused with.
     edits_say: Option<&'static str>,
+    /// How many openings from now on are answered, and closed before their row reaches anybody.
+    openings_lost: u32,
     /// Presence: scope_key -> (actor_id, client_id) -> doc
     presence: BTreeMap<String, BTreeMap<(String, String), Value>>,
     /// Connected WebSocket senders for presence fanout.
@@ -412,6 +414,15 @@ impl LiveServerState {
             return Err("files_live.too_large");
         }
         let live_key = format!("{}/{}", self.domain, entry_id);
+        if self.openings_lost > 0 {
+            self.openings_lost -= 1;
+            return Ok(json!({
+                "id": entry_id,
+                "live_key": live_key,
+                "base_revision": file.revision.to_string(),
+                "opened_at_ms": self.now_ms,
+            }));
+        }
         let row = ServerLiveRow {
             id: entry_id.to_owned(),
             domain: self.domain.clone(),
@@ -1220,6 +1231,7 @@ impl LiveTestServer {
             offline_tokens: BTreeSet::new(),
             status_says: None,
             edits_say: None,
+            openings_lost: 0,
             presence: BTreeMap::new(),
             ws_peers: Vec::new(),
             events: Vec::new(),
@@ -1818,6 +1830,7 @@ fn standin_matches_all_files_live_contract_vectors() {
             offline_tokens: BTreeSet::new(),
             status_says: None,
             edits_say: None,
+            openings_lost: 0,
             presence: BTreeMap::new(),
             ws_peers: Vec::new(),
             events: Vec::new(),
