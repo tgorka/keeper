@@ -9,7 +9,7 @@ import type { ChangeSet } from "@codemirror/state";
 import { splicesToChangeSet } from "@/components/viewers/live/collab-state";
 import type { CoreClient } from "@/lib/core";
 import { pageSplices } from "../page-diff";
-import { foldName } from "../page-name";
+import { foldName } from "../page-naming";
 import type { CacheReads } from "./page-files";
 import { changeOf, pageChangeSet, splicesOf } from "./page-lines";
 

@@ -1,14 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { newPageText } from "./format";
-import {
-  isConflictCopy,
-  isPageName,
-  pageTitle,
-  renamedPage,
-  safeName,
-  saysPage,
-  splitEnding,
-} from "./page-name";
+import { isConflictCopy, isPageName, pageTitle, saysPage } from "./page-name";
+import { renamedPage, safeName, splitEnding } from "./page-naming";
 
 describe("the name of a page", () => {
   it("knows a page and a conflict copy of one, and nothing else", () => {

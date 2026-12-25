@@ -26,7 +26,7 @@ import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from 
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
-import { splitEnding } from "@/lib/keeperbook/page-name";
+import { splitEnding } from "@/lib/keeperbook/page-naming";
 import { keptAddress, programScheme } from "@/lib/sources/program";
 import { takesPrograms, WEB_ALONE } from "@/lib/sources/takes";
 import type { Place } from "./atlas";

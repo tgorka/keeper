@@ -7,7 +7,8 @@ import type { FilesLsAnswer } from "@/lib/core/gen/modules/files";
 import { filesDriveOf } from "@/lib/ipc/client";
 import type { PagePlace } from "@/lib/stores/keeperbook";
 import type { ViewerFile } from "@/lib/viewers/types";
-import { foldName, pageTitle } from "./page-name";
+import { pageTitle } from "./page-name";
+import { foldName } from "./page-naming";
 
 /** The server of a domain this device holds; `null` for one it does not. */
 export async function serverOf(client: CoreClient, domain: string): Promise<string | null> {
