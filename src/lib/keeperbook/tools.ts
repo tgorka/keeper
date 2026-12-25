@@ -39,7 +39,36 @@ export interface PageView {
   /** Top left corner of the view in page units. */
   readonly x: number;
   readonly y: number;
+  /** The scale of "Fit width": `scale / fit` is the percentage a person reads. */
+  readonly fit: number;
 }
+
+/** What a pointer does on the page at the moment. */
+export type SurfaceGesture =
+  | "stroke"
+  | "erase"
+  | "lasso"
+  | "move"
+  | "resize"
+  | "room"
+  | "pointer"
+  | "pan"
+  | "zoom";
+
+/** A box on the screen in client coordinates (CSS pixels of the window). */
+export interface ScreenBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Text boxes and pictures carry their element's id in this attribute on their outermost node. The surface measures them by
+ * it, moves them while they or the rows above them are dragged, and leaves a press on a text box to the box
+ * while the text tool is in hand.
+ */
+export const ELEMENT_ATTRIBUTE = "data-element";
 
 /** What the surface tells its host while the person works. */
 export interface SurfaceEvents {
@@ -48,6 +77,14 @@ export interface SurfaceEvents {
   /** The first pen event of this window: finger drawing is switched off. */
   onPenSeen?(): void;
   onSelection?(ids: readonly string[]): void;
+  /** Where the frame around the selection stands, whenever that changes; `null` without one and while it is dragged. */
+  onSelectionBounds?(box: ScreenBox | null): void;
+  /** Somebody else changed what was being dragged; their version stands and nothing is selected any more. */
+  onSelectionLost?(): void;
+  /** A gesture began, or `null` when it ended. */
+  onGesture?(gesture: SurfaceGesture | null): void;
+  /** Rows a room gesture put in (above 0) or took out (below 0), to be announced. */
+  onRoom?(rows: number): void;
   onView?(view: PageView): void;
   /** The element worked on last, for the others. */
   onTouch?(elementId: string | null): void;
@@ -61,6 +98,14 @@ export interface SurfaceHandle {
   zoomTo(scale: number): void;
   scrollToElement(id: string): void;
   select(ids: readonly string[]): void;
+  /** Copies the selection 20 right and 40 down, with new ids, and selects the copies. */
+  duplicateSelection(): void;
+  deleteSelection(): void;
+  recolourSelection(ink: InkName): void;
+  /** Puts rows in at the top of the view, or takes empty ones out there (below 0); answers how many. */
+  changeRows(rows: number): number;
+  /** Ends a gesture as if it had not begun; `false` when there was none. For Back and Escape. */
+  cancelGesture(): boolean;
   /** Page units under a point of the screen (client coordinates). */
   toPage(clientX: number, clientY: number): { readonly x: number; readonly y: number };
 }
@@ -70,6 +115,10 @@ export interface PageSurfaceProps extends SurfaceEvents {
   readonly writable: boolean;
   readonly tools: ToolState;
   readonly peers?: readonly PagePeer[];
+  /** Side of the screen on which the tools stand; the label of a room gesture keeps to it. Left by default. */
+  readonly railSide?: "left" | "right";
   /** Text boxes and pictures: HTML drawn below the ink, moved with the page by the surface. */
   readonly children?: React.ReactNode;
+  /** HTML above the ink in the same page units: the text box being edited. */
+  readonly front?: React.ReactNode;
 }

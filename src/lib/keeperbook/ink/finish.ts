@@ -1,3 +1,4 @@
+import { pressureFactor } from "../wet-ink";
 import { curveThrough, type InkPoint, radiusOf } from "./curve";
 import { pointToSegment } from "./geometry";
 
@@ -28,8 +29,8 @@ export function thinTolerance(scale: number): number {
   return Math.min(0.3, Math.max(0.05, 0.18 / scale));
 }
 
-/** Furthest a drawn curve leaves the chord between two saved points. */
-export const SAVED_DEVIATION = 0.12;
+/** Furthest a drawn curve leaves the chord between two saved points: more moves it away from the written line. */
+export const SAVED_DEVIATION = 0.05;
 
 /** Adds a sample. A pen that stands still adds no point but may press harder. */
 export function pushSample(samples: Sample[], next: Sample, scale: number): boolean {
@@ -146,10 +147,10 @@ export interface FinishedStroke {
   readonly pressure: number[] | null;
 }
 
-/** The pressure that gives this radius; the inverse of {@link radiusOf}. */
+/** The pressure that gives this radius: the inverse of {@link radiusOf}, whose factor rises evenly. */
 function pressureOf(width: number, r: number): number {
-  const factor = (2 * r) / width;
-  return Math.min(1, Math.max(0, (factor - 0.45) / 0.85)) ** (1 / 0.7);
+  const least = pressureFactor(0);
+  return Math.min(1, Math.max(0, ((2 * r) / width - least) / (pressureFactor(1) - least)));
 }
 
 const tenth = (value: number) => Math.round(value * 10) / 10;
