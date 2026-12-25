@@ -51,12 +51,7 @@ nav[data-river-menu] [aria-current="page"] {
   background: var(--river-row-selected);
 }
 .writing-list .journey-face-scroller {
-  /* The virtual list measures its own viewport. Keep the last row whole as the
-     available height changes, even when the overview unfolds above it. */
-  flex: none;
-  width: 100%;
   min-height: min(56px, 100%);
-  height: calc(round(down, 100% - 20px, 36px) + 20px);
 }
 .journey-map-shell:has([data-writing]) .journey-water-inner {
   max-height: min(28cqh, 100cqh - 500px);

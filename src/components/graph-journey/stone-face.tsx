@@ -124,14 +124,15 @@ export function FaceList<T>(props: FaceListProps<T>) {
   const usable = Math.max(0, height - 20);
   const own = typeof wanted === "function";
   const ideal = own ? 0 : Math.max(wanted.least, Math.min(wanted.most, width * wanted.share));
+  // At its reading size the stone never squeezes a row: it lists as many as fit whole and shares what
+  // is left among them, since a row's height left over would be a row the person does not see.
   const visible = own
     ? 0
-    : Math.max(1, props.reading ? Math.floor(usable / 36) : Math.round(usable / ideal));
-  const pitch = props.reading
-    ? 36
-    : height === 0
+    : Math.max(1, props.reading ? Math.floor(usable / ideal) : Math.round(usable / ideal));
+  const pitch =
+    height === 0
       ? ideal
-      : Math.max(32, usable / Math.max(1, visible));
+      : Math.max(32, Math.min(props.reading ? 40 : Number.POSITIVE_INFINITY, usable / visible));
   const heights = useMemo(
     () => (own ? items.map((item) => sizes.get(idOf(item)) ?? wanted(item)) : pitch),
     [own, items, sizes, idOf, wanted, pitch],
