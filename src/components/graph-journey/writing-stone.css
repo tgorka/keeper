@@ -214,3 +214,33 @@ nav[data-river-menu] [aria-current="page"] {
 [data-writing] .writing-preview-row .journey-face-detach {
   color: var(--river-lantern-pane);
 }
+
+.journey-face-row .writing-links {
+  display: inline-flex;
+  padding-inline: 5px;
+  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--face-mist);
+  min-width: 42px;
+  border-radius: 7px;
+}
+.journey-face-row-selected .writing-links,
+.journey-face-row .writing-links:is(:hover, :focus-visible) {
+  color: var(--river-lantern-pane);
+  background: var(--river-row-selected);
+}
+@container (max-width: 340px) {
+  .writing-actions:has(.writing-links) {
+    gap: 3px;
+  }
+  .writing-actions:has(.writing-links) button {
+    gap: 3px;
+    padding-inline: 5px;
+  }
+  .writing-actions:has(.writing-links) button svg {
+    display: none;
+  }
+}

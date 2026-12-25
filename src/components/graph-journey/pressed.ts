@@ -52,6 +52,10 @@ export function pressedPart<T>(name: string, ask: () => Promise<T>): PressedPart
   };
 }
 
+export const CONNECTIONS = pressedPart("the connections", () =>
+  import("./connections").then((module) => module.Connections),
+);
+
 export const WATER_INSPECTOR = pressedPart("the inspector", () =>
   import("./water-inspector").then((module) => module.WaterInspector),
 );

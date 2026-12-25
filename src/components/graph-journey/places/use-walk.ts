@@ -165,7 +165,9 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
           ? answer.title
           : standing !== null
             ? view.placeTitle(standing.id)
-            : (current?.title ?? "the map"),
+            : view.row?.connections && view.row.node
+              ? `Connections of ${view.row.node.title}`
+              : (current?.title ?? "the map"),
       filter:
         view.filterOpen || finder.searching
           ? {
@@ -211,6 +213,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     view.setRow(stand.at === "map" ? visit.row : null);
     const back = visit.through ?? visit.row?.id ?? null;
     setReturnedTo(back);
+    if (stand.at === "map" && visit.row?.connections) return;
     if (back === null) view.focusRiver(stand.at);
     else view.reveal(stand.at, back);
   }, []);

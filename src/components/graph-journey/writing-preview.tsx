@@ -1,5 +1,5 @@
 import { ArrowRight, ArrowUpRight, Info } from "lucide-react";
-import { type MouseEvent, useContext, useEffect, useState } from "react";
+import { type MouseEvent, type ReactNode, useContext, useEffect, useState } from "react";
 import type { GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
@@ -14,6 +14,7 @@ type Details = Awaited<ReturnType<Atlas["preview"]>>;
 interface Props {
   node: GraphRiverNodeVm;
   hit?: FinderHit;
+  links?: ReactNode;
   stone?: GraphRiverStoneVm;
   bounds: Rect;
   canOpen: boolean;
@@ -26,6 +27,7 @@ interface Props {
 export function WritingPreview({
   node,
   hit,
+  links,
   stone,
   bounds,
   canOpen,
@@ -105,6 +107,7 @@ export function WritingPreview({
               )}
             </button>
           )}
+          {links}
           {!folder && (
             <button type="button" onClick={onInspect}>
               <Info size={14} aria-hidden /> Inspect
@@ -115,3 +118,5 @@ export function WritingPreview({
     </li>
   );
 }
+
+export { rowCounts } from "./connection-counts";

@@ -93,6 +93,8 @@ export interface RiverStoneFaceProps {
   root: boolean;
   hasChildren: boolean;
   reading?: boolean;
+  links?(hit: FinderHit): ReactNode;
+  linksUnavailable?: boolean;
   previewRow?: string;
   selectedRow: string | null;
   finder: Finder;
@@ -135,6 +137,8 @@ export function RiverStoneFace({
   root,
   hasChildren,
   reading,
+  links,
+  linksUnavailable,
   previewRow,
   selectedRow,
   finder,
@@ -396,6 +400,14 @@ export function RiverStoneFace({
             )}
           </div>
         )}
+        {linksUnavailable && (
+          <div className="journey-face-notice" role="status">
+            Some link counts are unavailable.
+            <button type="button" className="journey-face-clear" onClick={finder.refresh}>
+              Retry
+            </button>
+          </div>
+        )}
         {(lacking || lost !== null) && (
           <div className="journey-face-notice" role="alert">
             <span>{results.error ?? results.partial ?? lost}</span>
@@ -441,6 +453,7 @@ export function RiverStoneFace({
             onMore={finder.loadMore}
             onRetry={finder.retry}
             pager={filtering ? null : PAGER}
+            restore={returnedTo != null && returnedTo === reveal}
             reveal={reveal}
             onRevealed={onRevealed}
             measure={measure}
@@ -468,6 +481,7 @@ export function RiverStoneFace({
               const opens = outside || windowsOpen !== false;
               return (
                 <FaceRow
+                  links={links?.(hit)}
                   id={node.id}
                   of={stone.node.id}
                   tone={tone}

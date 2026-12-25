@@ -14,6 +14,14 @@ A file shows its kind, date and sentence when known. Use **Open** to go there, o
 The arrows under the preview step through collections. **Reveal** includes the ones hidden by priority. Incoming
 links, a search answer and a place use that same bank for their neighbours.
 
+A file’s **link count** includes incoming and outgoing connections of every kind except folder membership and tags.
+Once the rows have appeared, each drive counts its files together, one query per page on this device. A file with
+none stays quiet. A question mark means the count could not be read. Press the count or **Links** in the preview
+to put the file’s **Connections** on the stone. Each kind says how many of its links are drawn out of the total.
+Choose a kind and use the arrows below the list to see more. An unfamiliar kind keeps its name from the drive.
+Follow a related stone even if it belongs to the same folder. With conversation open, choose a name on the main
+stone instead. The lines point from source to destination and only join stones that stand on the map.
+
 The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
 The button by the house cycles through the same lights as **L**. On smaller maps the collections still stand
 together on the right bank.
@@ -132,7 +140,10 @@ together on the right bank.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
-  bring back the filter, the row and the place in the list. Pausing, marking seen or changing the light is no step.
+  bring back the filter, the row and the place in the list. Opening Connections is a step, as is following a link.
+  Choosing a kind or paging within it stays on the same step. From a related file, go back once to Connections
+  and again to the original list. **Files** on the connections stone also goes back to the list.
+  Pausing, marking seen or changing the light is no step.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
 - **Marking a notice seen** is about you: what caused it stays until it is settled.
 - **On a drive's node stands what is that drive's.** Activity, Sync, Jobs and Notifications say on the stone of some of your

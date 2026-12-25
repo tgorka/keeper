@@ -124,6 +124,7 @@ import {
   type SearchHit,
 } from "./atlas";
 import { Breadcrumb, pathLabel } from "./breadcrumb";
+import type { LinkDrawing, LinkPosition } from "./connections";
 import {
   menuPoint,
   type RiverMenuEntry,
@@ -194,6 +195,7 @@ import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
   BUNDLE_DIALOG,
+  CONNECTIONS,
   CONVERSATION_CHAT_DIALOG,
   came,
   FEATURE_STONE,
@@ -242,7 +244,7 @@ import { type SearchAnswer, type SearchState, useCypherHelp, useSearch } from ".
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
 import { talkBounds, writingBounds, writingLayout } from "./writing-layout";
-import { LaterWritingPreview } from "./writing-preview-later";
+import { LaterWritingPreview, useRowLinks } from "./writing-preview-later";
 import { WritingStone } from "./writing-stone";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
@@ -459,6 +461,11 @@ function JourneyMap(
     FoundProps &
     PlacesProps & {
       atlas: Atlas | null;
+      connections: ReturnType<typeof CONNECTIONS.get>;
+      subject: Selection | null;
+      onLinks(hit: FinderHit): void;
+      onVisit(hit: FinderHit): void;
+      onPosition(position: LinkPosition): void;
       onSelectionRows?: (rows: SelectionRow[]) => void;
       ambience: Ambience;
       finder: Finder;
@@ -561,6 +568,10 @@ function JourneyMap(
     [measured, id, bottomReserve, filled],
   );
   const browsing = writing !== null && found === null && place === null;
+  const { connections: Connections, subject } = props;
+  const connected = browsing && subject?.connections;
+  const counts = useRowLinks(browsing && !connected ? atlas : null, finder.results);
+  const links = counts?.button;
   /** The open conversation stands where the preview and the neighbours do. */
   const talking = writing !== null && props.talk?.open === true;
   const { flags: flagBoxes, room } = useMemo(
@@ -1162,6 +1173,8 @@ function JourneyMap(
         measure={measure}
         cutout={landscape.recordsCutout}
         root={depth === 1}
+        linksUnavailable={counts?.unavailable}
+        links={links && ((hit) => links(hit, props.onLinks))}
         reading={browsing}
         previewRow={previewNode?.id}
         hasChildren={hasChildren}
@@ -1232,6 +1245,110 @@ function JourneyMap(
         onPreview={at === "right" ? () => preloadArt(LANDSCAPES[next].art) : undefined}
       />
     );
+  const draw = (drawing?: LinkDrawing) => (
+    <WritingStone
+      face={drawing?.face ?? placed.filter((p) => p.place === "river").map(renderStone)}
+      upstream={placed.filter((p) => p.place === "parent").map(renderStone)}
+      side={
+        drawing ? (
+          drawing.side
+        ) : talking ? null : (
+          <>
+            {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
+            {writing && previewNode && (
+              <LaterWritingPreview
+                key={previewNode.id}
+                node={previewNode}
+                hit={previewHit}
+                links={previewHit && links?.(previewHit, props.onLinks, true)}
+                stone={previewStone}
+                bounds={writing.side}
+                canOpen={
+                  previewNode.kind === "Collection" ||
+                  previewNode.source !== undefined ||
+                  windowsOpen !== false
+                }
+                onOpen={() => {
+                  if (!previewHit) onActivate(previewNode.id, "right");
+                  else if (previewNode.kind === "Collection") onPickHit(previewHit);
+                  else onOpenRow(previewNode, previewHit.path);
+                }}
+                onMenu={(event) => {
+                  if (previewNode.kind === "Collection") {
+                    const card = previewStone ?? pageStone;
+                    if (previewHit)
+                      onStoneContextMenu(
+                        event,
+                        syntheticChildStone(previewHit, frame.focus, previewStone),
+                        "right",
+                      );
+                    else if (card) onStoneContextMenu(event, card, "right");
+                  } else
+                    onRowContextMenu(
+                      event,
+                      previewNode,
+                      previewHit?.collection?.id ?? frame.focus,
+                      previewHit,
+                    );
+                }}
+                onInspect={() => {
+                  if (previewHit) props.onInspectHit(previewHit);
+                }}
+              />
+            )}
+            {place !== null && feature !== null && (
+              <feature.PlaceBank
+                links={place.face.links}
+                boxes={placeBoxes}
+                onTarget={props.onNeighbour}
+                driveOf={driveOf}
+              />
+            )}
+          </>
+        )
+      }
+      askBounds={props.talk === null || props.talk.open ? undefined : writing?.ask}
+      ask={props.talk?.draw}
+      edges={
+        drawing ? (
+          drawing.edges
+        ) : (
+          <RiverEdges
+            key={riverId}
+            // Their ends stand where the conversation is.
+            edges={talking ? NO_EDGES : edges}
+            onName={props.onEdgeName}
+            titleOf={props.edgeTitle}
+          />
+        )
+      }
+      bank={
+        <>
+          {writing && (
+            <button
+              type="button"
+              className="writing-light"
+              style={writing.house}
+              onClick={ambience.cycleLight}
+              aria-label={`Change light at the house, now ${LIGHT_LABEL[ambience.light]}`}
+              title="Change light (L)"
+            >
+              <Sun size={15} aria-hidden />
+              {LIGHT_LABEL[ambience.light]}
+            </button>
+          )}
+          <PlaceFlags
+            flags={flags}
+            boxes={flagBoxes}
+            motion={ambience.motion}
+            onGo={props.onFlag}
+            onReading={props.onFlagReading}
+            onMenu={props.onFlagMenu}
+          />
+        </>
+      }
+    />
+  );
   return (
     <>
       <div
@@ -1272,101 +1389,33 @@ function JourneyMap(
         onTransitionEnd={measure}
       >
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
-        <WritingStone
-          face={placed.filter((p) => p.place === "river").map(renderStone)}
-          upstream={placed.filter((p) => p.place === "parent").map(renderStone)}
-          side={
-            talking ? null : (
-              <>
-                {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
-                {writing && previewNode && (
-                  <LaterWritingPreview
-                    key={previewNode.id}
-                    node={previewNode}
-                    hit={previewHit}
-                    stone={previewStone}
-                    bounds={writing.side}
-                    canOpen={
-                      previewNode.kind === "Collection" ||
-                      previewNode.source !== undefined ||
-                      windowsOpen !== false
-                    }
-                    onOpen={() => {
-                      if (!previewHit) onActivate(previewNode.id, "right");
-                      else if (previewNode.kind === "Collection") onPickHit(previewHit);
-                      else onOpenRow(previewNode, previewHit.path);
-                    }}
-                    onMenu={(event) => {
-                      if (previewNode.kind === "Collection") {
-                        const card = previewStone ?? pageStone;
-                        if (previewHit)
-                          onStoneContextMenu(
-                            event,
-                            syntheticChildStone(previewHit, frame.focus, previewStone),
-                            "right",
-                          );
-                        else if (card) onStoneContextMenu(event, card, "right");
-                      } else
-                        onRowContextMenu(
-                          event,
-                          previewNode,
-                          previewHit?.collection?.id ?? frame.focus,
-                          previewHit,
-                        );
-                    }}
-                    onInspect={() => {
-                      if (previewHit) props.onInspectHit(previewHit);
-                    }}
-                  />
-                )}
-                {place !== null && feature !== null && (
-                  <feature.PlaceBank
-                    links={place.face.links}
-                    boxes={placeBoxes}
-                    onTarget={props.onNeighbour}
-                    driveOf={driveOf}
-                  />
-                )}
-              </>
-            )
-          }
-          askBounds={props.talk === null || props.talk.open ? undefined : writing?.ask}
-          ask={props.talk?.draw}
-          edges={
-            <RiverEdges
-              key={riverId}
-              // Their ends stand where the conversation is.
-              edges={talking ? NO_EDGES : edges}
-              onName={props.onEdgeName}
-              titleOf={props.edgeTitle}
-            />
-          }
-          bank={
-            <>
-              {writing && (
-                <button
-                  type="button"
-                  className="writing-light"
-                  style={writing.house}
-                  onClick={ambience.cycleLight}
-                  aria-label={`Change light at the house, now ${LIGHT_LABEL[ambience.light]}`}
-                  title="Change light (L)"
-                >
-                  <Sun size={15} aria-hidden />
-                  {LIGHT_LABEL[ambience.light]}
-                </button>
-              )}
-              <PlaceFlags
-                flags={flags}
-                boxes={flagBoxes}
-                motion={ambience.motion}
-                onGo={props.onFlag}
-                onReading={props.onFlagReading}
-                onMenu={props.onFlagMenu}
-              />
-            </>
-          }
-        />
+        {connected && writing && atlas && subject?.node && Connections ? (
+          <Connections
+            key={subject.id}
+            atlas={atlas}
+            file={subject.node}
+            revision={frame.revision}
+            cutout={landscape.recordsCutout}
+            layout={writing}
+            talking={talking}
+            position={connected}
+            onPosition={props.onPosition}
+            onBack={props.onCameFrom}
+            onVisit={props.onVisit}
+            onMenu={(event) =>
+              subject.node && onRowContextMenu(event, subject.node, subject.holder ?? frame.focus)
+            }
+            onOpen={
+              subject.node.source !== undefined || windowsOpen !== false
+                ? () => subject.node && onOpenRow(subject.node, subject.path)
+                : undefined
+            }
+          >
+            {draw}
+          </Connections>
+        ) : (
+          draw()
+        )}
         {props.talk?.open && props.talk.draw(talkBounds(writing, size, bottomReserve))}
         {showBankTrack && bankMetrics !== null && (
           <div
@@ -1411,7 +1460,8 @@ function JourneyMap(
             />
           </div>
         )}
-        {!talking &&
+        {!connected &&
+          !talking &&
           (!sources || !writing) &&
           effectiveBank !== undefined &&
           effectiveBank.total > 0 &&
@@ -1543,6 +1593,7 @@ function siblings(map: HTMLElement, target: HTMLElement, frame: GraphRiverOutput
 
 /** The row the person selected: its node when known, and the stone (collection) it was picked in. */
 interface Selection {
+  connections?: LinkPosition;
   id: string;
   holder: string | null;
   node: GraphRiverNodeVm | null;
@@ -2422,7 +2473,12 @@ export default function RiverView({
     const to = folder ? hit.node.id : (hit.collection?.id ?? frame.focus);
     const there = frame.focus.split("+").includes(to) || to === frame.focus;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
-    const onIt = there && onPlace === null && !standing && (folder || selectedRow === hit.node.id);
+    const onIt =
+      !selection?.connections &&
+      there &&
+      onPlace === null &&
+      !standing &&
+      (folder || selectedRow === hit.node.id);
     if (!onIt) walk.leave(through);
     leaveFilter();
     keepIncomingOf(null);
@@ -2650,6 +2706,10 @@ export default function RiverView({
   );
 
   const feature = usePressed(FEATURE_STONE, placeHere !== null || places.inFolder !== null, {
+    refuse: setRefusal,
+  });
+  const Connections = usePressed(CONNECTIONS, !!selection?.connections, {
+    close: walk.goBack,
     refuse: setRefusal,
   });
   // A found file that is not on the map has an inspector of its own.
@@ -2885,6 +2945,7 @@ export default function RiverView({
       walk.toUnder();
       return;
     }
+    if (frame?.focus === node.id && selection?.connections) return walk.goBack();
     if (frame !== null && node.id !== frame.focus) {
       walk.leave();
       walk.toMap(node.id);
@@ -3539,7 +3600,14 @@ export default function RiverView({
   };
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (frame === null || event.defaultPrevented) return;
-    if (event.key === "Escape" && current && !standing && placeHere === null && filtering) {
+    if (
+      event.key === "Escape" &&
+      current &&
+      !standing &&
+      placeHere === null &&
+      !selection?.connections &&
+      filtering
+    ) {
       event.preventDefault();
       closeFilter();
       return;
@@ -3652,6 +3720,7 @@ export default function RiverView({
           setInspector(false);
           return;
         }
+        if (selection?.connections) return walk.goBack();
         setSelection(null);
         river.showIncoming(null);
         focusStone(frame.focus);
@@ -4626,6 +4695,7 @@ export default function RiverView({
                 }
                 if (
                   selectedRow !== null &&
+                  !selection?.connections &&
                   event.target instanceof Element &&
                   event.target.closest(
                     ".journey-search, .journey-stone, .journey-label, .journey-water-inspector, .journey-bank-pager, .journey-bank-track, .journey-spike-layer, button, a, input, select, textarea, [role='link']",
@@ -4708,6 +4778,23 @@ export default function RiverView({
               )}
               {frame !== null && (
                 <JourneyMap
+                  connections={Connections}
+                  subject={selection}
+                  onLinks={(hit) => {
+                    walk.leave(hit.node.id);
+                    keepIncomingOf(null);
+                    setSelection({
+                      id: hit.node.id,
+                      holder: hit.collection?.id ?? frame.focus,
+                      node: hit.node,
+                      path: hit.path,
+                      connections: { offset: 0 },
+                    });
+                  }}
+                  onVisit={goNode}
+                  onPosition={(connections) =>
+                    selection && setSelection({ ...selection, connections })
+                  }
                   onSelectionRows={pairing ? updateJourneyRows : undefined}
                   frame={frame}
                   atlas={atlas}
@@ -4894,7 +4981,14 @@ export default function RiverView({
                   onToggleIncoming={() => {
                     // Its links are drawn on the map: the file is shown there first.
                     if (picked?.placed != null) showOnMap(picked.placed, picked.drive);
-                    else river.showIncoming(incomingShown ? null : inspected);
+                    else {
+                      if (selection?.connections) {
+                        walk.leave();
+                        setSelection({ ...selection, connections: undefined });
+                        setReveal(selection.id);
+                      }
+                      river.showIncoming(incomingShown ? null : inspected);
+                    }
                   }}
                   onOpenLink={openLink}
                   openAddress={shell?.openAddress}

@@ -32,7 +32,7 @@ import type {
   GraphVocabularyOutput,
   Vocabulary,
 } from "@/lib/core/gen/operations";
-import { findNodes, riverRevision, TEAM_DOMAIN, viewNode } from "./river-fixture";
+import { findNodes, RIVER_IDS, riverRevision, TEAM_DOMAIN, viewNode } from "./river-fixture";
 
 type Value = string | number | boolean | string[];
 
@@ -171,6 +171,20 @@ function build(target: Vocabulary["target"]): Graph {
     if (n % 5 === 2) link(file, files[(n * 7) % files.length]);
     if (n % 10 === 4) link(file, files[(n * 3) % 12]);
   });
+  const walk = things.get(RIVER_IDS.harborWalk);
+  const winter = things.get(RIVER_IDS.winterLight);
+  if (walk && winter) {
+    const add = (type: string, id: string) => {
+      const other = things.get(id);
+      if (other) join(type, walk, other);
+    };
+    add("okf:sources", "f-2026-2");
+    add("okf:sources", "f-2026-3");
+    add("keeper:variant_of", RIVER_IDS.dawnSurvey);
+    add("okf:superseded_by", RIVER_IDS.winterLight);
+    add("harbor:survey", RIVER_IDS.pierSchedule);
+    for (let i = 2; i < 17; i++) link(things.get(`f-2026-${i}`), winter);
+  }
   return { things: [...things.values(), ...tags.values()], edges };
 }
 
@@ -805,14 +819,57 @@ export function stopped(input: Cypher): GraphCypherOutput {
   };
 }
 
+/** The writing stone's parameterized queries, over the same edges as the panel. */
+function connections(graph: Graph, input: Cypher): Table | null {
+  if (!input.params || !input.query.includes("NOT type(r) IN ['contains', 'HAS_TAG']")) return null;
+  const { ids, file } = JSON.parse(input.params);
+  const edges = graph.edges.filter((edge) => edge.type !== CONTAINS && edge.type !== HAS_TAG);
+  if (Array.isArray(ids) && input.query.includes("count(DISTINCT r) AS links")) {
+    const counts = new Map<string, number>();
+    for (const edge of edges)
+      for (const id of new Set([edge.from.id, edge.to.id]))
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+    return {
+      columns: ["file", "links"],
+      rows: ids
+        .filter((id) => counts.has(id))
+        .map((id) => [cell.value(id), cell.value(counts.get(id) ?? 0)]),
+    };
+  }
+  if (typeof file === "string" && input.query.includes("r.id AS edge")) {
+    const skip = Number(/SKIP (\d+)/.exec(input.query)?.[1] ?? 0);
+    return {
+      columns: ["edge", "r", "other"],
+      rows: edges
+        .filter(({ from, to }) => from.id === file || to.id === file)
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .slice(skip)
+        .map(({ id, type, from, to }) => [
+          cell.value(id),
+          {
+            kind: "relation",
+            value: id,
+            text: type,
+            nodes: [],
+            relations: [{ id, relation: type, from: from.id, to: to.id }],
+          },
+          cell.node(from.id === file ? to : from),
+        ]),
+    };
+  }
+  return null;
+}
+
 export function runCypher(input: Cypher): GraphCypherOutput {
   const { graph, names, revision } = graphOf(input);
-  const problem = problemWith(input.query, names);
+  const connected = connections(graph, input);
+  const problem = connected ? null : problemWith(input.query, names);
   let table: Table = { columns: [], rows: [] };
   if (problem === null && input.check !== true) {
     const sentence = fromQuery(input.query, names);
     const question = findTemplate(input.query, names);
-    if (sentence !== null) table = runSentence(graph, sentence);
+    if (connected) table = connected;
+    else if (sentence !== null) table = runSentence(graph, sentence);
     else if (question !== null) table = runQuestion(graph, question.template.id, question.blanks);
     else {
       const kind = /\(\w*:(\w+)/.exec(input.query)?.[1] ?? "Resource";
