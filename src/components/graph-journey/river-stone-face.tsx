@@ -43,15 +43,14 @@ import type { NodeRefResolver } from "@/components/a2ui/node-ref-context";
 import type { StoneNotebook } from "@/components/keeperbook/river/river-parts";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { JOURNEY_FINDER_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
-import type { PagePlace } from "@/lib/stores/keeperbook";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
 import { ALL_DRIVES, type Atlas, type Overview } from "./atlas";
-import { DriveToggles, NodeDrives } from "./drive-marks";
+import { DriveLookContext, DriveToggles, NodeDrives } from "./drive-marks";
 import { MAX_TEXT } from "./find-rules";
 import { Filters, Highlighted } from "./finder";
 import { overviewLines, type Rect, shortDate } from "./layout";
-import { PagePartsContext } from "./page-parts";
+import { type MaybeNotebook, NO_PAGE_PARTS } from "./page-parts";
 import { STONE_OVERVIEW, TOPIC_LIST, usePressed } from "./pressed";
 import { Said } from "./said";
 import { LocationFlag } from "./stone";
@@ -93,11 +92,6 @@ export interface KeptTops {
 }
 
 export const NO_TOPS: KeptTops = { entries: { key: "", top: 0 }, matches: { key: "", top: 0 } };
-
-export interface MaybeNotebook {
-  at: { server: string; domain: string; node: string };
-  onOpenPage(page: PagePlace): Promise<void>;
-}
 
 export interface RiverStoneFaceProps {
   atlas: Atlas | null;
@@ -204,7 +198,7 @@ export function RiverStoneFace({
   const Unfolding = usePressed(STONE_OVERVIEW, overview !== undefined && folded === null, {
     refuse: setFolded,
   });
-  const parts = useContext(PagePartsContext);
+  const { pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
   /** Why no page was made, or what a notebook is shown with did not come. */
   const [unmade, setUnmade] = useState<string | null>(null);
   const refuseMade = useMemo(() => ({ refuse: setUnmade }), []);

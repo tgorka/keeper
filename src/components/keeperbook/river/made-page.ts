@@ -1,6 +1,6 @@
 /** A page that was made this moment, on its way to the map: the river opens files by their entry in the drive. */
 import { goToView } from "@/lib/go-to-view";
-import { presentId } from "@/lib/keeperbook/session/open-page";
+import { presentId, unsentHere } from "@/lib/keeperbook/session/open-page";
 import { isLocalId } from "@/lib/keeperbook/session/page-session";
 import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
 
@@ -8,12 +8,16 @@ import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
 const NAMED_MS = 4_000;
 const LOOK_MS = 100;
 
-/** The entry the drive gave `page`; `null` while it has given none, as without a connection. */
+/** Whether the drive has no file of it yet. One that waits in this device's queue has a name already, and is not there. */
+const isUnborn = (entry: string): boolean =>
+  isLocalId(entry) || unsentHere().some(({ entryId, unborn }) => unborn && entryId === entry);
+
+/** The entry the drive gave `page`; `null` while it has no file of it, as without a connection. */
 export async function entryOfMade(page: PagePlace, within = NAMED_MS): Promise<string | null> {
   const until = Date.now() + within;
   for (;;) {
     const entry = presentId(page, page.entryId);
-    if (!isLocalId(entry)) return entry;
+    if (!isUnborn(entry)) return entry;
     if (Date.now() >= until) return null;
     await new Promise((resolve) => setTimeout(resolve, LOOK_MS));
   }

@@ -3,7 +3,10 @@
  * wanted: a page's preview, a notebook's shelf and bar, a page's facts. Absent where the shell has none, as on the web; then a
  * page is a file like any other.
  */
-import { createContext } from "react";
+import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
+import { mayBeNotebook, pageRowTitle } from "@/lib/keeperbook/river/page-row";
+import type { PagePlace } from "@/lib/stores/keeperbook";
+import type { Atlas, FinderHit, Place } from "./atlas";
 import { type PressedPart, pressedPart } from "./pressed";
 import type { JourneyShell } from "./shell-port";
 
@@ -46,4 +49,45 @@ export function pagePartsOf(port: Port | undefined): PageParts {
 /** Whether there are any. */
 export const hasPageParts = (parts: PageParts): boolean => parts !== NO_PAGE_PARTS;
 
-export const PagePartsContext = createContext<PageParts>(NO_PAGE_PARTS);
+interface NodeAt {
+  server: string;
+  domain: string;
+  node: string;
+}
+const lies = ({ drive, id }: Place): NodeAt => ({
+  server: drive.server,
+  domain: drive.domain,
+  node: id,
+});
+
+/** Where the page `hit` is lies, for what Keeperbook says of it; `null` for any other file, or where nothing says it. */
+export const pageAt = (
+  parts: PageParts,
+  hit: FinderHit | null | undefined,
+  at: Place | null,
+): NodeAt | null =>
+  hit != null &&
+  at !== null &&
+  hasPageParts(parts) &&
+  pageRowTitle(hit.node.title, hit.fileExtension) !== null
+    ? lies(at)
+    : null;
+
+export interface MaybeNotebook {
+  at: NodeAt;
+  /** Opens a page the map may have no node of yet. */
+  onOpenPage(page: PagePlace): Promise<void>;
+}
+
+/** The stone `id` where it may be a notebook: a folder of one drive in a folder of that name. */
+export function maybeNotebook(
+  path: readonly GraphRiverNodeVm[],
+  atlas: Atlas | null,
+  id: string,
+  onOpenPage: MaybeNotebook["onOpenPage"] | undefined,
+): MaybeNotebook | null {
+  const above = path[path.findIndex((node) => node.id === id) - 1];
+  if (onOpenPage === undefined || !mayBeNotebook(above?.title)) return null;
+  const places = atlas?.placesOf(id) ?? [];
+  return places.length === 1 ? { at: lies(places[0]), onOpenPage } : null;
+}

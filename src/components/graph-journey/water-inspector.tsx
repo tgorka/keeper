@@ -62,10 +62,10 @@ import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import { DriveMark } from "./drive-marks";
+import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
 import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
-import { PagePartsContext } from "./page-parts";
+import { NO_PAGE_PARTS } from "./page-parts";
 import { usePressed } from "./pressed";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
@@ -520,7 +520,11 @@ const NOBODY = { refuse() {} };
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources, page = null } = props;
-  const PageFacts = usePressed(useContext(PagePartsContext).facts, page !== null, NOBODY);
+  const PageFacts = usePressed(
+    (useContext(DriveLookContext).pages ?? NO_PAGE_PARTS).facts,
+    page !== null,
+    NOBODY,
+  );
   const inspector = useInspector(props.drive, props.node, props.tick);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;

@@ -5,7 +5,7 @@ import { logFailure } from "@/lib/failure";
 import type { Atlas, FinderHit } from "./atlas";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import { type Rect, shortDate } from "./layout";
-import { hasPageParts, PagePartsContext } from "./page-parts";
+import { NO_PAGE_PARTS, pageAt } from "./page-parts";
 import { usePressed } from "./pressed";
 import { Said } from "./said";
 import { Boulder, fileType } from "./stone-face";
@@ -37,10 +37,10 @@ export function WritingPreview({
   onMenu,
   onInspect,
 }: Props) {
-  const { atlas, hidden } = useContext(DriveLookContext);
+  const { atlas, hidden, pages: parts = NO_PAGE_PARTS } = useContext(DriveLookContext);
   const [details, show] = useState<Details>(null);
   const folder = node.kind === "Collection";
-  const { Icon, tone, badge } = fileType({
+  const { Icon, badge } = fileType({
     title: node.title,
     extension: hit?.fileExtension,
     collection: folder,
@@ -62,9 +62,7 @@ export function WritingPreview({
       cancelAnimationFrame(pending);
     };
   }, [atlas, hidden, node, stone]);
-  const parts = useContext(PagePartsContext);
-  const [place] = atlas?.placesOf(node.id) ?? [];
-  const page = tone === "page" && place !== undefined && hasPageParts(parts) ? place : null;
+  const page = pageAt(parts, hit, atlas?.placesOf(node.id)[0] ?? null);
   // Until its picture is here, and where it does not come, a page is told as any file.
   const PagePreview = usePressed(parts.preview, page !== null, NOBODY);
   const count = details?.count;
@@ -86,11 +84,7 @@ export function WritingPreview({
       <Boulder cutout="floor-fern" />
       <div className="writing-caption">
         {page !== null && PagePreview !== null ? (
-          <PagePreview
-            at={{ server: page.drive.server, domain: page.drive.domain, node: page.id }}
-            title={node.title}
-            date={date}
-          />
+          <PagePreview at={page} title={node.title} date={date} />
         ) : (
           <>
             <p className="writing-kind">

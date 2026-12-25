@@ -1,0 +1,426 @@
+/**
+ * Keeperbook on the real map (story 3.4): a real page over the fake drive on the writing stone, whose the keys are, what
+ * is shown to a room, and what the river draws of notebooks and pages.
+ */
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as riverParts from "@/components/keeperbook/river/river-parts";
+import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core";
+import { filesReadonlyGet } from "@/lib/ipc/client";
+import { createPageModel } from "@/lib/keeperbook/page-model";
+import { FakeDrive } from "@/lib/keeperbook/session/fake-drive";
+import { journalStore } from "@/lib/keeperbook/session/journal-store";
+import type { MemoryDisk } from "@/lib/keeperbook/session/memory-store";
+import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+import { keeperbookStore } from "@/lib/stores/keeperbook";
+import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
+import { rig, settle, shellWith } from "@/test/river-map-rig";
+import { entryName, mapStrings, pagesOnTheRiver } from "../../../../dev/keeperbook-river-fixture";
+import { TEAM_IDS } from "../../../../dev/river-fixture";
+import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
+import { LeafViewer } from "../leaf-viewer";
+import RiverView from "../river-view";
+import type { JourneyShell } from "../shell-port";
+
+const at = vi.hoisted(() => ({ drive: null as unknown }));
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+vi.mock("@/lib/go-to-view", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/go-to-view")>()),
+  goToView: vi.fn(() => true),
+}));
+vi.mock("@/lib/ipc/client", async (importOriginal) => {
+  const reads = () => (at.drive as FakeDrive).reads;
+  return {
+    ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+    connectionOrigin: vi.fn(async () => null),
+    settingsPublication: vi.fn(async () => null),
+    filesReadonlyGet: vi.fn(),
+    filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
+    filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
+    filesReadonlyRoots: async () => [
+      { domain: "neuradrive", drive: "main", write: { writable: true, reason: null } },
+    ],
+    hqStatusSubscribe: vi.fn(async (told: (status: unknown) => void) => {
+      told({ databases: [{ name: "neuradrive", state: "connected" }] });
+      return "status";
+    }),
+    hqStatusUnsubscribe: vi.fn(async () => {}),
+  };
+});
+vi.mock("@/lib/keeperbook/session/journal-store", async (importOriginal) => {
+  const { MemoryDisk, MemoryLocks } = await import("@/lib/keeperbook/session/memory-store");
+  const [disk, locks] = [new MemoryDisk(), new MemoryLocks()];
+  return {
+    ...(await importOriginal<typeof import("@/lib/keeperbook/session/journal-store")>()),
+    journalStore: () => disk,
+    journalLocks: () => locks,
+  };
+});
+// Pictures need a canvas; their own tests have one.
+vi.mock("@/lib/keeperbook/thumbnail", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/keeperbook/thumbnail")>()),
+  pageThumbnail: async () => null,
+}));
+
+let drive: FakeDrive;
+const disk = () => journalStore() as MemoryDisk;
+/** The window has one shelf for all tests, and it asks whoever answers now. */
+let answers: CoreClient;
+const client = {
+  call: (...asked: Parameters<CoreClient["call"]>) => answers.call(...asked),
+  watch: (...asked: Parameters<CoreClient["watch"]>) => answers.watch(...asked),
+} as CoreClient;
+
+beforeEach(() => {
+  vi.stubGlobal("localStorage", undefined);
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(function (this: Element) {
+    return this.classList.contains("journey-plane") ? 1260 : 532;
+  });
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (this: Element) {
+    return this.classList.contains("journey-plane") ? 910 : 392;
+  });
+  // biome-ignore lint/suspicious/noDocumentCookie: forgets what the test before chose
+  document.cookie = "keeper_keeperbook_shelves=; max-age=0; path=/";
+  keeperbookStore.getState().closePage();
+});
+afterEach(async () => {
+  cleanup();
+  const kept = disk();
+  kept.broken = false;
+  await settle(400);
+  for (const all of [kept.headsKept, kept.texts, kept.acts, kept.picturesKept]) all.clear();
+  resetLeafDraftsForTest();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+/** A drive of its own for each test: the window's shelf and its open pages know files by their ids. */
+let tests = 0;
+const book = () => `Fieldwork ${tests}`;
+const bookNode = () => `kbn-fieldwork-${tests}`;
+const idOf = (name: string) => `${name}-${tests}`;
+const file = () => drive.files.get(idOf("north"));
+const strokes = () =>
+  (drive.live.get(idOf("north"))?.text ?? file()?.text ?? "").match(/<svg /g) ?? [];
+
+async function atBook(more: Partial<JourneyShell> = {}, fresh = true) {
+  if (fresh) {
+    tests += 1;
+    drive = new FakeDrive("main");
+    at.drive = drive;
+    drive.graph = true;
+    for (const folder of ["wiki", "wiki/notebooks", `wiki/notebooks/${book()}`])
+      drive.folders.add(folder);
+    for (const [id, title] of [
+      ["north", "North ridge"],
+      ["lake", "Lake at noon"],
+    ]) {
+      drive.file(
+        idOf(id),
+        `wiki/notebooks/${book()}/${title}.page.html`,
+        page([band("b1", words("w1", `About ${title}`)), band("b2"), band("b3")], title),
+      );
+    }
+  }
+  const ask = drive.client.call as (operation: string, input: unknown) => Promise<unknown>;
+  let pages: ReturnType<typeof pagesOnTheRiver> | null = null;
+  const transport = rig({
+    answer: (operation, input) => {
+      const { node, target } = (input ?? {}) as { node?: string; target?: { domain?: string } };
+      const mine = pages?.call(operation, input, ask);
+      if (mine !== undefined) return mine;
+      if (target?.domain !== "neuradrive") return undefined;
+      if (operation.startsWith("files."))
+        return ask(operation, input).then((answer) =>
+          operation === "files.ls" ? mapStrings(answer, entryName) : answer,
+        );
+      if (operation === "graph.view_node" && node?.startsWith("kbn-") && node !== bookNode())
+        return pages?.view(node, viewed(node));
+      return undefined;
+    },
+  });
+  answers = coreClient();
+  resetCoreClientForTest(client);
+  pages = pagesOnTheRiver(drive, () => transport.emit());
+  const viewed = (node: string) => ({
+    ok: true,
+    node: { id: node, title: "", kind: "Resource" },
+    parent: { id: bookNode(), title: book(), kind: "Collection" },
+    locator: { kind: "internal", management: "drive", locator: null, entry_id: null, format: null },
+    properties: [],
+    tags: [],
+    incoming: [],
+    incoming_total: 0,
+  });
+  vi.mocked(filesReadonlyGet).mockImplementation(async (_domain, id) => ({
+    name: drive.files.get(id)?.path.split("/").pop() ?? "",
+    media_type: "text/html",
+    size_bytes: 10,
+    fetched: false,
+  }));
+  const shell: JourneyShell = {
+    ...shellWith(placesPort(placesFixture(0), docFixture(0))),
+    LeafViewer,
+    keeperbook: riverParts,
+    nodeOfEntry: async (_domain, entry) => pages?.nodeOf(entry) ?? null,
+    ...more,
+  };
+  const view = render(
+    <RiverView
+      shell={shell}
+      focus={{ domain: "neuradrive", node: bookNode(), server: "https://hq.example" }}
+    />,
+  );
+  await screen.findByRole("list", { name: `${book()} entries` });
+  await waitFor(() => expect(row(idOf("north"))).not.toBeNull());
+  return { ...view, transport };
+}
+const box = () => document.querySelector<HTMLElement>(".journey-file-box");
+const room = () => box()?.dataset.room ?? null;
+const bar = () => box()?.querySelector<HTMLElement>(".journey-file-bar") ?? null;
+const row = (entry: string) =>
+  document.querySelector<HTMLElement>(`.journey-face [data-row="kbn-${entry}"]`);
+const paper = () => screen.getByRole("region", { name: "Writing area" });
+const inBar = (name: string | RegExp) => within(bar() as HTMLElement).getByRole("button", { name });
+const zoom = () => inBar(/^Fit width/).getAttribute("aria-label");
+const river = () => document.querySelector<HTMLElement>('[data-place="river"]')?.dataset.stone;
+
+async function openPage(entry = idOf("north")) {
+  const one = row(entry) as HTMLElement;
+  fireEvent.click(one);
+  fireEvent.doubleClick(row(entry) as HTMLElement);
+  await waitFor(() => expect(room()).toBe("stone"));
+  await screen.findByRole("region", { name: "Writing area" }, { timeout: 8000 });
+  await screen.findByRole("button", { name: "Undo" });
+}
+/** Somebody with a pen, as far as the page's own surface is concerned. */
+function draw(id: number) {
+  const send = (name: string, x: number, buttons: number) => {
+    const event = new MouseEvent(name, { bubbles: true, cancelable: true });
+    const facts = {
+      pointerType: "pen",
+      pointerId: id,
+      clientX: x,
+      clientY: 60,
+      pressure: 0.5,
+      buttons,
+      button: 0,
+    };
+    for (const [key, value] of Object.entries(facts)) Object.defineProperty(event, key, { value });
+    act(() => void paper().dispatchEvent(event));
+  };
+  send("pointerdown", 100, 1);
+  send("pointermove", 140, 1);
+  send("pointermove", 180, 1);
+  send("pointerup", 180, 0);
+}
+
+describe("a page on the writing stone", () => {
+  it("has the frame's heading, state and controls, its own tools on the rock, and no header", async () => {
+    await atBook();
+    await openPage();
+    expect(bar()).toHaveTextContent("North ridge");
+    expect(bar()?.querySelector(".journey-file-badge")).toHaveTextContent("PAGE");
+    await waitFor(() => expect(bar()).toHaveTextContent(/Saved|Only you are editing/));
+    expect(inBar("Paper, Ruled")).toBeInTheDocument();
+    const tools = box()?.querySelector<HTMLElement>(".journey-file-tools") as HTMLElement;
+    expect(within(tools).getByRole("toolbar", { name: "Writing tools" })).toBeInTheDocument();
+    expect(screen.queryByRole("toolbar", { name: "Page" })).toBeNull();
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(room()).toBe("full"));
+    expect(box()?.querySelector(".journey-file-tools")).toBeNull();
+    expect(screen.getByRole("toolbar", { name: "Writing tools" })).toBeInTheDocument();
+  });
+
+  it("each key once: the page's with the focus in it, and the bar's heard for it from the bar", async () => {
+    await atBook();
+    await openPage();
+    const light = () => document.querySelector(".journey-view")?.getAttribute("data-light");
+    const [was, stone] = [light(), river()];
+    const places: [string, () => HTMLElement][] = [
+      ["the page", paper],
+      ["the bar", () => inBar("More")],
+      ["the tools", () => screen.getByRole("button", { name: "Eraser" })],
+    ];
+    for (const [where, target] of places) {
+      for (const [key, shiftKey, percent] of [
+        ["-", false, 80],
+        ["=", false, 100],
+        ["+", true, 125],
+        ["0", false, 100],
+      ] as const) {
+        act(() => target().focus());
+        fireEvent.keyDown(target(), { key, shiftKey });
+        await waitFor(() => expect(zoom(), `${where} ${key}`).toBe(`Fit width, ${percent}%`));
+        await settle(30);
+        expect(zoom(), `${where} ${key}, once`).toBe(`Fit width, ${percent}%`);
+      }
+    }
+    draw(1);
+    draw(2);
+    draw(3);
+    const own = () => box()?.querySelectorAll('[aria-label="Writing area"]').length;
+    expect(own()).toBe(1);
+    const model = () =>
+      createPageModel(drive.live.get(idOf("north"))?.text ?? "").doc.elements.size;
+    await waitFor(() => expect(model()).toBe(4));
+    for (const [left, target] of [
+      [3, () => inBar("More")],
+      [2, paper],
+    ] as const) {
+      act(() => target().focus());
+      fireEvent.keyDown(target(), { key: "z", ctrlKey: true });
+      await waitFor(() => expect(model()).toBe(left));
+      await settle(200);
+      expect(model()).toBe(left);
+    }
+    // Nothing of it was the map's.
+    act(() => paper().focus());
+    fireEvent.keyDown(paper(), { key: "l" });
+    fireEvent.keyDown(paper(), { key: "ArrowLeft" });
+    expect([light(), river(), room()]).toEqual([was, stone, "stone"]);
+  });
+
+  it("shown to a room it stands alone, and Escape brings the bar and the stone back", async () => {
+    await atBook();
+    await openPage();
+    const was = paper();
+    fireEvent.click(inBar("More"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Show as board" }));
+    await waitFor(() => expect(room()).toBe("full"));
+    await waitFor(() => expect(bar()).toBeNull());
+    expect(paper()).toBe(was);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(room()).toBe("stone"));
+    expect(bar()).not.toBeNull();
+    expect(paper()).toBe(was);
+  });
+
+  it("is left with ink the drive has not got, and has it when it is opened again", async () => {
+    await atBook();
+    await openPage();
+    drive.offline = true;
+    draw(1);
+    await waitFor(() => expect(disk().elements).toHaveLength(1));
+    fireEvent.click(inBar("Back to list"));
+    await waitFor(() => expect(box()).toBeNull());
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(strokes()).toHaveLength(0);
+    await openPage();
+    await waitFor(() => expect(inBar("Back to list")).toBeInTheDocument());
+    drive.back();
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 8000 });
+  });
+
+  it("asks before it goes with ink that nobody has, and stays when told to", async () => {
+    await atBook();
+    await openPage();
+    drive.offline = true;
+    disk().broken = true;
+    draw(1);
+    await settle(100);
+    fireEvent.click(inBar("Back to list"));
+    fireEvent.click(await screen.findByRole("button", { name: "Stay" }));
+    await settle(100);
+    expect(room()).toBe("stone");
+    fireEvent.click(inBar("Back to list"));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave anyway" }));
+    await waitFor(() => expect(box()).toBeNull());
+    // Even so it goes as soon as somebody takes it.
+    disk().broken = false;
+    drive.back();
+    await waitFor(() => expect(strokes()).toHaveLength(1), { timeout: 12_000 });
+  }, 25_000);
+});
+
+describe("a notebook on the river", () => {
+  it("is a list with its pages marked, the shelf one press away, and stays as it was left", async () => {
+    const { unmount } = await atBook();
+    expect(row(idOf("north"))).toHaveTextContent("PAGE");
+    expect(row(idOf("north"))).toHaveTextContent("Keeperbook page");
+    fireEvent.click(await screen.findByRole("button", { name: "Shelf" }));
+    const shelf = await screen.findByRole("list", { name: `Pages of ${book()}` });
+    expect(within(shelf).getAllByRole("link")).toHaveLength(2);
+    unmount();
+    await atBookAgain();
+    await screen.findByRole("list", { name: `Pages of ${book()}` });
+    fireEvent.click(screen.getByRole("button", { name: "List" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("list", { name: `Pages of ${book()}` })).toBeNull(),
+    );
+    expect(row(idOf("north"))).not.toBeNull();
+  });
+  const atBookAgain = async () => {
+    await atBook({}, false).catch(() => {});
+  };
+
+  it("opens a page from its tile, and leads back to the shelf", async () => {
+    await atBook();
+    fireEvent.click(await screen.findByRole("button", { name: "Shelf" }));
+    await screen.findByRole("list", { name: `Pages of ${book()}` });
+    fireEvent.click(screen.getByRole("button", { name: "Open North ridge" }));
+    await waitFor(() => expect(room()).toBe("stone"));
+    await screen.findByRole("region", { name: "Writing area" });
+    fireEvent.click(inBar("Back to list"));
+    await waitFor(() => expect(box()).toBeNull());
+    expect(screen.getByRole("list", { name: `Pages of ${book()}` })).toBeInTheDocument();
+  });
+
+  it("makes a page and opens it on the stone once the map has it", async () => {
+    await atBook();
+    fireEvent.click(await screen.findByRole("button", { name: "New page" }));
+    await waitFor(() => expect(room()).toBe("stone"), { timeout: 8000 });
+    await waitFor(() => expect(bar()).toHaveTextContent("Untitled 1"));
+    expect(keeperbookStore.getState().page).toBeNull();
+  });
+
+  it("without a connection it opens the new page in Keeperbook itself, to be written on at once", async () => {
+    await atBook();
+    const make = await screen.findByRole("button", { name: "New page" });
+    drive.offline = true;
+    fireEvent.click(make);
+    await waitFor(() => expect(keeperbookStore.getState().page?.title).toBe("Untitled 1"), {
+      timeout: 8000,
+    });
+    const { goToView } = await import("@/lib/go-to-view");
+    expect(goToView).toHaveBeenCalledWith("keeperbook");
+    drive.back();
+  });
+
+  it("other folders have no such bar, and neither has a map whose shell brings no Keeperbook", async () => {
+    await atBook({ keeperbook: undefined });
+    await settle(200);
+    expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+    // The mark is the river's own, and the page opens all the same.
+    expect(row(idOf("north"))).toHaveTextContent("PAGE");
+    cleanup();
+    await atBook();
+    await screen.findByRole("button", { name: "New page" });
+    fireEvent.click(document.querySelector('[data-place="parent"] [data-stone-button]') as Element);
+    await waitFor(() => expect(river()).toBe("kbn"));
+    await settle(200);
+    expect(screen.queryByRole("button", { name: "New page" })).toBeNull();
+    fireEvent.click(document.querySelector('[data-place="parent"] [data-stone-button]') as Element);
+    await waitFor(() => expect(river()).toBe(TEAM_IDS.wiki));
+  });
+
+  it("shows a page's top on the preview stone, and its paper in the Inspector", async () => {
+    await atBook();
+    fireEvent.click(row(idOf("north")) as HTMLElement);
+    const preview = await waitFor(() => {
+      const stone = document.querySelector<HTMLElement>("[data-preview]");
+      expect(stone?.querySelector(".kb-preview")).not.toBeNull();
+      return stone as HTMLElement;
+    });
+    expect(preview).toHaveTextContent("North ridge");
+    expect(preview).toHaveTextContent(/Page/);
+    fireEvent.click(within(preview).getByRole("button", { name: "Inspect" }));
+    const inspector = await waitFor(() => {
+      const found = document.querySelector<HTMLElement>(".journey-water-inspector");
+      expect(found).toHaveTextContent("PaperRuled");
+      return found as HTMLElement;
+    });
+    expect(inspector).toHaveTextContent("Keeperbook page");
+    expect(inspector).toHaveTextContent("PicturesNone");
+  });
+});
