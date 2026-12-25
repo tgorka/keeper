@@ -12,7 +12,6 @@ function list(height: number, reading = true) {
   vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(height);
   render(
     <FaceList
-      width={700}
       items={items}
       total={items.length}
       more={false}
