@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { platformStore } from "@/lib/stores/platform";
 import { KeeperbookPage } from "./index";
 import { fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
@@ -113,6 +114,54 @@ describe("the page's bars", () => {
     key("Escape");
     finger();
     expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+  });
+
+  describe("on a phone", () => {
+    const device = (phone: boolean, tablet = false) =>
+      platformStore.getState().applySnapshot({
+        urlForm: "scheme",
+        tablet,
+        disclosure: phone
+          ? {
+              heading: "On this iPhone",
+              lines: [],
+              docsUrl: "https://example.org",
+              docsLabel: "More",
+            }
+          : null,
+      });
+    afterEach(() => device(false));
+
+    it("the finger draws from the start, and Pen only waits for a pen", () => {
+      device(true);
+      open();
+      expect(surface.props?.tools).toMatchObject({ fingerDraws: true, penOnly: false });
+      finger();
+      expect(penOnly()).toBeNull();
+      finger("pen");
+      expect(penOnly()).toHaveAttribute("aria-pressed", "false");
+      act(() => surface.props?.onPenSeen?.());
+      expect(surface.props?.tools.fingerDraws).toBe(false);
+    });
+
+    it("Pen only left on stays on, with the way to switch it off", () => {
+      device(true);
+      const { unmount } = open();
+      finger("pen");
+      press("Pen only");
+      unmount();
+      open();
+      expect(surface.props?.tools).toMatchObject({ fingerDraws: false, penOnly: true });
+      expect(penOnly()).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("a tablet keeps its fingers for moving the page", () => {
+      device(true, true);
+      open();
+      expect(surface.props?.tools.fingerDraws).toBe(false);
+      finger();
+      expect(penOnly()).not.toBeNull();
+    });
   });
 
   it("Pen only is one press away, gives the pen a way to move the page, and stays on this device", () => {
