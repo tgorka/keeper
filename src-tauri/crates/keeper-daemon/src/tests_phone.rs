@@ -77,9 +77,9 @@ fn at() -> Value {
     json!({"server": TEST_SERVER, "domain": "tgdrive"})
 }
 
-/// D-108: the files module over the held domains, and no other module.
+/// D-108, D-116: the files module and the map over the held domains, and no other module.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_phone_binds_its_files_and_nothing_else() {
+async fn a_phone_binds_its_files_and_the_map_and_nothing_else() {
     let dir = tempfile::tempdir().expect("dir");
     let core = core();
     let shell = Arc::new(Shell::default());
@@ -102,7 +102,7 @@ async fn a_phone_binds_its_files_and_nothing_else() {
     assert!(!bind().await.expect("nothing changed"));
     assert!(core.bound(Duration::ZERO).await);
 
-    assert_eq!(modules(&core).await, ["app", "files", "link"]);
+    assert_eq!(modules(&core).await, ["app", "files", "graph", "link"]);
     assert_eq!(domains(&core).await, json!([at()]));
 
     let local = core.local();
@@ -139,7 +139,23 @@ async fn a_phone_binds_its_files_and_nothing_else() {
         .expect("files.live_join answers");
     assert_ne!(live["status"], "live", "{live}");
 
-    for id in ["graph.river", "notes.list", "jobs.list", "sessions.list"] {
+    // The map reads this device's rows: none came yet, and it says so.
+    let empty = local
+        .call("graph.river", json!({"target": at()}))
+        .await
+        .expect_err("no graph here yet");
+    assert_eq!(empty.reason, "graph_unavailable");
+    let views = core.runtime().shell_registry().views;
+    assert!(views.iter().any(|view| view.id == "journey"), "{views:?}");
+
+    for id in [
+        "graph.edit",
+        "graph.apply",
+        "graph.cypher",
+        "notes.list",
+        "jobs.list",
+        "sessions.list",
+    ] {
         let off = local.call(id, json!({})).await.expect_err("off on a phone");
         assert_eq!(off.reason, "unknown_operation", "{id}");
     }
