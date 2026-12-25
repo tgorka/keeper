@@ -10,25 +10,22 @@
  * transcript opens in the one dialog this module mounts with the shell.
  */
 import { toast } from "sonner";
-import { useStore } from "zustand";
-import { createStore } from "zustand/vanilla";
 import { TranscriptDialog } from "@/components/transcription/transcript-viewer";
 import { TranscriptionProgress } from "@/components/transcription/transcription-progress";
 import { transcriptionCancel } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import {
+  openTranscriptStore,
   pickFileToTranscribe,
   startTranscription,
   transcriptionJobLine,
   transcriptionRunning,
   transcriptionStore,
+  useOpenTranscriptPath,
 } from "@/lib/stores/transcription";
 
 /** The button the Recordings and Recording panes carry for the verb. */
-export const TRANSCRIBE_A_FILE_LABEL = "Transcribe a file…";
-
-/** The transcript the verb's toast opened, if any. */
-const openTranscriptStore = createStore<{ path: string | null }>()(() => ({ path: null }));
+export { TRANSCRIBE_A_FILE_LABEL } from "@/lib/stores/transcription";
 
 /** Follow one file's job in a toast until it ends, then start it. */
 async function transcribeWithToast(path: string): Promise<void> {
@@ -90,7 +87,7 @@ export async function transcribeAFile(): Promise<void> {
 
 /** Mounted once with the shell: where the toast's Open transcript lands. */
 export function TranscribeAFileHost() {
-  const path = useStore(openTranscriptStore, (s) => s.path);
+  const path = useOpenTranscriptPath();
   return (
     <TranscriptDialog path={path} onClose={() => openTranscriptStore.setState({ path: null })} />
   );

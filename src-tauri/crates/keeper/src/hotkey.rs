@@ -379,6 +379,20 @@ pub(crate) fn voice_shortcut(accelerator: &str) -> Option<Shortcut> {
     parse(accelerator)
 }
 
+/// The live boot-time voice shortcut gate: returns `Some(shortcut)` only when
+/// the session allows global shortcuts and `hotkey.voice` parses to a valid
+/// chord. When `None` (session refused, unset default, or malformed),
+/// [`install_voice`] returns without probing `voice_availability`.
+pub(crate) fn boot_voice_shortcut(
+    session_refusal: Option<&str>,
+    accelerator: &str,
+) -> Option<Shortcut> {
+    if session_refusal.is_some() {
+        return None;
+    }
+    voice_shortcut(accelerator)
+}
+
 /// Register the persisted voice accelerator with the OS at startup (Story
 /// 63.5). Reads `hotkey.voice` (absent/empty ⇒ unset: register **nothing**),
 /// parses it, and attaches [`on_voice_shortcut_event`].
@@ -391,7 +405,8 @@ pub(crate) fn voice_shortcut(accelerator: &str) -> Option<Shortcut> {
 /// chord that opens no microphone is the dead control AD-27 forbids.
 /// Best-effort exactly like the other three installs.
 pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(reason) = session_refusal() {
+    let refusal = session_refusal();
+    if let Some(reason) = &refusal {
         tracing::info!(%reason, "hotkey: voice shortcut not registered in this session");
         return;
     }
@@ -412,7 +427,7 @@ pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
             return;
         }
     };
-    let Some(shortcut) = voice_shortcut(&accelerator) else {
+    let Some(shortcut) = boot_voice_shortcut(refusal.as_deref(), &accelerator) else {
         if accelerator.is_empty() {
             tracing::debug!("hotkey: voice hotkey unset; registering nothing");
         } else {
@@ -720,6 +735,14 @@ mod tests {
         assert!(voice_shortcut("Super+Shift+Space").is_some());
         assert!(voice_shortcut("Foo+").is_none());
         assert!(voice_shortcut("NotAKey").is_none());
+    }
+
+    #[test]
+    fn boot_skips_voice_availability_probe_when_hotkey_unset_or_session_refused() {
+        assert!(boot_voice_shortcut(None, "").is_none());
+        assert!(boot_voice_shortcut(None, "Malformed+").is_none());
+        assert!(boot_voice_shortcut(Some("wayland"), "Control+Alt+V").is_none());
+        assert!(boot_voice_shortcut(None, "Control+Alt+V").is_some());
     }
 
     #[test]

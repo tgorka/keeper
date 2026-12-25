@@ -70,7 +70,7 @@
 //! twin pattern with the twin folded into the port).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use keeper_core::failure::FailureOperation;
 use keeper_core::registry;
@@ -124,11 +124,24 @@ struct Voice {
     /// can be announced to every window ([`VOICE_WAKE_EVENT`]). `None` only
     /// before boot.
     app: Option<AppHandle>,
+    /// Whether persisted voice settings (`voice.locale`, `voice.stop_phrase`)
+    /// and turn-model loading have been seeded from `data_dir` yet.
+    seeded: bool,
 }
 
-/// The single voice state for the process.
+/// Boot handles recorded during `.setup()` without touching SQLite,
+/// `platform_port()`, or `voice_availability` on the main startup path.
+struct BootConfig {
+    app: AppHandle,
+    data_dir: PathBuf,
+}
+
+static BOOT: Mutex<Option<BootConfig>> = Mutex::new(None);
+static VOICE: OnceLock<Mutex<Voice>> = OnceLock::new();
+
+/// The single voice state for the process, initialised lazily on first use.
 fn voice() -> MutexGuard<'static, Voice> {
-    static VOICE: std::sync::LazyLock<Mutex<Voice>> = std::sync::LazyLock::new(|| {
+    let lock = VOICE.get_or_init(|| {
         let port = platform_port();
         Mutex::new(Voice {
             turn: Turn::new(port.platform()),
@@ -140,14 +153,32 @@ fn voice() -> MutexGuard<'static, Voice> {
             sending_mark: None,
             data_dir: None,
             app: None,
+            seeded: false,
         })
     });
     // A poisoned lock means a transition panicked. The turn is a value the
     // next event overwrites and the watcher a channel; refusing every later
     // command would be the worse failure.
-    VOICE
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The booted `data_dir`, read without initialising [`VOICE`] or spawning the
+/// platform voice worker.
+fn boot_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = BOOT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|cfg| cfg.data_dir.clone())
+    {
+        return Some(dir);
+    }
+    VOICE.get().and_then(|lock| {
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .data_dir
+            .clone()
+    })
 }
 
 /// The one iOS port: the same worker answers as [`VoicePort`] and as
@@ -357,6 +388,7 @@ fn transition(event: TurnEvent) {
 /// [`transition`] under a hold of the lock the caller already took — and
 /// checked something under — so nothing moves the turn in between.
 fn transition_locked(mut voice: MutexGuard<'static, Voice>, event: TurnEvent) {
+    ensure_seeded(&mut voice);
     let port = Arc::clone(&voice.port);
     let state_before = voice.turn.state().clone();
     let question_before = voice.turn.question();
@@ -749,8 +781,22 @@ fn push(voice: &mut Voice) {
 /// The turn's current snapshot, for a surface that lives in Rust — the tray
 /// item's tick (Story 63.5) reads it the way `ipc::recording_snapshot` is
 /// read. No decision here; the same projection the watcher streams.
+///
+/// Before any voice command or trigger has run, answers the default idle
+/// snapshot directly without initialising the platform voice worker.
 pub fn voice_snapshot() -> VoiceStateVm {
-    voice().turn.vm()
+    match VOICE.get() {
+        Some(lock) => lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .turn
+            .vm(),
+        None => VoiceStateVm::Idle {
+            wake: None,
+            listening_for_wake: false,
+            last_wait_ms: None,
+        },
+    }
 }
 
 /// A phrase refusal is the person's input, so it says what to type instead
@@ -791,7 +837,11 @@ pub async fn voice_availability() -> Result<Option<VoiceUnavailableVm>, IpcError
 /// [`voice_availability`]'s answer, on the thread that asks — also what the
 /// reach surfaces read (`voice_reach::present`).
 pub(crate) fn availability_now() -> Result<Option<VoiceUnavailableVm>, IpcError> {
-    let port = Arc::clone(&voice().port);
+    let port = {
+        let mut voice = voice();
+        ensure_seeded(&mut voice);
+        Arc::clone(&voice.port)
+    };
     let refusal = port.availability().err();
     match &refusal {
         Some(why) => tracing::info!(?why, "voice: unavailable"),
@@ -836,7 +886,9 @@ fn watch(voice: &mut Voice, channel: Channel<VoiceStateVm>) -> u64 {
 /// Returns an id for [`voice_unwatch`].
 #[tauri::command]
 pub fn voice_watch(channel: Channel<VoiceStateVm>) -> Result<u64, IpcError> {
-    Ok(watch(&mut voice(), channel))
+    let mut voice = voice();
+    ensure_seeded(&mut voice);
+    Ok(watch(&mut voice, channel))
 }
 
 /// Stop watching. An id that is not the current watcher's — the pane was
@@ -874,18 +926,74 @@ pub fn voice_stop() -> Result<(), IpcError> {
     Ok(())
 }
 
-/// Once at boot from `lib.rs` — the port is process-wide and
-/// `voice_availability` takes no state. Hands the persisted locale choice
-/// to the port (Epic 63), so its next availability probe and request run
-/// `keeper_recordings::voice::locale::choose` over it — [`voice_locale_set`] does
-/// the same after a change — gives the turn its stop phrase (Epic 67,
-/// AD-208), and keeps `data_dir` for [`voice_rearm`] and the spoken send,
-/// and `app` for the wake event. No decision here: the port asks core which locale the
-/// answer is, and `WakePhrase::parse_stop` decides what a stop phrase is.
+/// Record the boot handles (`app`, `data_dir`) without blocking `.setup()` on
+/// SQLite reads, platform voice-worker creation, or turn-model loading.
+///
+/// Locale / stop-phrase seeding and turn-model loading run lazily and
+/// idempotently on first voice use through [`ensure_seeded`]. Safe to call
+/// more than once.
 pub fn boot(app: &AppHandle, data_dir: &Path) {
-    let mut voice = voice();
-    voice.data_dir = Some(data_dir.to_owned());
-    voice.app = Some(app.clone());
+    {
+        let mut slot = BOOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(BootConfig {
+            app: app.clone(),
+            data_dir: data_dir.to_owned(),
+        });
+    }
+    if let Some(lock) = VOICE.get() {
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.data_dir = Some(data_dir.to_owned());
+        guard.app = Some(app.clone());
+        guard.seeded = false;
+    }
+}
+
+/// Seed `voice` once from the recorded [`BOOT`] config: hands persisted
+/// `voice.locale` to the port, sets `voice.stop_phrase` on the turn, and
+/// spawns off-thread turn-model loading where supported. Idempotent and
+/// race-free under [`VOICE`].
+fn ensure_seeded(voice: &mut Voice) {
+    if voice.seeded {
+        return;
+    }
+    if voice.data_dir.is_none() || voice.app.is_none() {
+        let boot = BOOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cfg) = boot.as_ref() {
+            if voice.data_dir.is_none() {
+                voice.data_dir = Some(cfg.data_dir.clone());
+            }
+            if voice.app.is_none() {
+                voice.app = Some(cfg.app.clone());
+            }
+        }
+    }
+    let Some(data_dir) = voice.data_dir.clone() else {
+        return;
+    };
+    seed_from_dir(voice, &data_dir);
+    // Load any turn models already on disk off-thread once voice is first used.
+    if crate::voice_turn_models::supported() {
+        let models_dir = data_dir;
+        if let Err(error) = std::thread::Builder::new()
+            .name("keeper-turn-models-load".into())
+            .spawn(move || {
+                crate::voice_turn_models::refresh(&models_dir);
+                announce_wake();
+            })
+        {
+            tracing::warn!(%error, "voice: the turn models could not be loaded");
+        }
+    }
+}
+
+/// Pure settings-seeding step for [`ensure_seeded`], factored out so unit
+/// tests can verify idempotency and persisted locale / stop-phrase loading
+/// without a Tauri `AppHandle`.
+fn seed_from_dir(voice: &mut Voice, data_dir: &Path) {
+    if voice.seeded {
+        return;
+    }
+    voice.seeded = true;
     match registry::get_voice_locale(data_dir) {
         Ok(requested) => {
             tracing::info!(?requested, "voice: locale choice loaded");
@@ -908,19 +1016,6 @@ pub fn boot(app: &AppHandle, data_dir: &Path) {
             tracing::warn!(%error, "voice: could not read voice.stop_phrase; no word stops an answer");
             voice.turn.set_stop(None);
         }
-    }
-    // The turn models already on disk load now, off the boot path, so they
-    // are ready after a launch without the network too; every models fetch
-    // loads them again when the set changes.
-    let models_dir = data_dir.to_owned();
-    if let Err(error) = std::thread::Builder::new()
-        .name("keeper-turn-models-load".into())
-        .spawn(move || {
-            crate::voice_turn_models::refresh(&models_dir);
-            announce_wake();
-        })
-    {
-        tracing::warn!(%error, "voice: the turn models could not be loaded at launch");
     }
 }
 
@@ -978,7 +1073,11 @@ fn persisted_wake_vm(data_dir: &Path, port: &dyn VoicePort) -> Result<VoiceWakeV
 #[tauri::command]
 pub fn voice_wake_get(state: State<'_, AppState>) -> Result<VoiceWakeVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let port = Arc::clone(&voice().port);
+    let port = {
+        let mut voice = voice();
+        ensure_seeded(&mut voice);
+        Arc::clone(&voice.port)
+    };
     persisted_wake_vm(&data_dir, port.as_ref())
 }
 
@@ -1031,7 +1130,8 @@ pub(crate) fn settings_applied() {
 /// runtime runs it through `spawn_blocking`. Nothing before [`boot`].
 pub fn announce_wake() {
     let (app, data_dir, port) = {
-        let voice = voice();
+        let mut voice = voice();
+        ensure_seeded(&mut voice);
         let (Some(app), Some(data_dir)) = (voice.app.clone(), voice.data_dir.clone()) else {
             return;
         };
@@ -1093,6 +1193,7 @@ pub fn voice_wake_set(
     registry::set_voice_stop_phrase(&data_dir, stop_phrase.trim()).map_err(to_ipc_error)?;
     registry::set_voice_wake_enabled(&data_dir, enabled).map_err(to_ipc_error)?;
     let mut voice = voice();
+    ensure_seeded(&mut voice);
     voice.turn.set_stop(Some(stop));
     arm(&mut voice, enabled.then_some(parsed));
     // The person set the phrases and the switch here, and the phrase was
@@ -1119,7 +1220,11 @@ pub fn voice_target_set(
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let chosen = target.as_deref().map(str::trim).filter(|id| !id.is_empty());
     registry::set_voice_target(&data_dir, chosen).map_err(to_ipc_error)?;
-    let port = Arc::clone(&voice().port);
+    let port = {
+        let mut voice = voice();
+        ensure_seeded(&mut voice);
+        Arc::clone(&voice.port)
+    };
     persisted_wake_vm(&data_dir, port.as_ref())
 }
 
@@ -1173,12 +1278,32 @@ pub async fn voice_wake_toggle(state: State<'_, AppState>) -> Result<VoiceWakeVm
 /// mount. The same answer `voice_reach::present` reads: only
 /// `Unsupported` is absence; every other refusal is a surface with a
 /// sentence.
+///
+/// On macOS/iOS the compiled platform port is always present (never answers
+/// `Unsupported`), and on targets with `AbsentPort` it is always absent —
+/// answering without waking the voice worker or blocking menu/palette setup
+/// on a synchronous `availability()` probe.
 pub fn port_present() -> bool {
-    let port = Arc::clone(&voice().port);
-    !matches!(
-        port.availability(),
-        Err(keeper_recordings::voice::VoiceUnavailable::Unsupported)
-    )
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        true
+    }
+    #[cfg(target_os = "android")]
+    {
+        let port = {
+            let mut voice = voice();
+            ensure_seeded(&mut voice);
+            Arc::clone(&voice.port)
+        };
+        !matches!(
+            port.availability(),
+            Err(keeper_recordings::voice::VoiceUnavailable::Unsupported)
+        )
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))]
+    {
+        false
+    }
 }
 
 /// Choose the recogniser's language (Epic 63): `None` is "choose for me".
@@ -1204,6 +1329,7 @@ pub fn voice_locale_set(
         .map(str::to_owned);
     registry::set_voice_locale(&data_dir, requested.as_deref()).map_err(to_ipc_error)?;
     let mut voice = voice();
+    ensure_seeded(&mut voice);
     voice.port.set_locale(requested);
     // Only the device held for the phrase is restarted here. Mid-turn the
     // new language reaches the request the turn's own end re-arms; a
@@ -1230,6 +1356,13 @@ pub fn voice_locale_set(
 fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
     let intent = registry::get_voice_wake_enabled(data_dir).map_err(to_ipc_error)?;
     let armed = voice.turn.armed();
+    // Short-circuit before probing `port.availability()`: when wake is off
+    // (the default) or already armed, `should_rearm` is always false and we
+    // must not probe the OS speech/microphone stack on every window focus.
+    if !should_rearm(intent, armed, true) {
+        tracing::debug!(intent, armed, "voice: not re-arming");
+        return Ok(false);
+    }
     let cleared = voice.port.availability().is_ok();
     if !should_rearm(intent, armed, cleared) {
         tracing::debug!(intent, armed, cleared, "voice: not re-arming");
@@ -1251,10 +1384,27 @@ fn rearm_locked(voice: &mut Voice, data_dir: &Path) -> Result<bool, IpcError> {
 /// Before [`boot`] there is nothing to read, and nothing happens.
 pub fn voice_rearm() {
     tauri::async_runtime::spawn(async {
-        let mut voice = voice();
-        let Some(data_dir) = voice.data_dir.clone() else {
+        let Some(data_dir) = boot_data_dir() else {
             return;
         };
+        // Fast path before waking `VOICE` or probing `availability`: when
+        // `voice.wake_enabled` is off (default), focus/resume does no voice
+        // work at all.
+        match registry::get_voice_wake_enabled(&data_dir) {
+            Ok(false) => {
+                tracing::debug!("voice: wake disabled; skipping re-arm without waking port");
+                crate::failure_notice::rearm_finished(Ok(false));
+                return;
+            }
+            Ok(true) => {}
+            Err(error) => {
+                let ipc = to_ipc_error(error);
+                crate::failure_notice::rearm_finished(Err(&ipc.message as &dyn std::fmt::Display));
+                return;
+            }
+        }
+        let mut voice = voice();
+        ensure_seeded(&mut voice);
         let outcome = rearm_locked(&mut voice, &data_dir);
         // Only a re-arm that armed clears its failure; one that had nothing
         // to do proves nothing (R410).
@@ -1292,6 +1442,7 @@ pub async fn voice_authorize() -> Result<Option<VoiceUnavailableVm>, IpcError> {
         retriable: true,
     })?;
     let mut voice = voice();
+    ensure_seeded(&mut voice);
     let platform = voice.port.platform();
     if verdict.is_ok() {
         if let Some(data_dir) = voice.data_dir.clone() {
@@ -1323,10 +1474,12 @@ mod tests {
 
     /// A port that answers every ask, keeps what it was told to say —
     /// `speak:` and `enqueue:` prefixed, so the two calls stay apart — and
-    /// counts what it was told to stop.
+    /// counts what it was told to stop, availability probes, and locale sets.
     #[derive(Default)]
     struct CountingPort {
         stopped_speaking: AtomicUsize,
+        availability_calls: AtomicUsize,
+        locales_set: Mutex<Vec<Option<String>>>,
         spoken: Mutex<Vec<String>>,
     }
 
@@ -1335,12 +1488,15 @@ mod tests {
             VoicePlatform::MACOS
         }
         fn availability(&self) -> Result<(), VoiceUnavailable> {
+            self.availability_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn locales(&self) -> locale::DeviceLocales {
             locale::DeviceLocales::default()
         }
-        fn set_locale(&self, _requested: Option<String>) {}
+        fn set_locale(&self, requested: Option<String>) {
+            self.locales_set.lock().expect("lock").push(requested);
+        }
         fn start_listening(&self, _wake: Option<&WakePhrase>) -> Result<(), VoiceUnavailable> {
             Ok(())
         }
@@ -1488,5 +1644,50 @@ mod tests {
         answer_complete(question, segmenter.flush());
         assert_eq!(port.spoken.lock().expect("lock").len(), 2);
         assert_eq!(voice().turn.state(), &TurnState::Idle);
+    }
+
+    #[test]
+    fn lazy_seed_loads_persisted_locale_once_and_rearm_skips_probe_when_unarmed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        registry::set_voice_locale(dir.path(), Some("en-US")).expect("set locale");
+        registry::set_voice_stop_phrase(dir.path(), "stop").expect("set stop phrase");
+
+        let port = Arc::new(CountingPort::default());
+        let mut state = Voice {
+            turn: Turn::new(port.platform()),
+            port: Arc::clone(&port) as Arc<dyn VoicePort>,
+            watcher: None,
+            watch_serial: 0,
+            clock: TurnClock::default(),
+            mark: None,
+            sending_mark: None,
+            data_dir: Some(dir.path().to_path_buf()),
+            app: None,
+            seeded: false,
+        };
+
+        // Lazy seed applies persisted locale once and is idempotent.
+        seed_from_dir(&mut state, dir.path());
+        seed_from_dir(&mut state, dir.path());
+        assert_eq!(
+            *port.locales_set.lock().expect("lock"),
+            vec![Some("en-US".to_owned())]
+        );
+
+        // With `voice.wake_enabled` unset/false (default), re-arm skips probing
+        // `port.availability()` completely.
+        assert!(!rearm_locked(&mut state, dir.path()).expect("rearm disabled"));
+        assert_eq!(port.availability_calls.load(Ordering::SeqCst), 0);
+
+        // Once wake is enabled, re-arm probes once and arms the phrase.
+        registry::set_voice_wake_enabled(dir.path(), true).expect("enable wake");
+        registry::set_voice_wake_phrase(dir.path(), "hey keeper").expect("set wake phrase");
+        assert!(rearm_locked(&mut state, dir.path()).expect("rearm enabled"));
+        assert_eq!(port.availability_calls.load(Ordering::SeqCst), 1);
+        assert!(state.turn.armed());
+
+        // Subsequent focus/resume while already armed skips probing too.
+        assert!(!rearm_locked(&mut state, dir.path()).expect("rearm already armed"));
+        assert_eq!(port.availability_calls.load(Ordering::SeqCst), 1);
     }
 }
