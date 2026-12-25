@@ -23,7 +23,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
-use std::time::Duration;
 
 use keeper_core_adapter::notes::NotesVaults;
 use keeper_daemon_api::HostState;
@@ -40,6 +39,7 @@ use keeper_wire_api::{DataLock, Detail, OperationEntry};
 use tokio::sync::watch;
 
 use crate::companion::CompanionHost;
+use crate::held::{files_module, server_and_state, Holder};
 use crate::messages::MessagesHost;
 use crate::settings::{StateSource, WireModule};
 use crate::state::StateStore;
@@ -201,24 +201,6 @@ pub(crate) fn reached_vaults(
     ticked.into_iter().filter(|id| held.contains(id)).collect()
 }
 
-/// The agents server this device is paired with, and where its graph state
-/// lives.
-#[must_use]
-pub fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
-    let server = keeper_core::registry::get_agents_server_url(data_dir)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let state = keeper_ports::server::ServerUrl::parse(&server)
-        .ok()
-        .flatten()
-        .map_or_else(
-            || data_dir.join("hq"),
-            |url| keeper_hq_client::databases::server_dir(data_dir, &url),
-        );
-    (server, state)
-}
-
 /// A composition over this device's domains: the runtime, its local
 /// dispatcher, and the host the wire asks about the domains.
 pub struct Composed {
@@ -240,6 +222,12 @@ pub(crate) struct Domains {
     calendar: keeper_calendar::module::CalendarModule,
     rooms: keeper_rooms::module::RoomsModule,
     hq: Option<(Arc<Hq>, String)>,
+}
+
+/// `app`, whose `app.home` answers from the bound `Hq`, or keeper's built-in
+/// defaults with none.
+pub(crate) fn app_module(hq: Option<Arc<Hq>>) -> Arc<dyn Module> {
+    keeper_runtime::app_module_with_home(home(hq))
 }
 
 /// What `app.home` answers over `hq`: this device's home, of the class every
@@ -400,6 +388,7 @@ fn bind(
     slot: Option<StateSlot>,
     relayed: &Arc<RwLock<Vec<String>>>,
     search: Arc<dyn keeper_graph_api::SearchIndex>,
+    live: &Arc<keeper_files::module::LiveRegistry>,
 ) -> (AppInfo, Domains, Arc<GraphWireHost>) {
     let hq = shell.hq();
     let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
@@ -445,31 +434,8 @@ fn bind(
     let rooms = keeper_rooms::module::RoomsModule::new(rooms);
     // Story 123.7: the files module over the same domains, each opened with
     // its transfer at every call as the Files view opens it.
-    let files: Vec<keeper_files::module::FilesBinding> = hq
-        .iter()
-        .flat_map(|hq| {
-            sources.iter().map(move |source| {
-                let hq = Arc::clone(hq);
-                let shell = Arc::clone(shell);
-                let domain = source.database.clone();
-                let open: keeper_files::module::Opener =
-                    Arc::new(move || shell.open_files(&hq, &domain));
-                (source.database.clone(), open)
-            })
-        })
-        .map(|(domain, open)| keeper_files::module::FilesBinding {
-            server: server.clone(),
-            domain,
-            open,
-        })
-        .collect();
-    let files = keeper_files::module::FilesModule::new(files)
-        .with_evidence(keeper_notes::evidence::assemble)
-        .owned_by({
-            let kept = data_dir.to_path_buf();
-            Arc::new(move |server, source| keeper_accounts::own_now(&kept, server, source))
-        })
-        .editing();
+    let files = files_module(data_dir, shell, hq.as_ref(), &server, &sources, live)
+        .with_evidence(keeper_notes::evidence::assemble);
     let held = sources
         .iter()
         .map(|source| HeldDomain {
@@ -578,96 +544,17 @@ fn bind(
     (info, domains, host)
 }
 
-/// What a binding is bound to: the paired server (as the `Hq`'s status
-/// names it), the `Hq` itself, and each domain this device holds — its
-/// replica as an object, with who it is there. Identity, not names: on a
-/// paired device's start the `Hq` opens local replicas, then retires them
-/// and installs linked ones under the same names; a binding made between
-/// the two would otherwise stay on the retired replicas. The key holds the
-/// `Arc`s it compares, so a retired replica's address is never reused while
-/// the key lives.
-#[derive(Clone)]
-pub(crate) struct DomainsKey {
-    server: Option<String>,
-    hq: Option<Arc<Hq>>,
-    /// The server no longer knows this device: nothing of its files answers.
-    removed: bool,
-    domains: Vec<HeldKey>,
-}
-
-/// One held domain in a [`DomainsKey`].
-#[derive(Clone)]
-struct HeldKey {
-    database: String,
-    actor: String,
-    client: String,
-    replica: Arc<dyn keeper_ports::Replica>,
-}
-
-impl PartialEq for HeldKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.database == other.database
-            && self.actor == other.actor
-            && self.client == other.client
-            && Arc::ptr_eq(&self.replica, &other.replica)
+impl Holder for dyn Shell {
+    fn held_hq(&self) -> Option<Arc<Hq>> {
+        self.hq()
+    }
+    fn held_ready(&self) -> bool {
+        self.hq_ready()
+    }
+    fn held_files(&self, hq: &Hq, domain: &str) -> Result<Files, String> {
+        self.open_files(hq, domain)
     }
 }
-
-impl PartialEq for DomainsKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.server == other.server
-            && self.removed == other.removed
-            && match (&self.hq, &other.hq) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-            && self.domains == other.domains
-    }
-}
-
-impl DomainsKey {
-    /// The key of what `shell` holds now. Reads memory only (the `Hq`'s
-    /// status and sources), never `keeper.db`, so it is cheap at every tick.
-    fn now(shell: &Arc<dyn Shell>) -> Self {
-        let hq = shell.hq();
-        let server = hq
-            .as_ref()
-            .and_then(|hq| hq.status().borrow().server.clone());
-        let sources = hq.as_ref().map(|hq| hq.sources()).unwrap_or_default();
-        Self::of(server, hq, sources)
-    }
-
-    pub(crate) fn of(
-        server: Option<String>,
-        hq: Option<Arc<Hq>>,
-        sources: Vec<keeper_ports::Source>,
-    ) -> Self {
-        let mut domains: Vec<HeldKey> = sources
-            .into_iter()
-            .map(|source| HeldKey {
-                database: source.database,
-                actor: source.actor,
-                client: source.client,
-                replica: source.replica,
-            })
-            .collect();
-        domains.sort_by(|a, b| {
-            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-        });
-        Self {
-            server,
-            removed: hq.as_ref().is_some_and(|hq| hq.removed()),
-            hq,
-            domains,
-        }
-    }
-}
-
-/// How long [`Core::follow_domains`] sleeps when nothing wakes it: a
-/// fallback, since the `Hq`'s changes, its status and the shell's nudge wake
-/// it at once.
-const DOMAINS_FALLBACK: Duration = Duration::from_secs(30);
 
 /// Subscribe each domain of `listed` (the reach list: `wire.domains` and
 /// `wire.group_domains`) on
@@ -700,6 +587,7 @@ impl Core {
             self.state,
             &self.ticked_vaults,
             Arc::clone(&self.search) as Arc<dyn keeper_graph_api::SearchIndex>,
+            &self.live_files,
         );
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
@@ -711,8 +599,11 @@ impl Core {
             &self.messages,
             &self.show,
         );
-        let (runtime, local) = Runtime::build(info, modules(Some(domains), extra))
-            .map_err(|error| error.to_string())?;
+        let (runtime, local) = Runtime::build(
+            info,
+            modules(app_module(domains.hq()), Some(domains.modules()), extra),
+        )
+        .map_err(|error| error.to_string())?;
         wired(&local);
         Ok(Composed {
             runtime,
@@ -733,27 +624,15 @@ impl Core {
     /// async runtime (`Core::follow_domains` does). The key's lock is never
     /// held while composing; bindings are serialised by their own lock.
     pub fn bind_if_changed(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<bool, String> {
-        if self.is_bound_to(&DomainsKey::now(shell)) {
-            self.settle_if_ready(shell);
-            return Ok(false);
+        let bound = self.bind_once(data_dir, &**shell, || self.bind_all(data_dir, shell))?;
+        if bound && switched_on(self.state) {
+            follow_listed(data_dir, shell, &policy(self.state).listed());
         }
-        let _binding = self.binding.lock().unwrap_or_else(PoisonError::into_inner);
-        // What `shell` holds as this binding starts: a change while it
-        // composes is the next binding's.
-        let key = DomainsKey::now(shell);
-        if self.is_bound_to(&key) {
-            self.settle_if_ready(shell);
-            return Ok(false);
-        }
-        let composed = match self.compose(data_dir, shell) {
-            Ok(composed) => composed,
-            Err(error) => {
-                // A waiting call answers from the live runtime rather than
-                // waiting out its bound.
-                self.settle_if_ready(shell);
-                return Err(error);
-            }
-        };
+        Ok(bound)
+    }
+
+    fn bind_all(&self, data_dir: &Path, shell: &Arc<dyn Shell>) -> Result<(), String> {
+        let composed = self.compose(data_dir, shell)?;
         let host: Arc<dyn WireHost> = composed.host;
         self.replace(composed.runtime, composed.local, host);
         self.companion.bound(shell);
@@ -780,79 +659,24 @@ impl Core {
                 crate::search::domains(&dir, &server, &hq, &ports, fetcher)
             }
         });
-        *self.bound_to.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
-        self.settle_if_ready(shell);
-        if switched_on(self.state) {
-            follow_listed(data_dir, shell, &policy(self.state).listed());
-        }
-        Ok(true)
-    }
-
-    fn is_bound_to(&self, key: &DomainsKey) -> bool {
-        self.bound_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            == Some(key)
-    }
-
-    fn settle_if_ready(&self, shell: &Arc<dyn Shell>) {
-        if shell.hq_ready() {
-            self.settle();
-        }
+        Ok(())
     }
 
     /// Bind the list to `data_dir`'s domains now, and again whenever what
     /// the shell holds changes, until `quit` turns `true`: the lock
-    /// holder's, from the shell's `setup`, switch on or off. Woken by the
-    /// `Hq`'s changes and status, by [`Core::nudge`], and at worst every
-    /// [`DOMAINS_FALLBACK`]; a binding composes on a blocking thread. Must
-    /// run inside a tokio runtime.
+    /// holder's, from the shell's `setup`, switch on or off
+    /// ([`Core::follow_held`]). Must run inside a tokio runtime.
     pub async fn follow_domains(
         self: Arc<Self>,
         data_dir: PathBuf,
         shell: Arc<dyn Shell>,
-        mut quit: watch::Receiver<bool>,
+        quit: watch::Receiver<bool>,
     ) {
-        let mut warned = false;
-        loop {
-            if *quit.borrow() {
-                return;
-            }
-            // Subscribed before the key is read: a change after it wakes the
-            // wait below.
-            let hq = shell.hq();
-            let mut changes = hq.as_ref().map(|hq| hq.changes());
-            let mut status = hq.as_ref().map(|hq| hq.status());
-            if self.is_bound_to(&DomainsKey::now(&shell)) {
-                self.settle_if_ready(&shell);
-            } else {
-                let (core, dir, ports) = (Arc::clone(&self), data_dir.clone(), Arc::clone(&shell));
-                match tokio::task::spawn_blocking(move || core.bind_if_changed(&dir, &ports)).await
-                {
-                    Ok(Ok(_)) => warned = false,
-                    Ok(Err(error)) if !warned => {
-                        warned = true;
-                        tracing::warn!(%error, "keeper's modules were not bound to this device's domains");
-                    }
-                    Ok(Err(_)) => {}
-                    Err(error) => {
-                        tracing::error!(%error, "binding keeper's modules did not finish");
-                    }
-                }
-            }
-            tokio::select! {
-                () = tokio::time::sleep(DOMAINS_FALLBACK) => {}
-                () = self.nudged.notified() => {}
-                () = changed(&mut changes) => {}
-                () = changed(&mut status) => {}
-                ended = quit.changed() => {
-                    if ended.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
+        let bind = {
+            let (core, shell) = (Arc::clone(&self), Arc::clone(&shell));
+            Arc::new(move || core.bind_if_changed(&data_dir, &shell))
+        };
+        self.follow_held(shell, bind, quit).await;
     }
 
     /// The notes vaults another host ticked (`keeperd`'s `wire.vaults`,
@@ -884,46 +708,6 @@ impl Core {
     /// binding opens one.
     pub fn stop_search(&self) {
         self.search.stop();
-    }
-
-    /// Wake [`Core::follow_domains`] now: the shell's agents server finished
-    /// its start, or something it holds changed outside the `Hq`'s ticks.
-    pub fn nudge(&self) {
-        self.nudged.notify_one();
-    }
-
-    /// No binding will be made in this process (it does not hold the data
-    /// directory, or has none): [`Core::bound`] stops waiting.
-    pub fn no_binding(&self) {
-        self.settle();
-    }
-
-    fn settle(&self) {
-        if !self.settled.send_replace(true) {
-            // The first settle: the registry a page read before it may lack
-            // what the binding added.
-            self.registry.send_modify(|generation| *generation += 1);
-        }
-    }
-
-    /// The live registry's generation, from now on: it moves each time a
-    /// binding makes a runtime live (the first, and every rebind when the
-    /// device's domains change) and when the first binding settles, so a
-    /// page that read `shell_registry` before can read it again. A burst of
-    /// moves is seen as its last value.
-    #[must_use]
-    pub fn registry_changes(&self) -> watch::Receiver<u64> {
-        self.registry.subscribe()
-    }
-
-    /// Wait, up to `wait`, for the first binding (or for [`Core::no_binding`]);
-    /// answers whether it came. A call for an operation that reads a binding
-    /// waits here, so the person's first call does not race `setup`.
-    pub async fn bound(&self, wait: Duration) -> bool {
-        let mut settled = self.settled.subscribe();
-        tokio::time::timeout(wait, settled.wait_for(|done| *done))
-            .await
-            .is_ok_and(|done| done.is_ok())
     }
 
     /// Serve `<data dir>/wire/wire.sock` while the switch is on, under
@@ -1033,18 +817,5 @@ impl Dispatch for LiveDispatch {
 
     fn describe(&self, door: Door, detail: Detail) -> Vec<OperationEntry> {
         Dispatch::describe(&self.0.call_dispatcher(), door, detail)
-    }
-}
-
-/// The next change a watch receiver sees; never, when there is none to
-/// watch or its sender is gone.
-async fn changed<T>(receiver: &mut Option<watch::Receiver<T>>) {
-    match receiver {
-        Some(receiver) => {
-            if receiver.changed().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-        None => std::future::pending::<()>().await,
     }
 }
