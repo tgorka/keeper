@@ -167,11 +167,16 @@ export class Journal {
 
   /** The person did something; `before` is the page without it. */
   act(act: PageAct, before: Stand): void {
+    const typed = this.typedOn(act);
+    if (typed !== null) this.acts.pop();
     this.last += 1;
     const g = this.last;
-    this.acts.push({ g, act });
+    this.acts.push({ g, act: typed?.act ?? act });
     const journal = this.now.id;
-    let change: JournalChange = { acts: [{ journal, g, act }] };
+    let change: JournalChange = { acts: [{ journal, g, act: typed?.act ?? act }] };
+    if (typed !== null) {
+      change = { ...change, arrived: { journal, since: typed.g - 1, g: typed.g } };
+    }
     if (this.broken) {
       // The text without this act, and all acts again: whichever the disk lacks.
       void this.whole(this.textKept ? null : before);
@@ -187,6 +192,22 @@ export class Journal {
       change = { ...change, texts: [{ ...before, id: journal }] };
     }
     void this.commit(change, g);
+  }
+
+  /**
+   * Letters typed on in one box are one act, or a page typed offline for an hour would hold it once for every letter.
+   * Not where the last one was given to somebody already: it may arrive by itself.
+   */
+  private typedOn({ elements, rows, meta }: PageAct): Unsent | null {
+    const last = this.acts[this.acts.length - 1];
+    const plain = (one: Pick<PageAct, "elements" | "rows" | "meta">) =>
+      one.rows === undefined && one.meta === undefined && one.elements.length === 1;
+    if (last === undefined || !plain(last.act) || !plain({ elements, rows, meta })) return null;
+    const [[was], [now]] = [last.act.elements, elements];
+    const box = was.id === now.id && was.after !== null && was.after.line.startsWith("<div");
+    if (!box || was.before === null || was.after?.line !== now.before?.line) return null;
+    if (now.after === null || this.mayBeThere(last.g)) return null;
+    return { g: last.g, act: { elements: [{ ...now, before: was.before }] } };
   }
 
   /** The whole page as it is now: where a page without a file, or with a deleted one, is found again. */

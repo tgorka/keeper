@@ -25,6 +25,8 @@ export interface FileEntry {
   readonly revision: string;
   readonly contentId: string | null;
   readonly changedMs: number;
+  /** In bytes, where the drive says. */
+  readonly size: number | null;
 }
 
 /** Why the drive did not do what it was asked. */
@@ -74,7 +76,8 @@ export function refusalOf(error: unknown): FileRefusal {
     if (code === "INVALID_ARGUMENT") return "not_understood";
     if (reason === "not_held" || reason === "unknown_operation") return "not_held";
     if (code === "UNAVAILABLE" || reason === "offline" || reason === "unanswered") return "offline";
-    if (reason === "too_large") return "too_large";
+    // The live file's own refusal is `files_live.too_large`.
+    if (/\btoo_large$/.test(reason)) return "too_large";
     if (reason === "not_text") return "not_text";
     if (code === "NOT_FOUND") return "gone";
     if (code === "PERMISSION_DENIED" || code === "FORBIDDEN" || FORBIDDEN.test(reason)) {
@@ -110,6 +113,7 @@ function entryOf(raw: unknown): FileEntry | null {
     revision: textIn(raw, "revision") ?? "",
     contentId: textIn(raw, "content_id"),
     changedMs: typeof raw.mtime_ms === "number" ? raw.mtime_ms : 0,
+    size: typeof raw.size === "number" ? raw.size : null,
   };
 }
 

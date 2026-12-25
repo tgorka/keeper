@@ -465,6 +465,7 @@ describe("a live page", () => {
       }
       expect(session.state.save).toBe("saved");
     }
+    await pass(TIMES.file + TIMES.look);
     expect(device.disk.work).toBe(0);
   });
 
@@ -476,13 +477,14 @@ describe("a live page", () => {
     write(session, "mine");
     await pass(3_000);
     expect(session.state.save).toBe("saving");
-    await pass(TIMES.look);
+    await pass(TIMES.file + TIMES.look);
     expect(onDrive()).toContain(stroke("mine"));
     expect(session.state.save).toBe("saved");
   });
 
   it("10: an answer to a join from before a save brings nothing back and takes nothing away", async () => {
-    drive.liveStatus = "offline";
+    // Too full to be live at first, so that the page saves by itself.
+    drive.liveStatus = "too_large";
     const session = await window.open();
     await pass(0);
     drive.liveStatus = null;
@@ -563,6 +565,7 @@ describe("a live page", () => {
     expect(lost).toBe(true);
     expect(liveText().split(stroke("mine"))).toHaveLength(2);
     expect(session.state).toMatchObject({ live: true, save: "saved" });
+    await pass(TIMES.file + TIMES.look);
     expect(device.disk.work).toBe(0);
   });
 });

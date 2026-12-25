@@ -314,8 +314,16 @@ export async function openedText(
 /** The pages of this window with work the drive may lack, those too that this device could not keep. */
 export function unsentHere(principal: string | null = principalNow()): JournalHead[] {
   return [...open.values()].flatMap(({ page, principal: whose }) =>
-    page !== null && whose === principal && page.journal.holdsWork ? [page.journal.head] : [],
+    page !== null && whose === principal && page.hasUnsent ? [page.journal.head] : [],
   );
+}
+
+/** The pages open here whose work is with the others, though a journal may still wait for the file to have it. */
+export function sentHere(principal: string | null = principalNow()): Set<string> {
+  const sent = [...open.values()].flatMap(({ page, principal: whose }) =>
+    page !== null && whose === principal && !page.hasUnsent ? [page.journal.head.entryId] : [],
+  );
+  return new Set(sent);
 }
 
 /** When this window last saw the page written on; 0 for never. */

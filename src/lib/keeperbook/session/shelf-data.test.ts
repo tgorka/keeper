@@ -107,6 +107,11 @@ describe("what lies on the shelf", () => {
     const ada = { actor_id: "a", client_id: "c", display_name: "Ada", anchor: null, head: null };
     await pass(1_000);
     drive.follow("a", { peers: [ada] });
+    // The live text cannot be saved just now.
+    drive.onCall = (operation) => {
+      if (operation !== "files.live_checkpoint") return;
+      throw { code: "UNAVAILABLE", reason: "offline", message: "", retryable: true };
+    };
     void session.close();
     await pass(LINGER_MS + 200);
     expect(drive.files.get("a")?.text).not.toContain(stroke("mine"));
