@@ -915,6 +915,68 @@ fn a_draft_is_taken_over_into_another_opening_once() {
     once(&server.live_text(PAGE).expect("open"), "Q");
 }
 
+/// The commits of a killed process are refused only after its next one has joined another opening
+/// and written there: they are not of this document, and nothing in it is brought again as text.
+#[test]
+fn a_refusal_from_an_opening_before_brings_nothing_twice() {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, A_PAGE);
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    act(&page, 1, true);
+    kill(page, files);
+    let _ = std::fs::remove_dir_all(tablet.dir.path().join("files").join("live-drafts"));
+    reap(&server);
+    // Sent while the file is closed, and refused.
+    server.set_offline(&tablet.token, false);
+    let source = tablet.source(&server);
+    let replica = Arc::clone(&source.replica);
+    let files = tablet.over(source);
+    until("the old commit is refused", || {
+        replica.sync_now();
+        let writes = replica.row_writes("files_live", PAGE, None);
+        writes.is_ok_and(|writes| !writes.refused.is_empty())
+    });
+    let theirs_files = other.start(&server);
+    let theirs = open(&theirs_files);
+    let page = open(&files);
+    let put = |page: &SharedSession, before: &str, words: &str| {
+        let mut open = page.lock().expect("session");
+        let at = open.text().find(before).expect("there");
+        let at = u32::try_from(at).expect("length");
+        let answer = open.edit(&[splice_at(at, words)], true);
+        assert!(answer.accepted);
+    };
+    put(&page, "one<", "Q");
+    until("the server has it", || {
+        page.lock().expect("session").source().replica.sync_now();
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains('Q'))
+    });
+    until("theirs has it", || {
+        tick(&theirs);
+        text(&theirs).contains('Q')
+    });
+    put(&theirs, "Qone<", "R");
+    until("both have both", || {
+        tick(&page);
+        tick(&theirs);
+        [text(&page), text(&theirs)]
+            .iter()
+            .all(|text| text.contains('R'))
+    });
+    for _ in 0..10 {
+        tick(&page);
+    }
+    for text in [text(&page), server.live_text(PAGE).expect("open")] {
+        once(&text, "RQone");
+        once(&text, "Q");
+    }
+}
+
 /// Killed without a draft, and started without a connection: what waits in the outbox is over the
 /// text the server sent, and all of it is there.
 #[test]
