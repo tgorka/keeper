@@ -4,13 +4,14 @@
 //! every time the binary starts. Every generated verb is reached through the
 //! local dispatcher this hands out, by operation id.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use keeper_accounts::module::{AccountsConfig, AccountsModule};
 use keeper_accounts::DomainVm as KeptDomain;
 use keeper_accounts_api::DomainKind;
 use keeper_app_api::DomainVm;
-use keeper_files::module::{FilesBinding, FilesModule};
+use keeper_files::module::{FilesBinding, FilesModule, TextAccess};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
 use keeper_graph_api::live::{Live, LivePart, LiveReads, LiveSaid};
 use keeper_graph_api::SearchIndex;
@@ -143,6 +144,34 @@ fn files_module(state: &std::path::Path, files: Vec<FilesBinding>) -> FilesModul
     }))
 }
 
+/// The files module for `keeper-cli serve` (D-98, D-103): the person's own
+/// domains read any live file; group domains named in `group_inbox_text` read
+/// only live files below their inbox folder, always as outside content.
+fn files_module_for_serve(
+    state: &std::path::Path,
+    serve_server: &str,
+    files: Vec<FilesBinding>,
+    group_inbox_text: BTreeSet<String>,
+) -> FilesModule {
+    if group_inbox_text.is_empty() {
+        return files_module(state, files);
+    }
+    let state = state.to_path_buf();
+    let serve_server = serve_server.trim_end_matches('/').to_owned();
+    FilesModule::new(files).text_access(Arc::new(move |server, source| {
+        if keeper_accounts::own_now(&state, server, source) {
+            return TextAccess::Own;
+        }
+        if server.trim_end_matches('/') == serve_server
+            && group_inbox_text.contains(&source.database)
+            && keeper_accounts::group_listable_now(&state, server, &source.database).is_ok()
+        {
+            return TextAccess::GroupInboxOnly;
+        }
+        TextAccess::Refused
+    }))
+}
+
 /// What `app.version` and `app.domains` answer for this binary: `domains`
 /// are the replicas the command line opened, one per `--database`.
 fn info(domains: &[DomainBinding]) -> AppInfo {
@@ -227,8 +256,9 @@ pub fn serve(
     node_context: bool,
     search: Option<Arc<dyn SearchIndex>>,
     organisation: Option<Source>,
+    group_inbox_text: BTreeSet<String>,
 ) -> Result<WireDispatcher, StartError> {
-    let files = files_module(&config.state, files);
+    let files = files_module_for_serve(&config.state, server, files, group_inbox_text);
     let files = if node_context {
         files.with_node_context(keeper_notes::evidence::assemble)
     } else {

@@ -4575,7 +4575,9 @@ another container, where the path that `files.get` answers opens nothing. `files
 
 - **Only in a drive that is the person's own by D-86's rule**, a personal one that names them and nobody else. A group's domain is
   read through the socket (D-52), and there it is refused with a reason: other people's files are not handed out whole by a new door. The
-  composition says whose a domain is (`keeper_accounts::own_now`), and where none says it, it is nobody's.
+  composition says whose a domain is (`keeper_accounts::own_now`), and where none says it, it is nobody's. For an off-by-default
+  exception covering a group's inbox on `keeper-cli serve` alone, see
+  [D-103](#d-103--a-node-may-opt-in-to-reading-a-groups-inbox-through-filestext-always-as-outside-content).
 - **Over `Files::get`**, so its label, its budget and its cache count. What a file's text is, and when there is none, one function says
   (`read_text`), for this and for the levels of the graph. The devices' logs are closed to it as to every operation (D-94).
 - **It never answers an empty text for one that is not there.** No text by type or by bytes, over 2 MiB, not to be had now: each is a
@@ -4730,3 +4732,30 @@ no agents server, so nobody renewed the device's sign-in and nobody adopted the 
   provider longer than an ending process waits is lost, and so is one whose answer cannot be read. So is one under way when the app is killed, by a signal at a logout for one, or crashes, or when a phone suspends it. Who holds the lock for more than
   six minutes, by a keychain's question nobody answers, may store its session after the person signed out without waiting for it, or over the one of somebody who signed in. While the keyring is locked at the service's start, the agents server is not open at all, and Settings shows it as without one, the code field included.
 - **Status / owner:** decided and built 2026-12-24; the owner.
+
+## D-103 — A node may opt in to reading a group's inbox through `files.text`, always as outside content
+
+Owner, 2026-12-25, so the `inbox-triage` workflow can file what waits in a group's drive as well as in a person's own: D-98 refuses
+`files.text` with `not_your_own` in every domain that is not its person's alone, so triage could read nothing on a group's drive.
+The owner accepts that other members' unfiled inbox files reach the model when a node opts in; D-98's rule stays for everything else.
+How it is switched on: [local-api.md](local-api.md#the-text-of-a-file-filestext).
+
+- **Off by default, and set only by who starts `keeper-cli serve`.** `--group-inbox-text <domain>` (repeatable) names exact,
+  validated group domains at start; absent means D-98's behaviour byte for byte. No operation, setting, wire call or MCP call can
+  turn it on, change it or widen it. Naming the organisation's general domain is refused at start; naming a domain the node does not
+  hold prints a warning and starts without crashing.
+- **Only live files below the drive's inbox folder.** In a named group domain, `files.text` answers only for a live file under the
+  drive's top-level `inbox/` or `00-inbox/` folder (`keeper_files_api::drive_file::is_an_inbox`, the one definition). The decision is
+  made on the entry's real place in the synced tree at the time of reading, never on a path the caller sent: a file moved out of the
+  inbox is refused `not_your_own` again, on the next page too, and look-alike folders (`inbox-old/`, `sub/inbox/`) and everything else
+  in the group's domain stay refused `not_your_own` without fetching bytes. The person's own drive is unchanged.
+- **Always outside content, whoever wrote it.** Text read under this exception always answers `outside_content: true` with the
+  existing `read_as` sentence, even for a note the person wrote themselves in keeper.
+- **`keeper-cli serve` alone.** The app's window, the daemon socket, the browser door, the context door and in-process CLI runs pass
+  nothing and refuse every group domain as before. Writes and proposals are untouched.
+- **Known limits.** Every program that can reach this `keeper-cli serve` node's socket — CLI clients, MCP doors, and any agent beside
+  it — gets the text of that group's inbox files, not `inbox-triage` alone. A file in the inbox while another member is still editing
+  it is readable until it is moved out.
+- **Refused:** widening `files.text` to the rest of a group's drive; letting any wire or MCP caller opt in; allowing the general
+  domain; letting a group's inbox file clear `outside_content`.
+- **Status / owner:** decided and built 2026-12-25; the owner.

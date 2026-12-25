@@ -833,8 +833,13 @@ it asks for the text itself ([D-98](decisions.md)):
 - The pages are of one version. Did the file change in between, the next one is refused with `CONFLICT`: read it from the start again.
 - `state` is `text`, or it says why there is none, with a sentence in `note`: `not_text`, `too_large` (over 2 MiB) or `unreadable`
   (not here, and the server is not reached; or left out by its label). `text` is null then, and `""` only for a file that is empty.
-- Only a drive that is your own answers, one in which nobody else is. In a group's it is `REFUSED`, though its other reads
-  answer. The logs of your devices are not found, as everywhere.
+- Only a drive that is your own answers by default, one in which nobody else is. In a group's it is `REFUSED` (`not_your_own`),
+  though its other reads answer. On `keeper-cli serve` alone, whoever starts the node may pass `--group-inbox-text <domain>`
+  (repeatable, exact domain name, never the general domain) so `files.text` in that group domain answers for live files below
+  top-level `inbox/` or `00-inbox/` (judged on the entry's real place in the synced tree at read time, including on later pages;
+  always `outside_content: true` with `read_as`, whoever wrote it; [D-103](decisions.md#d-103--a-node-may-opt-in-to-reading-a-groups-inbox-through-filestext-always-as-outside-content)).
+  Every program reaching that node's socket gets this text, not one workflow alone; everything else in the group's domain, and every
+  other host or door, stays refused. The logs of your devices are not found, as everywhere.
 - `outside_content` is true for what came from outside: a file in `inbox` that is not a note you wrote in keeper yourself, one in the
   other folders for that, in a folder the drive names in `_drive.toml`, or in one that a connection brings that is not trusted. Then
   `read_as` says so in words. What cannot be judged on this device counts as such.
