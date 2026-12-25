@@ -300,15 +300,23 @@ function arrivedWords(
     });
     return { box: htmlTokens(box.join("")), state, old };
   };
-  let left = strayed;
+  /** Letters that strayed and are not among this writer's now: what they took back again may be typed once more. */
+  const leftOver = () => {
+    let left = strayed;
+    state.forEach((letter, at) => {
+      if (own[at] === "strayed") left = left.replace(letter, () => "");
+    });
+    return left;
+  };
   acts.forEach(({ before, after }, index) => {
     // What others wrote between two of the acts.
     if (index > 0) go(before, () => "others");
     const [flags, from] = [own, state];
     go(after, () => "mine");
     let found = rest(after);
-    if (found === null && left !== "") {
+    if (found === null && strayed !== "") {
       [own, state] = [flags, from];
+      let left = leftOver();
       go(after, (letters) => {
         const typed = letters.join("");
         if (!left.includes(typed)) return "mine";
