@@ -196,13 +196,36 @@ pub fn agent_layers(
     layers
 }
 
-/// Feed keeper-core `store`'s [`AGENT_KEYS`] through its account-layer
-/// override slot (`config::install_account_layers`), leaving `file_set`'s
-/// keys to their file: at `keeperd`'s start before its `Hq` reads them, and
-/// after every write of them. keeper-core reads them at once.
+/// Feed keeper-core `store`'s [`AGENT_KEYS`] through its stored-settings
+/// fallback slot (`config::install_stored_settings`), leaving `file_set`'s
+/// keys to their file (and below the personal drive's `settings/keeper.toml`
+/// layer): at `keeperd`'s start before its `Hq` reads them, and after every
+/// write of them. keeper-core reads them at once, and never opens `keeper.db`
+/// for them.
 pub fn apply_agent_layers(store: &StateStore, file_set: &[&str]) {
     let layers = agent_layers(store.data_dir(), &store.agent_settings(), file_set);
-    keeper_core::config::install_account_layers(Some(layers));
+    let values = layers
+        .overrides
+        .into_iter()
+        .map(|(key, over)| (key, over.value))
+        .collect();
+    keeper_core::config::install_stored_settings(values);
+}
+
+/// Load and install the last good copy of `settings/keeper.toml` at `keeperd`
+/// startup, before `Hq` or the network answers. Call only after
+/// [`apply_agent_layers`] so `device_hosts` never touches `keeper.db`.
+pub fn install_cached_drive_settings(data_dir: &Path) {
+    if !keeper_hq_client::drive_settings::cache_path(data_dir).exists() {
+        return;
+    }
+    let hosts = device_hosts(data_dir);
+    let facts = keeper_hq_client::drive_settings::boot_device_facts(
+        data_dir,
+        &hosts.name,
+        keeper_core::org_account::layout::DeviceClass::Desktop,
+    );
+    keeper_hq_client::drive_settings::install_cached_at_boot(data_dir, &facts);
 }
 
 /// What the system calls this device (empty when it does not say), and

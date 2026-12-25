@@ -7,18 +7,28 @@
 Every value keeper keeps in its `settings` table, and which config file — if any
 — may set it.
 
-Files are read in this order, and a later one wins:
+Files are read in this order, and a later one wins (every file wins over what
+you chose in Settings):
 
 ```
-~/.keeper/keeper.toml                 you, on every machine, in every folder
-~/.keeper/keeper.<host>.toml          you, on this machine
-<clone>/<login>/keeper.toml           your account, on every device
-<clone>/<login>/keeper.<device>.toml  your account, on this device
-<main>/.keeper/keeper.toml            the main sync folder, on every machine
-<main>/.keeper/keeper.<host>.toml     the main sync folder, on this machine
-<folder>/.keeper/keeper.toml          that folder, on every machine
-<folder>/.keeper/keeper.<host>.toml   that folder, on this machine
+<drive>/settings/keeper.toml                  your own drive, on every device
+<drive>/settings/keeper.toml [device.<name>]  your own drive, on this device
+~/.keeper/keeper.toml                         you, on every machine, in every folder
+~/.keeper/keeper.<host>.toml                  you, on this machine
+<clone>/<login>/keeper.toml                   your account, on every device
+<clone>/<login>/keeper.<device>.toml          your account, on this device
+<main>/.keeper/keeper.toml                    the main sync folder, on every machine
+<main>/.keeper/keeper.<host>.toml             the main sync folder, on this machine
+<folder>/.keeper/keeper.toml                  that folder, on every machine
+<folder>/.keeper/keeper.<host>.toml           that folder, on this machine
 ```
+
+`<drive>` is your own personal domain's drive (`settings/keeper.toml` is read
+only when you hold exactly one personal domain; a group's or the general
+domain's file is never read). Inside `<drive>/settings/keeper.toml`,
+`[settings]` applies to every device and `[device.<id or name>]` applies to one
+device alone (matched by device id, exact name, or name in another case) and
+may set machine-local keys too.
 
 `<host>` is this machine's short hostname. The two account files exist only
 when you are signed in to an account: `<login>` is your directory in the

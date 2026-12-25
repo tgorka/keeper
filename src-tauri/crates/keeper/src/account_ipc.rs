@@ -882,6 +882,7 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
     if same {
         return false;
     }
+    let had_previous = inner.descriptor.is_some();
     let faults = std::mem::take(&mut inner.faults);
     let setups = std::mem::take(&mut inner.setups);
     *inner = Inner {
@@ -890,6 +891,9 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
         ..Inner::default()
     };
     layers::install_account_layers(None);
+    if had_previous {
+        keeper_hq_client::drive_settings::clear(&data_dir);
+    }
     let Some(d) = loaded else {
         return true;
     };
@@ -897,13 +901,18 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
     // whose stored roles no longer meet `required_role`, is refused here
     // before any layer is installed from it.
     inner.identity = match session::identity(platform, &d) {
-        Ok(identity) => identity,
+        Ok(Some(identity)) => Some(identity),
+        Ok(None) => {
+            keeper_hq_client::drive_settings::clear(&data_dir);
+            None
+        }
         Err(error) => {
             tracing::warn!(%error, "account: the stored session was not restored");
             if matches!(
                 error,
                 AccountError::NeedsSignIn(_) | AccountError::Refused(_)
             ) {
+                keeper_hq_client::drive_settings::clear(&data_dir);
                 inner.problem = problem_of(error);
             }
             None
@@ -2157,6 +2166,7 @@ pub async fn account_setup_confirm(
     descriptor::store(&path, &d).map_err(to_ipc_error)?;
     layers::install_account_layers(None);
     layers::set_account_faults(Vec::new());
+    keeper_hq_client::drive_settings::clear(&data_dir);
     // A stored session that does not restore is not a stop here — Continue
     // signs in afresh below — but it is logged, never dropped.
     let identity = session::identity(state.platform.as_ref(), &d).unwrap_or_else(|error| {
@@ -2620,6 +2630,9 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
     let end_session = oidc::sign_out(state.platform.as_ref(), http, &d).await;
     layers::install_account_layers(None);
+    if let Ok(data_dir) = state.platform.data_dir() {
+        keeper_hq_client::drive_settings::clear(&data_dir);
+    }
     let vm = update(|inner| {
         inner.identity = None;
         inner.grant_dead = false;
@@ -2673,6 +2686,7 @@ pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, Ipc
     }
     layers::install_account_layers(None);
     layers::set_account_faults(Vec::new());
+    keeper_hq_client::drive_settings::clear(&data_dir);
     let vm = update(|inner| *inner = Inner::default());
     crate::hq_ipc::account_changed();
     // No turn models without an account (D-36): the loaded ones go now, and

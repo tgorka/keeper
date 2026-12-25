@@ -416,6 +416,15 @@ pub(crate) fn install_settings_layers(platform: &dyn keeper_core::platform::Plat
         // either, since only `~/.keeper/` may name one.
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         keeper_core::config::install_launch_layers(home.as_deref(), &host);
+        if let Ok(data_dir) = platform.data_dir() {
+            let hosts = account_ipc::device_hosts(platform);
+            let facts = keeper_hq_client::drive_settings::boot_device_facts(
+                &data_dir,
+                &hosts.name,
+                account_ipc::device_class(),
+            );
+            keeper_hq_client::drive_settings::install_cached_at_boot(&data_dir, &facts);
+        }
         // The folder tier (a git folder's own `.keeper/` overlay) ended with
         // git sync (121.4); the main folder's `[settings]` are the stack's.
         account_ipc::watch_settings(platform.data_dir().ok());

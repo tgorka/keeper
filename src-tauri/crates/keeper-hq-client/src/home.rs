@@ -116,7 +116,7 @@ impl Hq {
 
     /// This device as the documents may name it. An id that does not read
     /// leaves its name and class.
-    fn device_facts(&self, class: DeviceClass) -> DeviceFacts {
+    pub(crate) fn device_facts(&self, class: DeviceClass) -> DeviceFacts {
         static UNREAD: Once = Once::new();
         let id = self
             .data_dir()

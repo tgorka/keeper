@@ -1577,6 +1577,30 @@ pub fn spec(key: &str) -> Option<&'static KeySpec> {
         .or_else(|| KEYS.iter().find(|spec| spec.family && spec.matches(key)))
 }
 
+/// Settings keys whose value from a live layer (`settings/keeper.toml` on the
+/// person's own drive) is read only at start and therefore applies at the next
+/// start rather than immediately.
+pub const STARTUP_ONLY_KEYS: &[&str] = &[
+    "debug.mode",
+    "hotkey.global",
+    "hotkey.recording",
+    "hotkey.capture",
+    "hotkey.voice",
+    "hotkey.pinned",
+    "system.menu_bar_presence",
+    "ui.start_fullscreen",
+    "ui.start_view",
+    "sync.git_path",
+    "voice.locale",
+];
+
+/// Whether `key` is read only at start and therefore applies at the next start
+/// when set by a live layer.
+#[must_use]
+pub fn applies_at_next_start(key: &str) -> bool {
+    STARTUP_ONLY_KEYS.contains(&key)
+}
+
 /// Whether `key` is a settings key this build knows.
 pub fn is_known(key: &str) -> bool {
     spec(key).is_some()
@@ -1738,18 +1762,28 @@ const GENERATED_HEADER: &str = r#"# Settings keys
 Every value keeper keeps in its `settings` table, and which config file — if any
 — may set it.
 
-Files are read in this order, and a later one wins:
+Files are read in this order, and a later one wins (every file wins over what
+you chose in Settings):
 
 ```
-~/.keeper/keeper.toml                 you, on every machine, in every folder
-~/.keeper/keeper.<host>.toml          you, on this machine
-<clone>/<login>/keeper.toml           your account, on every device
-<clone>/<login>/keeper.<device>.toml  your account, on this device
-<main>/.keeper/keeper.toml            the main sync folder, on every machine
-<main>/.keeper/keeper.<host>.toml     the main sync folder, on this machine
-<folder>/.keeper/keeper.toml          that folder, on every machine
-<folder>/.keeper/keeper.<host>.toml   that folder, on this machine
+<drive>/settings/keeper.toml                  your own drive, on every device
+<drive>/settings/keeper.toml [device.<name>]  your own drive, on this device
+~/.keeper/keeper.toml                         you, on every machine, in every folder
+~/.keeper/keeper.<host>.toml                  you, on this machine
+<clone>/<login>/keeper.toml                   your account, on every device
+<clone>/<login>/keeper.<device>.toml          your account, on this device
+<main>/.keeper/keeper.toml                    the main sync folder, on every machine
+<main>/.keeper/keeper.<host>.toml             the main sync folder, on this machine
+<folder>/.keeper/keeper.toml                  that folder, on every machine
+<folder>/.keeper/keeper.<host>.toml           that folder, on this machine
 ```
+
+`<drive>` is your own personal domain's drive (`settings/keeper.toml` is read
+only when you hold exactly one personal domain; a group's or the general
+domain's file is never read). Inside `<drive>/settings/keeper.toml`,
+`[settings]` applies to every device and `[device.<id or name>]` applies to one
+device alone (matched by device id, exact name, or name in another case) and
+may set machine-local keys too.
 
 `<host>` is this machine's short hostname. The two account files exist only
 when you are signed in to an account: `<login>` is your directory in the
@@ -2187,6 +2221,20 @@ mod tests {
         fn regenerate() {
             std::fs::write(docs_path(), render_docs()).expect("write docs/settings-keys.md");
         }
+    }
+
+    #[test]
+    fn startup_only_keys_are_known_and_settable() {
+        for &key in STARTUP_ONLY_KEYS {
+            let spec = spec(key).unwrap_or_else(|| panic!("startup-only key {key} must be known"));
+            assert!(
+                !matches!(spec.settable, Settable::Never(_)),
+                "startup-only key {key} must be file-settable"
+            );
+            assert!(applies_at_next_start(key));
+        }
+        assert!(!applies_at_next_start("recording.fps"));
+        assert!(!applies_at_next_start("notify.dnd_global"));
     }
 
     /// `syncular/settings.travel.json`: every registry entry's travel class

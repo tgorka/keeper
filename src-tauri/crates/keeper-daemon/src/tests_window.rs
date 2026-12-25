@@ -1486,3 +1486,160 @@ async fn what_arrives_is_asked_of_keeperd() {
     drop(channel);
     drop(headless.stop().await);
 }
+
+/// Home 4.4 in daemon mode (E04-REQ-15, E04-REQ-18): `settings/keeper.toml` on
+/// the person's personal drive applies in `keeperd` over `wire/state.db`'s
+/// chosen value, streams over `drive_settings` to the attached window, updates
+/// when changed, and restores the chosen value when removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drive_settings_streams_through_keeperd_and_beats_chosen_daemon_settings() {
+    use keeper_accounts_api::Role;
+    use keeper_core::config::{self, DriveLayers, LayerTier};
+    use keeper_testkit::blob_id;
+    use keeper_testkit::files::{FilesReplica, FilesServer};
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            config::install_drive_layers(None);
+            config::install_stored_settings(std::collections::BTreeMap::new());
+        }
+    }
+    let _cleanup = Cleanup;
+
+    struct AlphaOpener {
+        server: Arc<FilesServer>,
+        replicas: std::sync::Mutex<Vec<Arc<FilesReplica>>>,
+    }
+    impl keeper_ports::Opener for AlphaOpener {
+        fn open(
+            &self,
+            spec: keeper_ports::ReplicaSpec,
+        ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+            use keeper_ports::Replica as _;
+            let server = if spec.database == "alpha" {
+                Arc::clone(&self.server)
+            } else {
+                FilesServer::new(&spec.database)
+            };
+            let replica = FilesReplica::new(server, "ana", "dev1", Role::Owner);
+            for unit in keeper_files::units(&spec.database, "ana", "dev1") {
+                replica.subscribe(unit)?;
+            }
+            replica.set_online(spec.link.is_some());
+            replica.sync_now();
+            if spec.database == "alpha" {
+                self.replicas
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(Arc::clone(&replica));
+            }
+            Ok(replica)
+        }
+        fn remove(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = crate::tests_replicas::private_dir();
+    let files_server = FilesServer::new("alpha");
+    let root_id = files_server.create_drive("ana", "alpha");
+    let settings_dir = files_server.mkdir("ana", &root_id, "settings");
+    let opener = Arc::new(AlphaOpener {
+        server: Arc::clone(&files_server),
+        replicas: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let hq = crate::test_support::holding_opened(
+        (crate::test_support::TEST_SERVER, "keeper-test"),
+        dir.path(),
+        "alpha",
+        |_| (),
+        crate::test_support::Discovers::of("alpha"),
+        Arc::clone(&opener) as Arc<dyn keeper_ports::Opener>,
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    assert!(
+        eventually(Duration::from_secs(10), || hq
+            .domain_link("alpha")
+            .is_some())
+        .await,
+        "keeperd links alpha"
+    );
+
+    let headless = crate::test_support::keeperd_over(
+        dir.path(),
+        Arc::clone(&hq),
+        &[("agents.view_mode", "normal")],
+    )
+    .await;
+    let channel = attach(&headless, report()).await;
+    let subscription = subscribe(&channel, "drive_settings", json!({})).await;
+    let (mut seq, _initial) = next_home(&channel, &subscription, 0).await;
+
+    let write_body = |text: &str| {
+        let content_id = blob_id(text.as_bytes());
+        files_server.add_object(&content_id);
+        let files = crate::ports::open_files_here(&hq, "alpha").expect("open files");
+        let path = files.cache().path(&content_id).expect("cache path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text.as_bytes()).expect("write cache");
+        content_id
+    };
+    let sync_alpha = || {
+        use keeper_ports::Replica as _;
+        for r in opener
+            .replicas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            r.sync_now();
+        }
+    };
+
+    // 1. Add settings/keeper.toml setting `agents.view_mode = "thinking"`.
+    let text1 = "[settings]\n\"agents.view_mode\" = \"thinking\"\n";
+    let cid1 = write_body(text1);
+    let file_id = files_server.create_file(
+        "ana",
+        &settings_dir,
+        "keeper.toml",
+        &cid1,
+        text1.len() as u64,
+    );
+    sync_alpha();
+
+    let (next_seq, payload) = next_home(&channel, &subscription, seq).await;
+    seq = next_seq;
+    let layers: Option<DriveLayers> = serde_json::from_value(payload).expect("DriveLayers");
+    let layers = layers.expect("drive layers present");
+    assert_eq!(
+        layers
+            .overrides
+            .get("agents.view_mode")
+            .map(|o| (o.value.as_str(), o.source.tier)),
+        Some(("thinking", LayerTier::DriveShared))
+    );
+    assert_eq!(
+        config::setting_override("agents.view_mode").map(|o| o.value),
+        Some("thinking".to_owned()),
+        "drive layer must beat wire/state.db chosen setting inside keeperd"
+    );
+
+    // 2. Delete settings/keeper.toml -> drive_settings streams null and chosen value returns.
+    files_server.delete_entry("ana", &file_id);
+    sync_alpha();
+    let (_next_seq, cleared) = next_home(&channel, &subscription, seq).await;
+    let cleared: Option<DriveLayers> = serde_json::from_value(cleared).expect("DriveLayers");
+    assert_eq!(cleared, None);
+    assert_eq!(
+        config::setting_override("agents.view_mode").map(|o| o.value),
+        Some("normal".to_owned()),
+        "chosen value in wire/state.db must return once file is deleted"
+    );
+
+    drop(channel);
+    drop(headless.stop().await);
+}

@@ -58,6 +58,7 @@ pub mod connections;
 pub mod context;
 pub mod databases;
 pub mod default_agent;
+pub mod drive_settings;
 pub mod drives;
 pub mod figures;
 pub mod grants;
@@ -2069,6 +2070,7 @@ impl Hq {
         if let Err(error) = databases::forget_server(&data_dir, &server) {
             tracing::warn!(%error, "keeper could not forget which agents server it synced with");
         }
+        crate::drive_settings::clear(&data_dir);
         {
             let mut inner = lock(&self.inner);
             inner.refusals.clear();
@@ -2109,6 +2111,7 @@ impl Hq {
         }
         drop(lifecycle);
         self.consider_sign_in();
+        self.touch();
         self.publish();
         Ok(self.status.borrow().clone())
     }
