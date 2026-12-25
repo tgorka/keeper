@@ -790,7 +790,6 @@ fn an_edit_that_arrived_before_the_close_is_not_brought_again() {
         let page = open(&files);
         let theirs_files = other.start(&server);
         let theirs = open(&theirs_files);
-        away(&server, &tablet, &page);
         let change = |page: &SharedSession, old: &str, new: &str| {
             let mut open = page.lock().expect("session");
             let at = open.text().find(old).expect("there");
@@ -800,7 +799,19 @@ fn an_edit_that_arrived_before_the_close_is_not_brought_again() {
             let answer = open.edit(&[LiveTextSplice { from, to, insert }], true);
             assert!(answer.accepted);
         };
+        // The server has the first of them; the session does not look, and knows nothing of it.
         change(&page, ">two<", ">Qtwo<");
+        until("the server has it", || {
+            page.lock().expect("session").source().replica.sync_now();
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains('Q'))
+        });
+        server.set_offline(&tablet.token, true);
+        until("the tablet is away", || {
+            let open = page.lock().expect("session");
+            open.source().replica.sync_now();
+            open.source().replica.state().link != LinkState::Connected
+        });
         let old = line("box0000001", "t", "Qtwo");
         let husk = line("box0000001", "u", "");
         let new = line("box0000001.moved1", "t", "Qtwo");
@@ -812,8 +823,11 @@ fn an_edit_that_arrived_before_the_close_is_not_brought_again() {
             let (page, files) = going.take().expect("open");
             kill(page, files);
         }
-        // The server had the first of them, and the other person wrote on both sides of it.
-        change(&theirs, ">two<", ">Qtwo<");
+        // The other person writes on both sides of it.
+        until("theirs has it", || {
+            tick(&theirs);
+            theirs.lock().expect("session").text().contains('Q')
+        });
         change(&theirs, ">Qtwo<", ">RQStwo<");
         until("theirs is there", || {
             tick(&theirs);
@@ -1002,6 +1016,146 @@ fn a_role_is_lost_only_when_the_server_says_so() {
             page.lock().expect("session").role() == LiveRole::None
         });
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Killed,
+    /// Killed, started again without a connection, and killed once more.
+    KilledTwice,
+    OnTheScreen,
+}
+
+const A_BOX: &str = "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n\
+     <div id=\"box0000001\" class=\"t\">start</div>\n</section>\n";
+
+/// Two people write at one spot, one of them without a connection, and the file is opened anew
+/// before that one is back. What never came to its own opening is brought in as it is, also where
+/// the other wrote the same or has it in a longer text; what did come is not brought again.
+fn never_sent(whole: &str, meanwhile: Meanwhile) {
+    // Arrived before the connection went, written after it, the other's, and what is there then.
+    let cases: [(&str, &str, &str, &[(&str, usize)]); 5] = [
+        (
+            "",
+            " cat",
+            " my cat sleeps",
+            &[(" cat", 2), (" my cat sleeps", 1)],
+        ),
+        (
+            "",
+            " my cat sleeps",
+            " cat",
+            &[(" cat", 2), (" my cat sleeps", 1)],
+        ),
+        ("", "Z", "Z", &[("Z", 2)]),
+        ("", "one", "two", &[("one", 1), ("two", 1)]),
+        ("Q", "Z", "Z", &[("Q", 1), ("Z", 2)]),
+    ];
+    for (sent, unsent, theirs_words, wanted) in cases {
+        let what = format!("{sent:?} {unsent:?} {theirs_words:?} {meanwhile:?}");
+        let server = LiveTestServer::start("alpha");
+        server.add_file(PAGE, whole);
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let other = Tablet::new(&server, "person-b", "tab-2");
+        let put = |page: &SharedSession, words: &str| {
+            let mut open = page.lock().expect("session");
+            let at = open.text().find("start").expect("there") + "start".len();
+            let at = u32::try_from(at).expect("length");
+            assert!(open.edit(&[splice_at(at, words)], true).accepted);
+        };
+        let files = tablet.start(&server);
+        let page = open(&files);
+        if !sent.is_empty() {
+            put(&page, sent);
+            until("it arrived", || {
+                tick(&page);
+                let mut open = page.lock().expect("session");
+                open.sync_from_replica(now_ms()).outbox_pending == 0
+            });
+        }
+        away(&server, &tablet, &page);
+        put(&page, unsent);
+        page.lock().expect("session").suspend();
+        let mut going = Some((page, files));
+        if meanwhile != Meanwhile::OnTheScreen {
+            let (page, files) = going.take().expect("open");
+            kill(page, files);
+            if meanwhile == Meanwhile::KilledTwice {
+                let files = tablet.start_away(&server);
+                let mut joined = None;
+                until("the file opens from the device", || {
+                    joined = files.join_live(PAGE, None, Duration::ZERO).1;
+                    joined.is_some()
+                });
+                let again = joined.expect("joined");
+                assert!(text(&again).contains(unsent), "{what}");
+                again.lock().expect("session").suspend();
+                kill(again, files);
+            }
+        }
+        reap(&server);
+        let theirs_files = other.start(&server);
+        let theirs = open(&theirs_files);
+        put(&theirs, theirs_words);
+        until("theirs is there", || {
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains(theirs_words))
+        });
+        server.set_offline(&tablet.token, false);
+        let (page, _files) = going.unwrap_or_else(|| {
+            let files = tablet.start(&server);
+            (open(&files), files)
+        });
+        settled(&server, &page, wanted, &what);
+    }
+}
+
+#[test]
+fn never_sent_and_not_looked_for_page_killed() {
+    never_sent(A_BOX, Meanwhile::Killed);
+}
+
+#[test]
+fn never_sent_and_not_looked_for_page_killed_twice() {
+    never_sent(A_BOX, Meanwhile::KilledTwice);
+}
+
+#[test]
+fn never_sent_and_not_looked_for_page_on_the_screen() {
+    never_sent(A_BOX, Meanwhile::OnTheScreen);
+}
+
+#[test]
+fn never_sent_and_not_looked_for_note_killed() {
+    never_sent("start\n", Meanwhile::Killed);
+}
+
+#[test]
+fn never_sent_and_not_looked_for_note_killed_twice() {
+    never_sent("start\n", Meanwhile::KilledTwice);
+}
+
+#[test]
+fn never_sent_and_not_looked_for_note_on_the_screen() {
+    never_sent("start\n", Meanwhile::OnTheScreen);
+}
+
+/// Everything `page` has is at the server, and nothing is on its way: what is there is `wanted`.
+fn settled(server: &LiveTestServer, page: &SharedSession, wanted: &[(&str, usize)], what: &str) {
+    until("both have the same", || {
+        tick(page);
+        let waits = page.lock().expect("session").sync_from_replica(now_ms());
+        waits.outbox_pending == 0 && server.live_text(PAGE).as_ref() == Some(&waits.text)
+    });
+    for _ in 0..5 {
+        tick(page);
+    }
+    let live = server.live_text(PAGE).expect("open");
+    for (words, times) in wanted {
+        assert_eq!(live.matches(words).count(), *times, "{what}: {live}");
+    }
+    assert_eq!(live.matches("start").count(), 1, "{what}: {live}");
 }
 
 /// The commits of a killed process are refused only after its next one has joined another opening
