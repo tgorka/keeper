@@ -11,7 +11,7 @@ import {
   splicesToChangeSet,
 } from "@/components/viewers/live/collab-state";
 import type { LiveSplice } from "@/components/viewers/live/types";
-import { newPageText, parsePage } from "./format";
+import { newPageText, parsePage, readLines } from "./format";
 import { pageSplices } from "./page-diff";
 import { createPageModel } from "./page-model";
 import { htmlTokens } from "./sanitize";
@@ -918,10 +918,29 @@ export function losses(outcome: Outcome, rebase: Rebase): string[] {
   const words = [...doc.elements.values()]
     .map((it) => (it.type === "text" ? it.html : ""))
     .join("");
+  const lines = readLines(serverText);
   for (const [letter, id] of ledger.letters) {
-    if (ledger.removedLetters.has(letter) || ledger.removed.has(id)) continue;
+    if (ledger.removedLetters.has(letter)) continue;
     const times = words.split(letter).length - 1;
-    if (times !== 1) out.push(`letter ${letter} of ${id} stands ${times} times`);
+    if (times === 1) continue;
+    if (!ledger.removed.has(id)) {
+      out.push(`letter ${letter} of ${id} stands ${times} times`);
+    } else if (times === 0 && rebase === "page") {
+      // Typed into a box somebody else removed: not shown, but in the file, and the page says so.
+      const line = lines.find((it) => it.text.includes(letter));
+      if (line === undefined) out.push(`letter ${letter} of a removed box is gone`);
+      else if (!line.unread || doc.unread.size === 0) out.push(`letter ${letter} is not told`);
+    }
+  }
+  if (rebase === "page") {
+    for (const { unread, text } of lines) {
+      if (!unread) continue;
+      // Letters of the box as it was made may be typed again: by whoever takes back that they were deleted.
+      const loose = text.replace(/<\/?[^<>]*>/g, "").trim();
+      const typed = [...text].some((it) => it.charCodeAt(0) >= GLYPHS_FROM);
+      if (!typed && !/^(?:[onetwhr ]|&amp;)+$/.test(loose))
+        out.push(`told as unread though nobody wrote it: ${text.trim()}`);
+    }
   }
   if (rebase === "page") {
     const bands = new Set(doc.bands.map((band) => band.id));

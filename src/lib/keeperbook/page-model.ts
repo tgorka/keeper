@@ -23,6 +23,7 @@ import {
   restoreBands,
   SpliceLog,
   sameContent,
+  sweepSplices,
   type Touched,
   touch,
 } from "./ops";
@@ -308,6 +309,14 @@ class Model implements PageModel {
       changed = state !== prepared;
     }
     if (!changed || state.text === base.text) return [];
+    const bands = new Set<string>();
+    for (const id of touched) {
+      for (const { doc } of [base, state]) {
+        const element = doc.elements.get(id);
+        if (element !== undefined) bands.add(element.band);
+      }
+    }
+    step(sweepSplices(state, bands));
     this.commit(state, origin, touched, record);
     return log.result();
   }

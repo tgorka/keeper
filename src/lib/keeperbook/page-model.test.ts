@@ -268,6 +268,76 @@ describe("what the model does not understand", () => {
   });
 });
 
+describe("one changes a box while another removes it", () => {
+  const remnant = ' class="t" data-r="3" style="left:80px;top:10px;width:420px"';
+  /** A page as the merge leaves it: `left` stands in the second row, in front of a stroke or on a line of its own. */
+  const merged = (left: string, inFront = false) => {
+    const model = open();
+    const ink = stroke({ band: band(model, 1) });
+    model.apply({ kind: "add", elements: [ink] });
+    const text = model.text.replace(
+      `<svg id="${ink.id}"`,
+      (it) => left + (inFront ? "" : "\n") + it,
+    );
+    return { model: createPageModel(text), ink };
+  };
+
+  it.each([
+    false,
+    true,
+  ])("the attributes that are left go with the next change of that row (in front: %s)", (inFront) => {
+    const { model } = merged(remnant, inFront);
+    expect(model.doc.unread.size).toBe(0);
+    act(model, (m) => m.apply({ kind: "add", elements: [stroke({ band: band(m, 2) })] }));
+    act(model, (m) => m.apply({ kind: "room", before: band(m, 0), count: 1 }));
+    // Another row: nobody has to do with it yet.
+    expect(model.text).toContain(remnant);
+    act(model, (m) => m.apply({ kind: "add", elements: [stroke({ band: band(m, 2) })] }));
+    expect(model.text).not.toContain(remnant);
+    expect(model.doc.elements.size).toBe(3);
+    act(model, (m) => m.undo());
+    expect(model.doc.elements.size).toBe(2);
+  });
+
+  it.each([
+    false,
+    true,
+  ])("the letters that were typed stay, whatever happens to the row (in front: %s)", (inFront) => {
+    const { model, ink } = merged(`${remnant}milk`, inFront);
+    const row = band(model, 1);
+    expect([...model.doc.unread]).toEqual([row]);
+    act(model, (m) => m.apply({ kind: "replace", elements: [{ ...ink, x: 400 }] }));
+    act(model, (m) => m.apply({ kind: "remove", ids: [ink.id] }));
+    act(model, (m) => m.apply({ kind: "close", bands: [row] }));
+    act(model, (m) => m.undo());
+    expect(model.text).toMatch(/^milk$/m);
+    expect(model.text).not.toContain(remnant);
+    expect([...model.doc.unread]).toEqual([row]);
+    expect(model.doc.bands.some((it) => it.id === row)).toBe(true);
+  });
+
+  it("letters in front of the end of a row keep the row", () => {
+    const start = newPageText({ title: "x", bands: 2 }).replace("</section>", "milk</section>");
+    const model = createPageModel(start);
+    expect(act(model, (m) => m.apply({ kind: "close", bands: [band(m, 0)] }))).toEqual([]);
+    act(model, (m) => m.apply({ kind: "add", elements: [stroke({ band: band(m, 0) })] }));
+    expect(model.text).toContain("milk</section>");
+  });
+
+  it("leaves attributes alone inside a tag that another program wrote over several lines", () => {
+    const foreign =
+      '<svg id="a000000001"\n  class="s"\n  style="left:1px;top:1px"\n><path d="m0 0 5 5"/></svg>\n';
+    const start = newPageText({ title: "x", bands: 2 }).replace(
+      "</section>\n",
+      `${foreign}</section>\n`,
+    );
+    const model = createPageModel(start);
+    expect([...model.doc.unread]).toEqual([band(model, 0)]);
+    act(model, (m) => m.apply({ kind: "add", elements: [stroke({ band: band(m, 0) })] }));
+    expect(model.text).toContain(foreign);
+  });
+});
+
 describe("writing below the page's last row", () => {
   it.each(["add", "replace"] as const)("%s and the rows it needs are one act", (kind) => {
     const model = open(4);

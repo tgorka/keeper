@@ -40,3 +40,11 @@ describe("two late sides brought together", () => {
     expect((out + current.slice(at)).split(/(?<=\n)/)).toEqual(merged);
   });
 });
+
+it("compares attributes that lost their tag as whole ones", () => {
+  const end = "</section>\n";
+  const [one, two] = [' class="t" style="left:8px"', ' class="t teal" data-r="2" style="left:9px"'];
+  const splices = pageSplices(one + end, two + one + end);
+  expect(apply(one + end, splices)).toBe(two + one + end);
+  for (const { insert } of splices) expect(insert).toMatch(/^(?: [a-z-]+="[^"]*")*$/);
+});

@@ -4,8 +4,7 @@
  * then takes letters out of the second. Here every line has an identity of its own and is compared with nothing
  * but itself; letters are compared only inside a text box.
  */
-import { type Found, type Husk, type Line, type LineToken, readLines } from "./format";
-import { htmlTokens } from "./sanitize";
+import { type Found, type Husk, type Line, type LineToken, looseTokens, readLines } from "./format";
 import type { TextSplice } from "./types";
 import { diffTokens } from "./words";
 
@@ -138,10 +137,10 @@ function withinLine(start: number, before: Line, after: Line): TextSplice[] {
   const next = soleToken(after);
   const out: TextSplice[] = [];
   const piece = (from: number, to: number, nextFrom: number, nextTo: number) => {
-    const letters = htmlTokens(before.text.slice(from, to));
+    const letters = looseTokens(before.text.slice(from, to));
     const offsets = [start + from];
     for (const letter of letters) offsets.push(offsets[offsets.length - 1] + letter.length);
-    for (const edit of diffTokens(letters, htmlTokens(after.text.slice(nextFrom, nextTo)))) {
+    for (const edit of diffTokens(letters, looseTokens(after.text.slice(nextFrom, nextTo)))) {
       out.push({ from: offsets[edit.from], to: offsets[edit.to], insert: edit.insert.join("") });
     }
   };
