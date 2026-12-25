@@ -45,7 +45,9 @@ def workspace(base, done_default=False):
     roles = {name: "contract" for name in
              ("keeper-runtime-api", "keeper-done-api", "keeper-scratch-api")}
     (base / "roles.json").write_text(json.dumps(roles))
-    (base / "snapshot.json").write_text(ON_LIST)
+    modules_dir = base / "modules"
+    modules_dir.mkdir(parents=True, exist_ok=True)
+    (modules_dir / "done.json").write_text(ON_LIST)
 
 
 def run(label, base, pending, expected=None):
@@ -54,7 +56,7 @@ def run(label, base, pending, expected=None):
                KEEPER_CATALOGUE_MANIFEST=str(base / "Cargo.toml"),
                KEEPER_CATALOGUE_ROLES=str(base / "roles.json"),
                KEEPER_CATALOGUE_PENDING=str(base / "pending.toml"),
-               KEEPER_CATALOGUE_SNAPSHOT=str(base / "snapshot.json"))
+               KEEPER_CATALOGUE_SNAPSHOT=str(base / "modules"))
     result = subprocess.run([sys.executable, str(GUARD)], env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(f"=== {label}: exit {result.returncode} ===\n{result.stdout}", flush=True)
@@ -99,10 +101,12 @@ with tempfile.TemporaryDirectory(prefix="catalogue-coverage-") as tmp:
     run("a catalogue naming no module RED", base, SCRATCH_PENDING, "names no module")
     lib.write_text(DONE_LIB)
     run("the catalogue back GREEN", base, SCRATCH_PENDING)
-    (base / "snapshot.json").write_text('{"operations": [{"id": "other.x"}]}')
+    (base / "modules/done.json").unlink()
+    (base / "modules/other.json").write_text('{"operations": [{"id": "other.x"}]}')
     run("a catalogued module missing from keeper-cli's list RED", base, SCRATCH_PENDING,
         "keeper-done-api: module 'done' is not on keeper-cli's list")
-    (base / "snapshot.json").write_text(ON_LIST)
+    (base / "modules/other.json").unlink()
+    (base / "modules/done.json").write_text(ON_LIST)
     roles = json.loads((base / "roles.json").read_text())
     roles["keeper-done-api"] = "port"
     (base / "roles.json").write_text(json.dumps(roles))

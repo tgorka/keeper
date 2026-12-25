@@ -37,6 +37,7 @@ fn run() -> Result<(), String> {
         version: "0.0.0-probe".to_owned(),
         build: "switch-probe".to_owned(),
         snapshot_digest: "probe".to_owned(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };

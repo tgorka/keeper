@@ -28,8 +28,8 @@ import {
 } from "@/lib/core";
 import { companionStore } from "@/lib/stores/companion";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
+import { loadCatalogueOperations } from "@/test/catalogue";
 import { crumbs, enter, goHome, NO_PINS, rig, river, shellWith } from "@/test/river-map-rig";
-import SNAPSHOT from "../../../catalogue/snapshot.json";
 import { installMockShell } from "../../../dev/mock-shell";
 import { growRiver, RIVER_IDS, resetRiverFixture, TEAM_IDS } from "../../../dev/river-fixture";
 import { placesPort } from "../../../dev/river-places-fixture";
@@ -615,7 +615,7 @@ describe("a module on the real map", () => {
 describe("the feeds of the map (E03-REQ-07)", () => {
   /** The operations of the catalogue that change something. */
   const changing = new Set(
-    SNAPSHOT.operations.flatMap(({ id, effect }) =>
+    loadCatalogueOperations().flatMap(({ id, effect }) =>
       effect === "write" || effect === "decide" ? [id] : [],
     ),
   );

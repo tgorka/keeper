@@ -11,8 +11,8 @@ import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import RiverView from "@/components/graph-journey/river-view";
 import { resetCoreClientForTest } from "@/lib/core";
 import type { CalendarDaysInput, CalendarDaysVm } from "@/lib/core/gen/operations";
+import { loadCatalogueOperations } from "@/test/catalogue";
 import { enter, NO_PINS, rig, river, settle, shellWith } from "@/test/river-map-rig";
-import SNAPSHOT from "../../../catalogue/snapshot.json";
 import { calendarCall, calendarDays, resetCalendarTies } from "../../../dev/calendar-fixture";
 import { growRiver, RIVER_DOMAIN, RIVER_IDS, TEAM_DOMAIN } from "../../../dev/river-fixture";
 import { placesPort } from "../../../dev/river-places-fixture";
@@ -363,7 +363,7 @@ describe("the feed", () => {
     unmount();
     const called = [...new Set(transport.calls.map(({ operation }) => operation))].sort();
     expect(called).toEqual(["app.domains", "calendar.days", "calendar.event", "calendar.page"]);
-    const effects = SNAPSHOT.operations.filter(({ id }) => called.includes(id));
+    const effects = loadCatalogueOperations().filter(({ id }) => called.includes(id));
     expect(new Set(effects.map(({ effect }) => effect))).toEqual(new Set(["read"]));
     expect(place()).toBeUndefined();
   });
@@ -687,7 +687,7 @@ describe("the calendar on the real map", () => {
     fireEvent.click(within(river()).getByRole("radio", { name: "Month" }));
     await within(river()).findByText("December 2026");
     const changed = new Set(
-      SNAPSHOT.operations.flatMap(({ id, effect }) =>
+      loadCatalogueOperations().flatMap(({ id, effect }) =>
         effect === "write" || effect === "decide" ? [id] : [],
       ),
     );

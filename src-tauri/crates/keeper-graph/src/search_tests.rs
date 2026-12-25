@@ -240,6 +240,7 @@ fn dispatcher(replica: Arc<dyn Replica>, index: Option<Arc<dyn SearchIndex>>) ->
         version: "test".into(),
         build: "test".into(),
         snapshot_digest: String::new(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: vec![keeper_app_api::DomainVm {
             server: SERVER.to_owned(),
             domain: DB.to_owned(),

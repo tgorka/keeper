@@ -9,7 +9,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { createCoreClient } from "@/lib/core/client";
-import { CATALOGUE_DIGEST } from "@/lib/core/gen/operations";
+import { CATALOGUE_MODULE_DIGESTS } from "@/lib/core/gen/operations";
 import { coreClient, installCoreClient } from "@/lib/core/index";
 import { chromeConnect, createNativePortTransport } from "@/lib/core/native-transport";
 import type { ShellRegistryVm } from "@/lib/ipc/gen/ShellRegistryVm";
@@ -49,7 +49,7 @@ ReactDOM.createRoot(root).render(
       connection={connection}
       registry={SHELL_REGISTRY as ShellRegistryVm}
       views={WEB_VIEWS}
-      digest={CATALOGUE_DIGEST}
+      moduleDigests={CATALOGUE_MODULE_DIGESTS}
       version={version}
     />
   </React.StrictMode>,

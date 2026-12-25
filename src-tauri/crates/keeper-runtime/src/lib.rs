@@ -57,6 +57,8 @@ pub struct AppInfo {
     pub version: String,
     pub build: String,
     pub snapshot_digest: String,
+    /// Per-module SHA-256 (hex) digests of `catalogue/modules/<module>.json`.
+    pub module_digests: BTreeMap<String, String>,
     /// The domains this binary holds, as a local caller sees them; a wire
     /// caller sees its visible set (MA/AD-5).
     pub domains: Vec<DomainVm>,

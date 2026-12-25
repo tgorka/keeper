@@ -606,9 +606,14 @@ async function companionWindow(place) {
 
 async function doors() {
   step("What the door keeps closed (INV-1), and what opens nothing (E04-REQ-10)");
-  const snapshot = JSON.parse(readFileSync(`${HOME}/bin/snapshot.json`, "utf8"));
-  const found = JSON.stringify(snapshot).match(/"companion\.\w+"/g) ?? [];
-  const operations = [...new Set(found.map((id) => JSON.parse(id)))].sort();
+  const modulesDir = `${HOME}/bin/catalogue-modules`;
+  const operations = readdirSync(modulesDir)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .flatMap((name) => JSON.parse(readFileSync(`${modulesDir}/${name}`, "utf8")).operations)
+    .map((op) => op.id)
+    .filter((id) => id.startsWith("companion."))
+    .sort();
   holds("the catalogue names the companion's operations", operations.length >= 9, operations);
   const answers = await doorOfOurOwn(
     operations.map((operation) => ["call_operation", { operation, arguments: {} }]),

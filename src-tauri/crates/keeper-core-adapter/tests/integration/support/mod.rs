@@ -1027,6 +1027,7 @@ pub fn compose(
         version: "0.0.0-test".into(),
         build: "test".into(),
         snapshot_digest: "test".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };

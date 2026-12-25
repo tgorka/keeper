@@ -118,6 +118,7 @@ fn test_info() -> AppInfo {
         version: "0.12.0".to_string(),
         build: "test-build".to_string(),
         snapshot_digest: "deadbeef".to_string(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: vec![DomainVm {
             server: "https://hq.example".to_string(),
             domain: "personal".to_string(),

@@ -101,6 +101,10 @@ describe("parseModules and parseVersion", () => {
     }
     const version = { version: "0.13.1", build: "b", snapshot_digest: "d" };
     expect(parseVersion(version)).toEqual(version);
+    const withModules = { ...version, module_digests: { app: "aa", graph: "gg" } };
+    expect(parseVersion(withModules)).toEqual(withModules);
+    expect(parseVersion({ ...version, module_digests: "bad" })).toBeNull();
+    expect(parseVersion({ ...version, module_digests: { app: 42 } })).toBeNull();
     expect(parseVersion({ ...version, version: { text: "x" } })).toBeNull();
     expect(parseVersion({ version: "0.13.1" })).toBeNull();
     expect(parseVersion("0.13.1")).toBeNull();
