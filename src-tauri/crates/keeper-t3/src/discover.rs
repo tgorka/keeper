@@ -272,20 +272,57 @@ pub(crate) fn facts(body: &[u8], base: &Base) -> Result<ServerFacts, CompanionEr
     })
 }
 
-/// The person's own server, found and checked now.
-pub(crate) async fn discover(inner: &Inner) -> Result<Found, CompanionError> {
+/// Local checks on `userdata/server-runtime.json` (ownership, regular file,
+/// live process, loopback origin/host/port) before any socket walk or HTTP.
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeCheck {
+    pub home: PathBuf,
+    pub pid: i64,
+    pub origin: String,
+    pub places: Vec<Base>,
+}
+
+/// Run steps 1–3 of discovery locally (no socket-table walk, no HTTP).
+pub(crate) fn check_runtime(inner: &Inner) -> Result<RuntimeCheck, CompanionError> {
     let home = inner
         .config
         .environment
         .t3()
         .ok_or(CompanionError::NotRunning)?;
     let (home, runtime) = read_runtime(&home, inner.uid)?;
-    if !alive(runtime.pid) {
+    let Some(pid) = runtime.pid.filter(|pid| alive(Some(*pid))) else {
         return Err(CompanionError::NotRunning);
-    }
-    let base = listening(inner, places(&runtime)?).await?;
+    };
+    let places = places(&runtime)?;
+    let origin = runtime.origin.ok_or(CompanionError::NotRunning)?;
+    Ok(RuntimeCheck {
+        home,
+        pid,
+        origin,
+        places,
+    })
+}
+
+/// Complete steps 4–5 of discovery (listener-owner check and loopback HTTP
+/// `/.well-known/t3/environment` over an owner-checked connection) from a
+/// verified [`RuntimeCheck`].
+pub(crate) async fn discover_checked(
+    inner: &Inner,
+    checked: RuntimeCheck,
+) -> Result<Found, CompanionError> {
+    let base = listening(inner, checked.places).await?;
     let url = base.url(&[".well-known", "t3", "environment"], None);
     let answer = http::get(inner, &url, None, inner.timing.probe, limits::SMALL_BODY).await?;
     let facts = facts(&Answer::ok(answer)?, &base)?;
-    Ok(Found { facts, base, home })
+    Ok(Found {
+        facts,
+        base,
+        home: checked.home,
+    })
+}
+
+/// The person's own server, found and checked now.
+pub(crate) async fn discover(inner: &Inner) -> Result<Found, CompanionError> {
+    let checked = check_runtime(inner)?;
+    discover_checked(inner, checked).await
 }

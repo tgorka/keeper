@@ -257,17 +257,22 @@ pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs
 
 /// Whether `operation` answers the same before and after keeper binds to
 /// this device's domains: the A2UI store's operations (their own wait is
-/// the store's opening), the session state's (`wire.*`, story E02 S3) and
-/// the binary's own facts. Every other operation
-/// reads a binding — a domain's or a vault's (`Scope::Domain`,
-/// `Scope::Vault`), the held domains (`app.domains`, `files.drives`,
-/// `notes.vaults`), or the list itself (`app.modules`, `app.capabilities`,
-/// and an id the start's list lacks) — so it waits for the first one.
+/// the store's opening), the session state's (`wire.*`, story E02 S3),
+/// every `companion.*` operation other than `companion.keep` (which lists
+/// and validates bound drive readers, CO/AD-13; E02-REQ-03), and the
+/// binary's own facts. Every other operation reads a binding — a domain's
+/// or a vault's (`Scope::Domain`, `Scope::Vault`), the held domains
+/// (`app.domains`, `files.drives`, `notes.vaults`), `companion.keep`, or
+/// the list itself (`app.modules`, `app.capabilities`, and an id the
+/// start's list lacks) — so it waits for the first one.
 pub(crate) fn binding_free(operation: &str) -> bool {
     let module = operation
         .split_once('.')
         .map_or(operation, |(module, _)| module);
-    module == "a2ui" || module == "wire" || BINDING_FREE.contains(&operation)
+    module == "a2ui"
+        || module == "wire"
+        || (module == "companion" && operation != "companion.keep")
+        || BINDING_FREE.contains(&operation)
 }
 
 /// The `app` operations no binding changes.

@@ -71,6 +71,21 @@ pub const T3_HOME_VAR: &str = "T3CODE_HOME";
 /// The orchestration protocol keeper speaks (CO/AD-6).
 pub const PROTOCOL: u32 = 2;
 
+/// How long credential-free local window discovery (`window_place` for local
+/// targets, `window_session`, and local `window_open`) reuses the last verified
+/// server identity while `userdata/server-runtime.json` stays trusted with the
+/// same live `(pid, origin)` (E02-REQ-02, CO/AD-2).
+pub(crate) const PLACE_MEMO_MS: u64 = 3_000;
+
+/// Short-TTL memo of a verified uncredentialed discovery (no credential).
+#[derive(Clone, Debug)]
+struct MemoFound {
+    pid: i64,
+    origin: String,
+    found: Found,
+    at_ms: u64,
+}
+
 /// What of this process's environment says where T3 is. Reading it opens no
 /// file: a test names a home and a command line of its own and never meets
 /// the person's.
@@ -200,6 +215,10 @@ pub(crate) struct Inner {
     /// The environment id of the last server found: what `revoke` forgets
     /// when the server cannot be found. No credential.
     pub last_environment: std::sync::Mutex<Option<String>>,
+    /// Short-TTL memo for credential-free local window URL/state resolution
+    /// (`speaking_uncredentialed`; never read by credentialed or cross-environment
+    /// calls, CO/AD-2).
+    place_memo: std::sync::Mutex<Option<MemoFound>>,
     /// When `check` tries again to end what is owed an end
     /// ([`credential::Owed`]).
     owed_at_ms: AtomicU64,
@@ -288,6 +307,7 @@ impl T3Server {
                 sockets,
                 credentials: Arc::default(),
                 last_environment: std::sync::Mutex::default(),
+                place_memo: std::sync::Mutex::default(),
                 owed_at_ms: AtomicU64::new(0),
                 unkept: std::sync::Mutex::default(),
             }),
@@ -302,15 +322,114 @@ impl T3Server {
         self.inner.config.clock.now_ms()
     }
 
+    fn clear_place_memo(&self) {
+        *self
+            .inner
+            .place_memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn cached_place(&self, checked: &discover::RuntimeCheck, now_ms: u64) -> Option<Found> {
+        let memo = self
+            .inner
+            .place_memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = memo.as_ref()?;
+        let fresh = now_ms
+            .checked_sub(entry.at_ms)
+            .is_some_and(|age| age < PLACE_MEMO_MS);
+        if fresh
+            && entry.pid == checked.pid
+            && entry.origin == checked.origin
+            && entry.found.home == checked.home
+            && entry.found.facts.protocol == PROTOCOL
+        {
+            Some(entry.found.clone())
+        } else {
+            None
+        }
+    }
+
     /// The server, found and checked now, within the probe's bound.
     pub(crate) async fn found(&self) -> Result<Found, CompanionError> {
-        let found = bounded(self.inner.timing.probe, discover::discover(&self.inner)).await?;
+        let found = match bounded(self.inner.timing.probe, discover::discover(&self.inner)).await {
+            Ok(found) => found,
+            Err(error) => {
+                self.clear_place_memo();
+                return Err(error);
+            }
+        };
         *self
             .inner
             .last_environment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(found.facts.environment_id.clone());
+        if found.facts.protocol != PROTOCOL {
+            self.clear_place_memo();
+        }
+        Ok(found)
+    }
+
+    /// Local, credential-free discovery for URL formatting and remembered
+    /// window-session state (`window_place` for local targets,
+    /// `window_session`, and local `window_open`; E02-REQ-02).
+    ///
+    /// Always runs the local ownership, trust, liveness, and loopback URL
+    /// checks on `userdata/server-runtime.json`. Reuses [`MemoFound`] only
+    /// when `(pid, origin)` matches and fewer than [`PLACE_MEMO_MS`] ms have
+    /// elapsed. Calls that carry credentials or reach linked environments
+    /// never call this and always run [`Self::speaking`] + [`peer::connect`]
+    /// (CO/AD-2).
+    pub(crate) async fn speaking_uncredentialed(&self) -> Result<Found, CompanionError> {
+        let checked = match discover::check_runtime(&self.inner) {
+            Ok(checked) => checked,
+            Err(error) => {
+                self.clear_place_memo();
+                return Err(error);
+            }
+        };
+        let now_ms = self.now_ms();
+        if let Some(found) = self.cached_place(&checked, now_ms) {
+            return Ok(found);
+        }
+        let pid = checked.pid;
+        let origin = checked.origin.clone();
+        let found = match bounded(
+            self.inner.timing.probe,
+            discover::discover_checked(&self.inner, checked),
+        )
+        .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                self.clear_place_memo();
+                return Err(error);
+            }
+        };
+        *self
+            .inner
+            .last_environment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(found.facts.environment_id.clone());
+        if found.facts.protocol != PROTOCOL {
+            self.clear_place_memo();
+            return Err(CompanionError::WrongVersion(found.facts.version));
+        }
+        let at_ms = self.now_ms();
+        *self
+            .inner
+            .place_memo
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(MemoFound {
+            pid,
+            origin,
+            found: found.clone(),
+            at_ms,
+        });
         Ok(found)
     }
 
@@ -649,8 +768,8 @@ impl T3Server {
             .await
     }
 
-    async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
-        match &target {
+    fn validate_target(target: &WindowTarget) -> Result<(), CompanionError> {
+        match target {
             WindowTarget::Thread { id, .. } if !discover::thread_id(id) => {
                 return Err(CompanionError::ThreadNotFound);
             }
@@ -671,7 +790,27 @@ impl T3Server {
             }
             _ => {}
         }
-        let found = self.speaking().await?;
+        Ok(())
+    }
+
+    async fn discover_for_target(&self, target: &WindowTarget) -> Result<Found, CompanionError> {
+        match target {
+            // Cross-environment targets never read the memo (CO/AD-2, INV-2).
+            WindowTarget::LinkedThread { .. } | WindowTarget::LinkedWorkflow { .. } => {
+                self.speaking().await
+            }
+            WindowTarget::Home
+            | WindowTarget::Thread { .. }
+            | WindowTarget::New { .. }
+            | WindowTarget::Workflow { .. } => self.speaking_uncredentialed().await,
+        }
+    }
+
+    async fn place_for(
+        &self,
+        found: &Found,
+        target: WindowTarget,
+    ) -> Result<WindowPlace, CompanionError> {
         let origin = found.base.origin();
         let url = match target {
             WindowTarget::Home => format!("{origin}/"),
@@ -737,6 +876,23 @@ impl T3Server {
             }
         };
         Ok(WindowPlace { url, origin })
+    }
+
+    async fn place(&self, target: WindowTarget) -> Result<WindowPlace, CompanionError> {
+        Self::validate_target(&target)?;
+        let found = self.discover_for_target(&target).await?;
+        self.place_for(&found, target).await
+    }
+
+    async fn open_window(
+        &self,
+        target: WindowTarget,
+    ) -> Result<(WindowPlace, WindowSession), CompanionError> {
+        Self::validate_target(&target)?;
+        let found = self.discover_for_target(&target).await?;
+        let place = self.place_for(&found, target).await?;
+        let session = self.window_state_for(&found).await?;
+        Ok((place, session))
     }
 }
 
@@ -934,6 +1090,13 @@ impl CompanionServer for T3Server {
 
     fn window_session(&self) -> BoxFuture<'_, Result<WindowSession, CompanionError>> {
         Box::pin(self.window_state())
+    }
+
+    fn window_open(
+        &self,
+        target: WindowTarget,
+    ) -> BoxFuture<'_, Result<(WindowPlace, WindowSession), CompanionError>> {
+        Box::pin(self.open_window(target))
     }
 
     fn window_code(&self) -> BoxFuture<'_, Result<WindowCode, CompanionError>> {

@@ -122,8 +122,7 @@ fn target(input: WindowInput) -> Result<WindowTarget, Fault> {
 /// was signed in since keeper connected. It signs nobody in.
 pub async fn window(companion: &Companion, input: WindowInput) -> Result<WindowPlaceVm, Fault> {
     let target = target(input)?;
-    let place = companion.ask(|server| server.window_place(target)).await?;
-    let session = companion.ask(|server| server.window_session()).await?;
+    let (place, session) = companion.ask(|server| server.window_open(target)).await?;
     Ok(WindowPlaceVm {
         url: place.url,
         origin: place.origin,

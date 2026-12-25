@@ -507,6 +507,13 @@ fn spawn(starter: &ShellStarter, windows: &Windows) -> std::io::Result<UnixStrea
     Ok(started.stream)
 }
 
+/// Companion operations that do not require `DaemonHq` drives to be bound
+/// before dispatching (E02-REQ-03): every operation except `companion.keep`,
+/// which lists and validates drive readers (CO/AD-13).
+pub(crate) fn companion_binding_free(operation: &str) -> bool {
+    operation != keeper_companion_api::KEEP
+}
+
 /// The modules `keeperd` composes, in order: `app`, `wire`, `a2ui` over
 /// its own store's slot, then, for each other module of the manifest, a
 /// [`DaemonBound`] over `inner` (daemon-hosted) or a proxy to keeper's
@@ -564,12 +571,12 @@ fn modules(
                 let Some(operations) = catalogue(module) else {
                     continue;
                 };
-                modules.push(Arc::new(DaemonBound::new(
-                    module,
-                    operations,
-                    contributions(module),
-                    Arc::clone(inner),
-                )));
+                let mut bound =
+                    DaemonBound::new(module, operations, contributions(module), Arc::clone(inner));
+                if *module == keeper_companion_api::MODULE {
+                    bound = bound.with_binding_free(companion_binding_free);
+                }
+                modules.push(Arc::new(bound));
             }
             Hosting::Shell => {
                 let operations = catalogue(module).ok_or(HeadlessError::NoCatalogue(module))?;
@@ -980,6 +987,26 @@ impl Headless {
             START_WITHIN,
             None,
             Owned::daemon_mode(None).with_companion(Some(companion)),
+        )
+    }
+
+    /// [`Self::start_with`] over both a test's `DaemonHq` and a stand-in
+    /// companion server.
+    #[cfg(test)]
+    pub(crate) fn start_holding_beside(
+        lock: Arc<DataLock>,
+        limits: Limits,
+        hq: DaemonHq,
+        companion: Arc<dyn CompanionServer>,
+    ) -> Result<Self, HeadlessError> {
+        Self::start_inner(
+            lock,
+            "test-build".into(),
+            limits,
+            None,
+            START_WITHIN,
+            None,
+            Owned::daemon_mode(Some(hq)).with_companion(Some(companion)),
         )
     }
 
