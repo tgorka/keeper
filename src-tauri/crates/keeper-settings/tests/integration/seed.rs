@@ -104,6 +104,86 @@ fn server_value(hub: &Hub, id: &str) -> Option<String> {
     })
 }
 
+/// A person's second device changes nothing on their first: a key they never
+/// set stays without a record of the whole person, and only what belongs to the
+/// new device itself is seeded. The first device may have written a record, or
+/// nothing but its own device record.
+#[test]
+fn a_second_device_of_a_person_never_changes_the_first() {
+    for wrote_a_record in [true, false] {
+        let org = Hub::new();
+        put_config(
+            &org,
+            SETTINGS,
+            "[settings]\n\"notify.dnd_global\" = true\n",
+            1,
+            1,
+        );
+        put_config(&org, KEEPER, "[settings]\n\"recording.fps\" = 15\n", 1, 1);
+        put_config(
+            &org,
+            &class_settings("desktop"),
+            "[settings]\n\"voice.locale\" = \"en\"\n",
+            1,
+            1,
+        );
+        let org_rep = general_replica(&org, "desk.2", true);
+
+        let personal = Hub::new();
+        if wrote_a_record {
+            let first = dev(&personal, "desk.1", "01OLD", MemTable::default());
+            sync_now(&first.replica);
+            first
+                .settings
+                .write(&Device::Person, "recording.codec", Some("\"h264\""), 1)
+                .expect("the first device's choice");
+            sync_now(&first.replica);
+        } else {
+            let mut row = Map::new();
+            for (column, value) in [
+                ("device_id", "01OLD"),
+                ("owner_actor", "ana"),
+                ("client_id", "desk.1"),
+                ("name", "desk"),
+                ("device_class", "desktop"),
+                ("platform", "linux"),
+                ("version", "1"),
+                ("author_actor", "ana"),
+                ("author_client", "desk.1"),
+            ] {
+                row.insert(column.to_owned(), Value::from(value));
+            }
+            row.insert("machine".to_owned(), Value::Null);
+            row.insert("updated_at_ms".to_owned(), Value::from(1));
+            personal.put("settings_devices", row);
+        }
+
+        let second = dev(&personal, "desk.2", "01NEW", MemTable::default());
+        sync_now(&second.replica);
+        mark_pending(&second.table, "acct").expect("mark pending");
+        let outcome = seed_once(
+            &second.settings,
+            Some((org_rep.as_ref(), "alpha")),
+            &second.table,
+            &Verbatim,
+            "acct",
+            "desktop",
+            1_000,
+        )
+        .expect("seed_once");
+        let SeedOutcome::Seeded(seeded) = outcome else {
+            panic!("expected Seeded, got {outcome:?}");
+        };
+        assert_eq!((seeded.person, seeded.device), (0, 1), "{wrote_a_record}");
+        sync_now(&second.replica);
+        assert_eq!(server_value(&personal, "*/notify.dnd_global"), None);
+        assert_eq!(server_value(&personal, "*/pin:recording.fps"), None);
+        assert_eq!(second.table.get("notify.dnd_global"), None);
+        assert_eq!(second.table.get("voice.locale").as_deref(), Some("en"));
+        assert!(has_seeded(&second.table, "acct"));
+    }
+}
+
 /// P2-REQ-01: a fresh device seeds missing preferences and pins once both
 /// personal records and organisation templates are here, applies the seeded
 /// preferences to its local table immediately (before the push completes),
@@ -202,7 +282,7 @@ fn fresh_device_seeds_once_and_applies_before_push() {
     assert!(matches!(err, SettingsError::Refused(Refusal::NeverLeaves)));
 }
 
-/// P2-REQ-02: neither an existing record from another device nor a value the
+/// P2-REQ-02: neither an existing record of the person nor a value the
 /// person set locally in the seconds before seeding is ever overwritten.
 #[test]
 fn existing_record_and_local_choice_never_overwritten() {
@@ -217,14 +297,15 @@ fn existing_record_and_local_choice_never_overwritten() {
     let org_rep = general_replica(&org, "desk.2", true);
 
     let personal = Hub::new();
-    // Another device already wrote the person's own choice for notify.dnd_global.
-    let other = dev(&personal, "desk.1", "01OTHER", MemTable::default());
-    sync_now(&other.replica);
-    other
+    // The person's choice for notify.dnd_global has its record already, from
+    // this very client, so nothing says that they use another device.
+    let earlier = dev(&personal, "desk.2", "01NEW", MemTable::default());
+    sync_now(&earlier.replica);
+    earlier
         .settings
         .write(&Device::Person, "notify.dnd_global", Some("0"), 500)
         .expect("write existing record");
-    sync_now(&other.replica);
+    sync_now(&earlier.replica);
 
     // New device: person already changed recording.fps locally before seeding ran.
     let d = dev(

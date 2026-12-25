@@ -7,6 +7,7 @@ use keeper_settings_api::record::Device;
 use keeper_settings_api::travel::{Settable, TravelClass};
 use serde_json::{Map, Value};
 
+use crate::device::DEVICES;
 use crate::records::{Settings, Written, VALUES, WAKE_ENABLED};
 use crate::{SettingsError, Table, Translate};
 
@@ -498,6 +499,34 @@ pub fn seed(
     })
 }
 
+/// Whether the person uses keeper on another device already: one of their
+/// device records is not this one's, or another client wrote a record.
+///
+/// # Errors
+///
+/// Returns replica errors from reading the person's records.
+pub fn used_elsewhere(settings: &Settings) -> Result<bool, SettingsError> {
+    let (Some(source), Some(me)) = (settings.source(), settings.me()) else {
+        return Ok(false);
+    };
+    let others = source.replica.query(
+        &format!(
+            "SELECT device_id FROM {DEVICES} WHERE owner_actor = ?1 AND device_id <> ?2 LIMIT 1"
+        ),
+        &[
+            Value::String(me.actor.clone()),
+            Value::String(me.device_id.clone()),
+        ],
+    )?;
+    if !others.is_empty() {
+        return Ok(true);
+    }
+    Ok(settings
+        .records()?
+        .iter()
+        .any(|record| record.updated_by_client != me.client))
+}
+
 /// One-time organisation template seeding for a linked device.
 ///
 /// - Already [`SeedState::Done`] -> [`SeedOutcome::Already`].
@@ -507,6 +536,9 @@ pub fn seed(
 /// - Missing personal records grant (`settings_owner`), missing general domain,
 ///   or missing general `config_values` `dir` grant -> [`SeedOutcome::Waiting`]
 ///   without setting the done mark.
+/// - A person who uses keeper on another device already gets the templates of
+///   the device class alone: a record of the whole person would change those
+///   other devices, and their own settings reach this one anyway.
 /// - Otherwise reads the organisation's templates (skipping any malformed row),
 ///   seeds missing records without touching existing records or local values,
 ///   applies seeded preferences to `table`, and persists [`DONE`].
@@ -556,7 +588,12 @@ pub fn seed_once(
         return Ok(SeedOutcome::Waiting);
     }
 
-    let seeds = read_seeds(general_replica, class)?;
+    let mut seeds = read_seeds(general_replica, class)?;
+    if used_elsewhere(settings)? {
+        // What holds for the whole person would change their other devices too.
+        seeds.settings.clear();
+        seeds.keeper.clear();
+    }
     let seeded = seed(settings, table, tr, &seeds, now_ms)?;
     table
         .set(&marker(account_id), DONE)
