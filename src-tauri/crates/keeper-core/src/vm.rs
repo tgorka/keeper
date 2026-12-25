@@ -307,6 +307,8 @@ pub struct AndroidVm {
     pub background_sync_title: String,
     /// What reaches this device while keeper is not in front.
     pub background_sync: String,
+    /// What the setup code's scanner says when it may not use the camera.
+    pub camera_denied: String,
 }
 
 /// Which modifier keeper's own shortcuts use (`platform::desktop_facts`).

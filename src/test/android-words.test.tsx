@@ -52,6 +52,7 @@ describe("the first screens", () => {
     expect(said).toContain(FACTS.encryptionExplanation);
     expect(said).toContain(FACTS.storageHonesty);
     expect(said).toContain("Syncing on this tablet");
+    expect(FACTS.cameraDenied).toContain("this tablet's Settings");
   });
 
   it("keep the iPhone's and the Mac's words where Rust gives no others", async () => {

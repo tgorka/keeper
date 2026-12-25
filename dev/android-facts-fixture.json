@@ -8,5 +8,6 @@
   "recoveryKeyNotSaved": "Couldn't save on this tablet. Copy the key and store it somewhere safe.",
   "archiveBackup": "This tablet's Local Archive is excluded from Android's backup, so it is not copied off the tablet. keeper on a computer remains the durable, exportable copy this phase.",
   "backgroundSyncTitle": "Syncing on this tablet",
-  "backgroundSync": "keeper syncs and notifies about messages only while it is open. With a UnifiedPush distributor whose server is also a Matrix push gateway, your agents' approval requests and your own agent's answers reach this tablet while keeper runs in the background, read on this tablet (nothing else shows, and only ids pass through that server, never words); once Android has stopped keeper, a push only says that something arrived."
+  "backgroundSync": "keeper syncs and notifies about messages only while it is open. With a UnifiedPush distributor whose server is also a Matrix push gateway, your agents' approval requests and your own agent's answers reach this tablet while keeper runs in the background, read on this tablet (nothing else shows, and only ids pass through that server, never words); once Android has stopped keeper, a push only says that something arrived.",
+  "cameraDenied": "keeper can't use the camera. Allow it in this tablet's Settings › Apps › keeper › Permissions › Camera, or paste the link instead."
 }

@@ -44,4 +44,8 @@ backgroundSyncTitle: string,
 /**
  * What reaches this device while keeper is not in front.
  */
-backgroundSync: string, };
+backgroundSync: string, 
+/**
+ * What the setup code's scanner says when it may not use the camera.
+ */
+cameraDenied: string, };

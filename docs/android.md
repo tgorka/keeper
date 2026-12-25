@@ -70,8 +70,8 @@ once by `tauri android init` (tauri-cli 2.11.4) and committed, like
 - The launcher icons are drawn here as vectors: `ic_launcher_*` is keeper's mark
   from `icons/mark.svg`, `ic_keeperbook_*` a sheet with a line of the pen.
 
-**Permissions.** The committed manifest asks for `INTERNET` only; Gradle merges
-the libraries' manifests into the APK's. The merged release manifest (read from
+**Permissions.** The committed manifest asks for `INTERNET`, `RECORD_AUDIO` (voice) and `CAMERA`
+(reading a setup code, asked for when you choose to scan); Gradle merges the libraries' manifests into the APK's. The merged release manifest (read from
 a Gradle `processUniversalReleaseMainManifest` run on 2026-10-12) asks for:
 
 - `INTERNET` — needed: Matrix, sync, sign-in.
@@ -105,7 +105,7 @@ checks before keeper sees anything. `PushActionReceiver` is not exported.
 Also merged in, from AndroidX: `androidx.startup`'s `InitializationProvider`
 (not exported) and `profileinstaller`'s `ProfileInstallReceiver`, which is
 exported but guarded by `android.permission.DUMP`, so only `adb` and the
-system can send to it. No location, contacts, storage, camera or microphone
+system can send to it. No location, contacts or storage
 permission is in the build.
 
 `src-tauri/crates/keeper/tauri.android.conf.json` is merged over
@@ -254,6 +254,15 @@ keeper's data on the device.
 - **Links** ("Open in browser") open in a Custom Tab through the opener plugin.
   The plugin's free `open_url` is the `open` crate, which on Android spawns a
   desktop opener that does not exist, so keeper never calls it there.
+
+## HTTPS
+
+Every HTTPS call of keeper's Rust half — sign-in, pairing, the agents server, Matrix — has the
+server's certificate judged by Android itself, through `rustls-platform-verifier`. On Android that
+library needs two things, or every connection fails: its Kotlin class in the app (the Gradle
+dependency, taken from the crate Cargo fetched) and the app's context before the first call
+(`Tls.kt`, `tls_android.rs`, first thing in `MainActivity.onCreate`). The device test
+`rustReachesAServerWhoseCertificateIsGood` holds both.
 
 ## Push
 
@@ -573,6 +582,7 @@ file declares any more fails too. Bumping a version means updating its row.
 | `androidx.input:input-motionprediction:1.0.1` | Apache-2.0 | `gen/android` app (where the pen will be when a frame shows) |
 | `androidx.lifecycle:lifecycle-process:2.10.0` | Apache-2.0 | `gen/android` app |
 | `androidx.webkit:webkit:1.14.0` | Apache-2.0 | `gen/android` app |
+| `rustls:rustls-platform-verifier:0.1.1` | MIT OR Apache-2.0 | `gen/android` app (HTTPS from Rust; it comes inside the crate, not from a repository) |
 | `org.unifiedpush.android:connector:2.5.0` | Apache-2.0 | `gen/android` app (push) |
 | `com.google.android.material:material:1.12.0` | Apache-2.0 | `gen/android` app |
 | `com.android.tools.build:gradle:8.11.0` | Apache-2.0 | `gen/android` build script, `buildSrc` (build tooling) |
@@ -620,3 +630,4 @@ the report; the job's first run is what confirms it on CI's runner.
 | `org.jetbrains.kotlinx` | Apache-2.0 | `kotlinx-coroutines-*`, `kotlinx-serialization-*`, via AndroidX |
 | `org.jspecify` | Apache-2.0 | `jspecify`, via AndroidX |
 | `org.unifiedpush.android` | Apache-2.0 | `connector` — the app (push) |
+| `rustls` | MIT OR Apache-2.0 | `rustls-platform-verifier` — the app (HTTPS from Rust) |

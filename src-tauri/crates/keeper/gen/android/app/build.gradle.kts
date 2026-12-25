@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import java.util.Properties
 
 plugins {
@@ -58,6 +59,30 @@ rust {
     rootDirRel = "../../../"
 }
 
+// The Kotlin half of `reqwest`'s certificate verifier (`Tls.kt`) is on no public
+// repository: it comes inside the crate Cargo fetched, so the two halves are
+// always of one release.
+val verifierRepository: Provider<File> =
+    providers.exec {
+        commandLine(
+            "cargo", "metadata", "--format-version", "1", "--locked",
+            "--filter-platform", "aarch64-linux-android",
+            "--manifest-path", file("../../../../../Cargo.toml").canonicalPath,
+        )
+    }.standardOutput.asText.map { text ->
+        @Suppress("UNCHECKED_CAST")
+        val packages = (JsonSlurper().parseText(text) as Map<String, Any>)["packages"] as List<Map<String, Any>>
+        val android = packages.single { it["name"] == "rustls-platform-verifier-android" }
+        File(android["manifest_path"] as String).resolveSibling("maven")
+    }
+
+repositories {
+    maven {
+        url = uri(verifierRepository.get())
+        content { includeGroup("rustls") }
+    }
+}
+
 dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
@@ -76,6 +101,8 @@ dependencies {
     implementation("androidx.input:input-motionprediction:1.0.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    // Every HTTPS call of keeper's Rust half asks Android through this (`Tls.kt`).
+    implementation("rustls:rustls-platform-verifier:0.1.1")
     // The device tests (`src/androidTest`, scripts/test-android.sh): in an APK of
     // their own, never in keeper's.
     androidTestImplementation("androidx.test:runner:1.7.0")
