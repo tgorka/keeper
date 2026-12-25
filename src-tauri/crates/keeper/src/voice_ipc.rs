@@ -1095,6 +1095,10 @@ pub(crate) fn settings_applied() {
     if crate::hq_ipc::in_daemon_mode() {
         return;
     }
+    // Voice nobody has used yet reads both when it is first asked for.
+    if VOICE.get().is_none() {
+        return;
+    }
     {
         let mut voice = voice();
         let Some(data_dir) = voice.data_dir.clone() else {
