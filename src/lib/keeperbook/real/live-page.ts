@@ -342,6 +342,7 @@ export class SessionPage extends Someone {
       heads: (principal) => (window.alive ? disk.heads(principal) : never()),
       read: (id) => (window.alive ? disk.read(id) : never()),
       pictures: (owner) => (window.alive ? disk.pictures(owner) : never()),
+      pictureOwners: (principal) => (window.alive ? disk.pictureOwners(principal) : never()),
     };
     const opening = openPageSession({
       client: mine,
@@ -368,10 +369,8 @@ export class SessionPage extends Someone {
     const never = <T>() => new Promise<T>(() => {});
     const { locks } = this;
     return {
-      ...locks,
       hold: (writer) => (window.alive ? locks.hold(writer) : never()),
       take: (writer) => (window.alive ? locks.take(writer) : never()),
-      lives: (writer) => locks.lives(writer),
     };
   }
 
