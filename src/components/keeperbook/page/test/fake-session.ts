@@ -1,6 +1,7 @@
 /** Test-only: an open page on the real model, with a session that answers as a test tells it to. */
 import { newPageText } from "@/lib/keeperbook/format";
 import { createPageModel } from "@/lib/keeperbook/page-model";
+import { NOTICE_SENTENCE } from "@/lib/keeperbook/session/sentences";
 import type {
   PageElement,
   PageModel,
@@ -13,7 +14,8 @@ export interface FakeSession extends PageSession {
   tell(change: Partial<PageSessionState>): void;
   readonly touched: (string | null)[];
   readonly added: string[];
-  flushed: number;
+  /** How often "Try again" was asked for. */
+  retried: number;
   /** What `imageUrl` answers for each address; `null` for the rest. */
   readonly images: Map<string, string>;
   /** Applies something as another person does: to a model of their own, whose text then comes here. */
@@ -52,6 +54,7 @@ export function fakeSession(
     writable: true,
     peers: [],
     bytes: 1000,
+    notice: null,
     message: null,
   };
   const listeners = new Set<(state: PageSessionState) => void>();
@@ -66,11 +69,13 @@ export function fakeSession(
     },
     tell(change) {
       state = { ...state, ...change };
+      // As the real session does: the sentence belongs to the notice.
+      state = { ...state, message: state.notice === null ? null : NOTICE_SENTENCE[state.notice] };
       for (const listener of listeners) listener(state);
     },
     touched: [],
     added: [],
-    flushed: 0,
+    retried: 0,
     images: new Map(),
     touch(id) {
       session.touched.push(id);
@@ -80,8 +85,9 @@ export function fakeSession(
       session.added.push(name);
       return `assets/picture${session.added.length}.png`;
     },
-    async flush() {
-      session.flushed += 1;
+    flush: async () => undefined,
+    async retry() {
+      session.retried += 1;
     },
     close: async () => undefined,
     elsewhere(act) {

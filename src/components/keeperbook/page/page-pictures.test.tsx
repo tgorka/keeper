@@ -1,0 +1,73 @@
+import { createEvent, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as pictures from "./pictures";
+import { fakeSession, imageOn } from "./test/fake-session";
+import { freshDevice, lastCall, open, press } from "./test/open-page";
+
+vi.mock("./pictures", { spy: true });
+vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+
+beforeEach(freshDevice);
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("pictures", () => {
+  const PNG = new File(["x"], "lake.png", { type: "image/png" });
+  const opened = (width: number, height: number) =>
+    vi.mocked(pictures.openPicture).mockResolvedValue({ url: "blob:lake", width, height });
+
+  it("takes a pasted picture, keeps it from the river, and selects it", async () => {
+    URL.revokeObjectURL = vi.fn();
+    opened(1200, 600);
+    const { session } = open();
+    const river = vi.fn();
+    window.addEventListener("paste", river);
+    fireEvent.paste(document.body, { clipboardData: { files: [PNG], getData: () => "" } });
+    window.removeEventListener("paste", river);
+    expect(river).not.toHaveBeenCalled();
+    await waitFor(() => expect(session.model.doc.elements.size).toBe(1));
+    const [element] = session.model.doc.elements.values();
+    expect(element).toMatchObject({ type: "image", w: 600, h: 300, src: "assets/picture1.png" });
+    expect(session.added).toEqual(["lake.png"]);
+    expect(lastCall("select")).toEqual([[element.id]]);
+    expect(await screen.findByRole("img", { name: "Picture" })).toHaveAttribute("src", "blob:lake");
+  });
+
+  it("centres a dropped picture where it was dropped and never enlarges it", async () => {
+    opened(100, 50);
+    const { session } = open();
+    const target = screen.getByTestId("surface");
+    const drop = createEvent.drop(target, { dataTransfer: { files: [PNG], types: ["Files"] } });
+    // jsdom drops the place of a drop.
+    Object.defineProperties(drop, { clientX: { value: 500 }, clientY: { value: 400 } });
+    fireEvent(target, drop);
+    await waitFor(() => expect(session.model.doc.elements.size).toBe(1));
+    expect([...session.model.doc.elements.values()][0]).toMatchObject({ x: 450, w: 100, h: 50 });
+  });
+
+  it("says when a file is no picture, and adds nothing", async () => {
+    const { session } = open();
+    const text = new File(["x"], "a.txt", { type: "text/plain" });
+    fireEvent.paste(document.body, { clipboardData: { files: [text], getData: () => "" } });
+    expect(await screen.findByText("Couldn’t open this picture.")).toBeVisible();
+    expect(session.added).toEqual([]);
+  });
+
+  it("keeps the place of a picture this device does not have, and asks again", async () => {
+    const session = fakeSession([imageOn(3, "assets/map.png", "Map of the pass")]);
+    open([], {}, session);
+    expect(await screen.findByText("Picture unavailable on this device.")).toBeVisible();
+    expect(screen.getByText("Map of the pass")).toBeVisible();
+    session.images.set("assets/map.png", "blob:map");
+    press("Try again");
+    const image = await screen.findByRole("img", { name: "Map of the pass" });
+    await waitFor(() =>
+      expect(screen.queryByText("Picture unavailable on this device.")).toBeNull(),
+    );
+    fireEvent.error(image);
+    expect(await screen.findByText("Couldn’t open this picture.")).toBeVisible();
+  });
+});

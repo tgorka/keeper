@@ -1,49 +1,24 @@
-/** What the page says about where its words are (design §7). Every sentence here is the design's. */
+/** What the page says about where its words are (design §7): its lamp, and what can be done about a notice. */
 import type { LampState } from "@/components/ui/lamp";
-import {
-  PAGE_ROOMY_BYTES,
-  type PageSaveState,
-  type PageSessionState,
-} from "@/lib/keeperbook/types";
-
-/** A write that takes longer than this is told; a faster one is not. */
-export const SAVING_AFTER_MS = 400;
+import { lampWords } from "@/lib/keeperbook/session/sentences";
+import type { PageNotice, PageSessionState } from "@/lib/keeperbook/types";
 
 export interface SaveLabel {
   readonly lamp: LampState;
   readonly words: string;
 }
 
-const pending = (save: PageSaveState) => save === "saving" || save === "unsaved";
-
-/** `shown` is the state on the screen, `next` the present one; `true` while it should wait. */
-export const waitsToShow = (shown: PageSaveState, next: PageSaveState) =>
-  pending(next) && !pending(shown);
-
-/** `rejoined`: the pending changes were written while there was no network. */
-export function saveLabel(
-  save: PageSaveState,
-  state: Pick<PageSessionState, "live" | "writable">,
-  rejoined: boolean,
-): SaveLabel {
-  switch (save) {
-    case "saving":
-    case "unsaved":
-      return { lamp: "working", words: rejoined ? "Syncing…" : "Saving…" };
-    case "offline":
-      return { lamp: "idle", words: "Offline · Saved on this device" };
-    case "failed":
-      return { lamp: "fault", words: "Not saved" };
-    case "read_only":
-      return { lamp: "idle", words: "Read only" };
-    case "full":
-      return { lamp: "idle", words: "Page is full" };
-    case "saved":
-      if (!state.writable) return { lamp: "idle", words: "Read only" };
-      return state.live
-        ? { lamp: "live", words: "Saved" }
-        : { lamp: "idle", words: "Only you are editing" };
+/** The session waits before it calls a save slow, so what it says here is said at once. */
+export function saveLabel(state: PageSessionState): SaveLabel {
+  const words = lampWords(state);
+  if (state.save === "failed") return { lamp: "fault", words: words ?? "Not saved" };
+  if (state.save === "full") return { lamp: "idle", words: words ?? "Page is full" };
+  if (state.notice === "syncing" || state.save === "saving" || state.save === "unsaved") {
+    return { lamp: "working", words: words ?? "Saving…" };
   }
+  if (!state.writable)
+    return { lamp: "idle", words: words === "Saved" ? "Read only" : (words ?? "Read only") };
+  return { lamp: state.save === "saved" && state.live ? "live" : "idle", words: words ?? "Saved" };
 }
 
 export type NoticeAction = "new_page" | "continue" | "keep" | "retry" | "copy";
@@ -57,70 +32,39 @@ export const ACTION_WORDS: Readonly<Record<NoticeAction, string>> = {
 };
 
 export interface Notice {
-  readonly kind: "nearly_full" | "full" | "taken" | "role_lost" | "failed" | "message";
+  readonly kind: PageNotice;
   readonly tone: "warning" | "fault";
   readonly words: string;
   readonly actions: readonly NoticeAction[];
 }
 
-export function pageNotice(
-  state: PageSessionState,
-  seen: {
-    /** The person could write here since the page was opened. */
-    readonly couldWrite: boolean;
-    readonly dismissed: ReadonlySet<Notice["kind"]>;
-  },
-): Notice | null {
-  const notice = noticeOf(state, seen.couldWrite);
-  return notice === null || seen.dismissed.has(notice.kind) ? null : notice;
-}
+const NOTICES: Readonly<Record<PageNotice, Pick<Notice, "tone" | "actions"> | null>> = {
+  // Said by the lamp alone.
+  syncing: null,
+  nearly_full: { tone: "warning", actions: ["new_page", "keep"] },
+  full: { tone: "warning", actions: ["continue", "keep"] },
+  busy: { tone: "warning", actions: ["continue", "retry"] },
+  too_large: { tone: "fault", actions: ["continue", "copy"] },
+  role_lost: { tone: "fault", actions: ["copy"] },
+  no_writer: { tone: "warning", actions: ["retry"] },
+  conflict: { tone: "fault", actions: ["copy", "retry"] },
+  deleted: { tone: "fault", actions: ["copy"] },
+  not_held: { tone: "fault", actions: ["retry"] },
+  device_failed: { tone: "fault", actions: ["retry"] },
+  failed: { tone: "fault", actions: ["retry"] },
+};
 
-function noticeOf(state: PageSessionState, couldWrite: boolean): Notice | null {
-  const { save, message } = state;
-  if (save === "failed") {
-    return {
-      kind: "failed",
-      tone: "fault",
-      words: message ?? "Couldn’t save on this device. Keep this page open.",
-      actions: message === null ? ["retry"] : ["copy", "retry"],
-    };
-  }
-  if (save === "read_only" && couldWrite) {
-    return {
-      kind: "role_lost",
-      tone: "fault",
-      words: message ?? "You can no longer edit this page. Your changes are on this device.",
-      actions: ["copy"],
-    };
-  }
-  if (save === "full") {
-    if (state.writable) {
-      return {
-        kind: "full",
-        tone: "warning",
-        words: "Page is full for live writing. One person can still write here.",
-        actions: ["continue", "keep"],
-      };
-    }
-    const writer = state.peers[0]?.name ?? "Someone else";
-    return {
-      kind: "taken",
-      tone: "warning",
-      words: `${writer} is writing here. Your changes are on this device.`,
-      actions: ["continue", "retry"],
-    };
-  }
-  if (message !== null)
-    return { kind: "message", tone: "warning", words: message, actions: ["keep"] };
-  if (state.writable && state.bytes >= PAGE_ROOMY_BYTES) {
-    return {
-      kind: "nearly_full",
-      tone: "warning",
-      words: "This page is nearly full for live writing.",
-      actions: ["new_page", "keep"],
-    };
-  }
-  return null;
+export function pageNotice(state: PageSessionState): Notice | null {
+  const { notice: kind, message, peers } = state;
+  const known = kind === null ? null : NOTICES[kind];
+  if (kind === null || known === null || message === null) return null;
+  const [writer] = peers;
+  // The one who writes is named when they are known.
+  const words =
+    kind === "busy" && writer !== undefined
+      ? message.replace(/^Someone else/, () => writer.name)
+      : message;
+  return { kind, words, ...known };
 }
 
 /** `{title} · {n}`: the next number after the title's own. */

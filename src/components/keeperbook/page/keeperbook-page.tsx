@@ -3,7 +3,6 @@
  * (`../canvas`) draws the ink and reads the pointers; the session keeps the text. Design: DESIGN-keeperbook §1-5, 7, 8.
  */
 import {
-  type KeyboardEvent as ReactKeyboardEvent,
   type Ref,
   useCallback,
   useEffect,
@@ -27,9 +26,9 @@ import type {
 import {
   BOARD_WIDTH,
   type ImageElement,
-  PAGE_ROOMY_BYTES,
   PAGE_WIDTH,
   type PageElement,
+  type PageNotice,
   type PageOp,
   type PageSession,
   type PageTemplate,
@@ -37,8 +36,9 @@ import {
 } from "@/lib/keeperbook/types";
 import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
 import { cn } from "@/lib/utils";
-import { PageSurface } from "../canvas";
+import { PageSurface } from "../canvas/page-surface";
 import type { PeerSign } from "../canvas/peer-mark";
+import { WetInkHolesContext } from "../canvas/wet-ink-context";
 import { ChromeButton } from "./chrome-button";
 import { ChromePopover } from "./chrome-popover";
 import { ContentsPanel } from "./contents-panel";
@@ -75,12 +75,13 @@ import {
 } from "./pictures";
 import { Rail, TOOL_NAMES } from "./rail";
 import { RenamePanel } from "./rename-panel";
-import { continuedTitle, type Notice, type NoticeAction, pageNotice } from "./save-state";
+import { continuedTitle, type NoticeAction, pageNotice, saveLabel } from "./save-state";
 import { TextBox } from "./text-boxes";
 import { type EditedBox, TextEditor } from "./text-editor";
 import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useFold } from "./use-fold";
-import { usePageDoc, useSaveLabel, useSessionState } from "./use-session";
+import { useHoles } from "./use-holes";
+import { usePageDoc, useSessionState } from "./use-session";
 import { ZoomStrip, zoomBy } from "./zoom-strip";
 
 export interface NextPage {
@@ -106,8 +107,6 @@ export interface KeeperbookPageProps {
   onRename?(title: string): Promise<void>;
   /** Keeps this page with all unsent work as a new one. Without it that is not offered. */
   onSaveCopy?(): Promise<void>;
-  /** Tries again to save; `session.flush()` without it. */
-  onRetry?(): Promise<void>;
   readonly className?: string;
   readonly ref?: Ref<PageHandle>;
 }
@@ -165,7 +164,7 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
   const { model } = session;
   const doc = usePageDoc(model);
   const state = useSessionState(session);
-  const save = useSaveLabel(state);
+  const save = saveLabel(state);
   const { look, toggle: toggleTheme } = usePaperTheme();
   const [tools] = useState(() => createPageTools(account));
   const held = useStore(tools);
@@ -461,9 +460,8 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
     (rows: number) => {
       const done = surface.current?.changeRows(rows) ?? 0;
       if (done === 0 && rows < 0) tell("Only empty rows can be removed.");
-      else if (done !== 0) say(rowsWords(done));
     },
-    [say, tell],
+    [tell],
   );
 
   // --- people ----------------------------------------------------------------------------------------------------
@@ -501,23 +499,13 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
 
   // --- what the page says ----------------------------------------------------------------------------------------
 
-  const [couldWrite, setCouldWrite] = useState(writable);
-  if (writable && !couldWrite) setCouldWrite(true);
-  const [dismissed, setDismissed] = useState<ReadonlySet<Notice["kind"]>>(new Set());
+  const [dismissed, setDismissed] = useState<PageNotice | null>(null);
   const [busy, setBusy] = useState(false);
-  const roomy = state.bytes < PAGE_ROOMY_BYTES;
-  const { message, save: saveState } = state;
-  // Told once for each time the page passes the mark, and each new sentence once.
-  useEffect(() => {
-    if (roomy) setDismissed((all) => without(all, "nearly_full"));
-  }, [roomy]);
-  useEffect(() => {
-    if (saveState !== "full") setDismissed((all) => without(all, "full"));
-  }, [saveState]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another sentence is told again
-  useEffect(() => setDismissed((all) => without(all, "message")), [message]);
+  const { save: saveState, notice: told } = state;
+  // Put away until something else is told: passing the same mark again is told again.
+  if (dismissed !== null && dismissed !== told) setDismissed(null);
 
-  const found = pageNotice(state, { couldWrite, dismissed });
+  const found = dismissed === told ? null : pageNotice(state);
   const notice =
     found === null || props.onSaveCopy !== undefined
       ? found
@@ -542,13 +530,13 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
   };
   const act = (action: NoticeAction) => {
     if (action === "keep") {
-      if (notice !== null) setDismissed((all) => new Set(all).add(notice.kind));
+      setDismissed(told);
       return;
     }
     const { template, title } = model.doc.meta;
     void attempt(() => {
       if (action === "copy") return props.onSaveCopy?.();
-      if (action === "retry") return props.onRetry?.() ?? session.flush();
+      if (action === "retry") return session.retry();
       return onNewPage({ template, title: continuedTitle(title) });
     });
   };
@@ -627,21 +615,28 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
   const latestKey = useRef(onKey);
   latestKey.current = onKey;
   useEffect(() => {
-    // Nothing has the focus: the page has the keys. Otherwise they come through the page's own element.
+    // On the window and first: the surface and the shell around the page have keys of their own, and an undo that
+    // went past the page would take back one letter of a word.
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.target !== document.body && event.target !== document.documentElement) return;
+      const { target } = event;
+      const free = target === document.body || target === document.documentElement;
+      const here = target instanceof Node && root?.contains(target);
+      const inMenu =
+        event.key === "Escape" &&
+        target instanceof Element &&
+        target.closest("[data-keeperbook-chrome]") !== null;
+      if (!free && !here && !inMenu) return;
       if (latestKey.current(event)) event.preventDefault();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-  const onRootKey = (event: ReactKeyboardEvent) => {
-    // A menu is drawn elsewhere and closes itself.
-    if (!(event.target instanceof Node) || !root?.contains(event.target)) return;
-    if (!onKey(event.nativeEvent)) return;
-    event.preventDefault();
-    event.stopPropagation();
-  };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [root]);
+
+  // The keys of the page work from the first moment.
+  useEffect(() => {
+    if (root === null || root.contains(document.activeElement)) return;
+    root.querySelector<HTMLElement>('[role="region"]')?.focus({ preventScroll: true });
+  }, [root]);
 
   // --- the list of the page --------------------------------------------------------------------------------------
 
@@ -670,10 +665,19 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
   const hidden = fold.folded;
   const boardOn = board !== null;
   const menuProps = { anchor: menuAnchor, onClose: closeMenu };
+  const holes = useHoles(hidden, [
+    menu,
+    board,
+    room,
+    railSide,
+    selectionBox,
+    editing,
+    notice?.kind,
+  ]);
 
   return (
     <PageLookProvider value={look}>
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: keys and drops of the whole page end here */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: drops anywhere on the page end here */}
       <div
         ref={setRoot}
         data-keeperbook-page=""
@@ -682,7 +686,6 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
           className,
         )}
         style={look.style}
-        onKeyDown={onRootKey}
         onFocusCapture={(event) => {
           if (event.target.closest("[data-keeperbook-chrome]") !== null) fold.reveal();
         }}
@@ -710,98 +713,97 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
           void addPicture(file, { x: event.clientX, y: event.clientY });
         }}
       >
-        <main
-          aria-label="Writing area"
-          className={cn("absolute inset-0", !boardOn && "top-[calc(52px+var(--safe-top))]")}
-        >
-          <PageSurface
-            ref={surface}
-            model={model}
-            writable={writable}
-            tools={toolState}
-            peers={state.peers}
-            railSide={railSide}
-            onWriting={fold.onWriting}
-            onPenSeen={() => tools.getState().setFingerDraws(false)}
-            onSelection={(ids) => {
-              setSelection(ids);
-              if (ids.length > 0) {
-                say(ids.length === 1 ? "1 item selected." : `${ids.length} items selected.`);
-              }
-            }}
-            onSelectionBounds={setSelectionBox}
-            onSelectionLost={() => tell("This selection changed. Select it again.")}
-            onGesture={onGesture}
-            onRoom={(rows) => say(rowsWords(rows))}
-            onView={setView}
-            onTouch={touch}
-            onPlaceText={placeText}
-            front={
-              <>
-                {[...troubles.values()].map((trouble) => {
-                  const element = doc.elements.get(trouble.id);
-                  if (element?.type !== "image") return null;
-                  return (
-                    <TroubleBox
-                      key={trouble.id}
-                      box={boxOf(doc, element, heights)}
-                      scale={view?.scale ?? 1}
-                      alt={element.alt}
-                      trouble={trouble}
+        <div className={cn("absolute inset-0", !boardOn && "top-[calc(52px+var(--safe-top))]")}>
+          <WetInkHolesContext value={holes}>
+            <PageSurface
+              ref={surface}
+              model={model}
+              writable={writable}
+              tools={toolState}
+              peers={state.peers}
+              railSide={railSide}
+              onWriting={fold.onWriting}
+              onPenSeen={() => tools.getState().setFingerDraws(false)}
+              onSelection={(ids) => {
+                setSelection(ids);
+                if (ids.length > 0) {
+                  say(ids.length === 1 ? "1 item selected." : `${ids.length} items selected.`);
+                }
+              }}
+              onSelectionBounds={setSelectionBox}
+              onSelectionLost={() => tell("This selection changed. Select it again.")}
+              onGesture={onGesture}
+              onRoom={(rows) => say(rowsWords(rows))}
+              onView={setView}
+              onTouch={touch}
+              onPlaceText={placeText}
+              front={
+                <>
+                  {[...troubles.values()].map((trouble) => {
+                    const element = doc.elements.get(trouble.id);
+                    if (element?.type !== "image") return null;
+                    return (
+                      <TroubleBox
+                        key={trouble.id}
+                        box={boxOf(doc, element, heights)}
+                        scale={view?.scale ?? 1}
+                        alt={element.alt}
+                        trouble={trouble}
+                      />
+                    );
+                  })}
+                  {edited !== null && root !== null && (
+                    <TextEditor
+                      key={edited.key}
+                      box={edited}
+                      model={model}
+                      history={steps}
+                      view={view}
+                      chrome={root}
+                      clearTop={boardOn ? 12 : 64}
+                      commit={commitText}
+                      onTouch={touch}
+                      onHeight={onHeight}
+                      onCaretLine={(bottom, id) => {
+                        const seen = window.visualViewport;
+                        if (!seen || bottom <= seen.offsetTop + seen.height - 48) return;
+                        if (model.doc.elements.has(id)) surface.current?.scrollToElement(id);
+                      }}
+                      onDone={() => setEdited(null)}
                     />
-                  );
-                })}
-                {edited !== null && root !== null && (
-                  <TextEditor
-                    key={edited.key}
-                    box={edited}
-                    model={model}
-                    history={steps}
-                    view={view}
-                    chrome={root}
-                    clearTop={boardOn ? 12 : 64}
-                    commit={commitText}
-                    onTouch={touch}
-                    onHeight={onHeight}
-                    onCaretLine={(bottom, id) => {
-                      const seen = window.visualViewport;
-                      if (!seen || bottom <= seen.offsetTop + seen.height - 48) return;
-                      if (model.doc.elements.has(id)) surface.current?.scrollToElement(id);
-                    }}
-                    onDone={() => setEdited(null)}
-                  />
-                )}
-              </>
-            }
-          >
-            {images.map((element) => (
-              <Picture
-                key={element.id}
-                element={element}
-                top={topOf(doc, element)}
-                session={session}
-                opened={opened.get(element.src)}
-                asking={state.save}
-                onTrouble={onTrouble}
-              />
-            ))}
-            {pending.map(({ key, box }) => (
-              <PendingPicture key={key} box={box} />
-            ))}
-            {texts.map((element) =>
-              element.id === edited?.element.id ? null : (
-                <TextBox
+                  )}
+                </>
+              }
+            >
+              {images.map((element) => (
+                <Picture
                   key={element.id}
                   element={element}
                   top={topOf(doc, element)}
-                  opens={tool === "text" && writable}
-                  onOpen={openBox}
-                  onHeight={onHeight}
+                  session={session}
+                  opened={opened.get(element.src)}
+                  asking={state.save}
+                  onTrouble={onTrouble}
                 />
-              ),
-            )}
-          </PageSurface>
-        </main>
+              ))}
+              {pending.map(({ key, box }) => (
+                <PendingPicture key={key} box={box} />
+              ))}
+              {texts.map((element) =>
+                element.id === edited?.element.id ? null : (
+                  <TextBox
+                    key={element.id}
+                    element={element}
+                    top={topOf(doc, element)}
+                    opens={tool === "text" && writable}
+                    onOpen={openBox}
+                    onHeight={onHeight}
+                  />
+                ),
+              )}
+            </PageSurface>
+          </WetInkHolesContext>
+        </div>
 
         {!boardOn && (
           <PageHeader
@@ -1040,11 +1042,4 @@ export function KeeperbookPage(props: KeeperbookPageProps) {
       </div>
     </PageLookProvider>
   );
-}
-
-function without<T>(all: ReadonlySet<T>, one: T): ReadonlySet<T> {
-  if (!all.has(one)) return all;
-  const next = new Set(all);
-  next.delete(one);
-  return next;
 }
