@@ -29,11 +29,11 @@ import {
   MEDIA_SIGN,
   NOTIFICATIONS_SIGN,
   RECORDINGS_SIGN,
+  SYNC_SIGN,
   TOKENS_SIGN,
   VERSIONS_SIGN,
 } from "@/lib/places/later";
 import type { NodeAt, SettingsNode } from "@/lib/places/module-nodes";
-import { SyncPlace } from "@/lib/places/sync";
 
 /** Where a fill stands: a view speaks from its stone, and for the flag and the strip with it. */
 export type NodeSpace = "flag" | "strip" | "stone" | "viewer";
@@ -87,6 +87,9 @@ const LateInboxPlace = laterFeed<NodeSlotProps>(
 const LateActivityPlace = laterFeed<NodeSlotProps>(ACTIVITY_SIGN, async () => ({
   default: (await import("@/lib/places/activity")).ActivityPlace,
 }));
+const LateSyncPlace = laterFeed<NodeSlotProps>(SYNC_SIGN, async () => ({
+  default: (await import("@/lib/places/sync")).SyncPlace,
+}));
 const LateJobsPlace = laterFeed<NodeSlotProps>(JOBS_SIGN, async () => ({
   default: (await import("@/lib/places/jobs")).JobsPlace,
 }));
@@ -130,7 +133,7 @@ export const NODE_SLOTS: Readonly<Record<string, SlotFills<NodeSlotProps>>> = {
     "calendar.view": LateCalendarPlace,
     "inbox.view": LateInboxPlace,
     "activity.view": LateActivityPlace,
-    "sync.view": SyncPlace,
+    "sync.view": LateSyncPlace,
     "devices.view": LateDevicesPlace,
     "tokens.view": LateTokensPlace,
     "logs.view": LateLogsPlace,

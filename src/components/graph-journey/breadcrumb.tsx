@@ -64,9 +64,13 @@ export function Breadcrumb({
   useEffect(() => {
     const row = nav.current?.parentElement;
     if (row == null || typeof ResizeObserver === "undefined") return;
+    // An observer begins by saying how wide all is: no change of it, or a folded path would unfold for it,
+    // fold again, and never come to rest.
+    let begun = false;
     const observer = new ResizeObserver(() => {
-      if (folded) setTooLong(null);
-      else settle();
+      if (folded && begun) setTooLong(null);
+      else if (!folded) settle();
+      begun = true;
     });
     observer.observe(row);
     for (const part of row.children) if (part !== nav.current) observer.observe(part);

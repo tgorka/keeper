@@ -2,8 +2,9 @@
 import type { GraphWriter } from "./GraphWriter";
 
 /**
- * What a node stands for, as its `$locator` names it: a drive's file, or
- * something outside keeper.
+ * What a node stands for: a drive's file as its `$locator` names it, a
+ * drive's folder (its `kind` and its `path` alone), or something outside
+ * keeper.
  */
 export type GraphLocatorVm = { kind: string | null, management: string | null, 
 /**
@@ -13,7 +14,12 @@ locator: string | null,
 /**
  * The entry it names, for a drive's file.
  */
-entry_id: string | null, format: string | null, 
+entry_id: string | null, 
+/**
+ * Where the file or folder is in its drive, without the drive's root, which
+ * is itself `""`. Absent when a row of the way there is not on this device.
+ */
+path?: string, format: string | null, 
 /**
  * Who wrote the address of something outside keeper; absent when that is
  * not known here.

@@ -22,6 +22,7 @@ import { filesSyncNow } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type FollowedOf, followedStore, LateConnections, readingWith, SAID_MS } from "./followed";
+import { SYNC_SIGN } from "./later";
 import { leadTo } from "./leads";
 import { type NodeAt, stonesOf } from "./module-nodes";
 import { type SettingsHere, useSettingsHere } from "./module-settings";
@@ -210,10 +211,7 @@ export function syncVm(
   const conflicts = onTheMap(read, drives);
   const follows = followed?.(of) ?? null;
   return {
-    id: "sync",
-    title: "Sync",
-    icon: "sync",
-    cloth: "jade",
+    ...SYNC_SIGN,
     folders: stonesOf(at, []),
     reading: readingWith(syncReading(read), follows),
     face: settings?.face ?? {

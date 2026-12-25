@@ -27,7 +27,6 @@
 use std::collections::{HashMap, HashSet};
 
 use keeper_files_api::rules::is_reserved_drive_key;
-use keeper_files_api::MAX_DEPTH;
 use keeper_graph_api::{
     near_enough, Find, GraphPlacedNodeVm, GraphSearchFileVm, GraphSearchHitVm, GraphSearchIndexVm,
     GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex,
@@ -35,12 +34,13 @@ use keeper_graph_api::{
 };
 use keeper_ports::{LinkState, Source};
 use keeper_runtime_api::OpError;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use crate::find::{self, Parsed, Scope};
 use crate::module::river_error;
+use crate::paths::{folders, rows_of, under};
 use crate::river::{self, Reader, RiverError, ACTIVE};
-use crate::ui::{Graph, ReadError};
+use crate::ui::Graph;
 
 mod asked;
 
@@ -60,9 +60,6 @@ const FURTHER: usize = 10;
 /// Without a filter an index is asked for this many of the nearest: some are
 /// gone since it read them, and some are the graph's own definitions.
 const NEAREST_ASKED: usize = 2 * NEAREST;
-
-/// How many files one statement is given.
-const BATCH: usize = 500;
 
 /// One page of `input` over `source`.
 ///
@@ -328,25 +325,6 @@ fn nearest(mut there: Vec<(Now, SearchRanked)>, mode: GraphSearchMode) -> Vec<(N
     there
 }
 
-/// The rows of `sql` for each batch of `ids`, given after the domain as one
-/// JSON array. A replica with a graph alone has no files.
-fn rows_of(
-    reader: &Reader<'_>,
-    sql: &str,
-    ids: &[String],
-) -> Result<Vec<Map<String, Value>>, RiverError> {
-    let mut rows = Vec::new();
-    for part in ids.chunks(BATCH) {
-        let ids = json!(part).to_string();
-        match reader.query(sql, &[json!(reader.domain), json!(ids)]) {
-            Ok(found) => rows.extend(found),
-            Err(ReadError::NotHere) => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(rows)
-}
-
 /// Those of `entries` that are live files.
 fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File>, RiverError> {
     let sql = format!(
@@ -367,40 +345,6 @@ fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File
         Some((river::text(row, "id")?, File { name, node }))
     };
     Ok(rows.iter().filter_map(file).collect())
-}
-
-/// The folders above each of `entries`, from its drive's root (which has no
-/// name in a path), joined by `/`. An entry whose folders are not all here is
-/// left out: no path leads to it.
-fn folders(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, String>, RiverError> {
-    // A drive's root is its own parent.
-    let sql = format!(
-        "WITH RECURSIVE above (entry, id, parent, name, depth) AS ( \
-           SELECT f.id, p.id, p.parent_id, p.name, 0 FROM files_entries f \
-             JOIN files_entries p ON p.id = f.parent_id AND p.domain = f.domain \
-             WHERE f.domain = ?1 AND f.id IN (SELECT value FROM json_each(?2)) \
-           UNION ALL \
-           SELECT a.entry, p.id, p.parent_id, p.name, a.depth + 1 FROM above a \
-             JOIN files_entries p ON p.id = a.parent \
-             WHERE a.id <> a.parent AND a.depth < {MAX_DEPTH}) \
-         SELECT entry, name, id = parent AS root FROM above ORDER BY entry, depth DESC"
-    );
-    let mut paths: HashMap<String, String> = HashMap::new();
-    for row in rows_of(reader, &sql, entries)? {
-        let (Some(entry), Some(name)) = (river::text(&row, "entry"), river::text(&row, "name"))
-        else {
-            continue;
-        };
-        if row.get("root").and_then(Value::as_i64) == Some(1) {
-            paths.insert(entry, String::new());
-        } else if let Some(path) = paths.get_mut(&entry) {
-            if !path.is_empty() {
-                path.push('/');
-            }
-            path.push_str(&name);
-        }
-    }
-    Ok(paths)
 }
 
 // ── Hits ──────────────────────────────────────────────────────────────────
@@ -447,10 +391,7 @@ fn of_file(
     folder: String,
     ranked: SearchRanked,
 ) -> GraphSearchHitVm {
-    let path = match folder.as_str() {
-        "" => name.clone(),
-        folder => format!("{folder}/{name}"),
-    };
+    let path = under((folder.clone(), name.clone()));
     GraphSearchHitVm {
         title: title(ranked.title, &name),
         placed: None,

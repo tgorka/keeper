@@ -269,11 +269,12 @@ async function scenes(session: Session, width: number, height: number): Promise<
   await waitFor(session, "first file after scroll", row);
   await session.evaluate(`${row}.click()`);
   await waitFor(session, "the selected file", `${row}.getAttribute("aria-current") === "true"`);
-  if (await session.evaluate(`${q(".journey-water-inspector")} !== null`)) {
-    throw new Error("Selecting a row opened the inspector");
-  }
-  await session.evaluate(`${row}.focus()`);
-  await press(session, "i");
+  // A press on a file opens the inspector folded (D-111).
+  await waitFor(
+    session,
+    "the folded inspector",
+    q('.journey-water-inspector[data-expanded="false"]'),
+  );
   await waitFor(session, "its links in the inspector", q(".journey-water-link-toggle"));
   shots.push(await shoot(session, name("04")));
   await session.evaluate(`${q(".journey-water-link-toggle")}.click()`);

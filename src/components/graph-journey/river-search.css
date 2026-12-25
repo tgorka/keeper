@@ -798,6 +798,15 @@
   -webkit-line-clamp: 2;
 }
 
+.journey-found-where {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--face-mist);
+  font-size: 13px;
+}
+
 .journey-found-path {
   overflow: hidden;
   color: var(--face-mist);

@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "63fc0189a0acb1f84476132d7b3db51053c061557f5f469dc204d18fcd13419d";
+export const MODULE_DIGEST = "fbcc2e04603caf2088518efa4fe7ea9b7d532bc9ef21d1f49fbbb7e813c302b1";
 
 /**
  * `graph.acknowledge`.
@@ -775,6 +775,7 @@ export type GraphLocatorVm = {
   locator?: string | null;
   management?: string | null;
   needs_sign_in?: boolean;
+  path?: string;
   written_by?: GraphWriter;
 };
 
@@ -785,6 +786,13 @@ export type GraphNodeTextVm = {
   generated: boolean;
   stale?: boolean;
   text: string;
+};
+
+export type GraphNodeTimesVm = {
+  changed_by?: GraphWriter;
+  changed_ms?: number;
+  created_by?: GraphWriter;
+  created_ms?: number;
 };
 
 export type GraphNoteNodeVm = {
@@ -1103,6 +1111,7 @@ export type GraphRiverNodeVm = {
   priority: GraphRiverPriority;
   priority_number?: number | null;
   source?: string;
+  stands_for?: GraphStandsFor;
   tag?: string | null;
   title: string;
 };
@@ -1305,6 +1314,8 @@ export type GraphSetRulesInput = {
   target: GraphEditTarget;
 };
 
+export type GraphStandsFor = "file" | "folder" | "setting" | "graph";
+
 export type GraphStatusOutput = {
   checkpoint?: unknown;
   fence?: unknown;
@@ -1367,6 +1378,7 @@ export type GraphVersionEditVm = {
 
 export type GraphViewNodeOutput = {
   can_vary?: boolean;
+  configures?: Array<GraphRiverNodeVm>;
   description?: string | null;
   domain: string;
   editable: boolean;
@@ -1386,6 +1398,7 @@ export type GraphViewNodeOutput = {
   sentence?: GraphNodeTextVm;
   tags: Array<string>;
   tags_removing?: Array<string>;
+  times?: GraphNodeTimesVm;
   variant_of?: GraphRiverNodeVm | null;
   variants?: Array<GraphRiverNodeVm>;
   view?: GraphStoneViewVm | null;

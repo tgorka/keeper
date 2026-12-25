@@ -10,6 +10,8 @@ export type RiverMenuEntry =
       id: string;
       label: string;
       icon?: ReactNode;
+      /** Drawn after the label, and part of what the item is called. */
+      end?: ReactNode;
       shortcut?: string;
       disabled?: boolean;
       /** Why it is off, said under it: it can still be reached, to be read. */

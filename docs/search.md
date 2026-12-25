@@ -46,7 +46,7 @@ The magnifier on a stone is another search: it filters that stone's own list and
 | Do | What happens |
 | --- | --- |
 | click or Enter on a folder | go there; the search ends |
-| click a file | pick it; the arrow beside it opens it |
+| click a file | pick it and open its Inspector, folded; the arrow beside it opens the file |
 | double click, or Enter on a file | open it |
 | I | the inspector |
 | right click, Menu or Shift F10 | everything else: Show on the map, Only under this folder, Copy link … |
