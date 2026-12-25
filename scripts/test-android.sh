@@ -71,6 +71,13 @@ last_window() {
   fi
 }
 
+# Clearing keeper's data takes the pictures with it, so they are fetched before that and at the end.
+pictures() {
+  [ -n "${PICTURES:-}" ] || return 0
+  mkdir -p "$PICTURES"
+  "$ADB" pull /sdcard/Android/data/dev.tgorka.keeper/files/device-test/. "$PICTURES" </dev/null || true
+}
+
 FAILED=0
 SKIPPED=0
 for name in "${CASES[@]}"; do
@@ -92,6 +99,7 @@ for name in "${CASES[@]}"; do
         SKIPPED=$((SKIPPED + 1))
         continue
       fi
+      pictures
       "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
       ;;
   esac
@@ -109,9 +117,6 @@ for name in "${CASES[@]}"; do
     sed 's/^/      /' <<<"$answer" | head -n 25
   fi
 done
-if [ -n "${PICTURES:-}" ]; then
-  mkdir -p "$PICTURES"
-  "$ADB" pull /sdcard/Android/data/dev.tgorka.keeper/files/device-test/. "$PICTURES" </dev/null || true
-fi
+pictures
 echo "$((${#CASES[@]} - FAILED - SKIPPED)) of ${#CASES[@]} passed, $SKIPPED skipped"
 [ "$FAILED" -eq 0 ]
