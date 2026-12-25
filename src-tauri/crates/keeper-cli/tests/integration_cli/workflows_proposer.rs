@@ -2,7 +2,7 @@
 //! workflows` with a proposal-only `[domain.proposer]` credential against a
 //! stand-in keeper-hq enforcing every rule and refusal code of
 //! `keeper-hq/server/src/accounts/proposer.ts` and checked against the real
-//! schemas (`catalogue/snapshot.json`, `keeper-graph-protocol`,
+//! schemas (`catalogue/modules/*.json`, `keeper-graph-protocol`,
 //! `keeper-files-api`).
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -32,7 +32,6 @@ use sha2::{Digest as _, Sha256};
 use standin::{StandInServer, STANDIN_TOKEN};
 
 const BIN: &str = env!("CARGO_BIN_EXE_keeper-cli");
-const CATALOGUE_JSON: &str = include_str!("../../../../../catalogue/snapshot.json");
 
 const DOMAIN_ALPHA: &str = "alpha";
 const WORKFLOW_ACTOR: &str = "workflow-alpha";
@@ -77,14 +76,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn catalogue_input_schema(op_id: &str) -> Value {
-    let snap: Value = serde_json::from_str(CATALOGUE_JSON).expect("catalogue snapshot JSON");
+    let (module, _) = op_id
+        .split_once('.')
+        .unwrap_or_else(|| panic!("invalid operation id: {op_id}"));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../catalogue/modules")
+        .join(format!("{module}.json"));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let snap: Value = serde_json::from_str(&text).expect("catalogue module JSON");
     snap["operations"]
         .as_array()
         .unwrap()
         .iter()
         .find(|op| op["id"].as_str() == Some(op_id))
-        .unwrap_or_else(|| panic!("operation {op_id} missing from catalogue/snapshot.json"))
-        ["input"]
+        .unwrap_or_else(|| panic!("operation {op_id} missing from {}", path.display()))["input"]
         .clone()
 }
 
@@ -186,7 +192,7 @@ impl ProposerState {
 
 /// Stand-in keeper-hq enforcing BOTH story 5.1's `workflow` fence AND story
 /// 5.5b's `proposer.ts` fence (every refusal code, open-proposal cap,
-/// idempotency, schema checks against `catalogue/snapshot.json`).
+/// idempotency, schema checks against `catalogue/modules/*.json`).
 struct ProposerHq {
     standin: Arc<StandInServer>,
     jobs: JobsServer,
@@ -1176,7 +1182,7 @@ fn handle_graph_propose(
 
     let mut st = state.lock().unwrap();
 
-    // Check against real catalogue/snapshot.json JSON Schema for `graph.propose`!
+    // Check against real catalogue/modules/graph.json JSON Schema for `graph.propose`!
     let mut schema_checked = params["payload"].clone();
     if let Some(obj) = schema_checked.as_object_mut() {
         obj.insert(

@@ -443,6 +443,7 @@ impl Keeper {
             version: "test".to_owned(),
             build: "test".to_owned(),
             snapshot_digest: String::new(),
+            module_digests: std::collections::BTreeMap::new(),
             domains: Vec::new(),
             reserved_actions: Vec::new(),
         };

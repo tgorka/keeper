@@ -82,6 +82,7 @@ async fn a_call_answers_as_the_operation_does() {
     assert_eq!(answer["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(answer["build"], "test");
     assert!(answer["snapshot_digest"].is_string());
+    assert!(answer["module_digests"].is_object());
 }
 
 /// E01-REQ-04: an id the live catalogue does not list is refused with
@@ -127,17 +128,33 @@ async fn a_watch_of_a_call_is_refused() {
 }
 
 /// E01-REQ-06: the description is the live runtime's: its version, the
-/// SHA-256 of `catalogue/snapshot.json` and every listed operation.
+/// per-module SHA-256 digests of `catalogue/modules/*.json`, their folded
+/// digest, and every listed operation.
 #[tokio::test]
 async fn describe_lists_the_live_catalogue() {
     use sha2::Digest as _;
     let local = embedded();
     let described = describe(&local).await.expect("described");
     assert_eq!(described.app_version, env!("CARGO_PKG_VERSION"));
-    let snapshot = include_bytes!("../../../../catalogue/snapshot.json");
+    let modules_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../catalogue/modules");
+    let mut expected_digests = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&modules_dir).expect("catalogue/modules") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let module = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf8 module name")
+                .to_owned();
+            let bytes = std::fs::read(&path).expect("module snapshot");
+            expected_digests.insert(module, format!("{:x}", sha2::Sha256::digest(&bytes)));
+        }
+    }
+    assert_eq!(described.module_digests, expected_digests);
     assert_eq!(
         described.catalogue_digest,
-        format!("{:x}", sha2::Sha256::digest(snapshot))
+        keeper_daemon::fold_module_digests(&expected_digests)
     );
     let ids: Vec<&str> = described
         .operations
@@ -159,8 +176,13 @@ async fn describe_lists_the_live_catalogue() {
     assert_eq!(version.kind, "query");
     assert_eq!(version.effect, "read");
     assert!(version.output_schema["properties"]["snapshot_digest"].is_object());
+    assert!(version.output_schema["properties"]["module_digests"].is_object());
     let wire = serde_json::to_value(&described).expect("serialize");
-    assert!(wire["appVersion"].is_string() && wire["catalogueDigest"].is_string());
+    assert!(
+        wire["appVersion"].is_string()
+            && wire["catalogueDigest"].is_string()
+            && wire["moduleDigests"].is_object()
+    );
     assert!(wire["operations"][0]["inputSchema"].is_object());
 }
 

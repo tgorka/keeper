@@ -118,6 +118,7 @@ impl Listening {
             version: "0.0.0-a2ui".into(),
             build: "test".into(),
             snapshot_digest: "a2ui".into(),
+            module_digests: std::collections::BTreeMap::new(),
             domains: Vec::new(),
             reserved_actions: Vec::new(),
         };

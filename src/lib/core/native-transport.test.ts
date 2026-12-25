@@ -264,6 +264,7 @@ describe("the native-port transport: calls", () => {
     await expect(answer).resolves.toEqual({
       appVersion: "0.13.1",
       catalogueDigest: "d1",
+      moduleDigests: {},
       operations: [
         {
           id: "app.version",

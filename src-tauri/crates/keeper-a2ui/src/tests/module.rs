@@ -28,6 +28,7 @@ fn info() -> AppInfo {
         version: "0.13.1".to_owned(),
         build: "test".to_owned(),
         snapshot_digest: "0000".to_owned(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     }

@@ -1,6 +1,6 @@
 /**
  * Contract-faithful test stand-in for `keeper-rooms` (`src-tauri/crates/keeper-rooms`)
- * matching `catalogue/snapshot.json` and `keeper-rooms-api` (`vm.rs`, `addressing.rs`,
+ * matching `catalogue/modules/rooms.json` and `keeper-rooms-api` (`vm.rs`, `addressing.rs`,
  * `refusal.rs`, `validate.rs`).
  *
  * Models multiple actors in a domain with independent file-read permissions and

@@ -26,6 +26,7 @@ fn test_info() -> AppInfo {
         version: "0.12.0".to_owned(),
         build: "switch-test".to_owned(),
         snapshot_digest: "deadbeef".to_owned(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     }

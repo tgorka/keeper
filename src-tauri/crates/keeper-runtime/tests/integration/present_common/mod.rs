@@ -287,6 +287,7 @@ pub fn info() -> AppInfo {
         version: "0.13.1".to_string(),
         build: "test".to_string(),
         snapshot_digest: "0000".to_string(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     }

@@ -2,7 +2,7 @@
  * Component tests of who sees what when a room stands beside an open file
  * (epic-rooms story 6.7; C6-REQ-16, C6-REQ-17, CV/AD-8, CV/AD-10).
  *
- * Uses `RoomsStandin` (checked against `catalogue/snapshot.json` and `keeper-rooms`)
+ * Uses `RoomsStandin` (checked against `catalogue/modules/rooms.json` and `keeper-rooms`)
  * with four actors in domain `alpha`:
  * - Ana (file reader, room owner)
  * - Ben (file reader, room member)
@@ -543,9 +543,9 @@ describe("Story 6.7 — A room stands beside a file (C6-REQ-16, C6-REQ-17)", () 
     expect(standin.calls.filter((c) => c.operation === "rooms.send").length).toBe(roomCallsBefore);
   });
 
-  it("matches catalogue/snapshot.json schemas for rooms.* operations in RoomsStandin", async () => {
+  it("matches catalogue/modules/rooms.json schemas for rooms.* operations in RoomsStandin", async () => {
     const snapshot = JSON.parse(
-      readFileSync(resolve(process.cwd(), "catalogue/snapshot.json"), "utf8"),
+      readFileSync(resolve(process.cwd(), "catalogue/modules/rooms.json"), "utf8"),
     ) as {
       operations: Array<{
         id: string;

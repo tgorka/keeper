@@ -48,8 +48,8 @@ export interface WebAppProps {
   registry: ShellRegistryVm;
   /** Web view component id → its view (`WEB_VIEWS`). */
   views: Readonly<Record<string, ComponentType>>;
-  /** The catalogue digest this page was built with (`CATALOGUE_DIGEST`). */
-  digest: string;
+  /** Per-module catalogue digests this page was built with (`CATALOGUE_MODULE_DIGESTS`). */
+  moduleDigests: Readonly<Record<string, string>>;
   /** The keeper version this page was built from (`package.json`'s). */
   version: string;
 }
@@ -118,7 +118,36 @@ class ViewBoundary extends Component<{ view: string; children: ReactNode }, { fa
   }
 }
 
-export function WebApp({ client, connection, registry, views, digest, version }: WebAppProps) {
+/**
+ * Whether any module mounted by this web page has a different catalogue digest on keeper than the
+ * one this page was built with. An older daemon that omits `module_digests` (or sends an empty map)
+ * returns `false` so the version string alone governs compatibility without false alarms.
+ */
+function mountedModuleDigestsDiffer(
+  expected: Readonly<Record<string, string>>,
+  remote: Readonly<Record<string, string>> | undefined,
+  mountedModules: Iterable<string>,
+): boolean {
+  if (remote === undefined || Object.keys(remote).length === 0) {
+    return false;
+  }
+  for (const mod of mountedModules) {
+    const ours = expected[mod];
+    if (ours !== undefined && remote[mod] !== ours) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function WebApp({
+  client,
+  connection,
+  registry,
+  views,
+  moduleDigests,
+  version,
+}: WebAppProps) {
   const state = useSyncExternalStore(connection.subscribe, connection.state);
   const [facts, setFacts] = useState<Facts>(NO_FACTS);
   const [selected, setSelected] = useState<string | null>(null);
@@ -187,9 +216,11 @@ export function WebApp({ client, connection, registry, views, digest, version }:
   const connected = state.status === "connected";
   const refusal = facts.versionRefusal ?? facts.modulesRefusal;
   const sentence = state.error?.message ?? (connected ? refusal?.message : undefined);
+  const mountedModules = new Set(["app", ...listed.map((view) => view.module)]);
   const otherVersion =
     facts.version !== null &&
-    (facts.version.version !== version || facts.version.snapshot_digest !== digest);
+    (facts.version.version !== version ||
+      mountedModuleDigestsDiffer(moduleDigests, facts.version.module_digests, mountedModules));
 
   return (
     <div className="flex h-screen min-h-0 flex-col bg-background text-foreground">

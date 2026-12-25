@@ -12,7 +12,7 @@ import subprocess
 import tomllib
 
 ROOT = Path(os.environ.get("KEEPER_CATALOGUE_ROOT", Path(__file__).resolve().parents[1]))
-SNAPSHOT = ROOT / "catalogue/snapshot.json"
+MODULES_DIR = ROOT / "catalogue/modules"
 BREAKING = ROOT / "catalogue/breaking.toml"
 CLASSIFICATION = ROOT / "catalogue/classification.toml"
 
@@ -224,18 +224,79 @@ def check_input_schema(op_id, base_root, base_node, cur_root, cur_node, path, is
     walk_branches(op_id, "input", base_root, base_node, cur_root, cur_node, path, issues, check_input_schema, depth)
 
 
+def parse_module_snapshots(items, source_label):
+    ops = []
+    seen_ids = set()
+    for mod, label, doc in items:
+        if not isinstance(doc, dict) or doc.get("module") != mod:
+            raise SystemExit(
+                f"catalogue module mismatch in {label}: module={doc.get('module') if isinstance(doc, dict) else None!r}, expected {mod!r}"
+            )
+        raw_ops = doc.get("operations")
+        if not isinstance(raw_ops, list):
+            raise SystemExit(f"catalogue snapshot {label} has no operations list")
+        for op in raw_ops:
+            if not isinstance(op, dict) or not isinstance(op.get("id"), str):
+                raise SystemExit(f"catalogue snapshot {label} has an operation with no string id")
+            op_id = op["id"]
+            if "." not in op_id:
+                raise SystemExit(
+                    f"catalogue module mismatch in {label}: operation {op_id!r} has no module prefix"
+                )
+            prefix = op_id.split(".", 1)[0]
+            if prefix != mod:
+                raise SystemExit(
+                    f"catalogue module mismatch in {label}: operation {op_id!r} does not belong to {mod!r}"
+                )
+            if op_id in seen_ids:
+                raise SystemExit(f"duplicate operation id {op_id!r} across {source_label}")
+            seen_ids.add(op_id)
+            ops.append(op)
+    ops.sort(key=lambda op: op["id"])
+    return {"operations": ops}
+
+
+def load_catalogue_dir(modules_dir: Path):
+    if not modules_dir.is_dir():
+        raise SystemExit(f"missing catalogue modules directory: {modules_dir}")
+    files = sorted(modules_dir.glob("*.json"))
+    if not files:
+        raise SystemExit(f"no catalogue module snapshots in {modules_dir}")
+    items = [
+        (path.stem, str(path), json.loads(path.read_text(encoding="utf-8")))
+        for path in files
+    ]
+    return parse_module_snapshots(items, str(modules_dir))
+
+
 def load_base_snapshot():
     override = os.environ.get("KEEPER_CATALOGUE_BASE")
     if override is not None:
         if override == "none":
             print("no catalogue snapshot at none: compatibility check passes (XR-6)")
             return None
-        return json.loads(Path(override).read_text(encoding="utf-8"))
+        base_path = Path(override)
+        if base_path.is_dir():
+            return load_catalogue_dir(base_path)
+        return json.loads(base_path.read_text(encoding="utf-8"))
     tags = git("tag", "--list", "v*", "--sort=-v:refname")
     tag = next((line.strip() for line in tags.splitlines() if line.strip()), None)
     if not tag:
         print("no catalogue snapshot at (no v* tag): compatibility check passes (XR-6)")
         return None
+    # Prefer sharded `catalogue/modules/*.json` when present at the tag;
+    # fall back to legacy `catalogue/snapshot.json` for older release tags (E01-REQ-07).
+    listed_modules = [
+        line.strip()
+        for line in git("ls-tree", "--name-only", tag, "--", "catalogue/modules/").splitlines()
+        if line.strip().endswith(".json")
+    ]
+    if listed_modules:
+        items = [
+            (Path(rel).stem, f"{tag}:{rel}", json.loads(git("show", f"{tag}:{rel}")))
+            for rel in sorted(listed_modules)
+        ]
+        return parse_module_snapshots(items, f"{tag}:catalogue/modules")
     # Absent at the tag (a release before the catalogue) passes; any other
     # git failure is an error, never "no snapshot".
     listed = git("ls-tree", "--name-only", tag, "--", "catalogue/snapshot.json")
@@ -291,9 +352,7 @@ def load_classifications():
 
 
 def main():
-    if not SNAPSHOT.is_file():
-        raise SystemExit(f"missing catalogue snapshot: {SNAPSHOT}")
-    cur_doc = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    cur_doc = load_catalogue_dir(MODULES_DIR)
     cur_ops = {entry["id"]: entry for entry in cur_doc.get("operations", [])}
     base_doc = load_base_snapshot()
     base_ops = {entry["id"]: entry for entry in base_doc.get("operations", [])} if base_doc is not None else None

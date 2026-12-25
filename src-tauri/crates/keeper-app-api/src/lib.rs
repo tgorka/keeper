@@ -22,6 +22,8 @@
 //! frontend's unions are generated from. Without it, [`CONTRIBUTIONS`] is
 //! empty.
 
+use std::collections::BTreeMap;
+
 use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -58,8 +60,11 @@ pub struct NoInput {}
 pub struct VersionVm {
     pub version: String,
     pub build: String,
-    /// SHA-256 (hex) of `catalogue/snapshot.json` as embedded at build.
+    /// Deterministic SHA-256 (hex) folded over `module_digests` (`"<module>:<hex>\n"` sorted by module).
     pub snapshot_digest: String,
+    /// Per-module SHA-256 (hex) digests of `catalogue/modules/<module>.json` as embedded at build.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub module_digests: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]

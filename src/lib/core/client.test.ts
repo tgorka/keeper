@@ -25,7 +25,12 @@ function transport() {
         }),
     ),
     cancel: vi.fn(async () => undefined),
-    describe: vi.fn(async () => ({ appVersion: "1", catalogueDigest: "d", operations: [] })),
+    describe: vi.fn(async () => ({
+      appVersion: "1",
+      catalogueDigest: "d",
+      moduleDigests: {},
+      operations: [],
+    })),
   };
   return {
     fake,
@@ -163,6 +168,7 @@ describe("CoreClient (KD/AD-2, E01-REQ-07)", () => {
     await expect(createCoreClient(transport().fake).describe()).resolves.toEqual({
       appVersion: "1",
       catalogueDigest: "d",
+      moduleDigests: {},
       operations: [],
     });
   });

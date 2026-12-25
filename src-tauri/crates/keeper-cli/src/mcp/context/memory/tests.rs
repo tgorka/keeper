@@ -202,6 +202,7 @@ async fn reviewer_cli_is_local_only_and_offline_never_succeeds() {
             version: "fixture".into(),
             build: String::new(),
             snapshot_digest: String::new(),
+            module_digests: std::collections::BTreeMap::new(),
             domains: vec![],
             reserved_actions: vec![],
         },

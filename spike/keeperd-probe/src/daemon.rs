@@ -75,6 +75,7 @@ async fn run(
         version: "0.0.0-probe".into(),
         build: "spike-d21".into(),
         snapshot_digest: "probe".into(),
+        module_digests: std::collections::BTreeMap::new(),
         domains: Vec::new(),
         reserved_actions: Vec::new(),
     };

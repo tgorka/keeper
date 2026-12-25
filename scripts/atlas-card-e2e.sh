@@ -70,8 +70,8 @@ run="$kept/home"
 rm -rf "$kept"
 mkdir -p "$run/bin" "$run/logs" "$run/shots"
 chmod 700 "$run"
-cp "$REPO_ROOT"/scripts/atlas-card-live/* "$REPO_ROOT/scripts/companion-live/page.py" \
-  "$REPO_ROOT/catalogue/snapshot.json" "$run/bin/"
+cp "$REPO_ROOT"/scripts/atlas-card-live/* "$REPO_ROOT/scripts/companion-live/page.py" "$run/bin/"
+cp -r "$REPO_ROOT/catalogue/modules" "$run/bin/catalogue-modules"
 
 # Everything is built outside, where cargo may write, and copied into the
 # sandbox's home, which hides the checkout. keeper carries its own page, as a
