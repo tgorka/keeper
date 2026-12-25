@@ -140,7 +140,7 @@ export function KeeperbookShelf({
         submit: async (name) => {
           const made = await shelf.createNotebook(place, name);
           view.chooseNotebook(made.id);
-          refresh();
+          await refresh();
         },
       },
       () => newNotebookButton.current?.focus(),
@@ -155,7 +155,7 @@ export function KeeperbookShelf({
         fallback: "Couldn’t rename the notebook.",
         submit: async (name) => {
           await shelf.rename(item, name);
-          refresh();
+          await refresh();
         },
       },
       () => renameNotebookButton.current?.focus(),
@@ -171,7 +171,7 @@ export function KeeperbookShelf({
           fallback: "Couldn’t rename the page.",
           submit: async (name) => {
             await shelf.rename(page, name);
-            refresh();
+            await refresh();
           },
         },
         returnFocus: () => focusTile(main.current, page.id),
@@ -301,7 +301,7 @@ export function KeeperbookShelf({
                   <Button
                     variant="secondary"
                     className="h-11 rounded-sm border-0"
-                    onClick={refresh}
+                    onClick={() => void refresh()}
                   >
                     Try again
                   </Button>
@@ -357,7 +357,7 @@ export function KeeperbookShelf({
           returnFocus={asking.returnFocus}
           remove={async (page) => {
             await shelf.remove(page);
-            refresh();
+            await refresh();
           }}
           onClose={() => setAsking(null)}
         />

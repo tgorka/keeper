@@ -15,6 +15,12 @@ const studio = createThumbnailStudio();
 const keyOf = (page: PageEntry, theme: PaperTheme, width: number) =>
   JSON.stringify([page.server, page.domain, page.drive, page.id, page.revision, theme, width]);
 
+/**
+ * What is measured and watched for a picture: its tile. The browser skips the inside of a tile that is out of sight,
+ * and asking there would make it lay out every one.
+ */
+const tileOf = (picture: Element): Element => picture.closest("li") ?? picture;
+
 /** Calls `onNear` when `element` comes into sight or close to it, and `onGone` when it leaves. */
 function watchNear(element: Element, onNear: () => void, onGone: () => void): () => void {
   if (typeof IntersectionObserver === "undefined") {
@@ -23,7 +29,8 @@ function watchNear(element: Element, onNear: () => void, onGone: () => void): ()
   }
   const observer = new IntersectionObserver(
     (entries) => (entries[entries.length - 1].isIntersecting ? onNear() : onGone()),
-    { rootMargin: "240px" },
+    // The margin counts only for the box that scrolls, not for one around it.
+    { root: element.closest("main"), rootMargin: "240px 0px" },
   );
   observer.observe(element);
   return () => {
@@ -58,7 +65,10 @@ export function useThumbnail(
 
   // Before the first paint: what was drawn already is there at once.
   useLayoutEffect(() => {
-    const next = thumbnailWidth(target.current?.clientWidth ?? 0, window.devicePixelRatio);
+    if (target.current === null) {
+      return;
+    }
+    const next = thumbnailWidth(tileOf(target.current).clientWidth, window.devicePixelRatio);
     setWidth(next);
     setThumbnail((shown) => shown ?? studio.peek(keyOf(latest.current, theme, next)));
   }, [target, theme]);
@@ -103,7 +113,7 @@ export function useThumbnail(
         });
     };
     const stopWatching = watchNear(
-      element,
+      tileOf(element),
       () => {
         near = true;
         order();

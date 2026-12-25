@@ -88,7 +88,8 @@ export interface ShelfView {
   readonly memory: Remembered;
   choosePlace(place: ShelfPlace): void;
   chooseNotebook(id: string | null): void;
-  refresh(): void;
+  /** Reads again; done when the lists are the new ones or could not be read. */
+  refresh(): Promise<void>;
 }
 
 export function useShelf(shelf: Shelf): ShelfView {
@@ -155,11 +156,11 @@ export function useShelf(shelf: Shelf): ShelfView {
     [shelf, memory],
   );
 
-  const refresh = useCallback(() => void read(memory.place), [read, memory]);
+  const refresh = useCallback(() => read(memory.place), [read, memory]);
 
   useEffect(() => {
-    refresh();
-    const stop = shelf.subscribe(refresh);
+    void refresh();
+    const stop = shelf.subscribe(() => void refresh());
     return () => {
       reading.current += 1;
       stop();
