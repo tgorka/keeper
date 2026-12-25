@@ -1,8 +1,8 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, createEvent, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { strokeOn } from "./test/fake-session";
+import { type fakeSession, strokeOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
-import { ADA, freshDevice, LEO, open, press } from "./test/open-page";
+import { ADA, atWidth, freshDevice, LEO, open, press } from "./test/open-page";
 
 vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
@@ -101,6 +101,86 @@ describe("what is safe to leave", () => {
     act(() => surface.props?.onWriting?.(false));
     expect(screen.getByRole("alert")).toBeVisible();
   });
+
+  it.each(["the page", "the board"])("keeps a fault in sight while one writes on %s", (where) => {
+    const { session } = open();
+    if (where === "the board") {
+      press("More");
+      press("Show as board");
+    }
+    act(() => session.tell({ save: "failed", notice: "device_failed" }));
+    const alert = screen.getByRole("alert");
+    act(() => surface.props?.onWriting?.(true));
+    expect(screen.getByRole("alert")).toBe(alert);
+    act(() => surface.props?.onWriting?.(false));
+    expect(screen.getByRole("alert")).toBe(alert);
+  });
+
+  it("moves a notice to the other edge when the pen comes near, and not before", () => {
+    atWidth(1280);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(768);
+    const { session } = open();
+    act(() => session.tell({ save: "failed", notice: "failed" }));
+    const edge = () => (screen.getByRole("alert").className.includes("top-[") ? "top" : "bottom");
+    const down = (clientY: number) => {
+      const event = createEvent.pointerDown(screen.getByTestId("surface"));
+      Object.defineProperty(event, "clientY", { value: clientY });
+      fireEvent(screen.getByTestId("surface"), event);
+    };
+    down(300);
+    expect(edge()).toBe("bottom");
+    down(700);
+    expect(edge()).toBe("top");
+    down(400);
+    expect(edge()).toBe("top");
+    down(90);
+    expect(edge()).toBe("bottom");
+  });
+
+  it("puts a warning away while one writes and brings it back", () => {
+    const { session } = open();
+    act(() => session.tell({ notice: "nearly_full" }));
+    act(() => surface.props?.onWriting?.(true));
+    expect(screen.queryByText("This page is nearly full for live writing.")).toBeNull();
+    act(() => surface.props?.onWriting?.(false));
+    expect(screen.getByText("This page is nearly full for live writing.")).toBeVisible();
+  });
+});
+
+describe("a page keeper cannot read in full", () => {
+  const spoil = (session: ReturnType<typeof fakeSession>) =>
+    act(() => {
+      const first = session.model.doc.bands[0].id;
+      const text = session.model.text.replace(
+        `<section id="${first}">\n`,
+        `<section id="${first}">\n<video id="v000000001"></video>\n`,
+      );
+      session.model.acceptRemote(text);
+    });
+
+  it("says so, keeps the line, and is quiet after it was read", () => {
+    const { session } = open([strokeOn(3, 100)]);
+    expect(screen.queryByText("Some parts of this page can’t be shown.")).toBeNull();
+    spoil(session);
+    expect(screen.getByText("Some parts of this page can’t be shown.")).toBeVisible();
+    fireEvent.click(
+      within(
+        screen.getByText("Some parts of this page can’t be shown.").parentElement as HTMLElement,
+      ).getByRole("button", { name: "Close" }),
+    );
+    expect(screen.queryByText("Some parts of this page can’t be shown.")).toBeNull();
+    expect(session.model.text).toContain('<video id="v000000001">');
+  });
+
+  it("tells what is not saved first", () => {
+    const { session } = open();
+    spoil(session);
+    act(() => session.tell({ save: "failed", notice: "device_failed" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t save on this device.");
+    expect(screen.queryByText("Some parts of this page can’t be shown.")).toBeNull();
+    act(() => session.tell({ save: "saved", notice: null }));
+    expect(screen.getByText("Some parts of this page can’t be shown.")).toBeVisible();
+  });
 });
 
 describe("people and the board", () => {
@@ -146,5 +226,27 @@ describe("people and the board", () => {
     press("Show as board");
     act(() => session.tell({ save: "failed", notice: "failed" }));
     expect(screen.getByRole("alert")).toBeVisible();
+  });
+
+  it("cuts a long name in the header and keeps it whole for whoever hears it", () => {
+    const { session } = open();
+    const name = "Wolfeschlegelsteinhausenbergerdorff".repeat(3);
+    act(() => session.tell({ peers: [{ ...ADA, name }] }));
+    const button = screen.getByRole("button", { name: /^People, / });
+    expect(button.textContent?.trim().length).toBeLessThanOrEqual(16);
+    expect(button).toHaveAccessibleDescription(name);
+    expect(button.getAttribute("aria-label")).toContain(button.textContent?.trim());
+  });
+
+  it("shows everybody's last place while People is open, by name", () => {
+    const { session } = open([strokeOn(9, 100)]);
+    act(() => session.tell({ peers: [LEO, { ...ADA, elementId: "s000000001" }] }));
+    const page = within(screen.getByTestId("surface"));
+    expect(page.queryByText("Ada North")).toBeNull();
+    press("People, Ada, Leo");
+    expect(page.getByText("Ada North")).toBeVisible();
+    expect(page.queryByText("Leo West")).toBeNull();
+    press("Close");
+    expect(page.queryByText("Ada North")).toBeNull();
   });
 });

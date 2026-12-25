@@ -21,7 +21,7 @@ export function saveLabel(state: PageSessionState): SaveLabel {
   return { lamp: state.save === "saved" && state.live ? "live" : "idle", words: words ?? "Saved" };
 }
 
-export type NoticeAction = "new_page" | "continue" | "keep" | "retry" | "copy";
+export type NoticeAction = "new_page" | "continue" | "keep" | "retry" | "copy" | "close";
 
 export const ACTION_WORDS: Readonly<Record<NoticeAction, string>> = {
   new_page: "New page",
@@ -29,10 +29,11 @@ export const ACTION_WORDS: Readonly<Record<NoticeAction, string>> = {
   keep: "Keep writing",
   retry: "Try again",
   copy: "Save a copy",
+  close: "Close",
 };
 
 export interface Notice {
-  readonly kind: PageNotice;
+  readonly kind: PageNotice | "unread";
   readonly tone: "warning" | "fault";
   readonly words: string;
   readonly actions: readonly NoticeAction[];
@@ -66,6 +67,14 @@ export function pageNotice(state: PageSessionState): Notice | null {
       : message;
   return { kind, words, ...known };
 }
+
+/** Lines of the page that keeper cannot read are kept as they are and are not drawn; the person has to know (§6). */
+export const UNREAD_NOTICE: Notice = {
+  kind: "unread",
+  tone: "warning",
+  words: "Some parts of this page can’t be shown.",
+  actions: ["close"],
+};
 
 /** `{title} · {n}`: the next number after the title's own. */
 export function continuedTitle(title: string): string {

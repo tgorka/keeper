@@ -12,13 +12,15 @@ export class PageHistory {
   private redos: number[] = [];
   private typing: { readonly id: string; readonly at: number } | null = null;
   private letters: string | null = null;
-  private readonly stop: () => void;
 
   constructor(
     private readonly model: PageModel,
     private readonly now: () => number = () => performance.now(),
-  ) {
-    this.stop = model.subscribe((change) => {
+  ) {}
+
+  /** Counts the acts from now on; the answer stops it. It can be followed again: Strict Mode does so at once. */
+  follow(): () => void {
+    return this.model.subscribe((change) => {
       if (change.origin !== "local") return;
       this.redos = [];
       const at = this.now();
@@ -55,10 +57,6 @@ export class PageHistory {
 
   redo(): boolean {
     return this.step(this.redos, this.undos, () => this.model.redo());
-  }
-
-  release(): void {
-    this.stop();
   }
 
   private step(from: number[], to: number[], act: () => readonly unknown[]): boolean {

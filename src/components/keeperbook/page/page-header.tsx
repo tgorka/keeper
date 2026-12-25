@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 import { ChromeButton } from "./chrome-button";
 import { Icon } from "./icons";
 import { pageColor } from "./look";
-import type { Person } from "./people";
+import { headerName, type Person } from "./people";
 import { PersonSign } from "./person-mark";
 import { useRoving } from "./roving";
 import type { SaveLabel } from "./save-state";
@@ -18,7 +18,8 @@ export type PageMenu =
   | "marker"
   | "eraser"
   | "room"
-  | "contents";
+  | "contents"
+  | "links";
 
 /** How much the header has room for; measured on the page's own window, which may be half a screen. */
 export type HeaderRoom = "wide" | "narrow" | "slim" | "tiny";
@@ -57,7 +58,7 @@ export function PageHeader(props: PageHeaderProps) {
   const onKeyDown = useRoving(ref);
   const more = people.length - SHOWN_NAMES;
   const shownNames = [
-    ...people.slice(0, SHOWN_NAMES).map((person) => person.short),
+    ...people.slice(0, SHOWN_NAMES).map(headerName),
     ...(more > 0 ? [`+${more}`] : []),
   ].join(", ");
   const spacious = room === "wide" || room === "narrow";
@@ -93,7 +94,7 @@ export function PageHeader(props: PageHeaderProps) {
       )}
       <ChromeButton
         label={`Rename page, ${title}`}
-        className={cn("min-w-0 shrink px-2", room !== "wide" && "shrink-[2]")}
+        className={cn("shrink px-2", room !== "wide" && "shrink-[2]")}
         disabled={!props.writable}
         {...opens("rename")}
       >
@@ -134,7 +135,7 @@ export function PageHeader(props: PageHeaderProps) {
               style={{ color: pageColor(person.sign.ink) }}
             >
               <PersonSign sign={person.sign} />
-              {person.short}{" "}
+              {headerName(person)}{" "}
             </span>
           ))}
           {more > 0 && <span className="font-medium">+{more}</span>}

@@ -1,6 +1,7 @@
 import { type ComponentProps, type RefObject, useLayoutEffect, useRef } from "react";
 import type { ScreenBox } from "@/lib/keeperbook/tools";
 import { cn } from "@/lib/utils";
+import { useRoving } from "./roving";
 
 const GAP = 12;
 
@@ -20,8 +21,9 @@ export function barPlace(
   };
 }
 
-export interface FloatingBarProps extends ComponentProps<"div"> {
+export interface FloatingBarProps extends Omit<ComponentProps<"div">, "ref"> {
   readonly label: string;
+  readonly ref?: RefObject<HTMLDivElement | null>;
   /** What it belongs to: a box in client coordinates or an element that is measured. */
   readonly target: ScreenBox | RefObject<HTMLElement | null>;
   readonly clearTop: number;
@@ -35,9 +37,13 @@ export function FloatingBar({
   clearTop,
   follow = [],
   className,
+  ref: given,
+  onKeyDown,
   ...props
 }: FloatingBarProps) {
-  const ref = useRef<HTMLDivElement>(null);
+  const own = useRef<HTMLDivElement>(null);
+  const ref = given ?? own;
+  const onArrow = useRoving(ref);
   // `follow` says when the target may have moved.
   useLayoutEffect(() => {
     const bar = ref.current;
@@ -54,13 +60,17 @@ export function FloatingBar({
     );
     bar.style.left = `${place.left}px`;
     bar.style.top = `${place.top}px`;
-  }, [target, clearTop, ...follow]);
+  }, [ref, target, clearTop, ...follow]);
   return (
     <div
       ref={ref}
       role="toolbar"
       aria-label={label}
       data-keeperbook-chrome=""
+      onKeyDown={(event) => {
+        onArrow(event);
+        onKeyDown?.(event);
+      }}
       className={cn(
         "pointer-events-auto absolute z-20 flex max-w-[calc(100%-24px)] overflow-x-auto rounded-xl border border-border bg-card p-[3px] text-foreground text-sm",
         className,

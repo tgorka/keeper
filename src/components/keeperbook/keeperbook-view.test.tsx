@@ -66,7 +66,12 @@ async function show() {
   const stores = await import("@/lib/stores/keeperbook");
   const views = await import("@/lib/stores/primary-view");
   act(() => stores.keeperbookStore.getState().closePage());
-  render(<KeeperbookView />);
+  const { ThemeProvider } = await import("next-themes");
+  render(
+    <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
+      <KeeperbookView />
+    </ThemeProvider>,
+  );
   return { book: stores.keeperbookStore, view: views.primaryViewStore };
 }
 const openOne = async () => {
@@ -148,4 +153,13 @@ it("goes on to a new page beside this one, ready to be written on", async () => 
   fireEvent.click(await screen.findByRole("button", { name: "New page" }));
   await waitFor(() => expect(book.getState().page?.title).toBe("Untitled 1"));
   await waitFor(() => expect(paths()).toContain(`${WORK}/Untitled 1.page.html`));
+});
+
+it("switches day and night on the shelf, and the page follows", async () => {
+  await show();
+  fireEvent.click(await screen.findByRole("button", { name: "Dark paper" }));
+  expect(document.documentElement).toHaveClass("dark");
+  await openOne();
+  fireEvent.click(screen.getByRole("button", { name: "Light paper" }));
+  expect(document.documentElement).not.toHaveClass("dark");
 });

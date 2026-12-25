@@ -1,4 +1,4 @@
-import { createEvent, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, createEvent, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as pictures from "./pictures";
 import { fakeSession, imageOn } from "./test/fake-session";
@@ -69,5 +69,57 @@ describe("pictures", () => {
     );
     fireEvent.error(image);
     expect(await screen.findByText("Couldn’t open this picture.")).toBeVisible();
+  });
+
+  it("shows no old file for a picture that was replaced by one this device does not have", async () => {
+    const session = fakeSession([imageOn(3, "assets/old.png", "Map")]);
+    session.images.set("assets/old.png", "blob:old");
+    open([], {}, session);
+    await waitFor(() => expect(screen.getByRole("img")).toHaveAttribute("src", "blob:old"));
+    act(() =>
+      session.elsewhere((other) => {
+        const [picture] = other.doc.elements.values();
+        if (picture.type === "image")
+          other.apply({ kind: "replace", elements: [{ ...picture, src: "assets/new.png" }] });
+      }),
+    );
+    expect(await screen.findByText("Picture unavailable on this device.")).toBeVisible();
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  });
+
+  it("stops when the page is closed while a picture is opened, and lets the file go", async () => {
+    const revoke = vi.fn();
+    URL.revokeObjectURL = revoke;
+    let done: (picture: { url: string; width: number; height: number }) => void = () => undefined;
+    vi.mocked(pictures.openPicture).mockReturnValue(
+      new Promise((resolve) => {
+        done = resolve;
+      }),
+    );
+    const { session, unmount } = open();
+    fireEvent.paste(document.body, { clipboardData: { files: [PNG], getData: () => "" } });
+    unmount();
+    await act(async () => done({ url: "blob:late", width: 10, height: 10 }));
+    expect(revoke).toHaveBeenCalledWith("blob:late");
+    expect(session.added).toEqual([]);
+    expect(session.model.doc.elements.size).toBe(0);
+  });
+
+  it("adds nothing to a page that was closed while the picture was stored", async () => {
+    URL.revokeObjectURL = vi.fn();
+    opened(100, 50);
+    const { session, unmount } = open();
+    let stored: (src: string) => void = () => undefined;
+    const add = vi.spyOn(session, "addImage").mockReturnValue(
+      new Promise((resolve) => {
+        stored = resolve;
+      }),
+    );
+    fireEvent.paste(document.body, { clipboardData: { files: [PNG], getData: () => "" } });
+    await waitFor(() => expect(add).toHaveBeenCalled());
+    unmount();
+    await act(async () => stored("assets/late.png"));
+    expect(session.model.doc.elements.size).toBe(0);
   });
 });

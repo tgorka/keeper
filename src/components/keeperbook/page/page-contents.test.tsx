@@ -76,4 +76,89 @@ describe("the page without a pen", () => {
     });
     expect(result.violations.map((one) => `${one.id}: ${one.nodes[0]?.html}`)).toEqual([]);
   });
+
+  const contents = () => {
+    press("More");
+    press("Page contents");
+    return screen.getByRole("dialog", { name: "Page contents" });
+  };
+
+  it("deletes, moves and copies only what was chosen when somebody writes in the same row", () => {
+    const { session } = open([strokeOn(2, 100)]);
+    const menu = contents();
+    fireEvent.click(within(menu).getByRole("button", { name: "1 stroke" }));
+    act(() =>
+      session.elsewhere((other) => {
+        const added = { ...strokeOn(2, 300, "s000000002"), band: other.doc.bands[2].id };
+        other.apply({ kind: "add", elements: [added] });
+      }),
+    );
+    fireEvent.click(within(menu).getByRole("button", { name: "Larger" }));
+    expect(session.model.doc.elements.get("s000000002")).toMatchObject({ width: 2.4, x: 300 });
+    fireEvent.click(within(menu).getByRole("button", { name: "Duplicate" }));
+    expect(lastCall("select")).toEqual([["s000000001"]]);
+    fireEvent.click(within(menu).getByRole("button", { name: "Delete" }));
+    expect([...session.model.doc.elements.keys()]).toEqual(["s000000002"]);
+  });
+
+  it("lets a choice go when somebody changes what was chosen, and says so", () => {
+    const { session } = open([textOn(1, "Leave by 6")]);
+    const menu = contents();
+    fireEvent.click(within(menu).getByRole("button", { name: "Leave by 6" }));
+    act(() =>
+      session.elsewhere((other) =>
+        other.apply({ kind: "text", id: "t000000001", html: "Leave by 7" }),
+      ),
+    );
+    expect(within(menu).queryByRole("button", { name: "Delete" })).toBeNull();
+    expect(screen.getByText("This selection changed. Select it again.")).toBeVisible();
+  });
+
+  const describeAs = (session: ReturnType<typeof open>["session"], alt: string) =>
+    act(() =>
+      session.elsewhere((other) => {
+        const picture = other.doc.elements.get("i000000001");
+        if (picture?.type === "image")
+          other.apply({ kind: "replace", elements: [{ ...picture, alt }] });
+      }),
+    );
+  const altOf = (session: ReturnType<typeof open>["session"]) =>
+    session.model.doc.elements.get("i000000001");
+
+  it("leaves somebody else's description alone when nothing was typed", () => {
+    const { session } = open([imageOn(4, "assets/map.png", "before")]);
+    const menu = contents();
+    fireEvent.click(within(menu).getByRole("button", { name: "before" }));
+    const field = within(menu).getByRole("textbox", { name: "Picture description" });
+    field.focus();
+    describeAs(session, "new");
+    fireEvent.blur(field);
+    expect(altOf(session)).toMatchObject({ alt: "new" });
+  });
+
+  it("refuses a description that was begun before somebody's, keeps the words, and takes them when asked again", () => {
+    const { session } = open([imageOn(4, "assets/map.png", "before")]);
+    const menu = contents();
+    fireEvent.click(within(menu).getByRole("button", { name: "before" }));
+    const field = within(menu).getByRole("textbox", { name: "Picture description" });
+    fireEvent.change(field, { target: { value: "mine" } });
+    describeAs(session, "theirs");
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(altOf(session)).toMatchObject({ alt: "theirs" });
+    expect(within(menu).getByText("Somebody else described it as: theirs")).toBeVisible();
+    expect(field).toHaveValue("mine");
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(altOf(session)).toMatchObject({ alt: "mine" });
+  });
+
+  it("keeps a description when the menu is closed over it", () => {
+    const { session } = open([imageOn(4, "assets/map.png", "before")]);
+    const menu = contents();
+    fireEvent.click(within(menu).getByRole("button", { name: "before" }));
+    fireEvent.change(within(menu).getByRole("textbox", { name: "Picture description" }), {
+      target: { value: "mine" },
+    });
+    fireEvent.click(within(menu).getByRole("button", { name: "Close" }));
+    expect(altOf(session)).toMatchObject({ alt: "mine" });
+  });
 });

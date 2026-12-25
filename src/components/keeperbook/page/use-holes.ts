@@ -12,9 +12,9 @@ export function useHoles(hidden: boolean, looks: readonly unknown[]): readonly W
     if (native === null) return;
     const measure = () => {
       const next: WetInkRect[] = [];
-      for (const bar of document.querySelectorAll("[data-keeperbook-chrome]")) {
-        // Bars that are out of the way let the pen write where they were.
-        if (hidden) break;
+      // Bars that are out of the way let the pen write where they were; a fault's buttons stay.
+      const bars = hidden ? "[data-keeperbook-stays]" : "[data-keeperbook-chrome]";
+      for (const bar of document.querySelectorAll(bars)) {
         const { x, y, width, height } = bar.getBoundingClientRect();
         if (width > 0 && height > 0) next.push({ x, y, width, height });
       }

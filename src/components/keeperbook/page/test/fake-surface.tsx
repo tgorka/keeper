@@ -51,9 +51,9 @@ export function PageSurface(props: PageSurfaceProps & { readonly ref?: Ref<Surfa
     };
   }, []);
   return (
-    <div data-testid="surface">
+    <section aria-label="Writing area" tabIndex={-1} data-testid="surface">
       {props.children}
       {props.front}
-    </div>
+    </section>
   );
 }
