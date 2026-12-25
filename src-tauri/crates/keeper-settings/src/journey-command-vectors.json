@@ -10,7 +10,10 @@
     ["--- draft ---", "draft"],
     ["日本", "saved"],
     ["", "saved"],
-    ["Quarterly report of the northern harbour district", "quarterly-report-of-the-northern-harbour"],
+    [
+      "Quarterly report of the northern harbour district",
+      "quarterly-report-of-the-northern-harbour"
+    ],
     ["ABCDEFGHIJ ABCDEFGHIJ ABCDEFGHIJ ABCDEF X", "abcdefghij-abcdefghij-abcdefghij-abcdef"]
   ],
   "admitted": ["a", "7", "harbor-walk", "a-", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],

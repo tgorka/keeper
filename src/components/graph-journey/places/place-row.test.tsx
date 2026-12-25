@@ -4,7 +4,7 @@
  */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PlaceRow } from "./contract";
+import type { PlaceRow, PlaceTarget } from "./contract";
 import { PlaceRows, rowHeight, rowLines, shortAge, useActs } from "./place-row";
 
 const at = (iso: string) => new Date(iso).getTime();
@@ -273,5 +273,77 @@ describe("a press on a row", () => {
     fireEvent.click(button(), { detail: 0 });
     await act(async () => {});
     expect(archive).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a row that one press opens", () => {
+  const [archive, open, onSelect] = [vi.fn(() => null), vi.fn(), vi.fn()];
+  function Rows({ target }: { target?: PlaceTarget }) {
+    const acts = [{ id: "archive", label: "Archive", run: archive }];
+    return (
+      <PlaceRows
+        label="Rows"
+        rows={[{ id: "pin:a", title: "Berths", opens: true, target, acts }]}
+        width={600}
+        returnedTo={null}
+        selected={null}
+        openAt={0}
+        onTop={() => {}}
+        acts={useActs()}
+        driveOf={() => undefined}
+        onSelect={onSelect}
+        onTarget={open}
+      />
+    );
+  }
+  const to: PlaceTarget = { to: "place", id: "sync" };
+  const twice = (on: Element) => {
+    for (const detail of [1, 2]) {
+      const at = { pointerType: "mouse", clientX: 200, clientY: 20, detail };
+      fireEvent.pointerDown(on, at);
+      fireEvent.click(on, at);
+    }
+    fireEvent.doubleClick(on, { detail: 2 });
+  };
+  beforeEach(() => {
+    for (const one of [archive, open, onSelect]) one.mockClear();
+  });
+
+  it("opens at the first click, and a double click opens it once", () => {
+    render(<Rows target={to} />);
+    fireEvent.click(screen.getByText("Berths"), { detail: 1 });
+    expect(open).toHaveBeenCalledExactlyOnceWith(to);
+    expect(onSelect).toHaveBeenCalledWith("pin:a");
+    open.mockClear();
+    twice(screen.getByText("Berths"));
+    expect(open).toHaveBeenCalledOnce();
+  });
+
+  it("opens once by its arrow too, and the second click presses nothing that came under it", () => {
+    render(<Rows target={to} />);
+    const arrow = screen.getByRole("button", { name: "Open Berths" });
+    twice(arrow);
+    expect(open).toHaveBeenCalledExactlyOnceWith(to);
+    fireEvent.click(arrow, { detail: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "Archive" }), { detail: 2 });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(archive).not.toHaveBeenCalled();
+  });
+
+  it("opens also where an act came to lie under the pointer, which does nothing", () => {
+    render(<Rows target={to} />);
+    const act = screen.getByRole("button", { name: "Archive" });
+    fireEvent.pointerEnter(act, { pointerType: "mouse", clientX: 200, clientY: 20 });
+    twice(act);
+    expect(open).toHaveBeenCalledOnce();
+    expect(archive).not.toHaveBeenCalled();
+    expect(screen.getByRole("link", { name: "Berths" })).toHaveFocus();
+  });
+
+  it("is only selected when it leads nowhere", () => {
+    render(<Rows />);
+    twice(screen.getByText("Berths"));
+    expect(open).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledWith("pin:a");
   });
 });

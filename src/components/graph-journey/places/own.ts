@@ -1,6 +1,6 @@
 /**
  * The places only the map can make (epic-journey-places, E06-REQ-20, E06-REQ-30; JP/AD-1): the
- * searches the person kept, the flags they pinned, and what the map itself adds to Settings. Pure:
+ * searches the person kept, everything they pinned, and what the map itself adds to Settings. Pure:
  * each is a `PlaceVm` as a feature's feed publishes it, and what a press does is the caller's.
  */
 import { LIGHT_LABEL, type Light } from "../ambience.ts";
@@ -9,6 +9,7 @@ import { namedFilters } from "../search-bar";
 import type { SearchQuestion } from "../search-question";
 import type {
   PlaceAct,
+  PlaceFace,
   PlaceLink,
   PlaceReading,
   PlaceRow,
@@ -16,9 +17,15 @@ import type {
   PlaceVm,
   SavedSearch,
 } from "./contract";
-import { PIN_SLOTS } from "./contract";
-import type { Flag } from "./flags";
-import { type KeptAnswers, keptOf, keptReading, nameOf, searchId, UNREAD } from "./kept-search";
+import {
+  type KeptAnswers,
+  keptOf,
+  keptReading,
+  nameOf,
+  oneDriveOf,
+  searchId,
+  UNREAD,
+} from "./kept-search";
 
 /**
  * An act over whatever a press is given to do: it may take its time, may throw, and a sentence it
@@ -51,13 +58,10 @@ export interface SearchesPlaceInput {
 
 /** How `question` is narrowed: its one drive as the row's mark, the rest in words. */
 function narrowing(question: SearchQuestion): { drive: PlaceRow["drive"]; words: string[] } {
-  const [key, ...others] = question.drives ?? [];
-  const one = key !== undefined && others.length === 0;
-  const at = key?.lastIndexOf(" ") ?? -1;
+  const drive = oneDriveOf(question);
   return {
-    // `driveKey`: the server, then the domain.
-    drive: one ? { server: key.slice(0, at), domain: key.slice(at + 1) } : null,
-    words: namedFilters(one ? { ...question, drives: null } : question, []).map(
+    drive,
+    words: namedFilters(drive === null ? question : { ...question, drives: null }, []).map(
       ({ label }) => label,
     ),
   };
@@ -136,127 +140,48 @@ function searchesReading(searches: readonly SavedSearch[], answers: KeptAnswers)
 const ASKED_MS = 20_000;
 
 /**
- * `forget` for the rows of Searches, which have nowhere to ask: where a search has its flag up, the
- * first press says that the flag goes too, and the second does it. Kept by the caller, as it
+ * `forget` for the rows of Searches, which have nowhere to ask: where a search is pinned, the
+ * first press says that the pin goes too, and the second does it. Kept by the caller, as it
  * remembers what was asked.
  */
 export function askingFirst(
-  flagUp: (id: string) => boolean,
+  pinned: (id: string) => boolean,
   forget: (id: string) => unknown,
 ): (id: string) => unknown {
   let asked: { id: string; atMs: number } | null = null;
   return (id) => {
     const again = asked !== null && asked.id === id && Date.now() - asked.atMs < ASKED_MS;
     asked = null;
-    if (again || !flagUp(id)) return forget(id);
+    if (again || !pinned(id)) return forget(id);
     asked = { id, atMs: Date.now() };
-    return "Its flag is up and comes down with it. Press Forget again to forget it.";
+    return "It is pinned, and its pin goes with it. Press Forget again to forget it.";
   };
 }
 
-// ── Pinned places ────────────────────────────────────────────────────────────────────────────
+// ── Pins ─────────────────────────────────────────────────────────────────────────────────────
 
 export const PINS_PLACE = "pins";
 
-/** Where each slot is, as the person looks at the river. */
-export const SLOT_NAME: readonly string[] = [
-  "Left bank, above",
-  "Right bank, above",
-  "Left bank, below",
-  "Right bank, below",
-  "Near bank, middle",
-];
+/** The act a row has only while its pin has a flag. */
+export const LOWER = "lower";
 
-export interface PinsPlaceInput {
-  /** By slot, as `PlaceFlags` draws them. */
-  flags: readonly (Flag | null)[];
-  takeDown(slot: number): unknown;
-  /** Go where the flag in `slot` leads: without it a row leads nowhere. */
-  go?(slot: number): void;
-  /**
-   * What is pinned, by slot: a slot whose flag this window cannot draw (a feature, in a window of
-   * its own) is taken, and says so instead of that it is empty.
-   */
-  pins?: PlacesDoc["pins"];
-  /** Every place there is here: the ones with no flag are offered under the slots. */
-  places?: readonly PlaceVm[];
-  /** Put the flag of a place up. */
-  pin?(place: PlaceVm): unknown;
-}
-
-export function pinsPlace(input: PinsPlaceInput): PlaceVm {
-  const { flags, takeDown, go, pins = [], places = [], pin: putUp } = input;
-  const flown = new Set(pins.map((pin) => (pin?.kind === "place" ? pin.id : null)));
-  const others = places
-    .filter(({ id }) => id !== PINS_PLACE && !flown.has(id))
-    .map(
-      (place): PlaceRow => ({
-        id: `place:${place.id}`,
-        title: place.title,
-        detail: place.reading.text,
-        icon: place.icon,
-        tone: place.reading.tone,
-        target: { to: "place", id: place.id },
-        ...(putUp === undefined
-          ? {}
-          : { acts: [{ id: "pin", label: "Pin", run: does(() => putUp(place)) }] }),
-      }),
-    );
-  const rows = Array.from({ length: PIN_SLOTS }, (_, slot): PlaceRow => {
-    const id = `slot:${slot}`;
-    const where = SLOT_NAME[slot];
-    const acts: PlaceAct[] = [{ id: "down", label: "Take down", run: does(() => takeDown(slot)) }];
-    const flag = flags[slot] ?? null;
-    const pin = pins[slot] ?? null;
-    if (flag !== null) {
-      const { title, icon, away } = flag;
-      return {
-        id,
-        title,
-        detail: away === null ? where : `${where} · Not here now`,
-        icon,
-        acts,
-        ...(go === undefined ? {} : { target: { to: "elsewhere", run: () => go(slot) } }),
-      };
-    }
-    if (pin === null) return { id, title: "No flag", detail: where, icon: "pin" };
-    return {
-      id,
-      title:
-        pin.kind === "node"
-          ? pin.title
-          : pin.kind === "search"
-            ? "A kept search"
-            : // A feature's id is its name, in small letters.
-              pin.id.charAt(0).toUpperCase() + pin.id.slice(1),
-      detail: `${where} · Not in this window`,
-      icon: "pin",
-      acts,
-    };
-  });
-  const up = rows.filter(({ acts }) => acts !== undefined).length;
+/** `face` comes with the stone (`pins-stone.ts`): elsewhere it is enough how many pins there are. */
+export function pinsPlace(
+  { pins, more = [] }: Pick<PlacesDoc, "pins" | "more">,
+  face: PlaceFace | null,
+): PlaceVm {
+  const all = pins.filter((pin) => pin !== null).length + more.length;
   return {
+    ...ALONE,
     id: PINS_PLACE,
-    title: "Pinned places",
+    title: "Pins",
     icon: "pin",
-    cloth: "green",
-    folders: [],
     reading: {
       tone: "quiet",
-      text: up === 0 ? "No flags" : plural(up, "flag", "flags"),
+      text: all === 0 ? "No pins" : plural(all, "pin", "pins"),
       icon: "pin",
     },
-    face: {
-      lead:
-        up === PIN_SLOTS
-          ? "All five are up. Take one down to pin another."
-          : "A pinned stone keeps its flag on the bank.",
-      acts: [],
-      rows: [...rows, ...others],
-      empty: "",
-      links: [],
-    },
-    ties: [],
+    face: face ?? { ...ALONE.face, lead: null },
   };
 }
 
@@ -288,8 +213,8 @@ const ALONE: PlaceVm = {
 };
 
 /**
- * Settings with what is the map's own: its light and its motion, which act at once, and the pinned
- * places, before keeper's sections. What needs the person stays first. The flag says the light and
+ * Settings with what is the map's own: its light and its motion, which act at once, and the pins
+ * that have a flag, before keeper's sections. What needs the person stays first. The flag says the light and
  * changes it, unless the feed has a warning to say.
  */
 export function withMapSettings(settings: PlaceVm | null, own: MapSettings): PlaceVm {
@@ -358,8 +283,10 @@ export function withMapSettings(settings: PlaceVm | null, own: MapSettings): Pla
       ],
       rows: [
         ...warns,
-        // An empty slot is said on the pinned places' own stone: here it is nothing to choose.
-        ...(pins?.face.rows.filter(({ acts }) => acts !== undefined) ?? []),
+        // The others are on the pins' own stone. A press selects here, as on every row of Settings.
+        ...(pins?.face.rows ?? []).flatMap(({ opens: _, ...row }) =>
+          row.acts?.some(({ id }) => id === LOWER) ? [row] : [],
+        ),
         ...face.rows.filter((row) => !warns.includes(row)),
       ],
       links: [...shows, ...face.links],

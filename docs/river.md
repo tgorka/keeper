@@ -16,7 +16,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
-| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
+| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, every section of Settings |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
@@ -26,6 +26,7 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
 | Old versions | the drives' module `versions` under `settings`, else a stone of its own; on the drives' module `media` too | how many versions may go | a line for each drive: how many and how large, for how long it keeps them and whose setting that is; each opens the drive's page |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
+| Pins | a stone of its own | how many there are | everything you pinned: what has a flag first, then the rest in the order you pinned it, each with its drive and what it says now; one press opens it |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
 
 - **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
@@ -111,8 +112,16 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
   program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
-- **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
-  its place when another empties; right click a flag to move it or take it down.
+- **Pin** what stands in the river with the control at its head or `P`, a file from its menu; the same again unpins it. You
+  can pin as much as you like (up to 200 beside those with a flag). Five flags fit: while there is room a pin gets one,
+  after that it stands in Pins without, and a line above the map says so and offers `Give it a flag`. Only that asks
+  which flag gives its place, and what gave it stays pinned.
+- **Pins** (in Options) lists all of them. One press opens each as its own press does: a file over the map, and closing it
+  leads back to its row; a folder on the map; a feature's stone; a kept search's answer; a web page in the browser. `Show on
+  the map` leads to a file's place instead. What is gone, or in a drive that is not on this device, says which and can only be
+  unpinned.
+- **A flag and a pin are two things.** `Take the flag down`, on the stone or by a right click on the flag, keeps the pin;
+  `Unpin` ends both. A slot keeps its place when another empties, and the same menu moves a flag.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
   bring back the filter, the row and the place in the list. Pausing, marking seen or changing the light is no step.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.

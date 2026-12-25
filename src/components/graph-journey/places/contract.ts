@@ -121,6 +121,8 @@ export type PlaceIcon =
   | "download"
   | "drive"
   | "file"
+  | "flag"
+  | "flag-down"
   | "folder"
   | "gear"
   | "job"
@@ -140,6 +142,7 @@ export type PlaceIcon =
   | "stop"
   | "sun"
   | "sync"
+  | "unpin"
   | "upload"
   | "warning"
   | "window";
@@ -159,6 +162,8 @@ export interface Opened {
 export type PlaceTarget =
   /** A folder or a file on the map: the map travels there, and Back returns. */
   | { to: "node"; link: string }
+  /** The file itself, as its own press opens it: over the map, in its own window, or in the browser. */
+  | { to: "file"; link: string }
   /** `own`: its own stone, though it lives in a folder. `first` is said to it before that. */
   | { to: "place"; id: string; own?: boolean; first?(): void }
   | { to: "search"; id: string }
@@ -222,6 +227,8 @@ export interface PlaceRow {
   /** The id of a feature that is part of this one: the strip on its folder has this row too. */
   part?: string;
   target?: PlaceTarget;
+  /** One press anywhere on it opens it; else a press selects it. */
+  opens?: boolean;
   acts?: PlaceAct[];
   /** The acts are always in sight, beside the words; else they come over them under the pointer. */
   actsStay?: boolean;
