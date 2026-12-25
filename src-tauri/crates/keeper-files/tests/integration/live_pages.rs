@@ -716,6 +716,100 @@ fn a_file_on_the_screen_carries_over_what_another_opening_took() {
     }
 }
 
+/// Left and opened again without a connection, with edits waiting: the row a query answers has the
+/// last of them in the place of the document. The session goes on over the whole text, and sends
+/// edits, never the document, which another opening would take in beside its own.
+#[test]
+fn a_file_opened_again_over_waiting_edits_does_not_stand_twice() {
+    for text in [A_PAGE, A_NOTE] {
+        let server = LiveTestServer::start("alpha");
+        server.add_file(PAGE, text);
+        let tablet = Tablet::new(&server, "person-a", "tab-1");
+        let other = Tablet::new(&server, "person-b", "tab-2");
+        let files = tablet.start(&server);
+        let page = open(&files);
+        away(&server, &tablet, &page);
+        for number in 1..=4 {
+            act(&page, number, true);
+        }
+        page.lock().expect("session").leave(true, &[]);
+        drop(page);
+        let (answer, page) = join(&files);
+        assert_eq!(tells_the_truth(&answer, 4), 4);
+        once(answer.text.as_deref().expect("a text"), "one");
+        act(&page, 5, true);
+        reap(&server);
+        let theirs_files = other.start(&server);
+        let theirs = open(&theirs_files);
+        append(&theirs, "<p>meanwhile</p>");
+        until("theirs is there", || {
+            tick(&theirs);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("meanwhile"))
+        });
+        server.set_offline(&tablet.token, false);
+        until("the server has all", || {
+            tick(&page);
+            let live = server.live_text(PAGE);
+            live.is_some_and(|text| text.contains("act 5."))
+        });
+        until("nothing is owed", || {
+            tick(&page);
+            !tablet.keeps_a_draft()
+        });
+        let live = server.live_text(PAGE).expect("open");
+        for line in ["one", "two", "meanwhile"] {
+            once(&live, line);
+        }
+        let answer = page.lock().expect("session").join_answer();
+        assert_eq!(answer.text.as_deref(), Some(live.as_str()));
+        assert_eq!(tells_the_truth(&answer, 5), 5);
+    }
+}
+
+/// Killed without a draft, and started without a connection: what waits in the outbox is over the
+/// text the server sent, and all of it is there.
+#[test]
+fn a_file_killed_without_a_draft_opens_with_what_waits() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    away(&server, &tablet, &page);
+    for number in 1..=3 {
+        act(&page, number, true);
+    }
+    kill(page, files);
+    let _ = std::fs::remove_dir_all(tablet.dir.path().join("files").join("live-drafts"));
+    assert!(!tablet.keeps_a_draft());
+    let files = tablet.start_away(&server);
+    let mut joined = None;
+    until("the file opens from the device", || {
+        let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+        joined = session.map(|session| (answer, session));
+        joined.is_some()
+    });
+    let (answer, page) = joined.expect("joined");
+    assert_eq!(tells_the_truth(&answer, 3), 3);
+    once(answer.text.as_deref().expect("a text"), "one");
+    // Closed and opened anew by others: they are known to be this device's, and carried over.
+    page.lock().expect("session").suspend();
+    reap(&server);
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let theirs_files = other.start(&server);
+    let _theirs = open(&theirs_files);
+    server.set_offline(&tablet.token, false);
+    until("the server has them", || {
+        tick(&page);
+        let live = server.live_text(PAGE);
+        live.is_some_and(|text| text.contains("act 3."))
+    });
+    let live = server.live_text(PAGE).expect("open");
+    for line in ["act 1.", "act 2.", "act 3.", "id=a"] {
+        once(&live, line);
+    }
+}
+
 /// Beside a keeper that knows nothing of it, through Undo, a save and a change of the file from
 /// outside: the text never shows it, and it goes when its window is done with it.
 #[test]
@@ -1041,6 +1135,13 @@ impl Replica for Both {
     ) -> Result<RowWrites, ReplicaError> {
         Faults::check(&self.faults.no_outbox)?;
         self.live.row_writes(table, row_id, field)
+    }
+    fn served_row(
+        &self,
+        table: &str,
+        row_id: &str,
+    ) -> Result<Option<keeper_ports::ServedRow>, ReplicaError> {
+        self.live.served_row(table, row_id)
     }
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
         if self.faults.unheard.load(Ordering::SeqCst) {

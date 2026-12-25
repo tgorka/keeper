@@ -1248,6 +1248,26 @@ impl LiveCrdtDoc {
         self.doc.transact().encode_diff_v1(since)
     }
 
+    /// This document with `edits` in it. `None`: they are not of this document, or cannot be read.
+    fn with(&self, edits: &[Vec<u8>]) -> Option<Self> {
+        let mut all = Self::from_crdt_bytes(&self.encode_full_state()).ok()?;
+        let missed = all.misses_some();
+        for edit in edits {
+            all.apply_remote_update(edit).ok()?;
+        }
+        if !missed && all.misses_some() {
+            return None;
+        }
+        all.undo.clear_all();
+        all.take_changes();
+        Some(all)
+    }
+
+    /// Whether it was given edits that lean on what it does not have: another document's.
+    fn misses_some(&self) -> bool {
+        self.doc.transact().has_missing_updates()
+    }
+
     /// Whether something that was written in `other` has its place in this document.
     fn has_some_of(&self, other: &Self) -> bool {
         let here = self.state_vector();
@@ -1364,7 +1384,10 @@ impl Default for LiveCrdtDoc {
 struct LiveRow {
     base_revision: String,
     base_content_id: String,
+    /// The document as the server sent it.
     crdt: Vec<u8>,
+    /// The edits made here that have not come back with it, oldest first.
+    waiting: Vec<Vec<u8>>,
     opened_by_actor: String,
     opened_at_ms: i64,
     checkpoint_at_ms: Option<i64>,
@@ -1377,14 +1400,12 @@ fn decode_bytes_cell(value: Option<&Value>) -> Option<Vec<u8>> {
 }
 
 fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow>, ReplicaError> {
-    let rows = replica.query(
-        "SELECT id, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, \
-         checkpoint_at_ms, _sync_version AS row_version FROM files_live WHERE id = ?1",
-        &[Value::from(entry_id)],
-    )?;
-    let Some(row) = rows.first() else {
+    // Not the row a query sees: while an edit waits, that has the edit alone in the place of the
+    // document, and neither its letters nor what another opening has in it.
+    let Some(served) = replica.served_row(LIVE_TABLE, entry_id)? else {
         return Ok(None);
     };
+    let row = &served.values;
     let Some(crdt) = decode_bytes_cell(row.get("crdt")) else {
         return Err(ReplicaError::Client(
             "files_live row holds unreadable crdt bytes".to_owned(),
@@ -1402,6 +1423,11 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
             .unwrap_or_default()
             .to_owned(),
         crdt,
+        waiting: served
+            .waiting
+            .iter()
+            .filter_map(|written| decode_bytes_cell(written.get("crdt")))
+            .collect(),
         opened_by_actor: row
             .get("opened_by_actor")
             .and_then(Value::as_str)
@@ -1412,7 +1438,7 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
             .and_then(Value::as_i64)
             .unwrap_or_default(),
         checkpoint_at_ms: row.get("checkpoint_at_ms").and_then(Value::as_i64),
-        row_version: row.get("row_version").and_then(Value::as_i64),
+        row_version: served.version,
     }))
 }
 
@@ -2146,7 +2172,7 @@ impl LiveSession {
         offline_resume: bool,
     ) -> (LiveJoinAnswer, Option<Self>) {
         let live_key = live_key_for(&source.database, entry_id);
-        let Ok(doc) = LiveCrdtDoc::from_crdt_bytes(&row.crdt) else {
+        let Ok(served) = LiveCrdtDoc::from_crdt_bytes(&row.crdt) else {
             return (
                 LiveJoinAnswer {
                     status: LiveJoinStatus::Unavailable,
@@ -2169,6 +2195,9 @@ impl LiveSession {
                 None,
             );
         };
+        // What both sides have, and what this device still has over it.
+        let synced_text = served.text();
+        let doc = served.with(&row.waiting).unwrap_or(served);
         let pushed_sv = doc.state_vector();
         let server_text = doc.text();
         let page = is_page(source.replica.as_ref(), entry_id, &server_text);
@@ -2188,7 +2217,7 @@ impl LiveSession {
             role,
             doc,
             pushed_sv,
-            last_synced_text: server_text.clone(),
+            last_synced_text: synced_text,
             last_checkpointed_text: if dirty_vs_drive {
                 unsaved
                     .as_ref()
@@ -2342,10 +2371,6 @@ impl LiveSession {
             if !is_empty_yjs_update(&self.doc.encode_delta_since(&before)) {
                 self.pushed_sv = before;
                 self.pending_local_edits = true;
-            }
-            if self.outbox_pending() > 0 || self.pending_local_edits {
-                // The text of the row has some of it already, which the server may not have.
-                self.last_synced_text.clone_from(&draft.synced_text);
             }
         } else if !(same_opening && arrived) {
             // Another opening is another document. That the server took the commits says nothing
@@ -2527,14 +2552,20 @@ impl LiveSession {
                     .filter(|commit| !self.handled_refused_commits.contains(commit)),
             )
             .collect();
-        if owed.is_empty() && !self.pending_local_edits {
+        // What the outbox has let go of is owed until a look at the row has found it there.
+        // A role that was lost took nothing: what it refused is still only here.
+        if owed.is_empty() && !self.pending_local_edits && self.refused_code.is_some() {
             self.owed_since = None;
-            // A role that was lost took nothing: what it refused is still only here.
-            if self.draft_kept.is_some() && self.refused_code.is_none() {
+            return false;
+        }
+        if owed.is_empty() && !self.pending_local_edits && self.doc.text() == self.last_synced_text
+        {
+            self.owed_since = None;
+            if self.draft_kept.is_some() {
                 drafts.remove(&self.entry_id);
                 self.draft_kept = None;
             }
-            return self.refused_code.is_none();
+            return true;
         }
         let since = *self.owed_since.get_or_insert_with(Instant::now);
         if !now {
@@ -3545,7 +3576,8 @@ impl LiveSession {
                         self.refused_code = Some("files_live.not_editor".to_owned());
                         self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
                     }
-                    "sync.row_missing" | "files_live.open_via_command" => {
+                    // Its row went while the edit was on its way, or before.
+                    "sync.row_missing" | "sync.row_deleted" | "files_live.open_via_command" => {
                         self.handled_refused_commits
                             .insert(refusal.commit_id.clone());
                         needs_reopen.push(refusal.commit_id.clone());
@@ -3604,6 +3636,9 @@ impl LiveSession {
             }
         }
 
+        // Asked before the row is read: an edit that has arrived by now is in it, and one that
+        // arrives after may have done so in another opening.
+        let arrived = self.outbox_pending() == 0 && !self.pending_local_edits;
         // Pull latest `files_live` row from SQLite and merge into our Yjs doc (idempotent!).
         match read_live_row(self.source.replica.as_ref(), &self.entry_id) {
             // Closed and opened again while this page was not looking. The row is a new
@@ -3630,10 +3665,9 @@ impl LiveSession {
                         self.text_moved();
                     }
                 }
-                let outbox_empty = self.outbox_pending() == 0 && !self.pending_local_edits;
                 let current_text = self.doc.text();
                 self.approx_utf8_len = current_text.len();
-                if outbox_empty {
+                if arrived {
                     self.last_synced_text = current_text.clone();
                 }
                 let checkpoint_advanced = row.base_content_id != self.base_content_id

@@ -266,6 +266,20 @@ pub struct RowWrites {
     pub refused: Vec<Refusal>,
 }
 
+/// A row as the server last sent it, and what was written over it here since.
+/// The row a query answers has both in one: each value written here in place of
+/// the server's, also where the server merges the two, as it does a Yjs
+/// document. Such a value alone is not the row's.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ServedRow {
+    /// The server's values; bytes as `{"$bytes": hex}`.
+    pub values: Map<String, Value>,
+    pub version: Option<i64>,
+    /// The values of each write that has not come back with the row, oldest
+    /// first. One that comes back at this moment may be in both.
+    pub waiting: Vec<Map<String, Value>>,
+}
+
 /// A commit written here that the server refused, its refusal still
 /// standing, with every row it wrote (`table`, the values written) as the
 /// replica's outcome journal keeps them — the rows themselves are gone from
@@ -570,6 +584,19 @@ pub trait Replica: Send + Sync {
     fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
         let _ = (table, row_id);
         Ok(Vec::new())
+    }
+    /// The row with the `id` `row_id` as the server sent it, apart from what
+    /// waits over it. A replica that does not keep the two apart answers the
+    /// row it has. Answers from the file.
+    fn served_row(&self, table: &str, row_id: &str) -> Result<Option<ServedRow>, ReplicaError> {
+        let rows = self.query(
+            &format!("SELECT * FROM {table} WHERE id = ?1"),
+            &[Value::from(row_id)],
+        )?;
+        Ok(rows.into_iter().next().map(|values| ServedRow {
+            values,
+            ..ServedRow::default()
+        }))
     }
     /// The standing refusals of commits written here that wrote a row of
     /// `table`, newest first, with what each wrote. Answers from the file.
