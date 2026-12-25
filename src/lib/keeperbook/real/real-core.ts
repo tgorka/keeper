@@ -390,9 +390,10 @@ export class RealCore {
   }
 
   /** The process is gone as when the system kills it. */
-  kill(): Promise<void> {
+  async kill(): Promise<void> {
     this.note("killed", null);
-    return this.process.end("SIGKILL");
+    await this.process.end("SIGKILL");
+    this.note("drafts", this.drafts());
   }
 
   async startAgain(): Promise<void> {
