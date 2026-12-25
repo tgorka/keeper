@@ -26,6 +26,12 @@ jobs:
         run: |
           tag=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -1)
           if [ -n "$tag" ]; then git fetch --depth=1 origin tag "$tag"; echo "fetched $tag"; fi
+      - name: Ensure libpq5 is available for locator parser checks
+        run: |
+          if ! ldconfig -p 2>/dev/null | grep -q 'libpq\.so\.5'; then
+            sudo apt-get -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+            sudo apt-get install -y --no-install-recommends libpq5
+          fi
       - name: Crate-graph guards and on-disk acceptance tests
         run: |
           bash scripts/check-crate-graph.sh
@@ -44,10 +50,18 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run lint
       - run: bun run check:syncular
+      - run: bun run check:core-types
+      - run: bun run check:a2ui-catalog
       - run: bun run typecheck
       - run: bun run test
+      - run: bun run check:a2ui-chunks
+      - run: bun run check:a2ui-trim
       - run: bun run check:art-provenance
       - run: bun run check:journey-chunks
+      - run: bun run check:web-extension
+      - run: bun run check:atlas-card
+      - run: bun run check:secrets
+      - run: bun run check:design
       - name: PostHog provisioning safety (no credentials)
         run: node --test scripts/posthog/*.test.mjs
 

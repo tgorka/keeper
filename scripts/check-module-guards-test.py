@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""On-disk acceptance tests. --ci runs the complete CI guard suite per case.
+"""On-disk acceptance tests. --ci runs the complete scripts/check-crate-graph.sh
+suite on full-workspace cases and check-module-edges.py --all on boundary cases.
 
 Fixtures use real Cargo resolution, never mocked metadata or tree output.
 Core-frozen cases run against an isolated temporary tree so parallel test runs
@@ -22,16 +23,34 @@ CI.add_argument("--ci", action="store_true")
 ARGS = CI.parse_args()
 
 
-def run(label, guard, expected=None, env=None, scripts_dir=SCRIPTS, cwd=ROOT):
-    command = (["bash", str(scripts_dir / "check-crate-graph.sh")] if ARGS.ci else
-               [sys.executable, str(scripts_dir / guard)])
+def run(
+    label,
+    guard,
+    expected=None,
+    env=None,
+    scripts_dir=SCRIPTS,
+    cwd=ROOT,
+    extra_args=(),
+    *,
+    ci_full_suite=False,
+    ci_all_rules=False,
+):
+    if ARGS.ci and ci_full_suite:
+        command = ["bash", str(scripts_dir / "check-crate-graph.sh")]
+    elif ARGS.ci and ci_all_rules:
+        command = [sys.executable, str(scripts_dir / guard), "--all"]
+    else:
+        command = [sys.executable, str(scripts_dir / guard), *extra_args]
     result = subprocess.run(command, cwd=cwd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(f"=== {label}: exit {result.returncode} ===\n{result.stdout}", flush=True)
     if expected is None:
         assert result.returncode == 0, label
     else:
-        assert result.returncode != 0 and expected in result.stdout, label
+        needles = (expected,) if isinstance(expected, str) else tuple(expected)
+        assert result.returncode != 0, f"{label}: expected failure, got 0"
+        for needle in needles:
+            assert needle in result.stdout, f"{label}: missing {needle!r} in:\n{result.stdout}"
 
 
 def stop(number, _frame):
@@ -90,20 +109,20 @@ with tempfile.TemporaryDirectory(prefix="keeper-core-frozen-") as temporary:
     scratch.write_text("")
     lib.write_bytes(original + b"\npub mod scratch;\n")
     run("core module + file RED", "check-core-frozen.py", "scratch",
-        scripts_dir=temp_scripts, cwd=temp_root)
+        scripts_dir=temp_scripts, cwd=temp_root, ci_full_suite=True)
 
     lib.write_bytes(original)
     scratch.unlink(missing_ok=True)
     run("core module reverted GREEN", "check-core-frozen.py",
-        scripts_dir=temp_scripts, cwd=temp_root)
+        scripts_dir=temp_scripts, cwd=temp_root, ci_full_suite=True)
 
     directory.mkdir()
     run("core bare directory RED", "check-core-frozen.py", "scratch",
-        scripts_dir=temp_scripts, cwd=temp_root)
+        scripts_dir=temp_scripts, cwd=temp_root, ci_full_suite=True)
 
     directory.rmdir()
     run("core directory reverted GREEN", "check-core-frozen.py",
-        scripts_dir=temp_scripts, cwd=temp_root)
+        scripts_dir=temp_scripts, cwd=temp_root, ci_full_suite=True)
 
 with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
     root = Path(temporary)
@@ -219,6 +238,251 @@ with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
     # A real cargo parse error must remain an error, including its diagnostic.
     (root / "Cargo.toml").write_text("[invalid\n")
     run("cargo failure RED", "check-module-edges.py", "error: unclosed table, expected `]`", env)
+
+# Consolidated crate boundary rules (all 19 rules over real Cargo metadata + fallback).
+with tempfile.TemporaryDirectory(prefix="keeper-boundary-rules-") as temporary:
+    root = Path(temporary)
+    member_roles = {
+        "keeper": "composition-root",
+        "keeper-core": "legacy",
+        "keeper-notes": "legacy",
+        "keeper-agents": "legacy",
+        "keeper-recordings": "legacy",
+        "keeper-sessions": "legacy",
+        "keeper-document": "legacy",
+        "keeper-oidc": "legacy",
+        "keeper-telemetry": "legacy",
+        "keeper-hq-client": "legacy",
+        "keeper-recorder": "legacy",
+        "keeper-agent": "legacy",
+        "keeper-core-adapter": "adapter",
+        "keeper-cli": "composition-root",
+        "keeper-daemon": "composition-root",
+        "keeperd": "composition-root",
+        "keeper-web-host": "composition-root",
+        "keeper-ported": "legacy",
+        "keeper-paths": "path-leaf",
+        "keeper-llm": "legacy",
+        "keeper-nse": "legacy",
+        "keeper-graph-protocol": "contract",
+        "keeper-jobs-api": "contract",
+        "keeper-wire": "transport",
+        "keeper-a2ui-api": "contract",
+    }
+    vendor_crates = {
+        "tauri-runtime": "0.1.0",
+        "matrix-sdk-base": "0.1.0",
+        "flate2": "0.1.0",
+        "gix-hash": "0.1.0",
+        "tokio-util": "0.1.0",
+        "blake3": "0.1.0",
+        "tokio": "0.1.0",
+        "rusqlite": "0.1.0",
+        "wry": "0.1.0",
+        "gstreamer": "0.1.0",
+        "reqwest": "0.1.0",
+        "futures-core": "0.1.0",
+        "gtk": "0.1.0",
+        "ort": "0.1.0",
+        "rmcp": "0.1.0",
+        "webkit2gtk": "0.1.0",
+    }
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nresolver = "2"\nmembers = ' + json.dumps(list(member_roles)) +
+        '\nexclude = ["vendor"]\n'
+    )
+    roles_file = root / "roles.json"
+    roles_file.write_text(json.dumps(member_roles))
+    env = dict(os.environ, KEEPER_MODULE_MANIFEST=str(root / "Cargo.toml"),
+               KEEPER_MODULE_ROLES=str(roles_file), CARGO_NET_OFFLINE="true",
+               CARGO_TERM_COLOR="never")
+
+    def write_vendor(dir_name, pkg_name=None, version="0.1.0", deps=()):
+        path = root / "vendor" / dir_name
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "lib.rs").write_text("")
+        lines = [
+            f'[package]\nname = "{pkg_name or dir_name}"\nversion = "{version}"\n'
+            'edition = "2021"\n[lib]\npath = "lib.rs"\n'
+        ]
+        if deps:
+            lines.append("[dependencies]\n")
+            for dep_name, rel_path in deps:
+                lines.append(f'{dep_name} = {{ path = "{rel_path}" }}\n')
+        (path / "Cargo.toml").write_text("".join(lines))
+
+    for vname, ver in vendor_crates.items():
+        write_vendor(vname, vname, ver)
+    # Give sqlite-v1 a child dep so `cargo tree` emits ` (*)` when multiple members depend on it.
+    write_vendor("sqlite-leaf", "sqlite-leaf", "0.1.0")
+    write_vendor("sqlite-v1", "libsqlite3-sys", "0.1.0", deps=[("sqlite-leaf", "../sqlite-leaf")])
+    write_vendor("sqlite-v2", "libsqlite3-sys", "0.2.0")
+
+    def write_member(name, sections=None, features=None):
+        """`sections`: list of (table_header, [(dep_name, rel_path, optional), ...])."""
+        path = root / name
+        path.mkdir(exist_ok=True)
+        (path / "lib.rs").write_text("")
+        lines = [
+            f'[package]\nname = "{name}"\nversion = "0.0.0"\nedition = "2021"\n',
+            '[lib]\npath = "lib.rs"\n',
+        ]
+        for header, entries in (sections or []):
+            lines.append(f"[{header}]\n")
+            for dep_name, rel_path, optional in entries:
+                opt = ", optional = true" if optional else ""
+                lines.append(f'{dep_name} = {{ path = "{rel_path}"{opt} }}\n')
+        if features:
+            lines.append("[features]\n")
+            for fname, fvals in features.items():
+                lines.append(f"{fname} = {json.dumps(fvals)}\n")
+        (path / "Cargo.toml").write_text("".join(lines))
+
+    def reset_baseline():
+        for m in member_roles:
+            write_member(m)
+        # Baseline satisfies daemon-lean (keeper embeds keeper-daemon on mobile) and one-sqlite (1).
+        write_member("keeper", [("dependencies", [("keeper-daemon", "../keeper-daemon", False)])])
+        write_member("keeper-core", [("dependencies", [("libsqlite3-sys", "../vendor/sqlite-v1", False)])])
+
+    reset_baseline()
+
+    # Unknown rule must fail closed.
+    run("unknown rule RED", "check-module-edges.py", "unknown rule", env=env,
+        extra_args=("--rule", "not-a-real-rule"))
+
+    # Full single-pass `--all` must pass on the clean fixture workspace.
+    run("boundary rules baseline --all GREEN", "check-module-edges.py", env=env,
+        extra_args=("--all",))
+
+    # Verify every single one of the 19 rules catches injected violations with its exact rule name.
+    rule_cases = [
+        ("core-tauri-free", "keeper-notes", "dependencies", "tauri-runtime", "../vendor/tauri-runtime"),
+        ("core-matrix-free", "keeper-daemon", "dependencies", "matrix-sdk-base", "../vendor/matrix-sdk-base"),
+        ("core-modular-free", "keeper-core", "dependencies", "flate2", "../vendor/flate2"),
+        ("core-sync-free", "keeper-core", "dependencies", "gix-hash", "../vendor/gix-hash"),
+        ("notes-lean", "keeper-notes", "dependencies", "keeper-recordings", "../keeper-recordings"),
+        ("notes-lean", "keeper-notes", "dependencies", "tokio-util", "../vendor/tokio-util"),
+        ("agents-lean", "keeper-agents", "dependencies", "keeper-recordings", "../keeper-recordings"),
+        ("agents-lean", "keeper-agents", "dependencies", "blake3", "../vendor/blake3"),
+        ("ported-pure", "keeper-ported", "dependencies", "tokio", "../vendor/tokio"),
+        ("paths-pure", "keeper-paths", "dependencies", "tokio", "../vendor/tokio"),
+        ("llm-lean", "keeper-llm", "dependencies", "rusqlite", "../vendor/rusqlite"),
+        ("agent-tauri-free", "keeper-agent", "dependencies", "wry", "../vendor/wry"),
+        ("nse-lean", "keeper-nse", "dependencies", "gstreamer", "../vendor/gstreamer"),
+        ("graph-protocol-lean", "keeper-graph-protocol", "dependencies", "reqwest", "../vendor/reqwest"),
+        ("jobs-api-lean", "keeper-jobs-api", "dependencies", "futures-core", "../vendor/futures-core"),
+        ("android-graph", "keeper", 'target.\'cfg(target_os = "android")\'.dependencies', "ort", "../vendor/ort"),
+        ("ios-graph", "keeper", 'target.\'cfg(target_os = "ios")\'.dependencies', "keeper-wire", "../keeper-wire"),
+        ("app-mcp-free", "keeper", "dependencies", "rmcp", "../vendor/rmcp"),
+        ("daemon-lean", "keeper-web-host", "dependencies", "rusqlite", "../vendor/rusqlite"),
+        ("daemon-lean", "keeperd", "dependencies", "webkit2gtk", "../vendor/webkit2gtk"),
+        ("daemon-lean", "keeper-daemon", "dependencies", "keeper-wire", "../keeper-wire"),
+        ("cli-a2ui-free", "keeper-cli", "dependencies", "keeper-a2ui-api", "../keeper-a2ui-api"),
+    ]
+
+    for rule, pkg, table, dep, rel_path in rule_cases:
+        base_sections = []
+        if pkg == "keeper":
+            base_sections.append(("dependencies", [("keeper-daemon", "../keeper-daemon", False)]))
+        if pkg == "keeper-core":
+            base_sections.append(("dependencies", [("libsqlite3-sys", "../vendor/sqlite-v1", False)]))
+        # Merge into same table if table == "dependencies" and base already has one.
+        if base_sections and base_sections[0][0] == table:
+            base_sections[0] = (table, [*base_sections[0][1], (dep, rel_path, False)])
+        else:
+            base_sections.append((table, [(dep, rel_path, False)]))
+        write_member(pkg, base_sections)
+        run(f"rule {rule} ({pkg} -> {dep}) RED", "check-module-edges.py",
+            (f"check:{rule}", dep), env=env, extra_args=("--rule", rule), ci_all_rules=True)
+        reset_baseline()
+        run(f"rule {rule} ({pkg} -> {dep}) reverted GREEN", "check-module-edges.py",
+            env=env, extra_args=("--rule", rule), ci_all_rules=True)
+
+    # daemon-lean: mobile app must embed keeper-daemon (desktop-only keeper-daemon must fail).
+    write_member("keeper", [
+        ('target.\'cfg(not(target_os = "android"))\'.dependencies',
+         [("keeper-daemon", "../keeper-daemon", False)]),
+    ])
+    run("rule daemon-lean (missing android keeper-daemon) RED", "check-module-edges.py",
+        ("check:daemon-lean", "keeper-daemon"), env=env, extra_args=("--rule", "daemon-lean"),
+        ci_all_rules=True)
+    reset_baseline()
+
+    # Regression (HIGH #1): dev-dependency on keeper-daemon keeps non-matching dep_kinds in
+    # `cargo metadata --filter-platform aarch64-linux-android`; lower-bound proof must not
+    # trust target-gated entries and must fall back to catch the missing Android normal dep.
+    write_member("keeper", [
+        ("dev-dependencies", [("keeper-daemon", "../keeper-daemon", False)]),
+        ('target.\'cfg(not(target_os = "android"))\'.dependencies',
+         [("keeper-daemon", "../keeper-daemon", False)]),
+    ])
+    run("rule daemon-lean (dev-dep + desktop-only keeper-daemon) RED", "check-module-edges.py",
+        ("check:daemon-lean", "keeper-daemon"), env=env, extra_args=("--rule", "daemon-lean"),
+        ci_all_rules=True)
+    reset_baseline()
+
+    # one-sqlite: 0 versions must fail, 2 versions must fail, 1 version must pass.
+    write_member("keeper-core")
+    run("rule one-sqlite (zero versions) RED", "check-module-edges.py",
+        ("check:one-sqlite", "libsqlite3-sys"), env=env, extra_args=("--rule", "one-sqlite"),
+        ci_all_rules=True)
+    reset_baseline()
+    write_member("keeper-daemon", [("dependencies", [("libsqlite3-sys", "../vendor/sqlite-v2", False)])])
+    run("rule one-sqlite (two versions) RED", "check-module-edges.py",
+        ("check:one-sqlite", "libsqlite3-sys"), env=env, extra_args=("--rule", "one-sqlite"),
+        ci_all_rules=True)
+    reset_baseline()
+    run("rule one-sqlite (one version) GREEN", "check-module-edges.py",
+        env=env, extra_args=("--rule", "one-sqlite"), ci_all_rules=True)
+
+    # Regression (HIGH #2): two members depending on the same libsqlite3-sys (emitting ` (*)`)
+    # plus an inactive optional feature pulling a 2nd version forces fallback to `cargo tree`,
+    # which must strip ` (*)` and still count exactly 1 active instance.
+    write_member("keeper-daemon", [("dependencies", [("libsqlite3-sys", "../vendor/sqlite-v1", False)])])
+    write_member("keeper-notes",
+                 [("dependencies", [("libsqlite3-sys", "../vendor/sqlite-v2", True)])],
+                 features={"extra": ["dep:libsqlite3-sys"]})
+    run("rule one-sqlite (shared (*) + inactive optional 2nd version) GREEN",
+        "check-module-edges.py", env=env, extra_args=("--rule", "one-sqlite"), ci_all_rules=True)
+    reset_baseline()
+
+    # Non-false-positive proofs for superset + fallback accuracy:
+    # 1. Target-gated desktop crates in keeper must not trip android-graph / ios-graph / daemon-lean.
+    write_member("keeper", [
+        ("dependencies", [("keeper-daemon", "../keeper-daemon", False)]),
+        ('target.\'cfg(not(any(target_os = "android", target_os = "ios")))\'.dependencies',
+         [("gtk", "../vendor/gtk", False), ("gstreamer", "../vendor/gstreamer", False)]),
+    ])
+    write_member("keeper-daemon", [
+        ('target.\'cfg(not(any(target_os = "android", target_os = "ios")))\'.dependencies',
+         [("keeper-wire", "../keeper-wire", False)]),
+    ])
+    run("target-gated desktop deps GREEN on android/ios/daemon-lean", "check-module-edges.py",
+        env=env, extra_args=("--rule", "android-graph", "--rule", "ios-graph", "--rule", "daemon-lean"))
+    reset_baseline()
+
+    # 2. Optional non-default feature in ported-pure must not false-positive despite --all-features superset.
+    write_member("keeper-ported",
+                 [("dependencies", [("tokio", "../vendor/tokio", True)])],
+                 features={"extra": ["dep:tokio"]})
+    run("optional non-default feature in ported-pure GREEN", "check-module-edges.py",
+        env=env, extra_args=("--rule", "ported-pure"))
+    reset_baseline()
+
+    # 3. Allowed first-party deps in notes-lean and agents-lean must pass.
+    write_member("keeper-notes", [("dependencies", [("keeper-paths", "../keeper-paths", False)])])
+    write_member("keeper-agents", [("dependencies", [("keeper-notes", "../keeper-notes", False)])])
+    run("allowed first-party deps in notes-lean & agents-lean GREEN", "check-module-edges.py",
+        env=env, extra_args=("--rule", "notes-lean", "--rule", "agents-lean"))
+    reset_baseline()
+
+    # Confirm all 19 rules declared by `--list-rules` were exercised above.
+    listed = subprocess.check_output(
+        [sys.executable, str(SCRIPTS / "check-module-edges.py"), "--list-rules"], text=True
+    ).splitlines()
+    tested_rules = {r for r, *_ in rule_cases} | {"one-sqlite"}
+    assert set(listed) == tested_rules, f"untested rules: {set(listed) - tested_rules}"
 
 with tempfile.TemporaryDirectory(prefix="keeper-sync-retired-") as temporary:
     root = Path(temporary)
