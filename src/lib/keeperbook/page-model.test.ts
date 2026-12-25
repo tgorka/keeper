@@ -323,22 +323,110 @@ describe("undo is one's own", () => {
     expect(model.canRedo).toBe(false);
   });
 
-  it("leaves what somebody else changed since, and takes back the rest", () => {
+  /** Ada does something on her copy, and this person hears of it. */
+  const meanwhile = (model: PageModel, run: (ada: PageModel) => void) => {
+    const ada = other(model);
+    run(ada);
+    model.acceptRemote(ada.text);
+  };
+  const at = (model: PageModel, id: string) => model.doc.elements.get(id) as StrokeElement;
+
+  it("leaves an element alone as a whole once somebody else has changed it", () => {
+    const changes: ((ada: PageModel, id: string) => Partial<StrokeElement>)[] = [
+      (ada) => ({ band: band(ada, 3) }),
+      () => ({ x: 700 }),
+      () => ({ y: 30 }),
+      () => ({ ink: "red" }),
+      () => ({ width: 8 }),
+      () => ({ kind: "marker" }),
+      () => ({ points: [0, 0, 7, 7] }),
+      () => ({ pressure: [0, 1, 0] }),
+    ];
+    for (const change of changes) {
+      const model = open();
+      const mine = stroke({ band: band(model, 1) });
+      model.apply({ kind: "add", elements: [mine] });
+      model.apply({ kind: "replace", elements: [{ ...mine, ink: "blue", x: 200 }] });
+      meanwhile(model, (ada) =>
+        ada.apply({
+          kind: "replace",
+          elements: [{ ...at(ada, mine.id), ...change(ada, mine.id) }],
+        }),
+      );
+      const hers = model.doc;
+      // Neither the change nor the stroke itself: both are her work too by now, and the person is told.
+      expect(act(model, (m) => m.undo())).toEqual([]);
+      expect(act(model, (m) => m.undo())).toEqual([]);
+      expect(model.doc).toBe(hers);
+      expect(model.canUndo).toBe(false);
+    }
+  });
+
+  it("knows a change of somebody else also when the element looks as before again", () => {
     const model = open();
     const mine = stroke({ band: band(model, 1) });
     model.apply({ kind: "add", elements: [mine] });
-    model.apply({ kind: "replace", elements: [{ ...mine, ink: "blue", x: 200 }] });
-    const ada = other(model);
-    ada.apply({
-      kind: "replace",
-      elements: [{ ...(ada.doc.elements.get(mine.id) as StrokeElement), x: 700 }],
-    });
-    model.acceptRemote(ada.text);
-    act(model, (m) => m.undo());
-    expect(model.doc.elements.get(mine.id)).toMatchObject({ ink: "ink", x: 700 });
-    // The stroke is her work too by now: it stays, and the person can be told.
+    meanwhile(model, (ada) => ada.apply({ kind: "replace", elements: [{ ...mine, x: 500 }] }));
+    meanwhile(model, (ada) => ada.apply({ kind: "replace", elements: [{ ...mine }] }));
     expect(act(model, (m) => m.undo())).toEqual([]);
-    expect(model.doc.elements.has(mine.id)).toBe(true);
+    expect(at(model, mine.id).x).toBe(mine.x);
+  });
+
+  it("takes back what is still mine beside it, and what I did after somebody else", () => {
+    const model = open();
+    const [a, b] = [stroke({ band: band(model, 0) }), stroke({ band: band(model, 1) })];
+    model.apply({ kind: "add", elements: [a, b] });
+    meanwhile(model, (ada) => ada.apply({ kind: "replace", elements: [{ ...a, x: 500 }] }));
+    model.apply({ kind: "replace", elements: [{ ...at(model, a.id), ink: "red" }] });
+    act(model, (m) => m.undo());
+    expect(at(model, a.id)).toMatchObject({ x: 500, ink: "ink" });
+    act(model, (m) => m.undo());
+    expect([...model.doc.elements.keys()]).toEqual([a.id]);
+    act(model, (m) => m.redo());
+    expect(model.doc.elements.has(b.id)).toBe(true);
+    expect(at(model, a.id).x).toBe(500);
+  });
+
+  it("still takes back my stroke when somebody closed the row under it", () => {
+    const model = open(4);
+    const ada = other(model);
+    const mine = stroke({ band: band(model, 2) });
+    model.apply({ kind: "add", elements: [mine] });
+    ada.apply({ kind: "close", bands: [band(ada, 2)] });
+    // As the merge leaves it: the row is gone, the line of the stroke is not.
+    const line = model.text.split("\n").find((it) => it.includes(mine.id));
+    model.acceptRemote(
+      ada.text.replace(`<section id="${band(ada, 2)}">`, (it) => `${line}\n${it}`),
+    );
+    expect(model.doc.elements.get(mine.id)?.band).toBe(band(ada, 1));
+    act(model, (m) => m.undo());
+    expect(model.doc.elements.size).toBe(0);
+  });
+
+  it("moves a box back and leaves the words somebody typed; takes words back and leaves the box where it is", () => {
+    const model = open();
+    const mine = box({ band: band(model, 1), html: "one" });
+    model.apply({ kind: "add", elements: [mine] });
+    model.apply({ kind: "replace", elements: [{ ...mine, x: 300, band: band(model, 2) }] });
+    meanwhile(model, (ada) => ada.apply({ kind: "text", id: mine.id, html: "one two" }));
+    act(model, (m) => m.undo());
+    expect(model.doc.elements.get(mine.id)).toMatchObject({
+      x: 80,
+      band: band(model, 1),
+      html: "one two",
+    });
+    // The box holds her words now.
+    expect(act(model, (m) => m.undo())).toEqual([]);
+    model.apply({ kind: "text", id: mine.id, html: "one big two" });
+    meanwhile(model, (ada) => {
+      const now = ada.doc.elements.get(mine.id) as TextElement;
+      ada.apply({ kind: "replace", elements: [{ ...now, band: band(ada, 3) }] });
+    });
+    act(model, (m) => m.undo());
+    expect(model.doc.elements.get(mine.id)).toMatchObject({
+      band: band(model, 3),
+      html: "one two",
+    });
   });
 
   it("does not bring back what somebody else removed, and keeps what they typed", () => {
@@ -384,6 +472,145 @@ describe("undo is one's own", () => {
     model.acceptRemote(ada.text);
     act(model, (m) => m.undo());
     expect(model.doc.elements.get(mine.id)?.band).toBe(band(model, 1));
+  });
+});
+
+describe("undo and what belongs to the whole page", () => {
+  const hers = (model: PageModel, op: Parameters<PageModel["apply"]>[0]) => {
+    const ada = other(model);
+    ada.apply(op);
+    model.acceptRemote(ada.text);
+  };
+  const far = (model: PageModel, x = 1800) => stroke({ band: band(model, 1), x });
+  const wide = { kind: "meta", meta: { width: 2400 } } as const;
+
+  it("keeps the wide page while something of others stands on it, and gives it back when nothing does", () => {
+    const model = open();
+    const mine = far(model, 1700);
+    model.apply([wide, { kind: "add", elements: [mine] }]);
+    const ink = far(model);
+    hers(model, { kind: "add", elements: [ink] });
+    act(model, (m) => m.undo());
+    expect(model.doc.meta.width).toBe(2400);
+    expect([...parsePage(model.text).elements.values()]).toMatchObject([{ id: ink.id, x: 1800 }]);
+    act(model, (m) => m.redo());
+    expect(model.doc.elements.get(mine.id)?.x).toBe(1700);
+
+    const alone = open();
+    alone.apply([wide, { kind: "add", elements: [far(alone)] }]);
+    act(alone, (m) => m.undo());
+    expect(alone.doc.meta.width).toBe(1200);
+    act(alone, (m) => m.redo());
+    expect([...alone.doc.elements.values()]).toMatchObject([{ x: 1800 }]);
+  });
+
+  it.each([
+    [
+      "a stroke that reaches over the edge",
+      (m: PageModel) => stroke({ band: band(m, 0), x: 1100, points: [0, 0, 1500, 0] }),
+    ],
+    ["a picture", (m: PageModel) => picture({ band: band(m, 0), x: 1100, w: 200 })],
+    ["a box", (m: PageModel) => box({ band: band(m, 0), x: 1000 })],
+  ])("counts %s as in need of the width", (_, make) => {
+    const model = open();
+    model.apply(wide);
+    hers(model, { kind: "add", elements: [make(model)] });
+    expect(act(model, (m) => m.undo())).toEqual([]);
+    expect(model.doc.meta.width).toBe(2400);
+  });
+
+  it("does not count what stood over the edge before the page was made wide", () => {
+    const model = open();
+    hers(model, { kind: "add", elements: [box({ band: band(model, 0), x: 1000 })] });
+    model.apply(wide);
+    act(model, (m) => m.undo());
+    expect(model.doc.meta.width).toBe(1200);
+  });
+
+  it("does not narrow the page again over what was written since", () => {
+    const model = createPageModel(newPageText({ title: "Page", bands: 3, width: 2400 }));
+    hers(model, { kind: "add", elements: [far(model)] });
+    model.apply({ kind: "meta", meta: { width: 1200 } });
+    act(model, (m) => m.undo());
+    // Undo of the narrowing touches no line of hers.
+    expect(model.text).not.toContain("data-r");
+    hers(model, { kind: "add", elements: [far(model, 2000)] });
+    expect(act(model, (m) => m.redo())).toEqual([]);
+    expect(model.doc.meta.width).toBe(2400);
+  });
+
+  it("leaves title, template and width once somebody else has set them", () => {
+    const model = open();
+    model.apply({ kind: "meta", meta: { title: "Mine", template: "ruled", width: 2400 } });
+    hers(model, { kind: "meta", meta: { title: "Hers" } });
+    hers(model, { kind: "meta", meta: { template: "grid" } });
+    // Even back at my value: it is hers by now.
+    hers(model, { kind: "meta", meta: { template: "ruled" } });
+    act(model, (m) => m.undo());
+    expect(model.doc.meta).toEqual({ title: "Hers", template: "ruled", width: 1200 });
+  });
+});
+
+describe("acts in the middle of an act", () => {
+  it("keeps an act apart from what was heard while it was told", () => {
+    const model = open();
+    const [mine, hers] = [stroke({ band: band(model, 0) }), stroke({ band: band(model, 1) })];
+    let once = true;
+    model.subscribe(({ origin }) => {
+      if (origin !== "local" || !once) return;
+      once = false;
+      const ada = other(model);
+      ada.apply({ kind: "add", elements: [hers] });
+      model.acceptRemote(ada.text);
+    });
+    model.apply({ kind: "add", elements: [mine] });
+    expect(model.doc.elements.size).toBe(2);
+    model.undo();
+    expect([...model.doc.elements.keys()]).toEqual([hers.id]);
+    model.redo();
+    expect(model.doc.elements.size).toBe(2);
+  });
+
+  it("does a nested act at once and tells everybody in the same order", () => {
+    const model = open();
+    const [first, second] = [stroke({ band: band(model, 0) }), stroke({ band: band(model, 1) })];
+    let answer: readonly TextSplice[] = [];
+    const told: number[][] = [[], []];
+    model.subscribe(({ doc }) => {
+      told[0].push(doc.elements.size);
+      if (doc.elements.size !== 1 || answer.length > 0) return;
+      const { text } = model;
+      answer = model.apply({ kind: "add", elements: [second] });
+      expect(spliced(text, answer)).toBe(model.text);
+    });
+    model.subscribe(({ doc }) => told[1].push(doc.elements.size));
+    model.apply({ kind: "add", elements: [first] });
+    expect(answer).toHaveLength(1);
+    expect(told).toEqual([
+      [1, 2],
+      [1, 2],
+    ]);
+    model.undo();
+    expect([...model.doc.elements.keys()]).toEqual([first.id]);
+    model.undo();
+    expect(model.doc.elements.size).toBe(0);
+  });
+
+  it("lets everybody hear a change although one of them fails, and keeps the act", () => {
+    const model = open();
+    const heard = vi.fn();
+    const stop = model.subscribe(() => {
+      throw new Error("no luck");
+    });
+    model.subscribe(heard);
+    expect(() =>
+      model.apply({ kind: "add", elements: [stroke({ band: band(model, 0) })] }),
+    ).toThrow("no luck");
+    expect(heard).toHaveBeenCalledTimes(1);
+    stop();
+    act(model, (m) => m.undo());
+    expect(heard).toHaveBeenCalledTimes(2);
+    expect(model.doc.elements.size).toBe(0);
   });
 });
 
