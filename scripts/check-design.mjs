@@ -85,6 +85,15 @@ function walk(dir, out = [], exts = [".tsx", ".ts", ".css", ".html"]) {
   return out;
 }
 
+/**
+ * The one file under `src/` that may write a colour as it is. A Keeperbook page
+ * is a document of its own: its style travels inside the file and has to be
+ * right in a plain browser, where there is no `src/index.css` to take a token
+ * from. The exemption is for the `raw-color` rule and for this path alone, and
+ * it is paid for: `checkPageInks` measures what stands there.
+ */
+export const PAGE_STYLE_SOURCE = "src/lib/keeperbook/page-style.ts";
+
 const violations = [];
 const report = (file, line, rule, message) =>
   violations.push({ file: relative(ROOT, file), line, rule, message });
@@ -164,16 +173,17 @@ function checkSource(file) {
   const raw = readFileSync(file, "utf8");
   const clean = stripNoise(raw);
   const lines = clean.split("\n");
+  const ownsColour = relative(ROOT, file) === PAGE_STYLE_SOURCE;
   lines.forEach((line, i) => {
     const n = i + 1;
 
     // 1. Raw colour literals. Tokens carry colour; components spend it.
-    for (const m of line.matchAll(
-      /(^|[^\w&])(#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8}))\b/g,
-    )) {
+    for (const m of ownsColour
+      ? []
+      : line.matchAll(/(^|[^\w&])(#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8}))\b/g)) {
       report(file, n, "raw-color", `raw colour literal ${m[2]} — use a token from ${TOKENS}`);
     }
-    for (const m of line.matchAll(/\b(rgba?|hsla?|oklch)\(/g)) {
+    for (const m of ownsColour ? [] : line.matchAll(/\b(rgba?|hsla?|oklch)\(/g)) {
       report(file, n, "raw-color", `raw ${m[1]}() literal — use a token from ${TOKENS}`);
     }
 
@@ -685,6 +695,79 @@ function checkIdentityPalette() {
 }
 
 // ---------------------------------------------------------------------------
+// The inks of a Keeperbook page.
+// ---------------------------------------------------------------------------
+
+/** The `name: ["#light", "#dark"]` pairs of `export const NAME = {...}` in a TS source. */
+export function readColourPairs(source, name) {
+  const m = new RegExp(`export const ${name}\\b[^=]*=\\s*\\{([\\s\\S]*?)\\n\\s*\\}`).exec(source);
+  if (m === null) return null;
+  const pairs = {};
+  for (const [, key, light, dark] of m[1].matchAll(
+    /(\w+):\s*\[\s*"(#[0-9a-fA-F]{6})",\s*"(#[0-9a-fA-F]{6})"\s*\]/g,
+  )) {
+    pairs[key] = [light, dark];
+  }
+  return pairs;
+}
+
+/**
+ * Handwriting and typed words are read, so an ink is held to the text floor on
+ * bare paper AND under the highlighter, in both themes; so are the words of the
+ * stationery. The hue ban holds for a document as for the room.
+ */
+export function pageInkFindings(paper, inks, markers) {
+  const findings = [];
+  const themes = ["light", "dark"];
+  themes.forEach((theme, t) => {
+    const surfaces = { paper: paper.paper?.[t], ...mapValues(markers, (pair) => pair[t]) };
+    for (const [name, pair] of Object.entries({ ...inks, dim: paper.dim ?? [] })) {
+      const on = name === "dim" ? { paper: surfaces.paper } : surfaces;
+      for (const [surface, colour] of Object.entries(on)) {
+        const ratio = pair[t] && colour ? contrast(pair[t], colour) : null;
+        if (ratio === null) findings.push({ kind: "missing", name, theme, surface });
+        else if (ratio < 4.5) findings.push({ kind: "contrast", name, theme, surface, ratio });
+      }
+    }
+    for (const [name, pair] of Object.entries({ ...paper, ...inks, ...markers })) {
+      const h = hue(pair[t]);
+      if (h !== null && h >= 260 && h <= 330) findings.push({ kind: "purple", name, theme });
+    }
+  });
+  return findings;
+}
+
+const mapValues = (object, change) =>
+  Object.fromEntries(Object.entries(object).map(([key, value]) => [key, change(value)]));
+
+function checkPageInks() {
+  const file = join(ROOT, PAGE_STYLE_SOURCE);
+  const source = readFileSync(file, "utf8");
+  const [paper, inks, markers] = ["PAPER_COLORS", "INK_COLORS", "MARKER_COLORS"].map((name) => {
+    const pairs = readColourPairs(source, name);
+    if (pairs === null || Object.keys(pairs).length === 0) {
+      report(
+        file,
+        1,
+        "page-ink",
+        `${name} cannot be read here — the exemption stands on measuring it`,
+      );
+    }
+    return pairs ?? {};
+  });
+  for (const { kind, name, theme, surface, ratio } of pageInkFindings(paper, inks, markers)) {
+    const line = source.slice(0, source.indexOf(`  ${name}: [`)).split("\n").length;
+    const what =
+      kind === "purple"
+        ? "is purple, which is banned"
+        : kind === "missing"
+          ? `cannot be measured on ${surface}`
+          : `on ${surface} is ${ratio.toFixed(2)}:1, needs 4.5`;
+    report(file, line, "page-ink", `${name} (${theme}) ${what}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The run. Guarded, because the rules above are pure functions and a rule that
 // cannot be imported cannot be tested — `check-design.test.ts` exercises the
 // palette arithmetic against fixture themes, which is the only way to prove
@@ -714,10 +797,11 @@ if (import.meta.main) {
 
   checkTokens();
   checkIdentityPalette();
+  checkPageInks();
 
   if (violations.length === 0) {
     console.log(
-      `check:design — clean (${sources.length} web + ${nonWeb.length} native files, ${TOKENS} arithmetic verified, identity palette measured in both themes)`,
+      `check:design — clean (${sources.length} web + ${nonWeb.length} native files, ${TOKENS} arithmetic verified, identity palette and page inks measured in both themes)`,
     );
     process.exit(0);
   }

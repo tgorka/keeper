@@ -44,6 +44,17 @@ export interface PageState {
   readonly doc: PageDoc;
 }
 
+/** Ids on lines that came or went: only these can have changed while the bands are the same. */
+export type Touched = Set<string>;
+
+export function touch(touched: Touched, lines: Iterable<Line>): void {
+  for (const line of lines) {
+    for (const token of line.tokens) {
+      if (token.t === "element" || token.t === "husk") touched.add(token.id);
+    }
+  }
+}
+
 export interface OpContext {
   readonly newId: () => string;
   /** Band above a band that is no longer there, as this window last saw it. */
@@ -73,7 +84,7 @@ function tidy(splices: readonly TextSplice[]): TextSplice[] {
   return out;
 }
 
-function lineStarts(lines: readonly Line[]): number[] {
+export function lineStarts(lines: readonly Line[]): number[] {
   const starts = new Array<number>(lines.length + 1);
   let at = 0;
   for (let i = 0; i < lines.length; i += 1) {
@@ -85,7 +96,7 @@ function lineStarts(lines: readonly Line[]): number[] {
 }
 
 /** Index of the line that holds offset `at`; the last line for the end of the text. */
-function lineAt(starts: readonly number[], at: number): number {
+export function lineAt(starts: readonly number[], at: number): number {
   let low = 0;
   let high = starts.length - 2;
   while (low < high) {
@@ -97,7 +108,11 @@ function lineAt(starts: readonly number[], at: number): number {
 }
 
 /** Applies sorted splices and reads anew only the lines they touch. */
-export function patch(state: PageState, splices: readonly TextSplice[]): PageState {
+export function patch(
+  state: PageState,
+  splices: readonly TextSplice[],
+  touched: Touched = new Set(),
+): PageState {
   if (splices.length === 0) return state;
   const { text, lines } = state;
   const starts = lineStarts(lines);
@@ -127,7 +142,10 @@ export function patch(state: PageState, splices: readonly TextSplice[]): PageSta
     from = starts[first];
     pieces.push(text.slice(doneText, from), changed);
     for (let k = doneLines; k < first; k += 1) next.push(lines[k]);
-    for (const line of splitLines(changed)) next.push(readLine(line));
+    const fresh = splitLines(changed).map(readLine);
+    next.push(...fresh);
+    touch(touched, fresh);
+    touch(touched, lines.slice(first, last + 1));
     doneText = starts[last + 1];
     doneLines = last + 1;
   }
@@ -349,7 +367,9 @@ function changeElement(
   next: PageElement,
   context: OpContext,
 ): TextSplice[] {
-  const mine = places.find(({ token }) => token.t === "element" && token.placed === current);
+  const mine = places.find(
+    ({ token }) => token.t === "element" && (token.placed === current || token.joined === current),
+  );
   if (mine === undefined || mine.token.t !== "element") return [];
   let rev = current.rev;
   for (const { token } of places) if (token.t === "element") rev = Math.max(rev, token.rev);
@@ -373,7 +393,8 @@ function changeElement(
   const attributes = ({ line, token }: Place, insert: string): TextSplice[] => {
     if (token.t !== "element") return [];
     const [from, to] = token.attributes;
-    return [{ from: starts[line] + from, to: starts[line] + to, insert }];
+    const id = token.foreign ? ` id="${token.lineId}"` : "";
+    return [{ from: starts[line] + from, to: starts[line] + to, insert: id + insert }];
   };
   const copies = others.flatMap((place) =>
     place.token.t === "element" && !place.token.copy ? attributes(place, COPY) : [],
@@ -433,7 +454,9 @@ function spellWords(
     }
     return [{ line, token, letters, offsets }];
   });
-  const own = lines.find(({ token }) => token.t === "element" && token.placed === current);
+  const own = lines.find(
+    ({ token }) => token.t === "element" && (token.placed === current || token.joined === current),
+  );
   if (own === undefined || own.token.t !== "element") return [];
   const others = [
     ...lines.filter((it) => it !== own && it.token.t === "element"),

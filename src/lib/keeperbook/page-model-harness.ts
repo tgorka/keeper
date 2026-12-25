@@ -3,6 +3,7 @@
  * server between them. Everything is drawn from one seed, so a failure can be run again.
  */
 import { ChangeSet } from "@codemirror/state";
+import { expect } from "vitest";
 import {
   CollabDocState,
   changeSetBetweenStrings,
@@ -34,6 +35,28 @@ export function randomFrom(seed: number): Random {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/** Something like a written letter: a few joined bends, 200 samples a second, a trembling hand. */
+export function letter(random: () => number, height: number) {
+  const points: number[] = [];
+  const pressure: number[] = [];
+  const bends = 2 + Math.floor(random() * 3);
+  let x = 0;
+  let y = 0;
+  let heading = random() * Math.PI * 2;
+  let speed = 0;
+  const samples = bends * 30;
+  const turn = Array.from({ length: bends }, () => (random() - 0.35) * 0.24);
+  for (let i = 0; i < samples; i += 1) {
+    speed += ((0.6 + 0.4 * Math.sin((i / 30) * Math.PI)) * height * 0.4 - speed) * 0.2;
+    heading += turn[Math.floor(i / 30)];
+    x += Math.cos(heading) * speed * 0.25;
+    y += Math.sin(heading) * speed * 0.25;
+    points.push(x + (random() - 0.5) * 0.8, y + (random() - 0.5) * 0.8);
+    pressure.push(Math.min(1, i / 8, (samples - i) / 8) * (0.55 + 0.15 * Math.sin(i / 11)));
+  }
+  return { points, pressure };
 }
 
 /**
@@ -246,6 +269,23 @@ export function play(seed: number, count: number, steps: number, rebase: Rebase)
     return out;
   };
 
+  // Whoever draws knows the page only from what it is told: a copy kept up from the events has to stay equal.
+  const drawn = people.map(({ model }) => {
+    const copy = new Map(model.doc.elements);
+    model.subscribe(({ doc, touched }) => {
+      for (const id of touched ?? doc.elements.keys()) {
+        const element = doc.elements.get(id);
+        if (element === undefined) copy.delete(id);
+        else copy.set(id, element);
+      }
+      if (copy.size !== doc.elements.size) throw say("an element came or went untold");
+      for (const [id, element] of doc.elements) {
+        if (copy.get(id) !== element) throw say("an element changed untold");
+      }
+    });
+    return copy;
+  });
+
   const act = (person: Person, name: string, run: () => ReturnType<PageModel["apply"]>) => {
     const before = person.model.doc;
     const text = person.model.text;
@@ -347,7 +387,8 @@ export function play(seed: number, count: number, steps: number, rebase: Rebase)
     const target = one(hot);
     const boxes = all.filter((it): it is TextElement => it.type === "text");
     const box = random() < 0.7 ? boxes[0] : one(boxes);
-    const roll = pick(100);
+    // Whoever took something back often wants it again.
+    const roll = model.canRedo && random() < 0.3 ? 99 : pick(100);
     const apply = (name: string, op: PageOp | readonly PageOp[]) =>
       act(person, name, () => model.apply(op));
     if (roll < 22) {
@@ -446,7 +487,30 @@ export function play(seed: number, count: number, steps: number, rebase: Rebase)
       hear(person);
     }
   }
+  if (drawn.some((copy, i) => copy.size !== people[i].model.doc.elements.size)) throw say("untold");
   return { people, serverText: server.text, ledger, acts };
+}
+
+/** Plays `runs` pages through and proves that nobody lost anything and all see the same page. */
+export function prove(people: number, firstSeed: number, runs: number, steps: number): void {
+  const acts: Record<string, number> = {};
+  for (let seed = firstSeed; seed < firstSeed + runs; seed += 1) {
+    const outcome = play(seed, people, steps, "page");
+    const say = `seed=${seed} people=${people} steps=${steps}`;
+    expect(losses(outcome, "page"), say).toEqual([]);
+    const fresh = parsePage(outcome.serverText);
+    for (const { model } of outcome.people) {
+      expect(model.doc, say).toEqual(fresh);
+      expect([...model.doc.elements.keys()], say).toEqual([...fresh.elements.keys()]);
+    }
+    for (const [name, times] of Object.entries(outcome.acts)) {
+      acts[name] = (acts[name] ?? 0) + times;
+    }
+  }
+  // The run is worth something only if every kind of act took part, often.
+  for (const name of ["write", "move", "type", "room", "close", "undo", "redo", "remove", "box"]) {
+    expect(acts[name], name).toBeGreaterThan(runs / 4);
+  }
 }
 
 /** What is wrong at the end, in words; `[]` when nobody lost anything. */
