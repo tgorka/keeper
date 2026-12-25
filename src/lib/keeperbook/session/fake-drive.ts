@@ -211,7 +211,8 @@ export class FakeDrive {
     this.lagging = lagging;
   }
 
-  private write(id: string, text: string): void {
+  /** The file has another version, and no live text has heard of it. */
+  write(id: string, text: string): void {
     const file = this.need(id);
     file.text = text;
     file.revision += 1;
