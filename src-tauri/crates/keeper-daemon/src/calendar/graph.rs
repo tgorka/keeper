@@ -216,7 +216,9 @@ impl keeper_calendar::Hand for Hand<'_> {
 
     fn write_day(&self, day: NaiveDate) -> Result<Note, String> {
         let held = self.held;
-        if held.source.replica.state().link != LinkState::Connected || held.was_left() {
+        if held.source.replica.state().link != LinkState::Connected
+            || super::was_left(&held.hq, &held.source)
+        {
             return Err(AWAY.to_owned());
         }
         let files = held.shell.open_files(&held.hq, &held.source.database)?;

@@ -1,6 +1,6 @@
 [package]
 name = "keeper-core"
-description = "Keeper hexagon core — IPC view models, platform ports, archive, notes, agents, and voice (tauri-free, matrix-free)"
+description = "Keeper hexagon core — IPC view models, platform ports, archive, agents, sessions, recording, and voice (tauri-free, matrix-free)"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -11,6 +11,8 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+keeper-agents = { path = "../keeper-agents" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-ports = { path = "../keeper-ports" }
 # The settings-key registry (names, scopes, shapes, defaults, `Settable` and
 # travel class) is the settings contract's data (story 121.1, DF/AD-3).
@@ -22,9 +24,8 @@ ts-rs = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-# The knowledge graph's shared contract, for its one tag policy
-# (`keeper_graph_protocol::tag`, which `notes` folds every tag through).
-# Safe and lean; nothing native.
+# The knowledge graph's shared contract, for tag normalisation and graph
+# vocabulary (`archive`, `sessions`, `agents`). Safe and lean; nothing native.
 keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # The drive-file rules and the not-instructions sentence (117.1).
 keeper-files-api = { path = "../keeper-files-api" }
@@ -37,8 +38,6 @@ percent-encoding = { workspace = true }
 reqwest = { workspace = true }
 # Account registry (keeper.db, WAL) and opaque ULID account ids.
 rusqlite = { workspace = true, features = ["hooks"] }
-# Derived notes chunk identities; already locked transitively (AD-261).
-blake3 = { workspace = true }
 ulid = { workspace = true }
 # Random per-account SDK-store passphrase generation (Story 2.6, at-rest encryption).
 # Already resolved in the lock as rand 0.8 (oauth2, openidconnect); permissive (MIT/Apache).
@@ -47,13 +46,6 @@ rand = "0.8"
 # version (story 102.9, R482). Already locked in the tree (tauri-utils,
 # tauri-plugin-updater), `MIT OR Apache-2.0`, no tauri or gix behind it.
 semver = "1"
-# The `path:` predicate of the space query language (Phase 5, FR-105). The
-# architecture specifies a globset glob, and `keeper-sync`'s tier-0 exclusion
-# already resolves the same workspace version, so this pulls no new crate into
-# the tree. `Unlicense OR MIT` — the MIT arm satisfies the licence firewall, and
-# it drags in neither tauri nor gix, so `check:core-tauri-free` and
-# `check:core-sync-free` stay green.
-globset = { workspace = true }
 # The layer stack's on-disk format (Story 46.6, AD-98/AD-99). Already resolved
 # in Cargo.lock as `keeper-syncd`'s profile-config parser, so this adds no new
 # package to the tree, and it is the same parser the daemon's `[[profile]]`
@@ -61,17 +53,10 @@ globset = { workspace = true }
 # Apache-2.0, and it drags in neither tauri nor gix, so `check:core-tauri-free`
 # and `check:core-sync-free` stay green.
 toml = { workspace = true }
-# The `keeper-media` block's marker edits (Epic 88, AD-354): `toml` reads a
-# body, `toml_edit` changes one `[[marker]]` table and keeps every other byte.
+# Byte-preserving TOML edits in `org_account::layout`.
 toml_edit = { workspace = true }
-# The one `data:` URI this crate mints: a pasted image's bytes, base64'd at the
-# moment the outbound chat request is built, because Ollama's OpenAI layer
-# accepts an image only that way ("Image URL ✘ / Base64 encoded image ✔",
-# Story 61.12, `bots::deliverable::image_data_uri`). Already a workspace
-# dependency and already resolved in Cargo.lock for the LFS Basic-auth header,
-# so this adds no new package to the tree. MIT OR Apache-2.0, and it drags in
-# neither tauri nor gix, so `check:core-tauri-free` and `check:core-sync-free`
-# stay green.
+# Base64 encoding for `sessions::plan` binary journal entries,
+# `org_account::descriptor` tokens, and `agents::push` APNs pushkeys.
 base64 = { workspace = true }
 # Wake-phrase normalisation (Epic 62, Story 62.4, FR-404): NFD decomposition
 # plus combining-mark removal is how `voice::phrase` makes "Hej Kééper" and
@@ -80,29 +65,21 @@ base64 = { workspace = true }
 # it drags in neither tauri nor gix, so `check:core-tauri-free` and
 # `check:core-sync-free` stay green. MIT OR Apache-2.0.
 unicode-normalization = { workspace = true }
-# Upstream code rewritten in Rust (Epic 89, AD-396): BMAD's customization
-# merge feeds `agents::soul::soul_from_bmad`, the memlog name feeds
-# `sessions::files`, the NanoKVM login feeds `agents::kvm` and the smart-turn
-# features feed `voice::end_of_turn`. A pure path crate — no network, no
-# runtime, no tauri.
+# Upstream code rewritten in Rust (Epic 89, AD-396): the memlog name feeds
+# `sessions::files` and the smart-turn features feed `voice::end_of_turn`. A
+# pure path crate — no network, no runtime, no tauri.
 keeper-ported = { path = "../keeper-ported" }
 # OpenAI-compatible streaming, the provider quirks and the tool loop (AD-431),
-# re-exported at their old `bots::*` paths. An open crate with no keeper
+# re-exported at `providers::*` and `bots::*`. An open crate with no keeper
 # dependency (`bun run check:llm-lean`).
 keeper-llm = { path = "../keeper-llm" }
-# Digests of an agent's composed prompt and memory snapshot, and the session
-# log's blob names (Epic 89, AD-363, AD-366). Both already resolved in
-# Cargo.lock for keeper-sync's LFS hashing, so the tree gains no package.
+# Content digests for `sessions::plan`, `org_account`, and `agents::index`.
 sha2 = { workspace = true }
 hex = { workspace = true }
-# Secret redaction before an agent's log line is written (Epic 89, S-17).
+# Secret/pattern redaction in `org_account::log_upload`.
 regex = { workspace = true }
 
 [dev-dependencies]
-keeper-accounts-api = { path = "../keeper-accounts-api" }
-keeper-testkit = { path = "../keeper-testkit" }
-# PNG fixture decoding in `agents::screen` tests.
-image = { workspace = true }
 # The privacy lifecycle tests observe real localhost connection/cancellation;
 # the display-name bound is measured on tokio's paused clock.
 tokio = { workspace = true, features = ["net", "test-util"] }

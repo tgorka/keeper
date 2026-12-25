@@ -5163,6 +5163,82 @@
         "positional": [],
         "words": [
           "companion",
+          "speech-status"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.speech_status",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "An input that names nothing.",
+        "title": "CompanionNoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.speech_status`'s answer (CV/AD-14): whether T3 on this device\ncan run local dictation right now, its active model, supported languages,\nand any refusal sentence.",
+        "properties": {
+          "languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "maxDurationSecs": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sentence": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ready",
+          "languages",
+          "maxDurationSecs"
+        ],
+        "title": "CompanionSpeechStatusVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "whether the companion server's local speech transcriber on this device is ready, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "status"
         ]
       },
@@ -5747,6 +5823,66 @@
         "positional": [],
         "words": [
           "companion",
+          "transcribe"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.transcribe",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.transcribe`'s input (CV/AD-14, C2-REQ-19..C2-REQ-21): bounded\n16 kHz mono signed 16-bit little-endian PCM audio (base64) and an optional\nlanguage tag (`\"pl\"`, `\"en\"`, `\"auto\"`). Audio bytes never print in `Debug`.",
+        "properties": {
+          "audioPcm16B64": {
+            "type": "string"
+          },
+          "language": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "audioPcm16B64"
+        ],
+        "title": "TranscribeInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.transcribe`'s answer (CV/AD-14, C2-REQ-20): the draft text from\nT3's local transcriber. Transcribed text never prints in `Debug`.",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "TranscriptTextVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "transcribe bounded local dictation audio through the companion server's local route alone, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
           "transcript"
         ]
       },
@@ -6241,11 +6377,11 @@
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
-        "description": "Where the companion window goes: a conversation, a new conversation with\n`prompt` filled in as a draft, or a conversation with `prompt` filled in as\na draft. Neither shows the window as it is, or the server's first page.",
+        "description": "Where the companion window goes: a conversation, a new conversation with\n`prompt` filled in as a draft, a conversation with `prompt` filled in as\na draft, or a workflow run (local or on a linked environment). Neither shows\nthe window as it is, or the server's first page.",
         "properties": {
           "environmentId": {
             "default": null,
-            "description": "The environment holding `threadId`, when it is not this device's own\ncompanion server (CV/AD-5): opened on the same loopback origin at\n`/linked/<via>/<environment>/<thread>?connect=true`.",
+            "description": "The environment holding `threadId` or `workflowRunId`, when it is not\nthis device's own companion server (CV/AD-5, C5-REQ-11).",
             "type": [
               "string",
               "null"
@@ -6262,6 +6398,22 @@
           "threadId": {
             "default": null,
             "description": "A conversation to show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflowQuestionId": {
+            "default": null,
+            "description": "Optional question id for `workflowRunId` (opens the workflow question queue).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflowRunId": {
+            "default": null,
+            "description": "A workflow run id to open in the companion window's Workflows view.",
             "type": [
               "string",
               "null"
@@ -6356,6 +6508,609 @@
       "proposal": "none",
       "scope": "app",
       "summary": "a one-time code that signs the companion window in, for keeper's own native opener",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflow-answer"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.workflow_answer",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflow_answer`'s input (C5-REQ-11): answer an open local workflow\nquestion once, keyed by caller-chosen `answerId`.",
+        "properties": {
+          "answerId": {
+            "description": "Caller-chosen idempotency id (UUID), reused on retry so a lost connection\nnever answers twice.",
+            "type": "string"
+          },
+          "choice": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "name",
+          "choice",
+          "answerId"
+        ],
+        "title": "WorkflowAnswerInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflow_answer`'s answer.",
+        "properties": {
+          "alreadyAnswered": {
+            "type": "boolean"
+          },
+          "answerId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answerId",
+          "alreadyAnswered"
+        ],
+        "title": "WorkflowAnsweredVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "answer an open question of a local companion workflow run once per answer id, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflow-cancel"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.workflow_cancel",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflow_cancel`'s input (C5-REQ-10): cancel a local workflow run.",
+        "properties": {
+          "reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "title": "WorkflowCancelInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflow_cancel`'s answer.",
+        "properties": {
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId"
+        ],
+        "title": "WorkflowCancelledVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "cancel a local companion workflow run, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflow-start"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "companion.workflow_start",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflow_start`'s input (C5-REQ-12): start a local workflow with\nan idempotency key and plain JSON object input (<= 16 KiB).",
+        "properties": {
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "inputJson": {
+            "description": "Serialized JSON object (`{...}`), checked to parse as a plain JSON object\nand fit within 16 KiB before T3 is invoked.",
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workflow",
+          "idempotencyKey",
+          "inputJson"
+        ],
+        "title": "WorkflowStartInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflow_start`'s answer.",
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "workflow"
+        ],
+        "title": "WorkflowStartedVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "start a local companion workflow run with an idempotency key and JSON object input, for keeper's own windows alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "companion",
+          "workflows"
+        ]
+      },
+      "concise": [],
+      "effect": "secret",
+      "id": "companion.workflows",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`companion.workflows`'s input (C5-REQ-10, C5-REQ-11): read the current local\nworkflows snapshot or long-poll for changes past `afterRevision`.",
+        "properties": {
+          "afterRevision": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "WorkflowsInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "WorkflowAskKindVm": {
+            "description": "One declared question kind of a registered workflow.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "label"
+            ],
+            "type": "object"
+          },
+          "WorkflowQuestionChoiceVm": {
+            "description": "One choice offered by an open local workflow question.",
+            "properties": {
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "requireReason": {
+                "type": "boolean"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "requireReason"
+            ],
+            "type": "object"
+          },
+          "WorkflowQuestionLinkVm": {
+            "description": "One safe `http`/`https` link attached to an open local workflow question.",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "label",
+              "url"
+            ],
+            "type": "object"
+          },
+          "WorkflowQuestionVm": {
+            "description": "One open question asked by a local workflow run. Every text has passed the redactor.",
+            "properties": {
+              "askedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "body": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "choices": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowQuestionChoiceVm"
+                },
+                "type": "array"
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "links": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowQuestionLinkVm"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "threadEnvironmentId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "threadId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runId",
+              "name",
+              "title",
+              "choices",
+              "links",
+              "askedAtMs"
+            ],
+            "type": "object"
+          },
+          "WorkflowRunStepVm": {
+            "description": "The current step of a local workflow run.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "status"
+            ],
+            "type": "object"
+          },
+          "WorkflowRunVm": {
+            "description": "One local workflow run. Every text has passed the redactor.",
+            "properties": {
+              "currentStep": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkflowRunStepVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "doneSteps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "endedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "failedSteps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parentRunId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pauses": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "resultPreview": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "resumesAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "retired": {
+                "type": "boolean"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "startedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "status": {
+                "type": "string"
+              },
+              "tags": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              },
+              "updatedAtMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "runId",
+              "workflow",
+              "version",
+              "title",
+              "status",
+              "pauses",
+              "retired",
+              "tags",
+              "doneSteps",
+              "failedSteps",
+              "startedAtMs",
+              "updatedAtMs"
+            ],
+            "type": "object"
+          },
+          "WorkflowSummaryVm": {
+            "description": "One workflow registered on the local companion server.",
+            "properties": {
+              "asks": {
+                "items": {
+                  "$ref": "#/$defs/WorkflowAskKindVm"
+                },
+                "type": "array"
+              },
+              "name": {
+                "type": "string"
+              },
+              "triggers": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "version": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "triggers",
+              "asks"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "`companion.workflows`'s answer: registered workflows, recent runs and open\nquestions on this device's companion server.",
+        "properties": {
+          "definitionProblem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environmentId": {
+            "type": "string"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "questions": {
+            "items": {
+              "$ref": "#/$defs/WorkflowQuestionVm"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/$defs/WorkflowRunVm"
+            },
+            "type": "array"
+          },
+          "unlistedQuestions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unlistedRuns": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workflows": {
+            "items": {
+              "$ref": "#/$defs/WorkflowSummaryVm"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "environmentId",
+          "revision",
+          "live",
+          "workflows",
+          "runs",
+          "questions",
+          "unlistedRuns",
+          "unlistedQuestions"
+        ],
+        "title": "CompanionWorkflowsVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": "app",
+      "summary": "local companion workflows, recent runs and open questions, or a long poll for changes, for keeper's own windows alone",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -8948,6 +9703,1249 @@
         "domain": "/target"
       },
       "summary": "one page of the domain's events, filtered by entity, author, origin or change set",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-checkpoint"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_checkpoint",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_checkpoint` input: flush edits and save to the drive via server `files.put`.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveCheckpointInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_checkpoint` answer.",
+        "properties": {
+          "base_revision": {
+            "type": "string"
+          },
+          "checkpointed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "merged_outside": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_eligible_writer": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpointed",
+          "merged_outside",
+          "base_revision",
+          "text",
+          "doc_version",
+          "last_applied_edit_id",
+          "dirty",
+          "no_eligible_writer"
+        ],
+        "title": "LiveCheckpointAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "flush pending live edits and checkpoint the live file to the drive through files.put",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-edit"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_edit",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "LiveTextSplice": {
+            "additionalProperties": false,
+            "description": "A single UTF-16 code-unit splice into `Y.Text(\"text\")`.",
+            "properties": {
+              "from": {
+                "description": "Start offset in UTF-16 code units.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "insert": {
+                "description": "Replacement UTF-8 text (empty string for pure deletion).",
+                "type": "string"
+              },
+              "to": {
+                "description": "End offset in UTF-16 code units (`>= from`).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "from",
+              "to",
+              "insert"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_edit` input: apply UTF-16 splices to an open live session.",
+        "properties": {
+          "base_version": {
+            "default": null,
+            "description": "The core `doc_version` that `splices`' UTF-16 offsets refer to. When older than the\ncore's current `doc_version`, the core rebases `splices` from that version's snapshot\nvia `compute_three_way_splices`; if evicted, it refuses with `files_live.resync` and\nreturns its authoritative `(doc_version, text)`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "client_edit_id": {
+            "default": 0,
+            "description": "Monotonic per-session client edit identifier echoed in `LiveEditAnswer`,\n`LiveUndoAnswer`, `LiveCheckpointAnswer`, and `LiveFollowEvent` so out-of-order stream\nand RPC delivery never duplicates or drops an in-flight edit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "flush": {
+            "default": false,
+            "description": "When true (blur, close, save), push coalesced edits immediately without waiting for the\n250 ms coalesce window.",
+            "type": "boolean"
+          },
+          "splices": {
+            "items": {
+              "$ref": "#/$defs/LiveTextSplice"
+            },
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id",
+          "splices"
+        ],
+        "title": "LiveEditInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_edit` answer.",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flushed": {
+            "type": "boolean"
+          },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outbox_pending": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "Present when rebased onto a newer version, refused, or `files_live.resync`; omitted on\nthe clean fast path (`base_version == prev_doc_version`) to avoid copying large text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "doc_version",
+          "last_applied_edit_id",
+          "accepted",
+          "dirty",
+          "can_undo",
+          "can_redo",
+          "flushed",
+          "outbox_pending"
+        ],
+        "title": "LiveEditAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "apply UTF-16 text splices to an open live file and push coalesced Yjs updates",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-follow"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "files.live_follow",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_follow` input: subscribe to live text, cursor, and status events for one file.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveFollowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "stream",
+      "output": {
+        "$defs": {
+          "LivePeerVm": {
+            "additionalProperties": false,
+            "description": "Another person currently present in a live file (resolved from the domain's directory).",
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "anchor": {
+                "description": "Selection anchor in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "client_id": {
+                "type": "string"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "head": {
+                "description": "Selection head (caret) in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "actor_id",
+              "client_id",
+              "display_name",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "LiveRole": {
+            "description": "Caller's live-file role in this domain.",
+            "enum": [
+              "editor",
+              "reader",
+              "none"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "One event emitted by `files.live_follow`.",
+        "properties": {
+          "base_revision": {
+            "type": "string"
+          },
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`\"sync\"` (text/peers/status update), `\"closed\"` (live session ended), or `\"role_lost\"`.",
+            "type": "string"
+          },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "link_state": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_eligible_writer": {
+            "type": "boolean"
+          },
+          "outbox_pending": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/$defs/LivePeerVm"
+            },
+            "type": "array"
+          },
+          "refused_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "$ref": "#/$defs/LiveRole"
+          },
+          "text": {
+            "description": "Present when the live document's materialized text changed from remote/outside merges.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "entry_id",
+          "doc_version",
+          "last_applied_edit_id",
+          "base_revision",
+          "dirty",
+          "role",
+          "can_undo",
+          "can_redo",
+          "no_eligible_writer",
+          "link_state",
+          "outbox_pending",
+          "peers"
+        ],
+        "title": "LiveFollowEvent",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "follow remote edits, cursors, connection state and role changes of a live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": true
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-join"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_join",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          },
+          "LiveUnsavedDraft": {
+            "additionalProperties": false,
+            "description": "Unsaved local text carried across the ordinary -> live hand-over (C6-REQ-14/15).",
+            "properties": {
+              "base_text": {
+                "description": "The disk text the person's draft started from.",
+                "type": "string"
+              },
+              "draft_text": {
+                "description": "The person's current unsaved text.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "base_text",
+              "draft_text"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_join` input: open or join live editing for one drive file.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "unsaved": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LiveUnsavedDraft"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional unsaved local draft to merge into the live doc without loss."
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveJoinInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "LiveJoinStatus": {
+            "description": "Outcome of attempting to join or open a file for live collaborative editing.",
+            "oneOf": [
+              {
+                "const": "live",
+                "description": "Active collaborative editing as an editor/reviewer/owner.",
+                "type": "string"
+              },
+              {
+                "const": "read_only",
+                "description": "Watching an open live file read-only (reader role).",
+                "type": "string"
+              },
+              {
+                "const": "too_large",
+                "description": "File exceeds `filesLiveMaxBytes` (512 KiB); ordinary editing stays available.",
+                "type": "string"
+              },
+              {
+                "const": "unsupported",
+                "description": "Server does not support live files (`operation.unknown`); offer nothing.",
+                "type": "string"
+              },
+              {
+                "const": "offline",
+                "description": "Device is offline and no local live row is available; ordinary editing stays available.",
+                "type": "string"
+              },
+              {
+                "const": "not_text",
+                "description": "File is not UTF-8 text.",
+                "type": "string"
+              },
+              {
+                "const": "too_many_open",
+                "description": "Domain hit `filesLiveMaxOpenPerDomain` (64).",
+                "type": "string"
+              },
+              {
+                "const": "unavailable",
+                "description": "Entry not found, not syncing, or not eligible.",
+                "type": "string"
+              }
+            ]
+          },
+          "LivePeerVm": {
+            "additionalProperties": false,
+            "description": "Another person currently present in a live file (resolved from the domain's directory).",
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "anchor": {
+                "description": "Selection anchor in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "client_id": {
+                "type": "string"
+              },
+              "display_name": {
+                "type": "string"
+              },
+              "head": {
+                "description": "Selection head (caret) in UTF-16 code units, or `null` when unfocused.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "actor_id",
+              "client_id",
+              "display_name",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "LiveRole": {
+            "description": "Caller's live-file role in this domain.",
+            "enum": [
+              "editor",
+              "reader",
+              "none"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_join` answer.",
+        "properties": {
+          "base_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "link_state": {
+            "type": "string"
+          },
+          "live_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_eligible_writer": {
+            "type": "boolean"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/$defs/LivePeerVm"
+            },
+            "type": "array"
+          },
+          "role": {
+            "$ref": "#/$defs/LiveRole"
+          },
+          "status": {
+            "$ref": "#/$defs/LiveJoinStatus"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "role",
+          "dirty",
+          "can_undo",
+          "can_redo",
+          "no_eligible_writer",
+          "link_state",
+          "peers",
+          "doc_version"
+        ],
+        "title": "LiveJoinAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "open or join live collaborative editing on a UTF-8 text file in a domain",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-leave"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_leave",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_leave` input: leave live mode and hand text back to ordinary editing.",
+        "properties": {
+          "close_if_alone": {
+            "default": true,
+            "description": "When true and no other peers are present, attempt a final server `files.live_close`.",
+            "type": "boolean"
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveLeaveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_leave` answer: preserves all uncheckpointed text for ordinary editing.",
+        "properties": {
+          "closed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved_text": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "saved_text",
+          "dirty",
+          "closed"
+        ],
+        "title": "LiveLeaveAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "leave live collaborative editing and return any uncheckpointed text for ordinary editing",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-presence"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_presence",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_presence` input: publish or clear this person's cursor/selection.",
+        "properties": {
+          "anchor": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "entry_id": {
+            "type": "string"
+          },
+          "head": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LivePresenceInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_presence` answer.",
+        "properties": {
+          "published": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "published"
+        ],
+        "title": "LivePresenceAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "publish or clear this person's ephemeral cursor and selection on a live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-redo"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_redo",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` input.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveUndoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` answer.",
+        "properties": {
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "text",
+          "doc_version",
+          "last_applied_edit_id",
+          "dirty",
+          "can_undo",
+          "can_redo"
+        ],
+        "title": "LiveUndoAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "redo only this person's own undone edits in an open live file",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/entry_id"
+        ],
+        "words": [
+          "files",
+          "live-undo"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "files.live_undo",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (SR-7).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "keeper-hq's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` input.",
+        "properties": {
+          "entry_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "entry_id"
+        ],
+        "title": "LiveUndoInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`files.live_undo` / `files.live_redo` answer.",
+        "properties": {
+          "can_redo": {
+            "type": "boolean"
+          },
+          "can_undo": {
+            "type": "boolean"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "doc_version": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_applied_edit_id": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changed",
+          "text",
+          "doc_version",
+          "last_applied_edit_id",
+          "dirty",
+          "can_undo",
+          "can_redo"
+        ],
+        "title": "LiveUndoAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "undo only this person's own edits in an open live file",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],
@@ -22028,6 +24026,13 @@
                   "null"
                 ]
               },
+              "capabilities": {
+                "description": "Capabilities declared by runners in this domain.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "domain": {
                 "type": "string"
               },
@@ -22190,6 +24195,14 @@
                 "description": "What it waits on that no claimant can take.",
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "additionalProperties": true,
+                "description": "A workflow run's step, question and result.",
+                "type": [
+                  "object",
                   "null"
                 ]
               }
@@ -22590,6 +24603,14 @@
                 "description": "What it waits on that no claimant can take.",
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "workflow": {
+                "additionalProperties": true,
+                "description": "A workflow run's step, question and result.",
+                "type": [
+                  "object",
                   "null"
                 ]
               }
@@ -24762,6 +26783,2570 @@
     },
     {
       "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "archive"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.archive",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.archive` input.",
+        "properties": {
+          "archived": {
+            "type": "boolean"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "supersede_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "archived"
+        ],
+        "title": "RoomArchiveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "archive or restore a room as its owner",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/title"
+        ],
+        "words": [
+          "rooms",
+          "create"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.create",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.create` input: create a room (works offline with pre-granted ids).",
+        "properties": {
+          "entry_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "invite": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "opening_mentions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "opening_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "title"
+        ],
+        "title": "RoomCreateInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.create` answer.",
+        "properties": {
+          "commitId": {
+            "type": "string"
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "messageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roomId": {
+            "type": "string"
+          },
+          "toActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roomId",
+          "commitId",
+          "toActors",
+          "delivery"
+        ],
+        "title": "RoomCreateAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "create a room in a domain with a title, optional file entry, invites, and opening message; works offline using pre-granted room ids",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "rooms",
+          "follow"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.follow",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.follow` input: stream live updates for a domain or a single room.",
+        "properties": {
+          "room_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "RoomFollowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "stream",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "One event emitted by `rooms.follow`.",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`\"changed\"` when rows/outbox/presence/link moved; `\"removed\"` when this\nperson is no longer a member of the followed `room_id`.",
+            "type": "string"
+          },
+          "linkState": {
+            "type": "string"
+          },
+          "outbox": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "presenceRev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "roomId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rowsRev": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "domain",
+          "removed",
+          "linkState",
+          "outbox",
+          "rowsRev",
+          "presenceRev"
+        ],
+        "title": "RoomFollowEvent",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "follow live room, message, membership, and presence changes for a domain or one room",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "invite"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.invite",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.invite` input.",
+        "properties": {
+          "actors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "supersede_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "actors"
+        ],
+        "title": "RoomInviteInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "invite people or agents of the same domain into a room as its owner",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "leave"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.leave",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.leave` input.",
+        "properties": {
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomLeaveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "leave a room by deleting your own membership row (non-owners only)",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "rooms",
+          "list"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.list",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.list` input.",
+        "properties": {
+          "entry_id": {
+            "description": "Optional file entry ULID to list only rooms attached to that file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_archived": {
+            "default": true,
+            "description": "Whether to include archived rooms (defaults to `true`).",
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "RoomsListInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomActorVm": {
+            "additionalProperties": false,
+            "description": "An actor (person or agent) from this domain's directory.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "RoomFileLinkVm": {
+            "additionalProperties": false,
+            "description": "Optional link to the file a room is attached to (`rooms.entry_id`).",
+            "properties": {
+              "entryId": {
+                "type": "string"
+              },
+              "link": {
+                "description": "`keeper://d/<domain>/path/<drive>/<path>` when resolved in this domain.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entryId"
+            ],
+            "type": "object"
+          },
+          "RoomRefusalVm": {
+            "additionalProperties": false,
+            "description": "A standing server refusal for a room or message write, keeping the person's text.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": "string"
+              },
+              "draftText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "commitId",
+              "table",
+              "code",
+              "sentence"
+            ],
+            "type": "object"
+          },
+          "RoomRole": {
+            "description": "A member's role in a room.",
+            "enum": [
+              "owner",
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomSummaryVm": {
+            "additionalProperties": false,
+            "description": "Summary row for a room in `rooms.list`.",
+            "properties": {
+              "agentCount": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "archived": {
+                "type": "boolean"
+              },
+              "createdAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "createdByActor": {
+                "type": "string"
+              },
+              "domain": {
+                "type": "string"
+              },
+              "entryId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fileLink": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/RoomFileLinkVm"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "lastActivityMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "memberCount": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "myRole": {
+                "$ref": "#/$defs/RoomRole"
+              },
+              "presentCount": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "readUntil": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "refusalSentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "unread": {
+                "type": "boolean"
+              },
+              "waiting": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "domain",
+              "title",
+              "archived",
+              "createdByActor",
+              "createdAtMs",
+              "lastActivityMs",
+              "myRole",
+              "unread",
+              "memberCount",
+              "agentCount",
+              "presentCount",
+              "waiting"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.list` answer.",
+        "properties": {
+          "actors": {
+            "description": "People and agents of this domain's directory who can be invited to a new room.",
+            "items": {
+              "$ref": "#/$defs/RoomActorVm"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "linkState": {
+            "type": "string"
+          },
+          "refusals": {
+            "description": "Standing room creation refusals in this domain.",
+            "items": {
+              "$ref": "#/$defs/RoomRefusalVm"
+            },
+            "type": "array"
+          },
+          "rooms": {
+            "items": {
+              "$ref": "#/$defs/RoomSummaryVm"
+            },
+            "type": "array"
+          },
+          "selfActorId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain",
+          "selfActorId",
+          "linkState",
+          "rooms",
+          "actors",
+          "refusals"
+        ],
+        "title": "RoomsListAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "the rooms this person belongs to in one domain, most recently active first, with directory actors and standing refusals",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "mark-read"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.mark_read",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.mark_read` input.",
+        "properties": {
+          "read_until_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "read_until_ms"
+        ],
+        "title": "RoomMarkReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "update this person's read mark in a room",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "page"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.page",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.page` input: fetch older messages via the server's `roomPage` query.",
+        "properties": {
+          "before_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomPageInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          },
+          "RoomMessageVm": {
+            "additionalProperties": false,
+            "description": "One message in a room (confirmed, waiting in outbox, or refused with kept text).",
+            "properties": {
+              "authorActor": {
+                "type": "string"
+              },
+              "authorKind": {
+                "$ref": "#/$defs/ActorKind"
+              },
+              "authorName": {
+                "description": "Always resolved from the domain's directory, never from message payload.",
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "createdAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "delivery": {
+                "$ref": "#/$defs/RoomDelivery"
+              },
+              "id": {
+                "type": "string"
+              },
+              "metadata": true,
+              "mine": {
+                "type": "boolean"
+              },
+              "pageKey": {
+                "type": "string"
+              },
+              "refusalCode": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "refusalSentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "replyToId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": "string"
+              },
+              "toActors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "toNames": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "roomId",
+              "pageKey",
+              "authorActor",
+              "authorName",
+              "authorKind",
+              "mine",
+              "toActors",
+              "toNames",
+              "body",
+              "createdAtMs",
+              "delivery"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.page` answer: older messages, oldest first, plus cursor for the next page.",
+        "properties": {
+          "hasMore": {
+            "type": "boolean"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/$defs/RoomMessageVm"
+            },
+            "type": "array"
+          },
+          "nextBeforeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nextBeforeMs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nextPageKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "messages",
+          "hasMore"
+        ],
+        "title": "RoomPageAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "older messages of one room fetched through the server's roomPage query, oldest first",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "preview-addressees"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.preview_addressees",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.preview_addressees` input: compute CV/AD-10 addressees before sending.",
+        "properties": {
+          "mentions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_to_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "speech_to_agent": {
+            "default": false,
+            "type": "boolean"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomPreviewAddresseesInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomRecipientVm": {
+            "additionalProperties": false,
+            "description": "An addressee resolved by CV/AD-10, with its directory display name.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.preview_addressees` answer.",
+        "properties": {
+          "recipients": {
+            "items": {
+              "$ref": "#/$defs/RoomRecipientVm"
+            },
+            "type": "array"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "toActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "toActors",
+          "recipients",
+          "summary"
+        ],
+        "title": "RoomPreviewAddresseesAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "resolve who a room message would address under CV/AD-10 before sending",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "read"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "rooms.read",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.read` input.",
+        "properties": {
+          "limit": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id"
+        ],
+        "title": "RoomReadInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "ActorKind": {
+            "description": "Whether a room actor is a person or an agent.",
+            "enum": [
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "RoomActorVm": {
+            "additionalProperties": false,
+            "description": "An actor (person or agent) from this domain's directory.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          },
+          "RoomFileLinkVm": {
+            "additionalProperties": false,
+            "description": "Optional link to the file a room is attached to (`rooms.entry_id`).",
+            "properties": {
+              "entryId": {
+                "type": "string"
+              },
+              "link": {
+                "description": "`keeper://d/<domain>/path/<drive>/<path>` when resolved in this domain.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "entryId"
+            ],
+            "type": "object"
+          },
+          "RoomMemberVm": {
+            "additionalProperties": false,
+            "description": "A member of a room, or an invited actor whose membership row is pending.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "addedAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "addedByActor": {
+                "type": "string"
+              },
+              "canRemove": {
+                "description": "True when the caller is the room's owner and this member may be removed.",
+                "type": "boolean"
+              },
+              "displayName": {
+                "description": "Always from the domain's `actors` directory (never from a message).",
+                "type": "string"
+              },
+              "joining": {
+                "description": "True while invited in `rooms.invite` and awaiting server materialization.",
+                "type": "boolean"
+              },
+              "me": {
+                "type": "boolean"
+              },
+              "present": {
+                "description": "True when this actor currently reports presence in this room.",
+                "type": "boolean"
+              },
+              "readUntil": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "role": {
+                "$ref": "#/$defs/RoomRole"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "role",
+              "addedByActor",
+              "addedAtMs",
+              "me",
+              "joining",
+              "present",
+              "canRemove"
+            ],
+            "type": "object"
+          },
+          "RoomMessageVm": {
+            "additionalProperties": false,
+            "description": "One message in a room (confirmed, waiting in outbox, or refused with kept text).",
+            "properties": {
+              "authorActor": {
+                "type": "string"
+              },
+              "authorKind": {
+                "$ref": "#/$defs/ActorKind"
+              },
+              "authorName": {
+                "description": "Always resolved from the domain's directory, never from message payload.",
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "createdAtMs": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "delivery": {
+                "$ref": "#/$defs/RoomDelivery"
+              },
+              "id": {
+                "type": "string"
+              },
+              "metadata": true,
+              "mine": {
+                "type": "boolean"
+              },
+              "pageKey": {
+                "type": "string"
+              },
+              "refusalCode": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "refusalSentence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "replyToId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": "string"
+              },
+              "toActors": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "toNames": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "roomId",
+              "pageKey",
+              "authorActor",
+              "authorName",
+              "authorKind",
+              "mine",
+              "toActors",
+              "toNames",
+              "body",
+              "createdAtMs",
+              "delivery"
+            ],
+            "type": "object"
+          },
+          "RoomRecipientVm": {
+            "additionalProperties": false,
+            "description": "An addressee resolved by CV/AD-10, with its directory display name.",
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/ActorKind"
+              }
+            },
+            "required": [
+              "actorId",
+              "displayName",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "RoomRefusalVm": {
+            "additionalProperties": false,
+            "description": "A standing server refusal for a room or message write, keeping the person's text.",
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "commitId": {
+                "type": "string"
+              },
+              "draftText": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "roomId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "sentence": {
+                "type": "string"
+              },
+              "table": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "commitId",
+              "table",
+              "code",
+              "sentence"
+            ],
+            "type": "object"
+          },
+          "RoomRole": {
+            "description": "A member's role in a room.",
+            "enum": [
+              "owner",
+              "person",
+              "agent"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Full view model for one room (`rooms.read`).",
+        "properties": {
+          "agentSilenceNotice": {
+            "description": "Notice while agents are silent before story 6.4's bridge runs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "canLeave": {
+            "type": "boolean"
+          },
+          "canManage": {
+            "type": "boolean"
+          },
+          "canPost": {
+            "type": "boolean"
+          },
+          "createdAtMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "createdByActor": {
+            "type": "string"
+          },
+          "defaultAddressingSummary": {
+            "type": "string"
+          },
+          "defaultRecipients": {
+            "items": {
+              "$ref": "#/$defs/RoomRecipientVm"
+            },
+            "type": "array"
+          },
+          "defaultToActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "encryptionNotice": {
+            "description": "Explicit non-E2EE disclosure shown before writing (C6-REQ-09).",
+            "type": "string"
+          },
+          "entryId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fileLink": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RoomFileLinkVm"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "inviteable": {
+            "description": "People and agents of this domain not yet in the room (empty unless owner).",
+            "items": {
+              "$ref": "#/$defs/RoomActorVm"
+            },
+            "type": "array"
+          },
+          "lastActivityMs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/$defs/RoomMemberVm"
+            },
+            "type": "array"
+          },
+          "messages": {
+            "description": "Messages oldest first (including waiting and refused local drafts for this room).",
+            "items": {
+              "$ref": "#/$defs/RoomMessageVm"
+            },
+            "type": "array"
+          },
+          "myRole": {
+            "$ref": "#/$defs/RoomRole"
+          },
+          "oldestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "oldestMs": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "oldestPageKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pendingRoomWrite": {
+            "type": "boolean"
+          },
+          "presenceLive": {
+            "description": "Whether the replica is connected and room presence reflects live peers.",
+            "type": "boolean"
+          },
+          "readersSummary": {
+            "description": "Who can read this room, derived from current members.",
+            "type": "string"
+          },
+          "refusals": {
+            "items": {
+              "$ref": "#/$defs/RoomRefusalVm"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "domain",
+          "title",
+          "archived",
+          "createdByActor",
+          "createdAtMs",
+          "lastActivityMs",
+          "myRole",
+          "canManage",
+          "canLeave",
+          "canPost",
+          "members",
+          "inviteable",
+          "presenceLive",
+          "messages",
+          "defaultToActors",
+          "defaultRecipients",
+          "defaultAddressingSummary",
+          "hasMore",
+          "pendingRoomWrite",
+          "refusals",
+          "encryptionNotice",
+          "readersSummary"
+        ],
+        "title": "RoomViewVm",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "one room in a domain: title, file link, members and presence, live messages, waiting/refused writes, CV/AD-10 default addressees, and plaintext notice",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id",
+          "/actor_id"
+        ],
+        "words": [
+          "rooms",
+          "remove-member"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.remove_member",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.remove_member` input (owner removes a non-owner person or agent).",
+        "properties": {
+          "actor_id": {
+            "type": "string"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "actor_id"
+        ],
+        "title": "RoomRemoveMemberInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "remove a non-owner person or agent from a room as its owner through rooms.remove_member",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id",
+          "/title"
+        ],
+        "words": [
+          "rooms",
+          "rename"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.rename",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.rename` input.",
+        "properties": {
+          "room_id": {
+            "type": "string"
+          },
+          "supersede_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "title"
+        ],
+        "title": "RoomRenameInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "rename a room as its owner",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id",
+          "/body"
+        ],
+        "words": [
+          "rooms",
+          "send"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.send",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.send` input: post a message to a room (works offline).",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "expected_to_actors": {
+            "description": "Addressees shown to the person before pressing Send (C6-REQ-08).\nWhen present and current CV/AD-10 resolution differs, `rooms.send`\nrefuses with `rooms.addressees_changed` without writing a message.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "mentions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "metadata": true,
+          "reply_to_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "speech_to_agent": {
+            "default": false,
+            "type": "boolean"
+          },
+          "supersede_commit_id": {
+            "description": "Optional refused commit id superseded by this retry.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "body"
+        ],
+        "title": "RoomSendInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.send` answer.",
+        "properties": {
+          "commitId": {
+            "type": "string"
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "messageId": {
+            "type": "string"
+          },
+          "roomId": {
+            "type": "string"
+          },
+          "toActors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "roomId",
+          "messageId",
+          "commitId",
+          "toActors",
+          "delivery"
+        ],
+        "title": "RoomSendAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "send a message to a room as the person with CV/AD-10 addressees; works offline",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/room_id"
+        ],
+        "words": [
+          "rooms",
+          "set-presence"
+        ]
+      },
+      "concise": [],
+      "effect": "write",
+      "id": "rooms.set_presence",
+      "input": {
+        "$defs": {
+          "DomainTarget": {
+            "additionalProperties": false,
+            "description": "`(server, domain)`: the one domain a caller asks about (INV-1).",
+            "properties": {
+              "domain": {
+                "description": "The domain's name.",
+                "type": "string"
+              },
+              "server": {
+                "description": "The agents server's base URL, as the device was paired with it.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`rooms.set_presence` input.",
+        "properties": {
+          "present": {
+            "type": "boolean"
+          },
+          "room_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/$defs/DomainTarget"
+          }
+        },
+        "required": [
+          "target",
+          "room_id",
+          "present"
+        ],
+        "title": "RoomPresenceInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "RoomDelivery": {
+            "description": "Delivery state of a room write or message.",
+            "oneOf": [
+              {
+                "const": "confirmed",
+                "description": "Accepted by the server (or loaded from synced state).",
+                "type": "string"
+              },
+              {
+                "const": "waiting",
+                "description": "Queued in the local replica outbox while offline or syncing.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "Refused by the server; a human sentence explains why and the text is kept.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "Answer for room state-changing commands (`rename`, `archive`, `invite`,\n`leave`, `remove_member`, `mark_read`, `set_presence`).",
+        "properties": {
+          "commitId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery": {
+            "$ref": "#/$defs/RoomDelivery"
+          },
+          "roomId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "roomId",
+          "delivery"
+        ],
+        "title": "RoomChangedAnswer",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "publish or clear this device's live presence in a room",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [],
         "words": [
           "sessions",
@@ -26844,6 +31429,119 @@
       "wire_forbid": [],
       "wire_gate": false,
       "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "window",
+          "show"
+        ]
+      },
+      "concise": [],
+      "effect": "present",
+      "id": "window.show",
+      "input": {
+        "$defs": {
+          "WirePair": {
+            "additionalProperties": false,
+            "description": "A `(server, domain)` pair (SR-7): never a bare domain name.",
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "server": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "server",
+              "domain"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.show`'s input (CV/AD-7): one domain (`target`) and **exactly one**\nof `node`, `path`, `search` or `cypher`.",
+        "properties": {
+          "cypher": {
+            "description": "A read-only openCypher query to place in the composer and run for\n`target`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "A graph node id in `target` to show in the window.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "A plain relative file or folder path in one of `target`'s drives.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "search": {
+            "description": "Plain search text to put into the search bar for `target` (data only;\nnever run as a bar command).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/$defs/WirePair",
+            "description": "The domain to show in keeper's window (`{ server, domain }`)."
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "title": "WindowShowInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$defs": {
+          "WindowShowStatus": {
+            "description": "What `window.show` answers: always `\"shown\"`, never a title, count, row or\nwhether the window came forward.",
+            "enum": [
+              "shown"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`window.show`'s one output (C3-REQ-07, CV/AD-7): `{\"status\":\"shown\"}` alone.",
+        "properties": {
+          "status": {
+            "$ref": "#/$defs/WindowShowStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "WindowShowOutput",
+        "type": "object"
+      },
+      "page": null,
+      "proposal": "none",
+      "scope": {
+        "domain": "/target"
+      },
+      "summary": "show one node, file path, plain search or read-only Cypher query of a domain in keeper's window; answers only shown and returns no data",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": true
     },
     {
       "cli": {

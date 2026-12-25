@@ -11,6 +11,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
 keeper-oidc = { path = "../keeper-oidc" }
 matrix-sdk = { workspace = true }

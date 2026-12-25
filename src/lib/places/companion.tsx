@@ -108,7 +108,8 @@ export interface CompanionSessions {
   takeOut: typeof takeOut;
 }
 
-export interface CompanionPlaceState extends Omit<CompanionState, "wanted" | "told"> {
+export interface CompanionPlaceState
+  extends Omit<CompanionState, "wanted" | "told" | "settings" | "settingsSeq" | "keepSeq"> {
   /** Absent until they were read. */
   sessions?: CompanionSessions | null;
   /** Graph index of saved conversation files, keyed by `(t3_environment, t3_project, t3_thread)`. */

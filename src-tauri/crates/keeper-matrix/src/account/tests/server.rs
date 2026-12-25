@@ -94,6 +94,8 @@ fn no_span_takes_down_every_argument() {
     let mut sources = crate::testing::sources();
     for sibling in [
         "keeper-core",
+        "keeper-notes",
+        "keeper-agents",
         "keeper-hq-client",
         "keeper-oidc",
         "keeper-telemetry",

@@ -42,9 +42,11 @@ pub mod run;
 pub mod saved;
 pub mod send;
 pub mod settings;
+pub mod speech;
 pub mod status;
 pub mod transcript;
 pub mod window;
+pub mod workflows;
 
 #[cfg(feature = "module")]
 pub mod module;
@@ -82,6 +84,11 @@ pub enum Fault {
     LinkNotPaired,
     /// The linked environment's machine did not answer (asleep or offline; `UNAVAILABLE`).
     PeerUnreachable,
+    /// Local speech dictation failed or was refused (CV/AD-14, C2-REQ-21).
+    Speech {
+        kind: speech::SpeechRefusal,
+        sentence: String,
+    },
     /// An input the operation cannot take (`INVALID_ARGUMENT`): the field
     /// and what is wrong with it.
     Invalid { field: &'static str, detail: String },
@@ -99,6 +106,7 @@ impl Fault {
             Self::UnknownThread => keeper_companion_api::UNKNOWN_THREAD,
             Self::LinkNotPaired => keeper_companion_api::LINK_NOT_PAIRED,
             Self::PeerUnreachable => keeper_companion_api::PEER_UNREACHABLE,
+            Self::Speech { kind, .. } => kind.as_str(),
             Self::Invalid { field, .. } => field,
         }
     }
@@ -115,6 +123,7 @@ pub struct Companion {
     index: index::Slot,
     history: history::Slot,
     transcripts: transcript::Slot,
+    workflows: workflows::Slot,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,6 +142,7 @@ impl Companion {
             index: index::Slot::default(),
             history: history::Slot::default(),
             transcripts: transcript::Slot::default(),
+            workflows: workflows::Slot::default(),
         })
     }
 
@@ -185,6 +195,12 @@ impl Companion {
     #[must_use]
     pub fn transcripts(&self) -> &transcript::Slot {
         &self.transcripts
+    }
+
+    /// Active local workflows stream and answer deduplication state.
+    #[must_use]
+    pub fn workflows(&self) -> &workflows::Slot {
+        &self.workflows
     }
 
     /// History's memory across restarts. It reads this device's store on the

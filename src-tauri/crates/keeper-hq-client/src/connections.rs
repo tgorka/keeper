@@ -26,7 +26,7 @@ use keeper_settings_api::connections::{choices, Choice, Keep, CAPABILITY, JOB_KI
 
 use crate::left_out::Held;
 use crate::{lock, sessions, Hq};
-use keeper_core::notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 
 const NOT_HERE: &str =
     "This drive's settings are not on this device yet. They come with its next sync.";

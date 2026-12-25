@@ -24,17 +24,34 @@
 //! - No job may name a file, command, model, tool or permission: `refs` must be
 //!   empty, `input_blob` absent, `params` restricted to `{workflow, version,
 //!   input}`, and inline input bounded at 16 KiB.
+//! - Before `t3 workflow start` (and on any re-attach by key), the runner
+//!   stamps `"keeper": {"domain": "<claimed domain>", "job_id": "<job id>"}`
+//!   into the input so a workflow knows for sure which domain its job came
+//!   from. Any job whose `params.input` already contains a `"keeper"` key is
+//!   refused `workflow.run.invalid_input` before anything starts; the 16 KiB
+//!   bound applies to the person's part and the stamp comes on top.
 //! - `t3` is always spawned directly with an argument vector (never a shell).
 //! - Credentials are read only from a `0600` file or an environment variable,
 //!   never an argv flag, never logged, and stripped (along with
 //!   `OP_SERVICE_ACCOUNT_TOKEN`) from `t3`'s environment.
+//! - Optional proposer credential (epic-workflows 5.5b, variant B): a domain
+//!   may configure `[domain.proposer]` (`actor`, `client`, `token_file` or
+//!   `token_env`, `reviewers`) and opt individual `[[domain.allow]]` rules in
+//!   with `may_suggest = true` (off by default). The proposer token is held by
+//!   the runner alone, stripped from `t3`'s environment, and never logged or
+//!   placed in notes/health files. A finished run's `result.suggestions` array
+//!   (`{domain, drive, entry_id, revision, folder?, tags?, reason}` — see
+//!   [`crate::workflows_proposer`] for the full shape and bounds) is validated
+//!   against the proposer's synced replica before submitting same-drive
+//!   `files.propose` moves and drive-topic `graph.propose` tags under
+//!   deterministic ULIDs derived from `(domain, job_id, entry_id, kind)`.
 //! - Job inputs are never logged.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use keeper_jobs::queue::EntryState;
@@ -43,10 +60,7 @@ use keeper_jobs::{Jobs, JobsError, Outcome, NODES_VARIABLE, PAGE_VARIABLE};
 use keeper_jobs_api::command::Descriptor;
 use keeper_jobs_api::model::{AttemptId, Job, JobState, RunsOn};
 use keeper_jobs_api::{canonical, LIMITS};
-use keeper_ports::{
-    Link, LinkState, Replica, ReplicaError, ReplicaSpec, Source, StoreSlot, WindowBase,
-};
-use keeper_replica::transfer::discovery_body;
+use keeper_ports::{Link, LinkState, Replica, ReplicaSpec, Source, StoreSlot, WindowBase};
 use keeper_replica::SyncularReplica;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -57,15 +71,23 @@ use tokio::task::JoinSet;
 
 use crate::files;
 use crate::output::Printer;
-use crate::{EXIT_CONFIG, EXIT_FAILURE, EXIT_OK};
+use crate::runner_common::{
+    check_health_file, err_config, err_failure, has_control_char, load_token, now_ms,
+    read_config_text, sanitize_single_line, sentence, sleep_or_shutdown, truncate_utf8,
+    verify_domain_admitted, wait_for_shutdown_signal, write_json_atomic, BackoffState,
+    ALWAYS_STRIPPED_ENV_VARS,
+};
+use crate::workflows_proposer::{
+    format_outcome_note, ProposalBatchOutcome, ProposerConfig, ProposerHandle, StopReason,
+    MAX_REVIEWERS,
+};
+use crate::{EXIT_FAILURE, EXIT_OK};
 
 const WORKFLOW_KIND: &str = "workflow.run";
 const WORKFLOW_CAPABILITY: &str = "workflow";
 const CONFIG_VERSION: u32 = 1;
 const MAX_CONCURRENT_LIMIT: usize = 32;
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAIM_WAIT: Duration = Duration::from_secs(15);
 const HEALTH_FILENAME: &str = "workflows-health.json";
 const ACTIVE_FILENAME: &str = "workflows-active.json";
@@ -74,11 +96,6 @@ const ERR_INVALID_INPUT: &str = "workflow.run.invalid_input";
 const ERR_UNKNOWN_WORKFLOW: &str = "workflow.run.unknown_workflow";
 const ERR_FAILED: &str = "workflow.run.failed";
 const ERR_RUNNER_UNAVAILABLE: &str = "workflow.run.runner_unavailable";
-
-/// Sensitive environment variables always stripped from every `t3` child
-/// process in addition to domain `token_env` variables (`op run` leaves
-/// `OP_SERVICE_ACCOUNT_TOKEN` in the runner's environment).
-const ALWAYS_STRIPPED_ENV_VARS: &[&str] = &["OP_SERVICE_ACCOUNT_TOKEN"];
 
 const NOTE_MAX_BYTES: usize = LIMITS.note_max_bytes as usize;
 const INLINE_MAX_BYTES: usize = LIMITS.inline_max_bytes as usize;
@@ -185,6 +202,20 @@ struct DomainConfigFile {
     token_env: Option<String>,
     #[serde(default)]
     allow: Vec<AllowedWorkflowFile>,
+    #[serde(default)]
+    proposer: Option<ProposerConfigFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProposerConfigFile {
+    actor: String,
+    client: String,
+    #[serde(default)]
+    token_file: Option<PathBuf>,
+    #[serde(default)]
+    token_env: Option<String>,
+    reviewers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,6 +223,8 @@ struct DomainConfigFile {
 struct AllowedWorkflowFile {
     workflow: String,
     versions: Vec<String>,
+    #[serde(default)]
+    may_suggest: bool,
 }
 
 /// Validated, immutable runner configuration loaded once at startup.
@@ -221,6 +254,8 @@ struct DomainConfig {
     client: String,
     token: String,
     allowlist: BTreeMap<String, BTreeSet<String>>,
+    suggest_allowlist: BTreeMap<String, BTreeSet<String>>,
+    proposer: Option<ProposerConfig>,
 }
 
 impl DomainConfig {
@@ -228,6 +263,14 @@ impl DomainConfig {
         self.allowlist
             .get(workflow)
             .is_some_and(|versions| versions.contains(version))
+    }
+
+    fn may_suggest(&self, workflow: &str, version: &str) -> bool {
+        self.proposer.is_some()
+            && self
+                .suggest_allowlist
+                .get(workflow)
+                .is_some_and(|versions| versions.contains(version))
     }
 }
 
@@ -338,69 +381,8 @@ pub(crate) fn main(args: Args, printer: &Printer) -> u8 {
     code
 }
 
-fn sentence(answer: &Value) -> String {
-    if answer["ok"] == true {
-        if let Some(detail) = answer["detail"].as_str() {
-            return detail.to_owned();
-        }
-        return "ok".to_owned();
-    }
-    let code = answer["code"].as_str().unwrap_or("error");
-    let detail = answer["error"]
-        .as_str()
-        .or_else(|| answer["detail"].as_str())
-        .unwrap_or("failed");
-    format!("{code}: {detail}")
-}
-
-fn err_config(code: &str, message: &str) -> (u8, Value) {
-    (EXIT_CONFIG, files::failure(code, message))
-}
-
-fn err_failure(code: &str, message: &str) -> (u8, Value) {
-    (EXIT_FAILURE, files::failure(code, message))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
-}
-
 fn check_health(path: &Path, max_age_ms: u64) -> Result<Value, (u8, Value)> {
-    let bytes = std::fs::read(path).map_err(|_| {
-        err_failure(
-            "unhealthy",
-            "workflow runner health file is missing or unreadable",
-        )
-    })?;
-    let snapshot: HealthSnapshot = serde_json::from_slice(&bytes)
-        .map_err(|_| err_failure("unhealthy", "workflow runner health file is malformed"))?;
-    let now = now_ms();
-    let age_ms = now.saturating_sub(snapshot.updated_at_ms);
-    if !snapshot.ok {
-        return Err(err_failure(
-            "unhealthy",
-            "workflow runner reported unhealthy",
-        ));
-    }
-    if age_ms > max_age_ms {
-        return Err(err_failure(
-            "stale",
-            &format!("workflow runner health file is stale ({age_ms} ms > {max_age_ms} ms)"),
-        ));
-    }
-    Ok(json!({
-        "ok": true,
-        "detail": format!("healthy ({} active, {} ms ago)", snapshot.active, age_ms),
-        "pid": snapshot.pid,
-        "updated_at_ms": snapshot.updated_at_ms,
-        "age_ms": age_ms,
-        "domains": snapshot.domains,
-        "active": snapshot.active,
-    }))
+    check_health_file(path, max_age_ms, "workflow runner")
 }
 
 fn run_command(
@@ -434,21 +416,7 @@ fn run_command(
 }
 
 fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
-    use std::io::Read as _;
-    let mut raw = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut raw))
-        .map_err(|e| {
-            err_config(
-                "config",
-                &format!("cannot read config {}: {e}", path.display()),
-            )
-        })?;
-    if raw.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(err_config("config", "config file exceeds 1 MiB"));
-    }
-    let text = String::from_utf8(raw)
-        .map_err(|_| err_config("config", "config file is not valid UTF-8"))?;
+    let text = read_config_text(path)?;
     let parsed: ConfigFile = toml::from_str(&text)
         .map_err(|e| err_config("config", &format!("invalid config TOML: {e}")))?;
 
@@ -549,51 +517,88 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
                 &format!("domain `{}` needs `actor` and `client`", entry.name),
             ));
         }
-        let token = match (&entry.token_file, &entry.token_env) {
-            (Some(file), None) => files::token_from_file(file).map_err(|v| (EXIT_CONFIG, v))?,
-            (None, Some(env_name)) => {
-                if env_name.trim().is_empty() {
-                    return Err(err_config(
-                        "config",
-                        &format!("domain `{}` has empty `token_env`", entry.name),
-                    ));
-                }
-                secret_env_vars.push(env_name.clone());
-                let raw_tok = std::env::var(env_name).map_err(|_| {
-                    err_config(
-                        "config",
-                        &format!("environment variable `{env_name}` is not set"),
-                    )
-                })?;
-                let trimmed = raw_tok.trim();
-                if trimmed.is_empty() {
-                    return Err(err_config(
-                        "config",
-                        &format!("environment variable `{env_name}` is empty"),
-                    ));
-                }
-                trimmed.to_owned()
-            }
-            (Some(_), Some(_)) => {
+        let token = load_token(
+            entry.token_file.as_ref(),
+            entry.token_env.as_ref(),
+            &format!("domain `{}`", entry.name),
+            &mut secret_env_vars,
+        )?;
+        let proposer = if let Some(p) = entry.proposer {
+            if p.actor.trim().is_empty()
+                || p.actor != p.actor.trim()
+                || has_control_char(&p.actor)
+                || p.client.trim().is_empty()
+                || p.client != p.client.trim()
+                || has_control_char(&p.client)
+            {
                 return Err(err_config(
                     "config",
                     &format!(
-                        "domain `{}` must set only one of `token_file` or `token_env`",
+                        "domain `{}` proposer needs trimmed `actor` and `client`",
                         entry.name
                     ),
                 ));
             }
-            (None, None) => {
+            if p.actor == entry.actor || p.client == entry.client {
                 return Err(err_config(
                     "config",
                     &format!(
-                        "domain `{}` must set `token_file` or `token_env`",
+                        "domain `{}` proposer must use a distinct `actor` and `client` from the workflow credential",
                         entry.name
                     ),
                 ));
             }
+            if p.reviewers.is_empty() || p.reviewers.len() > MAX_REVIEWERS {
+                return Err(err_config(
+                    "config",
+                    &format!(
+                        "domain `{}` proposer `reviewers` must list between 1 and {MAX_REVIEWERS} actors",
+                        entry.name
+                    ),
+                ));
+            }
+            let mut reviewers_set = BTreeSet::new();
+            for reviewer in p.reviewers {
+                if reviewer.trim().is_empty()
+                    || reviewer != reviewer.trim()
+                    || has_control_char(&reviewer)
+                {
+                    return Err(err_config(
+                        "config",
+                        &format!(
+                            "domain `{}` proposer has an invalid reviewer actor id",
+                            entry.name
+                        ),
+                    ));
+                }
+                if !reviewers_set.insert(reviewer) {
+                    return Err(err_config(
+                        "config",
+                        &format!(
+                            "domain `{}` proposer `reviewers` must not contain duplicates",
+                            entry.name
+                        ),
+                    ));
+                }
+            }
+            let p_token = load_token(
+                p.token_file.as_ref(),
+                p.token_env.as_ref(),
+                &format!("domain `{}` proposer", entry.name),
+                &mut secret_env_vars,
+            )?;
+            Some(ProposerConfig {
+                actor: p.actor,
+                client: p.client,
+                token: p_token,
+                reviewers: reviewers_set.into_iter().collect(),
+            })
+        } else {
+            None
         };
+
         let mut allowlist: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut suggest_allowlist: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for rule in entry.allow {
             if !is_safe_workflow_name(&rule.workflow) {
                 return Err(err_config(
@@ -613,9 +618,18 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
                     ),
                 ));
             }
-            let set = allowlist.entry(rule.workflow).or_default();
-            for ver in rule.versions {
-                if !is_safe_version(&ver) {
+            if rule.may_suggest && proposer.is_none() {
+                return Err(err_config(
+                    "config",
+                    &format!(
+                        "domain `{}` allows suggestions for `{}` without a `[domain.proposer]` credential",
+                        entry.name, rule.workflow
+                    ),
+                ));
+            }
+            let set = allowlist.entry(rule.workflow.clone()).or_default();
+            for ver in &rule.versions {
+                if !is_safe_version(ver) {
                     return Err(err_config(
                         "config",
                         &format!(
@@ -624,7 +638,13 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
                         ),
                     ));
                 }
-                set.insert(ver);
+                set.insert(ver.clone());
+            }
+            if rule.may_suggest {
+                let sset = suggest_allowlist.entry(rule.workflow).or_default();
+                for ver in rule.versions {
+                    sset.insert(ver);
+                }
             }
         }
         domains.push(DomainConfig {
@@ -634,6 +654,8 @@ fn load_config(path: &Path) -> Result<RunnerConfig, (u8, Value)> {
             client: entry.client,
             token,
             allowlist,
+            suggest_allowlist,
+            proposer,
         });
     }
 
@@ -660,16 +682,25 @@ struct OpenedDomain {
     cfg: DomainConfig,
     source: Source,
     jobs: Jobs,
+    proposer: Option<Arc<ProposerHandle>>,
     pages_held: Mutex<Vec<String>>,
     nodes_set: Mutex<bool>,
     declared: Mutex<bool>,
     admitted: Mutex<bool>,
-    backoff: Mutex<Duration>,
-    next_try: Mutex<Instant>,
+    backoff: BackoffState,
 }
 
 impl OpenedDomain {
     fn open(cfg: DomainConfig, state: &Path, poll_interval: Duration) -> Result<Self, (u8, Value)> {
+        let proposer = match &cfg.proposer {
+            Some(pcfg) => Some(Arc::new(ProposerHandle::open(
+                &cfg.name,
+                &cfg.url,
+                pcfg.clone(),
+                state,
+            )?)),
+            None => None,
+        };
         let replica = SyncularReplica::open(ReplicaSpec {
             database: cfg.name.clone(),
             path: state.join(format!("{}.sqlite", cfg.name)),
@@ -697,16 +728,19 @@ impl OpenedDomain {
             cfg,
             source,
             jobs,
+            proposer,
             pages_held: Mutex::new(Vec::new()),
             nodes_set: Mutex::new(false),
             declared: Mutex::new(false),
             admitted: Mutex::new(false),
-            backoff: Mutex::new(poll_interval),
-            next_try: Mutex::new(Instant::now()),
+            backoff: BackoffState::new(poll_interval),
         })
     }
 
     fn close(&self) {
+        if let Some(proposer) = &self.proposer {
+            proposer.close();
+        }
         self.source.replica.close();
         let _ = self.source.replica.join();
     }
@@ -720,38 +754,13 @@ impl OpenedDomain {
         // Check discovery at least once to make sure this credential opens this domain.
         let need_admit = self.admitted.lock().map_or(true, |g| !*g);
         if need_admit {
-            match discovery_body(&self.cfg.url, &self.cfg.token, REQUEST_TIMEOUT) {
-                Ok(body) => {
-                    let listed =
-                        body.get("databases")
-                            .and_then(Value::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter().any(|entry| {
-                                    entry.get("name").and_then(Value::as_str)
-                                        == Some(self.cfg.name.as_str())
-                                })
-                            });
-                    if !listed {
-                        return Err(format!(
-                            "credential does not open domain `{}`",
-                            self.cfg.name
-                        ));
-                    }
+            match verify_domain_admitted(&self.cfg.url, &self.cfg.token, &self.cfg.name)? {
+                true => {
                     if let Ok(mut g) = self.admitted.lock() {
                         *g = true;
                     }
                 }
-                Err(
-                    ReplicaError::Rejected { code, .. }
-                    | ReplicaError::Remote {
-                        code,
-                        retryable: false,
-                        ..
-                    },
-                ) => {
-                    return Err(format!("discovery refused ({code})"));
-                }
-                Err(_) => return Ok(false),
+                false => return Ok(false),
             }
         }
 
@@ -842,29 +851,15 @@ impl OpenedDomain {
     }
 
     fn reset_backoff(&self, poll_interval: Duration) {
-        if let Ok(mut b) = self.backoff.lock() {
-            *b = poll_interval;
-        }
-        if let Ok(mut next) = self.next_try.lock() {
-            *next = Instant::now();
-        }
+        self.backoff.reset(poll_interval);
     }
 
     fn bump_backoff(&self, max: Duration) {
-        let next_wait = if let Ok(mut b) = self.backoff.lock() {
-            let current = *b;
-            *b = (current.saturating_mul(2)).min(max);
-            current
-        } else {
-            max
-        };
-        if let Ok(mut next) = self.next_try.lock() {
-            *next = Instant::now() + next_wait;
-        }
+        self.backoff.bump(max);
     }
 
     fn is_due(&self) -> bool {
-        self.next_try.lock().map_or(true, |t| Instant::now() >= *t)
+        self.backoff.is_due()
     }
 }
 
@@ -1128,36 +1123,6 @@ async fn run_loop(
         "detail": "workflow runner stopped cleanly",
         "domains": domain_names,
     }))
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sigint = signal(SignalKind::interrupt()).ok();
-        match (&mut sigterm, &mut sigint) {
-            (Some(t), Some(i)) => {
-                tokio::select! {
-                    _ = t.recv() => {}
-                    _ = i.recv() => {}
-                }
-            }
-            (Some(t), None) => {
-                let _ = t.recv().await;
-            }
-            (None, Some(i)) => {
-                let _ = i.recv().await;
-            }
-            (None, None) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 struct JobTaskContext {
@@ -1882,13 +1847,161 @@ async fn run_job(mut ctx: JobTaskContext, job: Job, attempt_id: AttemptId, resum
                         }
                     }
                     "completed" | "skipped" => {
-                        let result = build_result(
+                        if is_cancel_requested_locally(&ctx.domain, &job.id).await {
+                            drive_release(&ctx.domain, &job.id, &attempt_id, &mut ctx.shutdown)
+                                .await;
+                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                            return;
+                        }
+                        let raw_suggestions = view
+                            .run
+                            .result
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .and_then(|o| o.get("suggestions"))
+                            .cloned();
+
+                        let mut proposer_outcome: Option<ProposalBatchOutcome> = None;
+                        let mut ignored_suggestions = false;
+
+                        if let Some(suggestions) = raw_suggestions {
+                            if ctx
+                                .domain
+                                .cfg
+                                .may_suggest(&validated.workflow, &validated.version)
+                            {
+                                if let Some(proposer) = ctx.domain.proposer.as_ref().map(Arc::clone)
+                                {
+                                    // Verify cancel status with the server right before
+                                    // submitting any proposals.
+                                    match renew_attempt(&ctx.domain, &job.id, &attempt_id).await {
+                                        RenewOutcome::CancelRequested => {
+                                            drive_release(
+                                                &ctx.domain,
+                                                &job.id,
+                                                &attempt_id,
+                                                &mut ctx.shutdown,
+                                            )
+                                            .await;
+                                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                            return;
+                                        }
+                                        RenewOutcome::Lost => {
+                                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                            return;
+                                        }
+                                        RenewOutcome::Ok | RenewOutcome::Transient => {}
+                                    }
+
+                                    let jid = job.id.clone();
+                                    let expected_drive = validated.expected_drive.clone();
+                                    let d_check = Arc::clone(&ctx.domain);
+                                    let shutdown_check = ctx.shutdown.clone();
+                                    // What the lease answers while the proposals
+                                    // are made: a lost or cancelled job stops them.
+                                    let halt = Arc::new(Mutex::new(None::<StopReason>));
+                                    let halt_check = Arc::clone(&halt);
+                                    let mut lost = false;
+                                    let mut making = tokio::task::spawn_blocking(move || {
+                                        proposer.apply_suggestions(
+                                            &jid,
+                                            expected_drive.as_deref(),
+                                            &suggestions,
+                                            || {
+                                                if *shutdown_check.borrow() {
+                                                    return Some(StopReason::Shutdown);
+                                                }
+                                                if let Some(stop) =
+                                                    halt_check.lock().ok().and_then(|h| h.clone())
+                                                {
+                                                    return Some(stop);
+                                                }
+                                                d_check.source.replica.sync_now();
+                                                let cancelled = d_check
+                                                    .jobs
+                                                    .jobs_of(WORKFLOW_KIND)
+                                                    .ok()
+                                                    .and_then(|rows| {
+                                                        rows.into_iter().find(|(j, _)| j.id == jid)
+                                                    })
+                                                    .is_some_and(|(j, _)| {
+                                                        j.cancel_requested_at_ms.is_some()
+                                                    });
+                                                cancelled.then_some(StopReason::Cancelled)
+                                            },
+                                        )
+                                    });
+                                    let made = loop {
+                                        tokio::select! {
+                                            made = &mut making => break made,
+                                            () = tokio::time::sleep(ctx.config.renew_interval) => {}
+                                        }
+                                        let stop =
+                                            match renew_attempt(&ctx.domain, &job.id, &attempt_id)
+                                                .await
+                                            {
+                                                RenewOutcome::CancelRequested => {
+                                                    StopReason::Cancelled
+                                                }
+                                                RenewOutcome::Lost => {
+                                                    lost = true;
+                                                    StopReason::Shutdown
+                                                }
+                                                RenewOutcome::Ok | RenewOutcome::Transient => {
+                                                    continue
+                                                }
+                                            };
+                                        if let Ok(mut halt) = halt.lock() {
+                                            *halt = Some(stop);
+                                        }
+                                    };
+                                    if lost {
+                                        // Another runner holds the job; the ids are the
+                                        // same there, so it finds what was made here.
+                                        ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                        return;
+                                    }
+                                    let batch = made.unwrap_or_else(|_| ProposalBatchOutcome {
+                                        stop: Some(StopReason::FailedHalfWay(
+                                            "proposer task failed".to_owned(),
+                                        )),
+                                        ..ProposalBatchOutcome::default()
+                                    });
+
+                                    match batch.stop {
+                                        Some(StopReason::Shutdown) => return,
+                                        Some(StopReason::Cancelled) => {
+                                            drive_release(
+                                                &ctx.domain,
+                                                &job.id,
+                                                &attempt_id,
+                                                &mut ctx.shutdown,
+                                            )
+                                            .await;
+                                            ctx.active_store.remove(&ctx.domain.cfg.name, &job.id);
+                                            return;
+                                        }
+                                        _ => {
+                                            proposer_outcome = Some(batch);
+                                        }
+                                    }
+                                }
+                            } else if !suggestions.is_null()
+                                && suggestions.as_array().is_none_or(|a| !a.is_empty())
+                            {
+                                ignored_suggestions = true;
+                            }
+                        }
+
+                        let result = build_result_with_proposals(
                             &view,
                             &validated.workflow,
                             &validated.version,
                             &run_id,
                             run_url.as_deref(),
                             false,
+                            proposer_outcome.as_ref(),
+                            ignored_suggestions,
                         );
                         send_complete(
                             &ctx.domain,
@@ -2321,16 +2434,6 @@ async fn drive_release(
     }
 }
 
-async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    if *shutdown.borrow() {
-        return true;
-    }
-    tokio::select! {
-        _ = shutdown.changed() => *shutdown.borrow(),
-        _ = tokio::time::sleep(duration) => false,
-    }
-}
-
 enum RenewOutcome {
     Ok,
     CancelRequested,
@@ -2492,6 +2595,7 @@ struct ValidatedJobInput {
     workflow: String,
     version: String,
     input_json: String,
+    expected_drive: Option<String>,
 }
 
 fn validate_job_input(
@@ -2558,9 +2662,9 @@ fn validate_job_input(
             "workflow or version is not on this domain's allowlist",
         ));
     }
-    let payload_obj = match params.get("input") {
-        None => Value::Object(Map::new()),
-        Some(obj @ Value::Object(_)) => obj.clone(),
+    let mut payload_map = match params.get("input") {
+        None => Map::new(),
+        Some(Value::Object(obj)) => obj.clone(),
         Some(_) => {
             return Err((
                 ERR_INVALID_INPUT,
@@ -2568,25 +2672,48 @@ fn validate_job_input(
             ));
         }
     };
-    let input_json = serde_json::to_string(&payload_obj).map_err(|_| {
+    if payload_map.contains_key("keeper") {
+        return Err((
+            ERR_INVALID_INPUT,
+            "workflow params.input must not contain reserved key \"keeper\"",
+        ));
+    }
+    let person_json = serde_json::to_string(&Value::Object(payload_map.clone())).map_err(|_| {
         (
             ERR_INVALID_INPUT,
             "workflow params.input could not be encoded",
         )
     })?;
-    if input_json.len() > INLINE_MAX_BYTES {
+    if person_json.len() > INLINE_MAX_BYTES {
         return Err((ERR_INVALID_INPUT, "workflow params.input exceeds 16 KiB"));
     }
+    let expected_drive = payload_map
+        .get("drive")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    // Stamp the claimed domain and job id after validating the person's 16 KiB
+    // input so the workflow knows for sure which domain its job came from.
+    payload_map.insert(
+        "keeper".to_owned(),
+        json!({
+            "domain": domain.name,
+            "job_id": job.id,
+        }),
+    );
+    let input_json = serde_json::to_string(&Value::Object(payload_map)).map_err(|_| {
+        (
+            ERR_INVALID_INPUT,
+            "workflow params.input could not be encoded",
+        )
+    })?;
     Ok(ValidatedJobInput {
         workflow: workflow.to_owned(),
         version: version.to_owned(),
         input_json,
+        expected_drive,
     })
-}
-
-fn has_control_char(text: &str) -> bool {
-    text.chars()
-        .any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
 }
 
 fn is_safe_identifier(text: &str, max_bytes: usize) -> bool {
@@ -2640,48 +2767,6 @@ struct NoteQuestion {
     id: String,
     prompt: String,
     url: Option<String>,
-}
-
-fn sanitize_single_line(text: &str, max_bytes: usize, fallback: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(max_bytes));
-    let mut prev_space = true;
-    for ch in text.chars() {
-        let code = ch as u32;
-        if code < 0x20 || code == 0x7f || ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        return truncate_utf8(fallback, max_bytes);
-    }
-    truncate_utf8(trimmed, max_bytes)
-}
-
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    const ELLIPSIS: &str = "…";
-    if max_bytes <= ELLIPSIS.len() {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        return text[..end].to_owned();
-    }
-    let budget = max_bytes - ELLIPSIS.len();
-    let mut end = budget;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{}", text[..end].trim_end(), ELLIPSIS)
 }
 
 fn build_note(
@@ -2838,13 +2923,31 @@ fn build_result(
     run_url: Option<&str>,
     cancelled: bool,
 ) -> Value {
+    build_result_with_proposals(
+        view, workflow, version, run_id, run_url, cancelled, None, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_result_with_proposals(
+    view: &T3RunView,
+    workflow: &str,
+    version: &str,
+    run_id: &str,
+    run_url: Option<&str>,
+    cancelled: bool,
+    proposer_outcome: Option<&ProposalBatchOutcome>,
+    ignored_suggestions: bool,
+) -> Value {
     let raw_result = view.run.result.as_ref().and_then(Value::as_object);
+    let proposer_partial = proposer_outcome.is_some_and(|o| o.stop.is_some() || o.dropped > 0);
     let state = if cancelled {
         "cancelled"
-    } else if raw_result
-        .and_then(|o| o.get("state"))
-        .and_then(Value::as_str)
-        == Some("partial")
+    } else if proposer_partial
+        || raw_result
+            .and_then(|o| o.get("state"))
+            .and_then(Value::as_str)
+            == Some("partial")
     {
         "partial"
     } else {
@@ -2892,7 +2995,27 @@ fn build_result(
     }
 
     let mut proposals: Vec<Value> = Vec::new();
-    if let Some(arr) = raw_result
+    let mut seen_proposals: HashSet<(String, String)> = HashSet::new();
+    if let Some(batch) = proposer_outcome {
+        for p in &batch.made {
+            if !is_token_string(&p.id, 128)
+                || !seen_proposals.insert((p.kind.to_owned(), p.id.clone()))
+            {
+                continue;
+            }
+            let mut entry = Map::new();
+            entry.insert("id".to_owned(), Value::String(p.id.clone()));
+            entry.insert("kind".to_owned(), Value::String(p.kind.to_owned()));
+            let cleaned = p.summary.replace('\0', "");
+            if !cleaned.is_empty() && is_printable_text(&cleaned) {
+                entry.insert(
+                    "summary".to_owned(),
+                    Value::String(truncate_utf8(&cleaned, 512)),
+                );
+            }
+            proposals.push(Value::Object(entry));
+        }
+    } else if let Some(arr) = raw_result
         .and_then(|o| o.get("proposals"))
         .and_then(Value::as_array)
     {
@@ -2906,7 +3029,10 @@ fn build_result(
             let Some(kind) = obj.get("kind").and_then(Value::as_str) else {
                 continue;
             };
-            if !is_token_string(id, 128) || !matches!(kind, "graph" | "file") {
+            if !is_token_string(id, 128)
+                || !matches!(kind, "graph" | "file")
+                || !seen_proposals.insert((kind.to_owned(), id.to_owned()))
+            {
                 continue;
             }
             let mut entry = Map::new();
@@ -2925,7 +3051,7 @@ fn build_result(
         }
     }
 
-    let mut summary = raw_result
+    let base_summary = raw_result
         .and_then(|o| o.get("summary"))
         .and_then(Value::as_str)
         .map(|s| s.replace('\0', ""))
@@ -2936,6 +3062,15 @@ fn build_result(
                 .filter(|d| !d.trim().is_empty())
                 .map(|d| d.replace('\0', ""))
         });
+    let extra_note = proposer_outcome.and_then(format_outcome_note).or_else(|| {
+        ignored_suggestions
+            .then(|| "Suggestions ignored (may_suggest is off for this workflow).".to_owned())
+    });
+    let mut summary = match (base_summary, extra_note) {
+        (Some(base), Some(note)) if !base.trim().is_empty() => Some(format!("{base} {note}")),
+        (_, Some(note)) => Some(note),
+        (base, None) => base,
+    };
 
     let build = |links: &[Value], proposals: &[Value], summary: Option<&str>| -> Value {
         let mut obj = Map::new();
@@ -3238,21 +3373,6 @@ fn write_health(path: &Path, domains: &[String], active: usize) {
     let _ = write_json_atomic(path, &snapshot, 0o644);
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T, mode: u32) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), now_ms()));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
-    }
-    std::fs::rename(&tmp, path)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -3273,6 +3393,8 @@ mod tests {
             client: "workflow-alpha.runner".to_owned(),
             token: "secret-token".to_owned(),
             allowlist,
+            suggest_allowlist: BTreeMap::new(),
+            proposer: None,
         }
     }
 
@@ -3397,6 +3519,100 @@ mod tests {
     }
 
     #[test]
+    fn stamps_claimed_domain_and_job_id_and_leaves_caller_keys_unchanged() {
+        let domain = sample_domain(&[("inbox-triage", &["1"])]);
+        let job = job_with_input(Some(json!({
+            "refs": [],
+            "params": {
+                "workflow": "inbox-triage",
+                "version": "1",
+                "input": {
+                    "target": "notes/inbox",
+                    "dry_run": true,
+                    "limit": 5
+                }
+            }
+        })));
+        let validated = validate_job_input(&job, &domain).expect("valid input accepted");
+        let decoded: Value = serde_json::from_str(&validated.input_json).unwrap();
+        assert_eq!(
+            decoded["keeper"],
+            json!({
+                "domain": domain.name,
+                "job_id": job.id,
+            })
+        );
+        // All caller keys stay unchanged; no extra keys beyond the stamp.
+        assert_eq!(decoded["target"], "notes/inbox");
+        assert_eq!(decoded["dry_run"], true);
+        assert_eq!(decoded["limit"], 5);
+        assert_eq!(decoded.as_object().unwrap().len(), 4);
+
+        // Empty/omitted params.input still gets stamped.
+        let omitted = job_with_input(Some(json!({
+            "refs": [],
+            "params": { "workflow": "inbox-triage", "version": "1" }
+        })));
+        let validated_omitted =
+            validate_job_input(&omitted, &domain).expect("omitted input accepted");
+        let decoded_omitted: Value = serde_json::from_str(&validated_omitted.input_json).unwrap();
+        assert_eq!(
+            decoded_omitted,
+            json!({
+                "keeper": {
+                    "domain": domain.name,
+                    "job_id": omitted.id,
+                }
+            })
+        );
+
+        // The 16 KiB bound applies to the person's input; the keeper stamp comes on top.
+        let envelope_overhead = canonical(&json!({
+            "refs": [],
+            "params": { "workflow": "inbox-triage", "version": "1", "input": { "p": "" } }
+        }))
+        .unwrap()
+        .len();
+        let max_pad = INLINE_MAX_BYTES - envelope_overhead;
+        let at_limit = job_with_input(Some(json!({
+            "refs": [],
+            "params": {
+                "workflow": "inbox-triage",
+                "version": "1",
+                "input": { "p": "a".repeat(max_pad) }
+            }
+        })));
+        let validated_limit =
+            validate_job_input(&at_limit, &domain).expect("16 KiB person input + stamp accepted");
+        assert!(validated_limit.input_json.len() <= INLINE_MAX_BYTES + 256);
+        let decoded_limit: Value = serde_json::from_str(&validated_limit.input_json).unwrap();
+        assert_eq!(decoded_limit["p"].as_str().unwrap().len(), max_pad);
+        assert_eq!(decoded_limit["keeper"]["domain"], domain.name);
+        assert_eq!(decoded_limit["keeper"]["job_id"], at_limit.id);
+    }
+
+    #[test]
+    fn refuses_job_input_containing_reserved_keeper_key() {
+        let domain = sample_domain(&[("inbox-triage", &["1"])]);
+        for bad_keeper in [
+            json!({ "domain": "other-domain", "job_id": "forged" }),
+            json!(null),
+            json!("spoof"),
+        ] {
+            let job = job_with_input(Some(json!({
+                "refs": [],
+                "params": {
+                    "workflow": "inbox-triage",
+                    "version": "1",
+                    "input": { "keeper": bad_keeper, "ok": 1 }
+                }
+            })));
+            let err = validate_job_input(&job, &domain).unwrap_err();
+            assert_eq!(err.0, ERR_INVALID_INPUT);
+        }
+    }
+
+    #[test]
     fn hostile_characters_in_input_values_pass_as_inert_json_data() {
         let domain = sample_domain(&[("inbox-triage", &["1"])]);
         let job = job_with_input(Some(json!({
@@ -3505,6 +3721,7 @@ mod tests {
             workflow: "inbox-triage".to_owned(),
             version: "1".to_owned(),
             input_json: "{}".to_owned(),
+            expected_drive: None,
         };
         let mk = |wf: &str, version: u64| T3RunView {
             run: T3Run {
@@ -3537,5 +3754,170 @@ mod tests {
             r#"{"state":"running","step":"x","run_id":"wf_01"}"#
         )));
         assert!(!note_is_starting(None));
+    }
+
+    #[test]
+    fn load_config_validates_proposer_and_may_suggest_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_wf = dir.path().join("wf.tok");
+        let tok_prop = dir.path().join("prop.tok");
+        std::fs::write(&tok_wf, "wf-secret\n").unwrap();
+        std::fs::write(&tok_prop, "prop-secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tok_wf, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&tok_prop, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let write_cfg = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+
+        // 1. Default: may_suggest omitted -> false; proposer omitted -> None.
+        let p1 = write_cfg(
+            "c1.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+"#,
+                tok_wf.display()
+            ),
+        );
+        let cfg1 = load_config(&p1).unwrap();
+        assert!(!cfg1.domains[0].may_suggest("inbox-triage", "1"));
+        assert!(cfg1.domains[0].proposer.is_none());
+
+        // 2. may_suggest = true without [domain.proposer] is rejected.
+        let p2 = write_cfg(
+            "c2.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display()
+            ),
+        );
+        assert!(load_config(&p2).is_err());
+
+        // 3. Valid [domain.proposer] with token_env records secret_env_vars and sorts reviewers.
+        std::env::set_var("KEEPER_TEST_PROPOSER_TOK_55B", "env-prop-secret");
+        let p3 = write_cfg(
+            "c3.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[domain.proposer]
+actor = "tool:prop"
+client = "tool:prop:1"
+token_env = "KEEPER_TEST_PROPOSER_TOK_55B"
+reviewers = ["bob", "alice"]
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display()
+            ),
+        );
+        let cfg3 = load_config(&p3).unwrap();
+        std::env::remove_var("KEEPER_TEST_PROPOSER_TOK_55B");
+        assert!(cfg3.domains[0].may_suggest("inbox-triage", "1"));
+        assert!(cfg3
+            .secret_env_vars
+            .iter()
+            .any(|v| v == "KEEPER_TEST_PROPOSER_TOK_55B"));
+        let prop = cfg3.domains[0].proposer.as_ref().unwrap();
+        assert_eq!(prop.reviewers, vec!["alice".to_owned(), "bob".to_owned()]);
+        // Debug formatting must never leak the token.
+        assert!(!format!("{prop:?}").contains("env-prop-secret"));
+
+        // 4. Same actor/client as workflow credential is rejected.
+        let p4 = write_cfg(
+            "c4.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[domain.proposer]
+actor = "tool:wf"
+client = "tool:prop:1"
+token_file = "{}"
+reviewers = ["alice"]
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display(),
+                tok_prop.display()
+            ),
+        );
+        assert!(load_config(&p4).is_err());
+
+        // 5. Empty or duplicate reviewers rejected.
+        let p5 = write_cfg(
+            "c5.toml",
+            &format!(
+                r#"
+version = 1
+t3 = "t3"
+[[domain]]
+name = "alpha"
+url = "http://127.0.0.1:1"
+actor = "tool:wf"
+client = "tool:wf:1"
+token_file = "{}"
+[domain.proposer]
+actor = "tool:prop"
+client = "tool:prop:1"
+token_file = "{}"
+reviewers = ["alice", "alice"]
+[[domain.allow]]
+workflow = "inbox-triage"
+versions = ["1"]
+may_suggest = true
+"#,
+                tok_wf.display(),
+                tok_prop.display()
+            ),
+        );
+        assert!(load_config(&p5).is_err());
     }
 }

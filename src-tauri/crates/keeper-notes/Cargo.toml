@@ -1,0 +1,57 @@
+[package]
+name = "keeper-notes"
+description = "Keeper notes domain — frontmatter, space queries, index, search, templates, derivations, text files, TOML key order, and transcript data (zero keeper-core, tokio-free, tauri-free, matrix-free)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["sqlite"]
+sqlite = [
+    "dep:rusqlite",
+    "dep:blake3",
+    "dep:base64",
+    "dep:sha2",
+    "dep:hex",
+    "dep:keeper-files-api",
+]
+
+[dependencies]
+# The knowledge graph's shared contract, for tag normalisation and evidence schemas.
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
+# Evidence packet types shared with the files layer (gated behind `sqlite`).
+keeper-files-api = { path = "../keeper-files-api", optional = true }
+# OKF frontmatter/facts helpers.
+keeper-ported = { path = "../keeper-ported" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+ts-rs = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+# Disposable SQLite search & derivation indexes (gated behind `sqlite`).
+rusqlite = { workspace = true, optional = true }
+# Derived notes chunk identities (AD-261, gated behind `sqlite`).
+blake3 = { workspace = true, optional = true }
+ulid = { workspace = true }
+# The `path:` predicate of the space query language (FR-105).
+globset = { workspace = true }
+# Key-ordered TOML reading (`toml_order`) and media block parsing.
+toml = { workspace = true }
+# Byte-preserving edits of `keeper-media` blocks (AD-354).
+toml_edit = { workspace = true }
+# Base64 vector encoding in derivation sync and evidence snapshots (gated behind `sqlite`).
+base64 = { workspace = true, optional = true }
+# Percent-decoding in markdown link targets.
+percent-encoding = { workspace = true }
+# Content digests for chunk derivations and evidence packets (gated behind `sqlite`).
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

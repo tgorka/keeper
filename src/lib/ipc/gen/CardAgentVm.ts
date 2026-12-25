@@ -48,6 +48,6 @@ integrity: CardKeyVm | null,
 runningOn: string | null, 
 /**
  * Why no host can run it, from the session's latest `run` line while
- * that line says `waiting` (`hesperia — a live host`).
+ * that line says `waiting` (`hazel — a live host`).
  */
 waiting: string | null, };

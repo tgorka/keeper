@@ -17,16 +17,16 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
-use crate::agents::card;
-use crate::agents::label::Label;
-use crate::agents::log::reader::{read_session, SessionLog};
-use crate::agents::log::writer::AppendReceipt;
-use crate::agents::log::{ChunkName, ClaimAction, LineBody, LogLine, LOG_DIR};
-use crate::agents::session::{self, parse_session_agent_toml, SessionAgent};
-use crate::notes::frontmatter::Frontmatter;
 use crate::sessions::model::{ARTIFACTS_DIR, ATTACHMENTS_DIR, WORKSPACE_DIR};
 use crate::sessions::pool::{read_one, PoolFile};
 use crate::sessions::shape::KindTag;
+use keeper_agents::card;
+use keeper_agents::label::Label;
+use keeper_agents::log::reader::{read_session, SessionLog};
+use keeper_agents::log::writer::AppendReceipt;
+use keeper_agents::log::{ChunkName, ClaimAction, LineBody, LogLine, LOG_DIR};
+use keeper_agents::session::{self, parse_session_agent_toml, SessionAgent};
+use keeper_notes::frontmatter::Frontmatter;
 
 /// The index's folder and file inside a zone.
 pub const INDEX_PATH: [&str; 2] = [".keeper", "agents.db"];
@@ -158,7 +158,7 @@ impl SessionRow {
     /// says `waiting` (Q7): that line's detail.
     pub fn waiting(&self) -> Option<&str> {
         match self.run.as_deref() {
-            Some(word) if word == crate::agents::log::RunState::Waiting.as_str() => {
+            Some(word) if word == keeper_agents::log::RunState::Waiting.as_str() => {
                 self.run_detail.as_deref()
             }
             _ => None,
@@ -1203,7 +1203,7 @@ mod tests {
     use ulid::Ulid;
 
     use super::*;
-    use crate::agents::log::{HostSlug, RunBody, RunState, LINE_VERSION};
+    use keeper_agents::log::{HostSlug, RunBody, RunState, LINE_VERSION};
 
     const SESSION: &str = "active/s";
     const CHUNK: &str = "2026-09-30.hesperia.1.jsonl";
@@ -1224,7 +1224,7 @@ mod tests {
         fs::write(
             dir.join(session::FILE_NAME),
             include_str!(
-                "../../tests/fixtures/agents/sessions/active/2026-09-30-release-notes/agent.toml"
+                "../../../keeper-agents/tests/fixtures/agents/sessions/active/2026-09-30-release-notes/agent.toml"
             ),
         )
         .expect("agent.toml");

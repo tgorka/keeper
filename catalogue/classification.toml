@@ -192,6 +192,13 @@ reason = "read: a folder's entries of a held domain from its replica, or with no
 sha256 = "2bb132ee7ed5bf564de1dfde0e356cd95c1a2ce3c7320cd90043ea5c74dc2641"
 
 [[classified]]
+id = "files.live_follow"
+change = "added"
+reviewer = "epic-rooms story 6.6 implementer (Gemini); audit review owed"
+reason = "read stream (CV/AD-12, C6-REQ-14, -15): follows one open live collaborative editing session in keeper's own window (replicated files_live CRDT updates, ephemeral peer presence, role/offline status); wire_refuse rejects every wire/agent caller with files_live.agent_refused because agents never join or watch live files; all sibling files.live_* mutating/presence operations are Effect::Decide (local window only); proposal \"none\", wire_forbid []"
+sha256 = "d92be66707d4723f36f3c403e9e0e61a17dd1e7297ce4eb95bad0c01e10fa89b"
+
+[[classified]]
 id = "files.memory_propose"
 change = "added"
 reviewer = "Independent review by Gemini Neon, follow-up fixes by Codex"
@@ -841,3 +848,108 @@ change = "added"
 reviewer = "graph-modules E06 S5, Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "write (D-92): the rules of one place, whole, blank to take them away, as the edit set_rules of graph.edit, which has no room to describe it: one change over one Guidance node scoped to that place alone, its content and its one guidance_scope edge; at most 8000 characters; before, what they said when they were read, refuses a text written over another one. A program's is a proposal in every write mode but refuse, apply included, whatever it is written on and before the replica is asked (wire_gate rules_gate: ProposeOnly gated_kind:Guidance), by this name, as graph.edit and inside graph.propose alike; to_proposal forwards the edit, which graph.propose plans; the reviewers, the expiry and the caps are graph.propose's; Settings shows the whole text; wire_forbid []"
 sha256 = "2b9b0a27e29e1fb200392bb38d982d72a6508143da9af51f8218b4c1224c1f3d"
+
+[[classified]]
+id = "rooms.list"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "read: lists the person's rooms in one domain at /target, most recently active first, with directory actors and standing refusals; rooms of one domain never appear in another (INV-1); scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "rooms.read"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "read: reads one room in the domain at /target (title, file link, directory-named members and live presence, messages with waiting/refused state, CV/AD-10 default addressees, non-E2EE notice); non-members and other domains answer NOT_FOUND; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "rooms.page"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "read: fetches older messages of one room in the domain at /target through the server's registered roomPage query (capped at 10,000 rows per page); non-members answer NOT_FOUND; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "rooms.follow"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "read stream: emits live room, message, membership, presence, and removal events for the domain at /target or one room within it; MCP exposes no stream; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "rooms.preview_addressees"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "read: resolves CV/AD-10 addressees in Rust for a room's current members before sending, writing nothing; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "93ad41fb5014ecc9432d660cf61073eedfa68fd263fbab3224dbc9c4ca2646fe"
+
+[[classified]]
+id = "rooms.create"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: creates a room in the domain at /target with title, optional file entry, invites, and opening message as the person using pre-granted room ids; reaches doors under the same write policy as sessions.new; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.send"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: appends a message to a room in the domain at /target as the person with CV/AD-10 addressees, matching sessions.send; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.rename"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: renames a room in the domain at /target as its owner, matching sessions.rename; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.archive"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: archives or restores a room in the domain at /target as its owner, matching sessions.archive; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.invite"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: invites people or agents of the same domain at /target into a room as its owner; server enforces domain membership and 64-member cap; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.leave"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: deletes the caller's own non-owner room_members row in the domain at /target; server refuses owners; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.remove_member"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: invokes the server's registered rooms.remove_member command as owner to remove a non-owner person or agent from a room in the domain at /target; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.mark_read"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: updates the caller's own room_members.read_until mark in the domain at /target; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "rooms.set_presence"
+change = "added"
+reviewer = "epic-rooms story 6.3 (keeper-rooms-api), Gemini Neon (High) implementer; independent review owed"
+reason = "write: publishes or clears ephemeral presence on room:<room_id> for this device in the domain at /target; scope Domain, proposal \"none\", wire_forbid []"
+sha256 = "abfd49bcaf6a928e093dfc3f5c66b74b70d0c11dd2f9c089892392f3514f786e"
+
+[[classified]]
+id = "window.show"
+change = "added"
+reviewer = "conversations E03 S2 (CV/AD-7, amending D-51), Gemini Neon implementer; the review lane's check against the built code is owed (R-HQ-18)"
+reason = "present (CV/AD-7, C3-REQ-06..09): shows one node, file path, plain search or read-only Cypher query of one listed domain at /target in keeper's window on this device; answers only {status: \"shown\"} — never a result set, title or count; runs only while wire.surfaces is on, on this device's app or daemon listener, never on serve, never through the web door, and never as a proposal (proposal \"none\"); out-of-reach domain, missing node/path or entity in another domain answer the same NOT_FOUND (unknown_domain) with uniform rate reservation and timing floor; Cypher is gated by graph.cypher check:true (read-only); wire_refuse checks exactly one of node/path/search/cypher; foreground bringing shares open_window's rate bucket"
+sha256 = "4085662895189619051d3c3b3d95154d3643b09c91c1fee7b93c5862faf29727"

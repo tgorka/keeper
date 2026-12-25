@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use keeper_core::notes::index::IndexSnapshot;
 use keeper_core_adapter::notes::{NoteBody, NotesVaults, VaultError};
 use keeper_files::{Files, Layout};
 use keeper_hq_client::{DomainLink, Hq};
+use keeper_notes::index::IndexSnapshot;
 use keeper_notes_api::{CreateAnswer, CreateInput, NoteHit, Revision};
 use keeper_ports::transfer::ScopedFileTransfer;
 use keeper_replica::transfer::{HttpGrants, StoreTransfer, TransferConfig};

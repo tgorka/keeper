@@ -78,6 +78,8 @@ import type { NoteWidgetOptions } from "@/components/notes/editor/note-widget";
 import { logFailure } from "@/lib/failure";
 import type { NoteGalleryVm } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
+import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
+import { applyCodeMirrorExternalContent } from "./minimal-change";
 
 /**
  * Where an edit goes, for a caller that wants the editable pane (Story 51.5).
@@ -163,6 +165,8 @@ export interface MarkdownPreviewOptions {
   editing?: MarkdownEditing;
   /** Optional selection listener for passage comments (story 1.4). */
   onSelection?: (view: EditorView) => void;
+  /** Optional lazy live collaborative editing bridge getter (story 6.6). */
+  live?: () => LiveEditorBridge | null;
 }
 
 /** A mounted preview, or the sentence explaining why there is not one. */
@@ -208,6 +212,8 @@ export interface MarkdownPreview {
    * to format.
    */
   runFormat: ((action: FormatAction) => void) | null;
+  /** Updates remote peer carets & selections when mounted in live mode. */
+  setLivePeers?: (peers: readonly LivePeerCursor[]) => void;
   /** The mounted CodeMirror view, or `null` when construction failed. */
   view?: EditorView | null;
   /** Always safe to call, including after a failure. */
@@ -275,6 +281,7 @@ export async function mountMarkdownPreview(
     // ~45 KB emoji table is downloaded by a reader who can type into this
     // document and by nobody else (NFR-27).
     editing === null ? null : import("@/components/notes/editor/writing-tools"),
+    options.live ? import("./live/remote-cursors") : null,
   ]).catch((error: unknown) => {
     logFailure("preview.editorLoad")(error);
     return error instanceof Error ? error.message : String(error);
@@ -296,7 +303,11 @@ export async function mountMarkdownPreview(
       destroy: () => {},
     };
   }
-  const [state, view, markdown, preview, marks, commands, indent, writing] = loaded;
+  const [state, view, markdown, preview, marks, commands, indent, writing, liveMod] = loaded;
+  const liveController =
+    liveMod !== null && options.live !== undefined
+      ? liveMod.createLiveCodeMirrorController(options.live)
+      : null;
 
   // One flag rather than reading the document back: the update listener runs
   // for programmatic dispatches too, and an adoption of the host's own buffer
@@ -308,6 +319,7 @@ export async function mountMarkdownPreview(
     doc: text,
     extensions: [
       view.EditorView.lineWrapping,
+      liveController === null ? [] : liveController.extension,
       view.EditorView.updateListener.of((update) => {
         if (update.selectionSet) {
           options.onSelection?.(update.view);
@@ -399,6 +411,14 @@ export async function mountMarkdownPreview(
 
   try {
     const mounted = new view.EditorView({ parent: host, state: editorState });
+    let detachLive: (() => void) | null = null;
+    if (liveController !== null && options.live !== undefined) {
+      const initialBridge = options.live();
+      if (initialBridge !== null) {
+        liveController.setPeers(mounted, initialBridge.peers);
+      }
+      detachLive = liveController.attachView(mounted);
+    }
     return {
       failure: null,
       setContent: (next: string) => {
@@ -407,7 +427,11 @@ export async function mountMarkdownPreview(
         }
         adopting = true;
         try {
-          mounted.dispatch({ changes: { from: 0, to: mounted.state.doc.length, insert: next } });
+          if (liveController !== null) {
+            liveController.applyRemoteText(mounted, next);
+          } else {
+            applyCodeMirrorExternalContent(mounted, next);
+          }
           return null;
         } catch (error) {
           // A `StateField` throwing during a dispatch is DW-165's shape arriving
@@ -430,8 +454,17 @@ export async function mountMarkdownPreview(
         writing === null
           ? null
           : (action: FormatAction) => writing.runFormatAction(mounted, action),
+      setLivePeers:
+        liveController === null
+          ? undefined
+          : (peers: readonly LivePeerCursor[]) => {
+              liveController.setPeers(mounted, peers);
+            },
       view: mounted,
-      destroy: () => mounted.destroy(),
+      destroy: () => {
+        detachLive?.();
+        mounted.destroy();
+      },
     };
   } catch (error) {
     console.info(

@@ -31,7 +31,7 @@ pub mod verification;
 
 #[cfg(test)]
 mod id_parity_tests {
-    use keeper_core::agents::id::{
+    use keeper_agents::id::{
         parse_person_or_matrix_uri, EventId as CoreEventId, RoomId as CoreRoomId,
         UserId as CoreUserId,
     };

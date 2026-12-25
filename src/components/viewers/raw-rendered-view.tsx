@@ -62,7 +62,7 @@ import { readFrontmatter } from "@/components/notes/properties-panel";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
-import { withoutTextSubstitution } from "@/lib/text-entry";
+import { NO_TEXT_SUBSTITUTION_ATTRIBUTES, withoutTextSubstitution } from "@/lib/text-entry";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
 import type { PassageSelection } from "@/lib/viewers/comment-types";
 import {
@@ -74,6 +74,7 @@ import {
 } from "./html-view";
 import type { JsonParseError, JsonRow, JsonStructure } from "./json-structure";
 import { parseJsonlStructure, parseJsonStructure } from "./json-structure";
+import type { LiveEditorBridge } from "./live/types";
 import type { MarkdownEditing, MarkdownPreview, MarkdownPreviewOptions } from "./markdown-preview";
 import { mountMarkdownPreview } from "./markdown-preview";
 import type { FileOrigin } from "./use-text-file";
@@ -115,6 +116,8 @@ export interface RawEditorProps {
   loadedFrom?: FileOrigin;
   /** Optional selection listener for passage comments (story 1.4). */
   onSelection?: (view: EditorView) => void;
+  /** Optional live collaborative editing bridge (story 6.6). */
+  live?: LiveEditorBridge | null;
 }
 
 /** What 44.16's CSV commands understand. A **notes vault** id and a target
@@ -228,6 +231,8 @@ export interface RawRenderedViewProps {
    * or Markdown preview (story 1.4, CV/AD-9). Absent means zero comment-selection work runs.
    */
   onPassageSelect?: (selection: PassageSelection | null) => void;
+  /** Optional live collaborative editing bridge (story 6.6). */
+  live?: LiveEditorBridge | null;
 }
 
 let selectionModulePromise: Promise<typeof import("./comments/selection")> | null = null;
@@ -325,6 +330,146 @@ function Notice({ children }: { children: React.ReactNode }): React.ReactElement
  * edit is spliced — which is also the moment {@link spliceText} verifies that
  * the bytes it is about to replace are still the ones it was built from.
  */
+/** Attributes that `HtmlPane` itself adds on editable text-run spans. */
+const OWN_RUN_ATTRS = new Set(["contenteditable", ...Object.keys(NO_TEXT_SUBSTITUTION_ATTRIBUTES)]);
+
+function sameElementAttributes(a: Element, b: Element): boolean {
+  const mapA = new Map<string, string>();
+  for (const attr of Array.from(a.attributes)) {
+    if (!OWN_RUN_ATTRS.has(attr.name)) mapA.set(attr.name, attr.value);
+  }
+  const mapB = new Map<string, string>();
+  for (const attr of Array.from(b.attributes)) {
+    if (!OWN_RUN_ATTRS.has(attr.name)) mapB.set(attr.name, attr.value);
+  }
+  if (mapA.size !== mapB.size) return false;
+  for (const [k, v] of mapA) {
+    if (mapB.get(k) !== v) return false;
+  }
+  return true;
+}
+
+/** Whether two sanitized HTML subtrees share identical tags, attributes, and structure. */
+function sameHtmlStructure(a: Node, b: Node): boolean {
+  if (a.nodeType !== b.nodeType) return false;
+  if (a.nodeType === Node.TEXT_NODE) {
+    return a.nodeValue === b.nodeValue;
+  }
+  if (a.nodeType !== Node.ELEMENT_NODE) return true;
+  const elA = a as Element;
+  const elB = b as Element;
+  if (elA.tagName !== elB.tagName) return false;
+  if (!sameElementAttributes(elA, elB)) return false;
+  if (elA.hasAttribute(TEXT_RUN_ATTR) && elB.hasAttribute(TEXT_RUN_ATTR)) {
+    return true;
+  }
+  if (elA.childNodes.length !== elB.childNodes.length) return false;
+  for (let i = 0; i < elA.childNodes.length; i += 1) {
+    if (!sameHtmlStructure(elA.childNodes[i], elB.childNodes[i])) return false;
+  }
+  return true;
+}
+
+interface CapturedHtmlSelection {
+  spanText: string;
+  occurrence: number;
+  startOffset: number;
+  endOffset: number;
+}
+
+function getShadowSelection(root: ShadowRoot): Selection | null {
+  const shadowSel = (
+    root as ShadowRoot & { getSelection?: () => Selection | null }
+  ).getSelection?.();
+  if (shadowSel && shadowSel.rangeCount > 0) return shadowSel;
+  const docSel = document.getSelection();
+  if (docSel && docSel.rangeCount > 0) {
+    const range = docSel.getRangeAt(0);
+    if (root.contains(range.startContainer) && root.contains(range.endContainer)) {
+      return docSel;
+    }
+  }
+  return null;
+}
+
+function captureHtmlSelection(root: ShadowRoot): CapturedHtmlSelection | null {
+  const sel = getShadowSelection(root);
+  if (sel === null || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const startEl =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as Element)
+      : range.startContainer.parentElement;
+  const endEl =
+    range.endContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.endContainer as Element)
+      : range.endContainer.parentElement;
+  const startSpan = startEl?.closest<HTMLElement>(`[${TEXT_RUN_ATTR}]`) ?? null;
+  const endSpan = endEl?.closest<HTMLElement>(`[${TEXT_RUN_ATTR}]`) ?? null;
+  if (startSpan === null || startSpan !== endSpan) return null;
+  const spanText = startSpan.textContent ?? "";
+  if (spanText === "") return null;
+  let occurrence = 0;
+  for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
+    if (span === startSpan) break;
+    if ((span.textContent ?? "") === spanText) occurrence += 1;
+  }
+  return {
+    spanText,
+    occurrence,
+    startOffset: range.startOffset,
+    endOffset: range.endOffset,
+  };
+}
+
+function restoreHtmlSelection(root: ShadowRoot, saved: CapturedHtmlSelection | null): void {
+  if (saved === null) return;
+  let seen = 0;
+  let targetSpan: HTMLElement | null = null;
+  for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
+    if ((span.textContent ?? "") !== saved.spanText) continue;
+    if (seen === saved.occurrence) {
+      targetSpan = span;
+      break;
+    }
+    seen += 1;
+  }
+  if (targetSpan === null) return;
+  const textNode = targetSpan.firstChild;
+  if (textNode === null || textNode.nodeType !== Node.TEXT_NODE) return;
+  const len = textNode.nodeValue?.length ?? 0;
+  const start = Math.min(saved.startOffset, len);
+  const end = Math.min(saved.endOffset, len);
+  if (start === end) return;
+  const sel =
+    (root as ShadowRoot & { getSelection?: () => Selection | null }).getSelection?.() ??
+    document.getSelection();
+  if (sel === null) return;
+  try {
+    const range = document.createRange();
+    range.setStart(textNode, start);
+    range.setEnd(textNode, end);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch {
+    // Ignore selection restore failures on detached or non-selectable nodes.
+  }
+}
+
+function markEditableRuns(root: ShadowRoot, isReadOnly: boolean): void {
+  if (isReadOnly) return;
+  for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
+    if ((span.textContent ?? "").trim() === "") {
+      if (span.hasAttribute("contenteditable")) span.removeAttribute("contenteditable");
+      continue;
+    }
+    if (span.getAttribute("contenteditable") !== "plaintext-only") {
+      span.setAttribute("contenteditable", "plaintext-only");
+      withoutTextSubstitution(span);
+    }
+  }
+}
+
 function HtmlPane({
   content,
   loadedFrom,
@@ -353,7 +498,55 @@ function HtmlPane({
   const [aligned, setAligned] = useState(true);
 
   const renderInto = useCallback((root: ShadowRoot, source: string, isReadOnly: boolean): void => {
+    const host = hostRef.current;
+    const prevScrollTop = host?.scrollTop ?? 0;
+    const prevScrollLeft = host?.scrollLeft ?? 0;
     const view = buildHtmlView(source);
+
+    // Try surgical in-place patching when styles and DOM skeleton are unchanged:
+    // untouched spans stay attached so selections and layout never jump or flash (C1-REQ-18).
+    const existingStyles: HTMLStyleElement[] = [];
+    const existingNodes: ChildNode[] = [];
+    for (const child of Array.from(root.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE && (child as Element).tagName === "STYLE") {
+        existingStyles.push(child as HTMLStyleElement);
+      } else {
+        existingNodes.push(child);
+      }
+    }
+    const nextNodes = Array.from(view.node.childNodes);
+    const stylesMatch =
+      existingStyles.length === view.styles.length &&
+      existingStyles.every((el, i) => (el.textContent ?? "") === view.styles[i]);
+    if (
+      stylesMatch &&
+      existingNodes.length > 0 &&
+      existingNodes.length === nextNodes.length &&
+      existingNodes.every((node, i) => sameHtmlStructure(node, nextNodes[i]))
+    ) {
+      const oldRuns = Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`));
+      const newRuns = Array.from(view.node.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`));
+      if (oldRuns.length === newRuns.length) {
+        for (let i = 0; i < oldRuns.length; i += 1) {
+          const nextText = newRuns[i].textContent ?? "";
+          if ((oldRuns[i].textContent ?? "") !== nextText) {
+            oldRuns[i].textContent = nextText;
+          }
+        }
+        markEditableRuns(root, isReadOnly);
+        builtFromRef.current = source;
+        runsRef.current = view.runs;
+        emittedRef.current = [];
+        setAligned(view.aligned);
+        if (host !== null) {
+          host.scrollTop = prevScrollTop;
+          host.scrollLeft = prevScrollLeft;
+        }
+        return;
+      }
+    }
+
+    const savedSelection = captureHtmlSelection(root);
     const sheets = view.styles.map((css) => {
       const element = document.createElement("style");
       // `textContent`, like everything else here. The rules were filtered for
@@ -366,28 +559,11 @@ function HtmlPane({
     runsRef.current = view.runs;
     emittedRef.current = [];
     setAligned(view.aligned);
-    if (isReadOnly) {
-      return;
-    }
-    for (const span of Array.from(root.querySelectorAll<HTMLElement>(`[${TEXT_RUN_ATTR}]`))) {
-      // A run of pure whitespace is a text node between two blocks — the
-      // newline after a `</p>`. It is a real run and keeps its index, because
-      // the mapping is by order, but it is not something a reader can see, and
-      // an invisible edit target is a place to lose a keystroke.
-      if ((span.textContent ?? "").trim() === "") {
-        continue;
-      }
-      // `setAttribute`, not the property: the property setter is not
-      // implemented everywhere (jsdom does nothing with it, silently), and the
-      // attribute is what the engine reads either way.
-      //
-      // `plaintext-only` rather than `true`: a reader retypes words, and a
-      // paste of rich text would be a second way to write markup into a file
-      // whose markup only the Source tab may change. An engine that does not
-      // know the value treats it as `inherit` and the text is simply not
-      // editable — a lost capability, never a wrong edit.
-      span.setAttribute("contenteditable", "plaintext-only");
-      withoutTextSubstitution(span);
+    markEditableRuns(root, isReadOnly);
+    restoreHtmlSelection(root, savedSelection);
+    if (host !== null) {
+      host.scrollTop = prevScrollTop;
+      host.scrollLeft = prevScrollLeft;
     }
   }, []);
 
@@ -714,6 +890,7 @@ function MarkdownPane({
   onOutcome,
   onPassageSelect,
   lineOffset,
+  live,
 }: {
   /** Display and aria only. Which file this is is {@link loadedFrom}. */
   fileName: string;
@@ -731,6 +908,7 @@ function MarkdownPane({
   onOutcome: (failure: string | null) => void;
   onPassageSelect: ((selection: PassageSelection | null) => void) | undefined;
   lineOffset: number;
+  live: LiveEditorBridge | null;
 }): React.ReactElement {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<MarkdownPreview | null>(null);
@@ -742,9 +920,10 @@ function MarkdownPane({
   // every rebuild, so a toolbar drawn from `editable` alone is clickable over no
   // editor for the whole of both windows, and every press in them is swallowed.
   const [mounted, setMounted] = useState(false);
-  const latest = useRef({ text, options, editing, onOutcome, onPassageSelect, lineOffset });
-  latest.current = { text, options, editing, onOutcome, onPassageSelect, lineOffset };
+  const latest = useRef({ text, options, editing, onOutcome, onPassageSelect, lineOffset, live });
+  latest.current = { text, options, editing, onOutcome, onPassageSelect, lineOffset, live };
   const editable = editing !== null;
+  const liveActive = live !== null;
   const shape = previewShape(options);
 
   const runFormat = useCallback((action: FormatAction) => {
@@ -827,6 +1006,7 @@ function MarkdownPane({
               onSave: (next) => latest.current.editing?.onSave(next),
             }
           : undefined,
+        live: liveActive ? () => latest.current.live : undefined,
       });
       if (disposed) {
         pane.destroy();
@@ -836,6 +1016,9 @@ function MarkdownPane({
       // The buffer may have moved while the editor chunk was in flight. A no-op
       // when it has not, which is the ordinary case.
       const refused = pane.setContent(latest.current.text);
+      if (latest.current.live !== null) {
+        pane.setLivePeers?.(latest.current.live.peers);
+      }
       // One report for both refusals, because the reader's position is the same
       // either way: this document is not drawn and the source is.
       latest.current.onOutcome(pane.failure ?? refused);
@@ -857,7 +1040,7 @@ function MarkdownPane({
       // over an empty host for the whole of the next async mount.
       setMounted(false);
     };
-  }, [editable, fileName, loadedFrom.profileOrVaultId, loadedFrom.relativePath, shape]);
+  }, [editable, liveActive, fileName, loadedFrom.profileOrVaultId, loadedFrom.relativePath, shape]);
 
   useEffect(() => {
     // Reported only when the adoption refused. A `null` here would clear a
@@ -869,6 +1052,12 @@ function MarkdownPane({
       latest.current.onOutcome(refused);
     }
   }, [text]);
+
+  useEffect(() => {
+    if (live !== null) {
+      mountRef.current?.setLivePeers?.(live.peers);
+    }
+  }, [live]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -916,6 +1105,7 @@ export function RawRenderedView({
   csvOptions,
   cookie = DOCUMENT_COOKIE,
   onPassageSelect,
+  live = null,
 }: RawRenderedViewProps): React.ReactElement {
   // Story 51.5's third mode, and both halves of the question are here. WHETHER
   // this file may be written is `noteMode` — the frame's verdict, which reads
@@ -1071,6 +1261,65 @@ export function RawRenderedView({
     [hiddenBlock],
   );
 
+  // Shift live UTF-16 offsets when `MarkdownPane` hides a leading YAML frontmatter block so Yjs
+  // edits, incoming remote ChangeSets, and peer cursors stay aligned with the full file buffer.
+  const markdownLive = useMemo<LiveEditorBridge | null>(() => {
+    if (live === null) return null;
+    const offset = hiddenBlock.length;
+    if (offset === 0) return live;
+    return {
+      canWrite: live.canWrite,
+      peers: live.peers.map((p) => ({
+        ...p,
+        anchor: p.anchor === null || p.anchor < offset ? null : p.anchor - offset,
+        head: p.head === null || p.head < offset ? null : p.head - offset,
+      })),
+      onEditChange: (change) => {
+        const specs: Array<{ from: number; to: number; insert: string }> = [];
+        change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+          specs.push({ from: fromA + offset, to: toA + offset, insert: inserted.toString() });
+        });
+        if (specs.length > 0) {
+          // Build a ChangeSet in full-document coordinates (prefix `offset` unchanged).
+          const ctor = change.constructor as typeof import("@codemirror/state").ChangeSet;
+          live.onEditChange(ctor.of(specs, change.length + offset));
+        }
+      },
+      onCursor: (anchor, head) =>
+        live.onCursor(
+          anchor === null ? null : anchor + offset,
+          head === null ? null : head + offset,
+        ),
+      onBlur: () => live.onBlur(),
+      onUndo: () => live.onUndo(),
+      onRedo: () => live.onRedo(),
+      subscribeRemoteChange:
+        live.subscribeRemoteChange === undefined
+          ? undefined
+          : (listener) =>
+              live.subscribeRemoteChange?.((fullChange) => {
+                const specs: Array<{ from: number; to: number; insert: string }> = [];
+                let touchesPrefix = false;
+                fullChange.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+                  if (fromA < offset) {
+                    touchesPrefix = true;
+                  } else {
+                    specs.push({
+                      from: fromA - offset,
+                      to: toA - offset,
+                      insert: inserted.toString(),
+                    });
+                  }
+                });
+                if (!touchesPrefix && specs.length > 0 && fullChange.length >= offset) {
+                  const ctor =
+                    fullChange.constructor as typeof import("@codemirror/state").ChangeSet;
+                  listener(ctor.of(specs, fullChange.length - offset));
+                }
+              }) ?? (() => {}),
+    };
+  }, [live, hiddenBlock.length]);
+
   const onSourceSelection = useCallback(
     (editorView: EditorView) => {
       if (onPassageSelect === undefined) return;
@@ -1166,6 +1415,7 @@ export function RawRenderedView({
             onSave={onSave}
             writingTools={writingTools}
             onSelection={onPassageSelect !== undefined ? onSourceSelection : undefined}
+            live={live}
           />
         ) : rendered === "markdown" ? (
           <MarkdownPane
@@ -1175,6 +1425,7 @@ export function RawRenderedView({
             options={preview}
             onPassageSelect={onPassageSelect}
             lineOffset={hiddenLineOffset}
+            live={markdownLive}
             // One buffer and one Save, which is the whole of how Note mode adds
             // no write path: an edit here is the same `onChange` the Source tab
             // reports and `Mod-s` is the same `onSave` it calls.
@@ -1197,18 +1448,38 @@ export function RawRenderedView({
         ) : rendered === "table" && csv != null ? (
           <CsvPane coordinates={csv} options={csvOptions} onExternalWrite={onExternalWrite} />
         ) : rendered === "html" ? (
-          <HtmlPane
-            content={content}
-            loadedFrom={loadedFrom}
-            readOnly={readOnly === true}
-            onChange={onChange}
-            // The banner Story 45.4 already built for a preview that refused:
-            // a refused splice is the same kind of fact — keeper declining to
-            // act on bytes, with a sentence — and it clears when the buffer
-            // changes, which is exactly when the refusal stops being true.
-            onRefusal={onOutcome}
-            onPassageSelect={onPassageSelect}
-          />
+          <div className="flex h-full min-h-0 flex-col">
+            {live?.canWrite && (
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/40 px-3 py-1.5 text-muted-foreground text-xs"
+                role="status"
+                data-testid="live-html-source-notice"
+              >
+                <span>Live HTML is edited as source so everyone edits the same text.</span>
+                <button
+                  type="button"
+                  className="ml-auto rounded border border-border bg-background px-2 py-0.5 font-medium text-foreground text-xs hover:bg-muted"
+                  onClick={() => choose("raw")}
+                >
+                  Edit in Source
+                </button>
+              </div>
+            )}
+            <div className="min-h-0 flex-1">
+              <HtmlPane
+                content={content}
+                loadedFrom={loadedFrom}
+                readOnly={readOnly === true || live !== null}
+                onChange={onChange}
+                // The banner Story 45.4 already built for a preview that refused:
+                // a refused splice is the same kind of fact — keeper declining to
+                // act on bytes, with a sentence — and it clears when the buffer
+                // changes, which is exactly when the refusal stops being true.
+                onRefusal={onOutcome}
+                onPassageSelect={onPassageSelect}
+              />
+            </div>
+          </div>
         ) : structure !== null ? (
           <StructurePane structure={structure} />
         ) : null}

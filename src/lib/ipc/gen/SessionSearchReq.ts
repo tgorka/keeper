@@ -3,7 +3,7 @@
 /**
  * A streamed content search over one zone (FR-267).
  *
- * The twin of [`crate::notes::vm::NoteSearchReq`] rather than a variation on
+ * The twin of [`keeper_notes::vm::NoteSearchReq`] rather than a variation on
  * it (AD-114): the two scans read different folders — a zone can never be a
  * vault, since a subfolder that is both is refused at profile validation — so
  * they are two searches, and a request that pretended otherwise would have to

@@ -47,6 +47,8 @@ export interface CommentsPanelProps {
    * The comments it holds are removed ONLY when this resolves to `true`; what did not fit stays.
    */
   onPutInChat: PutCommentsInChat;
+  /** Optional label for the submit button (defaults to "Put in the chat"; story 6.7 uses "Put in the room"). */
+  submitLabel?: string;
   /** Close the comments panel. */
   onClose(): void;
 }
@@ -83,6 +85,7 @@ export function CommentsPanel({
   onRemoveComment,
   onClearComments,
   onPutInChat,
+  submitLabel = "Put in the chat",
   onClose,
 }: CommentsPanelProps) {
   const inputId = useId();
@@ -319,7 +322,7 @@ export function CommentsPanel({
           onClick={() => void onPutClick()}
         >
           <Send className="size-3.5" aria-hidden />
-          {submitting ? "Opening chat…" : "Put in the chat"}
+          {submitting ? "Placing draft…" : submitLabel}
         </button>
         {comments.length > 0 && (
           <button

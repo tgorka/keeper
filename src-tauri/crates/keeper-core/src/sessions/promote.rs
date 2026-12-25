@@ -35,15 +35,15 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::agents::knowledge;
-use crate::notes::frontmatter::Frontmatter;
-use crate::notes::okf;
 use crate::sessions::model::{ARTIFACTS_DIR, WORKSPACE_DIR};
 use crate::sessions::offer::{
     self, ArtifactOfferVm, ChoiceVm, DestinationVm, PanelIntentVm, ReadState, UnlistedVm,
     VaultCopyVm,
 };
 use crate::sessions::plan::sha256_hex;
+use keeper_agents::knowledge;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::okf;
 
 /// One row of the promote table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +378,7 @@ pub fn copy_digest(source: &str, bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     match std::str::from_utf8(bytes) {
         Ok(text) if knowledge::is_note(source) => {
-            let bom = crate::notes::bom_len(text);
+            let bom = keeper_notes::bom_len(text);
             let (fm, body_offset) = Frontmatter::parse(text);
             let (inner, body) = if fm.has_block() {
                 let kept = without_reviews(&text[..body_offset]);
@@ -665,7 +665,7 @@ pub struct SessionPromoteVm {
     /// offers.
     pub artifacts: Vec<ArtifactOfferVm>,
     /// The session's label chip, for an agent's session.
-    pub label: Option<crate::agents::label::LabelVm>,
+    pub label: Option<keeper_agents::label::LabelVm>,
     /// The drive's notes vault, drive-relative: where a note may be
     /// promoted out to. `None` when the drive holds none.
     pub vault: Option<String>,
@@ -1186,7 +1186,7 @@ mod tests {
             "{TEMPLATE_TAIL}| workspace/ok.md | artifacts/ok.md | in order |\n| workspace/newer.md | artifacts/newer.md | stale |\n| workspace/gone.md | artifacts/gone.md | cleaned up |\n| workspace/lost.md | artifacts/lost.md | target gone |\n| workspace/both.md | artifacts/both.md | both gone |\n| workspace/x.md | artifacts/x.md |\n| workspace/edited.md | artifacts/edited.md | target edited |\n| artifacts/knowledge/taxes/short.md | 10-notes/knowledge/short.md | knowledge | {copied} |\n\n## After\n"
         );
         let reviewed =
-            crate::agents::knowledge::review(NOTE, "tgorka", "2026-10-06T10:00:00Z", true);
+            keeper_agents::knowledge::review(NOTE, "tgorka", "2026-10-06T10:00:00Z", true);
         let edited = NOTE.replace("Three papers.", "Four papers.");
         let files = [
             ("workspace/ok.md", "same\n", 10),
@@ -1405,7 +1405,7 @@ mod tests {
     #[test]
     fn a_digest_streams_and_ignores_only_review_keys() {
         let note = format!("{NOTE}{}", "x".repeat(3 * HEAD_BYTES as usize));
-        let reviewed = crate::agents::knowledge::review(&note, "tgorka", "2026-10-06", true);
+        let reviewed = keeper_agents::knowledge::review(&note, "tgorka", "2026-10-06", true);
         let plain = digest_of("n.md", note.as_bytes()).expect("digest");
         let ticked = digest_of("n.md", reviewed.as_bytes()).expect("digest");
         assert_eq!(plain, ticked);
@@ -1428,7 +1428,7 @@ mod tests {
     /// it. Any other source's copy is digested byte for byte.
     #[test]
     fn a_copy_digest_binds_where_the_frontmatter_ends_and_no_review_moves_it() {
-        use crate::agents::knowledge::review;
+        use keeper_agents::knowledge::review;
         const SOURCE: &str = "artifacts/knowledge/t/n.md";
         const AT: &str = "2026-10-06T10:00:00Z";
         let digest = |text: &str| copy_digest(SOURCE, text.as_bytes());

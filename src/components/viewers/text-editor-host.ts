@@ -81,6 +81,8 @@ import type { EditorView } from "@codemirror/view";
 import { logFailure } from "@/lib/failure";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES } from "@/lib/text-entry";
 import type { FormatAction } from "../notes/editor/format-commands";
+import type { LiveEditorBridge, LivePeerCursor } from "./live/types";
+import { applyCodeMirrorExternalContent } from "./minimal-change";
 
 /**
  * The largest file this surface will edit, in bytes.
@@ -317,6 +319,8 @@ export interface TextEditorMount {
    * see: a mount that was built without the writing extensions.
    */
   runFormat: ((action: FormatAction) => void) | null;
+  /** Updates remote peer carets & selections when mounted in live mode. */
+  setLivePeers?: (peers: readonly LivePeerCursor[]) => void;
   destroy: () => void;
   /** The live view. Exposed so a test can drive the real thing. */
   view: EditorView;
@@ -351,6 +355,10 @@ export interface TextEditorMountOptions {
   onLanguageSettled?: (id: string | null, loaded: boolean) => void;
   /** Fires whenever CodeMirror's selection changes (used by passage comments, story 1.4). */
   onSelection?: (view: EditorView) => void;
+  /**
+   * Optional lazy live co-editing bridge getter (story 6.6). Absent means zero live code loads.
+   */
+  live?: () => LiveEditorBridge | null;
 }
 
 /**
@@ -390,7 +398,7 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
   // opens a file should not download, and quick capture (NFR-27, 300 ms) must
   // not pay for them at all. A static import here would pull the whole editor
   // into any chunk that can render a file row.
-  const [state, view, commands, language, indent, tokens, writing] = await Promise.all([
+  const [state, view, commands, language, indent, tokens, writing, liveMod] = await Promise.all([
     import("@codemirror/state"),
     import("@codemirror/view"),
     import("@codemirror/commands"),
@@ -401,7 +409,13 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
     // and never a second round trip — and `null` when they were not asked for,
     // so a `.rs` file does not download the emoji table to not use it.
     options.writingTools ? import("../notes/editor/writing-tools") : null,
+    options.live ? import("./live/remote-cursors") : null,
   ]);
+
+  const liveController =
+    liveMod !== null && options.live !== undefined
+      ? liveMod.createLiveCodeMirrorController(options.live)
+      : null;
 
   const grammar = new state.Compartment();
   const editable = new state.Compartment();
@@ -454,6 +468,7 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
         // triggered, so there is no state in which a `/` opens a menu over a
         // file the reader was told they cannot change.
         writing === null ? [] : writing.markdownWritingTools(),
+        liveController === null ? [] : liveController.extension,
         grammar.of([]),
         editable.of(readOnlyExtensions(view, state, options.readOnly)),
         view.EditorView.updateListener.of((update) => {
@@ -513,6 +528,15 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
     options.onLanguageSettled?.(options.language, false);
   }
 
+  let detachLive: (() => void) | null = null;
+  if (liveController !== null && options.live !== undefined) {
+    const initialBridge = options.live();
+    if (initialBridge !== null) {
+      liveController.setPeers(editorView, initialBridge.peers);
+    }
+    detachLive = liveController.attachView(editorView);
+  }
+
   return {
     setContent: (next: string) => {
       if (editorView.state.doc.toString() === next) {
@@ -520,13 +544,21 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
       }
       adopting = true;
       try {
-        editorView.dispatch({
-          changes: { from: 0, to: editorView.state.doc.length, insert: next },
-        });
+        if (liveController !== null) {
+          liveController.applyRemoteText(editorView, next);
+        } else {
+          applyCodeMirrorExternalContent(editorView, next);
+        }
       } finally {
         adopting = false;
       }
     },
+    setLivePeers:
+      liveController === null
+        ? undefined
+        : (peers: readonly LivePeerCursor[]) => {
+            liveController.setPeers(editorView, peers);
+          },
     setReadOnly: (readOnly: boolean) => {
       editorView.dispatch({
         effects: editable.reconfigure(readOnlyExtensions(view, state, readOnly)),
@@ -537,7 +569,10 @@ export async function mountTextEditor(options: TextEditorMountOptions): Promise<
     // are in the view, so a surface cannot render a toolbar over an editor that
     // never loaded the commands behind it.
     runFormat: writing === null ? null : (action) => writing.runFormatAction(editorView, action),
-    destroy: () => editorView.destroy(),
+    destroy: () => {
+      detachLive?.();
+      editorView.destroy();
+    },
     view: editorView,
   };
 }

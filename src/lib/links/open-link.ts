@@ -124,7 +124,7 @@ export function openLinkTarget(target: LinkTargetVm): boolean {
  * none holds it. Another domain's drive is never listed. A drive that cannot list the folder is
  * logged and passed over.
  */
-async function findInDrives(
+export async function findInDrives(
   domain: string,
   path: string,
 ): Promise<Omit<FilesTarget, "seq"> | null> {

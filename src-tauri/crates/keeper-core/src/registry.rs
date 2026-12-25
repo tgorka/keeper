@@ -2637,7 +2637,7 @@ pub fn get_service_file_names(data_dir: &Path) -> Result<Vec<String>, CoreError>
             }
         }
     }
-    Ok(crate::notes::service_files::DEFAULT_SERVICE_FILE_NAMES
+    Ok(keeper_notes::service_files::DEFAULT_SERVICE_FILE_NAMES
         .iter()
         .map(|name| (*name).to_owned())
         .collect())
@@ -2869,7 +2869,7 @@ impl PristineNote {
     /// restamps, so a note typed in and typed back to nothing still counts as
     /// nothing written.
     pub fn is_untouched(&self, path: &str, on_disk: &str) -> bool {
-        use crate::notes::frontmatter::Frontmatter;
+        use keeper_notes::frontmatter::Frontmatter;
 
         if path != self.path {
             return false;
@@ -4996,7 +4996,7 @@ mod tests {
     #[test]
     fn service_file_names_default_corrupt_and_normalized_round_trip() {
         let dir = temp_dir();
-        let defaults = crate::notes::service_files::DEFAULT_SERVICE_FILE_NAMES.map(str::to_owned);
+        let defaults = keeper_notes::service_files::DEFAULT_SERVICE_FILE_NAMES.map(str::to_owned);
         assert_eq!(get_service_file_names(&dir).expect("default"), defaults);
         for raw in ["{not-json", "[1]", "null"] {
             set_setting(&dir, NOTES_SERVICE_FILE_NAMES_KEY, raw).expect("seed corrupt");
@@ -5548,11 +5548,13 @@ mod tests {
     #[test]
     fn every_writer_of_words_overwrites_them() {
         const OTHERS: [&str; 2] = [
-            "agents/index.rs",       // an index made of a zone's own files
-            "notes/search_index.rs", // an index made of a drive's own notes
+            "agents/index.rs",              // an index made of a zone's own files
+            "keeper-notes/search_index.rs", // an index made of a drive's own notes
         ];
         let mut sources = crate::forges::testing::sources();
         for sibling in [
+            "keeper-notes",
+            "keeper-agents",
             "keeper-matrix",
             "keeper-hq-client",
             "keeper-oidc",
@@ -6121,7 +6123,7 @@ mod tests {
 
     #[test]
     fn a_pristine_note_is_untouched_until_somebody_writes_or_names_it() {
-        use crate::notes::frontmatter::{FieldValue, Frontmatter};
+        use keeper_notes::frontmatter::{FieldValue, Frontmatter};
 
         let path = "2026-09-23-untitled.md";
         let document = "---\nid: 01NEW\ncreated: 2026-09-23T10:00:00+02:00\n\

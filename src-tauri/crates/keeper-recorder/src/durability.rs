@@ -544,7 +544,7 @@ impl RecordingArchiveSession {
     /// disagree about a tag. Called on both write paths for the same reason
     /// `upsert_recording` is: a finalize replaces a start, and a session that
     /// gained or lost a tag between them must be re-credited, which
-    /// [`keeper_core::notes::index::RecordingTagDelta::Upsert`] does by
+    /// `keeper_notes::index::RecordingTagDelta::Upsert` does by
     /// retracting the previous list first.
     ///
     /// Desktop-only because the tag tree is: `notes_vault` does not exist on

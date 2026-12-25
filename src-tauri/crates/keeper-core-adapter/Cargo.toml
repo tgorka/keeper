@@ -14,7 +14,9 @@ workspace = true
 # only a composition root depends on it (the app, on macOS). keeper-cli does
 # not link it (SR-3): its tests reach it through a dev-dependency.
 [dependencies]
+keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-sessions-api = { path = "../keeper-sessions-api", features = ["catalogue"] }

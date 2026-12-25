@@ -30,7 +30,7 @@ use ts_rs::TS;
 
 use super::{AgentApprovalActionVm, AgentApprovalVm};
 use crate::sessions::{json as json_column, opt_text, read, text};
-use keeper_core::agents::drive_write::{self, FilesCall, LineKind, Op, Parked, Preview, Request};
+use keeper_agents::drive_write::{self, FilesCall, LineKind, Op, Parked, Preview, Request};
 use keeper_ports::Source;
 
 /// How long one look at a request's file and authority is shown before it

@@ -393,6 +393,13 @@ impl RelayHost for Window {
     fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Result<(), ()>> {
         Box::pin(crate::wire_open::show(self.app.clone(), link))
     }
+
+    fn window_show(
+        &self,
+        event: keeper_daemon_api::WindowShowEvent,
+    ) -> BoxFuture<'static, Result<(), ()>> {
+        Box::pin(crate::wire_open::show_event(self.app.clone(), event))
+    }
 }
 
 /// The catalogue digest of this build, as `keeperd`'s `hello` names its

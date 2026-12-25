@@ -91,7 +91,7 @@ const INDEX_JOIN: &str = " JOIN recordings_fts_docs \
 /// or `client/other`. A plain `LIKE 'client/acme%'` matches `client/acmecorp`
 /// and silently widens every tag filter to its lexical neighbours, so the test
 /// is two arms: equal to the prefix, or the prefix followed by `/`. This is the
-/// identical rule `crate::notes::index::tag_covers` applies to note tags, and
+/// identical rule `keeper_notes::index::tag_covers` applies to note tags, and
 /// it is still spelled out again here rather than shared. Story 42.5 unified
 /// what a TAG is, which is the thing that was actually broken; how a hierarchy
 /// descends is a two-arm prefix test that has been fixed since FR-104 and
@@ -754,12 +754,12 @@ impl Predicates {
         };
 
         // Story 42.5: a filter tag joins the one vocabulary here, at the boundary
-        // where it becomes SQL. `crate::notes::query` normalises a `tag:` term the
+        // where it becomes SQL. `keeper_notes::query` normalises a `tag:` term the
         // same way for the same reason — a person typing `Client/Acme ` into a chip
         // means the tag the rows actually carry. A term that normalises to nothing
         // narrows nothing and is dropped, which is also what the old
         // `!tag.is_empty()` guard was for.
-        for tag in crate::notes::tags::normalise_all(filter.tags.iter().map(String::as_str)) {
+        for tag in keeper_notes::tags::normalise_all(filter.tags.iter().map(String::as_str)) {
             clauses.push(TAG_PREDICATE_SQL.to_owned());
             // The equality arm takes the canonical tag; the descendant arm is a LIKE
             // and takes it escaped.
@@ -1165,70 +1165,9 @@ pub fn session_note_targets(
     Ok(Some(targets))
 }
 
-/// The extensions a `<video>` is offered for: what the recorder writes video
-/// into (`.mov`, Story 20.1) and the containers a synced recordings folder
-/// plausibly already holds beside it.
-///
-/// Public because the shell serves exactly these over `keeper-recording://`
-/// and the files tab types its listing with the same vocabulary (Story 43.5,
-/// Story 43.8). A second table anywhere is a table that drifts.
-pub const VIDEO_EXTENSIONS: [&str; 4] = ["mov", "mp4", "m4v", "webm"];
-
-/// The extensions an `<img>` is offered for (Story 43.5).
-///
-/// SVG is here rather than under [`RecordingNoteTargetKind::File`] because
-/// an inline `<img src>` cannot run script from one, and the shell serves it
-/// with `nosniff` under the app's CSP — the same reading `keeper-note://`
-/// already takes of a vault's own SVG.
-pub const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg"];
-
-/// The extensions an `<audio>` is offered for (Story 43.5).
-pub const AUDIO_EXTENSIONS: [&str; 6] = ["mp3", "m4a", "wav", "ogg", "oga", "flac"];
-
-/// What a file of this name is, decided by its extension alone (Story 43.5,
-/// FR-150, AD-73).
-///
-/// **By extension, and deliberately not by reading the file.** Targets are
-/// composed for every file in a session folder at once, so sniffing each one's
-/// header would turn opening a note into a burst of reads on what may be a
-/// network share — and the cost of being wrong is an element that shows
-/// nothing, not a lost byte.
-///
-/// **Case-insensitively**, because a file copied in from another machine may be
-/// `.MOV`, and a player that is absent for the same video under a different
-/// spelling reads as a bug.
-///
-/// **The last extension decides**, which is what `Path::extension` means:
-/// `clip.mov.bak` is a backup and not a video, and a note that put a `<video>`
-/// on it would show a broken player for a file nothing can play.
-///
-/// A name with no extension at all — `Makefile`, `manifest`, a dotfile — is a
-/// [`RecordingNoteTargetKind::File`], never a guess. So is every extension
-/// not named above: the catch-all is what makes an unanticipated file an
-/// attachment with working actions instead of a dead player.
-///
-/// Never returns [`RecordingNoteTargetKind::Folder`]. A directory is known from
-/// the dirent that listed it, not from its name — `2026.08` is a folder and
-/// `notes.zip` is not, and no extension table can tell them apart.
-pub fn kind_for_file_name(name: &str) -> RecordingNoteTargetKind {
-    let Some(extension) = Path::new(name).extension().and_then(|ext| ext.to_str()) else {
-        return RecordingNoteTargetKind::File;
-    };
-    let listed = |table: &[&str]| {
-        table
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    };
-    if listed(&VIDEO_EXTENSIONS) {
-        RecordingNoteTargetKind::Video
-    } else if listed(&IMAGE_EXTENSIONS) {
-        RecordingNoteTargetKind::Image
-    } else if listed(&AUDIO_EXTENSIONS) {
-        RecordingNoteTargetKind::Audio
-    } else {
-        RecordingNoteTargetKind::File
-    }
-}
+pub use keeper_notes::file_kind::{
+    kind_for_file_name, AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS,
+};
 
 /// Join a stored `/`-joined relative path onto the destination root, one
 /// component at a time.

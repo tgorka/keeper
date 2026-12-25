@@ -70,7 +70,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fca89247609239eeb6915e6991111866b92d7b31025e69302bbf430cc4d2c38"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -201,6 +200,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 dependencies = [
  "derive_arbitrary",
+]
+
+[[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -1681,6 +1689,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dashmap"
+version = "6.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
+dependencies = [
+ "cfg-if",
+ "crossbeam-utils",
+ "hashbrown 0.14.5",
+ "lock_api",
+ "once_cell",
+ "parking_lot_core",
+]
+
+[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2463,6 +2485,9 @@ name = "fastrand"
 version = "2.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
+dependencies = [
+ "getrandom 0.3.4",
+]
 
 [[package]]
 name = "fdeflate"
@@ -4185,6 +4210,7 @@ dependencies = [
  "keeper-accounts",
  "keeper-accounts-api",
  "keeper-agent",
+ "keeper-agents",
  "keeper-app-api",
  "keeper-companion-api",
  "keeper-companion-host",
@@ -4204,6 +4230,7 @@ dependencies = [
  "keeper-logfile",
  "keeper-matrix",
  "keeper-messages-api",
+ "keeper-notes",
  "keeper-notes-api",
  "keeper-oidc",
  "keeper-paths",
@@ -4330,9 +4357,11 @@ version = "0.14.4"
 dependencies = [
  "chrono",
  "fs4",
+ "keeper-agents",
  "keeper-core",
  "keeper-folder",
  "keeper-logfile",
+ "keeper-notes",
  "keeper-paths",
  "keeper-telemetry",
  "rustix",
@@ -4344,6 +4373,36 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeper-agents"
+version = "0.14.4"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "globset",
+ "hex",
+ "image",
+ "keeper-files-api",
+ "keeper-llm",
+ "keeper-notes",
+ "keeper-paths",
+ "keeper-ported",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_edit 0.25.12+spec-1.1.0",
+ "tracing",
+ "ts-rs",
+ "ulid 1.2.1",
+ "url",
 ]
 
 [[package]]
@@ -4411,15 +4470,19 @@ dependencies = [
  "keeper-jobs-api",
  "keeper-link-api",
  "keeper-messages-api",
+ "keeper-notes",
  "keeper-notes-api",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
+ "keeper-rooms-api",
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-search",
  "keeper-sessions-api",
  "keeper-settings",
  "keeper-settings-api",
+ "keeper-t3",
  "keeper-testkit",
  "keeper-wire",
  "keeper-wire-api",
@@ -4440,12 +4503,14 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite",
  "ulid 1.2.1",
+ "uuid",
 ]
 
 [[package]]
 name = "keeper-companion"
 version = "0.14.4"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "hex",
@@ -4514,20 +4579,17 @@ name = "keeper-core"
 version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
- "blake3",
  "chrono",
- "globset",
  "hex",
- "image",
- "keeper-accounts-api",
+ "keeper-agents",
  "keeper-files-api",
  "keeper-graph-protocol",
  "keeper-llm",
+ "keeper-notes",
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
  "keeper-settings-api",
- "keeper-testkit",
  "percent-encoding",
  "rand 0.8.6",
  "rcgen",
@@ -4559,9 +4621,11 @@ version = "0.14.4"
 dependencies = [
  "futures-core",
  "futures-util",
+ "keeper-agents",
  "keeper-core",
  "keeper-graph-api",
  "keeper-hq-client",
+ "keeper-notes",
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
@@ -4605,6 +4669,7 @@ dependencies = [
  "keeper-a2ui-api",
  "keeper-accounts",
  "keeper-accounts-api",
+ "keeper-agents",
  "keeper-app-api",
  "keeper-calendar",
  "keeper-calendar-api",
@@ -4623,11 +4688,14 @@ dependencies = [
  "keeper-link-api",
  "keeper-messages",
  "keeper-messages-api",
+ "keeper-notes",
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
  "keeper-replica",
+ "keeper-rooms",
+ "keeper-rooms-api",
  "keeper-runtime",
  "keeper-runtime-api",
  "keeper-search",
@@ -4681,6 +4749,7 @@ version = "0.14.4"
 dependencies = [
  "base64 0.22.1",
  "fs4",
+ "futures-core",
  "hex",
  "keeper-accounts-api",
  "keeper-app-api",
@@ -4702,13 +4771,16 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "similar",
+ "syncular-ssp2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "ts-rs",
+ "tungstenite",
  "ulid 1.2.1",
+ "yrs",
 ]
 
 [[package]]
@@ -4838,6 +4910,7 @@ dependencies = [
  "image",
  "keeper-accounts",
  "keeper-accounts-api",
+ "keeper-agents",
  "keeper-core",
  "keeper-files",
  "keeper-files-api",
@@ -4846,6 +4919,7 @@ dependencies = [
  "keeper-jobs",
  "keeper-jobs-api",
  "keeper-kce",
+ "keeper-notes",
  "keeper-oidc",
  "keeper-ports",
  "keeper-replica",
@@ -4971,6 +5045,7 @@ name = "keeper-matrix"
 version = "0.14.4"
 dependencies = [
  "futures-util",
+ "keeper-agents",
  "keeper-core",
  "keeper-oidc",
  "matrix-sdk",
@@ -5016,6 +5091,32 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "keeper-notes"
+version = "0.14.4"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
+ "globset",
+ "hex",
+ "keeper-files-api",
+ "keeper-graph-protocol",
+ "keeper-ported",
+ "percent-encoding",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_edit 0.25.12+spec-1.1.0",
+ "tracing",
+ "ts-rs",
+ "ulid 1.2.1",
 ]
 
 [[package]]
@@ -5144,6 +5245,37 @@ dependencies = [
  "tungstenite",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "keeper-rooms"
+version = "0.14.4"
+dependencies = [
+ "futures-core",
+ "keeper-link-api",
+ "keeper-ports",
+ "keeper-replica",
+ "keeper-rooms-api",
+ "keeper-runtime",
+ "keeper-runtime-api",
+ "keeper-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "ulid 1.2.1",
+]
+
+[[package]]
+name = "keeper-rooms-api"
+version = "0.14.4"
+dependencies = [
+ "keeper-runtime-api",
+ "schemars 1.2.1",
+ "serde",
+ "serde_jcs",
+ "serde_json",
 ]
 
 [[package]]
@@ -5306,6 +5438,7 @@ dependencies = [
  "keeper-graph-protocol",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-rooms-api",
  "keeper-settings-api",
  "rusqlite",
  "serde",
@@ -9132,10 +9265,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "smallvec"
-version = "1.15.2"
+name = "smallstr"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+checksum = "862077b1e764f04c251fe82a2ef562fd78d7cadaeb072ca7c2bcaf7217b1ff3b"
+dependencies = [
+ "smallvec",
+]
+
+[[package]]
+name = "smallvec"
+version = "1.16.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -9940,7 +10082,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -11745,6 +11887,24 @@ dependencies = [
  "quote",
  "syn 2.0.118",
  "synstructure",
+]
+
+[[package]]
+name = "yrs"
+version = "0.28.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66d201de14c6b37b866118d07877abb471f07959c2c6a5cfb0f94235944804d3"
+dependencies = [
+ "arc-swap",
+ "async-lock",
+ "async-trait",
+ "dashmap",
+ "fastrand",
+ "serde",
+ "serde_json",
+ "smallstr",
+ "smallvec",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

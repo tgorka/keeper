@@ -12,7 +12,7 @@ fn service_file_default_matches_registry_fallback() {
             .expect("names");
     assert_eq!(
         names,
-        crate::notes::service_files::DEFAULT_SERVICE_FILE_NAMES
+        keeper_notes::service_files::DEFAULT_SERVICE_FILE_NAMES
     );
 }
 
@@ -32,6 +32,8 @@ mod coverage {
     /// The crates whose `src/` may touch the `settings` table.
     const SCANNED_CRATES: &[&str] = &[
         "keeper-core",
+        "keeper-notes",
+        "keeper-agents",
         "keeper-hq-client",
         "keeper-matrix",
         "keeper-oidc",

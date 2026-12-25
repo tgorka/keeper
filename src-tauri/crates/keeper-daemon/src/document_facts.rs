@@ -9,10 +9,10 @@
 //! document reader: OKF's is `keeper-ported`'s, which reads each page by the
 //! version its drive declares, the links are the notes' own parser's.
 
-use keeper_core::notes::{index::link_predicates_of, links};
 use keeper_graph::protocol::okf::{admits_resource, RESOURCE, STALE_AFTER, SUPERSEDED_BY};
 use keeper_graph::protocol::{tag, value};
 use keeper_graph::ui::{DocumentFacts, DocumentLink, DocumentRules};
+use keeper_notes::{index::link_predicates_of, links};
 use keeper_ported::okf::links::{lead, place, Lead, Link};
 use keeper_ported::okf::{yaml, Doc};
 use serde_json::{json, Map, Value};

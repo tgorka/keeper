@@ -720,7 +720,7 @@ pub enum CoreError {
     /// AD-55). The shell's funnel splits these — the first four are
     /// `InvalidInput`, the last two `Internal`.
     #[error(transparent)]
-    Notes(#[from] crate::notes::NotesError),
+    Notes(#[from] keeper_notes::NotesError),
 
     /// A requested capability is not supported on this platform/build. Honest,
     /// non-panicking signal used by not-yet-wired [`crate::platform::Platform`]
@@ -736,4 +736,17 @@ pub enum CoreError {
     /// An unexpected internal invariant violation.
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl From<keeper_agents::bots::deliverable::DeliverableError> for CoreError {
+    fn from(error: keeper_agents::bots::deliverable::DeliverableError) -> Self {
+        match error {
+            keeper_agents::bots::deliverable::DeliverableError::Unsupported(msg) => {
+                Self::Unsupported(msg)
+            }
+            keeper_agents::bots::deliverable::DeliverableError::Internal(msg) => {
+                Self::Internal(msg)
+            }
+        }
+    }
 }

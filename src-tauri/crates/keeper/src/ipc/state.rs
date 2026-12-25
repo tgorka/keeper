@@ -14,13 +14,13 @@ use keeper_core::error::{
     MediaError, NotOpened, PlatformError, RecordingError, SendError, SignalError, TimelineError,
     VerificationError,
 };
-use keeper_core::notes::NotesError;
 use keeper_core::platform::Platform;
 #[cfg(any(desktop, target_os = "ios"))]
 use keeper_core::platform::SecretCache;
 use keeper_core::vm::{IpcError, IpcErrorCode, NavState, NotifyTarget, RecordingStatusVm};
 use keeper_matrix::account::AccountManager;
 use keeper_matrix::auth::BeeperFlowRegistry;
+use keeper_notes::NotesError;
 use keeper_oidc::oauth::OAuthFlowRegistry;
 use keeper_recorder::durability::RecordingDurabilityReader;
 use keeper_recorder::PauseControl;

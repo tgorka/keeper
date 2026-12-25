@@ -109,10 +109,10 @@ pub fn create(zone: &Path, req: CreateReq) -> Result<CreateOutcome, VerbError> {
 /// claim holder of a proxy's main session for a conversation (R36).
 pub fn create_agent_session(
     zone: &Path,
-    agent: &keeper_core::agents::session::SessionAgent,
+    agent: &keeper_agents::session::SessionAgent,
     now: chrono::DateTime<chrono::Local>,
 ) -> Result<CreateOutcome, VerbError> {
-    use keeper_core::agents::session;
+    use keeper_agents::session;
     create_with(
         zone,
         CreateReq {
@@ -137,7 +137,7 @@ pub fn create_agent_session(
 /// first's folder and writes none of them.
 pub fn create_carded_session(
     zone: &Path,
-    agent: &keeper_core::agents::session::SessionAgent,
+    agent: &keeper_agents::session::SessionAgent,
     files: Vec<(String, String)>,
     now: chrono::DateTime<chrono::Local>,
 ) -> Result<CreateOutcome, VerbError> {
@@ -150,12 +150,12 @@ pub fn create_carded_session(
 /// parent that lost its claim while it waited makes nothing (R120).
 pub fn create_claimed_session(
     zone: &Path,
-    agent: &keeper_core::agents::session::SessionAgent,
+    agent: &keeper_agents::session::SessionAgent,
     files: Vec<(String, String)>,
     now: chrono::DateTime<chrono::Local>,
     may_write: &dyn Fn() -> bool,
 ) -> Result<CreateOutcome, VerbError> {
-    use keeper_core::agents::session;
+    use keeper_agents::session;
     let mut extra = vec![(
         session::FILE_NAME.to_owned(),
         session::compose_session_agent_toml(agent),
@@ -291,7 +291,7 @@ fn create_with(
     );
     let body = match (pattern_record, flat) {
         (Some((_, text)), _) => {
-            let (_, body_at) = keeper_core::notes::frontmatter::Frontmatter::parse(text);
+            let (_, body_at) = keeper_notes::frontmatter::Frontmatter::parse(text);
             plan::skeleton_from(&text[body_at..], &title, &date)
         }
         // No record to inherit: the default template's own record body, reached
@@ -383,7 +383,7 @@ fn create_with(
     // second rule: it is what stops a template's `.png` being read into memory
     // at all. A file keeper cannot read as UTF-8 is simply not offered, and
     // copies byte for byte as it always did.
-    let ctx = keeper_core::notes::templates::TemplateCtx {
+    let ctx = keeper_notes::templates::TemplateCtx {
         title: title.clone(),
         id: id.clone(),
         now_local,

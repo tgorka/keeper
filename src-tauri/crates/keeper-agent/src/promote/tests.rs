@@ -5,13 +5,11 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::drive::{DriveFolder, DriveHistory, DriveRevision};
-use keeper_core::agents::agentd::DrivePin;
-use keeper_core::agents::id::{OwnedRoomId, OwnedUserId};
-use keeper_core::agents::label::{
-    Integrity, Label, LabelBody, LabelCause, LabelCauseKind, Readers,
-};
-use keeper_core::agents::log::{HostSlug, LineBody, LogLine, LINE_VERSION};
-use keeper_core::agents::session::{compose_session_agent_toml, SessionAgent, SessionKind};
+use keeper_agents::agentd::DrivePin;
+use keeper_agents::id::{OwnedRoomId, OwnedUserId};
+use keeper_agents::label::{Integrity, Label, LabelBody, LabelCause, LabelCauseKind, Readers};
+use keeper_agents::log::{HostSlug, LineBody, LogLine, LINE_VERSION};
+use keeper_agents::session::{compose_session_agent_toml, SessionAgent, SessionKind};
 use keeper_core::sessions::offer::{ChoiceVm, NoteIntentVm, PanelIntentVm};
 use keeper_core::sessions::promote::PromoteState;
 
@@ -189,7 +187,7 @@ fn declare(profile: &DriveFolder, ids: &[&str]) {
     std::fs::create_dir_all(&root).expect("agents zone");
     let readers: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
     std::fs::write(
-        root.join(keeper_core::agents::drive::FILE_NAME),
+        root.join(keeper_agents::drive::FILE_NAME),
         format!(
             "version = 1\nid = \"tgdrive\"\nprincipal = \"tgorka\"\nowner = \"{TG}\"\nreaders = [{}]\nlocal_only = false\n",
             readers.join(", ")
@@ -2590,7 +2588,7 @@ fn a_review_never_unseats_its_own_copy() {
         &format!("status: draft\nnotes: {}\n", "x".repeat(pad)),
     );
     let body = |text: &str| {
-        let (_, offset) = keeper_core::notes::frontmatter::Frontmatter::parse(text);
+        let (_, offset) = keeper_notes::frontmatter::Frontmatter::parse(text);
         text[offset..].to_owned()
     };
     for (target, note) in [

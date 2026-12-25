@@ -19,7 +19,7 @@ import { formatFileSize } from "@/lib/file-size";
  */
 const FIXTURE = resolve(
   import.meta.dirname,
-  "../../src-tauri/crates/keeper-core/src/file-size-vectors.json",
+  "../../src-tauri/crates/keeper-notes/src/file-size-vectors.json",
 );
 
 interface SizeVectors {
@@ -32,7 +32,7 @@ const shared = JSON.parse(readFileSync(FIXTURE, "utf8")) as SizeVectors;
 describe("formatFileSize", () => {
   /**
    * The whole point of this module. If this fails, either the TypeScript here
-   * or `keeper-core/src/size.rs` has changed and the other has not, and two of
+   * or `keeper-notes/src/size.rs` has changed and the other has not, and two of
    * keeper's surfaces are about to disagree about how big a file is.
    */
   it("matches keeper-core on every shared vector", () => {

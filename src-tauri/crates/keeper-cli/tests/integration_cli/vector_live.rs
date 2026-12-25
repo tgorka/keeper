@@ -7,19 +7,81 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use keeper_core::notes::derivation::{V1, V2};
-use keeper_core::notes::derivation_sync::{reconcile, Error, Grant};
-use keeper_ports::{Link, ReplicaSpec};
+use keeper_notes::derivation::{V1, V2};
+use keeper_notes::derivation_sync::{reconcile, Error, Grant, RemoteStore};
+use keeper_ports::{Link, Replica, ReplicaError, ReplicaSpec};
 use keeper_replica::SyncularReplica;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+
+fn map_replica_error(error: ReplicaError) -> Error {
+    match error {
+        ReplicaError::Remote {
+            retryable: true, ..
+        }
+        | ReplicaError::Client(_)
+        | ReplicaError::Unheard { .. }
+        | ReplicaError::Closed
+        | ReplicaError::NotSyncing => Error::Offline,
+        ReplicaError::Remote {
+            retryable: false, ..
+        }
+        | ReplicaError::Rejected { .. } => Error::Refused,
+    }
+}
+
+struct ReplicaRemote<'a>(&'a dyn Replica);
+
+impl RemoteStore for ReplicaRemote<'_> {
+    fn remote_query(
+        &self,
+        operation: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, Error> {
+        self.0
+            .remote_query(operation, params)
+            .map_err(map_replica_error)
+    }
+
+    fn remote_command(
+        &self,
+        operation: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<String, Error> {
+        self.0
+            .remote_command(operation, request_id, params)
+            .map(|ack| ack.request_id)
+            .map_err(map_replica_error)
+    }
+}
+
+#[test]
+fn transient_errors_are_not_authority_refusals() {
+    let server = |retryable| ReplicaError::Remote {
+        code: if retryable {
+            "sync.internal_error"
+        } else {
+            "operation.forbidden"
+        }
+        .into(),
+        message: String::new(),
+        retryable,
+    };
+    assert!(matches!(map_replica_error(server(true)), Error::Offline));
+    assert!(matches!(map_replica_error(server(false)), Error::Refused));
+    assert!(matches!(
+        map_replica_error(ReplicaError::Client(String::new())),
+        Error::Offline
+    ));
+}
 
 fn setting(key: &str) -> String {
     std::env::var(format!("KEEPER_VECTOR_{key}")).unwrap_or_else(|_| panic!("missing {key}"))
 }
 
 fn encode(profile: &str, input: &str) -> Vec<f32> {
-    keeper_core::notes::evidence::encode(profile, input).expect("nonempty test input")
+    keeper_notes::evidence::encode(profile, input).expect("nonempty test input")
 }
 
 #[test]
@@ -83,11 +145,17 @@ fn vector_scan() {
         .expect("prior artifacts")
         .len();
     let mut calls = 0;
-    let result = reconcile(&replica, &mut index, &grant, budget, |input| {
-        calls += 1;
-        assert!(!phone && calls <= budget);
-        Some(encode(&grant.profile, input))
-    });
+    let result = reconcile(
+        &ReplicaRemote(&replica),
+        &mut index,
+        &grant,
+        budget,
+        |input| {
+            calls += 1;
+            assert!(!phone && calls <= budget);
+            Some(encode(&grant.profile, input))
+        },
+    );
     drop(replica);
     drop(index);
     let reopened = open();

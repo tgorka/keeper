@@ -18,4 +18,8 @@ jobs: Array<JobVm>,
 /**
  * Submits and cancels written here whose outcome the list does not show yet.
  */
-pending: Array<JobCommandVm>, };
+pending: Array<JobCommandVm>, 
+/**
+ * Capabilities declared by runners in this domain (`job_capabilities`).
+ */
+capabilities?: Array<string>, };

@@ -9,7 +9,7 @@
 //! reason two agents editing two different tasks never conflict.
 //!
 //! **The position is fractional on purpose**, and the arithmetic is not this
-//! module's. [`crate::notes::order::drop_order`] owns it, because `order` is a
+//! module's. [`keeper_notes::order::drop_order`] owns it, because `order` is a
 //! property of the note and a board is only one thing that drags notes around —
 //! the widget board in an ordinary note (FR-264) drops cards through the same
 //! function. This module owns what is genuinely a session's: turning a drop into
@@ -26,23 +26,22 @@
 //! executes the plan. Nothing here opens a file, and nothing here mints an id —
 //! a task keeper did not author keeps its bytes (FR-121).
 
-use crate::agents::id::UserId;
+use keeper_agents::id::UserId;
 
-use crate::agents::card::{ALLOWED_BY, SCHEDULED_BY};
-use crate::notes::frontmatter::{FieldValue, Frontmatter};
-use crate::notes::order::{drop_order, renumbered_order, set_order_in};
 use crate::sessions::files::{check_rel, FileVerbError};
 use crate::sessions::plan::{Plan, PlanStep};
 use crate::sessions::shape::TaskStatus;
+use keeper_agents::card::{ALLOWED_BY, SCHEDULED_BY};
+use keeper_notes::frontmatter::{FieldValue, Frontmatter};
+use keeper_notes::order::{drop_order, renumbered_order, set_order_in};
 
-/// The frontmatter key that decides a card's column.
-pub const TASK_STATUS_KEY: &str = "status";
+pub use keeper_agents::session_constants::TASK_STATUS_KEY;
 
 /// One member of a column, as the shell read it.
 ///
 /// `text` is the file's whole current content, because a renumber rewrites it
 /// through the splice writer and the splice writer needs the bytes it is
-/// preserving. `order` is what [`crate::notes::order::read_order`] answered —
+/// preserving. `order` is what [`keeper_notes::order::read_order`] answered —
 /// including the default for a file that never stated one, which is exactly the
 /// case a renumber exists to repair.
 #[derive(Debug, Clone, PartialEq)]

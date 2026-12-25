@@ -64,6 +64,10 @@ mod output;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reach;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rooms_bridge;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod runner_common;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod search;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
@@ -73,6 +77,8 @@ mod state;
 mod thin;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod workflows;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod workflows_proposer;
 
 /// Everything went as asked.
 const EXIT_OK: u8 = 0;
@@ -521,6 +527,13 @@ fn main() -> std::process::ExitCode {
         .as_deref()
         .filter(|w| *w == keeper_files_api::catalogue::MODULE)
         .and_then(|_| files::fixed(&args, &printer))
+    {
+        code
+    } else if let Some(code) = scan
+        .first
+        .as_deref()
+        .filter(|w| *w == keeper_rooms_api::MODULE)
+        .and_then(|_| rooms_bridge::fixed(&args, &printer))
     {
         code
     } else {

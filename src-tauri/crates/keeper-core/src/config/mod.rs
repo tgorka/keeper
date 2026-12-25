@@ -533,7 +533,7 @@ pub fn parse_layer_file(
         }
     };
 
-    let document: toml::Table = match crate::toml_order::from_str(text) {
+    let document: toml::Table = match keeper_notes::toml_order::from_str(text) {
         Ok(table) => table,
         Err(error) => {
             // `toml`'s Display carries the line, the column and a snippet of the
@@ -2714,5 +2714,48 @@ mod tests {
         assert_ne!(snapshot(), before);
         install_account_layers(None);
         assert_eq!(snapshot(), before);
+    }
+
+    /// Each keeper file with two unknown keys names the first in key order,
+    /// as it did before `toml` kept document order (R170).
+    #[test]
+    fn every_keeper_file_names_its_first_unknown_key_in_key_order() {
+        let two = "zeta = 1\nalpha = 2\n";
+        assert_eq!(
+            keeper_agents::drive::parse(two)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err("_drive.toml has `alpha`, which is not one of its keys.".to_owned())
+        );
+        let session = keeper_agents::session::parse_session_agent_toml(two)
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(
+            matches!(&session, keeper_agents::session::SessionRefusal::UnknownKey { key } if key == "alpha"),
+            "{session:?}"
+        );
+        let block = keeper_notes::media_block::parse(two)
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(
+            matches!(&block, keeper_notes::media_block::BlockRefusal::UnknownKey { key } if key == "alpha"),
+            "{block:?}"
+        );
+        let agentd = keeper_agents::agentd::AgentdConfig::parse(&format!("version = 1\n{two}"))
+            .map(|_| ())
+            .expect_err("refused")
+            .to_string();
+        assert!(agentd.contains("`alpha`"), "{agentd}");
+        let descriptor = crate::org_account::descriptor::parse_toml(two).expect_err("refused");
+        assert!(
+            descriptor.message.contains("`alpha`"),
+            "{}",
+            descriptor.message
+        );
+        assert_eq!(descriptor.line, Some(2), "the line of the key named");
+        let models = crate::transcription::models::ModelSet::from_toml(two)
+            .map(|_| ())
+            .expect_err("refused");
+        assert!(format!("{models:?}").contains("`alpha`"), "{models:?}");
     }
 }

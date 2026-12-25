@@ -37,7 +37,9 @@ sha2 = { workspace = true }
 # domains at a switch-on, the one A2UI store's module, and the socket's
 # switch, on macOS and Linux, where the shell serves `wire.sock`.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+keeper-agents = { path = "../keeper-agents" }
 keeper-core = { path = "../keeper-core" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 # `app.home`'s answer over keeper-core's home.
@@ -61,6 +63,9 @@ keeper-messages-api = { path = "../keeper-messages-api" }
 keeper-paths = { path = "../keeper-paths" }
 keeper-calendar = { path = "../keeper-calendar" }
 keeper-calendar-api = { path = "../keeper-calendar-api" }
+# The rooms module (CV/AD-10, story 6.3): multi-person, multi-agent domain rooms.
+keeper-rooms = { path = "../keeper-rooms" }
+keeper-rooms-api = { path = "../keeper-rooms-api" }
 keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
 # The OKF reader (`document_facts`): what a saved document says of itself.

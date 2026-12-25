@@ -32,11 +32,17 @@ pub use wire::{
     MAX_OPEN_PROPOSAL_BYTES, PRESENT_LIMIT, STREAM_RECHECK_MS,
 };
 
-/// The one module that may declare a `present` operation (A2UI/AD-8): the
-/// start check refuses one on any other. `keeper-a2ui-api`'s `MODULE`,
-/// written here because the runtime, which every target links, depends on
-/// no A2UI crate (A2UI/AD-1); `keeper-a2ui`'s module test holds them equal.
+/// The one module that may declare `present` surface operations (A2UI/AD-8):
+/// the start check refuses one on any other, except [`WINDOW_SHOW_OP`]
+/// (CV/AD-7). `keeper-a2ui-api`'s `MODULE`, written here because the runtime,
+/// which every target links, depends on no A2UI crate (A2UI/AD-1);
+/// `keeper-a2ui`'s module test holds them equal.
 pub const PRESENT_MODULE: &str = "a2ui";
+
+/// The one operation outside [`PRESENT_MODULE`] that may declare
+/// `Effect::Present` (CV/AD-7, amending D-51): showing a node, path, search
+/// or read-only query in keeper's window on this device under `wire.surfaces`.
+pub const WINDOW_SHOW_OP: &str = "window.show";
 
 /// The module whose operations no browser reaches, not even the one a program
 /// on this computer does (D-53): through the Web door every `messages.*` is an

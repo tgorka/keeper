@@ -5,7 +5,7 @@ import type { NoteGalleryItemVm } from "./NoteGalleryItemVm";
  * One folder, listed for a note's gallery block (Story 44.15, FR-171, AD-84).
  *
  * **Every entry, classified — not only the ones a gallery shows.** The kind is
- * [`crate::vm::RecordingNoteTargetKind`], decided by the one classifier
+ * [`crate::file_kind::RecordingNoteTargetKind`], decided by the one classifier
  * (AD-73), and a `File` or a `Folder` crosses the wire with the rest. Which
  * kinds a gallery renders is the gallery's rule and not the listing's, and
  * filtering here would make "a non-media file is skipped" a claim no test

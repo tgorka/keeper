@@ -41,6 +41,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hand_in::HandIn;
+use crate::live_file::{
+    LiveCheckpointAnswer, LiveCheckpointInput, LiveEditAnswer, LiveEditInput, LiveFollowEvent,
+    LiveFollowInput, LiveJoinAnswer, LiveJoinInput, LiveLeaveAnswer, LiveLeaveInput,
+    LivePresenceAnswer, LivePresenceInput, LiveUndoAnswer, LiveUndoInput,
+};
 use crate::retention::{Layer, Setting, State, Sum};
 use crate::versions::{FileVersion, NotCompared, OldFileVersion, OutsideText, TextComparison};
 use crate::{live_view, memory};
@@ -1318,6 +1323,15 @@ const fn op(
     }
 }
 
+/// Agents and wire tools may never open, edit, or follow live files (CV/AD-12, C6-REQ-13).
+fn refuse_live_wire(_input: &Value) -> Result<(), OpError> {
+    Err(OpError::new(
+        ErrorCode::Refused,
+        "files_live.agent_refused",
+        crate::live_file::refusal_sentence("files_live.agent_refused"),
+    ))
+}
+
 /// Only hosts with a local evidence assembler serve these operations.
 pub static EVIDENCE_OPERATIONS: &[OperationSpec] = &[
     op(
@@ -1814,4 +1828,98 @@ pub static OPERATIONS: &[OperationSpec] = &[
         },
         &[],
     ),
+    op(
+        "files.live_join",
+        (Kind::Command, Effect::Decide),
+        "open or join live collaborative editing on a UTF-8 text file in a domain",
+        (schema::<LiveJoinInput>, schema::<LiveJoinAnswer>),
+        CliHint {
+            words: &["files", "live-join"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.live_edit",
+        (Kind::Command, Effect::Decide),
+        "apply UTF-16 text splices to an open live file and push coalesced Yjs updates",
+        (schema::<LiveEditInput>, schema::<LiveEditAnswer>),
+        CliHint {
+            words: &["files", "live-edit"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.live_undo",
+        (Kind::Command, Effect::Decide),
+        "undo only this person's own edits in an open live file",
+        (schema::<LiveUndoInput>, schema::<LiveUndoAnswer>),
+        CliHint {
+            words: &["files", "live-undo"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.live_redo",
+        (Kind::Command, Effect::Decide),
+        "redo only this person's own undone edits in an open live file",
+        (schema::<LiveUndoInput>, schema::<LiveUndoAnswer>),
+        CliHint {
+            words: &["files", "live-redo"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.live_checkpoint",
+        (Kind::Command, Effect::Decide),
+        "flush pending live edits and checkpoint the live file to the drive through files.put",
+        (
+            schema::<LiveCheckpointInput>,
+            schema::<LiveCheckpointAnswer>,
+        ),
+        CliHint {
+            words: &["files", "live-checkpoint"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.live_leave",
+        (Kind::Command, Effect::Decide),
+        "leave live collaborative editing and return any uncheckpointed text for ordinary editing",
+        (schema::<LiveLeaveInput>, schema::<LiveLeaveAnswer>),
+        CliHint {
+            words: &["files", "live-leave"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    op(
+        "files.live_presence",
+        (Kind::Command, Effect::Decide),
+        "publish or clear this person's ephemeral cursor and selection on a live file",
+        (schema::<LivePresenceInput>, schema::<LivePresenceAnswer>),
+        CliHint {
+            words: &["files", "live-presence"],
+            positional: &["/entry_id"],
+        },
+        &[],
+    ),
+    OperationSpec {
+        wire_refuse: Some(refuse_live_wire),
+        ..op(
+            "files.live_follow",
+            (Kind::Stream, Effect::Read),
+            "follow remote edits, cursors, connection state and role changes of a live file",
+            (schema::<LiveFollowInput>, schema::<LiveFollowEvent>),
+            CliHint {
+                words: &["files", "live-follow"],
+                positional: &["/entry_id"],
+            },
+            &[],
+        )
+    },
 ];

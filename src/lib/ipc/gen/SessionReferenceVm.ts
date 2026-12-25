@@ -53,7 +53,7 @@ panelTarget: PanelTargetVm | null,
 url: string | null, 
 /**
  * Why a missing row is missing, naming the paths keeper looked in —
- * [`crate::notes::embed::not_found_notice`]'s acceptance criterion, in a
+ * [`keeper_notes::embed::not_found_notice`]'s acceptance criterion, in a
  * session's frame. `None` for everything that resolved.
  */
 notice: string | null, };

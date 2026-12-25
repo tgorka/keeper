@@ -70,7 +70,7 @@ outcome: BotToolOutcomeKind | null,
  * `null` for an outcome that is not measured in bytes.
  *
  * `number` on the wire rather than ts-rs's `bigint` for `u64`, the reading
- * [`crate::vm::TextFileVm::size_bytes`]'s doc states: Tauri delivers JSON,
+ * `TextFileVm::size_bytes`'s doc states: Tauri delivers JSON,
  * `JSON.parse` produces no `bigint`, and every one of these numbers is
  * compared against a bound far below 2^53. Every byte and entry count
  * below takes it.

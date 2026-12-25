@@ -13,8 +13,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use keeper_core::notes::frontmatter::Frontmatter;
-use keeper_core::notes::naming::title_from_body;
 use keeper_core::sessions::model::{
     classify, freshness, lineage, Freshness, SessionStatus, ACTIVE_DIR, ARCHIVE_DIR, ARTIFACTS_DIR,
     ATTACHMENTS_DIR, README, WORKSPACE_DIR,
@@ -23,6 +21,8 @@ use keeper_core::sessions::pool::{log_candidates, read_one, PoolFile};
 use keeper_core::sessions::shape::{shape as shape_of, KindTag, Shape, PROMPTS_DIR, REFS_DIR};
 use keeper_core::sessions::spaces::{self, SessionSpace, SPACES_DIR};
 use keeper_core::sessions::vm::SessionRowVm;
+use keeper_notes::frontmatter::Frontmatter;
+use keeper_notes::naming::title_from_body;
 
 /// The most workspace entries the freshness walk visits per session before it
 /// stops and reports what it has (NFR-37). A workspace that blows the budget

@@ -47,17 +47,23 @@ keeper-replica = { path = "../keeper-replica" }
 # Since story 123.7 the module (`files.*` on the list; those verbs are generated).
 keeper-files = { path = "../keeper-files", features = ["module"] }
 keeper-files-api = { path = "../keeper-files-api" }
+keeper-paths = { path = "../keeper-paths" }
 # `app.home` (`home`): the home resolved from the domains opened here.
 keeper-settings = { path = "../keeper-settings", features = ["module"] }
 keeper-settings-api = { path = "../keeper-settings-api" }
 # serve --node-context's in-process evidence assembler, and what a device is
 # called and which class it has (`home`).
 keeper-core = { path = "../keeper-core" }
+keeper-notes = { path = "../keeper-notes" }
 keeper-hq-client = { path = "../keeper-hq-client" }
 # `jobs` (story 122.4): ls, show, submit, cancel through keeper-jobs.
 # Since story 123.7 the module (`jobs.*` on the list; the verbs are generated).
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 keeper-jobs-api = { path = "../keeper-jobs-api" }
+# `rooms bridge` (epic-rooms story 6.4, CV/AD-11): rooms contract and T3 protocol 2 client.
+keeper-rooms-api = { path = "../keeper-rooms-api" }
+keeper-t3 = { path = "../keeper-t3" }
+uuid = { version = "1", features = ["v4"] }
 clap = { workspace = true, features = ["string"] }
 # The app's data directory, which a thin client dials (story 123.5).
 dirs = { workspace = true }

@@ -27,4 +27,5 @@ mod serve_live;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../standin/mod.rs"]
 mod standin;
+mod window_show;
 mod wire_cli;
