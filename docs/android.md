@@ -16,10 +16,11 @@ Play Store or F-Droid build (DW-407).
   debug build is — not an installable release), scans what Gradle resolved
   for it (below) and uploads the APK as an artifact. The macOS job and the iOS
   compile check must stay green on the same change.
-- **In an emulator** (2026-12-25, Android 17 with WebView 145, x86_64, 2560×1600 at 320 dpi):
-  keeper installs, starts and draws its first page, and the
-  [device tests](#device-tests) pass — both icons cold and warm, the pen's button, the wet
-  stroke. Nobody was signed in, so nothing behind the first page has been seen there.
+- **In emulators** (2026-12-25, Android 17 with WebView 145, 2560×1600 at 320 dpi, x86_64 and
+  arm64): keeper installs, starts and draws its first page, and the [device tests](#device-tests)
+  pass, all seventeen on arm64: both icons cold and warm, the pen's button, the wet stroke, a real
+  HTTPS call, the camera, and the way from the first start to the empty shelf. Nobody was signed
+  in, so no drive, no room and no page has been open there.
 - **On Linux:** the secret file's format (`keeper_core::secret_file`, the
   `android_secret_store` tests), the Android dependency graph
   (`bun run check:android-graph`) and the Gradle licence scan's rules and
@@ -149,6 +150,21 @@ scripts/test-android.sh keeper-debug-x86_64.apk keeper-debug-tests.apk
 `KeeperbookDeviceTest` runs on an emulator or a device `adb` sees. Its pen events go
 in through Android's input, as a digitiser's do, and it reads the real page and the
 real screen. Each case has a process of its own. It is not a CI job.
+
+With `WALK_LINK='keeper://agents/pair?server=…&code=…'` the script runs `KeeperbookWalkTest`
+instead: one person's way from a keeper nobody has used, started by that link and paired
+with its server, to a page written with the pen, and to the same page after keeper was
+killed. It wants a
+throwaway server with one drive the person may write and no page in it, and it clears
+keeper's data, so it runs on an emulator only. A server on this computer is within its reach
+at `http://127.0.0.1:<port>` after `adb reverse tcp:<port> tcp:<port>`, and its object store
+the same way.
+
+## The keyboard
+
+keeper draws to the screen's edges, so Android tells it where the on-screen keyboard is and
+leaves its window as high as it was. `MainActivity` ends the page above the keys, whichever
+WebView the device has, and the page sees its window grow and shrink as in a browser.
 
 ## Keeperbook
 
