@@ -350,7 +350,15 @@ export class RealCore {
   /** What the shell reads for the page: the body the device has. */
   readonly reads: CacheReads = {
     get: (_domain, entry) => this.call("files.get", { entry }),
-    text: async (_domain, entry) => ({ text: (await this.file({ entry })).bytes.toString("utf8") }),
+    text: async (_domain, entry, contentId) => {
+      if (contentId === undefined) {
+        return { text: (await this.file({ entry })).bytes.toString("utf8") };
+      }
+      // An older version: from what this device's cache holds, and nowhere else.
+      const body = path.join(this.dir, "files", "cache", contentId.replace(":", "/"));
+      if (existsSync(body)) return { text: readFileSync(body, "utf8") };
+      throw { code: "NOT_FOUND", reason: "not_cached", message: "not here", retryable: true };
+    },
     bytes: async (_domain, entry) => {
       const { bytes } = await this.file({ entry });
       return new Uint8Array(bytes).buffer;
