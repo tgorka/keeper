@@ -5,7 +5,9 @@
  * face of the big stone with the map alive around it, or `full`, the whole view. It draws the bar: the way
  * back, the title, the state, the people, the controls. The viewer draws the file and nothing else. It is
  * any viewer of the registry, and gets the frame as {@link ViewerProps.fileFrame}. Without one, in Files, in
- * a panel or for an older version, it draws what it always drew.
+ * a panel or for an older version, it draws what it always drew. The bar is on the river's dark ground on
+ * the stone and in keeper's own theme in the full room, where a viewer that says nothing has the head that
+ * files always had there.
  *
  * What the frame promises:
  *
@@ -14,10 +16,14 @@
  * - **Its size is its element's.** The frame never scrolls or scales it, turns it, or puts a filter,
  *   opacity or blending over it, and no box of it is animated: what a `ResizeObserver` first says in a
  *   room is final, and `getBoundingClientRect` is where a pen is.
+ * - **The room changes on an act**: the person's, or {@link FileFrame.requestRoom}. A window that became too
+ *   small for the stone changes it too, but never while a pointer is down in the viewer or in its tools, or
+ *   while the viewer says it is {@link FileSaid.busy}: the box is not touched then.
  * - **Pointers and keys are the viewer's** while the focus or the pointer is in it. The map's own keys,
  *   wheel, drag, paste and context menu are silent then. The frame prevents and captures no pointer.
  * - **Escape is the viewer's first.** One it used it marks with `preventDefault`; any other leads out of the
- *   full room to the stone the file came from, and off the stone to the list, through `canLeave`.
+ *   full room to the stone the file came from, and off the stone to the list, through `canLeave`. What the
+ *   viewer opens over the page, in `document.body` too, keeps it: nothing there is made inert.
  * - **It is asked before it goes**, at every way out: the list, another file, a link, a flag, Back, and the
  *   window's own close where the page may hold that. Not when keeper shows another of its views: the viewer
  *   is unmounted then, as ever, and keeps what it has.
@@ -40,9 +46,11 @@ export interface FileStand {
   readonly rooms: readonly FileRoom[];
   /**
    * Where the tools the viewer asked for go ({@link FileSaid.tools}): draw them into it with
-   * `createPortal`, so they keep the viewer's contexts, refs and key handlers. Upright it is on the rock
-   * beside the sheet, 52 px wide and as high as the face, and scrolls when that is low. `null` while
-   * none were asked for, in the full room, and where the rock has no room: then they are drawn inside.
+   * `createPortal`, so they keep the viewer's contexts, refs and key handlers. It is a bare box that cuts
+   * nothing off: the surface, the border and any scrolling are the viewer's. Upright it is on the rock
+   * beside the sheet, 52 px wide and as high as the face. `null` while none were asked for, in the full
+   * room, and where the rock has no room: then the viewer draws them inside. It comes and goes with the
+   * room, and what was drawn into it is mounted again.
    */
   readonly tools: HTMLElement | null;
 }
@@ -59,6 +67,21 @@ export interface FileFrame {
    * something of it changed: the bar draws again, the viewer does not.
    */
   say(said: FileSaid | null): void;
+  /**
+   * Another file takes this one's place, as if the person had opened it: the path, the Inspector and Back
+   * are its own. For a viewer that made a file, or leads to one. It has made sure that this one may go:
+   * `canLeave` is not asked again. One the map does not have yet opens as soon as it has.
+   */
+  openFile(at: FilePlace): void;
+}
+
+/** A file of a drive, as whoever made it knows it. */
+export interface FilePlace {
+  readonly server: string;
+  readonly domain: string;
+  readonly drive: string;
+  readonly entryId: string;
+  readonly name: string;
 }
 
 /** Everything a viewer may say. What it leaves out, the frame says of the file by itself or not at all. */
@@ -83,6 +106,8 @@ export interface FileSaid {
   readonly controls?: readonly FileControl[];
   /** Tools of the viewer's own that want an edge of the sheet: the frame answers with a place for them. */
   readonly tools?: { readonly edge: FileEdge; readonly label: string } | null;
+  /** Something is under way that nothing may move, as a stroke of the pen: what can wait, waits. */
+  readonly busy?: boolean;
 }
 
 /** Whether what was written is kept, in the viewer's own few words, and the lamp's shape beside them. */
@@ -94,8 +119,8 @@ export interface FileState {
 export interface FilePerson {
   readonly id: string;
   readonly name: string;
-  /** Their colour, readable on the river's dark ground. */
-  readonly ink: string;
+  /** Their colour on a light ground and on a dark one: the stone's is dark in either theme. */
+  readonly ink: { readonly light: string; readonly dark: string };
   /** Their own sign; without one the bar draws a dot in their colour. */
   readonly sign?: ReactNode;
 }
@@ -116,10 +141,14 @@ export interface FileControl {
   /** The one thing to do now, as Save: it stands out. */
   readonly strong?: boolean;
   readonly disabled?: boolean;
-  /** It stays pressed: a list that is open, say. */
+  /** It is a switch, and on or off. Under More it has a check mark, and the menu stays open after it. */
   readonly pressed?: boolean;
-  /** It opens something from its button. */
+  /** It opens something from its button. Under More the menu closes first, and the button is More. */
   readonly opens?: "menu" | "dialog";
+  /** Neighbours of one group stay together: all of them in the bar, or all of them under More. */
+  readonly group?: string;
+  /** One sentence under its name, under More. */
+  readonly hint?: string;
   /** For `aria-keyshortcuts`. */
   readonly keys?: string;
   /** `"more"`: under More also where the bar has room. */
