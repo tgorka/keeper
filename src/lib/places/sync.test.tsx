@@ -36,9 +36,10 @@ import {
   SYNC_SERVER,
 } from "@/test/drives-sync-fixture";
 import { homeVm } from "@/test/home-vm";
+import { SAID_MS } from "./followed";
 import { publishedStore, showPlaces } from "./published";
 import { SYNC_EVERY_MS, syncSignal } from "./signals";
-import { SAID_MS, SyncPlace, syncVm } from "./sync";
+import { SyncPlace, syncVm } from "./sync";
 import { syncSettings } from "./sync-settings";
 import { NOT_READ, type SyncRead } from "./sync-state";
 

@@ -3,10 +3,13 @@
  * what is so now, and under it its last run, the files changed on two sides, what was not brought and what
  * is gone at the source. A chunk of its own that comes once the map has drawn.
  *
- * Every fact is Rust's; this words them. A row always carries its drive's mark, so two drives with a
- * connection of one name are two rows a person tells apart (INV-1).
+ * Every fact is Rust's; this words them. A connection's row says its drive's name in sight and keeps its
+ * *Sync now* there, so two drives with a connection of one name are two rows a person tells apart before
+ * the press (INV-1), and the stone says after it which drive was asked.
  */
 import { useEffect } from "react";
+import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
 import type {
   PlaceReading,
   PlaceRow,
@@ -27,7 +30,7 @@ import type { ConnectionsVm } from "@/lib/ipc/gen/ConnectionsVm";
 import type { ConnectionVm } from "@/lib/ipc/gen/ConnectionVm";
 import type { DriveConnectionsVm } from "@/lib/ipc/gen/DriveConnectionsVm";
 import { nodeLink } from "@/lib/links/keeper-link";
-import { type Followed, type FollowedOf, giveFollowed } from "./followed";
+import { type Followed, type FollowedOf, giveFollowed, SAID_MS } from "./followed";
 import { leadTo } from "./leads";
 import { CONFLICTS_LISTED, type Heard, streamed, useSignal } from "./signals";
 import { conflictId } from "./sync-conflict";
@@ -40,6 +43,14 @@ export const connectionsSignal = streamed<ConnectionsVm>(
   connectionsSubscribe,
   connectionsUnsubscribe,
 );
+
+/** The run a person asked for last, while the stone says so: for as long as it does of its own. */
+interface Asked {
+  domain: string;
+  name: string;
+}
+const askedStore = createStore<{ last: Asked | null }>(() => ({ last: null }));
+const tellAsked = (last: Asked): void => askedStore.setState({ last });
 
 const TO_SETTINGS = leadTo({ to: "section", section: "connections" });
 
@@ -129,8 +140,14 @@ const WORDS = {
   offered: "gone at the source",
 };
 
-/** `title`: what tells it apart from another drive's, whose mark the map may not have. */
-function rowsOf(drive: DriveConnectionsVm, one: ConnectionVm, title: string): PlaceRow[] {
+/** Ask for a run, and say on the stone whose it is once it is asked for: a refusal is the act's to say. */
+async function askNow(domain: string, name: string): Promise<string | null> {
+  const refused = await connectionSyncNow(domain, name);
+  if (refused === null) tellAsked({ domain, name });
+  return refused;
+}
+
+function rowsOf(drive: DriveConnectionsVm, one: ConnectionVm): PlaceRow[] {
   const { domain, current } = drive;
   const { name, document, runs } = one;
   const id = `${domain}/${name}`;
@@ -140,10 +157,12 @@ function rowsOf(drive: DriveConnectionsVm, one: ConnectionVm, title: string): Pl
   const rows: PlaceRow[] = [
     {
       id: `connection:${id}`,
-      title,
+      title: name,
       detail: state.words,
       ...LOOK[state.kind],
       drive: { domain },
+      namesDrive: true,
+      actsStay: true,
       target: TO_SETTINGS,
       acts:
         document === null
@@ -154,7 +173,7 @@ function rowsOf(drive: DriveConnectionsVm, one: ConnectionVm, title: string): Pl
                 label: "Sync now",
                 icon: "sync",
                 off: runs?.askOff ?? null,
-                run: () => connectionSyncNow(domain, name),
+                run: () => askNow(domain, name),
               },
             ],
     },
@@ -249,27 +268,31 @@ function readingOf(drives: readonly DriveConnectionsVm[]): PlaceReading | null {
 
 /** What the connections add to the Sync stone, of all drives or of some. */
 export const followedOf =
-  ({ value, failed }: Heard<ConnectionsVm>): FollowedOf =>
+  ({ value, failed }: Heard<ConnectionsVm>, asked: Asked | null = null): FollowedOf =>
   (domains): Followed => {
     const drives = (value?.drives ?? []).filter(
       ({ domain }) => domains === null || domains.includes(domain),
     );
-    // Two drives may both follow something as `code` (INV-1): then each row says whose it is, too.
-    const several = drives.filter(({ connections }) => connections.length > 0).length > 1;
+    const told = asked !== null && (domains === null || domains.includes(asked.domain));
     return {
-      rows: drives.flatMap((drive) =>
-        drive.connections.flatMap((one) =>
-          rowsOf(drive, one, several ? `${one.name} of ${drive.domain}` : one.name),
-        ),
-      ),
+      rows: drives.flatMap((drive) => drive.connections.flatMap((one) => rowsOf(drive, one))),
       reading: readingOf(drives),
-      note: failed,
+      note:
+        [told ? `Asked for a run of ${asked.name} in ${asked.domain}.` : null, failed]
+          .filter((part) => part !== null)
+          .join(" ") || null,
     };
   };
 
 /** Renders nothing: the Sync place puts what it says on its stone. */
 export function SyncConnections() {
   const heard = useSignal(connectionsSignal);
-  useEffect(() => giveFollowed(followedOf(heard)), [heard]);
+  const asked = useStore(askedStore, ({ last }) => last);
+  useEffect(() => giveFollowed(followedOf(heard, asked)), [heard, asked]);
+  useEffect(() => {
+    if (asked === null) return;
+    const timer = setTimeout(() => askedStore.setState({ last: null }), SAID_MS);
+    return () => clearTimeout(timer);
+  }, [asked]);
   return null;
 }

@@ -61,6 +61,52 @@ describe("the rows' height", () => {
   });
 });
 
+describe("a row whose acts stay and that names its drive", () => {
+  it("has them in sight beside the drive's name, and the first press is the act's", async () => {
+    const [sync, chosen] = [vi.fn(() => null), vi.fn()];
+    const row: PlaceRow = {
+      id: "connection:beta/code",
+      title: "code",
+      detail: "Next run tomorrow",
+      drive: { domain: "beta" },
+      namesDrive: true,
+      actsStay: true,
+      acts: [{ id: "now", label: "Sync now", icon: "sync", run: sync }],
+    };
+    function Rows() {
+      return (
+        <PlaceRows
+          label="Rows"
+          rows={[row]}
+          width={600}
+          returnedTo={null}
+          selected={null}
+          openAt={0}
+          onTop={() => {}}
+          acts={useActs()}
+          driveOf={() => undefined}
+          onSelect={chosen}
+          onTarget={() => {}}
+        />
+      );
+    }
+    render(<Rows />);
+    // The map has no mark for this drive: its name stands there all the same.
+    expect(screen.getByText("beta")).toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "Sync now" });
+    expect(button.closest(".place-row-acts")).toHaveAttribute("data-stay");
+    expect(button).toHaveAccessibleDescription("code , in beta");
+    // No wait and no way to it, unlike acts that come over the words.
+    const at = { pointerType: "mouse", clientX: 200, clientY: 20, detail: 1 };
+    fireEvent.pointerEnter(button, at);
+    fireEvent.pointerDown(button, at);
+    fireEvent.click(button, at);
+    await act(async () => {});
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(chosen).not.toHaveBeenCalled();
+  });
+});
+
 describe("a press on a row", () => {
   const [archive, open, onSelect] = [vi.fn(() => null), vi.fn(), vi.fn()];
   const row: PlaceRow = {

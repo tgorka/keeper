@@ -243,13 +243,13 @@ describe("two drives (INV-1)", () => {
     ]),
   );
 
-  it("with a connection of one name are two rows, each with its drive's mark", () => {
+  it("with a connection of one name are two rows, each with its drive's name in sight", () => {
     const rows = vmOf(both).face.rows.filter(({ id }) => id.startsWith("connection:"));
-    // The mark is the map's to draw, and it has none for a drive that is not on it: the name says it too.
     expect(rows.map(({ id, title, drive }) => [id, title, drive])).toEqual([
-      ["connection:alpha/code", "code of alpha", { domain: "alpha" }],
-      ["connection:beta/code", "code of beta", { domain: "beta" }],
+      ["connection:alpha/code", "code", { domain: "alpha" }],
+      ["connection:beta/code", "code", { domain: "beta" }],
     ]);
+    expect(rows.every(({ namesDrive, actsStay }) => namesDrive && actsStay)).toBe(true);
     expect(vmOf(both).face.rows.every(({ drive }) => drive != null)).toBe(true);
   });
 
@@ -295,6 +295,17 @@ describe("on the map", () => {
     if (target?.to !== "elsewhere") throw new Error("it leads to Settings");
     target.run();
     expect(settingsUiStore.getState().reveal?.section).toBe("connections");
+
+    // A press is answered with the name of the drive that was asked, and a refusal is not that.
+    const press = (at: number) => act(async () => place()?.face.rows[at].acts?.[0].run());
+    ipc.connectionSyncNow.mockResolvedValue("Only an editor of this drive can start a run.");
+    await press(2);
+    expect(place()?.face.note).toBeNull();
+    ipc.connectionSyncNow.mockResolvedValue(null);
+    await press(2);
+    await vi.waitFor(() => expect(place()?.face.note).toBe("Asked for a run of code in alpha."));
+    expect(place()?.within?.(["alpha"])?.face.note).toBe("Asked for a run of code in alpha.");
+    expect(place()?.within?.(["beta"])?.face.note).toBeNull();
     unmount();
     expect(ipc.connectionsUnsubscribe).toHaveBeenCalledWith("s1");
     expect(place()).toBeUndefined();
