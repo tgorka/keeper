@@ -83,11 +83,9 @@ fi
 if [ "${1:-}" = "--tree" ]; then
   tree="$(cargo tree --manifest-path "$REPO_ROOT/src-tauri/Cargo.toml" -p keeperd \
     --target aarch64-apple-darwin -e normal --prefix none)"
-  # Not `printf | grep -q`: grep leaves at its first match, and under `pipefail` a printf that is
-  # still writing then fails the pipe though the line was there.
-  grep -qE '^keeperd v' <<<"$tree" || fail "no keeperd in the macOS tree"
-  if grep -qE '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' <<<"$tree"; then
-    grep -E '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' <<<"$tree" | sort -u >&2
+  printf '%s' "$tree" | grep -qE '^keeperd v' || fail "no keeperd in the macOS tree"
+  if printf '%s' "$tree" | grep -qE '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v'; then
+    printf '%s' "$tree" | grep -E '^(objc2-app-kit|objc2-ui-kit|cocoa(-[a-z]+)?|tauri(-[a-z]+)*|tao|wry) v' | sort -u >&2
     fail "keeperd's macOS tree holds an AppKit, Cocoa or window crate"
   fi
   echo "check-keeperd-frameworks: keeperd's macOS tree holds no AppKit, UIKit, Cocoa, tauri, tao or wry"
