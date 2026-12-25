@@ -399,6 +399,14 @@ class WetInkLayer(
     )
   }
 
+  /**
+   * Takes the stroke under the pen away, and draws no more of it: the page shows
+   * something else in its place. The next pen down draws again.
+   */
+  fun hide() {
+    current?.let { drop(listOf(it)) }
+  }
+
   private fun drop(gone: List<Stroke>) {
     if (current in gone) {
       current = null

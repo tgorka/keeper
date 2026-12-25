@@ -89,6 +89,9 @@ class KeeperbookDeviceTest {
     until("something on the page") { js("document.body.innerText.trim().length > 0") == "true" }
     SystemClock.sleep(1_500)
     picture("start")
+    val words = js("document.body.innerText")
+    assertTrue(words, words.contains("Keystore"))
+    assertTrue(words, listOf("Keychain", "FileVault", "Mac").none { words.contains(it) })
     assertEquals("null", launchLink())
   }
 
@@ -134,6 +137,20 @@ class KeeperbookDeviceTest {
     app.startActivity(note.setPackage(app.packageName))
     page()
     until("the shelf's link") { launchLink() == "\"$SHELF\"" }
+  }
+
+  /**
+   * keeper's process ends with its last window, so this case never answers:
+   * `scripts/test-android.sh` asks Android how the process ended.
+   */
+  @Test
+  fun closingTheLastWindowEndsTheProcess() {
+    tap(KEEPER)
+    val last = page()
+    SystemClock.sleep(1_000)
+    instrumentation.runOnMainSync { last.finish() }
+    SystemClock.sleep(15_000)
+    throw AssertionError("keeper's process outlived its last window by 15 s")
   }
 
   // --- the pen --------------------------------------------------------------
@@ -258,6 +275,24 @@ class KeeperbookDeviceTest {
 
     ask("wet_ink", "{step:{kind:'release'}}")
     until("the last word is that it is gone") { js("states.at(-1).on") == "false" }
+  }
+
+  @Test
+  fun aHiddenStrokeIsGoneAndTheNextOneDraws() {
+    wetPage()
+    val pen = Pen(PEN)
+    pen.down(400f, 800f)
+    pen.to(1_200f, 800f)
+    until("wet ink") { isInk(800, 800) }
+    ask("wet_ink", "{step:{kind:'hide'}}")
+    until("the stroke is taken away", 500) { !isInk(800, 800) }
+    // The pen goes on under a preview of the page's own.
+    pen.to(1_200f, 1_200f)
+    assertTrue("nothing more of it", !isInk(1_200, 1_000) && !isInk(800, 800))
+    pen.up()
+    ask("wet_ink", "{step:{kind:'dried'}}")
+    stroke(PEN, 0, 400f to 1_000f, 1_100f to 1_000f)
+    assertTrue("the next stroke", isInk(800, 1_000))
   }
 
   @Test

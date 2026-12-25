@@ -27,6 +27,11 @@ pub enum PlatformError {
     #[error("keychain operation failed: {0}")]
     Keychain(String),
 
+    /// The same on Android, whose secrets are in a file only its Keystore
+    /// opens: a whole sentence, never with the secret.
+    #[error("{0}")]
+    Keystore(String),
+
     /// Excluding a store path from OS device backups failed (Story 14.7,
     /// FR-65) — on iOS, setting `NSURLIsExcludedFromBackupKey` on the file or
     /// directory URL. The message is a non-secret description of the failure
@@ -42,6 +47,18 @@ pub enum PlatformError {
     /// page included, in any encoding (R522).
     #[error("the page did not open: {0}")]
     NotOpened(NotOpened),
+}
+
+/// What a person reads when the device's secret store failed, under the name
+/// their device gives it.
+#[must_use]
+pub fn secret_store_sentence(error: &CoreError) -> String {
+    match error {
+        CoreError::Platform(PlatformError::Keystore(why)) => {
+            format!("The secrets keeper keeps on this device could not be used: {why}")
+        }
+        other => format!("The keychain could not be used: {other}"),
+    }
 }
 
 /// Why the system did not open a page, as a kind. What a log line may say

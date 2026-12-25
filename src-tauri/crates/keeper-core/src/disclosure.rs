@@ -46,6 +46,19 @@ pub enum Device {
     AndroidPhone,
 }
 
+impl Device {
+    /// What an Android device is called in keeper's sentences; `None` for an
+    /// iPhone.
+    #[must_use]
+    pub fn android_noun(self) -> Option<&'static str> {
+        match self {
+            Self::Iphone => None,
+            Self::AndroidTablet => Some("tablet"),
+            Self::AndroidPhone => Some("phone"),
+        }
+    }
+}
+
 /// The iPhone's eight lines (rewritten by Epic 66, Story 66.6, after the phone
 /// gained the folder; the first and seventh by Epic 67, Story 67.4, once a
 /// spoken turn finished with the screen locked; the first by 98.1 for push; the

@@ -173,6 +173,8 @@ Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.
   leave free (`src/lib/keeperbook/native-wet-ink.ts`, the `wet_ink` command); the width follows
   the page's `pressureFactor`; the highlighter is an even line, and all its marks lie in one
   flat layer. The predicted end of a stroke is drawn, taken back and never kept.
+- **When it is hidden.** In place of a stroke held still the page may show a shape: it says `hide`,
+  the layer takes the stroke under the pen away, and draws again from the next pen down.
 - **When it clears.** The page draws the stroke dry and says so; the layer forgets it once the
   WebView has shown that frame, or after two seconds without a word. A cancelled gesture,
   leaving the app, a resize, a rotation and closing the page clear it at once.

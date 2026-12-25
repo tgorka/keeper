@@ -82,7 +82,7 @@ import { useEncryptionStatus } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
-import { DESKTOP_FACTS } from "@/lib/stores/platform";
+import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
 import { ensureRecordingSettingsHydrated } from "@/lib/stores/recording-settings";
 import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
 import { verificationStore } from "@/lib/stores/verification";
@@ -104,6 +104,7 @@ interface SettingsDialogProps {
  * 13.7 adds only this honest line.
  */
 const ARCHIVE_BACKUP_EXCLUSION_SENTENCE =
+  ANDROID_FACTS?.archiveBackup ??
   "This phone's Local Archive is excluded from device backup, so it is not copied off the phone. Your Mac remains the durable, exportable copy this phase.";
 
 /**

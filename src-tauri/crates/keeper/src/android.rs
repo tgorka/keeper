@@ -112,7 +112,7 @@ impl KeyProvider for KeystoreKey {
         let answer: DataKey = handle
             .run_mobile_plugin("dataKey", serde_json::Map::new())
             .map_err(|error| {
-                CoreError::from(keeper_core::error::PlatformError::Keychain(format!(
+                CoreError::from(keeper_core::error::PlatformError::Keystore(format!(
                     "the Android Keystore did not hand over keeper's key: {error}"
                 )))
             })?;

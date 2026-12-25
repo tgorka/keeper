@@ -193,6 +193,7 @@ import SHELL_REGISTRY_SNAPSHOT from "../catalogue/shell-registry.json";
 // docs rather than holding a third copy.
 import ANDROID_DOC from "../docs/android.md?raw";
 import IOS_DOC from "../docs/ios.md?raw";
+import ANDROID_FACTS_FIXTURE from "./android-facts-fixture.json";
 import { calendarCall } from "./calendar-fixture";
 import { companionFake } from "./companion-fixture";
 import { connectionsMockHandlers } from "./connections-fixture";
@@ -1413,6 +1414,7 @@ const MOCK_PLATFORM_FACTS: PlatformVm =
           docsUrl: "https://github.com/tgorka/keeper/blob/main/docs/android.md",
           docsLabel: "What's different on Android",
         },
+        android: ANDROID_FACTS_FIXTURE,
       }
     : MOCK_PLATFORM === "phone"
       ? {
