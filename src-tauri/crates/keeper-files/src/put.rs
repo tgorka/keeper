@@ -388,6 +388,26 @@ impl Files {
         Ok(reports)
     }
 
+    /// [`Files::flush`] of the waiting puts of the file `entry_id` alone: whatever large file
+    /// waits before them, a page being opened does not.
+    pub(crate) fn flush_entry(&self, entry_id: &str) -> Result<(), FilesError> {
+        self.guard_left()?;
+        let _queue_guard = self
+            .locks
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = self.queue.load()?;
+        for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
+            let report = self.commit(pending, false)?;
+            self.record_accepted(&report)?;
+            if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The drive and operation a put to `target` plans, from the replica.
     /// [`FilesError::PathRefused`] for a target in the drive's `temp`, whose
     /// files stay on their device.
@@ -701,6 +721,13 @@ impl Files {
                     Outcome::Rejected => {
                         self.queue.settle(&pending.request_id, None)?;
                         return Err(refusal(receipt.reason.as_deref(), receipt.detail));
+                    }
+                    // Somebody edits the file live: the bytes go into what
+                    // they edit, and the file they conflict with is no more.
+                    Outcome::Conflict if self.merged_live(&pending) => {
+                        self.queue.settle(&pending.request_id, None)?;
+                        report.outcome = PutOutcome::Accepted;
+                        return Ok(report);
                     }
                     Outcome::Conflict => {
                         let copy = self.conflict_copy(&pending)?;

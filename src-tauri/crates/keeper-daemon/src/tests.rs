@@ -1110,7 +1110,7 @@ pub(crate) mod desktop_tests {
             client: "client-1".to_owned(),
         };
         let key = |server: &str, replica: &Arc<dyn keeper_ports::Replica>| {
-            crate::desktop::DomainsKey::of(Some(server.to_owned()), None, vec![held(replica)])
+            crate::held::DomainsKey::of(Some(server.to_owned()), None, vec![held(replica)])
         };
         let before = key("https://hq.example", &local);
         assert!(
@@ -1125,7 +1125,7 @@ pub(crate) mod desktop_tests {
             before != key("https://other.example", &local),
             "another server"
         );
-        let none = crate::desktop::DomainsKey::of(None, None, Vec::new());
+        let none = crate::held::DomainsKey::of(None, None, Vec::new());
         assert!(before != none);
     }
 
