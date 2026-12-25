@@ -3,7 +3,8 @@
  * from the shell (`TalkPort`). It holds the key that opens and folds it, and tells the map only
  * whether it is open and what the map's menu says of it.
  */
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { TalkDraft } from "@/components/workspace/river-talk";
 import {
   isWorkspaceFoldShortcut,
   workspaceFoldShortcutLabel,
@@ -23,6 +24,8 @@ export interface TalkState {
   label: string;
   shortcut: string;
   turn(): void;
+  /** Puts text into the draft of the open conversation, never sent; rejects with why it could not. */
+  put(text: string): Promise<boolean>;
 }
 
 export interface TalkHostProps {
@@ -62,14 +65,39 @@ export function TalkHost(props: TalkHostProps) {
   }, [talk.fold]);
   const turn = open ? fold : ask;
 
+  const [draft, setDraft] = useState<TalkDraft | null>(null);
+  const coming = useRef<TalkDraft | null>(null);
+  const put = useCallback(
+    (text: string) =>
+      new Promise<boolean>((placed, refused) => {
+        // Two at once: the first never landed, and whoever sent it keeps it.
+        coming.current?.done("Something else was put into the conversation first. Try again.");
+        const next: TalkDraft = {
+          id: `talk-${Date.now()}`,
+          text,
+          done: (why) => {
+            if (coming.current !== next) return;
+            coming.current = null;
+            setDraft(null);
+            if (why === null) placed(true);
+            else refused(new Error(why));
+          },
+        };
+        coming.current = next;
+        setDraft(next);
+      }),
+    [],
+  );
+
   useEffect(() => {
     onState({
       open,
       label: open ? "Fold the conversation" : `Ask ${name}`,
       shortcut: workspaceFoldShortcutLabel(linux),
       turn,
+      put,
     });
-  }, [onState, open, name, linux, turn]);
+  }, [onState, open, name, linux, turn, put]);
 
   useEffect(() => {
     if (covered) return;
@@ -101,6 +129,7 @@ export function TalkHost(props: TalkHostProps) {
         onSubjectRemoved={talk.removeSubject}
         dictate={talk.dictate}
         asked={talk.asked}
+        draft={draft}
         onFold={fold}
       />
     )
