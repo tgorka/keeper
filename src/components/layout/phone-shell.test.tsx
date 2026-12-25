@@ -1771,7 +1771,7 @@ describe("PhoneShell with Keeperbook (K3-REQ-01, KB/AD-8)", () => {
   afterEach(() => keeperbookStore.getState().closePage());
 
   it("gives an open page the whole level: no bar of the shell, no swipe zone at the pen's edge", () => {
-    capabilitiesStore.getState().applySnapshot({ ...PHONE, notes: true });
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, notes: true });
     render(<Phone />);
     act(() => primaryViewStore.getState().setView("keeperbook"));
     expect(within(stackLevel(1)).getByTestId("edge-swipe-back")).toBeInTheDocument();

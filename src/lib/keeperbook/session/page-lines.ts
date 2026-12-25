@@ -7,7 +7,7 @@
  * (KB/AD-14). Only the words of a text box are compared letter by letter, so that two people can
  * type in one box.
  */
-import { ChangeSet, type ChangeSpec } from "@codemirror/state";
+import { ChangeSet, type ChangeSpec, Text } from "@codemirror/state";
 import { changeSetBetweenStrings } from "@/components/viewers/live/collab-state";
 import type { TextSplice } from "../types";
 
@@ -135,6 +135,16 @@ function wordChange(prev: string, next: string, at: number): ChangeSpec[] {
   return specs;
 }
 
+/** An insertion as it is, `\r` too: a plain string would have its line ends read anew. */
+const exact = (insert: string): Text => Text.of(insert.split("\n"));
+
+/** One person's splices as a change of a text of `length`. */
+export const changeOf = (splices: readonly TextSplice[], length: number): ChangeSet =>
+  ChangeSet.of(
+    splices.map(({ from, to, insert }) => ({ from, to, insert: exact(insert) })),
+    length,
+  );
+
 /** What makes `next` of `prev`: whole lines, but for the words of a text box. */
 export function pageChangeSet(prev: string, next: string): ChangeSet {
   if (prev === next) return ChangeSet.empty(prev.length);
@@ -152,7 +162,7 @@ export function pageChangeSet(prev: string, next: string): ChangeSet {
     const whole = (toA: number, toB: number) => {
       if (fromA === toA && fromB === toB) return;
       const insert = b.slice(fromB, toB).join("");
-      specs.push({ from: starts[fromA], to: starts[toA], insert });
+      specs.push({ from: starts[fromA], to: starts[toA], insert: exact(insert) });
     };
     for (let j = b0; j < b1; j += 1) {
       const line = readPageLine(b[j]);
@@ -278,7 +288,10 @@ function mergeElement(
   base: Placed | undefined,
   local: Placed | undefined,
   remote: Placed | undefined,
+  mayBeOlder: boolean,
 ): Placed | undefined {
+  // An older text says nothing by what it lacks, nor by an equal revision.
+  if (mayBeOlder && local !== undefined && (remote?.line.rev ?? -1) <= local.line.rev) return local;
   if (samePlace(local, base)) return remote;
   if (samePlace(remote, base)) return local;
   // A change beats a removal: nothing one person wrote goes because another took it away.
@@ -323,16 +336,24 @@ function mergeHead(base: readonly string[], local: readonly string[], remote: re
 /**
  * The page `remote` with what became of `base` in `local` put into it, by element id: every stroke,
  * word and picture of both. What both have already is there once, so merging again changes nothing.
+ *
+ * `mayBeOlder`: `remote` is perhaps from before `base`, as a file is that its live text ran ahead
+ * of. Then nothing goes because `remote` lacks it: a stroke too many is erased, one too few is gone.
  */
-export function mergePages(base: string, local: string, remote: string): string {
-  if (local === base || local === remote) return remote;
+export function mergePages(
+  base: string,
+  local: string,
+  remote: string,
+  { mayBeOlder = false }: { mayBeOlder?: boolean } = {},
+): string {
+  if (local === remote || (local === base && !mayBeOlder)) return remote;
   if (remote === base) return local;
   const [was, mine, theirs] = [shapeOf(base), shapeOf(local), shapeOf(remote)];
   const [wasAt, mineAt, theirsAt] = [elementsOf(was), elementsOf(mine), elementsOf(theirs)];
 
   const inBand = new Map<string, Map<string, PageLine>>();
   for (const id of new Set([...theirsAt.keys(), ...mineAt.keys()])) {
-    const kept = mergeElement(wasAt.get(id), mineAt.get(id), theirsAt.get(id));
+    const kept = mergeElement(wasAt.get(id), mineAt.get(id), theirsAt.get(id), mayBeOlder);
     if (kept === undefined) continue;
     const band = inBand.get(kept.band) ?? new Map<string, PageLine>();
     band.set(id, kept.line);
@@ -356,7 +377,7 @@ export function mergePages(base: string, local: string, remote: string): string 
       // One this person closed goes, unless somebody wrote in it meanwhile.
       .filter((key) => mineBands.has(key) || !wasBands.has(key) || holds(key)),
     mine.bands.map((band) => band.key),
-    (key) => !wasBands.has(key) || holds(key),
+    (key) => mayBeOlder || !wasBands.has(key) || holds(key),
   );
 
   const lines: string[] = [mergeHead(was.head, mine.head, theirs.head)];

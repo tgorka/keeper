@@ -1,0 +1,41 @@
+/**
+ * The page model as the surface gets it: what this person does on it reaches the session as the exact
+ * splices, without the surface knowing of a session.
+ */
+import type { PageModel, TextSplice } from "../types";
+
+/** One act of this person: the text before it and what it changed there. */
+export type LocalChange = (before: string, splices: readonly TextSplice[]) => void;
+
+export function watchedModel(
+  inner: PageModel,
+  onLocal: LocalChange,
+  mayWrite: () => boolean,
+): PageModel {
+  const act = (what: () => readonly TextSplice[]): readonly TextSplice[] => {
+    if (!mayWrite()) return [];
+    const before = inner.text;
+    const splices = what();
+    if (splices.length > 0) onLocal(before, splices);
+    return splices;
+  };
+  return {
+    get doc() {
+      return inner.doc;
+    },
+    get text() {
+      return inner.text;
+    },
+    get canUndo() {
+      return inner.canUndo;
+    },
+    get canRedo() {
+      return inner.canRedo;
+    },
+    apply: (op) => act(() => inner.apply(op)),
+    undo: () => act(() => inner.undo()),
+    redo: () => act(() => inner.redo()),
+    acceptRemote: (next, splices) => inner.acceptRemote(next, splices),
+    subscribe: (listener) => inner.subscribe(listener),
+  };
+}

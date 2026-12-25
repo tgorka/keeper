@@ -64,6 +64,11 @@ export interface Shelf {
     notebook: Notebook | null,
     template?: PageTemplate,
   ): Promise<PageEntry>;
+  /**
+   * "Save a copy": a new page with the text of `session`, unsent changes too, in a notebook of the
+   * same drive that may be written, or `null` where there is none.
+   */
+  saveCopy(session: PageSession, place: ShelfPlace, title: string): Promise<PageEntry | null>;
   rename(item: PageEntry | Notebook, name: string): Promise<void>;
   /** Moves the page to the drive's trash, as keeper does for every file. */
   remove(page: PageEntry): Promise<void>;
