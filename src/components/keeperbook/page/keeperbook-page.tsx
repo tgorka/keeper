@@ -225,7 +225,9 @@ function OpenPage(props: KeeperbookPageProps) {
   const [spoken, setSpoken] = useState("");
 
   const room = headerRoom(width);
-  const hands = useHandSeen() || preferences.penOnly;
+  // A switch that was there stays: it does not go from under the finger that switched it off.
+  const [penOnlyAtFirst] = useState(preferences.penOnly);
+  const hands = useHandSeen() || preferences.penOnly || penOnlyAtFirst;
   const railSide = preferences.leftHanded ? "right" : "left";
   const otherSide = preferences.leftHanded ? "left" : "right";
   const { pressed, onDown } = usePress();
