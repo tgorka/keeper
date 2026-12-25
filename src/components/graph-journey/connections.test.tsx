@@ -10,7 +10,7 @@ import { rowCounts } from "./connection-counts";
 import { Connections, connectionsOf } from "./connections";
 import RiverView from "./river-view";
 import { FIND_PAGE, type Finder } from "./use-finder";
-import { writingLayout } from "./writing-layout";
+import { type WritingLayout, writingLayout } from "./writing-layout";
 import { PREVIEW, useRowLinks } from "./writing-preview-later";
 
 beforeEach(() => {
@@ -290,11 +290,11 @@ it("keeps the conversation beside the file and makes every member a name on the 
   const layout = writingLayout({ width: 1260, height: 910 }, "falls", 0, []);
   if (!layout) throw new Error("missing layout");
   const visit = vi.fn();
-  render(
+  const draw = (box: WritingLayout) => (
     <Connections
       file={file}
       atlas={atlas}
-      layout={layout}
+      layout={box}
       revision="one"
       cutout="outcrop-water"
       talking
@@ -313,13 +313,19 @@ it("keeps the conversation beside the file and makes every member a name on the 
           {edges}
         </>
       )}
-    </Connections>,
+    </Connections>
   );
+  const { rerender } = render(draw(layout));
   await button(/^Incoming Links to\. 60/);
   expect(stones()).toHaveLength(0);
   expect(lines()).toHaveLength(0);
   expect(names()).toHaveLength(60);
   expect(drawn()).toHaveLength(0);
+  const focused = names()[0];
+  expect(focused).toHaveFocus();
+  focused.scrollIntoView = vi.fn();
+  rerender(draw({ ...layout, river: { ...layout.river, height: layout.river.height - 200 } }));
+  expect(focused.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
   fireEvent.click(names()[14]);
   expect(visit).toHaveBeenCalledWith(
     expect.objectContaining({ collection: expect.objectContaining({ id: RIVER_IDS.y2026 }) }),

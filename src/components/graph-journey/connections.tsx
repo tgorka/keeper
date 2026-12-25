@@ -192,6 +192,16 @@ export function Connections({
     }
   }, [active]);
 
+  // The Inspector can shorten the list underneath the keyboard cursor. Leave both scrolls
+  // alone during a visit, except when changed geometry would hide the focused name.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only the measured box changing matters here.
+  useLayoutEffect(() => {
+    const focused = activeRow.current;
+    if (focused && document.activeElement === focused) {
+      focused.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [river.height, river.width]);
+
   const remember = (index: number) => {
     const edge = members[index]?.id;
     const top = names.current?.scrollTop ?? 0;
