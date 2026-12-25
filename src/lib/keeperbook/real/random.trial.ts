@@ -17,6 +17,8 @@ const list = (value: string | undefined, otherwise: number[]) =>
 const SEEDS = list(process.env.KEEPERBOOK_SEEDS, [1, 2, 3, 4]);
 /** How often after an act the whole app is killed and started again. */
 const KILLS = Number(process.env.KEEPERBOOK_KILLS ?? 0.03);
+/** How often after an act somebody closes the page and opens it again. */
+const LEAVES = Number(process.env.KEEPERBOOK_LEAVES ?? 0.06);
 const ACTS = Number(process.env.KEEPERBOOK_ACTS ?? 60);
 afterAll(endAll);
 
@@ -40,6 +42,8 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
       page.step = `killed after act ${i}`;
       page.drop();
       await page.core.kill();
+      // Some are gone for a while.
+      if (random() < 0.5) await sleep(random() * 2_500);
       away = 0;
       page.core.online();
       page.step = `starts again after act ${i}`;
@@ -49,6 +53,16 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
       page.step = `opens the page after act ${i}`;
       await page.join();
       trial.ledger.acts.killed = (trial.ledger.acts.killed ?? 0) + 1;
+    }
+    // They close the page for a while. Whoever is last to have it closes it for all, and the next one opens it anew: for
+    // somebody who is offline or dead meanwhile it is another document.
+    else if (away === 0 && random() < LEAVES) {
+      page.step = `leaves after act ${i}`;
+      await page.leave();
+      await sleep(random() * 1_500);
+      page.step = `comes back after act ${i}`;
+      await page.join();
+      trial.ledger.acts.left = (trial.ledger.acts.left ?? 0) + 1;
     }
     if (random() < 0.2) void page.flush();
     await sleep(random() * 60);
@@ -72,7 +86,11 @@ describe.skipIf(missing !== null)(
       const { ledger } = trial;
       await prove(trial).finally(() => {
         const { acts, written } = ledger;
-        console.log(`seed ${seed}, ${people} people:`, JSON.stringify(acts), `${written} things`);
+        console.log(
+          `seed ${seed}, ${people} people:`,
+          JSON.stringify(acts),
+          `${written} things, ${ledger.openings.size} openings`,
+        );
       });
       const { acts } = ledger;
       expect(acts.write).toBeGreaterThan(5);

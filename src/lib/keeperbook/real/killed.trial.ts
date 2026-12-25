@@ -4,7 +4,7 @@
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { THROUGH } from "./live-page";
-import { endAll, missing, sleep } from "./real-core";
+import { endAll, missing, sleep, until } from "./real-core";
 import { begin, prove, together } from "./trial";
 
 afterAll(endAll);
@@ -71,5 +71,44 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
       await prove(trial);
       expect(ann.doc.elements.size).toBe(13);
     }, 60_000);
+
+    /** The old commits then reach a document that is another one, made of the file's text. */
+    it.concurrent.each([
+      "offline",
+      "offline, and the app goes on",
+    ])("%s, while the other closes the page and opens it again", async (how) => {
+      const trial = await begin(["ann", "ben"]);
+      const [ann, ben] = trial.people;
+      const id = ann.box("words");
+      await together(trial.people);
+      ann.core.offline();
+      await until("ann's page knows it", () => ann.isAway);
+      ann.write();
+      ann.type(id, trial.ledger.fresh(1));
+      await sleep(2_000);
+      if (how === "offline") {
+        ann.drop();
+        await ann.core.kill();
+      }
+      const opening = async (close_if_alone: boolean) => {
+        const told = await ben.core.call("files.live_join", { entry_id: trial.entryId });
+        await ben.core.call("files.live_leave", { entry_id: trial.entryId, close_if_alone });
+        return told.opening;
+      };
+      const before = await opening(false);
+      await ben.leave();
+      // Ann's connection may still count there for a while.
+      await until("the page is another opening", async () => (await opening(true)) !== before);
+      await ben.join();
+      ben.write();
+      ann.core.online();
+      if (how === "offline") {
+        await ann.core.startAgain();
+        await ann.core.connected();
+        await ann.join();
+      }
+      await prove(trial);
+      expect(ann.doc.elements.size).toBe(3);
+    }, 90_000);
   },
 );
