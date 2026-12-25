@@ -71,4 +71,6 @@ export interface LiveFileState {
   readonly message: string | null;
   readonly closed: boolean;
   readonly roleLost: boolean;
+  /** The revision of the drive's file this live text was last seen to come from. */
+  readonly baseRevision: string | null;
 }

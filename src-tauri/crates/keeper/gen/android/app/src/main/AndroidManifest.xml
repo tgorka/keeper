@@ -10,6 +10,13 @@
       visibility).
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!--
+      Reading a setup code (`setup-code-scanner.tsx`), inside keeper's own page.
+      Asked for when the person chooses to scan, never at launch. A device
+      without a camera still installs keeper.
+    -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
@@ -86,6 +93,29 @@
             </intent-filter>
             <!-- DEEP LINK PLUGIN. AUTO-GENERATED. DO NOT REMOVE. -->
         </activity>
+
+        <!--
+          Keeperbook's own icon (story 4.2, KB/AD-11): the same app, activity and
+          data. MainActivity turns a start through this name into
+          `keeper://view/keeperbook`. It also answers Android's "new note" (the
+          stylus's default notes app, Android 14). Nothing here asks to show over
+          the lock screen, so Android has the person unlock first.
+        -->
+        <activity-alias
+            android:name=".KeeperbookLauncher"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:icon="@mipmap/ic_keeperbook"
+            android:label="@string/keeperbook_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.CREATE_NOTE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
 
         <!--
           Push through the person's UnifiedPush distributor (story 98.4):

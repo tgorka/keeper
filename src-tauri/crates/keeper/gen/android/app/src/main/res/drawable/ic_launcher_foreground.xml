@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- keeper's mark with its smile, from icons/mark.svg (`mark-hero`), inside an
+     adaptive icon's safe circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.5"
+        android:scaleY="1.5"
+        android:translateX="21"
+        android:translateY="21">
+        <path
+            android:strokeColor="#F4F2EC"
+            android:strokeWidth="4"
+            android:strokeLineJoin="round"
+            android:pathData="M15,8H29L36,22L29,36H15L8,22Z" />
+        <path
+            android:fillColor="#F4F2EC"
+            android:pathData="M14.2,19a2.8,2.8 0 1,0 5.6,0a2.8,2.8 0 1,0 -5.6,0ZM24.2,19a2.8,2.8 0 1,0 5.6,0a2.8,2.8 0 1,0 -5.6,0ZM17,24.6Q22,29.2 27,24.6L27,27.2Q22,31.8 17,27.2Z" />
+    </group>
+</vector>

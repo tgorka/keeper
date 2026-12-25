@@ -263,6 +263,7 @@ export function leafViewerFile(
   name: string,
   kind: ViewerFile["kind"] = "file",
   sizeLabel: string | null = null,
+  server?: string,
 ): ViewerFile {
   return {
     name,
@@ -276,6 +277,7 @@ export function leafViewerFile(
     writeCaveatShort: null,
     writeRefusal: null,
     assetUrl: readOnlyFileUrl(domain, entryId),
+    drive: { server, domain, entryId },
   };
 }
 
@@ -405,7 +407,7 @@ async function read(
   const name = leafFileName(node.title, locatorFormat, meta);
   const kind = leafViewerKind(viewerName, locatorFormat, meta?.media_type);
   const sizeLabel = formatBytes(meta?.size_bytes);
-  const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel);
+  const file = leafViewerFile(domain.domain, entryId, name, kind, sizeLabel, domain.server);
   const entry = resolveViewer({ name: viewerName, kind });
 
   if (!readsBody(entry)) {
@@ -1025,7 +1027,10 @@ export function LeafViewer({
   // know live files load zero live chunks and offer nothing at all.
   const textEntryId = shown.kind === "text" ? shown.entryId : null;
   useEffect(() => {
-    if (textEntryId === null) {
+    // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
+    // the first of them to leave would close it under the other. A page of Keeperbook joins again by
+    // itself; a text there is edited and saved by itself, as it always was.
+    if (textEntryId === null || standalone) {
       setLiveState(null);
       return;
     }

@@ -244,6 +244,42 @@ impl Files {
         self.expect_committed(descriptor, request_id, payload)
     }
 
+    /// [`Files::change_now`] of a delete that relies on `expected`, the
+    /// revision its caller read: checked with the queue's lock held until the
+    /// server answered, which is asked to delete that very revision.
+    ///
+    /// # Errors
+    /// [`FilesError::Changed`], and as [`Files::change_now`].
+    pub fn delete_at(
+        &self,
+        target: &Target,
+        expected: &str,
+        change_set_id: Option<&str>,
+    ) -> Result<Committed, FilesError> {
+        self.guard_left()?;
+        let _queue_guard = self.lock_queue();
+        let entry = self.resolve(target)?;
+        self.still_at(&entry.id, expected)?;
+        // The revision the caller read, and not the one the row has by now:
+        // the replica is not held by the queue's lock.
+        let mut payload = json!({ "operation": WireOp::Delete {
+            id: entry.id.clone(),
+            expected_revision: expected.to_owned(),
+            provenance: None,
+        } });
+        if let (Some(change_set_id), Some(map)) = (change_set_id, payload.as_object_mut()) {
+            map.insert("change_set_id".to_owned(), json!(change_set_id));
+        }
+        let request_id = ulid::Ulid::new().to_string();
+        match self.expect_committed("files.delete", request_id, payload) {
+            Err(FilesError::Refused {
+                code: Code::Conflict,
+                detail,
+            }) => Err(self.changed_there(&entry.id, expected, detail.as_ref())),
+            done => done,
+        }
+    }
+
     fn resolve_move(
         &self,
         target: &Target,

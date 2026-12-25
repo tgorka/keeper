@@ -43,15 +43,18 @@ import {
   backupSaveRecoveryKey,
 } from "@/lib/ipc/client";
 import { keyBackupStore, useKeyBackupModalOpen } from "@/lib/stores/key-backup";
-import { DESKTOP_FACTS } from "@/lib/stores/platform";
+import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
 
 /** The recovery key's save control, its done state and its failure, as this
- * desktop's Rust words them (`DesktopVm`); the Mac's text before any shell
- * and on a phone. */
-const SAVE_LABEL = DESKTOP_FACTS?.recoveryKeySave ?? "Save to Keychain";
-const SAVED_LABEL = DESKTOP_FACTS?.recoveryKeySaved ?? "Saved to Keychain";
+ * device's Rust words them (`DesktopVm`, `AndroidVm`); the Mac's text before
+ * any shell and on an iPhone. */
+const SAVE_LABEL =
+  DESKTOP_FACTS?.recoveryKeySave ?? ANDROID_FACTS?.recoveryKeySave ?? "Save to Keychain";
+const SAVED_LABEL =
+  DESKTOP_FACTS?.recoveryKeySaved ?? ANDROID_FACTS?.recoveryKeySaved ?? "Saved to Keychain";
 const NOT_SAVED =
   DESKTOP_FACTS?.recoveryKeyNotSaved ??
+  ANDROID_FACTS?.recoveryKeyNotSaved ??
   "Couldn't save to Keychain. Copy the key and store it somewhere safe.";
 /** Why this desktop keeps no recovery key (its secrets end with the session):
  * Rust refuses the save, so the control is not offered and this is said. */

@@ -26,6 +26,11 @@
 //!   Modules other than `app`, `files` and `a2ui` contribute nothing to the
 //!   interface, so the registry is unchanged by a binding.
 //!
+//! - On iOS and Android the shell binds `app`, `link` and `files` alone to
+//!   the domains the device holds (`Core::follow_phone`, `src/phone.rs`,
+//!   D-108). When to bind, and what outlives a binding, is one code for
+//!   every target (`src/held.rs`).
+//!
 //! iOS and Android embed it with no wire and no A2UI crate (KD/AD-14). It
 //! links no `tauri*`, no webview and no `rmcp` (`bun run check:daemon-lean`).
 
@@ -54,6 +59,8 @@ pub mod companion;
 pub mod daemon_hq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
+mod held;
+pub mod phone;
 // Every computer: a phone reads nothing of itself and links no `sysinfo`.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod device_figures;
@@ -115,8 +122,7 @@ pub mod window;
 pub use daemon_hq::DaemonHq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use desktop::{
-    domain_kinds, graph_parts, server_and_state, takes_programs, A2uiSlot, Composed, LiveDispatch,
-    Shell, StateSlot,
+    domain_kinds, graph_parts, takes_programs, A2uiSlot, Composed, LiveDispatch, Shell, StateSlot,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use headless::{Headless, HeadlessError, ShellStarter, Stopped, STOP_WITHIN};
@@ -124,6 +130,9 @@ pub use headless::{Headless, HeadlessError, ShellStarter, Stopped, STOP_WITHIN};
 pub use keeper_daemon_api::HostState;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use keeper_wire::Launcher;
+
+pub use held::server_and_state;
+pub use phone::Phone;
 
 mod catalogue_digests {
     include!(concat!(env!("OUT_DIR"), "/catalogue_digests.rs"));
@@ -203,53 +212,24 @@ pub fn info(build: String, domains: Vec<DomainVm>, reserved_actions: Vec<String>
     }
 }
 
-// The modules bound to this device's domains: on macOS and Linux what a
-// switch-on binds (`desktop::Domains`); any other target (iOS, Android)
-// binds none, so its `Domains` has no value.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use desktop::Domains;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-type Domains = std::convert::Infallible;
-
-/// The one module list (KD/AD-1), in order: `app`, `link` (KD/AD-8: it
-/// reads the runtime's bound domains, as `app.domains` does); with no domain bound
-/// (the start, and every phone) `files` with no binding, else the bound
-/// modules (`graph`, `accounts`, `jobs`, `files`, `notes`, `calendar`, and with an
-/// `Hq` `sessions`, `agents`, `hq`); then `a2ui`, `companion` and `messages` (macOS
-/// and Linux, CO/AD-3, D-53) and `wire` when this process lists them (`extra`).
-fn modules(domains: Option<Domains>, extra: Vec<Arc<dyn Module>>) -> Vec<Arc<dyn Module>> {
-    let mut modules: Vec<Arc<dyn Module>> =
-        vec![app_module(domains.as_ref()), keeper_runtime::link_module()];
-    // `map(bound)`, not a call on the bound value: off macOS and Linux
-    // `Domains` is uninhabited, and a call on it is unreachable code.
-    match domains.map(bound) {
+/// The one module list (KD/AD-1), in order: `app` as this target composes it, `link` (KD/AD-8:
+/// it reads the runtime's bound domains, as `app.domains` does); with no domain bound (the start)
+/// `files` with no binding, else the `bound` modules (`desktop.rs`: `graph`, `accounts`, `jobs`,
+/// `files`, `notes`, `calendar`, and with an `Hq` `sessions`, `agents`, `hq`; `phone.rs`: `files`);
+/// then `a2ui`, `companion` and `messages` (macOS and Linux, CO/AD-3, D-53) and `wire` when this
+/// process lists them (`extra`).
+fn modules(
+    app: Arc<dyn Module>,
+    bound: Option<Vec<Arc<dyn Module>>>,
+    extra: Vec<Arc<dyn Module>>,
+) -> Vec<Arc<dyn Module>> {
+    let mut modules: Vec<Arc<dyn Module>> = vec![app, keeper_runtime::link_module()];
+    match bound {
         None => modules.push(Arc::new(keeper_files::module::FilesModule::new(Vec::new()))),
         Some(bound) => modules.extend(bound),
     }
     modules.extend(extra);
     modules
-}
-
-/// `app`, whose `app.home` answers from the bound `Hq`, or keeper's built-in
-/// defaults with none; a phone's `app.home` is unavailable.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn app_module(domains: Option<&Domains>) -> Arc<dyn Module> {
-    keeper_runtime::app_module_with_home(desktop::home(domains.and_then(Domains::hq)))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn app_module(_: Option<&Domains>) -> Arc<dyn Module> {
-    keeper_runtime::app_module()
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn bound(domains: Domains) -> Vec<Arc<dyn Module>> {
-    domains.modules()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn bound(domains: Domains) -> Vec<Arc<dyn Module>> {
-    match domains {}
 }
 
 /// The live runtime, its local dispatcher, the dispatcher the socket
@@ -282,7 +262,6 @@ impl LiveHost {
     }
 
     /// Make `host` the one every call and stream asks from now on.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn replace(&self, host: Arc<dyn WireHost>) {
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = host;
     }
@@ -363,19 +342,17 @@ pub struct Core {
     /// The wire's host, the same for every binding ([`LiveHost`]).
     host: Arc<LiveHost>,
     /// What the live runtime is bound to (`None`: the start's, unbound).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    bound_to: std::sync::Mutex<Option<desktop::DomainsKey>>,
+    bound_to: std::sync::Mutex<Option<held::DomainsKey>>,
+    /// The live files keeper's window has open, the same for every binding.
+    live_files: Arc<keeper_files::module::LiveRegistry>,
     /// `true` once a binding has been made, or none will be (this process
     /// does not hold the data directory): what a call for a domain's
     /// operation waits for at the start (`Core::bound`).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     settled: tokio::sync::watch::Sender<bool>,
     /// One binding composes at a time (on a blocking thread).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     binding: std::sync::Mutex<()>,
     /// Wakes `Core::follow_domains` (the shell's agents server finished its
     /// start).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     nudged: tokio::sync::Notify,
     /// Another host's ticked vaults, for a process with no state slot
     /// (`Core::set_ticked_vaults`).
@@ -384,7 +361,6 @@ pub struct Core {
     /// The live registry's generation ([`Core::registry_changes`]): one more
     /// each time a binding makes a runtime live, and when the first binding
     /// settles.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     registry: tokio::sync::watch::Sender<u64>,
     /// The search index of the live binding's domains ([`search::Search`]).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -413,6 +389,11 @@ impl Core {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let (extra, wired) =
             desktop::extra_modules(start.a2ui, start.state, &companion, &messages, &show);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let app = desktop::app_module(None);
+        // A phone's `app.home` is unavailable.
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let app = keeper_runtime::app_module();
         // A phone composes none of them.
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let (extra, wired): (Vec<Arc<dyn Module>>, Wired) = (Vec::new(), Box::new(|_| {}));
@@ -422,7 +403,7 @@ impl Core {
                 Vec::new(),
                 start.reserved_actions.clone(),
             ),
-            modules(None, extra),
+            modules(app, None, extra),
         )?;
         wired(&local);
         let host = Arc::new(LiveHost::closed());
@@ -445,17 +426,13 @@ impl Core {
             }),
             host,
             compositions: AtomicU64::new(1),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             bound_to: std::sync::Mutex::new(None),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            live_files: Arc::default(),
             settled: tokio::sync::watch::channel(false).0,
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             binding: std::sync::Mutex::new(()),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             nudged: tokio::sync::Notify::new(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             ticked_vaults: Arc::new(RwLock::new(Vec::new())),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
             registry: tokio::sync::watch::channel(0).0,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             search: Arc::default(),
@@ -537,7 +514,6 @@ impl Core {
     /// The host and the runtime change under one write guard, so a call
     /// that snapshots them ([`Core::call_dispatcher`]) sees both of one
     /// binding.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn replace(&self, runtime: Runtime, local: LocalDispatcher, host: Arc<dyn WireHost>) {
         let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
         self.host.replace(Arc::clone(&host));
@@ -576,6 +552,8 @@ mod tests_logs;
 mod tests_messages;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_pair;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_phone;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_replicas;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

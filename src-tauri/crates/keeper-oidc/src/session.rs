@@ -52,7 +52,7 @@ pub(crate) fn forge_key(account_id: &str) -> String {
 }
 
 fn keychain_error(error: keeper_core::error::CoreError) -> AccountError {
-    AccountError::Internal(format!("The keychain could not be used: {error}"))
+    AccountError::Internal(keeper_core::error::secret_store_sentence(&error))
 }
 
 pub(crate) fn load_forge(

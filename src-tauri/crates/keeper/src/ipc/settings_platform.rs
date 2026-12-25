@@ -116,6 +116,7 @@ pub fn platform_facts() -> keeper_core::vm::PlatformVm {
         tablet: device == Some(keeper_core::disclosure::Device::AndroidTablet),
         disclosure: device.map(keeper_core::disclosure::disclosure),
         desktop: crate::desktop_facts::facts(),
+        android: device.and_then(keeper_core::platform::android::facts),
     }
 }
 

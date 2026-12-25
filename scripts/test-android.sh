@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Run keeper's device tests (`gen/android/app/src/androidTest`) on one device or
+# emulator: every case in a new process, since keeper's Rust half starts once a
+# process and a cold start is only cold in a new one (docs/android.md § Device tests).
+#
+# Usage: test-android.sh <keeper apk> <tests apk> [case …]
+#   ADB             the adb to use (default: adb)
+#   ANDROID_SERIAL  the device, when several are attached (adb's own variable)
+#   PICTURES        a directory for the screenshots the cases take
+#
+# It installs over a debug build signed with the same key and keeps its data; on an
+# emulator two cases clear keeper's data first, and on any other device they are skipped.
+set -euo pipefail
+
+APP="${1:?the keeper apk}"
+TESTS="${2:?the tests apk}"
+shift 2
+ADB="${ADB:-adb}"
+CLASS=dev.tgorka.keeper.KeeperbookDeviceTest
+RUNNER=dev.tgorka.keeper.test/androidx.test.runner.AndroidJUnitRunner
+
+"$ADB" install -r -t "$APP"
+"$ADB" install -r -t "$TESTS"
+
+CASES=("$@")
+if [ ${#CASES[@]} -eq 0 ]; then
+  while read -r name; do CASES+=("$name"); done < <(
+    "$ADB" shell am instrument -w -r -e log true -e class "$CLASS" "$RUNNER" </dev/null |
+      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS: test=//p' | sort -u
+  )
+fi
+[ ${#CASES[@]} -gt 0 ] || { echo "no cases found" >&2; exit 1; }
+
+# keeper's process ends with its last window: rightly at once and by itself, never
+# with an ordinary exit's destructors under Android's running threads. That is a
+# race, so it runs four times.
+last_window() {
+  local round codes how
+  "$ADB" shell rm -f /sdcard/Android/data/dev.tgorka.keeper/files/device-test/switch </dev/null
+  "$ADB" logcat -b crash -c </dev/null
+  for round in 1 2 3 4; do
+    "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+    codes="$("$ADB" shell timeout 40 am instrument -w -r -e class "$CLASS#$1" "$RUNNER" </dev/null |
+      tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' | tr '\n' ' ')"
+    sleep 1
+    how="$("$ADB" shell dumpsys activity exit-info dev.tgorka.keeper </dev/null | tr -d '\r' |
+      sed -n 's/.*process=dev\.tgorka\.keeper \(reason=[0-9]*\) .*\(status=-*[0-9]*\).*/\1 \2/p' | head -n 1)"
+    # 2 is "ended by a signal", 9 the signal: what `Process.killProcess` leaves.
+    if [ "$codes" != "1 " ] || [ "$how" != "reason=2 status=9" ]; then
+      echo "round $round: codes $codes, $how"
+      return 1
+    fi
+  done
+  if "$ADB" logcat -b crash -d </dev/null | grep -q "destroyed mutex"; then
+    echo "a system library ran on after its end"
+    return 1
+  fi
+}
+
+FAILED=0
+SKIPPED=0
+for name in "${CASES[@]}"; do
+  started=$SECONDS
+  if [ "$name" = closingTheLastWindowEndsTheProcess ]; then
+    if why="$(last_window "$name")"; then
+      echo "ok    $name ($((SECONDS - started)) s)"
+    else
+      FAILED=$((FAILED + 1))
+      echo "FAIL  $name ($((SECONDS - started)) s): $why"
+    fi
+    continue
+  fi
+  case "$name" in
+    keeperShowsItsFirstPage | theWayFromTheFirstStartToTheShelf)
+      # These want a keeper nobody has used. Its data is cleared only on an emulator.
+      if [ "$("$ADB" shell getprop ro.boot.qemu </dev/null | tr -d '\r')" != 1 ]; then
+        echo "skip  $name: not on a device with somebody's keeper"
+        SKIPPED=$((SKIPPED + 1))
+        continue
+      fi
+      "$ADB" shell pm clear dev.tgorka.keeper </dev/null >/dev/null
+      ;;
+  esac
+  "$ADB" shell am force-stop dev.tgorka.keeper </dev/null
+  answer="$("$ADB" shell timeout 90 am instrument -w -r -e class "$CLASS#$name" "$RUNNER" </dev/null | tr -d '\r')"
+  # The case's own verdict: 1 when it began, 0 when it passed. The runner then
+  # closes keeper's window, and keeper's process ends with its last window, often
+  # before the runner's closing words. A case that dies has no verdict, and fails.
+  codes="$(sed -n 's/^INSTRUMENTATION_STATUS_CODE: //p' <<<"$answer" | tr '\n' ' ')"
+  if [ "$codes" = "1 0 " ]; then
+    echo "ok    $name ($((SECONDS - started)) s)"
+  else
+    FAILED=$((FAILED + 1))
+    echo "FAIL  $name ($((SECONDS - started)) s)"
+    sed 's/^/      /' <<<"$answer" | head -n 25
+  fi
+done
+if [ -n "${PICTURES:-}" ]; then
+  mkdir -p "$PICTURES"
+  "$ADB" pull /sdcard/Android/data/dev.tgorka.keeper/files/device-test/. "$PICTURES" </dev/null || true
+fi
+echo "$((${#CASES[@]} - FAILED - SKIPPED)) of ${#CASES[@]} passed, $SKIPPED skipped"
+[ "$FAILED" -eq 0 ]

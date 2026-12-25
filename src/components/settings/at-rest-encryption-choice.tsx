@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { logFailure } from "@/lib/failure";
 import { setEncryptionPosture } from "@/lib/ipc/client";
-import { DESKTOP_FACTS } from "@/lib/stores/platform";
+import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
 
 /**
  * First-run choice title (Story 2.6, UX-DR17). Voice rules (UX-DR10): sentence
@@ -22,11 +22,12 @@ export const CHOICE_TITLE = "Encrypt your Matrix stores at rest";
 
 /**
  * Explains what the passphrase covers and where it is kept — this desktop's secret
- * store, as Rust words it (`DesktopVm.encryptionExplanation`); the Mac's Keychain
- * text where Rust has not answered. Names the consequence plainly; no softening.
+ * store, as Rust words it (`DesktopVm.encryptionExplanation`, `AndroidVm`'s on Android);
+ * the Mac's Keychain text where Rust has not answered. Names the consequence plainly; no softening.
  */
 export const CHOICE_EXPLANATION =
   DESKTOP_FACTS?.encryptionExplanation ??
+  ANDROID_FACTS?.encryptionExplanation ??
   "Your Matrix session and crypto state can be encrypted at rest with a passphrase. Turning " +
     "this on generates a passphrase kept only in your Keychain; it applies to every Account you " +
     "add.";
@@ -56,6 +57,7 @@ export const CHOICE_SAVE_ERROR = "Could not save your choice. Try again.";
  */
 export const STORAGE_HONESTY_SENTENCE =
   DESKTOP_FACTS?.storageHonesty ??
+  ANDROID_FACTS?.storageHonesty ??
   "keeper.db and archive.db are not passphrase-encrypted in this version and rely on your Mac's " +
     "FileVault.";
 
@@ -64,7 +66,9 @@ export const SDK_STORE_ENCRYPTED_STATUS = "Matrix stores are passphrase-encrypte
 
 /** SDK-store status copy when the account stores have no passphrase, per desktop. */
 export const SDK_STORE_UNENCRYPTED_STATUS =
-  DESKTOP_FACTS?.storesUnencrypted ?? "Matrix stores are not encrypted — FileVault only.";
+  DESKTOP_FACTS?.storesUnencrypted ??
+  ANDROID_FACTS?.storesUnencrypted ??
+  "Matrix stores are not encrypted — FileVault only.";
 
 /**
  * SDK-store status copy shown while the posture is still loading, so the Settings

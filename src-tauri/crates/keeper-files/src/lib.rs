@@ -69,7 +69,9 @@ mod keep;
 #[cfg(feature = "module")]
 pub mod live;
 #[cfg(feature = "module")]
+pub mod live_draft;
 pub mod live_editor;
+pub mod live_join;
 mod live_tree;
 pub mod local;
 pub mod log;
@@ -81,6 +83,7 @@ mod moved;
 pub mod old_versions;
 pub mod organise;
 mod outside;
+mod page_lines;
 mod put;
 pub mod queue;
 pub mod quiet;
@@ -111,7 +114,7 @@ pub use copy::Copied;
 pub use fetch::Fetched;
 pub use keep::{KeepReport, KeepRule};
 pub use old_versions::{OldPage, Started};
-pub use put::{Dropped, PutOutcome, PutReport};
+pub use put::{Dropped, PutOutcome, PutReport, Relies};
 pub use review::{Change, Committed, Opened, Proposed};
 pub use tree::{Listed, Listing};
 pub use versions::{Restored, VersionsPage};
@@ -235,6 +238,18 @@ pub enum FilesError {
     /// waiting for the cache-wide lock would wait for itself.
     #[error("a capped fetch on the cache {0} is already running on this thread")]
     Reentrant(String),
+    /// The file is not at the revision the caller's change was made from
+    /// (`revision`: the one it has, `None` when it is gone or not known), or
+    /// newer bytes of it still wait on this device. Nothing was written.
+    #[error("the file has changed since it was read")]
+    Changed {
+        entry_id: String,
+        revision: Option<String>,
+        waiting: bool,
+    },
+    /// The name a new file was to get is taken. Nothing was written.
+    #[error("a file or folder of that name is already there: {0}")]
+    Exists(String),
 }
 
 impl FilesError {
@@ -275,6 +290,11 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
+    /// The live files this process has open in the domain, by entry id.
+    pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
+    /// By entry id: held by whoever brings a live file's draft home, from reading it until it is
+    /// written anew or gone.
+    pub(crate) bringing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
@@ -288,6 +308,8 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                live: Mutex::new(HashMap::new()),
+                bringing: Mutex::new(HashMap::new()),
             })
         })
         .clone()

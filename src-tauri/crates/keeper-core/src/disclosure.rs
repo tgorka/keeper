@@ -46,6 +46,19 @@ pub enum Device {
     AndroidPhone,
 }
 
+impl Device {
+    /// What an Android device is called in keeper's sentences; `None` for an
+    /// iPhone.
+    #[must_use]
+    pub fn android_noun(self) -> Option<&'static str> {
+        match self {
+            Self::Iphone => None,
+            Self::AndroidTablet => Some("tablet"),
+            Self::AndroidPhone => Some("phone"),
+        }
+    }
+}
+
 /// The iPhone's eight lines (rewritten by Epic 66, Story 66.6, after the phone
 /// gained the folder; the first and seventh by Epic 67, Story 67.4, once a
 /// spoken turn finished with the screen locked; the first by 98.1 for push; the
@@ -59,7 +72,7 @@ pub enum Device {
 pub const IPHONE_LINES: [&str; 8] = [
     "keeper syncs and notifies about messages only while it's open. Two things still reach you while it is closed: with a build signed by your own paid Apple team and a push gateway you run, your agents' approval requests and your own agent's answers arrive as notifications through it, read on this phone (nothing else shows, and only ids pass through your gateway and Apple, never words); and a voice session you left listening answers with the screen locked and posts what it heard as a banner from this phone.",
     "Each drive lives in a folder inside keeper's own storage on this phone (not in iCloud backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing.",
-    "Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on a phone — when this phone and another device both change a file, the other version is kept as a conflict copy beside it.",
+    "Drives sync only while keeper is in front (when you open it, return to it, save a note or pull to refresh), never in the background. A Keeperbook page you have open is merged with what others write on it, as on a computer; of any other file nothing is merged — when this phone and another device both change it, the other version is kept as a conflict copy beside it.",
     "Notes live in that drive folder too: list, search, read and edit them here, and saves sync while keeper is in front.",
     "The sessions board is here too: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac, with tasks, the self-hosted bridge runner, screen recording and the global summon hotkey.",
     "Updates arrive by reinstalling keeper from your Mac — Check for updates in About says when a new version is out — and its signature renews every 7 days.",
@@ -76,7 +89,7 @@ pub fn android(noun: &str) -> Vec<String> {
     vec![
         format!("No agent runs on this {noun}: your agents run on the agents server you run, and keeper here talks to them."),
         format!("Each drive lives in a folder inside keeper's private files directory on this {noun} (no backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing."),
-        format!("Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on this {noun} — when this {noun} and another device both change a file, the other version is kept as a conflict copy beside it."),
+        format!("Drives sync only while keeper is in front (when you open it, return to it, save a note or pull to refresh), never in the background. A Keeperbook page you have open is merged with what others write on it, as on a computer; of any other file nothing is merged — when this {noun} and another device both change it, the other version is kept as a conflict copy beside it."),
         "The sessions board is here: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac.".to_owned(),
         format!("No screen recording and no transcription on this {noun}."),
         android_push_line(noun),
