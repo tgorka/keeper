@@ -234,35 +234,60 @@ function arrivedWords(
     [own, state] = [flags, next];
   };
   /**
-   * Whether the box lacks a letter of this writer. A word that is all theirs has to be there in one piece; letters put into
-   * a word that was there are looked for within it, since others may write in the same one.
+   * The box and the state without the words that are all this writer's, wherever they stand; `null` where the box lacks a
+   * letter of theirs. A word that is all theirs has to
+   * be there in one piece; letters put into a word that was there are looked for within it, since others may write in the
+   * same one. A whole word is looked for in all that is new in the box: when its lines are brought together after a move it
+   * may stand at another place than it was written at.
    */
-  const lacks = (after: readonly string[]): boolean => {
+  const rest = (after: readonly string[]) => {
     // Without what strayed, as the box is without it at its place.
     const kept = after.filter((_, at) => own[at] !== "strayed");
-    const flags = own.filter((flag) => flag !== "strayed").map((flag) => flag === "mine");
+    const whose = own.filter((flag) => flag !== "strayed");
+    const flags = whose.map((flag) => flag === "mine");
     const letters = spansOf(kept);
     const words = letters.map(({ word }) => word);
-    return diffTokens(words, theirs).some(({ from, to, insert }) => {
-      const whole: string[] = [];
+    const isWhole = letters.map(({ from, to }) => {
+      const text = kept.slice(from, to);
+      const isWord = text.some((one) => !SPACE.test(one));
+      return isWord && text.every((one, i) => flags[from + i] || SPACE.test(one));
+    });
+    const fresh: string[] = [];
+    const astray: string[] = [];
+    for (const { from, to, insert } of diffTokens(words, theirs)) {
+      const left = [...insert];
       let [part, mine]: [string[], boolean[]] = [[], []];
       for (let at = from; at < to; at += 1) {
-        const [text, its] = [
-          kept.slice(letters[at].from, letters[at].to),
-          flags.slice(letters[at].from, letters[at].to),
-        ];
-        const isWord = text.some((one) => !SPACE.test(one));
-        if (isWord && text.every((one, i) => its[i] || SPACE.test(one))) whole.push(words[at]);
-        else [part, mine] = [part.concat(text), mine.concat(its)];
+        if (isWhole[at]) {
+          if (!takeWord(words[at], left)) astray.push(words[at]);
+          continue;
+        }
+        part = part.concat(kept.slice(letters[at].from, letters[at].to));
+        mine = mine.concat(flags.slice(letters[at].from, letters[at].to));
       }
-      if (!written(whole, insert)) return true;
-      return (
-        mine.includes(true) &&
-        diffTokens(part, htmlTokens(insert.join(""))).some((edit) =>
-          mine.slice(edit.from, edit.to).includes(true),
-        )
-      );
+      const cut = (edit: TokenEdit) => mine.slice(edit.from, edit.to).includes(true);
+      if (mine.includes(true) && diffTokens(part, htmlTokens(insert.join(""))).some(cut)) {
+        return null;
+      }
+      fresh.push(...left);
+    }
+    // A short word is written by anybody anywhere.
+    const telling = (word: string) => word.trim().length > 2 || isSpaceless(word);
+    if (!astray.every((word) => telling(word) && takeWord(word, fresh))) return null;
+    const box = [...theirs];
+    words.forEach((word, at) => {
+      if (isWhole[at]) takeWord(word, box);
     });
+    // The first word has its space in the box, and what a word leaves behind is its own.
+    const [state, old]: [string[], boolean[]] = [[" "], [false]];
+    letters.forEach(({ from, to }, word) => {
+      for (let at = from; at < to; at += 1) {
+        if (isWhole[word] && !SPACE.test(kept[at])) continue;
+        state.push(kept[at]);
+        old.push(whose[at] === null);
+      }
+    });
+    return { box: htmlTokens(box.join("")), state, old };
   };
   let left = strayed;
   acts.forEach(({ before, after }, index) => {
@@ -270,8 +295,8 @@ function arrivedWords(
     if (index > 0) go(before, () => "others");
     const [flags, from] = [own, state];
     go(after, () => "mine");
-    let missing = lacks(after);
-    if (missing && left !== "") {
+    let found = rest(after);
+    if (found === null && left !== "") {
       [own, state] = [flags, from];
       go(after, (letters) => {
         const typed = letters.join("");
@@ -279,16 +304,16 @@ function arrivedWords(
         left = left.replace(typed, () => "");
         return "strayed";
       });
-      missing = lacks(after);
+      found = rest(after);
     }
-    const kept = after.filter((_, at) => own[at] !== "strayed");
-    const old = own.filter((flag) => flag !== "strayed").map((flag) => flag === null);
-    const edits = diffTokens(kept, now);
+    if (found === null) return;
+    const { box, state: around, old } = found;
+    const edits = diffTokens(around, box);
     const far = length(edits);
     // Others took out what they took out, act or no act. If more is missing, its letters were read into others'.
     const more = taken(edits, (at) => old[at]) > gone;
     // As near as before it: what it wrote stands at that place already, whoever wrote it.
-    if (!missing && !more && far <= best.far) best = { acts: index + 1, far };
+    if (!more && far <= best.far) best = { acts: index + 1, far };
   });
   return best.acts;
 }
@@ -384,6 +409,8 @@ function wordsThere(page: PageState, acts: readonly PageAct[], how: Replay): Set
           : [],
       );
     const arrived = Math.max(
+      // As it is shown: what others typed where the box had stood is in the acts' own words by now.
+      arrivedWords(typed, htmlTokens(now.html), ""),
       ...[...new Set([inPlace, ...lines])].map((html) =>
         arrivedWords(typed, htmlTokens(html), strayed),
       ),
@@ -474,15 +501,21 @@ const within = (words: readonly string[], others: readonly string[]): boolean =>
   eachIn(words, others, (word, other) => word.length > 1 && other.startsWith(word));
 
 /**
- * Whether each of these words is there as it was written: `the` is not in `other`, nor in `then`. Scripts that put no space
- * between words have it wherever its letters stand together.
+ * Takes a word out of `others`, if it is there as it was written: `the` is not in `other`, nor in `then`. Scripts that put
+ * no space between words have it wherever its letters stand together.
  */
-const written = (words: readonly string[], others: readonly string[]): boolean =>
-  eachIn(
-    words,
-    others,
-    (word, other) => !/[\p{L}\d]/u.test(word.replace(SPACELESS, "")) && other.includes(word),
-  );
+function takeWord(word: string, others: string[]): boolean {
+  const plain = word.trim();
+  const same = others.findIndex((other) => other.trim() === plain);
+  const at =
+    same >= 0 || !isSpaceless(plain) ? same : others.findIndex((other) => other.includes(plain));
+  if (at < 0) return false;
+  // What else stands in it may be another one's.
+  others[at] = others[at].replace(plain, () => "");
+  return true;
+}
+
+const isSpaceless = (word: string): boolean => !/[\p{L}\d]/u.test(word.replace(SPACELESS, ""));
 
 const SPACELESS =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/gu;
