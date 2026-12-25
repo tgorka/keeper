@@ -156,7 +156,7 @@ async function openPage(
         ? recovered(file, orphans, gone)
         : { text: still, revision: null, ahead: false, erased: {} };
     // What was written here is shown whatever became of the file.
-    if (now === null) throw new PageOpenFailure(OPEN_FAILURE[kind]);
+    if (now === null) throw new PageOpenFailure(unread ? "unread" : OPEN_FAILURE[kind]);
     const unborn = begun !== undefined && file === null;
     const last = orphans[orphans.length - 1]?.head;
     const model = createModel(now.text);

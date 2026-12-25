@@ -51,6 +51,8 @@ export function lampWords(state: PageSessionState): string | null {
 /** Why a page did not open, for the person. */
 export const OPEN_SENTENCE = {
   not_here: "This note isn’t on this device yet.",
+  /** There may be all of the page, or nothing: nobody can say that it is not here. */
+  unread: "keeper could not read what this device keeps of this page. Try again.",
   not_held: "This device holds no such drive.",
   gone: "This page is no longer on its drive.",
   forbidden: "You may not open this page.",

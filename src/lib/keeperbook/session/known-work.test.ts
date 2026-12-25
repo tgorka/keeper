@@ -413,6 +413,19 @@ describe("windows and disks", () => {
     expect(session.state).toMatchObject({ save: "offline", notice: null });
   });
 
+  it("F14: nor is a page said not to be here when its journal cannot be read", async () => {
+    write(await window.open(), "mine");
+    await pass(1_000);
+    device.kill();
+    drive.offline = true;
+    drive.forget("p1");
+    const next = await device.window();
+    const read = () => Promise.reject(new Error("busy"));
+    const opened = next.open("p1", { store: { ...next.store, read } });
+    await expect(opened).rejects.toMatchObject({ kind: "unread" });
+    expect((await next.open()).model.text).toContain(stroke("mine"));
+  });
+
   it("F17: what arrived and could not be taken from the disk does not undo a later removal", async () => {
     drive.knowsLive = false;
     const session = await window.open();
