@@ -11,6 +11,7 @@ export interface WetInkStyle {
     readonly color: string;
     /** Width in CSS pixels at the present zoom, at full pressure factor 1. */
     readonly width: number;
+    /** Below 1 it is the highlighter: one width whatever the pressure, one flat layer for all its marks. */
     readonly opacity: number;
   } | null;
   /** Where the layer may draw, in CSS pixels of the window. */

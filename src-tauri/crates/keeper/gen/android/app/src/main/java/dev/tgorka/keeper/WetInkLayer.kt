@@ -1,0 +1,581 @@
+package dev.tgorka.keeper
+
+import android.app.Activity
+import android.graphics.BlendMode
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.annotation.RequiresApi
+import androidx.graphics.lowlatency.CanvasFrontBufferedRenderer
+import androidx.input.motionprediction.MotionEventPredictor
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+
+/** How the next stroke looks and where it may show, in the WebView's own pixels. */
+class WetInkLook(
+  val color: Int,
+  /** 0..255. Marks of one look lie in one flat layer, never darker where they cross. */
+  val alpha: Int,
+  /** At a pressure factor of 1. */
+  val width: Float,
+  val area: Rect,
+  /** Bars and menus over the page: no stroke begins there and none shows there. */
+  val holes: List<Rect>,
+) {
+  /** Only the highlighter is translucent, and it alone keeps one width. */
+  val marker: Boolean
+    get() = alpha < 255
+
+  fun widthAt(pressure: Float): Float = if (marker) width else width * pressureFactor(pressure)
+
+  /** Whether marks of [other] melt into this one's. */
+  fun joins(other: WetInkLook): Boolean =
+    marker && other.color == color && other.alpha == alpha
+}
+
+/**
+ * The wet stroke, drawn in front of the page (Keeperbook, story 4.2; KB/AD-7, KB/AD-16).
+ *
+ * A transparent surface above the WebView draws what the pen writes into the
+ * display's front buffer, from the very events that go on to the page. The page
+ * owns the ink: it builds the stroke, draws it dry and says so ([dried]), and the
+ * layer forgets its copy once the WebView has shown that frame. A stroke the page
+ * never answers for is forgotten after [SAFETY_MS].
+ *
+ * One buffer is drawn into for as long as the layer lives. Each step erases the
+ * rectangle that changed and draws again what crosses it, which is also how a
+ * predicted end is taken back and how a stroke disappears. The renderer's own
+ * `commit` and `clear` are not used: they hide the front buffer from another
+ * thread a frame or two later, and a stroke begun in between would lose its start.
+ *
+ * Everything here runs on the activity's thread but [draw], which reads only the
+ * [Frame] it is given.
+ */
+@RequiresApi(Build.VERSION_CODES.Q)
+class WetInkLayer(private val activity: Activity, private val webView: WebView) {
+  private var surface: SurfaceView? = null
+  private var renderer: CanvasFrontBufferedRenderer<Frame>? = null
+  private var predictor: MotionEventPredictor? = null
+  private var look: WetInkLook? = null
+  /** In the order they were begun; [current] is the last while the pen is down. */
+  private val strokes = ArrayList<Stroke>()
+  private var current: Stroke? = null
+  private var pointer = 0
+  private var device = 0
+  private val origin = IntArray(2)
+  private var waiting: ((Boolean) -> Unit)? = null
+  private val giveUp = Runnable { ready(false) }
+
+  private val resized =
+    View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+      if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+        clear()
+      }
+    }
+
+  private val holder =
+    object : SurfaceHolder.Callback {
+      override fun surfaceCreated(holder: SurfaceHolder) {}
+
+      override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        // The renderer follows later changes by itself.
+        if (renderer == null && width > 0 && height > 0) {
+          begin()
+        }
+      }
+
+      override fun surfaceDestroyed(holder: SurfaceHolder) {
+        strokes.clear()
+        current = null
+      }
+    }
+
+  /** Puts the layer up; [answer] hears once whether this device can draw it. */
+  fun start(answer: (Boolean) -> Unit) {
+    waiting?.invoke(false)
+    waiting = null
+    look = null
+    clear()
+    val parent = webView.parent as? ViewGroup
+    if (parent == null) {
+      answer(false)
+      return
+    }
+    if (renderer?.isValid() == true && surface?.parent === parent) {
+      answer(true)
+      return
+    }
+    release()
+    waiting = answer
+    webView.postDelayed(giveUp, START_MS)
+    webView.addOnLayoutChangeListener(resized)
+    surface =
+      SurfaceView(activity).also {
+        it.setZOrderOnTop(true)
+        it.holder.setFormat(PixelFormat.TRANSPARENT)
+        it.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        it.holder.addCallback(holder)
+        parent.addView(
+          it,
+          ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          ),
+        )
+      }
+  }
+
+  private fun begin() {
+    val view = surface ?: return
+    try {
+      predictor = MotionEventPredictor.newInstance(view)
+      renderer =
+        CanvasFrontBufferedRenderer(
+          view,
+          object : CanvasFrontBufferedRenderer.Callback<Frame> {
+            override fun onDrawFrontBufferedLayer(
+              canvas: Canvas,
+              bufferWidth: Int,
+              bufferHeight: Int,
+              param: Frame,
+            ) = draw(canvas, param)
+
+            override fun onDrawMultiBufferedLayer(
+              canvas: Canvas,
+              bufferWidth: Int,
+              bufferHeight: Int,
+              params: Collection<Frame>,
+            ) {
+              canvas.drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
+            }
+          },
+        )
+      ready(true)
+    } catch (error: RuntimeException) {
+      Log.w(TAG, "no front buffer on this device, the page draws", error)
+      ready(false)
+    }
+  }
+
+  private fun ready(can: Boolean) {
+    val answer = waiting ?: return
+    waiting = null
+    webView.removeCallbacks(giveUp)
+    if (!can) {
+      release()
+    }
+    answer(can)
+  }
+
+  /** The look of the strokes that begin from now on; `null` draws none. */
+  fun setLook(next: WetInkLook?) {
+    look = next
+  }
+
+  /** An event on its way to the page. Only a stylus writes; an eraser never does. */
+  fun onTouch(event: MotionEvent) {
+    when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN,
+      MotionEvent.ACTION_POINTER_DOWN -> down(event)
+      MotionEvent.ACTION_MOVE -> move(event)
+      MotionEvent.ACTION_UP,
+      MotionEvent.ACTION_POINTER_UP -> up(event)
+      MotionEvent.ACTION_CANCEL ->
+        if (current != null && event.deviceId == device) {
+          drop(listOfNotNull(current))
+        }
+    }
+  }
+
+  private fun down(event: MotionEvent) {
+    val index = event.actionIndex
+    if (current != null || event.getToolType(index) != MotionEvent.TOOL_TYPE_STYLUS) {
+      return
+    }
+    val style = look ?: return
+    if (renderer?.isValid() != true) {
+      return
+    }
+    webView.getLocationInWindow(origin)
+    val x = event.getX(index) - origin[0]
+    val y = event.getY(index) - origin[1]
+    val at = { rect: Rect -> rect.contains(floor(x).toInt(), floor(y).toInt()) }
+    if (!at(style.area) || style.holes.any(at)) {
+      return
+    }
+    webView.requestUnbufferedDispatch(event)
+    pointer = event.getPointerId(index)
+    device = event.deviceId
+    record(event)
+    val stroke = Stroke(style)
+    strokes.add(stroke)
+    current = stroke
+    stroke.add(x, y, event.getPressure(index))
+    // The first step draws the whole surface again: whatever the renderer did
+    // to its buffer while nobody wrote, this stroke starts on a true one.
+    render(null)
+  }
+
+  private fun move(event: MotionEvent) {
+    val stroke = current ?: return
+    val index = penIn(event)
+    if (index < 0) {
+      return
+    }
+    record(event)
+    val from = stroke.count
+    take(stroke, event, index)
+    val before = stroke.tail
+    stroke.tail = predicted()
+    if (stroke.count == from && before == null && stroke.tail == null) {
+      return
+    }
+    render(stroke.changed(from, before))
+  }
+
+  private fun up(event: MotionEvent) {
+    val stroke = current ?: return
+    val index = penIn(event)
+    if (index < 0 || index != event.actionIndex) {
+      return
+    }
+    // Android 13 and later: a lift that takes the whole gesture back.
+    if (event.flags and FLAG_CANCELED != 0) {
+      drop(listOf(stroke))
+      return
+    }
+    take(stroke, event, index)
+    stroke.tail = null
+    stroke.liftedAt = SystemClock.uptimeMillis()
+    current = null
+    render(null)
+    webView.postDelayed({ drop(listOf(stroke)) }, SAFETY_MS)
+  }
+
+  private fun penIn(event: MotionEvent): Int =
+    if (event.deviceId == device) event.findPointerIndex(pointer) else -1
+
+  private fun take(stroke: Stroke, event: MotionEvent, index: Int) {
+    for (at in 0 until event.historySize) {
+      stroke.add(
+        event.getHistoricalX(index, at) - origin[0],
+        event.getHistoricalY(index, at) - origin[1],
+        event.getHistoricalPressure(index, at),
+      )
+    }
+    stroke.add(
+      event.getX(index) - origin[0],
+      event.getY(index) - origin[1],
+      event.getPressure(index),
+    )
+  }
+
+  private fun record(event: MotionEvent) {
+    try {
+      predictor?.record(event)
+    } catch (error: IllegalArgumentException) {
+      // A stream it cannot follow: this stroke goes on without a guess.
+      Log.d(TAG, "no prediction for this stroke", error)
+    }
+  }
+
+  /** Where the pen will be when this frame shows: drawn, taken back, never kept. */
+  private fun predicted(): Tail? {
+    val stroke = current ?: return null
+    val guess = predictor?.predict() ?: return null
+    try {
+      val index = guess.findPointerIndex(pointer)
+      if (index < 0) {
+        return null
+      }
+      val count = guess.historySize + 1
+      val tail = Tail(FloatArray(count), FloatArray(count), FloatArray(count))
+      for (at in 0 until count) {
+        val last = at == count - 1
+        tail.xs[at] =
+          (if (last) guess.getX(index) else guess.getHistoricalX(index, at)) - origin[0]
+        tail.ys[at] =
+          (if (last) guess.getY(index) else guess.getHistoricalY(index, at)) - origin[1]
+        tail.widths[at] =
+          stroke.look.widthAt(
+            if (last) guess.getPressure(index) else guess.getHistoricalPressure(index, at)
+          )
+      }
+      return tail
+    } finally {
+      guess.recycle()
+    }
+  }
+
+  /**
+   * The page drew its oldest finished stroke. A stroke lifted only just now may
+   * still be on its way through the page, and waits for its own call.
+   */
+  fun dried() {
+    val now = SystemClock.uptimeMillis()
+    val finished = strokes.filter { it.liftedAt != 0L && !it.leaving }
+    val dry = finished.filterIndexed { at, stroke -> at == 0 || now - stroke.liftedAt > SETTLED_MS }
+    if (dry.isEmpty()) {
+      return
+    }
+    dry.forEach { it.leaving = true }
+    webView.postVisualStateCallback(
+      0,
+      object : WebView.VisualStateCallback() {
+        override fun onComplete(requestId: Long) {
+          // The WebView's next frame holds the dry stroke. The one after it is
+          // safe: for that moment both copies lie on each other.
+          webView.postOnAnimation { webView.postOnAnimation { drop(dry) } }
+        }
+      },
+    )
+  }
+
+  private fun drop(gone: List<Stroke>) {
+    if (current in gone) {
+      current = null
+    }
+    if (strokes.removeAll(gone.toSet())) {
+      render(null)
+    }
+  }
+
+  /** Nothing wet is left: the app left the front, the window changed, the page closed. */
+  fun clear() {
+    current = null
+    if (strokes.isNotEmpty()) {
+      strokes.clear()
+      render(null)
+    }
+  }
+
+  /** Takes the layer down; the next [start] puts up a new one. */
+  fun release() {
+    look = null
+    strokes.clear()
+    current = null
+    predictor = null
+    webView.removeOnLayoutChangeListener(resized)
+    renderer?.release(true)
+    renderer = null
+    surface?.let {
+      it.holder.removeCallback(holder)
+      (it.parent as? ViewGroup)?.removeView(it)
+    }
+    surface = null
+  }
+
+  private fun render(changed: Rect?) {
+    val target = renderer ?: return
+    if (target.isValid()) {
+      target.renderFrontBufferedLayer(Frame(strokes.map { it.picture() }, changed))
+    }
+  }
+
+  private companion object {
+    const val TAG = "keeper.wetink"
+    /** A stroke the page never dried is gone after this long. */
+    const val SAFETY_MS = 2_000L
+    /** A page that lived through a stroke this long ago has drawn it. */
+    const val SETTLED_MS = 200L
+    /** How long the surface may take to appear before the page draws instead. */
+    const val START_MS = 1_500L
+    /** `MotionEvent.FLAG_CANCELED`, public since Android 13. */
+    const val FLAG_CANCELED = 0x20
+  }
+}
+
+/** `pressureFactor` of `src/lib/keeperbook/wet-ink.ts`: the two must stay one formula. */
+private fun pressureFactor(pressure: Float): Float =
+  0.55f + 0.9f * pressure.coerceIn(0f, 1f)
+
+/** A guessed end of a stroke. */
+private class Tail(val xs: FloatArray, val ys: FloatArray, val widths: FloatArray)
+
+/** What one step shows: the strokes as they are, and the part that changed (`null`: all). */
+private class Frame(val strokes: List<Picture>, val changed: Rect?)
+
+/**
+ * A stroke as one step sees it. The arrays are shared with the stroke that grows:
+ * it only ever writes behind [count], or into new ones.
+ */
+private class Picture(
+  val look: WetInkLook,
+  val xs: FloatArray,
+  val ys: FloatArray,
+  val widths: FloatArray,
+  val count: Int,
+  val tail: Tail?,
+) {
+  val size = count + (tail?.xs?.size ?: 0)
+
+  fun x(at: Int) = if (at < count) xs[at] else tail!!.xs[at - count]
+
+  fun y(at: Int) = if (at < count) ys[at] else tail!!.ys[at - count]
+
+  fun width(at: Int) = if (at < count) widths[at] else tail!!.widths[at - count]
+}
+
+private class Stroke(val look: WetInkLook) {
+  private var xs = FloatArray(256)
+  private var ys = FloatArray(256)
+  private var widths = FloatArray(256)
+  var count = 0
+    private set
+
+  var tail: Tail? = null
+  /** 0 while the pen is down. */
+  var liftedAt = 0L
+  /** Dry on the page, and only waiting for the page's frame. */
+  var leaving = false
+
+  fun add(x: Float, y: Float, pressure: Float) {
+    val width = look.widthAt(pressure)
+    if (
+      count > 0 &&
+        abs(x - xs[count - 1]) < 0.1f &&
+        abs(y - ys[count - 1]) < 0.1f &&
+        width <= widths[count - 1]
+    ) {
+      return
+    }
+    if (count == xs.size) {
+      xs = xs.copyOf(count * 2)
+      ys = ys.copyOf(count * 2)
+      widths = widths.copyOf(count * 2)
+    }
+    xs[count] = x
+    ys[count] = y
+    widths[count] = width
+    count++
+  }
+
+  fun picture() = Picture(look, xs, ys, widths, count, tail)
+
+  /**
+   * What the points from [from] on changed: they bend the curve from two points
+   * back, and the last guess ([before]) is taken away.
+   */
+  fun changed(from: Int, before: Tail?): Rect {
+    val rect = Bounds()
+    val now = picture()
+    for (at in max(0, from - 2) until now.size) {
+      rect.add(now.x(at), now.y(at), now.width(at))
+    }
+    if (before != null) {
+      for (at in before.xs.indices) {
+        rect.add(before.xs[at], before.ys[at], before.widths[at])
+      }
+    }
+    return rect.toRect()
+  }
+}
+
+private class Bounds {
+  private var left = Float.MAX_VALUE
+  private var top = Float.MAX_VALUE
+  private var right = -Float.MAX_VALUE
+  private var bottom = -Float.MAX_VALUE
+
+  fun add(x: Float, y: Float, width: Float) {
+    val r = width / 2 + 2
+    left = minOf(left, x - r)
+    top = minOf(top, y - r)
+    right = maxOf(right, x + r)
+    bottom = maxOf(bottom, y + r)
+  }
+
+  fun toRect() =
+    Rect(floor(left).toInt(), floor(top).toInt(), ceil(right).toInt(), ceil(bottom).toInt())
+}
+
+private val ink =
+  Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    style = Paint.Style.STROKE
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+  }
+private val curve = Path()
+
+/** On the renderer's one thread: `ink` and `curve` are its own. */
+@RequiresApi(Build.VERSION_CODES.Q)
+private fun draw(canvas: Canvas, frame: Frame) {
+  canvas.save()
+  frame.changed?.let { canvas.clipRect(it) }
+  canvas.drawColor(Color.TRANSPARENT, BlendMode.CLEAR)
+  var layer: WetInkLook? = null
+  for (stroke in frame.strokes) {
+    val look = stroke.look
+    if (layer != null && !layer.joins(look)) {
+      canvas.restore()
+      layer = null
+    }
+    if (look.marker && layer == null) {
+      canvas.saveLayerAlpha(null, look.alpha)
+      layer = look
+    }
+    canvas.save()
+    if (canvas.clipRect(look.area)) {
+      look.holes.forEach { canvas.clipOutRect(it) }
+      drawStroke(canvas, stroke, frame.changed)
+    }
+    canvas.restore()
+  }
+  if (layer != null) {
+    canvas.restore()
+  }
+  canvas.restore()
+}
+
+/** The stroke as curves between the middles of its points, each as wide as its pressure. */
+private fun drawStroke(canvas: Canvas, stroke: Picture, changed: Rect?) {
+  ink.color = stroke.look.color
+  val last = stroke.size - 1
+  if (last < 0) {
+    return
+  }
+  if (last == 0) {
+    ink.strokeWidth = stroke.width(0)
+    canvas.drawPoint(stroke.x(0), stroke.y(0), ink)
+    return
+  }
+  var fromX = stroke.x(0)
+  var fromY = stroke.y(0)
+  for (at in 0..last) {
+    val x = stroke.x(at)
+    val y = stroke.y(at)
+    val toX = if (at == last) x else (x + stroke.x(at + 1)) / 2
+    val toY = if (at == last) y else (y + stroke.y(at + 1)) / 2
+    val width = stroke.width(at)
+    val r = width / 2 + 2
+    val crosses =
+      changed == null ||
+        (minOf(fromX, x, toX) - r < changed.right &&
+          maxOf(fromX, x, toX) + r > changed.left &&
+          minOf(fromY, y, toY) - r < changed.bottom &&
+          maxOf(fromY, y, toY) + r > changed.top)
+    if (crosses) {
+      ink.strokeWidth = width
+      curve.rewind()
+      curve.moveTo(fromX, fromY)
+      curve.quadTo(x, y, toX, toY)
+      canvas.drawPath(curve, ink)
+    }
+    fromX = toX
+    fromY = toY
+  }
+}

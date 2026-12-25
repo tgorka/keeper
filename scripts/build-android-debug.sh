@@ -13,7 +13,8 @@
 #                                   Android's usual debug alias and password
 #                                   (androiddebugkey / android); made when absent
 #
-# Usage: build-android-debug.sh [aarch64|x86_64|both] [--out <directory>]
+# Usage: build-android-debug.sh [aarch64|x86_64|both] [--tests] [--out <directory>]
+#   --tests also builds the device tests' APK (scripts/test-android.sh runs it)
 #   aarch64 (the default) is a tablet or a phone, x86_64 an emulator on a PC.
 set -euo pipefail
 
@@ -22,10 +23,12 @@ fail() { printf '\033[31mFAIL:\033[0m %s\n' "$*" >&2; exit 1; }
 
 TARGETS=(aarch64)
 OUT=""
+TESTS=0
 while [ $# -gt 0 ]; do
   case "$1" in
     aarch64 | x86_64) TARGETS=("$1") ;;
     both) TARGETS=(aarch64 x86_64) ;;
+    --tests) TESTS=1 ;;
     --out) shift; OUT="${1:?--out needs a directory}" ;;
     *) fail "unknown option: $1" ;;
   esac
@@ -63,23 +66,34 @@ export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 # No Gradle daemon stays behind to hold memory on a shared machine.
 export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.daemon=false"
 
+# Align and sign $1 as $2.
+finish() {
+  mkdir -p "$(dirname "$2")"
+  "${BUILD_TOOLS}zipalign" -P 16 -f 4 "$1" "$2.aligned"
+  "${BUILD_TOOLS}apksigner" sign --ks "$KEEPER_ANDROID_DEBUG_KEYSTORE" \
+    --ks-pass pass:android --ks-key-alias androiddebugkey --out "$2" "$2.aligned"
+  "${BUILD_TOOLS}apksigner" verify "$2" || fail "apksigner could not verify $2"
+  rm -f "$2.aligned" "$2.idsig"
+  say "$2 ($(du -h "$2" | cut -f1)) after $SECONDS s"
+}
+
+# Not in `outputs/`: every target's build starts by emptying it.
+DEST="${OUT:-$GEN/app/build/keeper-debug}"
+
 cd "$REPO_ROOT"
 for TARGET in "${TARGETS[@]}"; do
-  STARTED=$SECONDS
   say "building the debug APK ($TARGET)"
   rm -rf "$GEN/app/build/outputs/apk"
   bun run tauri android build --debug --apk --target "$TARGET" --ci
   BUILT="$(find "$GEN/app/build/outputs/apk" -name '*-debug.apk' | head -n 1)"
   [ -n "$BUILT" ] || fail "the build left no *-debug.apk under $GEN/app/build/outputs/apk"
-
-  # Not in `outputs/`: the next target's build starts by emptying it.
-  DEST="${OUT:-$GEN/app/build/keeper-debug}"
-  mkdir -p "$DEST"
-  APK="$DEST/keeper-debug-$TARGET.apk"
-  "${BUILD_TOOLS}zipalign" -P 16 -f 4 "$BUILT" "$APK.aligned"
-  "${BUILD_TOOLS}apksigner" sign --ks "$KEEPER_ANDROID_DEBUG_KEYSTORE" \
-    --ks-pass pass:android --ks-key-alias androiddebugkey --out "$APK" "$APK.aligned"
-  "${BUILD_TOOLS}apksigner" verify "$APK" || fail "apksigner could not verify $APK"
-  rm -f "$APK.aligned" "$APK.idsig"
-  say "$APK ($(du -h "$APK" | cut -f1)) in $((SECONDS - STARTED)) s"
+  finish "$BUILT" "$DEST/keeper-debug-$TARGET.apk"
 done
+
+if [ "$TESTS" = 1 ]; then
+  say "building the device tests"
+  (cd "$GEN" && ./gradlew :app:assembleUniversalDebugAndroidTest)
+  BUILT="$(find "$GEN/app/build/outputs/apk/androidTest" -name '*-androidTest.apk' | head -n 1)"
+  [ -n "$BUILT" ] || fail "the build left no *-androidTest.apk"
+  finish "$BUILT" "$DEST/keeper-debug-tests.apk"
+fi

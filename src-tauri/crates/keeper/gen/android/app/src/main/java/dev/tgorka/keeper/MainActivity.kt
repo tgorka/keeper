@@ -1,11 +1,20 @@
 package dev.tgorka.keeper
 
+import android.content.Intent
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.system.Os
+import android.view.MotionEvent
 import androidx.activity.enableEdgeToEdge
 
 class MainActivity : TauriActivity() {
+  private val penButton = PenButton()
+
+  /** The wet stroke's layer, set by [WetInkPlugin]; `null` below Android 10. */
+  var wetInk: WetInkLayer? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
     // keeper's Rust half starts inside super.onCreate (WryActivity's lifecycle
     // observer calls Rust.create, which runs `run()` and `AppState::new`) —
@@ -19,7 +28,83 @@ class MainActivity : TauriActivity() {
       true,
     )
     Os.setenv("KEEPER_ANDROID_MODEL", Build.MODEL ?: "", true)
+    // Before super.onCreate: the deep-link plugin reads the activity's intent
+    // when the webview is made. An activity Android puts back (a saved state)
+    // opens nothing again: the person may be somewhere else by now.
+    if (opensKeeperbook(intent)) {
+      intent = if (savedInstanceState == null) shelf(intent) else Intent(Intent.ACTION_MAIN)
+    }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(if (opensKeeperbook(intent)) shelf(intent) else intent)
+  }
+
+  /**
+   * Whether [intent] came through the Keeperbook icon (an alias of this
+   * activity in the manifest) or asks a notes app for a new note.
+   */
+  private fun opensKeeperbook(intent: Intent?): Boolean =
+    intent?.action == ACTION_CREATE_NOTE ||
+      intent?.component?.className == KEEPERBOOK_ICON ||
+      intent?.dataString == SHELF
+
+  /**
+   * A launcher's intent says no address, so it becomes the link that opens the
+   * shelf and takes the way of every `keeper://` link. A new note opens the shelf
+   * too: the link grammar has no word for "new".
+   */
+  private fun shelf(intent: Intent): Intent =
+    Intent(intent).setAction(Intent.ACTION_VIEW).setData(Uri.parse(SHELF))
+
+  /**
+   * The pen's way to the page: its button becomes an eraser, and the wet layer
+   * sees each event before the page does.
+   */
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    val seen = penButton.translate(event)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        wetInk?.onTouch(seen)
+      }
+      return super.dispatchTouchEvent(seen)
+    } finally {
+      if (seen !== event) {
+        seen.recycle()
+      }
+    }
+  }
+
+  override fun onPause() {
+    clearWetInk()
+    super.onPause()
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    clearWetInk()
+    super.onConfigurationChanged(newConfig)
+  }
+
+  override fun onDestroy() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      wetInk?.release()
+    }
+    wetInk = null
+    super.onDestroy()
+  }
+
+  private fun clearWetInk() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      wetInk?.clear()
+    }
+  }
+
+  private companion object {
+    const val KEEPERBOOK_ICON = "dev.tgorka.keeper.KeeperbookLauncher"
+    const val SHELF = "keeper://view/keeperbook"
+    /** `Intent.ACTION_CREATE_NOTE`, public since Android 14. */
+    const val ACTION_CREATE_NOTE = "android.intent.action.CREATE_NOTE"
   }
 }

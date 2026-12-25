@@ -64,8 +64,12 @@ once by `tauri android init` (tauri-cli 2.11.4) and committed, like
   exclude every domain from cloud backup and device transfer) and the
   `keeper://` / `dev.tgorka.keeper:` deep link, in the block the deep-link
   plugin's build script rewrites from `tauri.conf.json` on every Android build.
-- `app/build.gradle.kts` declares no test dependencies: the project has no
-  Android tests to run them.
+- `app/src/androidTest` holds the device tests ([below](#device-tests)); their two
+  libraries go into the tests' own APK, never into keeper's.
+- Keeperbook's half ([below](#keeperbook)): the `KeeperbookLauncher` alias in the
+  manifest, `PenButton.kt`, `WetInkLayer.kt` and `WetInkPlugin.kt`.
+- The launcher icons are drawn here as vectors: `ic_launcher_*` is keeper's mark
+  from `icons/mark.svg`, `ic_keeperbook_*` a sheet with a line of the pen.
 
 **Permissions.** The committed manifest asks for `INTERNET` only; Gradle merges
 the libraries' manifests into the APK's. The merged release manifest (read from
@@ -123,6 +127,58 @@ bun run android:build    # release APKs (unsigned) for every Android target
 `tauri android build` drives Gradle, whose `rust` plugin calls back into the
 Tauri CLI to build `libkeeper_lib.so` for each ABI. The unsigned release APK
 lands under `gen/android/app/build/outputs/apk/`.
+
+### Debug build
+
+```sh
+scripts/build-android-debug.sh                  # arm64: a tablet or a phone
+scripts/build-android-debug.sh x86_64 --tests   # an emulator on a PC, and the device tests
+```
+
+It reads the environment from `$KEEPER_ANDROID_ENV` or `~/android/env.sh` (JDK 17, SDK,
+NDK, the keystore's path) and signs with one kept **debug** key outside the
+repository, so each build installs over the last one and keeps keeper's data. A debug
+build and a release of yours carry different keys: going from one to the other means
+uninstalling, which removes that data.
+
+## Device tests
+
+```sh
+scripts/test-android.sh keeper-debug-x86_64.apk keeper-debug-tests.apk
+```
+
+`KeeperbookDeviceTest` runs on an emulator or a device `adb` sees. Its pen events go
+in through Android's input, as a digitiser's do, and it reads the real page and the
+real screen. Each case has a process of its own. It is not a CI job.
+
+## Keeperbook
+
+Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.2).
+
+- **Its icon.** `KeeperbookLauncher` is an `activity-alias` of `MainActivity`. A launcher's
+  intent carries no address, so `MainActivity` turns a start through that name into
+  `keeper://view/keeperbook`, which goes the way of every `keeper://` link, on a cold and
+  on a warm start. An activity Android puts back (a saved state) opens nothing again.
+- **A new note.** The alias also answers `android.intent.action.CREATE_NOTE`, which Android 14
+  and later send for a stylus's "new note". It opens the shelf, not a new page: a `view`
+  link takes no word but `focus`. Nothing asks to show over the lock screen, so Android has
+  you unlock first.
+- **The pen's button.** Android's WebView reports a touching pen as `buttons` 1 whether its
+  button is held or not, and an eraser as 32. `PenButton` passes a pen that goes down with
+  its button held on as an eraser until it lifts. Samsung's own four action codes for that
+  gesture become the ordinary ones.
+- **The wet stroke.** From Android 10, `WetInkLayer` draws the stroke in a transparent surface
+  above the WebView, straight into the display's front buffer
+  (`androidx.graphics:graphics-core`), from the same events the page gets. Only a stylus
+  draws. The page says colour, width, opacity, where ink may show and which bars it must
+  leave free (`src/lib/keeperbook/native-wet-ink.ts`, the `wet_ink` command); the width follows
+  the page's `pressureFactor`, and a translucent stroke is the highlighter, with one width and
+  one flat layer. The predicted end of a stroke is drawn, taken back and never kept.
+- **When it clears.** The page draws the stroke dry and says so; the layer forgets it once the
+  WebView has shown that frame, or after two seconds without a word. A cancelled gesture,
+  leaving the app, a resize, a rotation and closing the page clear it at once.
+- **Where there is none.** Below Android 10, or where the surface or its renderer cannot be
+  made within 1.5 s, the command answers `false` and the page draws the wet stroke itself.
 
 ## Sign and sideload
 
@@ -454,6 +510,8 @@ file declares any more fails too. Bumping a version means updating its row.
 | `androidx.activity:activity-ktx:1.10.1` | Apache-2.0 | `gen/android` app |
 | `androidx.appcompat:appcompat:1.7.1` | Apache-2.0 | `gen/android` app |
 | `androidx.browser:browser:1.10.0` | Apache-2.0 | `gen/android` app (Auth Tab) |
+| `androidx.graphics:graphics-core:1.0.4` | Apache-2.0 | `gen/android` app (the wet ink layer's front buffer; its classes need Android 10) |
+| `androidx.input:input-motionprediction:1.0.1` | Apache-2.0 | `gen/android` app (where the pen will be when a frame shows) |
 | `androidx.lifecycle:lifecycle-process:2.10.0` | Apache-2.0 | `gen/android` app |
 | `androidx.webkit:webkit:1.14.0` | Apache-2.0 | `gen/android` app |
 | `org.unifiedpush.android:connector:2.5.0` | Apache-2.0 | `gen/android` app (push) |
