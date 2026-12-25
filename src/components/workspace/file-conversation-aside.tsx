@@ -19,6 +19,7 @@ import {
 import { Component, type ReactNode, type RefObject, Suspense, useId, useState } from "react";
 import {
   type CompanionChatHandle,
+  type CompanionChatProps,
   type DraftHandover,
   LazyCompanionChat,
 } from "@/components/companion-chat/lazy";
@@ -115,6 +116,8 @@ export interface FileConversationAsideProps {
   chatRetryKey?: number;
   /** Imperative ref to the mounted `CompanionChat`. */
   chatRef: RefObject<CompanionChatHandle | null>;
+  /** What else the host tells the chat: what it is about, and how it stands there. */
+  chat?: Pick<CompanionChatProps, "subject" | "onSubjectRemoved" | "dictate" | "docked">;
 }
 
 interface ChatChunkBoundaryProps {
@@ -410,6 +413,7 @@ export function FileConversationAside({
   onChatLoadError,
   chatRetryKey = 0,
   chatRef,
+  chat,
 }: FileConversationAsideProps) {
   const [openError, setOpenError] = useState<string | null>(null);
 
@@ -470,6 +474,7 @@ export function FileConversationAside({
         }
       >
         <LazyCompanionChat
+          {...chat}
           ref={chatRef}
           threadId={activeThreadId}
           title={activeTitle}

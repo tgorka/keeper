@@ -121,6 +121,14 @@ together on the right bank.
   reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
   program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
+- **Ask** on the near bank opens your own conversation with your agent beside the stone, the pinned one first, or the one you
+  chose there last. It is there while the companion is on and connected; `Alt \` (`⌘\` on a Mac) opens and folds it, `Escape`
+  folds it, and `Options` has it too, also in a window too small for the line. What you wrote stays as a draft.
+- **A message says what it is about**: the selected file, else the folder you are in, by its name and its `keeper://` address, as
+  its first line. It stands over the field as `About: …`, and one press takes it off. The agent gets the address, not the text of
+  the file, and reads it with the access it has. At the top of a drive a message is about nothing.
+- **The microphone beside `Ask`** dictates into the draft on Linux, through T3 Code on this device. Nothing is sent before you
+  send it, and folding the conversation closes the microphone. There is no wake phrase on Linux.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
