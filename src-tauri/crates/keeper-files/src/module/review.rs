@@ -7,7 +7,7 @@
 
 use keeper_files_api::catalogue::{
     AcknowledgeInput, DecideInput, DeleteInput, EventInput, HistoryInput, MoveInput, ProposalInput,
-    ProposalsInput, ProposeInput, UnreviewedInput,
+    ProposalsInput, ProposeInput, UnreviewedInput, PROPOSAL_RELIES_ON_NOTHING,
 };
 use keeper_files_api::history::{HistoryFilter, HistoryParams};
 use keeper_files_api::review::PAGE_MAX;
@@ -172,6 +172,15 @@ pub fn delete_entry(files: &Files, input: &DeleteInput) -> Result<Value, OpError
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
+    if let Some(expected) = &input.expected_revision {
+        if input.propose {
+            return Err(usage(PROPOSAL_RELIES_ON_NOTHING));
+        }
+        let committed = files
+            .delete_at(&at, expected, input.change_set.as_deref())
+            .map_err(|e| op_error(&e))?;
+        return Ok(committed_answer(&committed));
+    }
     change_or_propose(
         files,
         &Change::Delete { target: at },

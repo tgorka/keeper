@@ -8,6 +8,16 @@ a place there too: a feature stands on a stone, and what a person uses most stan
 **A stone owns what can be done there. A flag keeps a stone in reach. Back remembers where you were.** Three separate
 things: pinning opens nothing, opening pins nothing, and Back works without a pin.
 
+On a wide map the current folder fills the **writing stone**. Point at a row or use the Up and Down keys to see
+its preview on the right without leaving the folder. A folder shows a count and its sentence or a few of its names.
+A file shows its kind, date and sentence when known. Use **Open** to go there, or **Inspect** for a file’s details.
+The arrows under the preview step through collections. **Reveal** includes the ones hidden by priority. Incoming
+links, a search answer and a place use that same bank for their neighbours.
+
+The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
+The button by the house cycles through the same lights as **L**. On smaller maps the collections still stand
+together on the right bank.
+
 | Place | Lives on | On its flag | On its stone |
 | --- | --- | --- | --- |
 | Recordings | the drives' module `recordings`, whatever each calls it, or their recordings folder in a drive without one; when they are one stone | the running time, with pause and resume; else how many are saved | choose one of the stone's drives, start, pause, finish; a drive that can take none is listed with the reason; the recordings of every drive, also those whose files are only on the server, each with its meeting under it ([calendar.md](calendar.md)); one opens in keeper's player beside its transcript; its settings, each with whose value it is |
@@ -111,6 +121,14 @@ things: pinning opens nothing, opening pins nothing, and Back works without a pi
   reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
   program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
+- **Ask** on the near bank opens your own conversation with your agent beside the stone, the pinned one first, or the one you
+  chose there last. It is there while the companion is on and connected; `Alt \` (`⌘\` on a Mac) opens and folds it, `Escape`
+  folds it, and `Options` has it too, also in a window too small for the line. What you wrote stays as a draft.
+- **A message says what it is about**: the selected file, else the folder you are in, by its name and its `keeper://` address, as
+  its first line. It stands over the field as `About: …`, and one press takes it off. The agent gets the address, not the text of
+  the file, and reads it with the access it has. At the top of a drive a message is about nothing.
+- **The microphone beside `Ask`** dictates into the draft on Linux, through T3 Code on this device. Nothing is sent before you
+  send it, and folding the conversation closes the microphone. There is no wake phrase on Linux.
 - **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
   its place when another empties; right click a flag to move it or take it down.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They

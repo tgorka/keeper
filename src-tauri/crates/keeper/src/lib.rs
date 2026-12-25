@@ -84,6 +84,9 @@ mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
 // asked-for foreground rounds.
 mod files_phone;
+// What a phone lends keeper's core, which binds the files module to its domains
+// (D-108).
+mod phone_core;
 // A notes vault on a keeper-files drive (119.4).
 mod notes_files;
 // The jobs of the domains this device holds (122.4): every target.
@@ -179,10 +182,20 @@ mod push_ios;
 // `keeper_core::agents::{push, unifiedpush}`.
 #[cfg(target_os = "android")]
 mod push_android;
+// The wet stroke in front of a Keeperbook page (story 4.2, KB/AD-16): the
+// Rust half of the Android layer, and the command the page asks it through —
+// on every target, answering "no layer" off Android.
+#[cfg(target_os = "android")]
+mod ink_android;
+// The one start `reqwest`'s certificate verifier needs on Android, before the
+// first HTTPS call (story 4.2).
+#[cfg(target_os = "android")]
+mod tls_android;
 #[cfg(target_os = "android")]
 mod voice_android;
 #[cfg(target_os = "ios")]
 mod voice_ios;
+mod wet_ink_ipc;
 // The island (Story 65.5, AD-194): the Live Activity that shows the phone's
 // ear on the lock screen and in the Dynamic Island. iOS-only, like the port
 // it mirrors; the decision is `keeper_recordings::voice::island`.
@@ -681,6 +694,9 @@ pub fn run_with(mode: Mode) {
     // text-to-speech (story 98.4).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(voice_android::plugin());
+    // The wet stroke's layer in front of a Keeperbook page (story 4.2).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(ink_android::plugin());
     // Opt-in launch-at-login (Story 10.3, FR-53, AD-25). The autostart plugin owns
     // the LaunchAgent state authoritatively; it is off by default and only ever
     // toggled by an explicit user action via the `launch_at_login_set` command.
@@ -924,6 +940,9 @@ pub fn run_with(mode: Mode) {
             } else {
                 hq_ipc::init_shell();
             }
+            // Its files answer keeper's window as on a laptop (D-108).
+            #[cfg(not(desktop))]
+            phone_core::start(app.handle());
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
             // starts a turn (Story 63.5, FR-422), an organisation account's
             // `keeper://oauth/<id>/…` callback goes to the account's own
@@ -1513,7 +1532,13 @@ pub fn run_with(mode: Mode) {
         }
         // The last of every end: after the exit above, and by itself for a
         // Mac's own Quit (⌘Q, the menu, the dock), which asks for no exit.
-        tauri::RunEvent::Exit => hq_ipc::settle_for_quit(),
+        tauri::RunEvent::Exit => {
+            hq_ipc::settle_for_quit();
+            // Android's own libraries do not survive an ordinary exit beside
+            // the UI thread that still runs in them.
+            #[cfg(target_os = "android")]
+            android::end_process();
+        }
         // macOS dock-icon click while the window is hidden re-shows + focuses it.
         // Following a notification click (which activates the app), this is the
         // coarse click-through seam (Story 10.4, Option B): summon+focus, then emit a
@@ -1546,6 +1571,10 @@ pub fn run_with(mode: Mode) {
             voice_island::resumed();
             #[cfg(target_os = "ios")]
             voice_notify::resumed();
+            // An open live page finds its file again, which the server closes
+            // after five minutes without it (D-108).
+            #[cfg(not(desktop))]
+            phone_core::resumed();
             // The phone's drives refresh on foreground (Epic 66, NFR-57).
             #[cfg(not(desktop))]
             files_phone::phone_files_all(app_handle, "foreground");

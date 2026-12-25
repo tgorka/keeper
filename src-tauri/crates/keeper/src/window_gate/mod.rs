@@ -51,7 +51,7 @@ use crate::core_ipc::CoreError;
 
 pub(crate) use capture::CAPTURE_COMMANDS;
 pub(crate) use journey::{
-    DETACHED_READS, DETACHED_READ_MODULES, DETACHED_WRITES, JOURNEY_COMMANDS,
+    DETACHED_LIVE, DETACHED_READS, DETACHED_READ_MODULES, DETACHED_WRITES, JOURNEY_COMMANDS,
 };
 pub(crate) use messages::MESSAGES_COMMANDS;
 #[cfg(test)]
@@ -201,13 +201,19 @@ pub(crate) fn admit_native_call(id: &str) -> Result<(), CoreError> {
 
 /// Whether webview `label` may dispatch `id` with `input`: a journey window
 /// shows what other people and agents wrote, so it never names a file of this
-/// device for keeper to read (`files.put`'s `file`), only the bytes it holds.
+/// device for keeper to read (`files.put`'s `file`), only the bytes it holds, nor
+/// one for keeper to write (`files.get`'s `out`).
 pub(crate) fn admit_input(
     label: &str,
     id: &str,
     input: &serde_json::Value,
 ) -> Result<(), CoreError> {
-    let names_a_path = id == "files.put" && input.get("file").is_some_and(|f| !f.is_null());
+    let path = match id {
+        "files.put" => input.get("file"),
+        "files.get" => input.get("out"),
+        _ => None,
+    };
+    let names_a_path = path.is_some_and(|path| !path.is_null());
     if names_a_path && !crate::core_ipc::is_main_window(label) {
         return Err(crate::core_ipc::window_refused());
     }
@@ -218,9 +224,10 @@ pub(crate) fn admit_input(
 /// transport's catalogue lists as `effect` (journey E02 S4 security review,
 /// H2; daemon mode, D2.3): keeper's app window dispatches every operation as
 /// the person; a journey window only the `read` operations of
-/// [`journey::DETACHED_READ_MODULES`], those of [`journey::DETACHED_READS`] and
-/// the writes [`journey::DETACHED_WRITES`] lists — never a `decide`, `secret`
-/// or `present`; any other window nothing. An operation the catalogue does not
+/// [`journey::DETACHED_READ_MODULES`], those of [`journey::DETACHED_READS`],
+/// the writes [`journey::DETACHED_WRITES`] lists and, by name, the live editing
+/// of the file it shows ([`journey::DETACHED_LIVE`]) — never another `decide`, a
+/// `secret` or a `present`; any other window nothing. An operation the catalogue does not
 /// list, or lists with an effect this build does not know (`None`), is refused
 /// to every window but `main`: fail closed. The same rule holds in process and
 /// over `keeperd`'s pair — the effect is read from whichever catalogue the call
@@ -264,6 +271,7 @@ pub(crate) fn admit_effect(label: &str, id: &str, effect: Option<Effect>) -> Res
         };
     }
     let admitted = match effect {
+        Some(_) if DETACHED_LIVE.contains(&id) => true,
         Some(Effect::Read) => {
             DETACHED_READ_MODULES.contains(&module) || DETACHED_READS.contains(&id)
         }

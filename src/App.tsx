@@ -15,6 +15,7 @@ import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sy
 import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
+import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useMeetingsByTime } from "@/hooks/use-meetings-by-time";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
@@ -168,6 +169,8 @@ function App() {
   useHqPairOffer();
   // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
   useKeeperLink();
+  // Handwriting an earlier run could not send goes now, whatever view is shown (INV-1).
+  useKeeperbookWaiting();
   // Agent surfaces (A2UI/AD-13): once the registry lists the `a2ui` kind, mirror every surface and
   // open a panel when an agent draws one, wherever the person is.
   useA2uiSurfaces();

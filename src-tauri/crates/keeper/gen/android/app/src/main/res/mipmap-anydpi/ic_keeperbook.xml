@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 7 knows no adaptive icons: the same two drawings, one on the other. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/ic_keeperbook_background" />
+    <item android:drawable="@drawable/ic_keeperbook_foreground" />
+</layer-list>

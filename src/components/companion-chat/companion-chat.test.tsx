@@ -762,4 +762,48 @@ describe("CompanionChat (story 2.4)", () => {
       }),
     ).toBe("Kept in harbor: read by Ada, Bo and Scout (agent).");
   });
+
+  it("sends what a message is about above it, shows it as a line of its own, and lets it be taken off", async () => {
+    const sent: { text: string }[] = [];
+    mockCall.mockImplementation((op: string, input: { text: string; afterSequence?: number }) => {
+      if (op === "companion.settings" || op === "companion.threads") return new Promise(() => {});
+      if (op === "companion.transcript") {
+        return input.afterSequence === undefined
+          ? Promise.resolve(snapshotVm())
+          : new Promise(() => {});
+      }
+      if (op === "companion.send") {
+        sent.push(input);
+        return Promise.resolve({});
+      }
+      return Promise.reject(new Error(`unexpected ${op}`));
+    });
+    const subject = { title: "Harbor walk", link: "keeper://d/tgdrive/node/f-1" };
+    const removed = vi.fn();
+    const { rerender } = render(
+      <CompanionChat threadId="t-about" subject={subject} onSubjectRemoved={removed} />,
+    );
+    expect(await screen.findByTestId("companion-chat-subject")).toHaveTextContent(
+      "About: Harbor walk",
+    );
+    const input = screen.getByTestId("companion-chat-input");
+    fireEvent.change(input, { target: { value: "Is the tide right?" } });
+    fireEvent.click(screen.getByTestId("companion-chat-send"));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0].text).toBe(
+      'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\nIs the tide right?',
+    );
+    await waitFor(() => expect(input).toHaveValue(""));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Do not send what this is about: Harbor walk" }),
+    );
+    expect(removed).toHaveBeenCalledOnce();
+    rerender(<CompanionChat threadId="t-about" subject={null} onSubjectRemoved={removed} />);
+    expect(screen.queryByTestId("companion-chat-subject")).toBeNull();
+    fireEvent.change(input, { target: { value: "Thanks" } });
+    fireEvent.click(screen.getByTestId("companion-chat-send"));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1].text).toBe("Thanks");
+  });
 });

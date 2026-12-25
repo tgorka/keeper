@@ -12,6 +12,7 @@
 //! and is testable without a keychain, while the shell owns the single instance
 //! that sits in front of the real one.
 
+pub mod android;
 pub mod desktop;
 pub mod open_source;
 

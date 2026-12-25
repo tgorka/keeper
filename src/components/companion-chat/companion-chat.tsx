@@ -29,6 +29,7 @@ import {
   Send,
   Square,
   Wrench,
+  X,
   XCircle,
 } from "lucide-react";
 import {
@@ -82,6 +83,7 @@ import {
   writePendingSend,
 } from "./draft-storage";
 import { Protocol2ToAgUiAdapter } from "./protocol-to-agui";
+import { type ChatSubject, readSubject, withSubject } from "./subject";
 
 export { NOT_KEPT_CHAT_AUDIENCE, resolveConversationAudience, UNKNOWN_CHAT_AUDIENCE };
 
@@ -140,6 +142,17 @@ export interface CompanionChatProps {
    * Opens this conversation in T3's own window. Defaults to `companionOpen({ threadId })`.
    */
   onOpenInCompanion?: (threadId: string) => void | Promise<void>;
+  /**
+   * What the person has before them. It stands over the composer, goes along with each message as its
+   * first line ({@link withSubject}), and can be taken off.
+   */
+  subject?: ChatSubject | null;
+  /** The person took the subject off. */
+  onSubjectRemoved?: () => void;
+  /** Its host names the conversation above it already: the head says only how it stands. */
+  docked?: boolean;
+  /** Starts dictation when it changes to a new number: the microphone was pressed elsewhere. */
+  dictate?: number;
   /** Additional classes for docking (e.g. inside `FileWorkspace`'s `aside`). */
   className?: string;
 }
@@ -497,6 +510,10 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
       onDraftHandoverApplied,
       audience: audienceOverride,
       onOpenInCompanion,
+      subject = null,
+      onSubjectRemoved,
+      dictate,
+      docked = false,
       className,
     },
     ref,
@@ -531,6 +548,8 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
     const inputRef = useRef<HTMLTextAreaElement | null>(null);
     const selectionRef = useRef<SelectionRange | null>(null);
     const atBottomRef = useRef<boolean>(true);
+    const subjectRef = useRef(subject);
+    subjectRef.current = subject;
 
     const setDraftSynced = useCallback((next: string) => {
       draftRef.current = next;
@@ -724,7 +743,8 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
         writeChatDraft(threadId, value);
         // Editing text invalidates any failed send's idempotency id so a new
         // message gets a fresh commandId; leaving it unchanged preserves it for retry.
-        if (pendingSendRef.current && pendingSendRef.current.text !== value.trim()) {
+        const now = withSubject(value.trim(), subjectRef.current);
+        if (pendingSendRef.current && pendingSendRef.current.text !== now) {
           pendingSendRef.current = null;
           clearPendingSend(threadId);
         }
@@ -771,12 +791,13 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
       if (trimmed.length === 0 || sending) return;
 
       const sendThreadId = threadId;
+      const text = withSubject(trimmed, subjectRef.current);
 
       // C2-REQ-10: reuse the exact same commandId & messageId if retrying this text.
       let pending = pendingSendRef.current;
-      if (!pending || pending.text !== trimmed) {
+      if (!pending || pending.text !== text) {
         const id = mintCommandId();
-        pending = { text: trimmed, commandId: id, messageId: id };
+        pending = { text, commandId: id, messageId: id };
         pendingSendRef.current = pending;
         writePendingSend(sendThreadId, pending);
       }
@@ -786,7 +807,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
       try {
         await coreClient().call("companion.send", {
           threadId: sendThreadId,
-          text: trimmed,
+          text,
           commandId: pending.commandId,
           messageId: pending.messageId,
         });
@@ -859,7 +880,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
         {/* Header: title, run state, and link to T3 Code */}
         <header className="flex shrink-0 items-center justify-between gap-2 border-border border-b px-3 py-2">
           <div className="min-w-0 flex-1">
-            <h2 className="truncate font-semibold text-sm">{heading}</h2>
+            {!docked && <h2 className="truncate font-semibold text-sm">{heading}</h2>}
             <div
               className="flex items-center gap-1.5 text-muted-foreground text-xs"
               data-testid="companion-chat-status"
@@ -928,13 +949,23 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
               );
             }
             if (entry.role === "user") {
+              const said = readSubject(entry.text);
               return (
                 <div
                   key={entry.id}
                   data-testid="companion-chat-user-message"
                   className="ml-6 self-end rounded-xl bg-primary px-3 py-2 text-primary-foreground text-sm"
                 >
-                  <p className="whitespace-pre-wrap break-words">{entry.text}</p>
+                  {said.subject !== null && (
+                    <p
+                      className="truncate text-xs opacity-80"
+                      data-testid="companion-chat-said-subject"
+                      title={said.subject.link}
+                    >
+                      About: {said.subject.title}
+                    </p>
+                  )}
+                  <p className="whitespace-pre-wrap break-words">{said.text}</p>
                 </div>
               );
             }
@@ -1014,6 +1045,28 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
             </div>
           )}
 
+          {subject !== null && (
+            <div className="flex min-w-0" data-testid="companion-chat-subject">
+              <span className="inline-flex min-w-0 items-center gap-1 rounded-md border border-border bg-secondary py-0.5 pr-0.5 pl-2 text-secondary-foreground text-xs">
+                <span className="truncate" title={subject.link}>
+                  About: <span className="font-medium">{subject.title}</span>
+                </span>
+                {onSubjectRemoved !== undefined && (
+                  <button
+                    type="button"
+                    aria-label={`Do not send what this is about: ${subject.title}`}
+                    onClick={() => {
+                      onSubjectRemoved();
+                      inputRef.current?.focus();
+                    }}
+                    className="grid size-6 shrink-0 place-items-center rounded hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring"
+                  >
+                    <X className="size-3.5" aria-hidden />
+                  </button>
+                )}
+              </span>
+            </div>
+          )}
           <div className="flex items-end gap-2">
             <textarea
               ref={inputRef}
@@ -1067,7 +1120,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
               </Button>
             </div>
           </div>
-          <DictationMic onDictated={handleDictated} disabled={sending} />
+          <DictationMic onDictated={handleDictated} disabled={sending} start={dictate} />
         </footer>
       </section>
     );

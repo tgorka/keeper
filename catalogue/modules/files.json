@@ -1651,6 +1651,13 @@
               "null"
             ]
           },
+          "expected_revision": {
+            "description": "The revision the caller read. The delete is refused (`files.changed`)\nwhen this device has the entry at another one, or a put of it still\nwaits here, and the server is asked to delete that very revision.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "expires_at_ms": {
             "description": "The proposal's expiry, in milliseconds since the Unix epoch.",
             "format": "int64",
@@ -1804,7 +1811,7 @@
       "summary": "delete an entry, as a delete made elsewhere reaches every device, or propose the deletion",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/files.delete.to_proposal.json": "88a3ca1bde054f9c88014b44387f1e3cd55e3e7634bf815ae55c3dc3c895bb8f"
+        "catalogue/vectors/files.delete.to_proposal.json": "31a415f224eadc39aee4c0105e522fe46c1fafde91beaf7f784f8801c8507865"
       },
       "wire_fix": [],
       "wire_forbid": [
@@ -2654,6 +2661,16 @@
         "additionalProperties": false,
         "description": "`files.live_checkpoint` answer.",
         "properties": {
+          "applied": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "For each writer heard (the last 32), its highest `client_edit_id` the\ndocument holds, as long as the file stays open in this core.",
+            "type": "object"
+          },
           "base_revision": {
             "type": "string"
           },
@@ -2807,6 +2824,15 @@
             "description": "When true (blur, close, save), push coalesced edits immediately without waiting for the\n250 ms coalesce window.",
             "type": "boolean"
           },
+          "holds": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "The page's own acts that the text holds with this edit: for each window that did\nsome, the number of its last one, which only grows. 0 takes a window away nobody\nwill ask for again. Written into the document in one step with `splices`; an edit\nwithout any only takes away. At most 256, each named by a token of at most 64\ncharacters.",
+            "type": "object"
+          },
           "splices": {
             "items": {
               "$ref": "#/$defs/LiveTextSplice"
@@ -2815,6 +2841,13 @@
           },
           "target": {
             "$ref": "#/$defs/DomainTarget"
+          },
+          "writer": {
+            "description": "The window that edits: a token of its own, at most 64 characters.\n`client_edit_id` then counts within it, and `applied` answers for\nit; `last_applied_edit_id` is of the edits without a writer.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2834,6 +2867,16 @@
         "properties": {
           "accepted": {
             "type": "boolean"
+          },
+          "applied": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "For each writer heard (the last 32), its highest `client_edit_id` the\ndocument holds, as long as the file stays open in this core.",
+            "type": "object"
           },
           "can_redo": {
             "type": "boolean"
@@ -3023,6 +3066,16 @@
         "additionalProperties": false,
         "description": "One event emitted by `files.live_follow`.",
         "properties": {
+          "applied": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "For each writer heard (the last 32), its highest `client_edit_id` the\ndocument holds, as long as the file stays open in this core.",
+            "type": "object"
+          },
           "base_revision": {
             "type": "string"
           },
@@ -3314,6 +3367,16 @@
         "additionalProperties": false,
         "description": "`files.live_join` answer.",
         "properties": {
+          "applied": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "default": {},
+            "description": "For each writer heard (the last 32), its highest `client_edit_id` the\ndocument holds, as long as the file stays open in this core.",
+            "type": "object"
+          },
           "base_revision": {
             "type": [
               "string",
@@ -3334,6 +3397,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "holds": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "What the edits said of themselves ([`LiveEditInput::holds`]), as the text above has\nit: kept in the document with the letters, so it outlives this core, and whoever\njoins the same `opening` later reads it. Left out by a core that keeps none.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
           "link_state": {
             "type": "string"
           },
@@ -3351,6 +3426,13 @@
           },
           "no_eligible_writer": {
             "type": "boolean"
+          },
+          "opening": {
+            "description": "Which opening of the file this is. The server closes a file nobody has open, and\nopens it anew from its text alone: what `holds` does not name was then perhaps in an\nearlier one. In the same opening it was never there.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "peers": {
             "items": {
@@ -6026,6 +6108,10 @@
               "null"
             ]
           },
+          "create": {
+            "description": "Only make a new file, with `drive` and `path`: refused\n(`files.exists`) when that name is taken there, on the drive or by a\nput that waits here. Names are compared as the drive compares them.",
+            "type": "boolean"
+          },
           "drive": {
             "description": "The drive's name.",
             "type": [
@@ -6035,6 +6121,13 @@
           },
           "entry": {
             "description": "An entry's id, in place of a drive and path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision": {
+            "description": "The revision whose bytes these were made from, with `entry`. The put\nis refused (`files.changed`) when this device has the file at another\none, or another put of it still waits here, and the server is asked to\nreplace that very revision.",
             "type": [
               "string",
               "null"
@@ -6175,6 +6268,13 @@
               "recreated": true,
               "refused": true,
               "request_id": true,
+              "revision": {
+                "description": "The revision the file has with exactly these bytes, once accepted.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "round": true,
               "round_error": true,
               "size": true
@@ -6216,7 +6316,7 @@
       "summary": "put a file in a drive, from a local file or inline: uploaded, then committed (queued while offline), or proposed",
       "to_proposal": true,
       "vectors": {
-        "catalogue/vectors/files.put.to_proposal.json": "e9cc5557a8fd987b2f42c7f0f22edb61764efd4355223b6854b700163efc919d",
+        "catalogue/vectors/files.put.to_proposal.json": "4747b2381b0deb43d8eb7b5d7cd5c34412ce95b9a0e16e7a2fde5a6144101596",
         "catalogue/vectors/files.put.wire_gate.json": "2c2f119552910c02b846579e92dfbc242f21f4b4ac935cd4efca3f6b6c1e3576"
       },
       "wire_fix": [],

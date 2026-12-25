@@ -1,0 +1,320 @@
+//! A drive's files and its live files, brought together (story keeperbook 4.1).
+//!
+//! The same page reaches the server by two ways: as a live file, and as a put (a file saved in
+//! the drive's folder, or `files.put` made offline). The server merges a put into the live file
+//! while the put is based on the revision the file has. A live file is saved every thirty
+//! seconds, so a put that waited is soon based on an older one, and used to become a conflict
+//! copy of a page somebody is editing. Here such a put is merged into the live file instead:
+//! three ways, from the text it was made from.
+//!
+//! A file nobody edits live keeps its rule: a conflict copy, and no merge.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use keeper_files_api::live_file::{
+    live_key_for, LiveJoinAnswer, LiveUnsavedDraft, FILES_LIVE_LIMITS, SERVER_QUERY_LIVE_STATUS,
+};
+use keeper_ports::Delivery;
+use serde_json::{json, Value};
+
+use crate::live_draft::LiveDrafts;
+use crate::live_editor::{less_what_arrived, LiveSession};
+use crate::queue::{Pending, PendingOp};
+use crate::{Files, FilesError, Target};
+
+/// A session as its page, the folder rounds and a rebinding share it.
+pub type SharedSession = Arc<Mutex<LiveSession>>;
+
+/// How long a page waits for another keeper on the same folder to have brought its draft home.
+const ANOTHER_PROCESS_WAIT: Duration = Duration::from_secs(10);
+
+fn text_of(path: &std::path::Path) -> Option<String> {
+    let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+    (!text.contains('\0') && text.len() <= FILES_LIVE_LIMITS.max_bytes).then_some(text)
+}
+
+impl Files {
+    /// The live files this process has open in the domain, less those that ended.
+    fn open_live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Weak<Mutex<LiveSession>>>> {
+        let mut open = self
+            .locks
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A session at work is not waited for: it has not ended.
+        open.retain(|_, session| {
+            session.upgrade().is_some_and(|session| {
+                session
+                    .try_lock()
+                    .map_or(true, |session| !session.is_closed())
+            })
+        });
+        open
+    }
+
+    /// The live session on `entry_id` in this process.
+    fn live_here(&self, entry_id: &str) -> Option<SharedSession> {
+        self.open_live().get(entry_id).and_then(Weak::upgrade)
+    }
+
+    /// The live keys this process has open in the domain.
+    fn live_keys(&self) -> Vec<String> {
+        self.open_live()
+            .keys()
+            .map(|entry| live_key_for(&self.source.database, entry))
+            .collect()
+    }
+
+    /// The lock of whoever brings the draft of `entry_id` home. A draft has one bringer: two that
+    /// read the same one would each write its words into the file as their own. The process that
+    /// has it may be killed; the draft is on the disk until its words are, so the next one finds
+    /// all there is. Whoever holds it does not take the queue's lock: a put that is merged takes
+    /// the two the other way round.
+    fn bringing(&self, entry_id: &str) -> Arc<Mutex<()>> {
+        let mut bringing = self
+            .locks
+            .bringing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        bringing.retain(|_, one| Arc::strong_count(one) > 1);
+        Arc::clone(bringing.entry(entry_id.to_owned()).or_default())
+    }
+
+    /// [`LiveSession::join`], with what this device still owes the file: the draft an earlier
+    /// session left, and the puts of it that wait in the queue. Both are in the text answered,
+    /// or on their way into it, once.
+    pub fn join_live(
+        &self,
+        entry_id: &str,
+        unsaved: Option<LiveUnsavedDraft>,
+        coalesce_window: Duration,
+    ) -> (LiveJoinAnswer, Option<SharedSession>) {
+        let bringing = self.bringing(entry_id);
+        let held = bringing.lock().unwrap_or_else(PoisonError::into_inner);
+        let alone = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT);
+        let (answer, session) = self.join_held(entry_id, unsaved, coalesce_window, alone.is_ok());
+        drop((alone, held));
+        let Some(session) = session else {
+            return (answer, None);
+        };
+        // After the session is there for them, and with its lock free: a waiting put whose base
+        // went by is merged into it.
+        if let Err(error) = self.flush_entry(entry_id) {
+            tracing::warn!(%error, "files: what waited for a live page was not sent");
+        }
+        let answer = session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .join_answer();
+        (answer, Some(session))
+    }
+
+    /// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
+    /// Later it may not: once the file is opened anew only the texts are left to compare. The
+    /// caller has the draft for itself.
+    fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
+        let Some(draft) = drafts.load(entry_id) else {
+            return;
+        };
+        if draft.actor != self.source.actor {
+            return;
+        }
+        match less_what_arrived(self.source.replica.as_ref(), &draft) {
+            Some(None) => drafts.remove(entry_id),
+            Some(Some(left)) => {
+                if let Err(error) = drafts.save(&left) {
+                    tracing::warn!(%error, "files: a live draft was not brought up to date");
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Join, and bring the file's draft home, unless another process does (`drafts` is false);
+    /// the caller holds [`Self::bringing`].
+    fn join_held(
+        &self,
+        entry_id: &str,
+        unsaved: Option<LiveUnsavedDraft>,
+        coalesce_window: Duration,
+        drafts: bool,
+    ) -> (LiveJoinAnswer, Option<SharedSession>) {
+        if drafts {
+            // Before the server is asked, which may have closed the draft's opening by now.
+            self.note_arrivals(&LiveDrafts::of(&self.layout), entry_id);
+        }
+        let (answer, session) = LiveSession::join(
+            self.source.clone(),
+            entry_id,
+            unsaved,
+            coalesce_window,
+            &self.live_keys(),
+        );
+        let Some(mut session) = session else {
+            return (answer, None);
+        };
+        if drafts {
+            session.keep_drafts_in(LiveDrafts::of(&self.layout));
+        }
+        let session = Arc::new(Mutex::new(session));
+        self.open_live()
+            .insert(entry_id.to_owned(), Arc::downgrade(&session));
+        (answer, Some(session))
+    }
+
+    /// Bring the drafts home whose page nobody opened again: the process was killed, and the
+    /// server had closed the file before it heard of them. Answers how many still wait. A draft
+    /// whose commits are still on their way is left to them.
+    pub fn settle_live_drafts(&self) -> Result<usize, FilesError> {
+        self.guard_left()?;
+        let drafts = LiveDrafts::of(&self.layout);
+        let mut waiting = 0;
+        for found in drafts.all() {
+            // Held until this has left: a page that opens meanwhile waits for it, and finds the
+            // draft and the file's rows as this leaves them.
+            let bringing = self.bringing(&found.entry_id);
+            let Ok(_held) = bringing.try_lock() else {
+                waiting += 1;
+                continue;
+            };
+            let Ok(_alone) = drafts.alone(&found.entry_id, Duration::ZERO) else {
+                waiting += 1;
+                continue;
+            };
+            if self.live_here(&found.entry_id).is_some() {
+                continue;
+            }
+            self.note_arrivals(&drafts, &found.entry_id);
+            // As it is now that nobody else has it.
+            let Some(draft) = drafts.load(&found.entry_id) else {
+                continue;
+            };
+            if draft.actor != self.source.actor {
+                continue;
+            }
+            let mut on_the_way = false;
+            for commit in &draft.commits {
+                on_the_way |= self.source.replica.delivery(commit)? == Delivery::Pending;
+            }
+            if on_the_way {
+                waiting += 1;
+                continue;
+            }
+            // Also what the server took: another opening of the file may have, and then it is not
+            // in it. In its own opening a draft that arrived changes nothing, and goes.
+            let (_, session) = self.join_held(&draft.entry_id, None, Duration::ZERO, true);
+            if let Some(session) = session {
+                self.leave_live(&draft.entry_id, &session);
+            }
+            waiting += usize::from(drafts.load(&draft.entry_id).is_some());
+        }
+        Ok(waiting)
+    }
+
+    /// Leave a session nobody looks at. The file is not closed for it: the person may be opening
+    /// the page at this moment, on this very device, and the server closes and saves a file
+    /// nobody is present on by itself.
+    fn leave_live(&self, entry_id: &str, session: &SharedSession) {
+        {
+            let mut open = self.open_live();
+            let ours = open
+                .get(entry_id)
+                .is_some_and(|there| std::ptr::eq(there.as_ptr(), Arc::as_ptr(session)));
+            if ours {
+                open.remove(entry_id);
+            }
+        }
+        let remaining = self.live_keys();
+        session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .leave(false, &remaining);
+    }
+
+    /// Whether the bytes of `pending`, which the server answered with a conflict, are in the
+    /// live file now. `false`: nobody edits it live, it is no text, or what it was made from is
+    /// not to be had; then the conflict copy keeps them. Called with the queue's lock held, so
+    /// nothing here may flush.
+    pub(crate) fn merged_live(&self, pending: &Pending) -> bool {
+        let PendingOp::Replace {
+            entry_id,
+            expected_revision,
+            ..
+        } = &pending.op
+        else {
+            return false;
+        };
+        if usize::try_from(pending.size).map_or(true, |size| size > FILES_LIVE_LIMITS.max_bytes) {
+            return false;
+        }
+        let here = self.live_here(entry_id);
+        if here.is_none() && !self.live_elsewhere(entry_id) {
+            return false;
+        }
+        let Some(mine) = self.waiting_text(pending) else {
+            return false;
+        };
+        let base = self
+            .get_at(
+                &Target::Entry(entry_id.clone()),
+                Some(expected_revision),
+                &mut |_| {},
+            )
+            .ok()
+            .and_then(|(fetched, _)| text_of(&fetched.file));
+        let Some(base) = base else {
+            return false;
+        };
+        // Without a session here one is made for this alone, and it brings the draft home too. A
+        // page may have opened while this waited.
+        let bringing = self.bringing(entry_id);
+        let _held = here
+            .is_none()
+            .then(|| bringing.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(session) = here.or_else(|| self.live_here(entry_id)) {
+            return session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take_in(&base, &mine);
+        }
+        let Ok(_alone) = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT) else {
+            return false;
+        };
+        let (_, session) = self.join_held(entry_id, None, Duration::ZERO, true);
+        let Some(session) = session else {
+            return false;
+        };
+        let taken = session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_in(&base, &mine);
+        self.leave_live(entry_id, &session);
+        taken
+    }
+
+    fn live_elsewhere(&self, entry_id: &str) -> bool {
+        self.source
+            .replica
+            .remote_query(
+                SERVER_QUERY_LIVE_STATUS,
+                json!({ "version": 1, "entry_id": entry_id }),
+            )
+            .ok()
+            .and_then(|rows| rows.first()?.get("live").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    /// The bytes of a put as text: from the cache, or from the drive's folder.
+    fn waiting_text(&self, pending: &Pending) -> Option<String> {
+        if let Ok(Some(path)) = self.cache.valid(&pending.content_id, pending.size) {
+            return text_of(&path);
+        }
+        let (_, path) = self.here_of(&pending.drive, &pending.op)?;
+        let (hex, _) = crate::cache::digest_file(&path).ok()?;
+        (format!("sha256:{hex}") == pending.content_id)
+            .then(|| text_of(&path))
+            .flatten()
+    }
+}

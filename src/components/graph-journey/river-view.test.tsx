@@ -1278,3 +1278,64 @@ describe("incoming during a step in flight (journey E02 S3)", () => {
     expect(places("source")).toHaveLength(0);
   });
 });
+
+describe("the writing stone", () => {
+  beforeEach(() => {
+    for (const [name, size] of [
+      ["clientWidth", 1260],
+      ["clientHeight", 910],
+    ] as const) {
+      vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-plane") ? size : 0;
+      });
+    }
+  });
+
+  it("previews rows by keyboard without travelling and pages collections from that row", async () => {
+    const fake = await opened(fakeClient());
+    await waitFor(() => expect(places("right")[0]).toHaveTextContent("Journal"));
+    expect(places("right")).toHaveLength(1);
+    const first = screen.getByRole("link", { name: /^Notes/ });
+    expect(first.closest(".writing-preview-row")).not.toBeNull();
+    expect(first).not.toHaveAttribute("aria-current");
+    act(() => first.focus());
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(places("right")[0]).toHaveTextContent("Session records");
+    expect(first.closest(".writing-preview-row")).toBeNull();
+    expect(document.activeElement?.closest(".writing-preview-row")).not.toBeNull();
+    expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river");
+    const pager = within(screen.getByTestId("journey-pager"));
+    fireEvent.click(pager.getByRole("button", { name: "Previous collections" }));
+    await waitFor(() => expect(places("right")[0]).toHaveTextContent("Notes"));
+    fireEvent.click(within(places("right")[0]).getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
+    expect(places("parent")).toHaveLength(1);
+    const parent = screen.getByRole("button", { name: /contains Notes$/ });
+    expect(parent).toHaveAttribute("data-parent-edge");
+    act(() => parent.focus());
+    expect(parent).toHaveFocus();
+    expect(pager.getByText("4 hidden by priority")).toBeInTheDocument();
+    fireEvent.click(pager.getByRole("button", { name: "Reveal" }));
+    await waitFor(() => expect(last(fake.rivers)?.min_priority).toBe("low"));
+  });
+
+  it("shows the file sentence, kind and date, and inspects in place", async () => {
+    await opened(fakeClient());
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      await waitFor(() => expect(button(id)).toBeInTheDocument());
+      await travel(id);
+    }
+    await waitFor(() => expect(places("right")[0]).toHaveTextContent("Fog over the pier"));
+    const preview = places("right")[0];
+    expect(preview).toHaveTextContent("MD");
+    expect(preview).toHaveTextContent("18 Dec");
+    expect(within(preview).getByRole("button", { name: "Open" })).toBeInTheDocument();
+    fireEvent.click(within(preview).getByRole("button", { name: "Inspect" }));
+    expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+    expect(stoneOf(RIVER_IDS.y2026)?.dataset.place).toBe("river");
+    const light = screen.getByRole("button", { name: /Change light at the house/ });
+    const name = light.getAttribute("aria-label");
+    fireEvent.click(light);
+    expect(light.getAttribute("aria-label")).not.toBe(name);
+  });
+});
