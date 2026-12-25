@@ -76,7 +76,7 @@ export interface PictureProps {
   onTrouble(id: string, trouble: PictureTrouble | null): void;
 }
 
-/** Only ever the copy this device has from the page's own folder; no other address is followed. */
+/** One file: another `src` is another picture and is mounted anew (`key`). Only ever the copy this device has from the page's own folder; no other address is followed. */
 export const Picture = memo(function Picture({
   element,
   top,

@@ -233,4 +233,78 @@ describe("words", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(texts(session)).toEqual(["kept"]);
   });
+
+  it("takes a run of typing back in one step under Strict Mode too, after words that were there", () => {
+    const { session } = open([textOn(5, "abc")]);
+    key("t");
+    fireEvent.click(screen.getByText("abc"));
+    const box = screen.getByRole("textbox", { name: "Text box" });
+    for (const letter of "def") type(box, letter);
+    key("z", { ctrlKey: true });
+    expect(texts(session)).toEqual(["abc"]);
+  });
+
+  it("keeps a composed word whose box was deleted, also when its last letter does not change any more", () => {
+    const { session } = open([textOn(5, "ab")]);
+    key("t");
+    fireEvent.click(screen.getByText("ab"));
+    const box = screen.getByRole("textbox", { name: "Text box" });
+    fireEvent.compositionStart(box);
+    type(box, "k");
+    act(() => session.elsewhere((other) => other.apply({ kind: "remove", ids: ["t000000001"] })));
+    // The word is accepted as it already stands.
+    fireEvent.compositionEnd(box);
+    expect(texts(session)).toEqual(["abk"]);
+    key("Escape");
+    expect(texts(session)).toEqual(["abk"]);
+  });
+
+  it("lets a deleted box go when the word composed in it is given up", () => {
+    const { session } = open([textOn(5, "ab")]);
+    key("t");
+    fireEvent.click(screen.getByText("ab"));
+    const box = screen.getByRole("textbox", { name: "Text box" });
+    fireEvent.compositionStart(box);
+    type(box, "k");
+    act(() => session.elsewhere((other) => other.apply({ kind: "remove", ids: ["t000000001"] })));
+    box.textContent = "ab";
+    fireEvent.compositionEnd(box);
+    expect(texts(session)).toEqual([]);
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("gives the keyboard a way to the bar of the box and back to the caret", () => {
+    const { session } = open([textOn(5, "abcd")]);
+    key("t");
+    fireEvent.click(screen.getByText("abcd"));
+    const box = screen.getByRole("textbox", { name: "Text box" });
+    document.getSelection()?.collapse(box.firstChild, 2);
+    fireEvent.keyDown(box, { key: "Tab" });
+    const bold = screen.getByRole("button", { name: "Bold" });
+    expect(bold).toHaveFocus();
+    fireEvent.click(bold);
+    fireEvent.keyDown(bold, { key: "ArrowRight" });
+    const italic = screen.getByRole("button", { name: "Italic" });
+    expect(italic).toHaveFocus();
+    // The caret is where it was, also when somebody writes before it meanwhile.
+    act(() =>
+      session.elsewhere((other) =>
+        other.apply({ kind: "text", id: "t000000001", html: "<b>Xabcd</b>" }),
+      ),
+    );
+    fireEvent.keyDown(italic, { key: "Tab", shiftKey: true });
+    expect(box).toHaveFocus();
+    type(box, "!");
+    expect(texts(session)).toEqual(["<b>Xab!cd</b>"]);
+  });
+
+  it("ends the writing when the keyboard goes on from the bar", () => {
+    open([textOn(5, "ab")]);
+    key("t");
+    fireEvent.click(screen.getByText("ab"));
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Tab" });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    act(() => screen.getByRole("button", { name: "More" }).focus());
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
 });

@@ -31,6 +31,11 @@ function shortName(name: string, others: readonly string[]): string {
   return name;
 }
 
+/** Letters of a name the header has room for. */
+const HEADER_LETTERS = 14;
+export const headerName = ({ short }: Person): string =>
+  short.length > HEADER_LETTERS ? `${short.slice(0, HEADER_LETTERS - 1)}…` : short;
+
 /** The people of the page by name; whoever had a sign in `before` keeps it. */
 export function peopleOf(
   peers: readonly PagePeer[],

@@ -4,3 +4,4 @@ export {
   type NextPage,
   type PageHandle,
 } from "./keeperbook-page";
+export { usePaperTheme } from "./look";

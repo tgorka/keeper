@@ -1,10 +1,11 @@
-import { type KeyboardEvent, useState } from "react";
+import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { plainWords } from "@/lib/keeperbook/sanitize";
-import type { ImageElement, PageDoc, PageElement } from "@/lib/keeperbook/types";
+import type { ImageElement, PageDoc, PageElement, PageModel } from "@/lib/keeperbook/types";
 import { ChromeButton } from "./chrome-button";
 import { PanelLabel } from "./chrome-popover";
 import { bandTops } from "./page-geometry";
+import { linksIn } from "./words";
 
 export interface ContentsItem {
   readonly key: string;
@@ -15,17 +16,23 @@ export interface ContentsItem {
   readonly ids: readonly string[];
 }
 
-/** What stands on the page, row by row and from left to right. The strokes of a row are one item. */
-export function contentsOf(doc: PageDoc): readonly ContentsItem[] {
+/**
+ * What stands on the page, row by row and from left to right. The strokes of a row are one item; those of them that are
+ * `chosen` stay one of their own, so that what is written beside them meanwhile is never taken for chosen too.
+ */
+export function contentsOf(doc: PageDoc, chosen: readonly string[] = []): readonly ContentsItem[] {
   const tops = bandTops(doc.bands);
   const items: ContentsItem[] = [];
-  const strokes = new Map<string, { x: number; ids: string[] }>();
+  const strokes = new Map<string, { band: string; x: number; ids: string[] }>();
+  const own = new Set(chosen);
   const rowOf = (element: PageElement) => (tops.get(element.band) ?? 0) / 40 + 1;
   for (const element of doc.elements.values()) {
     if (element.type === "stroke") {
-      const group = strokes.get(element.band);
-      if (group === undefined) strokes.set(element.band, { x: element.x, ids: [element.id] });
-      else {
+      const key = own.has(element.id) ? `chosen ${element.band}` : element.band;
+      const group = strokes.get(key);
+      if (group === undefined) {
+        strokes.set(key, { band: element.band, x: element.x, ids: [element.id] });
+      } else {
         group.x = Math.min(group.x, element.x);
         group.ids.push(element.id);
       }
@@ -41,9 +48,9 @@ export function contentsOf(doc: PageDoc): readonly ContentsItem[] {
       ids: [element.id],
     });
   }
-  for (const [band, { x, ids }] of strokes) {
+  for (const [key, { band, x, ids }] of strokes) {
     items.push({
-      key: `strokes ${band}`,
+      key: `strokes ${key}`,
       row: (tops.get(band) ?? 0) / 40 + 1,
       x,
       kind: "strokes",
@@ -56,7 +63,11 @@ export function contentsOf(doc: PageDoc): readonly ContentsItem[] {
 
 export interface ContentsPanelProps {
   readonly doc: PageDoc;
+  readonly model: PageModel;
   readonly writable: boolean;
+  /** Somebody else changed what was chosen here, so it is not chosen any more. */
+  onLost(): void;
+  onLinks(id: string): void;
   onSelect(item: ContentsItem): void;
   onMove(ids: readonly string[], dx: number, dy: number): void;
   onResize(ids: readonly string[], larger: boolean): void;
@@ -76,17 +87,43 @@ const ARROWS: Readonly<Record<string, readonly [number, number]>> = {
 
 /** The page as a list: the way to everything on it without a pen and without seeing it. */
 export function ContentsPanel(props: ContentsPanelProps) {
-  const { doc, writable } = props;
+  const { doc, model, writable } = props;
   const [chosen, setChosen] = useState<readonly string[]>([]);
-  const items = contentsOf(doc);
-  // A group is found again by any of its strokes when it has moved to another row.
+  /** Somebody changed the chosen picture while its description is being written: nothing else is done to it. */
+  const stale = useRef(false);
+  const describing = useRef(false);
+  const items = contentsOf(doc, chosen);
   const current = items.find((item) => item.ids.some((id) => chosen.includes(id)));
+
+  const lose = useRef<() => void>(() => {});
+  lose.current = () => {
+    stale.current = false;
+    setChosen([]);
+    props.onLost();
+  };
+  useEffect(
+    () =>
+      model.subscribe(({ origin, touched }) => {
+        if (origin !== "remote") return;
+        if (!chosen.some((id) => touched?.has(id) ?? true)) return;
+        // Words that are being typed are not thrown away; they are asked about when they are sent.
+        if (describing.current) stale.current = true;
+        else lose.current();
+      }),
+    [model, chosen],
+  );
+  /** Everything done here is done to what was chosen, and to nothing that joined it since. */
+  const withChosen = (act: (ids: readonly string[]) => void) => {
+    if (stale.current) lose.current();
+    else act(chosen.filter((id) => doc.elements.has(id)));
+  };
+
   const onKeyDown = (event: KeyboardEvent, item: ContentsItem) => {
     const step = ARROWS[event.key];
     if (step === undefined || !writable || item !== current) return;
     event.preventDefault();
     const by = event.shiftKey ? 40 : 1;
-    props.onMove(chosen, step[0] * by, step[1] * by);
+    withChosen((ids) => props.onMove(ids, step[0] * by, step[1] * by));
   };
   let row = 0;
   return (
@@ -98,6 +135,7 @@ export function ContentsPanel(props: ContentsPanelProps) {
           row = item.row;
           const on = item === current;
           const first = doc.elements.get(item.ids[0]);
+          const linked = on && first?.type === "text" && linksIn(first.html).length > 0;
           return (
             // Kept while it moves from row to row, or the keyboard would lose it.
             <li key={item.kind === "strokes" ? `strokes ${item.ids[0]}` : item.key}>
@@ -112,6 +150,7 @@ export function ContentsPanel(props: ContentsPanelProps) {
                 }
                 className="w-full justify-start"
                 onClick={() => {
+                  stale.current = false;
                   setChosen(item.ids);
                   props.onSelect(item);
                 }}
@@ -119,27 +158,50 @@ export function ContentsPanel(props: ContentsPanelProps) {
               >
                 <span className="truncate">{item.words}</span>
               </ChromeButton>
-              {on && writable && (
+              {on && (writable || linked) && (
                 <div className="flex flex-wrap gap-x-1 pb-1 pl-2">
-                  {item.kind === "text" && (
+                  {linked && (
+                    <ChromeButton label="Links" onClick={() => props.onLinks(item.ids[0])}>
+                      Links
+                    </ChromeButton>
+                  )}
+                  {writable && item.kind === "text" && (
                     <ChromeButton label="Edit text" onClick={() => props.onEdit(item.ids[0])}>
                       Edit text
                     </ChromeButton>
                   )}
-                  <ChromeButton label="Smaller" onClick={() => props.onResize(item.ids, false)}>
-                    Smaller
-                  </ChromeButton>
-                  <ChromeButton label="Larger" onClick={() => props.onResize(item.ids, true)}>
-                    Larger
-                  </ChromeButton>
-                  <ChromeButton label="Duplicate" onClick={() => props.onDuplicate(item.ids)}>
-                    Duplicate
-                  </ChromeButton>
-                  <ChromeButton label="Delete" onClick={() => props.onDelete(item.ids)}>
-                    Delete
-                  </ChromeButton>
-                  {first?.type === "image" && (
-                    <Description key={first.id} picture={first} onDescribe={props.onDescribe} />
+                  {writable && (
+                    <>
+                      <ChromeButton
+                        label="Smaller"
+                        onClick={() => withChosen((ids) => props.onResize(ids, false))}
+                      >
+                        Smaller
+                      </ChromeButton>
+                      <ChromeButton
+                        label="Larger"
+                        onClick={() => withChosen((ids) => props.onResize(ids, true))}
+                      >
+                        Larger
+                      </ChromeButton>
+                      <ChromeButton label="Duplicate" onClick={() => withChosen(props.onDuplicate)}>
+                        Duplicate
+                      </ChromeButton>
+                      <ChromeButton label="Delete" onClick={() => withChosen(props.onDelete)}>
+                        Delete
+                      </ChromeButton>
+                    </>
+                  )}
+                  {writable && first?.type === "image" && (
+                    <Description
+                      key={first.id}
+                      picture={first}
+                      writing={describing}
+                      onDescribe={(picture, alt) => {
+                        stale.current = false;
+                        props.onDescribe(picture, alt);
+                      }}
+                    />
                   )}
                 </div>
               )}
@@ -161,28 +223,72 @@ export function ContentsPanel(props: ContentsPanelProps) {
   );
 }
 
+/**
+ * The words for a picture. Until something is typed the field shows what the page says. What was typed over a
+ * description that somebody else changed meanwhile is not sent at once: their words are shown, and sending again means it.
+ */
 function Description({
   picture,
+  writing,
   onDescribe,
 }: {
   readonly picture: ImageElement;
+  /** Told while there are words here that are not sent. */
+  readonly writing: { current: boolean };
   onDescribe(picture: ImageElement, alt: string): void;
 }) {
-  const [alt, setAlt] = useState(picture.alt);
-  const save = () => {
-    if (alt.trim() !== picture.alt) onDescribe(picture, alt.trim());
+  const id = useId();
+  const [draft, setDraft] = useState<{ readonly words: string; readonly over: string } | null>(
+    null,
+  );
+  const [theirs, setTheirs] = useState<string | null>(null);
+  writing.current = draft !== null;
+  const live = useRef({ draft, picture, onDescribe });
+  live.current = { draft, picture, onDescribe };
+  const send = () => {
+    if (draft === null) return;
+    if (picture.alt !== draft.over) {
+      setTheirs(picture.alt);
+      setDraft({ ...draft, over: picture.alt });
+      return;
+    }
+    setTheirs(null);
+    setDraft(null);
+    const words = draft.words.trim();
+    if (words !== picture.alt) onDescribe(picture, words);
   };
+  useEffect(
+    () => () => {
+      // Closed over words that were not sent. Over somebody's newer ones they are not.
+      const last = live.current;
+      writing.current = false;
+      if (last.draft === null || last.picture.alt !== last.draft.over) return;
+      const words = last.draft.words.trim();
+      if (words !== last.picture.alt) last.onDescribe(last.picture, words);
+    },
+    [writing],
+  );
   return (
-    <Input
-      aria-label="Picture description"
-      placeholder="Picture description"
-      className="h-11 w-full"
-      value={alt}
-      onChange={(event) => setAlt(event.target.value)}
-      onBlur={save}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") save();
-      }}
-    />
+    <div className="w-full">
+      <Input
+        aria-label="Picture description"
+        aria-describedby={theirs === null ? undefined : id}
+        placeholder="Picture description"
+        className="h-11 w-full"
+        value={draft?.words ?? picture.alt}
+        onChange={(event) =>
+          setDraft({ words: event.target.value, over: draft?.over ?? picture.alt })
+        }
+        onBlur={send}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") send();
+        }}
+      />
+      {theirs !== null && (
+        <p id={id} role="alert" className="px-1 py-1 text-sm">
+          Somebody else described it as: {theirs}
+        </p>
+      )}
+    </div>
   );
 }

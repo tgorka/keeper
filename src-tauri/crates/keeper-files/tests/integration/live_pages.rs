@@ -1,0 +1,921 @@
+//! Story keeperbook 4.1: a page on a tablet. It is left in the background, killed there, found
+//! closed or opened anew by others, moved to a new replica, and written by the folder rounds
+//! while somebody edits it live. In every case each change is in the page exactly once, and no
+//! conflict copy is made of a page that is edited live.
+//!
+//! The live files are those of `live_editor.rs`: real `SyncularReplica`s over real sockets.
+
+use std::collections::BTreeMap;
+
+use futures_core::Stream;
+use keeper_files::live_join::SharedSession;
+use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
+use keeper_files::writeback::WriteBack;
+use keeper_files::{Files, Layout, PutOutcome, Target};
+use keeper_files_api::roles::DeviceUse;
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, ReplicaError, ReplicaState,
+    RowOp, RowWrites, UploadRefusal, WindowBase, WindowState,
+};
+use keeper_runtime::{LocalDispatcher, Runtime};
+use keeper_testkit::files::FilesReplica;
+use serde_json::Map;
+use tokio::sync::watch;
+
+use super::*;
+use crate::phone::{roles, transfer, Knobs, World, DRIVE, SETTLE};
+
+const PAGE: &str = "01J0000000000000000000KB01";
+const TEXT: &str = "<p id=a>one</p>\n<p id=b>two</p>\n<p id=c>three</p>\n";
+const SERVER: &str = "http://stand-in";
+
+fn append(session: &SharedSession, line: &str) {
+    let mut open = session.lock().expect("session");
+    let end = u32::try_from(open.text().encode_utf16().count()).expect("length");
+    let answer = open.edit(
+        &[LiveTextSplice {
+            from: end,
+            to: end,
+            insert: format!("{line}\n"),
+        }],
+        true,
+    );
+    assert!(answer.accepted, "{:?}", answer.refused_code);
+}
+
+fn text(session: &SharedSession) -> String {
+    session.lock().expect("session").text()
+}
+
+fn tick(session: &SharedSession) -> bool {
+    let mut open = session.lock().expect("session");
+    open.source().replica.sync_now();
+    open.sync_from_replica(now_ms()).closed
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !done() {
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn once(page: &str, line: &str) {
+    assert_eq!(page.matches(line).count(), 1, "{line} in {page}");
+}
+
+/// A tablet: one replica file and one files state, over as many processes as a test wants.
+struct Tablet {
+    dir: TempDir,
+    client: &'static str,
+    actor: &'static str,
+    token: String,
+}
+
+impl Tablet {
+    fn new(server: &LiveTestServer, actor: &'static str, client: &'static str) -> Self {
+        Self {
+            dir: TempDir::new().expect("dir"),
+            client,
+            actor,
+            token: server.add_actor(actor, client, "person", "owner", actor),
+        }
+    }
+
+    /// The app started: the replica is opened over what the last process left.
+    fn start(&self, server: &LiveTestServer) -> Files {
+        self.over(self.source(server))
+    }
+
+    fn source(&self, server: &LiveTestServer) -> Source {
+        server.open_sqlite_client(&self.dir, self.actor, self.client, &self.token)
+    }
+
+    /// [`Self::start`] without waiting for a connection.
+    fn start_away(&self, server: &LiveTestServer) -> Files {
+        let replica = SyncularReplica::open(ReplicaSpec {
+            database: "alpha".to_owned(),
+            path: self.dir.path().join(format!("{}.sqlite", self.client)),
+            client_id: Some(self.client.to_owned()),
+            link: Some(Link {
+                base_url: server.base_url(),
+                token: self.token.clone(),
+                store: StoreSlot::default(),
+            }),
+            units: vec![Unit::of("dir", "alpha")],
+            watch_presence: None,
+        })
+        .expect("the replica opens");
+        self.over(Source {
+            database: "alpha".to_owned(),
+            replica: Arc::new(replica),
+            actor: self.actor.to_owned(),
+            client: self.client.to_owned(),
+        })
+    }
+
+    fn over(&self, source: Source) -> Files {
+        Files::new(SERVER, source, None, &self.layout()).expect("files")
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::under(&self.dir.path().join("files"))
+    }
+
+    fn keeps_a_draft(&self) -> bool {
+        keeper_files::live_draft::any_kept(&self.layout())
+    }
+}
+
+/// The process is gone: nothing of it is left but its files.
+fn kill(session: SharedSession, files: Files) {
+    let replica = Arc::clone(&session.lock().expect("session").source().replica);
+    drop(session);
+    drop(files);
+    replica.close();
+    replica.join();
+}
+
+fn open(files: &Files) -> SharedSession {
+    let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+    assert_eq!(answer.status, LiveJoinStatus::Live, "{:?}", answer.message);
+    session.expect("a session")
+}
+
+/// Five minutes pass with nobody present: the server saves and closes the file.
+fn reap(server: &LiveTestServer) {
+    until("the server closes the page", || {
+        server.advance_clock_ms(301_000);
+        let _ = server.sweep();
+        server.live_text(PAGE).is_none()
+    });
+}
+
+fn world() -> LiveTestServer {
+    let server = LiveTestServer::start("alpha");
+    server.add_file(PAGE, TEXT);
+    server
+}
+
+/// Edits made without a connection, the app left and killed, the page closed by the server
+/// meanwhile, and nobody opens it again: they reach the file, once.
+#[test]
+fn a_page_killed_in_the_background_is_delivered_though_the_server_closed_it() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(&page);
+        page.lock().expect("session").source().replica.state().link != LinkState::Connected
+    });
+    append(&page, "<p id=d>from the train</p>");
+    page.lock().expect("session").suspend();
+    assert!(tablet.keeps_a_draft(), "on the disk before the app is left");
+    kill(page, files);
+
+    server.outside_put(PAGE, &TEXT.replace("two", "two, by another"));
+    reap(&server);
+
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    until("the draft is settled", || {
+        files.settle_live_drafts().expect("settles") == 0
+    });
+    until("the file has it", || {
+        server.advance_clock_ms(31_000);
+        let _ = server.sweep();
+        server.file_text(PAGE).contains("from the train")
+    });
+    let saved = server.file_text(PAGE);
+    once(&saved, "from the train");
+    once(&saved, "two, by another");
+    once(&saved, "one");
+    assert!(!tablet.keeps_a_draft());
+}
+
+/// The same, with the page still open on the server: the outbox delivers it, and what the draft
+/// repeats is not in the page twice.
+#[test]
+fn a_page_killed_while_it_stays_open_is_delivered_once() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(&page);
+        page.lock().expect("session").source().replica.state().link != LinkState::Connected
+    });
+    append(&page, "<p id=d>from the train</p>");
+    page.lock().expect("session").suspend();
+    kill(page, files);
+
+    // Started again still without a connection: the person sees what they wrote.
+    let files = tablet.start_away(&server);
+    until("the page opens from the device", || {
+        let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+        let Some(session) = session else {
+            return false;
+        };
+        once(&answer.text.expect("the text"), "from the train");
+        drop(session);
+        true
+    });
+    let page = open_again(&files);
+    server.set_offline(&tablet.token, false);
+    until("the server has it", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|live| live.contains("from the train"))
+    });
+    until("nothing is owed", || {
+        tick(&page);
+        !tablet.keeps_a_draft()
+    });
+    once(&server.live_text(PAGE).expect("open"), "from the train");
+    once(&text(&page), "from the train");
+    once(&text(&page), "one");
+}
+
+fn open_again(files: &Files) -> SharedSession {
+    let (_, session) = files.join_live(PAGE, None, Duration::ZERO);
+    session.expect("a session")
+}
+
+/// While the connection stands an edit is with the server in moments, and nothing is written
+/// beside the outbox; an empty hand leaves no file.
+#[test]
+fn no_draft_is_kept_of_what_arrived() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    append(&page, "<p id=d>at home</p>");
+    until("the server has it", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|live| live.contains("at home"))
+    });
+    page.lock().expect("session").suspend();
+    until("nothing is owed", || {
+        tick(&page);
+        !tablet.keeps_a_draft()
+    });
+}
+
+/// The app stayed behind others for longer than the server waits. The page is live again, with
+/// nothing typed in it before, and what is written then arrives.
+#[test]
+fn an_idle_page_the_server_closed_is_live_again_when_the_app_comes_back() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    page.lock().expect("session").suspend();
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(&page);
+        page.lock().expect("session").source().replica.state().link != LinkState::Connected
+    });
+    reap(&server);
+    server.set_offline(&tablet.token, false);
+    page.lock().expect("session").came_back();
+    until("the page is open again", || {
+        assert!(!tick(&page), "it is not closed before the person's eyes");
+        server.live_text(PAGE).is_some()
+    });
+    append(&page, "<p id=d>back</p>");
+    until("the server has it", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|live| live.contains("back"))
+    });
+    assert_eq!(text(&page), format!("{TEXT}<p id=d>back</p>\n"));
+}
+
+/// The file was removed while the tablet was away: the page hears that it closed.
+#[test]
+fn a_page_removed_meanwhile_closes() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(&page);
+        page.lock().expect("session").source().replica.state().link != LinkState::Connected
+    });
+    reap(&server);
+    server
+        .state
+        .lock()
+        .expect("server")
+        .files
+        .get_mut(PAGE)
+        .expect("the file")
+        .lifecycle = "deleted".to_owned();
+    server.set_offline(&tablet.token, false);
+    page.lock().expect("session").came_back();
+    until("the page is closed", || tick(&page));
+    assert_eq!(text(&page), TEXT, "its text stays on the screen");
+}
+
+/// Others closed the page and opened it again while the tablet was away. The new opening is a
+/// new document with the whole text in it: the page must not double.
+#[test]
+fn a_page_opened_anew_by_others_is_not_doubled() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(&page);
+        page.lock().expect("session").source().replica.state().link != LinkState::Connected
+    });
+    append(&page, "<p id=d>from the train</p>");
+    reap(&server);
+    let theirs_files = other.start(&server);
+    let theirs = open(&theirs_files);
+    append(&theirs, "<p id=e>meanwhile</p>");
+    until("theirs is there", || {
+        tick(&theirs);
+        server
+            .live_text(PAGE)
+            .is_some_and(|live| live.contains("meanwhile"))
+    });
+
+    server.set_offline(&tablet.token, false);
+    page.lock().expect("session").came_back();
+    until("both have both", || {
+        tick(&page);
+        tick(&theirs);
+        [text(&page), text(&theirs)]
+            .iter()
+            .all(|page| page.contains("from the train") && page.contains("meanwhile"))
+    });
+    for page in [
+        text(&page),
+        text(&theirs),
+        server.live_text(PAGE).expect("open"),
+    ] {
+        for line in ["id=a", "id=b", "id=c", "from the train", "meanwhile"] {
+            once(&page, line);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The module, bound anew under an open page
+// ---------------------------------------------------------------------------
+
+fn bound(source: &Source, live: &Arc<LiveRegistry>, layout: Layout) -> LocalDispatcher {
+    let source = source.clone();
+    let open: Opener = Arc::new(move || {
+        Files::new(SERVER, source.clone(), None, &layout).map_err(|error| error.to_string())
+    });
+    let module = FilesModule::new(vec![FilesBinding {
+        server: SERVER.to_owned(),
+        domain: "alpha".to_owned(),
+        open,
+    }])
+    .over_live(Arc::clone(live))
+    .editing();
+    let info = keeper_runtime::AppInfo {
+        version: "0.0.0".to_owned(),
+        build: "test".to_owned(),
+        snapshot_digest: String::new(),
+        module_digests: BTreeMap::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    Runtime::build(info, vec![Arc::new(module)])
+        .expect("the module starts")
+        .1
+}
+
+async fn next_event(
+    stream: &mut keeper_runtime_api::BoxStream<'static, keeper_runtime_api::Reply>,
+) -> Option<Value> {
+    let next = std::future::poll_fn(|cx| Stream::poll_next(stream.as_mut(), cx));
+    tokio::time::timeout(Duration::from_secs(15), next)
+        .await
+        .expect("an event in time")
+        .map(|reply| reply.expect("no error"))
+}
+
+/// A domain is opened anew (the device was paired again, a credential changed) or another one
+/// comes: the page goes on, its stream with it, and an edit reaches the binding live then. A
+/// domain that goes ends its page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_page_outlives_a_binding() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let other = Tablet::new(&server, "person-b", "tab-2");
+    let live: Arc<LiveRegistry> = Arc::default();
+    let first = tablet.source(&server);
+    let local = bound(&first, &live, tablet.layout());
+    let at = json!({"server": SERVER, "domain": "alpha"});
+    let joined = local
+        .call("files.live_join", json!({"target": at, "entry_id": PAGE}))
+        .await
+        .expect("joins");
+    assert_eq!(joined["status"], "live");
+    let mut follow = local.watch("files.live_follow", json!({"target": at, "entry_id": PAGE}));
+    let event = next_event(&mut follow).await.expect("the first event");
+    assert_eq!(event["text"], TEXT);
+
+    // The replica is closed, and opened again over the same file.
+    tokio::task::spawn_blocking(move || {
+        first.replica.close();
+        first.replica.join();
+    })
+    .await
+    .expect("closed");
+    let second = tablet.source(&server);
+    let local = bound(&second, &live, tablet.layout());
+    tokio::task::spawn_blocking({
+        let live = Arc::clone(&live);
+        move || live.hold(SERVER, &[second])
+    })
+    .await
+    .expect("held");
+
+    let end = TEXT.encode_utf16().count();
+    let edited = local
+        .call(
+            "files.live_edit",
+            json!({"target": at, "entry_id": PAGE, "client_edit_id": 1, "flush": true,
+                   "splices": [{"from": end, "to": end, "insert": "<p id=d>on</p>\n"}]}),
+        )
+        .await
+        .expect("the page is still open");
+    assert_eq!(edited["accepted"], true, "{edited}");
+    let theirs_files = other.start(&server);
+    let theirs = tokio::task::block_in_place(|| open(&theirs_files));
+    tokio::task::block_in_place(|| {
+        append(&theirs, "<p id=e>theirs</p>");
+        until("theirs is there", || {
+            tick(&theirs);
+            server
+                .live_text(PAGE)
+                .is_some_and(|live| live.contains("theirs") && live.contains("id=d"))
+        });
+    });
+    let mut texts = Vec::new();
+    while !texts
+        .last()
+        .is_some_and(|text: &String| text.contains("theirs"))
+    {
+        let event = next_event(&mut follow).await.expect("the stream goes on");
+        assert_eq!(event["kind"], "sync", "{event}");
+        texts.extend(event["text"].as_str().map(str::to_owned));
+    }
+    assert_eq!(
+        texts.len(),
+        1,
+        "what others wrote reaches the page once, and its own edit not at all"
+    );
+
+    tokio::task::spawn_blocking({
+        let live = Arc::clone(&live);
+        move || live.hold(SERVER, &[])
+    })
+    .await
+    .expect("nothing held");
+    loop {
+        let event = next_event(&mut follow).await.expect("the end is told");
+        if event["kind"] == "closed" {
+            break;
+        }
+    }
+    let gone = local
+        .call(
+            "files.live_edit",
+            json!({"target": at, "entry_id": PAGE, "client_edit_id": 2, "flush": true,
+                   "splices": [{"from": 0, "to": 0, "insert": "x"}]}),
+        )
+        .await
+        .expect_err("no page is open");
+    assert_eq!(gone.reason, "files_live.not_open");
+}
+
+// ---------------------------------------------------------------------------
+// The folder rounds beside a live page
+// ---------------------------------------------------------------------------
+
+/// One domain in two stand-ins: the drive's rows and commands of `files`, the live files of
+/// `live`. What the live server saves is said to both by the test.
+struct Both {
+    files: Arc<FilesReplica>,
+    live: Arc<dyn Replica>,
+}
+
+impl Both {
+    fn live_table(sql: &str) -> bool {
+        sql.contains("files_live") || sql.contains("FROM actors")
+    }
+}
+
+impl Replica for Both {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.live.mutate(ops)
+    }
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        if Self::live_table(sql) {
+            self.live.query(sql, params)
+        } else {
+            self.files.query(sql, params)
+        }
+    }
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.files.query_covered(sql, params, base, units)
+    }
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.files.subscribe(unit)
+    }
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        if *base == WindowBase::along("files_live") {
+            self.live.set_window(base, units)
+        } else {
+            self.files.set_window(base, units)
+        }
+    }
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        if *base == WindowBase::along("files_live") {
+            self.live.window_state(base)
+        } else {
+            self.files.window_state(base)
+        }
+    }
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.live.set_presence(scope_key, doc)
+    }
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.live.presence(scope_key)
+    }
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.files.commit_with_blobs(blobs, ops)
+    }
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.files
+            .commit_with_blobs_superseding(blobs, ops, earlier)
+    }
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.files.fetch_blob(blob)
+    }
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.files.cached_blob(blob)
+    }
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.live.delivery(commit_id)
+    }
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.live.row_writes(table, row_id, field)
+    }
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.live.refused_commits(table)
+    }
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.files.granted(table, variable)
+    }
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        if *base == WindowBase::along("files_live") {
+            self.live.revoked_units(base)
+        } else {
+            self.files.revoked_units(base)
+        }
+    }
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        Vec::new()
+    }
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        Ok(0)
+    }
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.live.mutate_superseding(ops, earlier)
+    }
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        if operation_id.starts_with("files.live_") {
+            self.live.remote_query(operation_id, params)
+        } else {
+            self.files.remote_query(operation_id, params)
+        }
+    }
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        if operation_id.starts_with("files.live_") {
+            self.live.remote_command(operation_id, request_id, params)
+        } else {
+            self.files.remote_command(operation_id, request_id, params)
+        }
+    }
+    fn sync_now(&self) {
+        self.live.sync_now();
+        self.files.sync_now();
+    }
+    fn state(&self) -> ReplicaState {
+        self.live.state()
+    }
+    fn watch(&self) -> watch::Receiver<ReplicaState> {
+        self.live.watch()
+    }
+    fn close(&self) {
+        self.live.close();
+    }
+    fn join(&self) -> bool {
+        self.live.join()
+    }
+}
+
+/// A tablet with the drive in its folder, and a page in it that others may edit live.
+struct Drive {
+    world: World,
+    live: LiveTestServer,
+    replica: Arc<FilesReplica>,
+    files: Files,
+    wb: WriteBack,
+    knobs: Knobs,
+    folder: TempDir,
+    page: String,
+    _state: TempDir,
+}
+
+impl Drive {
+    fn new() -> Self {
+        let world = World::new();
+        let live = LiveTestServer::start("alpha");
+        let page = world.file(&world.root, "day.page.html", TEXT.as_bytes());
+        live.add_file(&page, TEXT);
+        let token = live.add_actor("ana", "tab-1", "person", "owner", "Ana");
+        let replica = FilesReplica::new(
+            Arc::clone(&world.server),
+            "ana",
+            "tab-1",
+            keeper_accounts_api::Role::Editor,
+        );
+        for unit in keeper_files::units("alpha", "ana", "tab-1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+        let state = TempDir::new().expect("state");
+        let folder = TempDir::new().expect("folder");
+        let source = live.open_sqlite_client(&state, "ana", "tab-1", &token);
+        let knobs = Knobs::phone();
+        let files = Files::new(
+            SERVER,
+            Source {
+                replica: Arc::new(Both {
+                    files: Arc::clone(&replica),
+                    live: source.replica,
+                }),
+                ..source
+            },
+            Some(transfer(&world, state.path())),
+            &Layout::under(state.path()),
+        )
+        .expect("files")
+        .with_receipt_wait(Duration::from_millis(500))
+        .with_probes(knobs.probes());
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        files.set_folder(DRIVE, folder.path()).expect("folder");
+        files.set_roles(DRIVE, &roles()).expect("roles");
+        files
+            .start_default_pins(DRIVE, DeviceUse::default())
+            .expect("pins");
+        files
+            .pin(&Target::Entry(page.clone()), &mut |_| {})
+            .expect("the page is kept here");
+        let mut drive = Self {
+            world,
+            live,
+            replica,
+            files,
+            wb: WriteBack::new().without_watcher().with_settle_ms(SETTLE),
+            knobs,
+            folder,
+            page,
+            _state: state,
+        };
+        drive.round();
+        assert_eq!(drive.on_disk(), TEXT);
+        drive
+    }
+
+    fn on_disk(&self) -> String {
+        std::fs::read_to_string(self.folder.path().join("day.page.html")).expect("the page")
+    }
+
+    /// The phone's round, until nothing settles any more.
+    fn round(&mut self) {
+        self.replica.pull();
+        for _ in 0..6 {
+            let round = self.files.on_round().expect("round");
+            for pinned in &round.pins {
+                assert!(pinned.failed.is_empty(), "{:?}", pinned.failed);
+                assert!(pinned.refused.is_empty(), "{:?}", pinned.refused);
+            }
+            let report = self.files.write_back(&mut self.wb).expect("write-back");
+            if report.drives.iter().all(|drive| drive.settling.is_empty()) {
+                return;
+            }
+            self.knobs.advance(SETTLE * 2);
+        }
+        panic!("the folder does not settle");
+    }
+
+    /// The live server saved the page, as it does every thirty seconds.
+    fn saved(&self, text: &str) {
+        let cid = self.world.store.seed(text.as_bytes());
+        self.world.server.replace_file(
+            "owner",
+            &self.page,
+            &cid,
+            u64::try_from(text.len()).expect("size"),
+        );
+        self.live.outside_put(&self.page, text);
+    }
+}
+
+/// The page is edited live and saved by the server over and over: the rounds bring each version
+/// into the folder and send nothing back.
+#[test]
+fn rounds_beside_a_live_page_send_nothing() {
+    let mut drive = Drive::new();
+    let (_, page) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+    let page = page.expect("live");
+    for turn in 0..3 {
+        append(&page, &format!("<p id=n{turn}>line {turn}</p>"));
+        let now = text(&page);
+        until("the server has it", || {
+            tick(&page);
+            drive.live.live_text(&drive.page).as_deref() == Some(now.as_str())
+        });
+        drive.saved(&now);
+        drive.round();
+        assert_eq!(drive.on_disk(), now, "the folder follows");
+        assert_eq!(text(&page), now, "the round changed nothing on the page");
+    }
+    assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+}
+
+/// The folder's file was changed while the live page went on, so its put is based on a version
+/// that went by. It becomes part of the live page, once, and no conflict copy.
+#[test]
+fn a_folder_change_with_an_old_base_goes_into_the_open_page_once() {
+    let mut drive = Drive::new();
+    let (_, page) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+    let page = page.expect("live");
+    append(&page, "<p id=d>live</p>");
+    until("the server has it", || {
+        tick(&page);
+        drive
+            .live
+            .live_text(&drive.page)
+            .is_some_and(|live| live.contains("id=d"))
+    });
+    let path = drive.folder.path().join("day.page.html");
+    std::fs::write(&path, TEXT.replace("one", "one, from the folder")).expect("write");
+    let seq = page
+        .lock()
+        .expect("session")
+        .sync_from_replica(now_ms())
+        .text_seq;
+    drive.saved(&text(&page));
+    drive.round();
+
+    let shown = text(&page);
+    once(&shown, "one, from the folder");
+    once(&shown, "id=d");
+    once(&shown, "id=a");
+    let snap = page.lock().expect("session").sync_from_replica(now_ms());
+    assert_eq!(snap.text_seq, seq + 1, "the page is told of it once");
+    assert!(
+        !page.lock().expect("session").undo().1.contains("one</p>"),
+        "it is no step of the person's Undo"
+    );
+    assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+    assert!(drive.files.pending().expect("queue").is_empty());
+    until("the server has both", || {
+        tick(&page);
+        drive
+            .live
+            .live_text(&drive.page)
+            .is_some_and(|live| live.contains("from the folder"))
+    });
+    drive.round();
+    drive.round();
+    assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+    once(&text(&page), "one, from the folder");
+}
+
+/// The page is open on another device alone. The tablet's stale put still goes into what they
+/// edit.
+#[test]
+fn a_stale_put_goes_into_a_page_only_others_have_open() {
+    let mut drive = Drive::new();
+    let other = Tablet::new(&drive.live, "person-b", "tab-2");
+    let theirs_files = other.start(&drive.live);
+    let (_, theirs) = theirs_files.join_live(&drive.page, None, Duration::ZERO);
+    let theirs = theirs.expect("live");
+    append(&theirs, "<p id=e>theirs</p>");
+    until("the server has it", || {
+        tick(&theirs);
+        drive
+            .live
+            .live_text(&drive.page)
+            .is_some_and(|live| live.contains("theirs"))
+    });
+    let path = drive.folder.path().join("day.page.html");
+    std::fs::write(&path, TEXT.replace("three", "three, from the folder")).expect("write");
+    drive.saved(&text(&theirs));
+    drive.round();
+    assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+    until("they see it", || {
+        tick(&theirs);
+        text(&theirs).contains("three, from the folder")
+    });
+    for line in ["id=a", "id=c", "theirs", "from the folder"] {
+        once(&text(&theirs), line);
+    }
+}
+
+/// Nobody edits the file live: the rule for ordinary files stands.
+#[test]
+fn a_stale_put_of_a_page_nobody_has_open_keeps_its_conflict_copy() {
+    let mut drive = Drive::new();
+    let mine = TEXT.replace("one", "one, from the folder");
+    std::fs::write(drive.folder.path().join("day.page.html"), &mine).expect("write");
+    drive.saved(&TEXT.replace("two", "two, saved elsewhere"));
+    drive.round();
+    assert_eq!(drive.world.live_copies().len(), 1);
+}
+
+/// A put made without a connection waits in the queue. Opening the page live takes it in.
+#[test]
+fn a_waiting_put_is_in_the_page_that_opens() {
+    let mut drive = Drive::new();
+    drive.replica.set_online(false);
+    let file = drive
+        .files
+        .stage_bytes(TEXT.replace("one", "one, offline").as_bytes())
+        .expect("staged");
+    let put = drive
+        .files
+        .put_by(&file, &Target::Entry(drive.page.clone()), true, &mut |_| {})
+        .expect("kept");
+    assert_eq!(put.outcome, PutOutcome::Queued);
+    drive.saved(&TEXT.replace("two", "two, meanwhile"));
+    drive.replica.set_online(true);
+    drive.replica.pull();
+
+    let (answer, page) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+    let page = page.expect("live");
+    let shown = answer.text.expect("the text");
+    once(&shown, "one, offline");
+    once(&shown, "two, meanwhile");
+    assert_eq!(shown, text(&page));
+    assert!(drive.files.pending().expect("queue").is_empty());
+    drive.round();
+    assert_eq!(drive.world.live_copies(), Vec::<String>::new());
+}

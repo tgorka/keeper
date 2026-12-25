@@ -28,7 +28,6 @@ import {
   type ImageElement,
   PAGE_WIDTH,
   type PageElement,
-  type PageNotice,
   type PageOp,
   type PageSession,
   type PageTemplate,
@@ -45,6 +44,7 @@ import { ContentsPanel } from "./contents-panel";
 import { FloatingBar } from "./floating-bar";
 import { PageHistory } from "./history";
 import { Icon } from "./icons";
+import { LinksPanel, openAddress } from "./links-panel";
 import { PageLookProvider, pageColor, usePaperTheme } from "./look";
 import { MorePanel } from "./more-panel";
 import { NoticeStrip } from "./notice-strip";
@@ -62,6 +62,7 @@ import { headerRoom, PageHeader, type PageMenu } from "./page-header";
 import { PaperPanel } from "./paper-panel";
 import { type Person, peopleOf } from "./people";
 import { PeoplePanel } from "./people-panel";
+import { PeoplePlaces } from "./people-places";
 import { PersonSign } from "./person-mark";
 import {
   isPicture,
@@ -75,13 +76,22 @@ import {
 } from "./pictures";
 import { Rail, TOOL_NAMES } from "./rail";
 import { RenamePanel } from "./rename-panel";
-import { continuedTitle, type NoticeAction, pageNotice, saveLabel } from "./save-state";
+import {
+  continuedTitle,
+  type Notice,
+  type NoticeAction,
+  pageNotice,
+  saveLabel,
+  UNREAD_NOTICE,
+} from "./save-state";
 import { TextBox } from "./text-boxes";
 import { type EditedBox, TextEditor } from "./text-editor";
 import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
 import { useFold } from "./use-fold";
 import { useHoles } from "./use-holes";
+import { useKeyboardRoom } from "./use-keyboard-room";
 import { usePageDoc, useSessionState } from "./use-session";
+import { linksIn } from "./words";
 import { ZoomStrip, zoomBy } from "./zoom-strip";
 
 export interface NextPage {
@@ -113,6 +123,8 @@ export interface KeeperbookPageProps {
 }
 
 const TOAST_MS = 2100;
+/** Nearer to an edge than this, writing would go under a notice there. */
+const NOTICE_REACH = 180;
 const TEXT_WIDTH = 480;
 const LEAST_TEXT_WIDTH = 240;
 /** Tools that open their settings when they are pressed again. */
@@ -139,6 +151,7 @@ const MENU_TITLES: Readonly<Record<PageMenu, string>> = {
   paper: "Paper",
   more: "More",
   contents: "Page contents",
+  links: "Links",
   pen: TOOL_NAMES.pen,
   marker: TOOL_NAMES.marker,
   eraser: TOOL_NAMES.eraser,
@@ -229,7 +242,7 @@ function OpenPage(props: KeeperbookPageProps) {
   const history = useRef<PageHistory | null>(null);
   if (history.current === null) history.current = new PageHistory(model);
   const steps = history.current;
-  useEffect(() => () => steps.release(), [steps]);
+  useEffect(() => steps.follow(), [steps]);
 
   const commitText = useRef<(() => void) | null>(null);
   const undo = useCallback(
@@ -302,12 +315,15 @@ function OpenPage(props: KeeperbookPageProps) {
   const [opened, setOpened] = useState<ReadonlyMap<string, string>>(new Map());
   const [troubles, setTroubles] = useState<ReadonlyMap<string, PictureTrouble>>(new Map());
   const openedUrls = useRef<string[]>([]);
-  useEffect(
-    () => () => {
-      for (const url of openedUrls.current) URL.revokeObjectURL(url);
-    },
-    [],
-  );
+  /** The page is on the screen: work that ends later belongs to nobody. */
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+      for (const url of openedUrls.current.splice(0)) URL.revokeObjectURL(url);
+    };
+  }, []);
   const onTrouble = useCallback((id: string, trouble: PictureTrouble | null) => {
     setTroubles((before) => {
       if (trouble === null && !before.has(id)) return before;
@@ -338,7 +354,11 @@ function OpenPage(props: KeeperbookPageProps) {
         picture = await openPicture(file);
       } catch (error) {
         logFailure("keeperbook.picture.open")(error);
-        tell("Couldn’t open this picture.");
+        if (here.current) tell("Couldn’t open this picture.");
+        return;
+      }
+      if (!here.current) {
+        URL.revokeObjectURL(picture.url);
         return;
       }
       openedUrls.current.push(picture.url);
@@ -347,6 +367,7 @@ function OpenPage(props: KeeperbookPageProps) {
       setPending((all) => [...all, { key, box }]);
       try {
         const src = await session.addImage(file, file.name);
+        if (!here.current) return;
         const element: ImageElement = {
           type: "image",
           id: newElementId(),
@@ -365,9 +386,9 @@ function OpenPage(props: KeeperbookPageProps) {
         surface.current?.select([element.id]);
       } catch (error) {
         logFailure("keeperbook.picture.add")(error);
-        tell("Couldn’t add this picture.");
+        if (here.current) tell("Couldn’t add this picture.");
       } finally {
-        setPending((all) => all.filter((one) => one.key !== key));
+        if (here.current) setPending((all) => all.filter((one) => one.key !== key));
       }
     },
     [model, session, root, tools, touch, tell, writable],
@@ -463,16 +484,26 @@ function OpenPage(props: KeeperbookPageProps) {
     setBoard(null);
   }, [tools]);
 
+  /** Tells where the line with the caret stands, while a box is open. */
+  const tellLine = useRef<(() => void) | null>(null);
+  const keyboard = useKeyboardRoom({
+    root,
+    clearTop: board === null ? 64 : 12,
+    view,
+    doc,
+    onResized: () => tellLine.current?.(),
+  });
   const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
       if (gesture !== null) closeMenu();
+      if (gesture === "pan" || gesture === "zoom") keyboard.onMoved();
       else if (lastGesture.current !== "pan" && lastGesture.current !== "zoom") {
         setBoard((present) => (present === "open" ? "folded" : present));
       }
       lastGesture.current = gesture;
     },
-    [closeMenu],
+    [closeMenu, keyboard.onMoved],
   );
 
   const changeRows = useCallback(
@@ -518,13 +549,15 @@ function OpenPage(props: KeeperbookPageProps) {
 
   // --- what the page says ----------------------------------------------------------------------------------------
 
-  const [dismissed, setDismissed] = useState<PageNotice | null>(null);
+  const [dismissed, setDismissed] = useState<Notice["kind"] | null>(null);
   const [busy, setBusy] = useState(false);
-  const { save: saveState, notice: told } = state;
+  const { save: saveState } = state;
+  // What the session has to tell comes first; the page's own waits behind it.
+  const told = pageNotice(state) ?? (doc.unread.size > 0 ? UNREAD_NOTICE : null);
   // Put away until something else is told: passing the same mark again is told again.
-  if (dismissed !== null && dismissed !== told) setDismissed(null);
+  if (dismissed !== null && dismissed !== told?.kind) setDismissed(null);
 
-  const found = dismissed === told ? null : pageNotice(state);
+  const found = told === null || dismissed === told.kind ? null : told;
   const notice =
     found === null || props.onSaveCopy !== undefined
       ? found
@@ -548,8 +581,8 @@ function OpenPage(props: KeeperbookPageProps) {
     }
   };
   const act = (action: NoticeAction) => {
-    if (action === "keep") {
-      setDismissed(told);
+    if (action === "keep" || action === "close") {
+      setDismissed(told?.kind ?? null);
       return;
     }
     const { template, title } = model.doc.meta;
@@ -560,11 +593,20 @@ function OpenPage(props: KeeperbookPageProps) {
     });
   };
 
-  const noticeAtTop = useMemo(() => {
-    if (edited === null || view === null) return false;
-    const bottom = (topOf(doc, edited.element) + 40 - view.y) * view.scale;
-    return root !== null && bottom > root.clientHeight - 200;
-  }, [edited, view, doc, root]);
+  /** A notice that was there when the pen came down. */
+  const stays = useRef<Notice["kind"] | null>(null);
+  if (!fold.writing) stays.current = notice?.kind ?? null;
+  // A fault in sight stays in sight; everything else waits until the pen is up.
+  const shownNotice =
+    !fold.writing || (notice?.tone === "fault" && stays.current === notice.kind) ? notice : null;
+  const [noticeAtTop, setNoticeAtTop] = useState(false);
+  /** The nib came down at this height of the window: a notice there goes to the other edge. */
+  const clearNotice = (clientY: number) => {
+    if (root === null) return;
+    const y = clientY - root.getBoundingClientRect().y;
+    if (y > root.clientHeight - NOTICE_REACH) setNoticeAtTop(true);
+    else if (y < NOTICE_REACH) setNoticeAtTop(false);
+  };
 
   // --- keys ------------------------------------------------------------------------------------------------------
 
@@ -655,13 +697,25 @@ function OpenPage(props: KeeperbookPageProps) {
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [root]);
 
+  const focusPage = () =>
+    root?.querySelector<HTMLElement>('[aria-label="Writing area"]')?.focus({ preventScroll: true });
   // The keys of the page work from the first moment.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: once, when the page is there
   useEffect(() => {
-    if (root === null || root.contains(document.activeElement)) return;
-    root.querySelector<HTMLElement>('[role="region"]')?.focus({ preventScroll: true });
+    if (root !== null && !root.contains(document.activeElement)) focusPage();
   }, [root]);
 
   // --- the list of the page --------------------------------------------------------------------------------------
+
+  const [linksOf, setLinksOf] = useState<string | null>(null);
+  const addresses = useMemo(() => {
+    const element = linksOf === null ? undefined : doc.elements.get(linksOf);
+    return element?.type === "text" ? linksIn(element.html) : [];
+  }, [linksOf, doc]);
+  const showLinks = (id: string, button: HTMLElement | null) => {
+    setLinksOf(id);
+    openMenu("links", button);
+  };
 
   const elementsOf = (ids: readonly string[]): PageElement[] =>
     ids.flatMap((id) => model.doc.elements.get(id) ?? []);
@@ -695,7 +749,8 @@ function OpenPage(props: KeeperbookPageProps) {
     railSide,
     selectionBox,
     editing,
-    notice?.kind,
+    shownNotice?.kind,
+    noticeAtTop,
   ]);
 
   return (
@@ -713,6 +768,8 @@ function OpenPage(props: KeeperbookPageProps) {
           if (event.target.closest("[data-keeperbook-chrome]") !== null) fold.reveal();
         }}
         onPointerDownCapture={(event) => {
+          if (event.target instanceof Node && root?.contains(event.target))
+            clearNotice(event.clientY);
           if (!editing || !(event.target instanceof Element)) return;
           const own = event.target.closest('[data-text-bar], [role="textbox"]');
           if (own === null) commitText.current?.();
@@ -726,14 +783,20 @@ function OpenPage(props: KeeperbookPageProps) {
           if (event.clientY - area.y < 52 || fromRail < 68) fold.reveal();
         }}
         onDragOver={(event) => {
-          if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+          // An address dropped here would lead the window away. Words may be dropped where one writes.
+          if (event.dataTransfer.types.includes("Files") || !isTyping(event.target)) {
+            event.preventDefault();
+          }
         }}
         onDrop={(event) => {
           const file = event.dataTransfer.files[0];
-          if (file === undefined) return;
+          if (file === undefined && isTyping(event.target)) return;
           event.preventDefault();
           event.stopPropagation();
-          void addPicture(file, { x: event.clientX, y: event.clientY });
+          if (file !== undefined) void addPicture(file, { x: event.clientX, y: event.clientY });
+        }}
+        onWheelCapture={(event) => {
+          if (event.isTrusted) keyboard.onMoved();
         }}
       >
         {!boardOn && (
@@ -792,6 +855,7 @@ function OpenPage(props: KeeperbookPageProps) {
               }}
               onSelectionBounds={setSelectionBox}
               onSelectionLost={() => tell("This selection changed. Select it again.")}
+              onSay={tell}
               onGesture={onGesture}
               onRoom={(rows) => say(rowsWords(rows))}
               onView={setView}
@@ -799,6 +863,9 @@ function OpenPage(props: KeeperbookPageProps) {
               onPlaceText={placeText}
               front={
                 <>
+                  {menu === "people" && (
+                    <PeoplePlaces people={people} doc={doc} view={view} width={width} />
+                  )}
                   {[...troubles.values()].map((trouble) => {
                     const element = doc.elements.get(trouble.id);
                     if (element?.type !== "image") return null;
@@ -827,12 +894,15 @@ function OpenPage(props: KeeperbookPageProps) {
                         setEdited((now) => now && { ...now, element: { ...now.element, id } })
                       }
                       onHeight={onHeight}
-                      onCaretLine={(bottom, id) => {
-                        const seen = window.visualViewport;
-                        if (!seen || bottom <= seen.offsetTop + seen.height - 48) return;
-                        if (model.doc.elements.has(id)) surface.current?.scrollToElement(id);
+                      tellLine={tellLine}
+                      onCaretLine={keyboard.onCaretLine}
+                      onDone={() => {
+                        const focused = document.activeElement;
+                        const own = focused?.closest('[data-text-bar], [role="textbox"]') ?? null;
+                        setEdited(null);
+                        // The keys go on to the page, unless somebody went elsewhere.
+                        if (own !== null) focusPage();
                       }}
-                      onDone={() => setEdited(null)}
                     />
                   )}
                 </>
@@ -840,7 +910,7 @@ function OpenPage(props: KeeperbookPageProps) {
             >
               {images.map((element) => (
                 <Picture
-                  key={element.id}
+                  key={`${element.id} ${element.src}`}
                   element={element}
                   top={topOf(doc, element)}
                   session={session}
@@ -902,6 +972,16 @@ function OpenPage(props: KeeperbookPageProps) {
 
         {selectionBox !== null && selection.length > 0 && !editing && writable && (
           <FloatingBar label="Selection" target={selectionBox} clearTop={boardOn ? 12 : 64}>
+            {single?.type === "text" && linksIn(single.html).length > 0 && (
+              <ChromeButton
+                label="Links"
+                aria-haspopup="dialog"
+                aria-expanded={menu === "links"}
+                onClick={(event) => showLinks(single.id, event.currentTarget)}
+              >
+                Links
+              </ChromeButton>
+            )}
             {single?.type === "text" && (
               <ChromeButton label="Edit text" onClick={() => openBox(single.id, null)}>
                 Edit text
@@ -919,9 +999,10 @@ function OpenPage(props: KeeperbookPageProps) {
           </FloatingBar>
         )}
 
-        {notice !== null && !fold.writing && (
+        {shownNotice !== null && (
           <NoticeStrip
-            notice={notice}
+            notice={shownNotice}
+            writing={fold.writing}
             atTop={noticeAtTop}
             board={boardOn}
             railSide={railSide}
@@ -1035,9 +1116,26 @@ function OpenPage(props: KeeperbookPageProps) {
                 }}
               />
             )}
+            {menu === "links" && (
+              <LinksPanel
+                addresses={addresses}
+                onOpen={(address) => {
+                  closeMenu();
+                  void openAddress(address).then((refusal) => {
+                    if (refusal !== null && here.current) tell(refusal);
+                  });
+                }}
+              />
+            )}
             {menu === "contents" && (
               <ContentsPanel
                 doc={doc}
+                model={model}
+                onLost={() => {
+                  surface.current?.select([]);
+                  tell("This selection changed. Select it again.");
+                }}
+                onLinks={(id) => showLinks(id, null)}
                 writable={writable}
                 onSelect={(item) => {
                   surface.current?.select(item.ids);

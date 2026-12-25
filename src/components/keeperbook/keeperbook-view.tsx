@@ -2,6 +2,7 @@
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { goToRootView } from "@/lib/go-to-view";
 import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
+import { usePaperTheme } from "./page";
 import { PageView } from "./page-view";
 import { KeeperbookShelf } from "./shelf";
 import { chooseDrive, editNote, keeperbookShelf, openShelfPage } from "./shelf-host";
@@ -12,6 +13,7 @@ export default function KeeperbookView() {
   // On a desktop the sidebar beside it is the way out.
   const { phone } = useShellLayout();
   useSystemBack(phone);
+  const { toggle } = usePaperTheme();
   if (page !== null) {
     return (
       <PageView
@@ -27,6 +29,7 @@ export default function KeeperbookView() {
       shelf={keeperbookShelf()}
       onOpenPage={openShelfPage}
       onLeave={phone ? goToRootView : null}
+      onTheme={toggle}
       onEditNote={editNote}
       onChooseDrive={chooseDrive}
     />

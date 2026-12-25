@@ -8,6 +8,7 @@ import android.webkit.WebView
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
@@ -40,69 +41,93 @@ class WetInkLookArgs {
   var ratio: Double = 1.0
 }
 
+@InvokeArg
+class WetInkListenArgs {
+  lateinit var events: Channel
+}
+
 /**
  * The page's hold on [WetInkLayer] (Keeperbook, story 4.2; `ink_android.rs`).
  * `MainActivity` passes it the pen's events; the page says how the ink looks and
- * when it is dry. Every command answers `{ on }`: whether the layer draws here.
+ * when it is dry.
+ *
+ * Every command that is not refused answers the layer's state, `{ on, seq }`: whether a stroke that
+ * begins now would show, and how often that has changed. The same goes out on the
+ * channel at each change. The two travel different ways, so whoever reads them
+ * keeps the one with the higher `seq`.
  */
 @TauriPlugin
 class WetInkPlugin(private val activity: Activity) : Plugin(activity) {
   private var layer: WetInkLayer? = null
+  private var events: Channel? = null
+  private var on = false
+  private var seq = 0
 
   override fun load(webView: WebView) {
     super.load(webView)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      layer = WetInkLayer(activity, webView)
+      layer =
+        WetInkLayer(activity, webView) { up ->
+          on = up
+          seq++
+          events?.send(state())
+        }
       (activity as? MainActivity)?.wetInk = layer
     }
   }
 
-  private fun answer(invoke: Invoke, on: Boolean) {
-    invoke.resolve(JSObject().apply { put("on", on) })
+  private fun state() =
+    JSObject().apply {
+      put("on", on)
+      put("seq", seq)
+    }
+
+  /** Runs [step] where there is a layer, and answers how the layer stands then. */
+  private fun step(invoke: Invoke, step: (WetInkLayer) -> Unit) {
+    val layer = layer
+    if (layer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      step(layer)
+    }
+    invoke.resolve(state())
+  }
+
+  @Command
+  fun listen(invoke: Invoke) {
+    events = invoke.parseArgs(WetInkListenArgs::class.java).events
+    invoke.resolve(state())
   }
 
   @Command
   fun start(invoke: Invoke) {
     val layer = layer
     if (layer == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-      answer(invoke, false)
+      invoke.resolve(state())
       return
     }
-    layer.start { on -> answer(invoke, on) }
+    layer.start { invoke.resolve(state()) }
   }
 
   @Command
   fun look(invoke: Invoke) {
-    val layer = layer
-    if (layer == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-      answer(invoke, false)
-      return
-    }
-    try {
-      layer.setLook(read(invoke.parseArgs(WetInkLookArgs::class.java)))
-      answer(invoke, true)
-    } catch (error: IllegalArgumentException) {
-      // A look keeper cannot read draws nothing rather than the last one.
-      layer.setLook(null)
-      invoke.reject("the ink's look is not readable: ${error.message}")
-    }
+    val look =
+      try {
+        read(invoke.parseArgs(WetInkLookArgs::class.java))
+      } catch (error: IllegalArgumentException) {
+        // A look keeper cannot read draws nothing rather than the last one.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          layer?.setLook(null)
+        }
+        invoke.reject("the ink's look is not readable: ${error.message}")
+        return
+      }
+    step(invoke) { it.setLook(look) }
   }
 
   @Command
-  fun dried(invoke: Invoke) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      layer?.dried()
-    }
-    answer(invoke, layer != null)
-  }
+  fun dried(invoke: Invoke) = step(invoke) { it.dried() }
 
   @Command
-  fun release(invoke: Invoke) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      layer?.release()
-    }
-    answer(invoke, layer != null)
-  }
+  fun release(invoke: Invoke) = step(invoke) { it.release() }
 
   private fun read(args: WetInkLookArgs): WetInkLook? {
     val pen = args.pen ?: return null

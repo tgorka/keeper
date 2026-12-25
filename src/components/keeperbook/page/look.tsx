@@ -65,4 +65,4 @@ export function wordStyle(
 }
 
 export const WORDS_CLASS =
-  "whitespace-pre-wrap font-sans [overflow-wrap:anywhere] [&_a]:underline [&_b]:font-semibold [&_code]:font-mono [&_mark]:bg-(--kb-ink-mark) [&_mark]:text-inherit [&_ol]:list-decimal [&_ol]:pl-[1.3em] [&_ul:not(.todo)]:list-disc [&_ul]:pl-[1.3em] [&_.done]:line-through";
+  "whitespace-pre-wrap font-sans [overflow-wrap:anywhere] [&_[data-link]]:underline [&_b]:font-semibold [&_code]:font-mono [&_mark]:bg-(--kb-ink-mark) [&_mark]:text-inherit [&_ol]:list-decimal [&_ol]:pl-[1.3em] [&_ul:not(.todo)]:list-disc [&_ul]:pl-[1.3em] [&_.done]:line-through";

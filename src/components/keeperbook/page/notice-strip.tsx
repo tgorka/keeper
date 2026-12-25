@@ -10,6 +10,7 @@ export function NoticeStrip({
   board,
   railSide,
   busy,
+  writing,
   onAction,
 }: {
   readonly notice: Notice;
@@ -18,14 +19,16 @@ export function NoticeStrip({
   readonly board: boolean;
   readonly railSide: "left" | "right";
   readonly busy: boolean;
+  /** The pen is down: a palm on a button presses nothing. */
+  readonly writing: boolean;
   onAction(action: NoticeAction): void;
 }) {
   return (
     <div
       role={notice.tone === "fault" ? "alert" : "status"}
-      data-keeperbook-chrome=""
       className={cn(
-        "absolute z-20 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-card px-3 py-[3px] text-sm",
+        // Only its buttons take a press: a stroke may begin on its words.
+        "pointer-events-none absolute z-20 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-card px-3 py-[3px] text-sm",
         atTop
           ? board
             ? "top-[calc(12px+var(--safe-top))]"
@@ -45,7 +48,11 @@ export function NoticeStrip({
         className={notice.tone === "fault" ? undefined : "text-held"}
       />
       <p className="min-w-40 grow basis-0 py-2">{notice.words}</p>
-      <div className="flex flex-wrap gap-1">
+      <div
+        data-keeperbook-chrome=""
+        data-keeperbook-stays=""
+        className={cn("flex flex-wrap gap-1", !writing && "pointer-events-auto")}
+      >
         {notice.actions.map((action) => (
           <Button
             key={action}

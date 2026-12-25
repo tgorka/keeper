@@ -20,6 +20,7 @@ import { pageColor, WORDS_CLASS, wordStyle } from "./look";
 import { growthFor, topOf } from "./page-geometry";
 import {
   type BoxWords,
+  type CaretRange,
   flatText,
   insertPlain,
   joinWords,
@@ -78,18 +79,21 @@ export interface TextEditorProps {
   readonly clearTop: number;
   /** Holds, while the box is open, what ends the writing in it. */
   readonly commit: { current: (() => void) | null };
+  /** Holds, while the box is open, what tells its line once more. */
+  readonly tellLine: { current: (() => void) | null };
   /** The words go on in a box with another id. */
   onId(id: string): void;
   onTouch(id: string): void;
   onHeight(id: string, height: number | null): void;
-  /** The line with the caret stands at this height of the window. */
-  onCaretLine(bottom: number, id: string): void;
+  /** The line with the caret stands between these heights of the window. */
+  onCaretLine(top: number, bottom: number): void;
   onDone(): void;
 }
 
 export function TextEditor(props: TextEditorProps) {
   const { box, model, chrome, clearTop, view, commit } = props;
   const ref = useRef<HTMLDivElement>(null);
+  const bar = useRef<HTMLDivElement>(null);
   const [element, setElement] = useState(box.element);
   const [style, setStyle] = useState(() => splitWords(box.element.html));
   const [empty, setEmpty] = useState(box.element.html === "");
@@ -102,6 +106,11 @@ export function TextEditor(props: TextEditorProps) {
     shown: splitWords(box.element.html),
     style: { bold: false, italic: false },
     composing: false,
+    /** The words when the keyboard began to compose, and whether somebody took the box away since. */
+    before: null as BoxWords | null,
+    gone: false,
+    /** Where the caret stood when the keyboard went to the bar. */
+    caret: null as CaretRange | null,
     ended: false,
     props,
   });
@@ -112,15 +121,17 @@ export function TextEditor(props: TextEditorProps) {
     if (root === null) return;
     const state = live.current;
     const focused = root.ownerDocument.activeElement === root;
-    const caret = focused ? readCaret(root) : null;
+    const caret = focused ? readCaret(root) : state.caret;
     const before = flatText(root);
     showWords(root, words.inner, true);
     if (caret !== null) {
       const after = flatText(root);
-      placeCaret(root, {
+      const moved = {
         start: moveOffset(before, after, caret.start),
         end: moveOffset(before, after, caret.end),
-      });
+      };
+      if (focused) placeCaret(root, moved);
+      else state.caret = moved;
     }
     state.shown = words;
     state.style = { bold: words.bold, italic: words.italic };
@@ -132,16 +143,20 @@ export function TextEditor(props: TextEditorProps) {
     const root = ref.current;
     const range = root?.ownerDocument.getSelection();
     if (!root || !range || range.rangeCount === 0) return;
-    const rect = range.getRangeAt(0).getBoundingClientRect();
-    const bottom = rect.height > 0 ? rect.bottom : root.getBoundingClientRect().bottom;
-    live.current.props.onCaretLine(bottom, live.current.element.id);
+    if (live.current.ended || root.ownerDocument.activeElement !== root) return;
+    // A caret on an empty line has no box of its own; the last line of the element is where it is.
+    const own = range.getRangeAt(0).getBoundingClientRect();
+    const all = root.getBoundingClientRect();
+    if (own.height > 0) live.current.props.onCaretLine(own.top, own.bottom);
+    else live.current.props.onCaretLine(all.top, all.bottom);
   }, []);
 
   /** Sends what the element holds now, and takes in what others have written. */
   const sync = useCallback(() => {
     const root = ref.current;
     const state = live.current;
-    if (root === null || state.ended) return;
+    // A box that is gone waits for the word: only then is it known whether anything was written.
+    if (root === null || state.ended || (state.gone && state.composing)) return;
     const mine: BoxWords = { ...state.style, inner: readWords(root) };
     setEmpty(flatText(root) === "");
     const { model: page, history: steps, onTouch, onHeight } = state.props;
@@ -158,8 +173,10 @@ export function TextEditor(props: TextEditorProps) {
         onTouch(now.id);
       }
       if (!sameWords(merged, mine) && !state.composing) draw(merged);
-    } else if (state.onPage && sameWords(mine, state.shown)) {
+    } else if (state.onPage && sameWords(mine, (state.gone ? state.before : null) ?? state.shown)) {
       // Somebody took the box away and nothing was written since: it stays away.
+      state.ended = true;
+      state.props.onDone();
       return;
     } else if (mine.inner !== "") {
       // The first letter makes the box. One that somebody took away meanwhile comes back under a new id.
@@ -172,6 +189,7 @@ export function TextEditor(props: TextEditorProps) {
       if (id !== state.element.id) state.props.onId(id);
       state.element = made;
       state.onPage = true;
+      state.gone = false;
       state.shown = mine;
       setElement(made);
       onTouch(id);
@@ -244,7 +262,8 @@ export function TextEditor(props: TextEditorProps) {
         if (state.ended || change.origin === "local" || !state.onPage) return;
         const now = change.doc.elements.get(state.element.id);
         // Taken back, or taken away by somebody. A word that is being composed is still written, in a new box.
-        if (now === undefined && !state.composing) {
+        if (now === undefined && state.composing) state.gone = true;
+        else if (now === undefined) {
           state.ended = true;
           state.props.onDone();
         }
@@ -273,6 +292,10 @@ export function TextEditor(props: TextEditorProps) {
       const { history: steps } = live.current.props;
       if (undo) steps.undo();
       else steps.redo();
+    };
+    const toBar = () => {
+      live.current.caret = readCaret(root);
+      bar.current?.querySelector("button")?.focus();
     };
     const inList = () => {
       const node = root.ownerDocument.getSelection()?.anchorNode;
@@ -308,6 +331,7 @@ export function TextEditor(props: TextEditorProps) {
       on("input", () => sync()),
       on("compositionstart", () => {
         live.current.composing = true;
+        live.current.before = { ...live.current.style, inner: readWords(root) };
       }),
       on("compositionend", () => {
         live.current.composing = false;
@@ -329,21 +353,34 @@ export function TextEditor(props: TextEditorProps) {
         else if (command && key === "b") restyle("bold");
         else if (command && key === "i") restyle("italic");
         else if (command && (key === "z" || key === "y")) step(key === "z" && !event.shiftKey);
+        else if (event.key === "Tab" && !event.shiftKey && !command && !event.altKey) toBar();
         else return;
         event.preventDefault();
       }),
+      on("keyup", () => tellCaret()),
+      on("focus", () => {
+        const { caret } = live.current;
+        live.current.caret = null;
+        if (caret !== null) placeCaret(root, caret);
+      }),
       on("blur", (event) => {
-        const next = event.relatedTarget;
         // Another window in front ends nothing, and the bar of the box belongs to it.
-        if (!root.ownerDocument.hasFocus()) return;
-        if (next instanceof Element && next.closest("[data-text-bar]") !== null) return;
-        finish();
+        if (inBar(event.relatedTarget)) live.current.caret ??= readCaret(root);
+        else if (root.ownerDocument.hasFocus()) finish();
       }),
     ];
     return () => {
       for (const stop of stops) stop();
     };
-  }, [sync, finish, restyle]);
+  }, [sync, finish, restyle, tellCaret]);
+
+  const { tellLine } = props;
+  useLayoutEffect(() => {
+    tellLine.current = tellCaret;
+    return () => {
+      if (tellLine.current === tellCaret) tellLine.current = null;
+    };
+  }, [tellLine, tellCaret]);
 
   // Closed from outside, with the last letters still in the element.
   useLayoutEffect(() => {
@@ -368,6 +405,7 @@ export function TextEditor(props: TextEditorProps) {
         aria-multiline="true"
         aria-label="Text box"
         aria-placeholder="Type here"
+        aria-description="Tab leads to bold, italic and text size."
         spellCheck
         autoCapitalize="sentences"
         data-empty={empty || undefined}
@@ -394,6 +432,21 @@ export function TextEditor(props: TextEditorProps) {
           clearTop={clearTop}
           follow={[view, doc, element, empty]}
           data-text-bar=""
+          ref={bar}
+          onKeyDown={(event) => {
+            if (event.key !== "Tab" || !event.shiftKey) return;
+            event.preventDefault();
+            const root = ref.current;
+            const { caret } = live.current;
+            root?.focus({ preventScroll: true });
+            // Taking the focus may move the caret, so it is put back afterwards.
+            if (root !== null && caret !== null) placeCaret(root, caret);
+          }}
+          onBlur={(event) => {
+            const next = event.relatedTarget;
+            if (!document.hasFocus() || inBar(next) || next === ref.current) return;
+            finish();
+          }}
         >
           <ChromeButton
             label="Bold"
@@ -427,6 +480,9 @@ export function TextEditor(props: TextEditorProps) {
     </>
   );
 }
+
+const inBar = (target: EventTarget | null) =>
+  target instanceof Element && target.closest("[data-text-bar]") !== null;
 
 /** A press on the bar leaves the caret and the keyboard where they are. */
 function keepFocus(event: React.PointerEvent | React.MouseEvent): void {

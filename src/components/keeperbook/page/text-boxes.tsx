@@ -54,8 +54,6 @@ export const TextBox = memo(function TextBox({
       }}
       onClick={(event) => {
         if (!opens) return;
-        // An address in the words is for reading here, never a way out of the page.
-        event.preventDefault();
         onOpen(id, { x: event.clientX, y: event.clientY });
       }}
     />

@@ -56,6 +56,10 @@ use tungstenite::Message as WsMessage;
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update};
 
+/// Pages on a tablet, over the same stand-in server (keeperbook 4.1).
+#[path = "live_pages.rs"]
+mod pages;
+
 // ---------------------------------------------------------------------------
 // Server-side Yjs helpers (mirroring @syncular/crdt-yjs & server/src/files/live.ts)
 // ---------------------------------------------------------------------------
@@ -350,6 +354,8 @@ impl LiveServerState {
     fn record_live_commit(&mut self, actor_id: &str, row: &ServerLiveRow, op: Op) -> i64 {
         self.seq += 1;
         let seq = self.seq;
+        // A delete is a version of its own: a client skips one that repeats the row's.
+        let row_version = row.server_version + i64::from(op == Op::Delete);
         let row_bytes = if op == Op::Delete {
             None
         } else {
@@ -362,7 +368,7 @@ impl LiveServerState {
             table: "files_live".to_owned(),
             row_id: row.id.clone(),
             op,
-            row_version: row.server_version,
+            row_version,
             scopes: vec![("files_live".to_owned(), row.live_key.clone())],
             row_bytes,
         });
@@ -851,7 +857,9 @@ impl LiveServerState {
                         });
                     }
                 } else if let Some((_, live_key)) = scopes.iter().find(|(k, _)| k == "files_live") {
-                    let authorized = self.is_reader_actor(actor_id).is_ok();
+                    // As `liveFileScopes`: a key is granted while its file is open.
+                    let authorized = self.is_reader_actor(actor_id).is_ok()
+                        && self.live.values().any(|row| &row.live_key == live_key);
                     if !authorized {
                         echoes.push((uid.clone(), EchoStatus::Revoked));
                         frames.push(Frame::SubStart {

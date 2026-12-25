@@ -178,7 +178,11 @@ Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.
   WebView has shown that frame, or after two seconds without a word. A cancelled gesture,
   leaving the app, a resize, a rotation and closing the page clear it at once.
 - **Where there is none.** Below Android 10, or where the surface or its renderer cannot be
-  made within 1.5 s, the command answers `false` and the page draws the wet stroke itself.
+  made within 1.5 s, the layer stays off and the page draws the wet stroke itself.
+- **When it goes by itself.** Behind another app Android takes the surface away, and a front
+  buffer can fail. Each answer of `wet_ink` and the event `wet-ink://state` say whether a stroke
+  that begins now would show, with a number that rises: the page believes the higher one,
+  and draws the wet stroke itself while the layer is off.
 
 ## Sign and sideload
 
@@ -421,6 +425,42 @@ while text-to-speech plays — is story 98.4 #10, owed until its row is in
   if it is in the Android build.
 - **No backups.** The manifest excludes everything; a restored copy would be
   bytes nobody could open anyway, because no backup carries a Keystore key.
+
+## Files and live pages
+
+A tablet (and a phone) binds keeper's files module to the domains it holds (D-108): `files.*` and `files.live_*` answer
+keeper's own window as on a laptop. Nothing else is bound: no graph, search, notes, jobs or sessions operations, and
+`app.home` is unavailable.
+
+**Which domains are held.** `app.domains` answers them; `files.drives` lists one domain's drives. A call made while keeper
+starts waits for the first binding, thirty seconds at most. `shell_registry_follow` moves its number each time the domains
+were bound anew (a pairing, a sign-out, the server reached after a start without it). The registry itself does not change
+on a phone, so a page that shows the domains asks `app.domains` again on each move.
+
+**A page that is open live** goes on when its domain is bound anew. When its domain goes, its stream says `closed`.
+
+**When keeper is left.** Android may end it there without a word. On this disk are then:
+
+| What | Where | From when |
+|---|---|---|
+| every edit the page handed to keeper | the outbox of the domain's replica | within half a second of the edit, or at once with `flush` |
+| the page with all its unsent work | `live-drafts/` in the domain's files state | when the page says it is hidden; without a connection about once a second |
+| a file saved with `files.put` | the put queue | when the call answers |
+
+What the page itself holds back (an edit not yet given to `files.live_edit`) is not on the disk: a page flushes when it is
+hidden. After a new start, keeper sends what waits as soon as the server is reached, also when nobody opens the page.
+
+**When keeper comes back** an open page finds its file. The server closes a file nobody is present on after five minutes;
+keeper opens it again, and what was changed on either side is in it once.
+
+**The folder rounds beside it.** A live page is saved by the server, and the round brings that version into the folder. A
+change of the file in the folder, or a put that waited, goes into the live page when its base is an older version. A file
+nobody has open live keeps the rule below: a conflict copy.
+
+**Without a connection since the start** a file on this tablet opens and is edited as an ordinary file, and its puts wait.
+It goes live once the server was reached.
+
+No device has run this yet.
 
 ## Limitations
 

@@ -1,6 +1,7 @@
 /** Test-only: an open page over the stand-in surface, and the hands of a person. */
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ThemeProvider } from "next-themes";
+import { StrictMode } from "react";
 import { vi } from "vitest";
 import { writeCookie } from "@/components/ui/cookie-writer";
 import type { PageElement, PagePeer } from "@/lib/keeperbook/types";
@@ -19,15 +20,17 @@ export function open(
   const onClose = vi.fn();
   const onNewPage = vi.fn();
   const view = render(
-    <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
-      <KeeperbookPage
-        session={session}
-        notebookName="Field notes"
-        onClose={onClose}
-        onNewPage={onNewPage}
-        {...props}
-      />
-    </ThemeProvider>,
+    <StrictMode>
+      <ThemeProvider attribute="class" defaultTheme="light" enableSystem={false}>
+        <KeeperbookPage
+          session={session}
+          notebookName="Field notes"
+          onClose={onClose}
+          onNewPage={onNewPage}
+          {...props}
+        />
+      </ThemeProvider>
+    </StrictMode>,
   );
   act(() => surface.props?.onView?.({ scale: 1, x: 0, y: 0, fit: 1 }));
   return { session, onClose, onNewPage, ...view };

@@ -90,11 +90,38 @@ const escaped = (text: string) =>
 /** A line break at the very end shows no new line in a browser until another one follows it. */
 const LAST_BREAK = /<br>((?:<\/[a-z]+>)*)$/;
 
+/**
+ * Holds the address of a link where a page is shown. It is no link to the browser, so no press, key or drag of
+ * anything in a page leads the window away (KB/AD-10); {@link linksIn} is how a person gets to it.
+ */
+export const LINK_ATTRIBUTE = "data-link";
+
+function disarmLinks(root: DocumentFragment): void {
+  for (const link of root.querySelectorAll("a")) {
+    const words = document.createElement("span");
+    words.setAttribute(LINK_ATTRIBUTE, link.getAttribute("href") ?? "");
+    words.append(...link.childNodes);
+    link.replaceWith(words);
+  }
+}
+
+/** The addresses in the words of a box, each once, as they are written there. */
+export function linksIn(html: string): readonly string[] {
+  if (!html.includes("<a ")) return [];
+  const holder = document.createElement("template");
+  holder.innerHTML = sanitizeHtml(html);
+  const all = [...holder.content.querySelectorAll("a")].map(
+    (link) => link.getAttribute("href") ?? "",
+  );
+  return [...new Set(all)].filter((address) => address !== "");
+}
+
 /** Puts the words into an editable (or shown) element. Only what the model's own allowlist lets through. */
 export function showWords(root: HTMLElement, inner: string, editable: boolean): void {
   const safe = sanitizeHtml(inner);
   const holder = document.createElement("template");
   holder.innerHTML = editable ? safe.replace(LAST_BREAK, "<br><br>$1") : safe;
+  disarmLinks(holder.content);
   root.replaceChildren(holder.content);
 }
 
@@ -112,8 +139,9 @@ export function readWords(root: Node): string {
         out += "<br>";
         continue;
       }
-      if (child instanceof HTMLAnchorElement) {
-        const href = escaped(child.getAttribute("href") ?? "").replace(/"/g, "&quot;");
+      const address = child.getAttribute(LINK_ATTRIBUTE);
+      if (address !== null) {
+        const href = escaped(address).replace(/"/g, "&quot;");
         out += `<a href="${href}">`;
         walk(child);
         out += "</a>";
