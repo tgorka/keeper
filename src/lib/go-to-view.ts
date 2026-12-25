@@ -28,6 +28,7 @@ export const VIEW_NAME: Record<PrimaryView, string> = {
   sync: "Sync",
   files: "Files",
   notes: "Notes",
+  keeperbook: "Keeperbook",
   graph: "Graph",
   settings: "Settings",
 };
