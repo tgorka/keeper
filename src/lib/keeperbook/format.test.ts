@@ -10,6 +10,7 @@ import {
   writeElement,
 } from "./format";
 import { createPageModel } from "./page-model";
+import { growsWithLength } from "./page-model-harness";
 import { TEMPLATE_IDS } from "./templates";
 import type { ImageElement, StrokeElement, TextElement } from "./types";
 
@@ -188,26 +189,21 @@ describe("reading what a merge left", () => {
     expect(unreadLines(newPageText({ title: "x" }))).toBe(0);
   });
 
-  it("needs no long time for a hostile file", () => {
-    const start = performance.now();
-    for (const part of [
-      'a" class="s ',
-      '<svg id="a" class="s"',
-      "<svg id=",
-      '<div id="a" class="t">',
-      '<section id="a">\n',
-      "<section ",
-      " a",
-      "a",
-      '<div id="a" class="t">x</div>\n',
-      '" class="t',
-      "</section>",
-    ]) {
-      for (const lead of ["", "<svg id=x", '<div id="a" class="t">']) {
-        parsePage(lead + part.repeat(100_000 / part.length));
-      }
-    }
-    expect(performance.now() - start).toBeLessThan(8000);
+  it.each([
+    'a" class="s ',
+    '<svg id="a" class="s"',
+    "<svg id=",
+    '<div id="a" class="t">',
+    '<section id="a">\n',
+    "<section ",
+    " a",
+    "a",
+    '<div id="a" class="t">x</div>\n',
+    '" class="t',
+    "</section>",
+  ])("takes no longer than its length for a hostile file of %j", (part) => {
+    for (const lead of ["", "<svg id=x", '<div id="a" class="t">'])
+      growsWithLength(parsePage, part, lead);
   });
 
   it("never fails, whatever is cut out of a page", () => {

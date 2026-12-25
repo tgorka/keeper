@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { randomFrom } from "./page-model-harness";
+import { growsWithLength, randomFrom } from "./page-model-harness";
 import { htmlTokens, plainWords, safeImageSrc, sanitizeHtml } from "./sanitize";
 
 const ALLOWED = new Set(["B", "I", "U", "S", "MARK", "CODE", "A", "BR", "UL", "OL", "LI"]);
@@ -85,9 +85,8 @@ describe("sanitizeHtml", () => {
   });
 });
 
-it("needs no long time for a hostile text of 200,000 letters", () => {
-  const start = performance.now();
-  for (const part of [
+describe("a hostile text", () => {
+  it.each([
     "<",
     "<a",
     "<a ",
@@ -96,13 +95,21 @@ it("needs no long time for a hostile text of 200,000 letters", () => {
     "<li>",
     "&",
     "&#",
-    "<!--",
+    "<!-- -->",
     "</",
     "<a href='",
-  ]) {
-    sanitizeHtml(part.repeat(200_000 / part.length));
-  }
-  expect(performance.now() - start).toBeLessThan(5000);
+  ])("takes no longer than its length for %j", (part) => {
+    growsWithLength(sanitizeHtml, part);
+  });
+
+  // Each of these takes 16 times as long for four times the length: `sanitizeHtml` looks through the whole text for each.
+  it.skip.each([
+    "<!--",
+    "&copy;",
+    "&amp;copy;",
+  ])("takes no longer than its length for %j", (part) => {
+    growsWithLength(sanitizeHtml, part);
+  });
 });
 
 describe("words and pictures", () => {

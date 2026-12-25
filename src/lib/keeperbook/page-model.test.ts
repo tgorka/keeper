@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { newElementId, newPageText, parsePage } from "./format";
 import { createPageModel } from "./page-model";
-import { letter, randomFrom } from "./page-model-harness";
+import { bestTime, growth, letter, randomFrom } from "./page-model-harness";
 import { smoothAndThin } from "./stroke-codec";
 import type { ImageElement, PageModel, StrokeElement, TextElement, TextSplice } from "./types";
 
@@ -652,41 +652,40 @@ describe("listening", () => {
 });
 
 describe("speed", () => {
-  /** What a quarter of the runs stay below: other work on the machine only ever adds time. */
-  const quarter = (times: number[]) => times.sort((a, b) => a - b)[times.length >> 2];
-
-  it("keeps up with the pen on a page of 5,000 strokes", () => {
+  /** A written page, and what it takes to add a stroke to it and to hear of that stroke. */
+  const written = (strokes: number) => {
     const random = randomFrom(1);
-    const model = open(200);
-    const written = Array.from({ length: 5000 }, () => {
+    const model = open(strokes / 25);
+    const anywhere = () => band(model, Math.floor((random() * strokes) / 25));
+    const elements = Array.from({ length: strokes }, () => {
       const raw = letter(random, 16);
       const thin = smoothAndThin(raw.points, raw.pressure);
-      return stroke({ band: band(model, Math.floor(random() * 200)), x: random() * 1100, ...thin });
+      return stroke({ band: anywhere(), x: random() * 1100, ...thin });
     });
-    model.apply({ kind: "add", elements: written });
-    const next = () =>
-      stroke({ band: band(model, Math.floor(random() * 200)), points: written[0].points });
-    for (let i = 0; i < 60; i += 1) model.apply({ kind: "add", elements: [next()] });
-    const applied: number[] = [];
-    const accepted: number[] = [];
+    model.apply({ kind: "add", elements });
+    const texts = [model.text];
     const ada = other(model);
-    for (let i = 0; i < 100; i += 1) {
-      let start = performance.now();
-      model.apply({ kind: "add", elements: [next()] });
-      applied.push(performance.now() - start);
-      const { text } = model;
-      start = performance.now();
-      ada.acceptRemote(text);
-      accepted.push(performance.now() - start);
-    }
-    const opened = performance.now();
-    parsePage(model.text);
-    const parse = performance.now() - opened;
-    const [apply, accept] = [quarter(applied), quarter(accepted)];
-    console.info(
-      `5,000 strokes, ${model.text.length} bytes: apply ${apply.toFixed(2)} ms, acceptRemote ${accept.toFixed(2)} ms, open ${parse.toFixed(0)} ms`,
-    );
-    expect(apply).toBeLessThan(4);
-    expect(accept).toBeLessThan(4);
+    const add = () => {
+      model.apply({ kind: "add", elements: [stroke({ band: anywhere() })] });
+      texts.push(model.text);
+    };
+    add();
+    let heard = 0;
+    const hear = () => {
+      // To and fro between two versions: one line comes or goes each time.
+      heard += 1;
+      ada.acceptRemote(texts[heard % 2]);
+    };
+    return { add, hear };
+  };
+
+  it("keeps up with the pen on a page of 5,000 strokes, and grows no faster than the page", () => {
+    const [small, large] = [written(1250), written(5000)];
+    const [add, hear] = [bestTime(large.add, 4), bestTime(large.hear, 4)];
+    console.info(`5,000 strokes: apply ${add.toFixed(2)} ms, acceptRemote ${hear.toFixed(2)} ms`);
+    expect(add).toBeLessThan(4);
+    expect(hear).toBeLessThan(4);
+    expect(growth(small.add, large.add)).toBeLessThan(8);
+    expect(growth(small.hear, large.hear)).toBeLessThan(8);
   });
 });

@@ -38,6 +38,50 @@ export function randomFrom(seed: number): Random {
   };
 }
 
+function milliseconds(run: () => void): number {
+  const start = performance.now();
+  run();
+  return performance.now() - start;
+}
+
+/** How much longer four times the work may take: steady growth takes 4 times as long, growth by the square 16 times. */
+const MOST_GROWTH = 8;
+
+/**
+ * How many times longer `large` takes than `small`, which is a quarter of it, each at its best. Other work on the machine
+ * only ever adds time, so there are more rounds while the answer is too high: a busy neighbour gets out of the way at
+ * some moment, slow code never does.
+ */
+export function growth(small: () => void, large: () => void, rounds = 25): number {
+  let [little, much] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY];
+  for (let round = 0; round < rounds; round += 1) {
+    // Side by side, so that both see the same machine.
+    little = Math.min(little, milliseconds(small));
+    much = Math.min(much, milliseconds(large));
+    if (round >= 4 && much / little < MOST_GROWTH) break;
+  }
+  return much / little;
+}
+
+/** Proves that the time of `run` grows with the length of what it gets and not with its square. */
+export function growsWithLength(run: (text: string) => void, part: string, lead = ""): void {
+  const [small, large] = [12_500, 50_000].map((size) => lead + part.repeat(size / part.length));
+  const times = growth(
+    () => run(small),
+    () => run(large),
+  );
+  expect(times, `${JSON.stringify(lead + part)} repeated`).toBeLessThan(MOST_GROWTH);
+}
+
+/** The best of several measurements, taken until one stays below `enough`. */
+export function bestTime(run: () => void, enough: number, rounds = 400): number {
+  let best = Number.POSITIVE_INFINITY;
+  for (let round = 0; round < rounds && (round < 40 || best >= enough); round += 1) {
+    best = Math.min(best, milliseconds(run));
+  }
+  return best;
+}
+
 /** Something like a written letter: a few joined bends, 200 samples a second, a trembling hand. */
 export function letter(random: () => number, height: number) {
   const points: number[] = [];
