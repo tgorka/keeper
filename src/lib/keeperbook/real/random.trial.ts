@@ -71,6 +71,9 @@ async function live(trial: Trial, page: Someone, random: () => number): Promise<
   page.step = "through";
 }
 
+const joins = ({ joins: all }: Trial["ledger"]) =>
+  `${all.length} joins, slowest ${Math.max(0, ...all.map(({ ms }) => ms))} ms, wrongly offline ${all.filter(({ wrongly }) => wrongly).length}`;
+
 describe.skipIf(missing !== null)(
   `random people through ${THROUGH}${missing ? ` (${missing})` : ""}`,
   () => {
@@ -90,6 +93,7 @@ describe.skipIf(missing !== null)(
           `seed ${seed}, ${people} people:`,
           JSON.stringify(acts),
           `${written} things, ${ledger.openings.size} openings`,
+          joins(ledger),
         );
       });
       const { acts } = ledger;

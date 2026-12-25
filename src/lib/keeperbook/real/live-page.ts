@@ -40,6 +40,8 @@ export class Ledger {
   readonly acts: Record<string, number> = {};
   /** The openings of the live page that somebody joined: closed and opened again it is another document. */
   readonly openings = new Set<string>();
+  /** How long each join took, and whether it said offline over a standing connection. */
+  readonly joins: { readonly ms: number; readonly wrongly: boolean }[] = [];
 
   /** So many letters nobody wrote before. */
   fresh(count: number): string {
@@ -153,7 +155,16 @@ export abstract class Someone {
           this.ledger.acts.put = (this.ledger.acts.put ?? 0) + 1;
         }
         try {
+          const from = performance.now();
           const answer = await call(operation, input);
+          if (operation === "files.live_join") {
+            const { status, link_state } = answer as { status?: string; link_state?: string };
+            this.ledger.joins.push({
+              ms: Math.round(performance.now() - from),
+              // It says offline though the connection stands: the person reads it without a cause.
+              wrongly: status === "offline" && link_state === "connected",
+            });
+          }
           const { opening } = (answer ?? {}) as { opening?: string };
           if (opening !== undefined) this.ledger.openings.add(opening);
           return answer;
