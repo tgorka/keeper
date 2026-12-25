@@ -253,9 +253,7 @@ fn remove_whole_table(text: &str, item: &Item) -> Option<String> {
 /// of `text`, matching `text`'s line endings.
 fn append_table(text: &str, header: &str, key: &str, value: &str) -> String {
     let eol = line_ending(text);
-    let prefix = if text.is_empty() {
-        ""
-    } else if text.ends_with("\r\n\r\n") || text.ends_with("\n\n") {
+    let prefix = if text.is_empty() || text.ends_with("\r\n\r\n") || text.ends_with("\n\n") {
         ""
     } else if text.ends_with("\r\n") || text.ends_with('\n') {
         eol

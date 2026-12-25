@@ -205,7 +205,7 @@ impl Hq {
             send_waiting(&source, &waiting, sessions::now_ms())
         };
         match sent {
-            Ok(()) => self.publish(),
+            Ok(()) => self.touch(),
             Err(error) => {
                 tracing::warn!(database, %error, "a waiting settings document was not sent; it still waits");
             }

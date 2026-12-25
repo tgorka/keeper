@@ -132,26 +132,35 @@ impl Hq {
                 replica: held.replica.as_ref(),
             })
             .collect();
-        let personal_held: Option<(Source, std::path::PathBuf, Vec<String>, Vec<String>, bool)> =
-            personal_info.and_then(|(name, delegated, domains, removed)| {
-                let (source, waiting) = self.held_domain(&name)?;
-                Some((source, waiting, delegated, domains, removed))
-            });
+        struct PersonalHeld {
+            source: Source,
+            waiting: std::path::PathBuf,
+            delegated: Vec<String>,
+            domains: Vec<String>,
+            removed: bool,
+        }
+        let personal_held = personal_info.and_then(|(name, delegated, domains, removed)| {
+            let (source, waiting) = self.held_domain(&name)?;
+            Some(PersonalHeld {
+                source,
+                waiting,
+                delegated,
+                domains,
+                removed,
+            })
+        });
         let domain_refs: Vec<&str> = personal_held
             .as_ref()
-            .map(|(_, _, _, domains, _)| domains.iter().map(String::as_str).collect())
+            .map(|held| held.domains.iter().map(String::as_str).collect())
             .unwrap_or_default();
-        let personal_target =
-            personal_held
-                .as_ref()
-                .map(|(source, waiting, delegated, _, removed)| Target {
-                    source,
-                    kind: DomainKind::Personal,
-                    delegated,
-                    domains: &domain_refs,
-                    removed: *removed,
-                    waiting,
-                });
+        let personal_target = personal_held.as_ref().map(|held| Target {
+            source: &held.source,
+            kind: DomainKind::Personal,
+            delegated: &held.delegated,
+            domains: &domain_refs,
+            removed: held.removed,
+            waiting: &held.waiting,
+        });
         let home = read_with_personal(
             &sources,
             &self.device_facts(class),

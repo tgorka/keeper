@@ -11548,6 +11548,8 @@ function broadcastMockHome(next: HomeVm): void {
 
 function applyMockHomeChoice(choice: HomeChoice): HomeChoiceOutcomeVm {
   const vm = currentMockHome();
+  const ownDomain = vm.drives.find((d) => d.kind === "personal")?.domain ?? "alpha";
+  const orgDomain = vm.drives.find((d) => d.kind === "general")?.domain ?? "beta";
   if (homeParam === "refused") {
     return {
       accepted: false,
@@ -11557,11 +11559,11 @@ function applyMockHomeChoice(choice: HomeChoice): HomeChoiceOutcomeVm {
   }
   if (homeParam === "file-mismatch") {
     const suffix = choice.kind === "channel" ? "channels" : "features";
-    const path = `settings/tgdrive-${suffix}.toml`;
+    const path = `settings/${ownDomain}-${suffix}.toml`;
     return {
       accepted: false,
       sentence: `Not changed. ${path} has changes that are not published yet. Open it and save to publish them first.`,
-      file: { domain: "tgdrive", path },
+      file: { domain: ownDomain, path },
     };
   }
   const waiting = homeParam === "waiting";
@@ -11577,10 +11579,10 @@ function applyMockHomeChoice(choice: HomeChoice): HomeChoiceOutcomeVm {
     const effective = channelDevice ?? channelAll ?? "latest";
     const from =
       channelDevice !== null
-        ? ({ kind: "device", domain: "tgdrive" } as const)
+        ? ({ kind: "device", domain: ownDomain } as const)
         : channelAll !== null
-          ? ({ kind: "you", domain: "tgdrive" } as const)
-          : ({ kind: "organisation", domain: "makidrive" } as const);
+          ? ({ kind: "you", domain: ownDomain } as const)
+          : ({ kind: "organisation", domain: orgDomain } as const);
     broadcastMockHome({
       ...vm,
       channel: effective,
@@ -11616,9 +11618,9 @@ function applyMockHomeChoice(choice: HomeChoice): HomeChoiceOutcomeVm {
       entry.device ?? entry.all ?? (f.id === "admin" || f.id === "messages" ? "off" : "latest");
     const from =
       entry.device !== null
-        ? ({ kind: "device", domain: "tgdrive" } as const)
+        ? ({ kind: "device", domain: ownDomain } as const)
         : entry.all !== null
-          ? ({ kind: "you", domain: "tgdrive" } as const)
+          ? ({ kind: "you", domain: ownDomain } as const)
           : ({ kind: "default", domain: null } as const);
     return {
       ...f,

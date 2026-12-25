@@ -378,7 +378,7 @@ impl Hq {
         };
 
         if outcome.accepted {
-            self.publish();
+            self.touch();
         }
         outcome
     }
