@@ -341,7 +341,8 @@ jobs:
 
   licenses:
     name: License firewall (cargo-deny, JS)
-    runs-on: macos-latest
+    # It reads manifests, for every target: it needs no Mac, and they are few.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
