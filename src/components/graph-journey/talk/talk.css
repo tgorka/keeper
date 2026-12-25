@@ -1,0 +1,73 @@
+/* The conversation on the map: the line that is always there, and the panel it opens. Both stand on
+ * the river's dark ground, in keeper's light theme too, so what is inside them takes the river's
+ * colours (as `.journey-water-inspector` does). */
+.journey-ask,
+.journey-talk {
+  color-scheme: dark;
+  position: absolute;
+  z-index: 4;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--journey-ink) 20%, transparent);
+  background: color-mix(in srgb, var(--river-pill) 96%, var(--river-jade-deep));
+  color: var(--journey-ink);
+  --background: transparent;
+  --foreground: var(--journey-ink);
+  --muted: color-mix(in srgb, var(--journey-ink) 8%, transparent);
+  --muted-foreground: color-mix(in srgb, var(--journey-ink) 80%, var(--river-jade));
+  --secondary: color-mix(in srgb, var(--journey-ink) 12%, var(--river-pill));
+  --secondary-foreground: var(--journey-ink);
+  --accent: color-mix(in srgb, var(--journey-ink) 14%, transparent);
+  --accent-foreground: var(--journey-ink);
+  --primary: color-mix(in srgb, var(--river-jade) 78%, var(--river-pill));
+  --primary-foreground: var(--journey-ink);
+  --border: color-mix(in srgb, var(--journey-ink) 18%, transparent);
+  --input: color-mix(in srgb, var(--journey-ink) 26%, transparent);
+  --ring: var(--river-lantern);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--journey-ink));
+}
+
+.journey-ask {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 23px;
+  padding: 4px;
+}
+
+.journey-ask button {
+  display: flex;
+  align-items: center;
+  border-radius: 19px;
+  height: 100%;
+}
+
+.journey-ask-write {
+  flex: 1 1 0%;
+  gap: 10px;
+  min-width: 0;
+  padding-inline: 14px 10px;
+  font-size: 15px;
+}
+
+.journey-ask-write > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.journey-ask-speak {
+  flex: none;
+  justify-content: center;
+  aspect-ratio: 1;
+  background: color-mix(in srgb, var(--river-jade) 62%, var(--river-pill));
+  color: var(--river-lantern);
+}
+
+.journey-ask button:hover {
+  background: color-mix(in srgb, var(--journey-ink) 16%, transparent);
+}
+
+.journey-map .journey-ask button:focus-visible {
+  outline: 2px solid var(--river-lantern);
+  outline-offset: 1px;
+}

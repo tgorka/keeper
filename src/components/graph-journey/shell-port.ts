@@ -6,6 +6,7 @@
  */
 import type { ComponentType } from "react";
 import type { OpenFileWorkspaceProps } from "@/components/workspace/open-file-workspace";
+import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import type { LeftOutPort } from "@/hooks/use-left-out";
 import type { Collide } from "@/lib/ipc/gen/Collide";
 import type { ConnectionChange } from "@/lib/ipc/gen/ConnectionChange";
@@ -18,6 +19,9 @@ import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import type { SourcesPort } from "@/lib/sources/port";
 import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
+
+export type { ReadPinnedCompanion };
+
 import type { DrivePictures } from "./drive-icons";
 import type { LeafViewerProps } from "./leaf-viewer";
 import type { Opened, PlacesPort } from "./places/contract";
@@ -138,6 +142,20 @@ export interface JourneyCommandsShell {
   prepareCreate?(module: string, drive?: string | null): string | null;
 }
 
+/** What a message is about: the stone or file before the person. */
+export interface TalkSubject {
+  title: string;
+  link: string;
+}
+
+/** The person's conversation with their own agent, beside the stone (the app window alone). */
+export interface TalkPort {
+  /** The panel, in a chunk of its own: the press that opens it asks for it. */
+  panel(): Promise<ComponentType<RiverTalkProps>>;
+  /** Whether keeper hears a dictation itself here (Linux, through T3 Code on this device). */
+  dictates(): boolean;
+}
+
 export interface JourneyShell {
   /**
    * Open (or focus) the node a `keeper://view/journey?focus=…` link focuses in its own window:
@@ -202,6 +220,8 @@ export interface JourneyShell {
   nodeOpen?(module: string): Promise<ComponentType<NodeOpenProps>>;
   /** Bar command handlers (desktop / detached shell); absent on the Web UI. */
   commands?: JourneyCommandsShell;
+  /** The conversation on the map; absent on the web and in a node's own window. */
+  talk?: TalkPort;
   /** Promotion panel door on session folders and saved conversations inside them (main window only). */
   promote?: JourneyPromoteShell;
   /** Conversation opener from a saved conversation's node (desktop / detached shell). */

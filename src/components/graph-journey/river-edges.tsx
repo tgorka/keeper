@@ -64,6 +64,8 @@ export interface DrawnEdge {
   links: boolean;
   /** Drawn on the stones, not under them: it ends in front of one. */
   over?: boolean;
+  /** On the wide map, show this relation when asked for by pointer or keyboard. */
+  parent?: boolean;
   path: string;
   middle: Point;
   /** A "Links to" edge: which edge of its target it ends on. */
@@ -81,6 +83,7 @@ export const relationSentence = (from: string, name: string, to: string): string
 export interface NameRoom {
   /** Where controls are: the face of the opened stone. */
   taken: Rect;
+  writing?: boolean;
   width(name: string): number;
   height: number;
 }
@@ -102,7 +105,13 @@ export function edgePoint(from: Point, to: Point, t: number): Point {
  * Where an edge's name stands: its middle, or the nearest point where it lies over no control. A
  * name is a button, and over the stone's face it would take the presses meant for what is under it.
  */
-export function namePoint(from: Point, to: Point, name: string, room?: NameRoom): Point {
+export function namePoint(
+  from: Point,
+  to: Point,
+  name: string,
+  room?: NameRoom,
+  nearSource = false,
+): Point {
   const middle = edgePoint(from, to, 0.5);
   if (room === undefined) return middle;
   const { taken } = room;
@@ -112,6 +121,10 @@ export function namePoint(from: Point, to: Point, name: string, room?: NameRoom)
     x - w >= taken.left + taken.width ||
     y + h <= taken.top ||
     y - h >= taken.top + taken.height;
+  if (nearSource) {
+    const at = edgePoint(from, to, 0.2);
+    if (free(at)) return at;
+  }
   for (const t of NAME_STEPS) {
     const at = edgePoint(from, to, t);
     if (free(at)) return at;
@@ -146,6 +159,7 @@ export function drawnEdges(
       end = toStage({ ...to, y: to.y - direction * to.height * 0.4 });
     }
     let side: DrawnEdge["end"];
+    const over = !!room?.writing && links && rows.has(edge.to);
     if (links) {
       const target = rows.get(edge.to);
       const source = rows.get(edge.from);
@@ -154,6 +168,15 @@ export function drawnEdges(
       side = fromX < centre ? "left" : "right";
       if (target !== undefined) {
         end = { x: side === "left" ? target.left : target.right, y: target.y };
+        // Fan the arrowheads out in bank order along the row's edge. The 26px
+        // height of a name fits inside even the shortest list row.
+        if (over && room) {
+          const sources = edges
+            .filter((e) => e.relation === LINKS_TO && e.to === edge.to && boxes.has(e.from_stone))
+            .sort((a, b) => (boxes.get(a.from_stone)?.y ?? 0) - (boxes.get(b.from_stone)?.y ?? 0));
+          if (sources.length > 1)
+            end.y += (sources.indexOf(edge) / (sources.length - 1) - 0.5) * room.height * 0.85;
+        }
       }
       if (source !== undefined) {
         start = { x: side === "left" ? source.right : source.left, y: source.y };
@@ -166,7 +189,9 @@ export function drawnEdges(
       to: edge.to,
       links,
       path: edgePath(start, end),
-      middle: namePoint(start, end, name, room),
+      over,
+      parent: room?.writing && edge.relation === "contains",
+      middle: namePoint(start, end, name, room, over),
       end: side,
     });
   }
@@ -210,7 +235,8 @@ export function useRowBoxes(
       const sy = STAGE.height / box.height;
       for (const row of el.querySelectorAll<HTMLElement>("[data-row]")) {
         const id = row.dataset.row;
-        const r = row.getBoundingClientRect();
+        // The writing stone's arrow ends outside the whole row, including Open.
+        const r = (row.closest("[data-writing] .journey-face-row") ?? row).getBoundingClientRect();
         // A row is never as wide as the stage: a box that is has no layout behind it.
         if (id === undefined || r.width === 0 || r.width >= box.width) continue;
         const view = row.closest(".journey-face-scroller")?.getBoundingClientRect();
@@ -255,7 +281,8 @@ export interface RiverEdgesProps {
 }
 
 /** The curves, each with its arrow. */
-function Lines({ edges }: { edges: readonly DrawnEdge[] }) {
+function Lines({ edges, over = false }: { edges: readonly DrawnEdge[]; over?: boolean }) {
+  const suffix = over ? "-over" : "";
   return (
     <svg
       aria-hidden="true"
@@ -265,7 +292,7 @@ function Lines({ edges }: { edges: readonly DrawnEdge[] }) {
     >
       <defs>
         <marker
-          id="journey-arrow-contains"
+          id={`journey-arrow-contains${suffix}`}
           viewBox="0 0 10 10"
           refX="9"
           refY="5"
@@ -276,12 +303,12 @@ function Lines({ edges }: { edges: readonly DrawnEdge[] }) {
           <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-contains" />
         </marker>
         <marker
-          id="journey-arrow-links"
+          id={`journey-arrow-links${suffix}`}
           viewBox="0 0 10 10"
           refX="9"
           refY="5"
-          markerWidth="7"
-          markerHeight="7"
+          markerWidth={over ? 5 : 7}
+          markerHeight={over ? 5 : 7}
           orient="auto-start-reverse"
         >
           <path d="M0 0 L10 5 L0 10 Z" className="journey-arrow-links" />
@@ -292,9 +319,10 @@ function Lines({ edges }: { edges: readonly DrawnEdge[] }) {
           key={edge.id}
           d={edge.path}
           data-edge={edge.id}
+          data-parent-edge={edge.parent ? "" : undefined}
           data-end={edge.end}
           className={edge.links ? "journey-edge-links" : "journey-edge-contains"}
-          markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"})`}
+          markerEnd={`url(#${edge.links ? "journey-arrow-links" : "journey-arrow-contains"}${suffix})`}
         />
       ))}
     </svg>
@@ -331,7 +359,7 @@ export function RiverEdges({ edges, onName, titleOf }: RiverEdgesProps) {
       </div>
       {edges.some((edge) => edge.over) && (
         <div className="journey-edge-layer" data-over="" aria-hidden>
-          <Lines edges={edges.filter((edge) => edge.over)} />
+          <Lines over edges={edges.filter((edge) => edge.over)} />
         </div>
       )}
       {onName !== undefined && edges.length > 0 && (
@@ -347,6 +375,7 @@ export function RiverEdges({ edges, onName, titleOf }: RiverEdgesProps) {
               type="button"
               className="journey-edge-name"
               data-edge-name={edge.id}
+              data-parent-edge={edge.parent ? "" : undefined}
               aria-haspopup="dialog"
               aria-label={spoken(edge)}
               style={nameAt(edge)}

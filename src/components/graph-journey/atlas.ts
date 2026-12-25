@@ -1490,6 +1490,40 @@ export class Atlas {
     };
   }
 
+  /** Read only the focused row, without walking there or changing this atlas's path. */
+  async preview(node: GraphRiverNodeVm, hidden: readonly string[], known?: GraphRiverStoneVm) {
+    const { id } = node;
+    const at = this.placesOf(id).find(({ drive }) => !hidden.includes(driveKey(drive)));
+    if (!at) return null;
+    const { drive } = at;
+    if (node.kind !== "Collection") {
+      const file = await this.client.call("graph.view_node", {
+        node: at.id,
+        target: { domain: drive.domain, server: drive.server },
+      });
+      return { sentence: file.sentence, names: [], count: null };
+    }
+    const group = this.stones.get(id);
+    const stone =
+      known ??
+      (await (group
+        ? this.stone(group, "child", null, { hidden, minPriority: "low", failed: new Set() })
+        : this.stoneOf(drive, at.id, "low")));
+    const count = stone.entries + stone.collections;
+    const names = stone.rows.slice(0, 3).map(({ node }) => node.title);
+    // Title-only stones carry no example rows. Ask for just three, respecting drive
+    // visibility and the merge order of folders held by more than one drive.
+    if (!stone.sentence && !names.length && count > 0) {
+      const rows = group
+        ? (await this.search({ collection: id, direct: true, hidden, limit: 3 })).hits
+        : (await this.find(drive, { collection: at.id, direct: true, limit: 3 })).groups.flatMap(
+            lying,
+          );
+      names.push(...rows.slice(0, 3).map(({ node }) => node.title));
+    }
+    return { sentence: stone.sentence, names, count };
+  }
+
   /** One page of a search, or of a stone's members, over the drives not in `hidden`. */
   async search(question: AtlasQuestion): Promise<AtlasAnswer> {
     const { hidden = [], collection, ...input } = question;
