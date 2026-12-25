@@ -562,6 +562,15 @@ pub trait Replica: Send + Sync {
         row_id: &str,
         field: Option<&str>,
     ) -> Result<RowWrites, ReplicaError>;
+    /// The commits writing `table`'s row `row_id` that the server took while
+    /// the row it made of them has not come back yet, oldest first. A server
+    /// takes a patch of any row that has the id, also of one made anew since:
+    /// what a patch became, only the row says. A replica that does not know
+    /// answers none. Answers from the file.
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        let _ = (table, row_id);
+        Ok(Vec::new())
+    }
     /// The standing refusals of commits written here that wrote a row of
     /// `table`, newest first, with what each wrote. Answers from the file.
     fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError>;

@@ -847,8 +847,66 @@ fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
 enum Same {
     /// One change that came by two ways: all that two texts can say.
     Once,
+    /// The same, and one of them may be the other before it was finished: some of it arrived, and
+    /// the rest did not.
+    Grown,
     /// Two people's, each of them exactly known.
     Both,
+}
+
+/// Whether an insertion is long enough, or a whole line, for nobody else to have begun theirs with
+/// it by chance. A letter that stands twice is mended; one that is gone is not.
+fn is_telling(units: &[u16]) -> bool {
+    units.len() >= 8 || (units.len() > 1 && units.last() == Some(&u16::from(b'\n')))
+}
+
+/// `ops` over `text` with each insertion as far back as it says the same there: "\nword" before a
+/// line's end and "word\n" behind it are one insertion, and two scripts meet only at one place.
+fn slid(text: &str, ops: Vec<TextOp>) -> Vec<TextOp> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut result = Vec::new();
+    let mut pos = 0usize;
+    let mut slid_over = 0usize;
+    let mut ops = ops.into_iter().peekable();
+    while let Some(op) = ops.next() {
+        match op {
+            TextOp::Equal(n) => {
+                let rest = n - std::mem::take(&mut slid_over);
+                pos += rest;
+                push_op(&mut result, TextOp::Equal(rest));
+            }
+            TextOp::Delete(n) => {
+                pos += n;
+                push_op(&mut result, TextOp::Delete(n));
+            }
+            TextOp::Insert(mut insert) => {
+                let room = match ops.peek() {
+                    Some(TextOp::Equal(n)) => *n,
+                    _ => 0,
+                };
+                let after_delete = matches!(result.last(), Some(TextOp::Delete(_)));
+                let ahead = units.get(pos..pos + room).unwrap_or_default();
+                let by = if after_delete || insert.is_empty() {
+                    0
+                } else {
+                    ahead
+                        .iter()
+                        .zip(insert.iter().cycle())
+                        .take_while(|(there, mine)| there == mine)
+                        .count()
+                };
+                push_op(&mut result, TextOp::Equal(by));
+                pos += by;
+                slid_over = by;
+                if !insert.is_empty() {
+                    let turn = by % insert.len();
+                    insert.rotate_left(turn);
+                }
+                push_op(&mut result, TextOp::Insert(insert));
+            }
+        }
+    }
+    result
 }
 
 /// Transforms `local_ops` against `other_ops`, both scripts over one text, into the same change of
@@ -870,7 +928,17 @@ fn transform(local_ops: &[TextOp], other_ops: &[TextOp], same: Same) -> Vec<Text
         match (local_ops.get(li), other_ops.get(oi)) {
             (Some(TextOp::Insert(mine)), Some(TextOp::Insert(theirs))) => {
                 push_op(&mut result, TextOp::Equal(theirs.len()));
-                if same == Same::Both || mine != theirs {
+                let (short, long) = if mine.len() < theirs.len() {
+                    (mine, theirs)
+                } else {
+                    (theirs, mine)
+                };
+                if same == Same::Grown && is_telling(short) && long.starts_with(short) {
+                    push_op(
+                        &mut result,
+                        TextOp::Insert(mine[short.len().min(mine.len())..].to_vec()),
+                    );
+                } else if same == Same::Both || mine != theirs {
                     push_op(&mut result, TextOp::Insert(mine.clone()));
                 }
                 (li, oi) = (li + 1, oi + 1);
@@ -941,10 +1009,19 @@ fn merge_texts(page: bool, ancestor: &str, local: &str, current: &str) -> Vec<Li
     } else {
         ancestor
     };
-    let mut ops = diff_texts(page, ancestor, local);
+    let script = |to: &str| {
+        let ops = diff_texts(page, ancestor, to);
+        if page {
+            ops
+        } else {
+            slid(ancestor, ops)
+        }
+    };
+    let mut ops = script(local);
     if current != ancestor {
-        let current_ops = diff_texts(page, ancestor, current);
-        ops = transform(&ops, &current_ops, Same::Once);
+        let current_ops = script(current);
+        let same = if page { Same::Once } else { Same::Grown };
+        ops = transform(&ops, &current_ops, same);
         if page {
             let merged = apply_splices_to_str(current, &splices_of_ops(&ops)).unwrap_or_default();
             if let Some(merged) = without_removed(ancestor, local, current, &merged) {
@@ -1164,10 +1241,20 @@ impl LiveCrdtDoc {
         self.doc.transact().state_vector()
     }
 
-    /// Encodes ONLY the incremental Yjs-v1 delta since `since`.
+    /// Encodes ONLY the incremental Yjs-v1 delta since `since`: what is in the document. What the
+    /// server's row has of another opening lies there with no place in it, and is not sent on.
     #[must_use]
     pub fn encode_delta_since(&self, since: &StateVector) -> Vec<u8> {
-        self.doc.transact().encode_state_as_update_v1(since)
+        self.doc.transact().encode_diff_v1(since)
+    }
+
+    /// Whether something that was written in `other` has its place in this document.
+    fn has_some_of(&self, other: &Self) -> bool {
+        let here = self.state_vector();
+        other
+            .state_vector()
+            .iter()
+            .any(|(client, _)| here.contains_client(client))
     }
 
     /// Encodes the full Yjs-v1 state (used for measuring full-state vs delta push).
@@ -1469,6 +1556,12 @@ fn live_command_envelope(request_id: &str, payload: Value) -> Value {
         "context_id": null,
         "payload": payload,
     })
+}
+
+/// Whether the letters written in `old`, over an empty text, are in `new` already: they lean on
+/// nothing of their document, so another one gives them a place.
+fn took_over_empty(synced: &str, old: &LiveCrdtDoc, new: &LiveCrdtDoc) -> bool {
+    synced.is_empty() && new.has_some_of(old)
 }
 
 fn is_empty_yjs_update(bytes: &[u8]) -> bool {
@@ -2250,21 +2343,32 @@ impl LiveSession {
                 self.pushed_sv = before;
                 self.pending_local_edits = true;
             }
-        } else if !arrived && self.merge_text(&draft.synced_text, &draft.text).is_err() {
-            // The draft stays where it is, and no newer one takes its place.
-            self.drafts = None;
-            self.refused_code = Some("files_live.too_large".to_owned());
-            self.message = Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned());
-            return;
-        }
-        if !merged {
-            // Its text is in this opening now, or was in the file that this one was made of.
-            let held = hex::decode(&draft.crdt)
+            if self.outbox_pending() > 0 || self.pending_local_edits {
+                // The text of the row has some of it already, which the server may not have.
+                self.last_synced_text.clone_from(&draft.synced_text);
+            }
+        } else if !(same_opening && arrived) {
+            // Another opening is another document. That the server took the commits says nothing
+            // there: it takes them whenever the file has a row, and they find no place in it. What
+            // did arrive in the old one is in the file, and is met there as text.
+            let old = hex::decode(&draft.crdt)
                 .ok()
-                .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok())
-                .map(|doc| doc.holds_of(&self.source.client))
+                .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok());
+            let there = old
+                .as_ref()
+                .is_some_and(|old| took_over_empty(&draft.synced_text, old, &self.doc));
+            if !there && self.merge_text(&draft.synced_text, &draft.text).is_err() {
+                // The draft stays where it is, and no newer one takes its place.
+                self.drafts = None;
+                self.refused_code = Some("files_live.too_large".to_owned());
+                self.message = Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned());
+                return;
+            }
+            let held = old
+                .map(|old| old.holds_of(&self.source.client))
                 .unwrap_or_default();
             self.doc.note_holds(&self.source.client, &held);
+            self.pending_local_edits |= !held.is_empty();
         }
         // It is there until what was just merged has arrived.
         self.draft_kept = Some((0, Instant::now()));
@@ -2404,16 +2508,17 @@ impl LiveSession {
             return false;
         };
         // Read, not counted as none when it cannot be: a draft goes only once nothing is owed.
-        let Ok(writes) = self
-            .source
-            .replica
-            .row_writes(LIVE_TABLE, &self.entry_id, None)
-        else {
+        let replica = &self.source.replica;
+        // In the order a commit goes, so that none slips by between the two.
+        let (Ok(writes), Ok(unheard)) = (
+            replica.row_writes(LIVE_TABLE, &self.entry_id, None),
+            replica.row_unheard(LIVE_TABLE, &self.entry_id),
+        ) else {
             return false;
         };
-        let owed: Vec<String> = writes
-            .pending
+        let owed: Vec<String> = unheard
             .into_iter()
+            .chain(writes.pending)
             .chain(
                 writes
                     .refused
@@ -2524,13 +2629,18 @@ impl LiveSession {
         sha256_content_id(text) != self.base_content_id
     }
 
-    /// How many commits of this file wait for the server. One, when that cannot be read: what is
-    /// not known may be waiting.
+    /// How many commits of this file have not arrived: they wait for the server, or it took them
+    /// and the file's row is not back with them, which may be another opening's by then. One, when
+    /// that cannot be read: what is not known may be waiting.
     fn outbox_pending(&self) -> u32 {
-        self.source
-            .replica
+        let replica = &self.source.replica;
+        let waiting = replica
             .row_writes(LIVE_TABLE, &self.entry_id, None)
-            .map_or(1, |rw| u32::try_from(rw.pending.len()).unwrap_or(u32::MAX))
+            .and_then(|writes| {
+                let unheard = replica.row_unheard(LIVE_TABLE, &self.entry_id)?;
+                Ok(writes.pending.len() + unheard.len())
+            });
+        waiting.map_or(1, |waiting| u32::try_from(waiting).unwrap_or(u32::MAX))
     }
 
     /// Applies local UTF-16 splices against the current `doc_version` (convenience wrapper over
@@ -3666,12 +3776,16 @@ impl LiveSession {
         let mut new_doc = LiveCrdtDoc::from_crdt_bytes(&reopened.crdt)?;
         let reopened_sv = new_doc.state_vector();
         let reopened_text = new_doc.text();
-        let splices = merge_texts(
-            self.page,
-            &self.last_synced_text,
-            &local_text,
-            &reopened_text,
-        );
+        let splices = if took_over_empty(&self.last_synced_text, &self.doc, &new_doc) {
+            Vec::new()
+        } else {
+            merge_texts(
+                self.page,
+                &self.last_synced_text,
+                &local_text,
+                &reopened_text,
+            )
+        };
         if !splices.is_empty() {
             new_doc.apply_local_splices(&splices)?;
         }
@@ -3913,6 +4027,37 @@ mod tests {
         let mut doc = LiveCrdtDoc::from_seed_text(server);
         doc.apply_local_splices(&splices).expect("apply handover");
         assert_eq!(doc.text(), "line 1 (unsaved)\nline 2\nline 3 (remote)\n");
+    }
+
+    /// Of two edits one arrived, and its author never heard of it: it is not there twice.
+    #[test]
+    fn three_way_splices_add_only_what_has_not_arrived() {
+        for (local, server, merged) in [
+            (
+                "one\nfirst\nsecond\n",
+                "one\nfirst\n",
+                "one\nfirst\nsecond\n",
+            ),
+            (
+                "one\nfirst\nsecond\n",
+                "zero\none\nfirst\n",
+                "zero\none\nfirst\nsecond\n",
+            ),
+            (
+                "one\nfirst\n",
+                "one\nfirst\ntheirs\n",
+                "one\nfirst\ntheirs\n",
+            ),
+            ("one\nfirst\n", "one\nfirst\n", "one\nfirst\n"),
+            // Nobody can tell whose letter this is: both stay.
+            ("one\nab", "one\na", "one\naab"),
+        ] {
+            let splices = compute_three_way_splices("one\n", local, server);
+            assert_eq!(
+                apply_splices_to_str(server, &splices).as_deref(),
+                Ok(merged)
+            );
+        }
     }
 
     #[test]

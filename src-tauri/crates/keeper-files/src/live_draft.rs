@@ -7,10 +7,11 @@
 //! domain's cache, its whole document, the text both sides last agreed on, and the commits that
 //! wait. The next session on the file ([`crate::Files::join_live`]) puts it back, exactly once:
 //!
-//! - every commit arrived: there is nothing to do;
 //! - the same opening still stands: the document is merged into it, which a CRDT does once however
 //!   often it is asked;
-//! - another opening: what this device changed is merged as text onto what the file says now.
+//! - another opening: what this device changed is merged as text onto what the file says now, also
+//!   when the server took every commit. It takes a delta of an opening that is gone whenever the
+//!   file has a row, and the new document has no place for it.
 //!
 //! The text of a page is in it, so it is never logged and has no `Debug`. It goes with the
 //! domain's other files state when the person leaves the domain.

@@ -688,6 +688,11 @@ const ROW_PENDING: &str = "SELECT o.commit_id AS commit_id FROM _syncular_outbox
      AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(json_extract(op.value, '$.values')) field WHERE field.key = ?3)) \
      GROUP BY o.seq ORDER BY o.seq";
 
+/// The commits the server took that write one row, whose row has not come back:
+/// syncular-client keeps each in `_syncular_acked_rows` until a pull covers it.
+const ROW_UNHEARD: &str = "SELECT commit_id FROM _syncular_acked_rows \
+     WHERE tbl = ?1 AND id = ?2 GROUP BY commit_id ORDER BY min(commit_seq)";
+
 /// The standing refusals of commits written here that wrote a row of one
 /// table, newest first, with every operation each wrote.
 const TABLE_REFUSED: &str =
@@ -2562,6 +2567,15 @@ impl Replica for SyncularReplica {
             }
         }
         Ok(RowWrites { pending, refused })
+    }
+
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        Ok(self
+            .query(ROW_UNHEARD, &[Value::from(table), Value::from(row_id)])?
+            .iter()
+            .filter_map(|row| row.get("commit_id").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect())
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
