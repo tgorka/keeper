@@ -2,15 +2,16 @@
  * Test-only: a journal store in memory that behaves as a disk does. A write counts when it completes, not
  * when it is asked; a kill loses what had not completed, and the locks of the windows that were killed.
  */
-import type {
-  JournalAct,
-  JournalChange,
-  JournalHead,
-  JournalLocks,
-  JournalPicture,
-  JournalStore,
-  JournalText,
-  KeptJournal,
+import {
+  inOrder,
+  type JournalAct,
+  type JournalChange,
+  type JournalHead,
+  type JournalLocks,
+  type JournalPicture,
+  type JournalStore,
+  type JournalText,
+  type KeptJournal,
 } from "./journal-store";
 
 /** The window that wrote is no more. */
@@ -59,12 +60,13 @@ export class MemoryDisk implements JournalStore {
         if (act.journal === journal && act.g > since && act.g <= g) this.acts.delete(key);
       }
     };
+    const heads = inOrder(change.heads ?? [], [...this.headsKept.values()]);
     for (const id of change.gone ?? []) {
       this.headsKept.delete(id);
       this.texts.delete(id);
       drop(id, 0, Number.MAX_SAFE_INTEGER);
     }
-    for (const head of change.heads ?? []) this.headsKept.set(head.id, head);
+    for (const head of heads) this.headsKept.set(head.id, head);
     for (const text of change.texts ?? []) this.texts.set(text.id, text);
     for (const act of change.acts ?? []) this.acts.set(`${act.journal}\n${act.g}`, act);
     if (change.arrived !== undefined) {

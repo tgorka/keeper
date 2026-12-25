@@ -66,7 +66,10 @@ export interface JournalHead {
   /** Contents that came back as a conflict copy, or may yet: known by exactly these bytes. */
   readonly strays: readonly string[];
   readonly changedMs: number;
-  /** Which journal of the page this one is: a later one has a higher number, whatever the clock says. */
+  /**
+   * Which journal this one is: one that was begun later has a higher number, whatever the clock says. The store gives it in the
+   * step that writes the journal's first record, and keeps it; whoever writes a head need not name it.
+   */
   readonly order?: number;
 }
 
@@ -169,14 +172,37 @@ const picturesOf = (owner: string): IDBKeyRange =>
 const picturesFor = (principal: string): IDBKeyRange =>
   IDBKeyRange.bound([`${principal}\n`, ""], [`${principal}\n\uffff`, "\uffff"]);
 
+/** `heads` with their places among all that are `there`: a journal keeps its own, under another id too, a new one is last. */
+export function inOrder(
+  heads: readonly JournalHead[],
+  there: readonly JournalHead[],
+): JournalHead[] {
+  const placeOf = new Map(there.map(({ writer, order }) => [writer, order]));
+  let last = there.reduce((most, { order }) => Math.max(most, order ?? 0), 0);
+  return heads.map((head) => {
+    let order = placeOf.get(head.writer);
+    if (order === undefined) {
+      last += 1;
+      order = last;
+    }
+    return { ...head, order };
+  });
+}
+
 function change(transaction: IDBTransaction, what: JournalChange): void {
   const [heads, texts, acts, pictures] = ALL.map((name) => transaction.objectStore(name));
+  if (what.heads !== undefined) {
+    // Asked before anything goes, and within the one transaction: no other window writes between the look and the number.
+    const there = heads.getAll() as IDBRequest<JournalHead[]>;
+    there.onsuccess = () => {
+      for (const head of inOrder(what.heads ?? [], there.result)) heads.put(head);
+    };
+  }
   for (const id of what.gone ?? []) {
     heads.delete(id);
     texts.delete(id);
     acts.delete(actsOf(id));
   }
-  for (const head of what.heads ?? []) heads.put(head);
   for (const text of what.texts ?? []) texts.put(text);
   for (const act of what.acts ?? []) acts.put(act);
   // An act is found again by its journal's head alone. Where the storage was emptied under an open window that is gone,

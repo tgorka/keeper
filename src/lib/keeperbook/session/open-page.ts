@@ -1,7 +1,7 @@
 /** The pages open in this window: one session for each, found again by whoever opens the page once more. */
 import { parsePage } from "../format";
 import type { PageSessionState } from "../types";
-import { nextOrder, type Orphan, orphansOf } from "./journal";
+import { type Orphan, orphansOf } from "./journal";
 import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
 import { type DomainTarget, type FileEntry, FileRefusal, pageFiles, refusalOf } from "./page-files";
 import {
@@ -118,20 +118,23 @@ async function openPage(
       unread = true;
       return [];
     });
-    const order = await nextOrder(store, owner, principal);
     if (left !== null) orphans.push(left);
     const begun = orphans.find(({ head }) => head.unborn)?.head;
     let file: FileText | null = null;
     let stat: FileEntry | null = null;
     let refusal: FileRefusal | null = null;
+    /** Read, and nobody can say whether it has what was put here: the page is shown as this device left it, and asks on. */
+    let untold: FileText | null = null;
     // What this device named itself is on no drive.
     if (begun === undefined || !entryId.startsWith("new-")) {
       try {
         await files.bring(entryId);
         stat = await files.stat(entryId);
         const { revision, contentId } = stat;
-        file = { revision, contentId, text: await files.text(entryId) };
-        orphans = await unlanded(files, entryId, orphans);
+        const text = await files.text(entryId);
+        const left = await unlanded(files, entryId, orphans);
+        if (left === null) untold = { revision, contentId, text };
+        else [file, orphans] = [{ revision, contentId, text }, left];
       } catch (error: unknown) {
         refusal = refusalOf(error);
       }
@@ -153,11 +156,11 @@ async function openPage(
           );
     const now =
       still === null
-        ? recovered(file, orphans, gone)
+        ? (recovered(file, orphans, gone) ?? recovered(untold, orphans, gone))
         : { text: still, revision: null, ahead: false, erased: {} };
     // What was written here is shown whatever became of the file.
     if (now === null) throw new PageOpenFailure(unread ? "unread" : OPEN_FAILURE[kind]);
-    const unborn = begun !== undefined && file === null;
+    const unborn = begun !== undefined && file === null && untold === null;
     const last = orphans[orphans.length - 1]?.head;
     const model = createModel(now.text);
     const opening: Opening = {
@@ -167,11 +170,10 @@ async function openPage(
       unborn,
       mark: begun?.mark ?? parsePage(now.text).bands[0].id,
       place: stat ?? begun?.place ?? last?.place ?? null,
-      trouble: file !== null || unborn || still !== null ? null : (TROUBLE[kind] ?? null),
+      trouble: stat !== null || unborn || still !== null ? null : (TROUBLE[kind] ?? null),
       offline: file === null && kind === "offline",
       still: still !== null,
       unread,
-      order,
       orphans,
     };
     // Somebody else is at work by now: nothing is shown, and what was found stays where it is.

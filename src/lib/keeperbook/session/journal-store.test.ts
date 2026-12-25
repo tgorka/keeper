@@ -25,6 +25,11 @@ class Connection {
       },
       objectStore: (name: string) => ({
         put: (one: { id: string }) => name === "heads" && this.heads.add(one.id),
+        getAll: () => {
+          const request: { result: unknown[]; onsuccess?: () => void } = { result: [] };
+          setTimeout(() => request.onsuccess?.(), 0);
+          return request;
+        },
         count: (id: string) => {
           const request: { result: number; onsuccess?: () => void } = {
             result: this.heads.has(id) ? 1 : 0,

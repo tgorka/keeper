@@ -6,9 +6,11 @@
 import { newPageText } from "@/lib/keeperbook/format";
 import { createPageModel, newElementId } from "@/lib/keeperbook/page-model";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import type { JournalHead } from "@/lib/keeperbook/session/journal-store";
 import { openPageSession } from "@/lib/keeperbook/session/open-page";
 import type { OpenedPage } from "@/lib/keeperbook/session/page-session";
 import type { PageElement, StrokeElement } from "@/lib/keeperbook/types";
+import { HEADS, JOURNAL_NAME } from "@/lib/keeperbook/waits";
 
 const PATH = "wiki/notebooks/Work/One.page.html";
 let session: OpenedPage | null = null;
@@ -108,4 +110,18 @@ async function bare(times: number, strokes: number): Promise<number[]> {
   return took.sort((a, b) => a - b);
 }
 
-Object.assign(window, { keeperbook: { bare, open, write, pen, ids, state: () => session?.state } });
+/** The places of all journals on the disk, as the store gave them. */
+async function orders(): Promise<(number | undefined)[]> {
+  const settled = <T>(request: IDBRequest<T>) =>
+    new Promise<T>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  const database = await settled(indexedDB.open(JOURNAL_NAME));
+  const heads = await settled(database.transaction(HEADS).objectStore(HEADS).getAll());
+  database.close();
+  return (heads as JournalHead[]).map(({ order }) => order);
+}
+
+const state = () => session?.state;
+Object.assign(window, { keeperbook: { bare, open, write, pen, ids, orders, state } });
