@@ -9,6 +9,8 @@ import {
 import type { DriveCardVm } from "@/lib/ipc/gen/DriveCardVm";
 import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
+import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
+import type { WriteBackVm } from "@/lib/ipc/gen/WriteBackVm";
 import {
   DOWNLOAD_LABEL,
   DriveCard,
@@ -369,5 +371,75 @@ describe("DriveCard", () => {
     expect(screen.getByText(SYNC_CONFLICT_NOTE)).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("the drive card on a phone", () => {
+  const card: DriveCardVm = {
+    domain: "fixture",
+    drive: "tgdrive",
+    folder: "/files/tgdrive",
+    mode: null,
+    modeSentence: null,
+    materialized: 3,
+    materializedBytes: 300,
+    pinned: 1,
+    warning: null,
+    error: null,
+    writeBack: null,
+  };
+  const writeBack: WriteBackVm = {
+    domain: "fixture",
+    drive: "tgdrive",
+    warning: null,
+    error: null,
+    problems: [],
+    settling: ["recording.m4a"],
+    uploading: null,
+    conflicts: [],
+  };
+  const show = (more: Partial<DriveCardVm>) =>
+    render(<DriveCard folded card={{ ...card, ...more }} busy={false} onReleaseNow={() => {}} />);
+  const COUNT = "3 files on this device · 1 pinned";
+
+  it("is one line that opens, and says nothing of what needs nobody", () => {
+    show({ writeBack });
+    expect(screen.getByText(COUNT)).toBeVisible();
+    expect(screen.getByText("/files/tgdrive")).not.toBeVisible();
+    expect(screen.queryByText(/attention/)).toBeNull();
+    fireEvent.click(screen.getByText(COUNT));
+    expect(screen.getByText("/files/tgdrive")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Release now" })).toBeVisible();
+  });
+
+  it("counts the files that wait for the person, not what keeper goes on with", () => {
+    const line = (problem: WriteBackProblem) => ({
+      path: `${problem}.md`,
+      escaped: null,
+      problem,
+      sentence: `Sentence of ${problem}.`,
+    });
+    const { unmount } = show({ writeBack: { ...writeBack, conflicts: ["a.md"] } });
+    expect(screen.getByText("1 needs attention")).toBeVisible();
+    unmount();
+    const offline = [line("waitingForNetwork"), line("changedWhileUploading")];
+    const second = show({ writeBack: { ...writeBack, problems: offline } });
+    expect(screen.queryByText(/attention/)).toBeNull();
+    second.unmount();
+    show({
+      writeBack: { ...writeBack, conflicts: ["a.md"], problems: [...offline, line("failed")] },
+    });
+    expect(screen.getByText("2 need attention")).toBeVisible();
+  });
+
+  it("never folds away what is wrong with the drive or its folder as a whole", () => {
+    show({
+      error: "The drive cannot be read.",
+      modeSentence: "It releases nothing until keeper is updated.",
+      writeBack: { ...writeBack, warning: "The disk that holds this folder is not here." },
+    });
+    expect(screen.getByRole("alert")).toBeVisible();
+    expect(screen.getByText("It releases nothing until keeper is updated.")).toBeVisible();
+    expect(screen.getByText("The disk that holds this folder is not here.")).toBeVisible();
   });
 });

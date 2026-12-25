@@ -1,7 +1,7 @@
 // Presentation of a drive file's state on this device (story 119.1).
 // Rust decides every state; this module only renders it.
 
-import { Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from "lucide-react";
+import { ChevronRight, Cloud, CloudDownload, HardDrive, Pin, PinOff, Tag } from "lucide-react";
 
 import {
   SYNC_CONFLICT_NOTE,
@@ -14,6 +14,7 @@ import type { LocalState } from "@/lib/ipc/gen/LocalState";
 import type { NodeMark } from "@/lib/ipc/gen/NodeMark";
 import type { PinSource } from "@/lib/ipc/gen/PinSource";
 import type { ReleaseMode } from "@/lib/ipc/gen/ReleaseMode";
+import type { WriteBackProblem } from "@/lib/ipc/gen/WriteBackProblem";
 import type { WriteBackVm } from "@/lib/ipc/gen/WriteBackVm";
 
 export const LOCAL_VIRTUAL_TEXT = "Not on this device";
@@ -250,45 +251,100 @@ function releaseModeLine(mode: ReleaseMode | null): string {
   }
 }
 
+/** What keeper goes on with by itself: it is listed, and asks nothing of the person. */
+const GOES_ON: ReadonlySet<WriteBackProblem> = new Set([
+  "waitingForNetwork",
+  "changedWhileUploading",
+  "movedAsNew",
+]);
+
+/** How many files of the drive's folder wait for the person: what the folded card says of them. */
+export function needsAttention(writeBack: WriteBackVm | null): number {
+  if (writeBack === null) return 0;
+  const { problems, conflicts } = writeBack;
+  return problems.filter(({ problem }) => !GOES_ON.has(problem)).length + conflicts.length;
+}
+
+/**
+ * The drive on this device. `folded` (a phone) keeps it to one line above the files, which counts what
+ * needs the person; what is wrong with the drive or its folder as a whole is said in full above it.
+ */
 export function DriveCard({
   card,
   busy,
+  folded = false,
   onReleaseNow,
 }: {
   card: DriveCardVm;
   busy: boolean;
+  folded?: boolean;
   onReleaseNow: () => void;
 }) {
-  return (
-    <section
-      aria-label={`${card.drive} on this device`}
-      className="flex flex-col gap-1 px-3 text-sm"
-    >
-      <p>{card.folder ?? "No folder on this device"}</p>
-      <p>
-        {card.materialized} files on this device · {card.pinned} pinned
-      </p>
-      <p>{releaseModeLine(card.mode)}</p>
-      {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
+  const label = `${card.drive} on this device`;
+  const count = `${card.materialized} files on this device · ${card.pinned} pinned`;
+  const faults = (
+    <>
       {card.warning !== null ? <p role="status">{card.warning}</p> : null}
       {card.error !== null ? (
         <p role="alert" className="text-destructive">
           {card.error}
         </p>
       ) : null}
+    </>
+  );
+  const release =
+    card.folder !== null && card.error === null ? (
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="min-h-11"
+        disabled={busy}
+        onClick={onReleaseNow}
+      >
+        {RELEASE_NOW_LABEL}
+      </Button>
+    ) : null;
+
+  if (folded) {
+    const waiting = needsAttention(card.writeBack);
+    return (
+      <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
+        {faults}
+        {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
+        {card.writeBack !== null ? <FolderFaults writeBack={card.writeBack} /> : null}
+        <details className="group">
+          <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <ChevronRight
+              aria-hidden="true"
+              className="size-4 shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none"
+            />
+            <span className="min-w-0 flex-1">{count}</span>
+            {waiting > 0 ? (
+              <span className="shrink-0 font-medium text-destructive">
+                {waiting} {waiting === 1 ? "needs" : "need"} attention
+              </span>
+            ) : null}
+          </summary>
+          <div className="flex flex-col gap-1 pb-2">
+            <p>{card.folder ?? "No folder on this device"}</p>
+            <p>{releaseModeLine(card.mode)}</p>
+            {card.writeBack !== null ? <FolderFiles writeBack={card.writeBack} /> : null}
+            {release}
+          </div>
+        </details>
+      </section>
+    );
+  }
+  return (
+    <section aria-label={label} className="flex flex-col gap-1 px-3 text-sm">
+      <p>{card.folder ?? "No folder on this device"}</p>
+      <p>{count}</p>
+      <p>{releaseModeLine(card.mode)}</p>
+      {card.modeSentence !== null ? <p role="status">{card.modeSentence}</p> : null}
+      {faults}
       {card.writeBack !== null ? <WriteBackLines writeBack={card.writeBack} /> : null}
-      {card.folder !== null && card.error === null ? (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="min-h-11"
-          disabled={busy}
-          onClick={onReleaseNow}
-        >
-          {RELEASE_NOW_LABEL}
-        </Button>
-      ) : null}
+      {release}
     </section>
   );
 }
@@ -300,11 +356,16 @@ export function DriveCard({
  * holds (119.3), in the Sync pane's words. Rust decides every line.
  */
 export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
-  const { uploading } = writeBack;
-  const percent =
-    uploading === null || uploading.total === 0
-      ? 100
-      : Math.floor((uploading.done * 100) / uploading.total);
+  return (
+    <>
+      <FolderFaults writeBack={writeBack} />
+      <FolderFiles writeBack={writeBack} />
+    </>
+  );
+}
+
+/** What is wrong with the folder as a whole: nothing in it is sent. */
+function FolderFaults({ writeBack }: { writeBack: WriteBackVm }) {
   return (
     <>
       {writeBack.warning !== null ? <p role="status">{writeBack.warning}</p> : null}
@@ -313,6 +374,18 @@ export function WriteBackLines({ writeBack }: { writeBack: WriteBackVm }) {
           {writeBack.error}
         </p>
       ) : null}
+    </>
+  );
+}
+
+function FolderFiles({ writeBack }: { writeBack: WriteBackVm }) {
+  const { uploading } = writeBack;
+  const percent =
+    uploading === null || uploading.total === 0
+      ? 100
+      : Math.floor((uploading.done * 100) / uploading.total);
+  return (
+    <>
       {uploading !== null ? (
         <p role="status">
           {uploading.sentence} {uploading.path}: {percent}%
