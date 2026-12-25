@@ -81,6 +81,15 @@ impl Channel {
     /// Every channel, in the order a view lists them.
     pub const ALL: [Self; 2] = [Self::Latest, Self::Nightly];
 
+    /// The word documents name it by.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Nightly => "nightly",
+        }
+    }
+
     fn parse(value: &Value) -> Result<Self, HomeFault> {
         match value.as_str() {
             Some("latest") => Ok(Self::Latest),
@@ -103,6 +112,16 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// The word documents name it by.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Nightly => "nightly",
+            Self::Off => "off",
+        }
+    }
+
     /// Whether a feature at this stage is shown on `channel`.
     #[must_use]
     pub const fn shown_on(self, channel: Channel) -> bool {
@@ -216,12 +235,16 @@ impl Feature {
         }
     }
 
+    /// The feature named by `id`, including [`Feature::Settings`].
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|feature| feature.id() == id)
+    }
+
     /// The feature a document may change under `id`: none for an id this
     /// keeper does not know, nor for [`Feature::Settings`].
     fn configurable(id: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|feature| feature.id() == id && *feature != Self::Settings)
+        Self::from_id(id).filter(|feature| *feature != Self::Settings)
     }
 }
 
@@ -418,12 +441,42 @@ pub struct ChannelsDoc {
     choices: Choices<Option<Channel>>,
 }
 
+impl ChannelsDoc {
+    /// The channel chosen for all devices (the top-level `use` key).
+    #[must_use]
+    pub fn own_all(&self) -> Option<Channel> {
+        self.choices.base
+    }
+
+    /// The channel chosen in the device table matching `device`.
+    #[must_use]
+    pub fn own_device(&self, device: &DeviceFacts) -> Option<Channel> {
+        self.choices.for_device(device).copied().flatten()
+    }
+}
+
 /// A parsed [`FEATURES_KEY`] document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeaturesDoc {
     /// The organisation's only.
     locked: BTreeSet<Feature>,
     choices: Choices<BTreeMap<Feature, Stage>>,
+}
+
+impl FeaturesDoc {
+    /// The stage chosen for `feature` for all devices (`[features]`).
+    #[must_use]
+    pub fn own_all(&self, feature: Feature) -> Option<Stage> {
+        self.choices.base.get(&feature).copied()
+    }
+
+    /// The stage chosen for `feature` in the device table matching `device`.
+    #[must_use]
+    pub fn own_device(&self, device: &DeviceFacts, feature: Feature) -> Option<Stage> {
+        self.choices
+            .for_device(device)
+            .and_then(|stages| stages.get(&feature).copied())
+    }
 }
 
 /// A parsed [`CARD_KEY`] document.

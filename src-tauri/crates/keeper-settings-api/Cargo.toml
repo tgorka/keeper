@@ -24,5 +24,7 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
+# Preserves comments and untouched bytes when editing personal home documents.
+toml_edit = { workspace = true }
 # Bounds a document's nesting before `toml` parses it (`home`).
 toml_parser = { workspace = true }
