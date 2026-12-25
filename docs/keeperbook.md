@@ -31,7 +31,8 @@ network. **One element, one line** — bands, strokes, text boxes and pictures e
 
 - A **band** is a `<section>`, 40 units high. Its opening line, its elements and its closing line make up the page from top to bottom.
   Making room inserts empty bands (`<section id="…">` and `</section>`, two lines); what is below moves by itself.
-- An **element** stands in the band where it begins; `left` counts from the page, `top` from the band. It may reach over other bands.
+- An **element** stands in the band where it begins: a stroke where the nib first touched, a text box or a picture at its top edge.
+  `left` counts from the page, `top` from the band. It may reach over other bands.
 - A **stroke** is a centre line: `d` is one relative move and relative lines in whole tenths of a unit; the style scales the path by 0.1.
   `data-p` holds the pressure of each point, one character of `0-9a-zA-Z` for 0..1; without it the line is even.
 - `data-r` is the revision. A change of a stroke or a picture replaces its whole line with a higher one.
