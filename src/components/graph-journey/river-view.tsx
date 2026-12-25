@@ -47,6 +47,7 @@ import {
   Link2,
   ListFilter,
   MapPin,
+  MessageCircle,
   MoreHorizontal,
   Package,
   Pencil,
@@ -224,6 +225,8 @@ import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
 import { LaterSpike } from "./spike-later";
 import { Stone, type StonePlace } from "./stone";
+import type { TalkHostProps, TalkState } from "./talk/talk-host";
+import { LaterTalk } from "./talk/talk-later";
 import type { TopicAsk, TopicState } from "./topics";
 import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
@@ -238,6 +241,7 @@ import { WritingStone } from "./writing-stone";
 
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
+const NO_EDGES: readonly DrawnEdge[] = [];
 /** The opened stone's face, where its rows and controls are: `.journey-face`'s inset (`river.css`). */
 const faceRect = (
   { left, top, width, height }: Rect,
@@ -468,6 +472,9 @@ function JourneyMap(
       onScrollBank(delta: number): void;
       onSetBankOffset(offset: number): void;
       onReveal(): void;
+      /** The conversation, where somebody can be talked to; the map gives it its room. */
+      talk: Omit<TalkHostProps, "writing" | "size" | "inspector"> | null;
+      talkOpen: boolean;
     },
 ) {
   const {
@@ -549,6 +556,8 @@ function JourneyMap(
     [measured, id, bottomReserve, filled],
   );
   const browsing = writing !== null && found === null && place === null;
+  /** The open conversation stands where the preview and the neighbours do. */
+  const talking = writing !== null && props.talkOpen;
   const { flags: flagBoxes, room } = useMemo(
     () =>
       writing
@@ -1262,63 +1271,70 @@ function JourneyMap(
           face={placed.filter((p) => p.place === "river").map(renderStone)}
           upstream={placed.filter((p) => p.place === "parent").map(renderStone)}
           side={
-            <>
-              {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
-              {writing && previewNode && (
-                <LaterWritingPreview
-                  key={previewNode.id}
-                  node={previewNode}
-                  hit={previewHit}
-                  stone={previewStone}
-                  bounds={writing.side}
-                  canOpen={
-                    previewNode.kind === "Collection" ||
-                    previewNode.source !== undefined ||
-                    windowsOpen !== false
-                  }
-                  onOpen={() => {
-                    if (!previewHit) onActivate(previewNode.id, "right");
-                    else if (previewNode.kind === "Collection") onPickHit(previewHit);
-                    else onOpenRow(previewNode, previewHit.path);
-                  }}
-                  onMenu={(event) => {
-                    if (previewNode.kind === "Collection") {
-                      const card = previewStone ?? pageStone;
-                      if (previewHit)
-                        onStoneContextMenu(
+            talking ? null : (
+              <>
+                {placed.filter((p) => p.place === "right" || p.place === "source").map(renderStone)}
+                {writing && previewNode && (
+                  <LaterWritingPreview
+                    key={previewNode.id}
+                    node={previewNode}
+                    hit={previewHit}
+                    stone={previewStone}
+                    bounds={writing.side}
+                    canOpen={
+                      previewNode.kind === "Collection" ||
+                      previewNode.source !== undefined ||
+                      windowsOpen !== false
+                    }
+                    onOpen={() => {
+                      if (!previewHit) onActivate(previewNode.id, "right");
+                      else if (previewNode.kind === "Collection") onPickHit(previewHit);
+                      else onOpenRow(previewNode, previewHit.path);
+                    }}
+                    onMenu={(event) => {
+                      if (previewNode.kind === "Collection") {
+                        const card = previewStone ?? pageStone;
+                        if (previewHit)
+                          onStoneContextMenu(
+                            event,
+                            syntheticChildStone(previewHit, frame.focus, previewStone),
+                            "right",
+                          );
+                        else if (card) onStoneContextMenu(event, card, "right");
+                      } else
+                        onRowContextMenu(
                           event,
-                          syntheticChildStone(previewHit, frame.focus, previewStone),
-                          "right",
+                          previewNode,
+                          previewHit?.collection?.id ?? frame.focus,
+                          previewHit,
                         );
-                      else if (card) onStoneContextMenu(event, card, "right");
-                    } else
-                      onRowContextMenu(
-                        event,
-                        previewNode,
-                        previewHit?.collection?.id ?? frame.focus,
-                        previewHit,
-                      );
-                  }}
-                  onInspect={() => {
-                    if (previewHit) props.onInspectHit(previewHit);
-                  }}
-                />
-              )}
-              {place !== null && feature !== null && (
-                <feature.PlaceBank
-                  links={place.face.links}
-                  boxes={placeBoxes}
-                  onTarget={props.onNeighbour}
-                  driveOf={driveOf}
-                />
-              )}
-            </>
+                    }}
+                    onInspect={() => {
+                      if (previewHit) props.onInspectHit(previewHit);
+                    }}
+                  />
+                )}
+                {place !== null && feature !== null && (
+                  <feature.PlaceBank
+                    links={place.face.links}
+                    boxes={placeBoxes}
+                    onTarget={props.onNeighbour}
+                    driveOf={driveOf}
+                  />
+                )}
+              </>
+            )
           }
-          askBounds={writing?.ask}
+          ask={
+            props.talk !== null && (
+              <LaterTalk {...props.talk} writing={writing} size={size} inspector={bottomReserve} />
+            )
+          }
           edges={
             <RiverEdges
               key={riverId}
-              edges={edges}
+              // Their ends stand where the conversation is.
+              edges={talking ? NO_EDGES : edges}
               onName={props.onEdgeName}
               titleOf={props.edgeTitle}
             />
@@ -1392,7 +1408,8 @@ function JourneyMap(
             />
           </div>
         )}
-        {(!sources || !writing) &&
+        {!talking &&
+          (!sources || !writing) &&
           effectiveBank !== undefined &&
           effectiveBank.total > 0 &&
           (effectiveBank.total > slotCount || effectiveBank.below_priority > 0) && (
@@ -2677,6 +2694,19 @@ export default function RiverView({
     refuse: setRefusal,
     until: related?.anchor,
   });
+
+  // The conversation beside the stone: only where the person's companion is on and answers. It is
+  // about the selected row, else the folder they are in; a drive's top is about nothing. What it is
+  // comes after the map (`talk/talk-host.tsx`).
+  const companion = places.byId.get("companion");
+  const talkPort =
+    companion !== undefined && companion.reading.unknown !== "yet" ? shell?.talk : undefined;
+  const before =
+    selection?.node ??
+    (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);
+  const about = placeHere !== null || standing ? (picked?.placed?.node ?? null) : before;
+  const [talk, setTalk] = useState<TalkState | null>(null);
+  if (talkPort === undefined && talk !== null) setTalk(null);
   /** Everything an edge may join, by its id on the map. */
   const ends = useMemo(() => {
     const nodes = nodesOn([...(frame?.stones ?? []), ...river.bankCache.values()], selection?.node);
@@ -4298,6 +4328,18 @@ export default function RiverView({
         shortcut: searchChord,
         onSelect: () => searchRef.current?.open(),
       },
+      ...(talk === null
+        ? []
+        : [
+            {
+              kind: "item" as const,
+              id: "map-talk",
+              label: talk.label,
+              icon: <MessageCircle className="size-3.5" />,
+              shortcut: talk.shortcut,
+              onSelect: talk.turn,
+            },
+          ]),
       ...(current !== null
         ? [
             {
@@ -4711,6 +4753,19 @@ export default function RiverView({
                   freshLinks={fresh.links}
                   onBankShown={river.setBankShown}
                   onEdgeName={standing ? undefined : onEdgeName}
+                  talk={
+                    talkPort === undefined
+                      ? null
+                      : {
+                          port: talkPort,
+                          about,
+                          pinned: shell?.commands?.pinnedCompanion,
+                          covered: modalOpen,
+                          onState: setTalk,
+                          refuse: setRefusal,
+                        }
+                  }
+                  talkOpen={talk?.open === true}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={selectFile}
