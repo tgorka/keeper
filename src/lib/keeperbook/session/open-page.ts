@@ -1,4 +1,7 @@
-import { draftKey, pageDrafts } from "./drafts";
+/** The pages open in this window: one session for each, found again by whoever opens the page once more. */
+import { parsePage } from "../format";
+import { type Orphan, orphansOf } from "./journal";
+import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
 import {
   type DomainTarget,
   type FileEntry,
@@ -6,29 +9,38 @@ import {
   pageFiles,
   refusalOf,
 } from "./page-files";
-import { mergePages } from "./page-lines";
 import {
   logPage,
   type OpenedPage,
+  type Opening,
   orNull,
   Page,
   type PageSessionOptions,
   type Trouble,
 } from "./page-session";
+import { onPrincipal, principalNow } from "./principal";
+import { type FileText, recovered } from "./recover";
 import { type OpenFailureKind, PageOpenFailure } from "./sentences";
 
 /** A page is closed this long after its last user left: one that comes right back finds it open. */
 export const LINGER_MS = 300;
+/** How often a page that could be saved nowhere is asked again whether it may end. */
+const HELD_MS = 5_000;
 
 interface Shared {
-  readonly page: Promise<Page>;
+  readonly principal: string;
+  readonly target: DomainTarget;
+  readonly opening: Promise<Page>;
+  /** Once it is open. */
+  page: Page | null;
   users: number;
   /** Set while it closes. */
   ending: Promise<void> | null;
-  timer: ReturnType<typeof setTimeout> | null;
+  /** The close that waits for somebody who comes right back; called, it goes on. */
+  linger: (() => void) | null;
 }
 
-/** The pages open here, by their key: a page opened twice is one session, closed with its last user. */
+/** The pages open here, by whose they are and what they are: a page opened twice is one session. */
 const open = new Map<string, Shared>();
 const changed = new Set<() => void>();
 /** The entry the drive gave a page that began here, by the key it had: an older handle finds it. */
@@ -36,18 +48,15 @@ const became = new Map<string, string>();
 /** When a page was last written on in this window's sight: a file's own date comes after its live text. */
 const edited = new Map<string, number>();
 
-function moved(from: string, to: string): void {
-  const shared = open.get(from);
-  if (shared === undefined) return;
-  open.delete(from);
-  open.set(to, shared);
-  became.set(from, to.slice(to.lastIndexOf("\n") + 1));
-  pagesChanged();
-}
+const keyOf = (principal: string | null, target: DomainTarget, entryId: string): string =>
+  ownerOf(principal ?? "", target.server, target.domain, entryId);
 
 /** The entry a page has now: of one that began here, the one the drive gave it since. */
-export const presentId = (target: DomainTarget, entryId: string): string =>
-  became.get(draftKey(target.server, target.domain, entryId)) ?? entryId;
+export const presentId = (
+  target: DomainTarget,
+  entryId: string,
+  principal: string | null = principalNow(),
+): string => became.get(keyOf(principal, target, entryId)) ?? entryId;
 
 /** Tells the shelf that a page of this window changed what the shelf shows. */
 export function pagesChanged(): void {
@@ -66,113 +75,181 @@ const OPEN_FAILURE: Record<FileRefusal["kind"], OpenFailureKind> = {
   forbidden: "forbidden",
   too_large: "too_large",
   not_text: "not_text",
+  changed: "failed",
+  exists: "failed",
+  not_understood: "failed",
   other: "failed",
 };
+/** What a page that only this device has says of its file. */
+const TROUBLE: Partial<Record<FileRefusal["kind"], Trouble>> = {
+  gone: "gone",
+  forbidden: "lost",
+  not_held: "not_held",
+};
 
-async function openPage(options: PageSessionOptions): Promise<Page> {
-  const drafts = options.drafts ?? pageDrafts();
-  const files = pageFiles(options.client, options.target, options.reads);
+async function openPage(
+  options: PageSessionOptions,
+  principal: string,
+  onEntry: (entryId: string) => void,
+): Promise<Page> {
+  const { client, target, entryId } = options;
+  const { store = journalStore(), locks = journalLocks() } = options;
+  const files = pageFiles(client, target, options.reads);
   const createModel = options.createModel ?? (await import("../page-model")).createPageModel;
-  const key = draftKey(options.target.server, options.target.domain, options.entryId);
-  const draft = await drafts.get(key).catch((error: unknown) => {
-    logPage(error);
-    return null;
-  });
-  const ready = { ...options, drafts, files };
-  if (draft !== null && draft.birth !== null) {
-    const { base, text, birth } = draft;
-    const queued = draft.queued ?? null;
-    const none = { draft, trouble: null, offline: queued !== null, stat: null, queued };
-    return new Page(ready, { model: createModel(text), base, birth, ...none }, moved);
-  }
-  let read: { stat: FileEntry | null; text: string } | null = null;
-  let refusal: FileRefusal | null = null;
+  // A name of its own for every time a page is opened: another window finds what this one left behind.
+  const writer = crypto.randomUUID();
+  const release = await locks.hold(writer);
+  let orphans: Orphan[] = [];
   try {
-    await files.bring(options.entryId);
-    const stat = await files.stat(options.entryId).catch((error: unknown) => {
+    const owner = ownerOf(principal, target.server, target.domain, entryId);
+    orphans = await orphansOf(store, locks, owner, principal).catch((error: unknown): Orphan[] => {
       logPage(error);
-      return null;
+      return [];
     });
-    read = { stat, text: await files.text(options.entryId) };
-  } catch (error: unknown) {
-    refusal = refusalOf(error);
-  }
-  if (read === null) {
+    const begun = orphans.find(({ head }) => head.unborn)?.head;
+    let file: FileText | null = null;
+    let stat: FileEntry | null = null;
+    let refusal: FileRefusal | null = null;
+    // What this device named itself is on no drive.
+    if (begun === undefined || !entryId.startsWith("new-")) {
+      try {
+        await files.bring(entryId);
+        stat = await files.stat(entryId);
+        const { revision, contentId } = stat;
+        file = { revision, contentId, text: await files.text(entryId) };
+      } catch (error: unknown) {
+        refusal = refusalOf(error);
+      }
+    }
     const kind = refusal?.kind ?? "other";
+    const now = recovered(file, orphans);
     // What was written here is shown whatever became of the file.
-    if (draft === null) throw new PageOpenFailure(OPEN_FAILURE[kind]);
-    const trouble: Trouble =
-      kind === "gone"
-        ? "gone"
-        : kind === "forbidden"
-          ? "lost"
-          : kind === "not_held"
-            ? "not_held"
-            : null;
-    return new Page(
-      ready,
-      {
-        model: createModel(draft.text),
-        base: draft.base,
-        birth: null,
-        draft,
-        trouble,
-        offline: trouble === null,
-        stat: null,
-        queued: draft.queued ?? null,
-      },
-      moved,
-    );
+    if (now === null) throw new PageOpenFailure(OPEN_FAILURE[kind]);
+    const unborn = begun !== undefined && file === null;
+    const last = orphans[orphans.length - 1]?.head;
+    const model = createModel(now.text);
+    const opening: Opening = {
+      ...now,
+      model,
+      file,
+      unborn,
+      mark: begun?.mark ?? parsePage(now.text).bands[0].id,
+      place: stat ?? begun?.place ?? last?.place ?? null,
+      trouble: file !== null || unborn ? null : (TROUBLE[kind] ?? null),
+      offline: file === null && kind === "offline",
+      orphans,
+    };
+    const parts = { principal, store, locks, files, writer, release };
+    return new Page(options, parts, opening, onEntry);
+  } catch (error: unknown) {
+    for (const one of orphans) one.release();
+    release();
+    throw error;
   }
-  const text = draft === null ? read.text : mergePages(draft.base, draft.text, read.text);
-  return new Page(
-    ready,
-    {
-      model: createModel(text),
-      base: read.text,
-      birth: null,
-      draft,
-      trouble: null,
-      offline: false,
-      stat: read.stat,
-      queued: draft?.queued ?? null,
+}
+
+let watching = false;
+/** Nobody sees or sends another account's pages: whatever is open ends here, its journal stays. */
+function watchPrincipal(): void {
+  if (watching) return;
+  watching = true;
+  onPrincipal((principal) => {
+    for (const [key, shared] of [...open]) {
+      if (shared.principal === principal) continue;
+      open.delete(key);
+      void shared.opening.then((page) => page.suspend()).catch(logPage);
+    }
+    pagesChanged();
+  });
+}
+
+function begin(options: PageSessionOptions, principal: string, key: string): Shared {
+  const moved = (entryId: string) => {
+    // A copy: what is put into the map while it is walked would be walked too.
+    for (const [from, shared] of [...open]) {
+      if (shared !== mine) continue;
+      open.delete(from);
+      open.set(keyOf(principal, options.target, entryId), mine);
+      became.set(from, entryId);
+    }
+    pagesChanged();
+  };
+  const mine: Shared = {
+    principal,
+    target: options.target,
+    opening: openPage(options, principal, moved),
+    page: null,
+    users: 0,
+    ending: null,
+    linger: null,
+  };
+  open.set(key, mine);
+  mine.opening.then(
+    (page) => {
+      mine.page = page;
     },
-    moved,
+    // Whoever asked for it is told.
+    () => forget(mine),
   );
+  return mine;
+}
+
+function forget(shared: Shared): void {
+  for (const [at, one] of open) if (one === shared) open.delete(at);
+}
+
+/** Ends a page nobody uses. One whose work neither drive nor device took goes on, and is found on the shelf. */
+async function end(shared: Shared): Promise<void> {
+  const page = await shared.opening;
+  const at = keyOf(shared.principal, shared.target, page.entryId);
+  edited.set(at, Math.max(page.editedMs, edited.get(at) ?? 0));
+  const over = await page.close();
+  if (over) forget(shared);
+  else {
+    setTimeout(() => {
+      if (shared.users === 0 && shared.ending === null) endSoon(shared);
+    }, HELD_MS);
+  }
+  pagesChanged();
+}
+
+function endSoon(shared: Shared): Promise<void> {
+  shared.ending = end(shared)
+    .catch(logPage)
+    .finally(() => {
+      shared.ending = null;
+    });
+  return shared.ending;
 }
 
 /**
  * Opens the page `entryId`: from its file, with what this device kept of it unsent, live as soon as
- * the server answers. Resolves before that, and never waits for a connection a draft can do without.
+ * the server answers. Resolves before that, and never waits for a connection a journal can do without.
  *
  * @throws {PageOpenFailure} with a sentence for the person, when there is nothing to show.
  */
 export async function openPageSession(asked: PageSessionOptions): Promise<OpenedPage> {
-  const options = { ...asked, entryId: presentId(asked.target, asked.entryId) };
-  const key = draftKey(options.target.server, options.target.domain, options.entryId);
+  watchPrincipal();
+  const principal = asked.principal === undefined ? principalNow() : asked.principal;
+  // Nobody is signed in: nothing is read, shown or sent.
+  if (principal === null) throw new PageOpenFailure("not_held");
+  const options = { ...asked, entryId: presentId(asked.target, asked.entryId, principal) };
+  const key = keyOf(principal, options.target, options.entryId);
   let shared = open.get(key);
   while (shared?.ending != null) {
-    // Its last strokes go to the draft first: two sessions never write one page at once.
+    // Its last strokes go to the journal first: two sessions never write one page at once.
     await shared.ending;
     shared = open.get(key);
   }
-  if (shared === undefined) {
-    shared = { page: openPage(options), users: 0, ending: null, timer: null };
-    open.set(key, shared);
-  }
-  const mine = shared;
+  const mine = shared ?? begin(options, principal, key);
   mine.users += 1;
-  if (mine.timer !== null) clearTimeout(mine.timer);
-  mine.timer = null;
-  const forget = () => {
-    for (const [at, one] of open) if (one === mine) open.delete(at);
-  };
+  // Whoever left it is not kept waiting for the end that does not come now.
+  mine.linger?.();
   let page: Page;
   try {
-    page = await mine.page;
+    page = await mine.opening;
   } catch (error: unknown) {
     mine.users -= 1;
-    forget();
     throw error;
   }
   let leaving: Promise<void> | null = null;
@@ -206,16 +283,16 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
         await page.flush();
         if (mine.users > 0) return;
         await new Promise<void>((resolve) => {
-          mine.timer = setTimeout(resolve, LINGER_MS);
+          const timer = setTimeout(resolve, LINGER_MS);
+          const before = mine.linger;
+          mine.linger = () => {
+            clearTimeout(timer);
+            before?.();
+            resolve();
+          };
         });
-        if (mine.users > 0 || mine.ending !== null) return;
-        const at = draftKey(options.target.server, options.target.domain, page.entryId);
-        edited.set(at, Math.max(page.editedMs, edited.get(at) ?? 0));
-        mine.ending = page.close().finally(() => {
-          forget();
-          pagesChanged();
-        });
-        await mine.ending;
+        if (mine.users > 0) return;
+        await (mine.ending ?? endSoon(mine));
       })();
       return leaving;
     },
@@ -223,17 +300,34 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
 }
 
 /** The page, if it is open in this window: for whoever wants its text as it is now. */
-export async function openedText(target: DomainTarget, entryId: string): Promise<string | null> {
-  const shared = open.get(draftKey(target.server, target.domain, entryId));
+export async function openedText(
+  target: DomainTarget,
+  entryId: string,
+  principal: string | null = principalNow(),
+): Promise<string | null> {
+  const shared = open.get(keyOf(principal, target, entryId));
   if (shared === undefined) return null;
-  const page = await shared.page.catch(orNull(logPage));
+  const page = await shared.opening.catch(orNull(logPage));
   return page?.model.text ?? null;
 }
 
+/** The pages of this window with work the drive may lack, those too that this device could not keep. */
+export function unsentHere(principal: string | null = principalNow()): JournalHead[] {
+  return [...open.values()].flatMap(({ page, principal: whose }) =>
+    page !== null && whose === principal && page.journal.holdsWork ? [page.journal.head] : [],
+  );
+}
+
 /** When this window last saw the page written on; 0 for never. */
-export const editedHere = (target: DomainTarget, entryId: string): number =>
-  edited.get(draftKey(target.server, target.domain, entryId)) ?? 0;
+export const editedHere = (
+  target: DomainTarget,
+  entryId: string,
+  principal: string | null = principalNow(),
+): number => edited.get(keyOf(principal, target, entryId)) ?? 0;
 
 /** Whether the page is open in this window. */
-export const isPageOpen = (target: DomainTarget, entryId: string): boolean =>
-  open.has(draftKey(target.server, target.domain, entryId));
+export const isPageOpen = (
+  target: DomainTarget,
+  entryId: string,
+  principal: string | null = principalNow(),
+): boolean => open.has(keyOf(principal, target, entryId));

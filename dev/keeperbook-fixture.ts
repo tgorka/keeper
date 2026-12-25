@@ -103,7 +103,7 @@ function adaWrites(id: string): void {
   let written = 0;
   const timer = setInterval(() => {
     const row = drive.live.get(id);
-    if (row === undefined || row.watchers.size === 0) {
+    if (row === undefined || !drive.watched(id)) {
       clearInterval(timer);
       writers.delete(id);
       return;
@@ -115,11 +115,9 @@ function adaWrites(id: string): void {
     const model = createPageModel(row.text);
     const stroke = scribble(band.id, 420, 8, "green", 6);
     model.apply({ kind: "add", elements: [stroke] });
-    row.text = model.text;
-    row.version += 1;
     const at = lineOfElement(model.text, stroke.id);
     const place = { anchor: at?.from, head: at?.to, updated_at_ms: Date.now() };
-    drive.follow(id, { text: model.text, peers: [{ ...ADA, ...place }] });
+    drive.liveEdit(id, model.text, { peers: [{ ...ADA, ...place }] });
   }, 2_500);
   writers.set(id, timer);
 }

@@ -32,4 +32,6 @@ export function safeName(typed: string): string | null {
 }
 
 /** As a drive compares names: two that differ in case or Unicode form alone are one. */
-export const foldName = (name: string): string => name.normalize("NFC").toLowerCase();
+export const foldName = (name: string): string =>
+  // Up first: `Straße` and `STRASSE` are one name to the drive.
+  name.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");

@@ -1,6 +1,7 @@
 /** A page's pictures (KB/AD-6, K1-REQ-06): small enough, named by content, kept while offline. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { FakeDrive, type MemoryDrafts, memoryDrafts, TARGET } from "./fake-drive";
+import { FakeDrive, TARGET } from "./fake-drive";
+import { MemoryDisk } from "./memory-store";
 import { pageFiles } from "./page-files";
 import {
   PICTURE_MAX_SIDE,
@@ -30,20 +31,20 @@ const tools = (
 };
 
 let drive: FakeDrive;
-let drafts: MemoryDrafts;
+let disk: MemoryDisk;
 const pictures = (page = "page") =>
   pagePictures({
     target: TARGET,
     files: pageFiles(drive.client, TARGET, drive.reads),
-    drafts,
-    page,
+    store: disk,
+    owners: () => [page],
     tools: tools({ width: 10, height: 10, transparent: false }, ({ type }) => blobOf(9, type)),
     folder: async () => ({ drive: "main", path: "wiki/notebooks/Work" }),
   });
 
 beforeEach(() => {
   drive = new FakeDrive();
-  drafts = memoryDrafts();
+  disk = new MemoryDisk();
   for (const folder of ["wiki", "wiki/notebooks", "wiki/notebooks/Work"]) drive.folders.add(folder);
   let n = 0;
   URL.createObjectURL = () => {
@@ -120,7 +121,7 @@ describe("a page's pictures", () => {
     expect([...drive.files.values()].map((one) => one.path)).toEqual([
       `wiki/notebooks/Work/${src}`,
     ]);
-    expect(drafts.blobs.size).toBe(0);
+    expect(disk.picturesKept.size).toBe(0);
     // Somebody else's window shows it from its own copy.
     expect(await pictures("other").url(src)).toContain("keeper-hq-file");
     expect(await pictures("other").url("assets/none.png")).toBeNull();
@@ -147,9 +148,9 @@ describe("a page's pictures", () => {
     const again = pictures();
     expect(await again.url(src)).toMatch(/^blob:/);
     expect(await again.send()).toBe(false);
-    drive.offline = false;
+    drive.back();
     expect(await again.send()).toBe(true);
     expect(drive.files.size).toBe(1);
-    expect(drafts.blobs.size).toBe(0);
+    expect(disk.picturesKept.size).toBe(0);
   });
 });
