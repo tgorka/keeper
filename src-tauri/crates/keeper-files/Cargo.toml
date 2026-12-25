@@ -84,7 +84,7 @@ keeper-testkit = { path = "../keeper-testkit" }
 keeper-replica = { path = "../keeper-replica" }
 # Who may start a removal is asked through the real dispatcher.
 keeper-runtime = { path = "../keeper-runtime" }
-syncular-ssp2 = "0.97.0"
+syncular-ssp2 = "=0.97.0"
 tungstenite = "0.30"
 tempfile = { workspace = true }
 toml = { workspace = true }
