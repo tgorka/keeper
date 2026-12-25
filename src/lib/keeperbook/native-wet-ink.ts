@@ -43,16 +43,26 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
   if (!on || holder !== self) {
     return null;
   }
+  let up = true;
   const mine = (step: WetInkStepVm): void => {
-    if (holder === self) {
+    if (up && holder === self) {
       void say(step);
     }
   };
   return {
-    setStyle: (style) => mine(lookOf(style)),
+    setStyle: (style) => {
+      // A page that was hidden let the layer go and takes it again, unless another page has it.
+      if (!up && holder === null) {
+        up = true;
+        holder = self;
+        void say({ kind: "start" });
+      }
+      mine(lookOf(style));
+    },
     dried: () => mine({ kind: "dried" }),
     release: () => {
       mine({ kind: "release" });
+      up = false;
       if (holder === self) {
         holder = null;
       }

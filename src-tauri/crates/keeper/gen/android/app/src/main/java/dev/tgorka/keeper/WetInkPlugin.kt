@@ -127,6 +127,7 @@ class WetInkPlugin(private val activity: Activity) : Plugin(activity) {
             ceil((it.y + it.height) * ratio).toInt(),
           )
         },
+      ratio = ratio.toFloat(),
     )
   }
 }

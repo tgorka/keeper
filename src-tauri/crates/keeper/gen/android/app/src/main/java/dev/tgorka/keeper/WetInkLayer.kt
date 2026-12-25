@@ -23,6 +23,7 @@ import androidx.input.motionprediction.MotionEventPredictor
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 
 /** How the next stroke looks and where it may show, in the WebView's own pixels. */
@@ -35,6 +36,8 @@ class WetInkLook(
   val area: Rect,
   /** Bars and menus over the page: no stroke begins there and none shows there. */
   val holes: List<Rect>,
+  /** The screen's pixels for one of the page's (CSS). */
+  val ratio: Float,
 ) {
   /** Only the highlighter is translucent, and it alone keeps one width. */
   val marker: Boolean
@@ -222,12 +225,14 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
     device = event.deviceId
     record(event)
     val stroke = Stroke(style)
+    // On an empty layer the first step draws the whole surface again: whatever
+    // the renderer did to its buffer while nobody wrote, this stroke starts on a
+    // true one. Beside a stroke that still dries, nothing but its own dot moves.
+    val empty = strokes.isEmpty()
     strokes.add(stroke)
     current = stroke
-    stroke.add(x, y, event.getPressure(index))
-    // The first step draws the whole surface again: whatever the renderer did
-    // to its buffer while nobody wrote, this stroke starts on a true one.
-    render(null)
+    stroke.add(x, y, style.widthAt(event.getPressure(index)))
+    render(if (empty) null else stroke.changed(0, null))
   }
 
   private fun move(event: MotionEvent) {
@@ -258,11 +263,13 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
       drop(listOf(stroke))
       return
     }
+    val from = stroke.count
     take(stroke, event, index)
+    val before = stroke.tail
     stroke.tail = null
     stroke.liftedAt = SystemClock.uptimeMillis()
     current = null
-    render(null)
+    render(stroke.changed(from, before))
     webView.postDelayed({ drop(listOf(stroke)) }, SAFETY_MS)
   }
 
@@ -274,13 +281,15 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
       stroke.add(
         event.getHistoricalX(index, at) - origin[0],
         event.getHistoricalY(index, at) - origin[1],
-        event.getHistoricalPressure(index, at),
+        stroke.look.widthAt(event.getHistoricalPressure(index, at)),
       )
     }
+    // A pen that lifts presses no more: its last place is as wide as the one before.
+    val lifts = event.actionMasked != MotionEvent.ACTION_MOVE
     stroke.add(
       event.getX(index) - origin[0],
       event.getY(index) - origin[1],
-      event.getPressure(index),
+      if (lifts) stroke.lastWidth else stroke.look.widthAt(event.getPressure(index)),
     )
   }
 
@@ -296,7 +305,12 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
   /** Where the pen will be when this frame shows: drawn, taken back, never kept. */
   private fun predicted(): Tail? {
     val stroke = current ?: return null
-    val guess = predictor?.predict() ?: return null
+    val guess =
+      try {
+        predictor?.predict()
+      } catch (error: IllegalArgumentException) {
+        null
+      } ?: return null
     try {
       val index = guess.findPointerIndex(pointer)
       if (index < 0) {
@@ -349,8 +363,15 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
     if (current in gone) {
       current = null
     }
-    if (strokes.removeAll(gone.toSet())) {
+    val drawn = gone.filter { it in strokes }
+    if (drawn.isEmpty()) {
+      return
+    }
+    strokes.removeAll(drawn.toSet())
+    if (strokes.isEmpty()) {
       render(null)
+    } else {
+      drawn.forEach { render(it.changed(0, it.tail, it.count)) }
     }
   }
 
@@ -428,7 +449,41 @@ private class Picture(
   fun y(at: Int) = if (at < count) ys[at] else tail!!.ys[at - count]
 
   fun width(at: Int) = if (at < count) widths[at] else tail!!.widths[at - count]
+
+  /**
+   * Point [at] without the pen's tremble, as `smoothed` in
+   * `src/lib/keeperbook/ink/finish.ts` has it: into [out] as x, y and width.
+   */
+  fun smoothed(at: Int, out: FloatArray) {
+    val reach = minOf(SMOOTH_REACH, at, size - 1 - at)
+    var x = 0f
+    var y = 0f
+    var width = 0f
+    var sum = 0f
+    for (k in -reach..reach) {
+      val weight = KERNEL[abs(k)]
+      x += x(at + k) * weight
+      y += y(at + k) * weight
+      width += width(at + k) * weight
+      sum += weight
+    }
+    val dx = x / sum - x(at)
+    val dy = y / sum - y(at)
+    val moved = hypot(dx, dy)
+    val most = 0.75f * look.ratio
+    val by = if (moved > most) most / moved else 1f
+    out[0] = x(at) + dx * by
+    out[1] = y(at) + dy * by
+    out[2] = width / sum
+  }
 }
+
+/** How many points before and after a point its smoothed place depends on. */
+private const val SMOOTH_REACH = 2
+private val KERNEL = floatArrayOf(6f, 4f, 1f)
+
+/** How far ink may lie from the straight line between two points. */
+private fun margin(length: Float, width: Float) = width / 2 + length / 8 + 4
 
 private class Stroke(val look: WetInkLook) {
   private var xs = FloatArray(256)
@@ -443,8 +498,10 @@ private class Stroke(val look: WetInkLook) {
   /** Dry on the page, and only waiting for the page's frame. */
   var leaving = false
 
-  fun add(x: Float, y: Float, pressure: Float) {
-    val width = look.widthAt(pressure)
+  val lastWidth: Float
+    get() = widths[count - 1]
+
+  fun add(x: Float, y: Float, width: Float) {
     if (
       count > 0 &&
         abs(x - xs[count - 1]) < 0.1f &&
@@ -467,19 +524,16 @@ private class Stroke(val look: WetInkLook) {
   fun picture() = Picture(look, xs, ys, widths, count, tail)
 
   /**
-   * What the points from [from] on changed: they bend the curve from two points
-   * back, and the last guess ([before]) is taken away.
+   * What the points from [from] on changed: they move the smoothed places of two
+   * points before them and the curves beside those, and the last guess
+   * ([before], drawn when the stroke had [had] points) is taken away.
    */
-  fun changed(from: Int, before: Tail?): Rect {
+  fun changed(from: Int, before: Tail?, had: Int = from): Rect {
+    val first = max(0, from - SMOOTH_REACH - 2)
     val rect = Bounds()
-    val now = picture()
-    for (at in max(0, from - 2) until now.size) {
-      rect.add(now.x(at), now.y(at), now.width(at))
-    }
+    rect.along(picture(), first)
     if (before != null) {
-      for (at in before.xs.indices) {
-        rect.add(before.xs[at], before.ys[at], before.widths[at])
-      }
+      rect.along(Picture(look, xs, ys, widths, had, before), first)
     }
     return rect.toRect()
   }
@@ -491,12 +545,19 @@ private class Bounds {
   private var right = -Float.MAX_VALUE
   private var bottom = -Float.MAX_VALUE
 
-  fun add(x: Float, y: Float, width: Float) {
-    val r = width / 2 + 2
-    left = minOf(left, x - r)
-    top = minOf(top, y - r)
-    right = maxOf(right, x + r)
-    bottom = maxOf(bottom, y + r)
+  /** Everything [stroke] may have drawn from its point [first] on. */
+  fun along(stroke: Picture, first: Int) {
+    for (at in first until stroke.size) {
+      val next = minOf(at + 1, stroke.size - 1)
+      val length = hypot(stroke.x(next) - stroke.x(at), stroke.y(next) - stroke.y(at))
+      val r = margin(length, max(stroke.width(at), stroke.width(next)))
+      for (end in intArrayOf(at, next)) {
+        left = minOf(left, stroke.x(end) - r)
+        top = minOf(top, stroke.y(end) - r)
+        right = maxOf(right, stroke.x(end) + r)
+        bottom = maxOf(bottom, stroke.y(end) + r)
+      }
+    }
   }
 
   fun toRect() =
@@ -541,7 +602,15 @@ private fun draw(canvas: Canvas, frame: Frame) {
   canvas.restore()
 }
 
-/** The stroke as curves between the middles of its points, each as wide as its pressure. */
+/** From this turn on a point is a corner and stays one: the cosine of 75 degrees. */
+private const val CORNER = 0.25881904f
+
+/**
+ * The line the page draws (`curveThrough` in `src/lib/keeperbook/ink/curve.ts`):
+ * chordal Catmull-Rom through the smoothed points, straight into corners. Each
+ * piece leaves its chord by a cubic, so one Bézier is that piece exactly; it is
+ * as wide as its two ends are on average.
+ */
 private fun drawStroke(canvas: Canvas, stroke: Picture, changed: Rect?) {
   ink.color = stroke.look.color
   val last = stroke.size - 1
@@ -553,29 +622,73 @@ private fun drawStroke(canvas: Canvas, stroke: Picture, changed: Rect?) {
     canvas.drawPoint(stroke.x(0), stroke.y(0), ink)
     return
   }
-  var fromX = stroke.x(0)
-  var fromY = stroke.y(0)
-  for (at in 0..last) {
-    val x = stroke.x(at)
-    val y = stroke.y(at)
-    val toX = if (at == last) x else (x + stroke.x(at + 1)) / 2
-    val toY = if (at == last) y else (y + stroke.y(at + 1)) / 2
-    val width = stroke.width(at)
-    val r = width / 2 + 2
-    val crosses =
-      changed == null ||
-        (minOf(fromX, x, toX) - r < changed.right &&
-          maxOf(fromX, x, toX) + r > changed.left &&
-          minOf(fromY, y, toY) - r < changed.bottom &&
-          maxOf(fromY, y, toY) + r > changed.top)
-    if (crosses) {
-      ink.strokeWidth = width
-      curve.rewind()
-      curve.moveTo(fromX, fromY)
-      curve.quadTo(x, y, toX, toY)
-      canvas.drawPath(curve, ink)
+  for (at in 0 until last) {
+    if (changed != null && !near(stroke, at, changed)) {
+      continue
     }
-    fromX = toX
-    fromY = toY
+    for (k in 0 until 4) {
+      if (at - 1 + k in 0..last) {
+        stroke.smoothed(at - 1 + k, around[k])
+      }
+    }
+    val (px, py, pw) = around[1]
+    val (qx, qy, qw) = around[2]
+    val h = hypot(qx - px, qy - py)
+    ink.strokeWidth = (pw + qw) / 2
+    if (h == 0f) {
+      canvas.drawPoint(px, py, ink)
+      continue
+    }
+    val ux = (qx - px) / h
+    val uy = (qy - py) / h
+    val start = if (at == 0) 0f else across(around[0], around[1], around[2], ux, uy)
+    val end = if (at + 1 == last) 0f else across(around[1], around[2], around[3], ux, uy)
+    val a = h * start / 3
+    val b = -h * end / 3
+    curve.rewind()
+    curve.moveTo(px, py)
+    curve.cubicTo(
+      px + ux * h / 3 - uy * a,
+      py + uy * h / 3 + ux * a,
+      px + ux * h * 2 / 3 - uy * b,
+      py + uy * h * 2 / 3 + ux * b,
+      qx,
+      qy,
+    )
+    canvas.drawPath(curve, ink)
   }
+}
+
+private val around = Array(4) { FloatArray(3) }
+
+private fun near(stroke: Picture, at: Int, changed: Rect): Boolean {
+  val x0 = stroke.x(at)
+  val y0 = stroke.y(at)
+  val x1 = stroke.x(at + 1)
+  val y1 = stroke.y(at + 1)
+  val r = margin(hypot(x1 - x0, y1 - y0), max(stroke.width(at), stroke.width(at + 1)))
+  return minOf(x0, x1) - r < changed.right &&
+    maxOf(x0, x1) + r > changed.left &&
+    minOf(y0, y1) - r < changed.bottom &&
+    maxOf(y0, y1) + r > changed.top
+}
+
+/** The curve's slope at [b], measured across the chord ([ux], [uy]); 0 at a corner. */
+private fun across(a: FloatArray, b: FloatArray, c: FloatArray, ux: Float, uy: Float): Float {
+  val before = hypot(b[0] - a[0], b[1] - a[1])
+  val after = hypot(c[0] - b[0], c[1] - b[1])
+  if (before == 0f || after == 0f) {
+    return 0f
+  }
+  val ax = (b[0] - a[0]) / before
+  val ay = (b[1] - a[1]) / before
+  val cx = (c[0] - b[0]) / after
+  val cy = (c[1] - b[1]) / after
+  if (ax * cx + ay * cy < CORNER) {
+    return 0f
+  }
+  val weight = after / (before + after)
+  val mx = ax * weight + cx * (1 - weight)
+  val my = ay * weight + cy * (1 - weight)
+  return (my * ux - mx * uy).coerceIn(-0.5f, 0.5f)
 }

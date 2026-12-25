@@ -64,9 +64,23 @@ describe("nativeWetInk", () => {
     await settle();
     expect(kinds()).toEqual(["start", "start", "look"]);
     second?.release();
-    second?.setStyle(STYLE);
+    second?.dried();
     await settle();
     expect(kinds()).toEqual(["start", "start", "look", "release"]);
+  });
+
+  it("comes back with a page that was hidden, but not over another page", async () => {
+    const page = await nativeWetInk();
+    page?.release();
+    page?.setStyle(STYLE);
+    await settle();
+    expect(kinds()).toEqual(["start", "release", "start", "look"]);
+    page?.release();
+    const other = await nativeWetInk();
+    page?.setStyle(STYLE);
+    other?.dried();
+    await settle();
+    expect(kinds().slice(4)).toEqual(["release", "start", "dried"]);
   });
 
   it("gives the layer to the page that asked last", async () => {
