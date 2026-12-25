@@ -1,12 +1,11 @@
-/** From a file somewhere in keeper to the page it is. Small: every surface that opens files has it. */
-import { type CoreClient, coreClient } from "@/lib/core";
+/**
+ * From a file somewhere in keeper to the page it is. Small: every surface that opens files has it, also the windows that
+ * have no shell; what goes to a view of the shell is in `open-in-keeperbook.ts`.
+ */
+import type { CoreClient } from "@/lib/core";
 import type { FilesLsAnswer } from "@/lib/core/gen/modules/files";
-import { logFailure } from "@/lib/failure";
-import { goToView } from "@/lib/go-to-view";
 import { filesDriveOf } from "@/lib/ipc/client";
-import { phoneSurfaceFor } from "@/lib/phone-surfaces";
-import { capabilitiesStore } from "@/lib/stores/capabilities";
-import { keeperbookStore, type PagePlace } from "@/lib/stores/keeperbook";
+import type { PagePlace } from "@/lib/stores/keeperbook";
 import type { ViewerFile } from "@/lib/viewers/types";
 import { foldName, pageTitle } from "./page-name";
 
@@ -49,26 +48,4 @@ export async function placeOfFile(client: CoreClient, file: ViewerFile): Promise
     after = answer.next ?? null;
   } while (after !== null);
   return null;
-}
-
-/**
- * On a phone or a tablet: the page `entryId` in Keeperbook itself, which gives it the whole screen.
- * `false` where Keeperbook is not shown there, and nothing happened.
- */
-export async function openInKeeperbook(
-  domain: string,
-  entryId: string,
-  name: string,
-): Promise<boolean> {
-  const { capabilities } = capabilitiesStore.getState();
-  if (phoneSurfaceFor("keeperbook", capabilities) === null) return false;
-  try {
-    const server = await serverOf(coreClient(), domain);
-    if (server === null) return false;
-    keeperbookStore.getState().openPage({ server, domain, entryId, title: pageTitle(name) });
-    return goToView("keeperbook");
-  } catch (error: unknown) {
-    logFailure("keeperbook.open")(error);
-    return false;
-  }
 }

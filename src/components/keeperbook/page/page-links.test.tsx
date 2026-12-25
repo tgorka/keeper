@@ -9,7 +9,7 @@ const outside = vi.hoisted(() => ({
   openKeeperLink: vi.fn(async (_link: string) => true),
 }));
 vi.mock("@/lib/notes/follow-link", () => ({ followExternalUrl: outside.followExternalUrl }));
-vi.mock("@/lib/links/open-link", () => ({ openKeeperLink: outside.openKeeperLink }));
+vi.mock("@/lib/links/link-opener", () => ({ pressLink: outside.openKeeperLink }));
 vi.mock("../canvas/page-surface", async () => await import("./test/fake-surface"));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
