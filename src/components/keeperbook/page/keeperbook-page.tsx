@@ -1,0 +1,1050 @@
+/**
+ * An open Keeperbook page: its window with the header, the tools, the menus, the words and the pictures. The surface
+ * (`../canvas`) draws the ink and reads the pointers; the session keeps the text. Design: DESIGN-keeperbook §1-5, 7, 8.
+ */
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  type Ref,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useStore } from "zustand";
+import { logFailure } from "@/lib/failure";
+import { newElementId } from "@/lib/keeperbook/format";
+import { TEMPLATES } from "@/lib/keeperbook/templates";
+import type {
+  PageView,
+  ScreenBox,
+  SurfaceGesture,
+  SurfaceHandle,
+  ToolId,
+} from "@/lib/keeperbook/tools";
+import {
+  BOARD_WIDTH,
+  type ImageElement,
+  PAGE_ROOMY_BYTES,
+  PAGE_WIDTH,
+  type PageElement,
+  type PageOp,
+  type PageSession,
+  type PageTemplate,
+  type TextElement,
+} from "@/lib/keeperbook/types";
+import { createPageTools, toolStateOf } from "@/lib/keeperbook/ui/page-tools";
+import { cn } from "@/lib/utils";
+import { PageSurface } from "../canvas";
+import type { PeerSign } from "../canvas/peer-mark";
+import { ChromeButton } from "./chrome-button";
+import { ChromePopover } from "./chrome-popover";
+import { ContentsPanel } from "./contents-panel";
+import { FloatingBar } from "./floating-bar";
+import { PageHistory } from "./history";
+import { Icon } from "./icons";
+import { PageLookProvider, pageColor, usePaperTheme } from "./look";
+import { MorePanel } from "./more-panel";
+import { NoticeStrip } from "./notice-strip";
+import {
+  boxOf,
+  growthFor,
+  moved,
+  type PageBox,
+  placeAt,
+  reachesPast,
+  resized,
+  topOf,
+} from "./page-geometry";
+import { headerRoom, PageHeader, type PageMenu } from "./page-header";
+import { PaperPanel } from "./paper-panel";
+import { type Person, peopleOf } from "./people";
+import { PeoplePanel } from "./people-panel";
+import { PersonSign } from "./person-mark";
+import {
+  isPicture,
+  openPicture,
+  PendingPicture,
+  PICTURE_TYPES,
+  Picture,
+  type PictureTrouble,
+  pictureBox,
+  TroubleBox,
+} from "./pictures";
+import { Rail, TOOL_NAMES } from "./rail";
+import { RenamePanel } from "./rename-panel";
+import { continuedTitle, type Notice, type NoticeAction, pageNotice } from "./save-state";
+import { TextBox } from "./text-boxes";
+import { type EditedBox, TextEditor } from "./text-editor";
+import { EraserPanel, MarkerPanel, PenPanel, ROOM_HINT, RoomPanel } from "./tool-panels";
+import { useFold } from "./use-fold";
+import { usePageDoc, useSaveLabel, useSessionState } from "./use-session";
+import { ZoomStrip, zoomBy } from "./zoom-strip";
+
+export interface NextPage {
+  readonly template: PageTemplate;
+  /** `{title} · {n}` when the new page goes on from this one; `null` for a page of its own. */
+  readonly title: string | null;
+}
+
+export interface PageHandle {
+  /** Takes back the innermost open thing, as Escape does. `false`: nothing is open, so the page itself may close. */
+  back(): boolean;
+}
+
+export interface KeeperbookPageProps {
+  readonly session: PageSession;
+  /** The notebook the page lies in, `null` for a page elsewhere in a drive. */
+  readonly notebookName: string | null;
+  /** Whose pens and habits these are, on this device. */
+  readonly account?: string;
+  onClose(): void;
+  onNewPage(next: NextPage): void | Promise<void>;
+  /** Renames the file too. Without it only the page's own title changes. Rejects with a `ShelfFailure`. */
+  onRename?(title: string): Promise<void>;
+  /** Keeps this page with all unsent work as a new one. Without it that is not offered. */
+  onSaveCopy?(): Promise<void>;
+  /** Tries again to save; `session.flush()` without it. */
+  onRetry?(): Promise<void>;
+  readonly className?: string;
+  readonly ref?: Ref<PageHandle>;
+}
+
+const TOAST_MS = 2100;
+const TEXT_WIDTH = 480;
+const LEAST_TEXT_WIDTH = 240;
+/** Tools that open their settings when they are pressed again. */
+const WITH_SETTINGS: ReadonlySet<ToolId> = new Set(["pen", "marker", "eraser", "room"]);
+const HINTS: Partial<Record<ToolId, string>> = {
+  lasso: "Draw around items or tap one.",
+  text: "Tap where you want to type.",
+  pointer: "Point without leaving a mark.",
+  room: ROOM_HINT,
+};
+const SHORTCUTS: Readonly<Record<string, ToolId>> = {
+  p: "pen",
+  h: "marker",
+  e: "eraser",
+  l: "lasso",
+  t: "text",
+  i: "picture",
+  r: "room",
+};
+const RAIL_MENUS: ReadonlySet<PageMenu> = new Set(["pen", "marker", "eraser", "room"]);
+const MENU_TITLES: Readonly<Record<PageMenu, string>> = {
+  rename: "Rename page",
+  people: "People",
+  paper: "Paper",
+  more: "More",
+  contents: "Page contents",
+  pen: TOOL_NAMES.pen,
+  marker: TOOL_NAMES.marker,
+  eraser: TOOL_NAMES.eraser,
+  room: TOOL_NAMES.room,
+};
+
+const rowsWords = (rows: number) => {
+  const count = Math.abs(rows);
+  return `${rows > 0 ? "Added" : "Removed"} ${count === 1 ? "1 row" : `${count} rows`}.`;
+};
+
+const isTyping = (target: EventTarget | null) =>
+  target instanceof HTMLElement &&
+  (target.isContentEditable ||
+    target.closest('input, textarea, select, [contenteditable="true"], [role="textbox"]') !== null);
+
+interface Pending {
+  readonly key: string;
+  readonly box: PageBox;
+}
+
+export function KeeperbookPage(props: KeeperbookPageProps) {
+  const { session, notebookName, account = "device", onClose, onNewPage, className, ref } = props;
+  const { model } = session;
+  const doc = usePageDoc(model);
+  const state = useSessionState(session);
+  const save = useSaveLabel(state);
+  const { look, toggle: toggleTheme } = usePaperTheme();
+  const [tools] = useState(() => createPageTools(account));
+  const held = useStore(tools);
+  const { tool, preferences, fingerDraws } = held;
+  const toolState = useMemo(() => toolStateOf(held), [held]);
+  const { writable } = state;
+
+  const [root, setRoot] = useState<HTMLElement | null>(null);
+  const surface = useRef<SurfaceHandle>(null);
+  const filePicker = useRef<HTMLInputElement>(null);
+  const menuAnchor = useRef<HTMLElement | null>(null);
+
+  const [width, setWidth] = useState(1280);
+  const [view, setView] = useState<PageView | null>(null);
+  const [menu, setMenu] = useState<PageMenu | null>(null);
+  const [board, setBoard] = useState<"open" | "folded" | null>(null);
+  const [selection, setSelection] = useState<readonly string[]>([]);
+  const [selectionBox, setSelectionBox] = useState<ScreenBox | null>(null);
+  const [toast, setToast] = useState<{ readonly words: string; readonly key: number } | null>(null);
+  const [spoken, setSpoken] = useState("");
+
+  const room = headerRoom(width);
+  const railSide = preferences.leftHanded ? "right" : "left";
+  const otherSide = preferences.leftHanded ? "left" : "right";
+  const fold = useFold(preferences.hideWhileWriting && board === null);
+
+  const say = useCallback((words: string) => {
+    // The same words twice in a row are still told twice.
+    setSpoken((before) => (before === words ? `${words}\u00a0` : words));
+  }, []);
+  const tell = useCallback((words: string) => setToast({ words, key: Date.now() }), []);
+  useEffect(() => {
+    if (toast === null) return;
+    const timer = setTimeout(() => setToast(null), TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  useLayoutEffect(() => {
+    if (root === null) return;
+    const measure = () => setWidth(root.clientWidth || 1280);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [root]);
+
+  // --- history ---------------------------------------------------------------------------------------------------
+
+  const history = useRef<PageHistory | null>(null);
+  if (history.current === null) history.current = new PageHistory(model);
+  const steps = history.current;
+  useEffect(() => () => steps.release(), [steps]);
+
+  const commitText = useRef<(() => void) | null>(null);
+  const undo = useCallback(
+    (back: boolean) => {
+      commitText.current?.();
+      surface.current?.select([]);
+      const could = back ? model.canUndo : model.canRedo;
+      if (!could) return;
+      if (!(back ? steps.undo() : steps.redo())) tell("Couldn’t undo that change.");
+    },
+    [model, steps, tell],
+  );
+
+  // --- words -----------------------------------------------------------------------------------------------------
+
+  const [edited, setEdited] = useState<(EditedBox & { readonly key: number }) | null>(null);
+  const [heights] = useState(() => new Map<string, number>());
+  const onHeight = useCallback(
+    (id: string, height: number | null) => {
+      if (height === null) heights.delete(id);
+      else heights.set(id, height);
+    },
+    [heights],
+  );
+  const touch = useCallback((id: string | null) => session.touch(id), [session]);
+
+  const openBox = useCallback(
+    (id: string, at: EditedBox["at"]) => {
+      const element = model.doc.elements.get(id);
+      if (!writable || element?.type !== "text") return;
+      commitText.current?.();
+      surface.current?.select([]);
+      tools.getState().choose("text");
+      setEdited({ element, isNew: false, at, key: Date.now() });
+    },
+    [model, writable, tools],
+  );
+
+  const placeText = useCallback(
+    (at: { readonly x: number; readonly y: number }) => {
+      if (!writable) return;
+      commitText.current?.();
+      const { doc: page } = model;
+      const free = page.meta.width - Math.max(0, at.x);
+      const w = Math.min(TEXT_WIDTH, Math.max(LEAST_TEXT_WIDTH, Math.floor(free)));
+      const { preferences: kept } = tools.getState();
+      const element: TextElement = {
+        type: "text",
+        id: newElementId(),
+        rev: 1,
+        x: Math.round(Math.max(0, Math.min(page.meta.width - w, at.x))),
+        ...placeAt(page, Math.round(Math.max(0, at.y - 20))),
+        w,
+        ink: kept.pens[kept.pen].ink,
+        size: "body",
+        html: "",
+      };
+      setEdited({ element, isNew: true, at: null, key: Date.now() });
+    },
+    [model, tools, writable],
+  );
+
+  // --- pictures --------------------------------------------------------------------------------------------------
+
+  const [pending, setPending] = useState<readonly Pending[]>([]);
+  const [opened, setOpened] = useState<ReadonlyMap<string, string>>(new Map());
+  const [troubles, setTroubles] = useState<ReadonlyMap<string, PictureTrouble>>(new Map());
+  const openedUrls = useRef<string[]>([]);
+  useEffect(
+    () => () => {
+      for (const url of openedUrls.current) URL.revokeObjectURL(url);
+    },
+    [],
+  );
+  const onTrouble = useCallback((id: string, trouble: PictureTrouble | null) => {
+    setTroubles((before) => {
+      if (trouble === null && !before.has(id)) return before;
+      const next = new Map(before);
+      if (trouble === null) next.delete(id);
+      else next.set(id, trouble);
+      return next;
+    });
+  }, []);
+
+  /** `at` in client coordinates, or `null` for the middle of what is on the screen. */
+  const addPicture = useCallback(
+    async (file: File, at: { readonly x: number; readonly y: number } | null) => {
+      if (!writable) return;
+      commitText.current?.();
+      const area = root?.getBoundingClientRect();
+      const from = at ?? {
+        x: (area?.x ?? 0) + (area?.width ?? 0) / 2,
+        y: (area?.y ?? 0) + (area?.height ?? 0) / 2,
+      };
+      const middle = surface.current?.toPage(from.x, from.y) ?? { x: PAGE_WIDTH / 2, y: 300 };
+      if (!isPicture(file)) {
+        tell("Couldn’t open this picture.");
+        return;
+      }
+      let picture: Awaited<ReturnType<typeof openPicture>>;
+      try {
+        picture = await openPicture(file);
+      } catch (error) {
+        logFailure("keeperbook.picture.open")(error);
+        tell("Couldn’t open this picture.");
+        return;
+      }
+      openedUrls.current.push(picture.url);
+      const box = pictureBox(picture, middle, model.doc.meta.width);
+      const key = newElementId();
+      setPending((all) => [...all, { key, box }]);
+      try {
+        const src = await session.addImage(file, file.name);
+        const element: ImageElement = {
+          type: "image",
+          id: newElementId(),
+          rev: 1,
+          x: box.x,
+          ...placeAt(model.doc, box.y),
+          w: box.w,
+          h: box.h,
+          src,
+          alt: "",
+        };
+        setOpened((all) => new Map(all).set(src, picture.url));
+        model.apply([{ kind: "add", elements: [element] }, ...growthFor(model.doc, box.y + box.h)]);
+        tools.getState().choose("lasso");
+        touch(element.id);
+        surface.current?.select([element.id]);
+      } catch (error) {
+        logFailure("keeperbook.picture.add")(error);
+        tell("Couldn’t add this picture.");
+      } finally {
+        setPending((all) => all.filter((one) => one.key !== key));
+      }
+    },
+    [model, session, root, tools, touch, tell, writable],
+  );
+
+  // On the window and first: the river and other views read pasted files there too.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const { target } = event;
+      const here = target instanceof Node && root?.contains(target);
+      if (!here && target !== document.body && target !== document) return;
+      const [file] = event.clipboardData?.files ?? [];
+      if (file === undefined) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void addPicture(file, null);
+    };
+    window.addEventListener("paste", onPaste, true);
+    return () => window.removeEventListener("paste", onPaste, true);
+  }, [root, addPicture]);
+
+  // --- menus and tools -------------------------------------------------------------------------------------------
+
+  const openMenu = useCallback((next: PageMenu, button: HTMLElement | null) => {
+    commitText.current?.();
+    if (button !== null) menuAnchor.current = button;
+    setMenu((present) => (present === next ? null : next));
+  }, []);
+  const closeMenu = useCallback(() => setMenu(null), []);
+
+  const chooseTool = useCallback(
+    (next: ToolId, button: HTMLElement | null) => {
+      if (next === "picture") {
+        closeMenu();
+        filePicker.current?.click();
+        return;
+      }
+      if (next === tools.getState().tool && WITH_SETTINGS.has(next)) {
+        openMenu(next as PageMenu, button);
+        return;
+      }
+      commitText.current?.();
+      closeMenu();
+      surface.current?.select([]);
+      tools.getState().choose(next);
+      const hint = HINTS[next];
+      if (hint === undefined) say(TOOL_NAMES[next]);
+      else tell(hint);
+    },
+    [tools, closeMenu, openMenu, say, tell],
+  );
+
+  const choosePen = useCallback(
+    (slot: number) => {
+      commitText.current?.();
+      closeMenu();
+      surface.current?.select([]);
+      tools.getState().choosePen(slot);
+      say(`Pen ${slot + 1}`);
+    },
+    [tools, closeMenu, say],
+  );
+
+  const setPaper = (template: PageTemplate) => {
+    closeMenu();
+    const { meta } = model.doc;
+    if (template === meta.template) return;
+    const wide =
+      template === "board" || (meta.width > PAGE_WIDTH && reachesPast(model.doc, PAGE_WIDTH));
+    const next = wide ? BOARD_WIDTH : PAGE_WIDTH;
+    surface.current?.select([]);
+    model.apply({ kind: "meta", meta: { template, width: next } });
+    if (wide && template !== "board") tell("Kept the board wide to show all your work.");
+  };
+
+  // A page that became wider or narrower is shown whole once.
+  const shownWidth = useRef(doc.meta.width);
+  useEffect(() => {
+    if (shownWidth.current === doc.meta.width) return;
+    shownWidth.current = doc.meta.width;
+    surface.current?.fitWidth();
+  }, [doc.meta.width]);
+
+  const enterBoard = () => {
+    closeMenu();
+    setBoard("open");
+  };
+  const leaveBoard = useCallback(() => {
+    const { tool: present, before, choose } = tools.getState();
+    if (present === "pointer") choose(before);
+    setBoard(null);
+  }, [tools]);
+
+  const lastGesture = useRef<SurfaceGesture | null>(null);
+  const onGesture = useCallback(
+    (gesture: SurfaceGesture | null) => {
+      if (gesture !== null) closeMenu();
+      else if (lastGesture.current !== "pan" && lastGesture.current !== "zoom") {
+        setBoard((present) => (present === "open" ? "folded" : present));
+      }
+      lastGesture.current = gesture;
+    },
+    [closeMenu],
+  );
+
+  const changeRows = useCallback(
+    (rows: number) => {
+      const done = surface.current?.changeRows(rows) ?? 0;
+      if (done === 0 && rows < 0) tell("Only empty rows can be removed.");
+      else if (done !== 0) say(rowsWords(done));
+    },
+    [say, tell],
+  );
+
+  // --- people ----------------------------------------------------------------------------------------------------
+
+  const signs = useRef<ReadonlyMap<string, PeerSign>>(new Map());
+  const people = useMemo(() => {
+    const now = peopleOf(state.peers, signs.current);
+    signs.current = now.signs;
+    return now.people;
+  }, [state.peers]);
+  const present = useRef(people);
+  useEffect(() => {
+    const before = present.current;
+    present.current = people;
+    const joined = people.filter((one) => !before.some((old) => old.actorId === one.actorId));
+    const left = before.filter((old) => !people.some((one) => one.actorId === old.actorId));
+    const words = [
+      ...joined.map((one) => `${one.name} joined.`),
+      ...left.map((one) => `${one.name} left.`),
+    ];
+    if (words.length > 0) say(words.join(" "));
+  }, [people, say]);
+  const known = useMemo(
+    () =>
+      new Set(
+        people
+          .filter((one) => one.elementId !== null && doc.elements.has(one.elementId))
+          .map((one) => one.actorId),
+      ),
+    [people, doc],
+  );
+  const goTo = (person: Person) => {
+    if (person.elementId !== null) surface.current?.scrollToElement(person.elementId);
+  };
+
+  // --- what the page says ----------------------------------------------------------------------------------------
+
+  const [couldWrite, setCouldWrite] = useState(writable);
+  if (writable && !couldWrite) setCouldWrite(true);
+  const [dismissed, setDismissed] = useState<ReadonlySet<Notice["kind"]>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const roomy = state.bytes < PAGE_ROOMY_BYTES;
+  const { message, save: saveState } = state;
+  // Told once for each time the page passes the mark, and each new sentence once.
+  useEffect(() => {
+    if (roomy) setDismissed((all) => without(all, "nearly_full"));
+  }, [roomy]);
+  useEffect(() => {
+    if (saveState !== "full") setDismissed((all) => without(all, "full"));
+  }, [saveState]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: another sentence is told again
+  useEffect(() => setDismissed((all) => without(all, "message")), [message]);
+
+  const found = pageNotice(state, { couldWrite, dismissed });
+  const notice =
+    found === null || props.onSaveCopy !== undefined
+      ? found
+      : { ...found, actions: found.actions.filter((action) => action !== "copy") };
+
+  useEffect(() => {
+    if (saveState === "offline") say("Offline · Saved on this device");
+  }, [saveState, say]);
+
+  /** Runs what a button promises; when it fails, the page says so and stays as it is. */
+  const attempt = async (work: () => void | Promise<void>) => {
+    commitText.current?.();
+    setBusy(true);
+    try {
+      await work();
+    } catch (error) {
+      logFailure("keeperbook.page")(error);
+      tell("That did not work. Your page is still open here.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const act = (action: NoticeAction) => {
+    if (action === "keep") {
+      if (notice !== null) setDismissed((all) => new Set(all).add(notice.kind));
+      return;
+    }
+    const { template, title } = model.doc.meta;
+    void attempt(() => {
+      if (action === "copy") return props.onSaveCopy?.();
+      if (action === "retry") return props.onRetry?.() ?? session.flush();
+      return onNewPage({ template, title: continuedTitle(title) });
+    });
+  };
+
+  const noticeAtTop = useMemo(() => {
+    if (edited === null || view === null) return false;
+    const bottom = (topOf(doc, edited.element) + 40 - view.y) * view.scale;
+    return root !== null && bottom > root.clientHeight - 200;
+  }, [edited, view, doc, root]);
+
+  // --- keys ------------------------------------------------------------------------------------------------------
+
+  const back = useCallback((): boolean => {
+    if (surface.current?.cancelGesture()) return true;
+    if (menu !== null) closeMenu();
+    else if (commitText.current !== null) commitText.current();
+    else if (selection.length > 0) surface.current?.select([]);
+    else if (board !== null) leaveBoard();
+    else return false;
+    return true;
+  }, [menu, selection, board, closeMenu, leaveBoard]);
+  useImperativeHandle(ref, () => ({ back }), [back]);
+
+  const close = useCallback(() => {
+    commitText.current?.();
+    onClose();
+  }, [onClose]);
+
+  const button = useCallback(
+    (id: ToolId) => root?.querySelector<HTMLElement>(`[data-tool="${id}"]`) ?? null,
+    [root],
+  );
+  /** `true` when the key was for the page. */
+  const onKey = (event: KeyboardEvent): boolean => {
+    if (event.isComposing || event.defaultPrevented) return false;
+    if (event.key === "Escape") {
+      if (!back()) close();
+      return true;
+    }
+    if (isTyping(event.target)) return false;
+    fold.reveal();
+    const key = event.key.toLowerCase();
+    if (event.ctrlKey || event.metaKey) {
+      if (event.altKey || (key !== "z" && key !== "y")) return false;
+      undo(key === "z" && !event.shiftKey);
+      return true;
+    }
+    if (event.altKey || menu !== null) return false;
+    if ((key === "delete" || key === "backspace") && selection.length > 0) {
+      if (writable) surface.current?.deleteSelection();
+      return true;
+    }
+    if (key === "+" || key === "=" || key === "-") {
+      zoomBy(surface.current, view, key === "-");
+      return true;
+    }
+    if (key === "0") {
+      surface.current?.fitWidth();
+      return true;
+    }
+    if (!writable) return false;
+    if (key === "1" || key === "2" || key === "3") {
+      choosePen(Number(key) - 1);
+      return true;
+    }
+    if (key === "enter" && tool === "text" && event.target instanceof HTMLElement) {
+      if (event.target.closest("button") !== null || view === null) return false;
+      placeText({ x: view.x + 100 / view.scale, y: view.y + 140 / view.scale });
+      return true;
+    }
+    const next = SHORTCUTS[key];
+    if (next === undefined || event.repeat) return false;
+    chooseTool(next, button(next));
+    return true;
+  };
+  const latestKey = useRef(onKey);
+  latestKey.current = onKey;
+  useEffect(() => {
+    // Nothing has the focus: the page has the keys. Otherwise they come through the page's own element.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.target !== document.body && event.target !== document.documentElement) return;
+      if (latestKey.current(event)) event.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+  const onRootKey = (event: ReactKeyboardEvent) => {
+    // A menu is drawn elsewhere and closes itself.
+    if (!(event.target instanceof Node) || !root?.contains(event.target)) return;
+    if (!onKey(event.nativeEvent)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  // --- the list of the page --------------------------------------------------------------------------------------
+
+  const elementsOf = (ids: readonly string[]): PageElement[] =>
+    ids.flatMap((id) => model.doc.elements.get(id) ?? []);
+  const replace = (elements: readonly PageElement[]) => {
+    if (elements.length === 0) return;
+    let bottom = 0;
+    for (const element of elements) {
+      const box = boxOf(model.doc, element, heights);
+      bottom = Math.max(bottom, box.y + box.h);
+    }
+    const ops: PageOp[] = [{ kind: "replace", elements }, ...growthFor(model.doc, bottom)];
+    model.apply(ops);
+    touch(elements[0].id);
+  };
+
+  const texts: TextElement[] = [];
+  const images: ImageElement[] = [];
+  for (const element of doc.elements.values()) {
+    if (element.type === "text") texts.push(element);
+    else if (element.type === "image") images.push(element);
+  }
+  const editing = edited !== null;
+  const single = selection.length === 1 ? doc.elements.get(selection[0]) : undefined;
+  const hidden = fold.folded;
+  const boardOn = board !== null;
+  const menuProps = { anchor: menuAnchor, onClose: closeMenu };
+
+  return (
+    <PageLookProvider value={look}>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: keys and drops of the whole page end here */}
+      <div
+        ref={setRoot}
+        data-keeperbook-page=""
+        className={cn(
+          "relative isolate size-full min-w-0 flex-1 select-none overflow-clip bg-(--kb-desk) text-foreground",
+          className,
+        )}
+        style={look.style}
+        onKeyDown={onRootKey}
+        onFocusCapture={(event) => {
+          if (event.target.closest("[data-keeperbook-chrome]") !== null) fold.reveal();
+        }}
+        onPointerDownCapture={(event) => {
+          if (!editing || !(event.target instanceof Element)) return;
+          const own = event.target.closest('[data-text-bar], [role="textbox"]');
+          if (own === null) commitText.current?.();
+        }}
+        onPointerMove={(event) => {
+          if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
+            return;
+          const area = root.getBoundingClientRect();
+          const fromRail =
+            railSide === "left" ? event.clientX - area.x : area.right - event.clientX;
+          if (event.clientY - area.y < 52 || fromRail < 68) fold.reveal();
+        }}
+        onDragOver={(event) => {
+          if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+        }}
+        onDrop={(event) => {
+          const file = event.dataTransfer.files[0];
+          if (file === undefined) return;
+          event.preventDefault();
+          event.stopPropagation();
+          void addPicture(file, { x: event.clientX, y: event.clientY });
+        }}
+      >
+        <main
+          aria-label="Writing area"
+          className={cn("absolute inset-0", !boardOn && "top-[calc(52px+var(--safe-top))]")}
+        >
+          <PageSurface
+            ref={surface}
+            model={model}
+            writable={writable}
+            tools={toolState}
+            peers={state.peers}
+            railSide={railSide}
+            onWriting={fold.onWriting}
+            onPenSeen={() => tools.getState().setFingerDraws(false)}
+            onSelection={(ids) => {
+              setSelection(ids);
+              if (ids.length > 0) {
+                say(ids.length === 1 ? "1 item selected." : `${ids.length} items selected.`);
+              }
+            }}
+            onSelectionBounds={setSelectionBox}
+            onSelectionLost={() => tell("This selection changed. Select it again.")}
+            onGesture={onGesture}
+            onRoom={(rows) => say(rowsWords(rows))}
+            onView={setView}
+            onTouch={touch}
+            onPlaceText={placeText}
+            front={
+              <>
+                {[...troubles.values()].map((trouble) => {
+                  const element = doc.elements.get(trouble.id);
+                  if (element?.type !== "image") return null;
+                  return (
+                    <TroubleBox
+                      key={trouble.id}
+                      box={boxOf(doc, element, heights)}
+                      scale={view?.scale ?? 1}
+                      alt={element.alt}
+                      trouble={trouble}
+                    />
+                  );
+                })}
+                {edited !== null && root !== null && (
+                  <TextEditor
+                    key={edited.key}
+                    box={edited}
+                    model={model}
+                    history={steps}
+                    view={view}
+                    chrome={root}
+                    clearTop={boardOn ? 12 : 64}
+                    commit={commitText}
+                    onTouch={touch}
+                    onHeight={onHeight}
+                    onCaretLine={(bottom, id) => {
+                      const seen = window.visualViewport;
+                      if (!seen || bottom <= seen.offsetTop + seen.height - 48) return;
+                      if (model.doc.elements.has(id)) surface.current?.scrollToElement(id);
+                    }}
+                    onDone={() => setEdited(null)}
+                  />
+                )}
+              </>
+            }
+          >
+            {images.map((element) => (
+              <Picture
+                key={element.id}
+                element={element}
+                top={topOf(doc, element)}
+                session={session}
+                opened={opened.get(element.src)}
+                asking={state.save}
+                onTrouble={onTrouble}
+              />
+            ))}
+            {pending.map(({ key, box }) => (
+              <PendingPicture key={key} box={box} />
+            ))}
+            {texts.map((element) =>
+              element.id === edited?.element.id ? null : (
+                <TextBox
+                  key={element.id}
+                  element={element}
+                  top={topOf(doc, element)}
+                  opens={tool === "text" && writable}
+                  onOpen={openBox}
+                  onHeight={onHeight}
+                />
+              ),
+            )}
+          </PageSurface>
+        </main>
+
+        {!boardOn && (
+          <PageHeader
+            room={room}
+            hidden={hidden}
+            title={doc.meta.title}
+            notebookName={notebookName}
+            paper={TEMPLATES[doc.meta.template].name}
+            dark={look.dark}
+            writable={writable}
+            canUndo={writable && model.canUndo}
+            canRedo={writable && model.canRedo}
+            save={save}
+            people={people}
+            menu={menu}
+            onShelf={close}
+            onMenu={openMenu}
+            onUndo={() => undo(true)}
+            onRedo={() => undo(false)}
+            onTheme={toggleTheme}
+          />
+        )}
+        <Rail
+          tool={tool}
+          preferences={preferences}
+          side={railSide}
+          hidden={hidden}
+          writable={writable}
+          board={board}
+          canUndo={writable && model.canUndo}
+          canRedo={writable && model.canRedo}
+          onTool={chooseTool}
+          onPen={choosePen}
+          onUndo={() => undo(true)}
+          onRedo={() => undo(false)}
+          onLeaveBoard={leaveBoard}
+          onUnfold={() => setBoard("open")}
+        />
+        {!boardOn && (
+          <ZoomStrip
+            view={view}
+            hidden={hidden}
+            side={otherSide}
+            onZoom={(out) => zoomBy(surface.current, view, out)}
+            onFit={() => surface.current?.fitWidth()}
+          />
+        )}
+        {boardOn && people.length > 0 && (
+          <ul
+            aria-label="People"
+            data-keeperbook-chrome=""
+            className={cn(
+              "pointer-events-none absolute top-[calc(12px+var(--safe-top))] z-10 flex max-w-[calc(100%-100px)] flex-wrap gap-x-4 rounded-xl border border-border bg-card px-3 py-[5px] font-medium text-display tracking-normal",
+              otherSide === "right"
+                ? "right-[calc(12px+var(--safe-right))]"
+                : "left-[calc(12px+var(--safe-left))]",
+            )}
+          >
+            {people.map((person) => (
+              <li
+                key={person.actorId}
+                className="flex items-center gap-1.5"
+                style={{ color: pageColor(person.sign.ink) }}
+              >
+                <PersonSign sign={person.sign} />
+                {person.short}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {selectionBox !== null && selection.length > 0 && !editing && writable && (
+          <FloatingBar label="Selection" target={selectionBox} clearTop={boardOn ? 12 : 64}>
+            {single?.type === "text" && (
+              <ChromeButton label="Edit text" onClick={() => openBox(single.id, null)}>
+                Edit text
+              </ChromeButton>
+            )}
+            <ChromeButton label="Duplicate" onClick={() => surface.current?.duplicateSelection()}>
+              Duplicate
+            </ChromeButton>
+            <ChromeButton label="Delete" onClick={() => surface.current?.deleteSelection()}>
+              Delete
+            </ChromeButton>
+            <ChromeButton label="Close" onClick={() => surface.current?.select([])}>
+              <Icon name="close" />
+            </ChromeButton>
+          </FloatingBar>
+        )}
+
+        {notice !== null && !fold.writing && (
+          <NoticeStrip
+            notice={notice}
+            atTop={noticeAtTop}
+            board={boardOn}
+            railSide={railSide}
+            busy={busy}
+            onAction={act}
+          />
+        )}
+
+        <div
+          role="status"
+          className="pointer-events-none absolute inset-x-0 bottom-[calc(20px+var(--safe-bottom))] z-30 flex justify-center"
+        >
+          {toast !== null && (
+            <span
+              key={toast.key}
+              className="max-w-[55%] rounded-sm bg-foreground px-4 py-2.5 text-background text-sm"
+            >
+              {toast.words}
+            </span>
+          )}
+        </div>
+        <div role="status" className="sr-only">
+          {spoken}
+        </div>
+        <input
+          ref={filePicker}
+          type="file"
+          accept={PICTURE_TYPES.join(",")}
+          aria-label="Picture"
+          tabIndex={-1}
+          hidden
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (file !== undefined) void addPicture(file, null);
+          }}
+        />
+
+        {menu !== null && (
+          <ChromePopover
+            key={menu}
+            title={MENU_TITLES[menu]}
+            beside={RAIL_MENUS.has(menu) ? otherSide : undefined}
+            {...menuProps}
+          >
+            {menu === "pen" && (
+              <PenPanel
+                slot={preferences.pen}
+                pen={preferences.pens[preferences.pen]}
+                shapeHold={preferences.shapeHold}
+                onEdit={tools.getState().editPen}
+                onShapeHold={(shapeHold) => tools.getState().prefer({ shapeHold })}
+              />
+            )}
+            {menu === "marker" && <MarkerPanel />}
+            {menu === "eraser" && (
+              <EraserPanel
+                mode={preferences.eraser}
+                onMode={(eraser) => {
+                  tools.getState().prefer({ eraser });
+                  closeMenu();
+                }}
+              />
+            )}
+            {menu === "room" && <RoomPanel onRows={changeRows} />}
+            {menu === "paper" && <PaperPanel template={doc.meta.template} onChoose={setPaper} />}
+            {menu === "people" && <PeoplePanel people={people} known={known} onGoTo={goTo} />}
+            {menu === "rename" && (
+              <RenamePanel
+                title={doc.meta.title}
+                onDone={closeMenu}
+                onRename={async (title) => {
+                  await props.onRename?.(title);
+                  if (model.doc.meta.title !== title) {
+                    model.apply({ kind: "meta", meta: { title } });
+                  }
+                }}
+              />
+            )}
+            {menu === "more" && (
+              <MorePanel
+                room={room}
+                dark={look.dark}
+                writable={writable}
+                canRedo={writable && model.canRedo}
+                fingerDraws={fingerDraws}
+                preferences={preferences}
+                onBoard={enterBoard}
+                onPeople={() => openMenu("people", null)}
+                onContents={() => openMenu("contents", null)}
+                onNewPage={() => {
+                  closeMenu();
+                  void attempt(() => onNewPage({ template: doc.meta.template, title: null }));
+                }}
+                onRedo={() => {
+                  closeMenu();
+                  undo(false);
+                }}
+                onTheme={() => {
+                  closeMenu();
+                  toggleTheme();
+                }}
+                onFingerDraws={(on) => {
+                  tools.getState().setFingerDraws(on);
+                  closeMenu();
+                  tell(on ? "Finger drawing on" : "Finger drawing off");
+                }}
+                onPrefer={(change) => {
+                  tools.getState().prefer(change);
+                  closeMenu();
+                }}
+              />
+            )}
+            {menu === "contents" && (
+              <ContentsPanel
+                doc={doc}
+                writable={writable}
+                onSelect={(item) => {
+                  surface.current?.select(item.ids);
+                  surface.current?.scrollToElement(item.ids[0]);
+                }}
+                onMove={(ids, dx, dy) =>
+                  replace(moved(model.doc, elementsOf(ids), heights, dx, dy))
+                }
+                onResize={(ids, larger) =>
+                  replace(resized(model.doc, elementsOf(ids), heights, larger ? 1.1 : 1 / 1.1))
+                }
+                onDuplicate={(ids) => {
+                  surface.current?.select(ids);
+                  surface.current?.duplicateSelection();
+                }}
+                onDelete={(ids) => model.apply({ kind: "remove", ids })}
+                onDescribe={(picture, alt) => replace([{ ...picture, alt }])}
+                onEdit={(id) => {
+                  closeMenu();
+                  openBox(id, null);
+                }}
+                onRows={changeRows}
+              />
+            )}
+          </ChromePopover>
+        )}
+      </div>
+    </PageLookProvider>
+  );
+}
+
+function without<T>(all: ReadonlySet<T>, one: T): ReadonlySet<T> {
+  if (!all.has(one)) return all;
+  const next = new Set(all);
+  next.delete(one);
+  return next;
+}

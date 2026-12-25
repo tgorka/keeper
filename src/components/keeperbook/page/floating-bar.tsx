@@ -1,0 +1,71 @@
+import { type ComponentProps, type RefObject, useLayoutEffect, useRef } from "react";
+import type { ScreenBox } from "@/lib/keeperbook/tools";
+import { cn } from "@/lib/utils";
+
+const GAP = 12;
+
+/** Centred above the box, below it when the header is in the way, and always inside the page's window. */
+export function barPlace(
+  box: ScreenBox,
+  bar: { readonly width: number; readonly height: number },
+  area: { readonly width: number; readonly height: number },
+  clearTop: number,
+): { readonly left: number; readonly top: number } {
+  const clamp = (value: number, most: number) => Math.max(GAP, Math.min(most, value));
+  const above = box.y - bar.height - GAP;
+  const top = above < clearTop ? box.y + box.height + GAP : above;
+  return {
+    left: clamp(box.x + box.width / 2 - bar.width / 2, area.width - bar.width - GAP),
+    top: clamp(top, area.height - bar.height - GAP),
+  };
+}
+
+export interface FloatingBarProps extends ComponentProps<"div"> {
+  readonly label: string;
+  /** What it belongs to: a box in client coordinates or an element that is measured. */
+  readonly target: ScreenBox | RefObject<HTMLElement | null>;
+  readonly clearTop: number;
+  /** The bar is placed again when one of these changes. */
+  readonly follow?: readonly unknown[];
+}
+
+export function FloatingBar({
+  label,
+  target,
+  clearTop,
+  follow = [],
+  className,
+  ...props
+}: FloatingBarProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  // `follow` says when the target may have moved.
+  useLayoutEffect(() => {
+    const bar = ref.current;
+    const area = bar?.offsetParent;
+    if (!bar || !(area instanceof HTMLElement)) return;
+    const box = "current" in target ? target.current?.getBoundingClientRect() : target;
+    if (box === undefined) return;
+    const origin = area.getBoundingClientRect();
+    const place = barPlace(
+      { x: box.x - origin.x, y: box.y - origin.y, width: box.width, height: box.height },
+      { width: bar.offsetWidth, height: bar.offsetHeight },
+      { width: area.clientWidth, height: area.clientHeight },
+      clearTop,
+    );
+    bar.style.left = `${place.left}px`;
+    bar.style.top = `${place.top}px`;
+  }, [target, clearTop, ...follow]);
+  return (
+    <div
+      ref={ref}
+      role="toolbar"
+      aria-label={label}
+      data-keeperbook-chrome=""
+      className={cn(
+        "pointer-events-auto absolute z-20 flex max-w-[calc(100%-24px)] overflow-x-auto rounded-xl border border-border bg-card p-[3px] text-foreground text-sm",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
