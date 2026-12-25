@@ -239,11 +239,15 @@ import { WritingStone } from "./writing-stone";
 /** A label is narrower than its boulder: the edges end on the label's near side. */
 const LABEL_SHARE = 0.8;
 /** The opened stone's face, where its rows and controls are: `.journey-face`'s inset (`river.css`). */
-const faceRect = ({ left, top, width, height }: Rect): Rect => ({
+const faceRect = (
+  { left, top, width, height }: Rect,
+  writing: boolean,
+  inspecting: boolean,
+): Rect => ({
   left: left + width * 0.14,
-  top: top + height * 0.15,
-  width: width * 0.765,
-  height: height * 0.72,
+  top: top + height * (writing ? (inspecting ? 0.12 : 0.135) : 0.15),
+  width: width * (writing ? 0.76 : 0.765),
+  height: height * (writing ? (inspecting ? 0.78 : 0.755) : 0.72),
 });
 
 /** The stone's own filter field, wherever it is mounted. */
@@ -953,7 +957,8 @@ function JourneyMap(
     const names: NameRoom | undefined =
       expanded && river !== undefined
         ? {
-            taken: inStage(faceRect(river)),
+            taken: inStage(faceRect(river, !!writing, !!bottomReserve)),
+            writing: !!writing,
             width: (name) => (name.length * type * 0.58 + type + 8) * stage.x,
             height: 26 * stage.y,
           }
@@ -976,6 +981,8 @@ function JourneyMap(
   }, [
     effectiveEdges,
     bounds,
+    writing,
+    bottomReserve,
     placed,
     size,
     rows,
@@ -1142,6 +1149,7 @@ function JourneyMap(
         cutout={landscape.recordsCutout}
         root={depth === 1}
         reading={browsing}
+        previewRow={previewNode?.id}
         hasChildren={hasChildren}
         selectedRow={selectedRow}
         finder={finder}
@@ -1233,6 +1241,15 @@ function JourneyMap(
         data-writing={writing ? "" : undefined}
         data-inspecting={writing && bottomReserve ? "" : undefined}
         onFocusCapture={(event) => pointRow(event.target)}
+        onPointerOver={(event) => {
+          // WebKit can leave :has(:hover) lit after the pointer has gone.
+          if (writing && event.target instanceof Element)
+            event.currentTarget.toggleAttribute(
+              "data-show-parent",
+              !!event.target.closest('[data-place="parent"], [data-parent-edge]'),
+            );
+        }}
+        onPointerLeave={(event) => event.currentTarget.removeAttribute("data-show-parent")}
         onPointerMove={(event) => {
           if (event.pointerType === "mouse") pointRow(event.target);
         }}

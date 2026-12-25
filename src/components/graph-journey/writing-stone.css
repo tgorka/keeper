@@ -188,3 +188,29 @@ nav[data-river-menu] [aria-current="page"] {
     -webkit-line-clamp: 2;
   }
 }
+
+/* Keep the relationship and its button in tab order. The parent already names
+   its role, so the lanterns can show through until someone explores the link. */
+[data-writing]:not(
+    [data-show-parent],
+    :has([data-place="parent"]:focus-within, [data-parent-edge]:focus)
+  )
+  [data-parent-edge] {
+  opacity: 0;
+}
+[data-writing] .journey-edge-name[data-parent-edge] {
+  display: grid;
+}
+[data-writing] .journey-edge-name[data-parent-edge] .journey-pill {
+  display: block;
+}
+[data-writing] .writing-preview-row:not(:focus-within) {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--river-edge-contains) 9%, transparent),
+    color-mix(in srgb, var(--river-edge-contains) 4%, transparent)
+  );
+}
+[data-writing] .writing-preview-row .journey-face-detach {
+  color: var(--river-lantern-pane);
+}

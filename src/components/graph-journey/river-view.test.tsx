@@ -1296,9 +1296,13 @@ describe("the writing stone", () => {
     await waitFor(() => expect(places("right")[0]).toHaveTextContent("Journal"));
     expect(places("right")).toHaveLength(1);
     const first = screen.getByRole("link", { name: /^Notes/ });
+    expect(first.closest(".writing-preview-row")).not.toBeNull();
+    expect(first).not.toHaveAttribute("aria-current");
     act(() => first.focus());
     fireEvent.keyDown(first, { key: "ArrowDown" });
     expect(places("right")[0]).toHaveTextContent("Session records");
+    expect(first.closest(".writing-preview-row")).toBeNull();
+    expect(document.activeElement?.closest(".writing-preview-row")).not.toBeNull();
     expect(stoneOf(RIVER_IDS.root)?.dataset.place).toBe("river");
     const pager = within(screen.getByTestId("journey-pager"));
     fireEvent.click(pager.getByRole("button", { name: "Previous collections" }));
@@ -1306,6 +1310,10 @@ describe("the writing stone", () => {
     fireEvent.click(within(places("right")[0]).getByRole("button", { name: "Open" }));
     await waitFor(() => expect(stoneOf(RIVER_IDS.notes)?.dataset.place).toBe("river"));
     expect(places("parent")).toHaveLength(1);
+    const parent = screen.getByRole("button", { name: /contains Notes$/ });
+    expect(parent).toHaveAttribute("data-parent-edge");
+    act(() => parent.focus());
+    expect(parent).toHaveFocus();
     expect(pager.getByText("4 hidden by priority")).toBeInTheDocument();
     fireEvent.click(pager.getByRole("button", { name: "Reveal" }));
     await waitFor(() => expect(last(fake.rivers)?.min_priority).toBe("low"));

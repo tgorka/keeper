@@ -93,6 +93,7 @@ export interface RiverStoneFaceProps {
   root: boolean;
   hasChildren: boolean;
   reading?: boolean;
+  previewRow?: string;
   selectedRow: string | null;
   finder: Finder;
   filterOpen: boolean;
@@ -134,6 +135,7 @@ export function RiverStoneFace({
   root,
   hasChildren,
   reading,
+  previewRow,
   selectedRow,
   finder,
   filterOpen,
@@ -470,7 +472,10 @@ export function RiverStoneFace({
                   of={stone.node.id}
                   tone={tone}
                   selected={node.id === selectedRow}
-                  className={node.id === returnedTo ? "journey-face-returned" : undefined}
+                  className={cn(
+                    node.id === returnedTo && "journey-face-returned",
+                    node.id === previewRow && node.id !== selectedRow && "writing-preview-row",
+                  )}
                   onPick={() => onPickHit(hit)}
                   onOpen={!isCollection && opens ? open : undefined}
                   onContextMenu={(event) => onRowContextMenu?.(event, hit)}
