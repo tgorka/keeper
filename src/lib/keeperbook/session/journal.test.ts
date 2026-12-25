@@ -117,6 +117,27 @@ describe("the one door out", () => {
     expect([...disk.headsKept.values()][0]).toMatchObject({ gone: true, title: "Two" });
   });
 
+  it("folds letters typed on into one act, but never into one that may be somewhere already", async () => {
+    const line = (words: string) => ({ band: "b", line: `<div id="t">${words}</div>` });
+    const typed = (before: string, after: string): PageAct => ({
+      elements: [{ id: "t", before: line(before), after: line(after) }],
+    });
+    const journal = open();
+    journal.act(typed("", "a"), on(""));
+    journal.act(typed("a", "ab"), on("a"));
+    await journal.settled();
+    expect(journal.unsent).toHaveLength(1);
+    expect(disk.acts.size).toBe(1);
+    expect(journal.unsent[0].act).toEqual(typed("", "ab"));
+    // The kept page holds it now.
+    await journal.keepText(on("ab"));
+    journal.act(typed("ab", "abc"), on("ab"));
+    expect(journal.unsent).toHaveLength(2);
+    await journal.hand(journal.latest);
+    journal.act(typed("abc", "abcd"), on("abc"));
+    expect(journal.unsent).toHaveLength(3);
+  });
+
   it("a refusal says nothing of an earlier try whose answer was lost", async () => {
     const journal = open();
     journal.act(act("a"), on("text"));

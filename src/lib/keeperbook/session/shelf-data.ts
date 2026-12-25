@@ -502,6 +502,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       mark: parsePage(text).bands[0].id,
       handed: [],
       live: 0,
+      within: 0,
       erased: {},
       strays: [],
       changedMs,

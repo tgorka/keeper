@@ -45,6 +45,8 @@ export interface JournalHead {
   readonly handed: readonly Handed[];
   /** Acts up to this one were given to a live file: they may be in any text that comes from now on. */
   readonly live: number;
+  /** Acts up to this one are in the kept page itself. */
+  readonly within: number;
   /** What went from the page since its kept text was written, by whoever: that text does not bring it back. */
   readonly erased: Erased;
   /** Contents that came back as a conflict copy, or may yet: known by exactly these bytes. */

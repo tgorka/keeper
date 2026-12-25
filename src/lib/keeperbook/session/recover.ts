@@ -60,7 +60,7 @@ export function recovered(file: FileText | null, kept: readonly KeptJournal[]): 
           text,
           acts.map(({ act }) => act),
           {
-            mayBeThere: (index) => wasGiven(head, acts[index].g),
+            mayBeThere: (index) => acts[index].g <= head.within || wasGiven(head, acts[index].g),
             writer: (index) => acts[index].by,
           },
         ),

@@ -28,7 +28,7 @@ export interface Orphan extends KeptJournal {
 
 export type JournalStart = Omit<
   JournalHead,
-  "id" | "owner" | "handed" | "live" | "erased" | "strays" | "changedMs"
+  "id" | "owner" | "handed" | "live" | "within" | "erased" | "strays" | "changedMs"
 >;
 
 export class Journal {
@@ -62,6 +62,7 @@ export class Journal {
     this.now = {
       handed: [],
       live: 0,
+      within: 0,
       erased: {},
       strays: [],
       ...start,
@@ -161,7 +162,7 @@ export class Journal {
     };
     if (stand === null) return change;
     this.textKept = true;
-    this.now = { ...this.now, erased: {} };
+    this.now = { ...this.now, erased: {}, within: this.last };
     change.heads = [this.now];
     return { ...change, texts: [{ ...stand, id: journal }] };
   }
@@ -191,7 +192,7 @@ export class Journal {
     }
     if (!this.textKept) {
       this.textKept = true;
-      this.now = { ...this.now, erased: {} };
+      this.now = { ...this.now, erased: {}, within: g - 1 };
       change = { ...change, heads: [this.now], texts: [{ ...before, id: journal }] };
     }
     void this.commit(change, g);
@@ -199,7 +200,7 @@ export class Journal {
 
   /**
    * Letters typed on in one box are one act, or a page typed offline for an hour would hold it once for every letter.
-   * Not where the last one was given to somebody already: it may arrive by itself.
+   * Not where the last one was given to somebody already, or is in the kept page: it may be there by itself.
    */
   private typedOn({ elements, rows, meta }: PageAct): Unsent | null {
     const last = this.acts[this.acts.length - 1];
@@ -209,7 +210,7 @@ export class Journal {
     const [[was], [now]] = [last.act.elements, elements];
     const box = was.id === now.id && was.after !== null && was.after.line.startsWith("<div");
     if (!box || was.before === null || was.after?.line !== now.before?.line) return null;
-    if (now.after === null || this.mayBeThere(last.g)) return null;
+    if (now.after === null || this.mayBeThere(last.g) || last.g <= this.now.within) return null;
     return { ...last, act: { elements: [{ ...now, before: was.before }] } };
   }
 
