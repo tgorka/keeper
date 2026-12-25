@@ -30,11 +30,11 @@ export interface KeepSearchProps {
   question: SearchQuestion;
   /** It, kept, or `null`. */
   kept: SavedSearch | null;
-  /** Its flag is up. */
+  /** It is pinned, with a flag or without. */
   pinned: boolean;
   onKeep(name: string): unknown;
   onForget(): unknown;
-  /** Put its flag up, or take it down. */
+  /** Pin it, or unpin it. */
   onPin(): unknown;
 }
 
@@ -245,7 +245,7 @@ function AskForget(props: { name: string; onForget(): void; onCancel(): void }) 
       className="keep-search-forget"
       onKeyDown={onEscape(onCancel)}
     >
-      <p id={question}>Forget it and its flag?</p>
+      <p id={question}>Forget it and its pin?</p>
       <button
         ref={first}
         type="button"

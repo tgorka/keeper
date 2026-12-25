@@ -70,6 +70,14 @@ function askedBy(question: SearchQuestion): string {
   ]);
 }
 
+/** The one drive `question` asks, as `driveKey` wrote it: the server, then the domain. */
+export function oneDriveOf({ drives }: SearchQuestion): { domain: string; server: string } | null {
+  const [key, ...others] = drives ?? [];
+  if (key === undefined || others.length > 0) return null;
+  const at = key.lastIndexOf(" ");
+  return { server: key.slice(0, at), domain: key.slice(at + 1) };
+}
+
 /**
  * The id a search of `question` is kept under. Made of the question (FNV-1a), so keeping it twice,
  * in two windows or by a double press, keeps one.

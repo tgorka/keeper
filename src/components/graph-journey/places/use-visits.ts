@@ -14,7 +14,7 @@ import {
   NO_VISITS,
   sameStone,
   sameVisit,
-  step,
+  stepTo,
   type Visit,
   type Visits,
   type Way,
@@ -25,9 +25,12 @@ export interface UseVisits {
   forward: Visit | null;
   /** The person goes somewhere new from `from`: what was ahead is gone. */
   leave(from: Visit): void;
-  /** Step back from `from`: the visit to restore, or `null` when there is none. */
-  goBack(from: Visit): Visit | null;
-  goForward(from: Visit): Visit | null;
+  /**
+   * Step back from `from`, or straight to `chosen` of the visits that way: the visit to restore, or
+   * `null` when there is none, or the chosen one is not there any more.
+   */
+  goBack(from: Visit, chosen?: Visit): Visit | null;
+  goForward(from: Visit, chosen?: Visit): Visit | null;
   /**
    * `gone`, which a step just answered, turned out not to be there: the next visit the same way, or
    * `null` when none is left and the person stays where they are.
@@ -72,16 +75,20 @@ export function useVisits(from: Visits = NO_VISITS): UseVisits {
       now.current = { visits: next, walk };
       show(next);
     };
-    const go = (way: Way, screen: Visit): Visit | null => {
-      const { visits: over, walk } = now.current;
+    const go = (way: Way, screen: Visit, chosen?: Visit): Visit | null => {
+      const { visits, walk } = now.current;
       const going = onItsWay(walk, screen);
-      if (going !== null && going.step === null && way === "back") {
+      const unseen = going !== null && going.step === null && way === "back";
+      if (unseen && chosen === undefined) {
         // The new stone has not come: Back is the one they are still looking at.
         set(going.before, null);
         return going.screen;
       }
       const from = going?.step?.to ?? screen;
-      const { visits: next, to } = step(over, from, way);
+      const over = unseen ? going.before : visits;
+      const at = chosen === undefined ? over[way].length : over[way].indexOf(chosen);
+      if (at < 0) return null;
+      const { visits: next, to } = stepTo(over, from, way, at);
       if (to === null) set(next, going);
       else set(next, { screen, before: going?.before ?? over, step: { from, over, way, to } });
       return to;
@@ -91,8 +98,8 @@ export function useVisits(from: Visits = NO_VISITS): UseVisits {
         const before = onItsWay(now.current.walk, from)?.before ?? now.current.visits;
         set(leave(before, from), { screen: from, before, step: null });
       },
-      goBack: (from: Visit) => go("back", from),
-      goForward: (from: Visit) => go("forward", from),
+      goBack: (from: Visit, chosen?: Visit) => go("back", from, chosen),
+      goForward: (from: Visit, chosen?: Visit) => go("forward", from, chosen),
       passOver: (gone: Visit): Visit | null => {
         const { walk } = now.current;
         // A later step overtook it: that one says where the map goes.
@@ -101,7 +108,11 @@ export function useVisits(from: Visits = NO_VISITS): UseVisits {
         const isGone = (visit: Visit) => sameStone(visit, gone);
         const before = drop(walk.before, isGone);
         const over = drop(walk.step.over, isGone);
-        const { visits: next, to } = step(over, from, way);
+        // Farther than the gone one: what lies nearer was passed by on purpose.
+        const line = walk.step.over[way];
+        const at = line.indexOf(walk.step.to);
+        const farther = { back: at < 0 ? line : line.slice(0, at), forward: [] };
+        const { visits: next, to } = stepTo(over, from, way, drop(farther, isGone).back.length - 1);
         if (to !== null) {
           set(next, { ...walk, before, step: { from, over, way, to } });
           return to;

@@ -346,7 +346,8 @@ describe("whose the keys are", () => {
     await settle();
     expect(light()).toBe(was);
     expect(room()).toBe("stone");
-    expect(document.querySelector(".journey-water-inspector")).toBeNull();
+    // The press on the file opened it (D-111), and `i` was the file's.
+    expect(document.querySelector(".journey-water-inspector")).not.toBeNull();
     const parent = document.querySelector('[data-place="parent"] [data-stone-button]');
     act(() => (parent as HTMLElement).focus());
     fireEvent.keyDown(parent as Element, { key: "l" });

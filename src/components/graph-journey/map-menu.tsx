@@ -107,7 +107,7 @@ interface MenuTools {
   openFound(hit: SearchHit): void;
   inspectFound(hit: SearchHit): void;
   showOnMap(hit: FinderHit, drive: DomainVm): void;
-  setPickedId(id: string): void;
+  pickFound(id: string): void;
   askAgain(part: Partial<SearchQuestion>): void;
   variantsOf(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): Promise<RiverMenuEntry[]>;
 }
@@ -150,7 +150,7 @@ function menuFor({
   openFound,
   inspectFound,
   showOnMap,
-  setPickedId,
+  pickFound,
   askAgain,
   variantsOf,
   openSearch,
@@ -452,11 +452,11 @@ function menuFor({
                 insideIcon: <BookOpen className="size-3.5" />,
                 windowIcon: <AppWindow className="size-3.5" />,
                 onOpenInside: () => {
-                  setPickedId(hit.id);
+                  pickFound(hit.id);
                   openViewer(placed.node, placed.path, "inside");
                 },
                 onOpenWindow: () => {
-                  setPickedId(hit.id);
+                  pickFound(hit.id);
                   openViewer(placed.node, placed.path, "window");
                 },
               })

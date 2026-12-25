@@ -59,6 +59,10 @@ export const CONNECTIONS = pressedPart("the connections", () =>
 export const WATER_INSPECTOR = pressedPart("the inspector", () =>
   import("./water-inspector").then((module) => module.WaterInspector),
 );
+/** The same of what is saved and is no node: a kept search, a feature (MW/AD-3). */
+export const SAVED_INSPECTOR = pressedPart("the inspector", () =>
+  import("./places/saved-inspector").then((module) => module.SavedInspector),
+);
 export const ACTION_DIALOG = pressedPart("the dialog", () =>
   import("./journey-action-dialog").then((module) => module.JourneyActionDialog),
 );
@@ -95,6 +99,9 @@ export const FEATURE_STONE = pressedPart("this feature", () => import("./places/
 export const RIVER_MENU = pressedPart("the menu", () =>
   import("./map-menu").then((module) => module.MapMenu),
 );
+
+/** What Back and Forward unfold into, and the kept history: it comes by itself, once the map stands. */
+export const WAYS_BACK = pressedPart("the lists", () => import("./places/ways-back"));
 
 /** The stone a search is answered on, and what can be done there: the first question loads it. */
 export const SEARCH_ANSWER = pressedPart("the answer", () => import("./search-stone"));

@@ -137,27 +137,20 @@ it("goes where the person pressed last when both are still looked up", async () 
   expect(crumbs()).toEqual(["All drives", "Notes", "Work"]);
 });
 
-describe("Pinned places", () => {
-  it("lists Searches, which can have a flag as every place can (E06-REQ-10)", async () => {
-    rig();
-    await opened({ doc: NO_PINS });
-    fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Pinned places" }));
-    await heading("Pinned places");
-    await waitFor(() => expect(within(river()).getByText("Searches")).toBeInTheDocument());
-  });
-
+describe("Pins", () => {
   it("tells the features it lists that somebody reads them", async () => {
     rig();
-    const port = placesPort(placesFixture(0), NO_PINS);
+    const more = [{ kind: "place", id: "recordings" } as const];
+    const port = placesPort(placesFixture(0), { ...NO_PINS, more });
     let told: readonly string[] = [];
     port.showing = (ids) => {
       told = ids;
     };
     await opened({ port });
+    expect(told).not.toContain("recordings");
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Pinned places" }));
-    await heading("Pinned places");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pins" }));
+    await heading("Pins");
     expect(river()).toHaveTextContent("Recording, 12 minutes 41 seconds");
     expect(told).toContain("recordings");
   });

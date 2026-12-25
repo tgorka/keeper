@@ -147,7 +147,7 @@ fn read(
 }
 
 /// The time in an event's id, a ULID.
-pub(super) fn written_at(event: &str) -> Option<i64> {
+pub(crate) fn written_at(event: &str) -> Option<i64> {
     let id = ulid::Ulid::from_string(event).ok()?;
     i64::try_from(id.timestamp_ms()).ok()
 }

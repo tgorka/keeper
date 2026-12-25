@@ -41,6 +41,7 @@ import type {
   GraphLocatorVm,
   GraphLock,
   GraphNodeTextVm,
+  GraphNodeTimesVm,
   GraphRiverBankVm,
   GraphRiverEdgeVm,
   GraphRiverInput,
@@ -52,6 +53,7 @@ import type {
   GraphRulesInput,
   GraphRulesOutput,
   GraphSetRulesInput,
+  GraphStandsFor,
   GraphStoneMode,
   GraphStoneViewVm,
   GraphValueKind,
@@ -106,6 +108,10 @@ interface FixtureNode {
   model?: { stale?: boolean | null; conversation?: boolean };
   /** The indexed file may have an extension even when its graph title does not. */
   extension?: string;
+  /** It stands for no file: the graph alone has it. */
+  alone?: boolean;
+  /** The row of a folder above it is not on this device, so its place in the drive is not known. */
+  strayed?: boolean;
   /** Every other property, as the node's `properties` hold it. */
   properties: Record<string, unknown>;
 }
@@ -146,6 +152,9 @@ let RULES = new Map<string, string>();
 let AGENTS = new Map<string, string>();
 /** How many private things a place holds, by the place. */
 let PRIVATE = new Map<string, number>();
+/** When this fixture began, and what was made or changed on it since, by the node. */
+let BEGAN = Date.now();
+let SINCE = new Map<string, GraphNodeTimesVm>();
 let revision = 0;
 let requests = 0;
 
@@ -199,6 +208,9 @@ export const growRiver = {
     PARENT.delete(id);
   },
   link: (from: string, to: string) => LINKS.push({ id: `l-${from}-${to}`, from, to }),
+  /** Have `from` say that it configures `to`. */
+  configure: (from: string, to: string) =>
+    LINKS.push({ id: `c-${from}-${to}`, from, to, relation: CONFIGURES }),
   /** Tie `from` to `of`, or to the main file that one is a variant of (D-90). */
   variant(from: string, of: string): void {
     const to = mainOf(of) ?? of;
@@ -282,6 +294,8 @@ export function resetRiverFixture(): void {
   RULES = new Map();
   AGENTS = new Map();
   PRIVATE = new Map();
+  BEGAN = Date.now();
+  SINCE = new Map();
   revision = 0;
   requests = 0;
 
@@ -699,7 +713,24 @@ export const OUTSIDE: readonly OutsideNode[] = [
 ];
 export const OUTSIDE_FOLDER = "s-outside";
 
-/** `tgdrive` with a folder `Outside` that holds a node of each kind of {@link OUTSIDE} (`?river=sources`). */
+/** What else `?river=sources` has in its folder: a node of all that a node stands for in a drive (D-109). */
+export const INSIDE = {
+  charts: "s-charts",
+  soundings: "s-soundings",
+  chart: "s-chart",
+  settings: "s-settings",
+  rule: "s-rule",
+  tokens: "s-tokens",
+  plans: "s-plans",
+  idea: "s-idea",
+  watch: "s-watch",
+  stray: "s-stray",
+} as const;
+
+/**
+ * `tgdrive` with a folder `Outside` that holds a node of each kind of {@link OUTSIDE} and one of each kind
+ * of {@link INSIDE} (`?river=sources`).
+ */
 export function sourceRiver(): void {
   resetRiverFixture();
   add(OUTSIDE_FOLDER, "Outside", RIVER_IDS.root, { priority: 1 });
@@ -710,6 +741,22 @@ export function sourceRiver(): void {
     file(OUTSIDE_FOLDER, id, title, undefined, { properties: { $locator: named } });
   }
   file(OUTSIDE_FOLDER, "s-note", "How to read them", "2026-12-20", { extension: "md" });
+  const directory = (path: string) => ({ properties: { "okf:directory": path } });
+  add(INSIDE.charts, "Charts", OUTSIDE_FOLDER, directory("charts"));
+  add(INSIDE.soundings, "Soundings", INSIDE.charts, directory("charts/2026/soundings"));
+  file(INSIDE.soundings, INSIDE.chart, "Chart of the pier", "2026-12-19", { extension: "pdf" });
+  add(INSIDE.settings, "Settings", OUTSIDE_FOLDER, {
+    module: "settings",
+    ...directory("settings"),
+  });
+  file(INSIDE.settings, INSIDE.rule, "Tide alarms", "2026-12-18", { extension: "toml" });
+  add(INSIDE.tokens, "Tokens", OUTSIDE_FOLDER, { module: "tokens", ...directory("tokens") });
+  add(INSIDE.plans, "Plans", OUTSIDE_FOLDER);
+  file(OUTSIDE_FOLDER, INSIDE.idea, "A second light", undefined, { alone: true });
+  file(OUTSIDE_FOLDER, INSIDE.watch, "Night watch", undefined, { alone: true });
+  growRiver.configure(INSIDE.watch, INSIDE.charts);
+  growRiver.configure(INSIDE.watch, INSIDE.tokens);
+  file(OUTSIDE_FOLDER, INSIDE.stray, "Lost chart", undefined, { extension: "pdf", strayed: true });
 }
 
 resetRiverFixture();
@@ -718,6 +765,42 @@ resetRiverFixture();
 function sourceOf(node: FixtureNode): string | undefined {
   const kind = (node.properties.$locator as { kind?: string } | undefined)?.kind;
   return kind === "internal" ? undefined : kind;
+}
+
+/** The folder of the drive a collection stands for, as `okf:directory` names it here: by its path. */
+const directoryOf = (node: FixtureNode): string | undefined =>
+  node.properties["okf:directory"] as string | undefined;
+
+/** The nodes `id` configures. */
+const configuredBy = (id: string): FixtureNode[] =>
+  LINKS.filter(({ from, relation }) => relation === CONFIGURES && from === id)
+    .flatMap(({ to }) => NODES.get(to) ?? [])
+    .sort((a, b) => byText(a.title, b.title) || byText(a.id, b.id));
+
+/** What `node` stands for in its drive (`river.rs` `stands_for`, D-109). */
+function standsFor(node: FixtureNode): GraphStandsFor | undefined {
+  if (sourceOf(node) !== undefined) return undefined;
+  if (configuredBy(node.id).length > 0) return "setting";
+  if (node.collection ? directoryOf(node) === undefined : node.alone) return "graph";
+  if (node.module === "settings" || holder(node.id)?.module === "settings") return "setting";
+  return node.collection ? "folder" : "file";
+}
+
+/** Where the file or folder of `node` is in its drive; absent where that is not known here. */
+function placeOf(node: FixtureNode): { path?: string } {
+  if (node.strayed) return {};
+  const named = directoryOf(node);
+  // As a drive names it, by its entry: then its titles are its path here.
+  if (named !== undefined && !named.startsWith("files:")) return { path: named };
+  const above = holder(node.id);
+  if (above === undefined) return { path: "" };
+  const { path } = placeOf(above);
+  if (path === undefined) return {};
+  const name =
+    node.collection || node.extension === undefined
+      ? node.title
+      : `${node.title}.${node.extension}`;
+  return { path: path === "" ? name : `${path}/${name}` };
 }
 
 /** `keeper:priority` read in bands (D-54): high ≤ 33, low ≥ 67, absent normal. */
@@ -747,6 +830,7 @@ function nodeVm(node: FixtureNode): GraphRiverNodeVm {
     tag: node.topic ?? null,
     date: node.date ?? null,
     ...(sourceOf(node) === undefined ? {} : { source: sourceOf(node) }),
+    ...(standsFor(node) === undefined ? {} : { stands_for: standsFor(node) }),
   };
 }
 
@@ -836,6 +920,7 @@ function heldBy(node: FixtureNode): FixtureNode[] {
 }
 
 const VARIANT_OF = "keeper:variant_of";
+const CONFIGURES = "keeper:configures";
 /** The main file `id` is a variant of, while there is one. */
 const mainOf = (id: string): string | undefined =>
   LINKS.find(({ from, to, relation }) => relation === VARIANT_OF && from === id && NODES.has(to))
@@ -1198,15 +1283,27 @@ export const leafEntryId = (id: string) => `e-${id}`;
 
 /**
  * A leaf's locator as `graph.view_node` answers it (journey E02 S4): its drive entry and its format
- * (`LEAF_FORMATS`, else its `$locator`'s, else Markdown); `null` for a collection with no `$locator`.
+ * (`LEAF_FORMATS`, else its `$locator`'s, else Markdown). A folder of the drive says its place alone; `null`
+ * for a collection that is none and has no `$locator`, and for what is in the graph alone.
  */
 function locatorOf(
   node: FixtureNode,
   stored: Record<string, string> | undefined,
 ): GraphLocatorVm | null {
+  if (node.alone) return null;
   if (node.collection) {
+    const folder = {
+      kind: "internal",
+      management: null,
+      locator: null,
+      entry_id: null,
+      format: null,
+      ...placeOf(node),
+    };
     return stored === undefined
-      ? null
+      ? directoryOf(node) === undefined
+        ? null
+        : folder
       : {
           kind: stored.kind ?? null,
           locator: stored.locator ?? null,
@@ -1232,6 +1329,7 @@ function locatorOf(
     management: stored?.management ?? "drive",
     locator: stored?.locator ?? `files:${driveOf(node.id)}/${entry}`,
     entry_id: entry,
+    ...placeOf(node),
     format: LEAF_FORMATS[node.id]?.format ?? stored?.format ?? "markdown",
   };
 }
@@ -1314,6 +1412,42 @@ function inspectorProperty(
   };
 }
 
+const HOUR = 3_600_000;
+const daysAgo = (days: number) => BEGAN - days * 24 * HOUR;
+const HANDS: readonly GraphWriter[] = ["me", "person", "agent", "tool"];
+
+/**
+ * When `node` was made and last changed, as `times.rs` reads it: what waits here moves nothing. Whose
+ * a file's or folder's own change was is not on a device, only whose a change of its node was.
+ */
+function timesOf(node: FixtureNode): GraphNodeTimesVm {
+  const said = node.properties["keeper:created_at"];
+  const moment = typeof said === "string" ? Date.parse(said) : Number.NaN;
+  // The date the document says wins, and nobody is said to have made it then.
+  const word = Number.isNaN(moment) ? {} : { created_ms: moment, created_by: undefined };
+  // Jetty repairs: the row of its file is not on this device.
+  if (node.id === "f-2026-3") return word;
+  const graphAlone = node.collection && !("okf:directory" in node.properties);
+  // Every other node: some days of its own.
+  const own = [...node.id].reduce((sum, letter) => sum + letter.charCodeAt(0), 0);
+  const today = Math.max(BEGAN - 2 * HOUR, new Date(BEGAN).setHours(0, 0, 0, 0));
+  const known: Record<string, GraphNodeTimesVm> = {
+    [RIVER_IDS.harborWalk]: { created_ms: daysAgo(12), changed_ms: today, changed_by: "me" },
+    [RIVER_IDS.winterLight]: { created_ms: daysAgo(30), changed_by: "agent" },
+    // Pilot station.
+    "f-2026-2": { created_ms: daysAgo(100), changed_by: "tool" },
+    [RIVER_IDS.y2026]: { created_ms: daysAgo(400), created_by: "me", changed_by: "person" },
+  };
+  return {
+    created_ms: daysAgo(40 + (own % 400)),
+    changed_ms: daysAgo(1 + (own % 30)),
+    ...(graphAlone ? { created_by: HANDS[own % 4], changed_by: HANDS[(own + 1) % 4] } : {}),
+    ...known[node.id],
+    ...SINCE.get(node.id),
+    ...word,
+  };
+}
+
 /** The inspector's model of `input.node`, as `graph.view_node` answers it. */
 export function viewNode(input: ViewNode): GraphViewNodeOutput {
   const node = NODES.get(input.node);
@@ -1354,6 +1488,7 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     sentence: said(node, node.description),
     lifecycle: "active",
     node_revision: `r${revision}`,
+    times: timesOf(node),
     parent: parent === undefined ? null : nodeVm(parent),
     parent_lock:
       ("$locator" in accepted && sourceOf(node) === undefined) || "okf:directory" in accepted
@@ -1369,6 +1504,9 @@ export function viewNode(input: ViewNode): GraphViewNodeOutput {
     incoming_total: incoming.length,
     ...(variantsOf(node.id).length === 0 ? {} : { variants: variantsOf(node.id).map(nodeVm) }),
     ...(mainOf(node.id) === undefined ? {} : { variant_of: nodeVm(get(mainOf(node.id) ?? "")) }),
+    ...(configuredBy(node.id).length === 0
+      ? {}
+      : { configures: configuredBy(node.id).map(nodeVm) }),
     can_vary: locatorOf(node, locator)?.entry_id != null,
     view: node.collection ? viewOf(node) : null,
     editable: true,
@@ -1979,10 +2117,18 @@ export function acceptRiverEdits(): string[] {
       ...node.tags.filter((tag) => !waiting.tagsRemove.has(tag)),
       ...[...waiting.tagsAdd].filter((tag) => !node.tags.includes(tag)),
     ];
+    // A tag is a row of its own, and no change of the node.
+    if (waiting.set.size > 0 || waiting.remove.size > 0) {
+      SINCE.set(id, { ...SINCE.get(id), changed_ms: Date.now(), changed_by: "me" });
+    }
     changed.push(id);
   }
   PENDING = new Map();
-  for (const [id, { title, parent, extra }] of MADE) changed.push(add(id, title, parent, extra));
+  for (const [id, { title, parent, extra }] of MADE) {
+    const now = Date.now();
+    SINCE.set(id, { created_ms: now, created_by: "me", changed_ms: now, changed_by: "me" });
+    changed.push(add(id, title, parent, extra));
+  }
   MADE = new Map();
   for (const id of GONE) {
     const holds = NODES.get(PARENT.get(id) ?? "");

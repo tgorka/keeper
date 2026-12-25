@@ -10,8 +10,12 @@ export const CLAUSE =
 
 export const isQuery = (text: string): boolean => CLAUSE.test(text);
 
-/** `/name` alone or before a space: a path such as `/etc/hosts` is something to search for. */
-export const isSlashSyntax = (trimmed: string): boolean => /^\/[a-z-]*(?=\s|$)/i.test(trimmed);
+/**
+ * `/` and a word of any script, alone or before a space: a path such as `/etc/hosts` is something to
+ * search for.
+ */
+export const isSlashSyntax = (trimmed: string): boolean =>
+  /^\/(?:[\p{L}\p{N}-][^\s/]*)?(?=\s|$)/u.test(trimmed);
 
 /** The word before the first `::`, when `text` is one word with one; `null` otherwise. */
 const headOf = (trimmed: string): string | null => {

@@ -50,7 +50,7 @@ together on the right bank.
 | Messages | a stone of its own | unread, or who needs an answer | chats and agent conversations; each opens where it is read |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
-| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pinned places, every section of Settings |
+| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, every section of Settings |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
@@ -60,12 +60,26 @@ together on the right bank.
 | Notifications | the drives' module `notifications`, else a stone of its own | how many are new | what needs you or just happened, each leading to its cause; its switches |
 | Old versions | the drives' module `versions` under `settings`, else a stone of its own; on the drives' module `media` too | how many versions may go | a line for each drive: how many and how large, for how long it keeps them and whose setting that is; each opens the drive's page |
 | Windows | a stone of its own | how many are open | keeper's windows; pressing one brings it forward |
+| Pins | a stone of its own | how many there are | everything you pinned: what has a flag first, then the rest in the order you pinned it, each with its drive and what it says now; one press opens it |
 | Searches | a stone of its own | (each kept search has its own flag) | kept searches, and the last ones asked |
+| History | a stone of its own | how many visits are kept | where you were, by day, the newest first; each leads there again; `Remove`, `Empty the history`, and `Remember where I was`, on at first |
 
 - **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
   by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
   shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority. While
   nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
+- **The Inspector says when a thing was made and changed.** `Created` and `Modified` stand in its summary and among all
+  properties: the day and the time, how long ago that was, and, where this device knows it, whether it was you, another
+  person, an agent or a program. Whose a change of a file itself was is not known on this device yet. A date the document
+  says itself (`keeper:created_at`) is its `Created`; every other one is when the server took the change, so an edit that
+  waits on this device moves none, and a file brought from elsewhere is as old as the day its drive took it in.
+  `Not known here` means that this device does not have the file or folder itself; it is never a guess
+  ([D-110](decisions/D-110-a-node-s-dates-come-from-the-events-on-this-device.md)). `Date` is another thing: what the page is about.
+- **A press on a file shows what it is.** It selects the file and opens the Inspector, folded, in the river, on a small stone
+  and in a search's answer; the row keeps the focus and stays in sight. A second quick press opens that file, wherever the
+  Inspector moved its row. Closed, the Inspector stays closed until you press a file again; the arrow keys and Enter open
+  none, and a folder is entered. While you have changes in the Inspector, a press on another file leaves them there and says
+  to save or cancel first. On a phone with no room for both it stays closed: the row's menu has `Inspect`.
 - **One module is one stone.** Folders that say they are the same module (`keeper:module`) stand as one, whatever each
   drive calls them; so do folders of one name. The stone has the first drive's title and the lowest number.
 - **The map says more as you come closer.** A stone says in a sentence what it is. An opened stone says what is in it, a
@@ -124,6 +138,12 @@ together on the right bank.
   addresses alone. A space, a quotation mark, an apostrophe, `\` and `@` in such an address are written encoded, and the
   dialog shows what keeper will keep. The program gets it like that. Addresses that run something, as `javascript:`, and
   keeper's own are refused.
+- **A small mark says what a thing stands for.** It is on every row, stone, result and flag of a node, beside its icon or its
+  path: a file, a folder or a setting in the drive, only in the graph, what is so now, or what it is outside keeper, as a web
+  page or a database. Point at it for the words; a screen reader says them after the name. The Inspector says the same with
+  where it leads: the drive and the whole path in it, or the address. `Copy` takes that along, and nothing is opened. A
+  setting says what it configures. Where this device does not have the whole way to a file, the line says that its place is
+  not known here.
 - **What else stands outside keeper** opens from its node too. A repository with an `https` address opens its page in your
   browser. A path of this computer is shown in your file manager; keeper never opens the file itself, and says so when the
   path is not here. An `s3`, `sftp`, `postgres` or `postgresql` address and that of a place in a program go to the program
@@ -155,14 +175,27 @@ together on the right bank.
   folded they go to the companion's window, as from a file with a window of its own.
 - **The microphone beside `Ask`** dictates into the draft on Linux, through T3 Code on this device. Nothing is sent before you
   send it, and folding the conversation closes the microphone. There is no wake phrase on Linux.
-- **Pin** what stands in the river with the control at its head or `P`, a file from its menu. Five flags fit. A slot keeps
-  its place when another empties; right click a flag to move it or take it down.
+- **Pin** what stands in the river with the control at its head or `P`, a file from its menu; the same again unpins it. You
+  can pin as much as you like (up to 200 beside those with a flag). Five flags fit: while there is room a pin gets one,
+  after that it stands in Pins without, and a line above the map says so and offers `Give it a flag`. Only that asks
+  which flag gives its place, and what gave it stays pinned.
+- **Pins** (in Options) lists all of them. One press opens each as its own press does: a file over the map, and closing it
+  leads back to its row; a folder on the map; a feature's stone; a kept search's answer; a web page in the browser. `Show on
+  the map` leads to a file's place instead. What is gone, or in a drive that is not on this device, says which and can only be
+  unpinned.
+- **A flag and a pin are two things.** `Take the flag down`, on the stone or by a right click on the flag, keeps the pin;
+  `Unpin` ends both. A slot keeps its place when another empties, and the same menu moves a flag.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
   bring back the filter, the row and the place in the list. Opening Connections is a step, as is following a link.
   Choosing a kind or moving within it stays on the same step. From a related file, go back once to the same
   group, row and scroll position in Connections and again to the original list. **Files** on the connections
   stone also goes back to the list.
   Pausing, marking seen or changing the light is no step.
+- **The narrow part beside an arrow lists the places that way**, the nearest fifteen, in this window. A long press, a right
+  press or `↓` on the arrow does the same. Choosing one leads straight there; the places between lie the other way then.
+- **`Whole history`** at the end of that list is the stone History: the last 500 places you came to and files you opened, also
+  after keeper was closed. A step back or forward is not written there, nor is a search while you still write it. What is gone
+  or not here now says so when you press it.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
 - **Marking a notice seen** is about you: what caused it stays until it is settled.
 - **On a drive's node stands what is that drive's.** Activity, Sync, Jobs and Notifications say on the stone of some of your
@@ -187,14 +220,20 @@ together on the right bank.
   not in Files. `graph.level` tells an agent at most that there are logs and how old they are. In a drive of several people
   the folder `logs` is a plain folder ([D-94](decisions.md)).
 - **Keep a search** at the head of its answer. Its flag says how many of its results are new since you last looked.
+- **Everything saved is a slash command:** each pin and each kept search. `/` in the search bar lists them after keeper's own,
+  and one goes where its flag goes. The command is made of the title, stays when the title changes, and is changed in the
+  Inspector's row `Command` ([D-113](decisions/D-113-everything-saved-has-a-slash-command.md)).
 - **An edge's name is a button.** It says what the relationship is, and offers questions about it that can be kept too.
 - **A person** is a note with `type: person`; its `handles` say where they are met. A note may be wrong, so the address it
   leads to always stands beside the name. The same person's notes in two drives are two people. Nothing is sent from there,
   and Back leads from one person to the list.
 
-Pins, kept searches and seen notices are private to this device and shared by every window of keeper on it
-(`ui.journey_places`). A node's own window shows the flags of folders, files and kept searches; features have theirs in
-keeper's main window. The web page has no flags; Back, Forward and relationships work there.
+Pins, kept searches, their commands and seen notices are private to this device and shared by every window of keeper on it
+(`ui.journey_places`). So is the history (`ui.journey_history`): it is in no drive and on no server, no program and no agent
+can read it, and no log names what is in it. Turning it off empties it
+([D-114](decisions/D-114-a-window-steps-back-and-the-device-remembers.md)). A node's own window shows the flags of folders,
+files and kept searches; features have theirs in keeper's main window. The web page has no flags and no history; Back,
+Forward, their lists and relationships work there.
 
 **Settings** on the Recordings stone are those of recordings: how long and how large a part is, the computer's sound in a
 recording of the screen, the transcript, and each drive's folder, which is chosen in Files. A change shows at once, here and in
@@ -456,6 +495,32 @@ To add a kind, or to give one more than `Copy`:
    ([D-93](decisions.md)).
 
 Nothing is asked of an address before a person opens it, and `sources.test.tsx` holds the map to that.
+
+### What a node stands for
+
+A node of a frame, of `graph.find`, `graph.search`, `graph.cypher` and `graph.view_node` says in `stands_for` what it stands for in
+its drive ([D-109](decisions/D-109-a-node-says-what-it-stands-for-by-one-closed-list.md)). `stands_for` in
+`keeper-graph/src/river.rs` is the one rule, and the first line that is so holds:
+
+| It is | `stands_for` |
+| --- | --- |
+| something outside keeper: `source` has its kind | absent |
+| the start of an active `keeper:configures` | `setting` |
+| a file or folder of this drive that is of the module `settings`, or lies directly in a folder of it | `setting` |
+| a `Collection` whose `okf:directory` names an entry of this drive | `folder` |
+| a `Resource` whose `internal` locator names one | `file` |
+| without an `internal` locator and an `okf:directory` | `graph` |
+| anything else: it names something that is not of this drive | absent |
+
+`graph.view_node` says more of one node. `locator.path` is where the file or folder is in its drive, without the drive's root, which
+is itself `""`; a folder's `locator` has that and the kind `internal` alone. It is made of the drive's rows on this device
+(`path_of` in `paths.rs`) and absent when one of the way there is missing. `configures` lists what a setting configures.
+
+The words and icons are in `REFERENCES` of `src/components/graph-journey/reference.tsx`, and nowhere else.
+`reference.test.tsx` fails while a kind of `KINDS` or a value of `GraphStandsFor` has no entry there. A module that keeper
+reads as it is now is in `LIVE` beside it. `ReferenceMark` there is the mark: it comes with the map, so a new icon is one keeper
+has loaded by then. `ReferenceLine` in `reference-line.tsx` is the Inspector's line with the destinations and `Copy`: it comes
+with the Inspector and needs only the model of `graph.view_node`. `?river=sources` has a node of each.
 
 ### A module that says what is so now
 

@@ -73,6 +73,8 @@ pub mod module;
     any(target_os = "linux", target_os = "macos")
 ))]
 mod outside_tests;
+#[cfg(feature = "module")]
+mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod projection;
 #[cfg(all(feature = "module", any(target_os = "linux", target_os = "macos")))]
@@ -93,6 +95,14 @@ pub mod runtime;
 pub mod search;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod supervisor;
+#[cfg(feature = "module")]
+mod times;
+#[cfg(all(
+    test,
+    feature = "module",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod times_tests;
 #[cfg(all(
     test,
     feature = "module",

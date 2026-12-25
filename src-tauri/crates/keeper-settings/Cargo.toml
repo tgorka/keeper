@@ -37,6 +37,8 @@ toml = { workspace = true }
 # The home view model reaches the webview as generated types.
 ts-rs = { workspace = true }
 tempfile = { workspace = true }
+# A title's letters without their accents (`journey_command`).
+unicode-normalization = { workspace = true }
 # The device id an install mints once (`identity::device_id`).
 ulid = { workspace = true }
 # Reads legacy `sync.db` read-only (plain SQLite, no keeper-sync).
