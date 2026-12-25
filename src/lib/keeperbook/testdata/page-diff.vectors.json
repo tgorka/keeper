@@ -903,6 +903,68 @@
         "</section>\n"
       ],
       "twins": true
+    },
+    {
+      "name": "I type in a box while its band comes back on its other side: the letters stay in the box",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "the band of a box comes back on its other side while they type in it: the letters stay in the box",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
     }
   ],
   "large": [
