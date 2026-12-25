@@ -405,6 +405,19 @@ export class SessionPage extends Someone {
     return await session?.close();
   }
 
+  /** Resolves in the very step in which the page says that all is saved. */
+  toldSaved(): Promise<void> {
+    const { session } = this;
+    if (session === null || session.state.save === "saved") return Promise.resolve();
+    return new Promise((resolve) => {
+      const stop = session.subscribe(({ save }) => {
+        if (save !== "saved") return;
+        stop();
+        resolve();
+      });
+    });
+  }
+
   get isLive(): boolean {
     return this.session?.state.live === true;
   }
