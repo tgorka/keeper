@@ -78,8 +78,8 @@ export interface JournalAct {
   readonly by: string;
   /** Its number with that writer: `by` and this name the act for good, whoever takes it over. */
   readonly n?: number;
-  /** How often it was said anew because a live text that claimed it did not have it; each time under another name. */
-  readonly said?: number;
+  /** Set when it was said anew, because a live text that named it did not have it: a part of its name from then on. */
+  readonly said?: string;
   readonly act: PageAct;
 }
 

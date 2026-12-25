@@ -737,11 +737,8 @@ export class Page {
     const behind = this.isBehind(base);
     const { unsent } = this.journal;
     const acts = unsent.length > 0;
-    const said = { holds: answer.holds ?? null, opening: answer.opening ?? null };
-    const believed = !this.journal.isClaimed(said) && this.standsWhatItHolds(theirs, said);
-    // Its acts are said once more, each under another name; the opening is what it is.
-    if (!believed) this.journal.sayAnew();
-    const told = believed ? said : { ...said, holds: null };
+    const told = { holds: answer.holds ?? null, opening: answer.opening ?? null };
+    this.journal.sayAnew(told, this.missingIn(theirs, told));
     const known = this.again(theirs, this.journal.latest, told);
     // What the text holds already is not named again: an edit that names nothing new would be taken for one that came twice.
     const holds = unsent.every((one) => this.journal.known(one, told) === "there")
@@ -797,21 +794,24 @@ export class Page {
   }
 
   /**
-   * Whether what this device put on the page stands in a live text that says so. What somebody took away again without this
-   * page having seen it is no different from what never came: then nothing it says is believed, and it is all said again.
+   * The acts on what this device put on the page and a live text that names them does not have. What somebody took away again
+   * without this page having seen it is no different from what never came: it is said once more.
    */
-  private standsWhatItHolds(text: string, told: Told): boolean {
+  private missingIn(text: string, told: Told): Set<number> {
+    const { unsent, head } = this.journal;
     const put = new Set<string>();
-    for (const one of this.journal.unsent) {
+    for (const one of unsent) {
       // What the server had in this very opening, and has no more, somebody took away.
-      const seen = one.g <= (this.journal.head.sure ?? 0);
+      const seen = one.g <= (head.sure ?? 0);
       const there = !seen && this.journal.known(one, told) === "there";
       for (const { id, before, after } of one.act.elements) {
         if (after === null) put.delete(id);
         else if (there && before === null && this.erased[id] === undefined) put.add(id);
       }
     }
-    return [...put].every((id) => text.includes(id));
+    const missing = [...put].filter((id) => !text.includes(id));
+    const isOn = ({ id }: { id: string }) => missing.includes(id);
+    return new Set(unsent.flatMap(({ g, act }) => (act.elements.some(isOn) ? [g] : [])));
   }
 
   /** These went from the page and from nowhere else. */
