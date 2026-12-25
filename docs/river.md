@@ -39,6 +39,8 @@ who wrote nothing, not even when others wrote in the file meanwhile. An answer i
 stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
 
 The flags stand in slot order along the near bank. Taking one down closes the gap and keeps the other shortcuts.
+On wide maps a smaller **Pins** flag follows them and counts all pins, including those without flags.
+It has no shortcut or menu. If Pins has a numbered flag, that flag takes its place.
 The button by the house cycles through the same lights as **L**. On smaller maps the collections still stand
 together on the right bank.
 
@@ -179,7 +181,7 @@ together on the right bank.
   can pin as much as you like (up to 200 beside those with a flag). Five flags fit: while there is room a pin gets one,
   after that it stands in Pins without, and a line above the map says so and offers `Give it a flag`. Only that asks
   which flag gives its place, and what gave it stays pinned.
-- **Pins** (in Options) lists all of them. One press opens each as its own press does: a file over the map, and closing it
+- **Pins** (also in Options) lists all of them. One press opens each as its own press does: a file over the map, and closing it
   leads back to its row; a folder on the map; a feature's stone; a kept search's answer; a web page in the browser. `Show on
   the map` leads to a file's place instead. What is gone, or in a drive that is not on this device, says which and can only be
   unpinned.

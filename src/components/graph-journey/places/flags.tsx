@@ -21,9 +21,17 @@ import {
 } from "react";
 import { type LongPressDetail, useLongPress } from "@/hooks/use-long-press";
 import { artSources } from "../art";
+import type { Rect } from "../layout";
 import { ReferenceMark, type Referring, referenceWords } from "../reference";
 import { PlaceClothArt } from "./cloth";
-import type { PlaceClock, PlaceCloth, PlaceIcon, PlaceReading, PlaceTone } from "./contract";
+import type {
+  PlaceClock,
+  PlaceCloth,
+  PlaceIcon,
+  PlaceReading,
+  PlaceTone,
+  PlaceVm,
+} from "./contract";
 import { PlaceGlyph } from "./icons";
 import type { FlagBox } from "./slots";
 
@@ -44,6 +52,7 @@ export interface Flag {
 }
 
 export interface PlaceFlagsProps {
+  pins?: { place: PlaceVm; box: Rect; here: boolean; go(): void };
   /** By slot; `null` is an empty one, which draws nothing. */
   flags: readonly (Flag | null)[];
   boxes: readonly (FlagBox | null)[];
@@ -442,14 +451,22 @@ function useWarning(flags: readonly (Flag | null)[]): string {
   return said;
 }
 
-export function PlaceFlags({ flags, boxes, motion, onGo, onReading, onMenu }: PlaceFlagsProps) {
+export function PlaceFlags({
+  flags,
+  boxes,
+  pins,
+  motion,
+  onGo,
+  onReading,
+  onMenu,
+}: PlaceFlagsProps) {
   const press = useLongPress({ onLongPress: holdMenu });
   const warning = useWarning(flags);
   const up = flags.flatMap((flag, slot) => {
     const box = boxes[slot];
     return flag !== null && box != null ? [{ flag, box }] : [];
   });
-  if (up.length === 0) return null;
+  if (up.length === 0 && !pins) return null;
   const row = up.map(({ box }) => box).filter((box) => box.form === "phone");
   return (
     // biome-ignore lint/a11y/useSemanticElements: a group of places on a map, not a form's fieldset.
@@ -471,6 +488,33 @@ export function PlaceFlags({ flags, boxes, motion, onGo, onReading, onMenu }: Pl
           press={press}
         />
       ))}
+      {pins && (
+        <div
+          className="place-flag"
+          data-form="compact"
+          data-here={pins.here ? "" : undefined}
+          style={{ ...pins.box, "--flag-h": `${pins.box.height}px` } as CSSProperties}
+        >
+          <button
+            type="button"
+            className="place-go"
+            aria-label={`${pins.place.title} ${pins.place.reading.text}`}
+            onClick={pins.go}
+            aria-current={pins.here ? "location" : undefined}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+            }}
+          >
+            <PlaceClothArt icon={pins.place.icon} cloth={pins.place.cloth} />
+            <span className="place-words">
+              <span className="place-name">{pins.place.title}</span>
+              <span className="place-text">{pins.place.reading.text}</span>
+            </span>
+          </button>
+          <Art name={LOW_ROCK} className="place-rock" />
+        </div>
+      )}
       <p className="sr-only" role="status">
         {warning}
       </p>

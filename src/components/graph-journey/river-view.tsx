@@ -151,7 +151,7 @@ import {
 } from "./places/kept-search";
 import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
 import { linksOf } from "./places/links";
-import { askingFirst, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
+import { askingFirst, PINS_PLACE, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import { PinnedLine } from "./places/pinned-line";
 import { flagOf, type Here, pinKey } from "./places/pins";
 import type { PinActs } from "./places/pins-stone";
@@ -383,6 +383,7 @@ const neighbourId = (at: number): string => `${PLACE_STONE}:${at}`;
 
 /** What the map needs of the places (epic-journey-places): the flags, and a feature's own stone. */
 interface PlacesProps {
+  pins?: PlaceVm;
   flags: readonly (Flag | null)[];
   ties: readonly FlagTie[];
   onFlag(slot: number): void;
@@ -534,6 +535,7 @@ function JourneyMap(
     found === null && place === null && frame.stones.some(({ role }) => role === "source");
   const filled = flags.map((flag) => flag !== null).join();
   const rightSlots = landscape.right.length;
+  const showPins = props.pins !== undefined;
   const writing = useMemo(
     () =>
       measured &&
@@ -542,8 +544,9 @@ function JourneyMap(
         id,
         bottomReserve,
         filled.split(",").map((up) => up === "true"),
+        showPins,
       ),
-    [measured, id, bottomReserve, filled],
+    [measured, id, bottomReserve, filled, showPins],
   );
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
@@ -1391,6 +1394,16 @@ function JourneyMap(
               <PlaceFlags
                 flags={flags}
                 boxes={flagBoxes}
+                pins={
+                  writing?.pins && props.pins
+                    ? {
+                        place: props.pins,
+                        box: writing.pins,
+                        here: place?.id === PINS_PLACE,
+                        go: () => props.onNeighbour({ to: "place", id: PINS_PLACE }),
+                      }
+                    : undefined
+                }
                 motion={ambience.motion}
                 onGo={props.onFlag}
                 onReading={props.onFlagReading}
@@ -4471,6 +4484,7 @@ export default function RiverView({
                   onRevealedFound={onRevealedFound}
                   selectedRow={selectedRow}
                   flags={places.flags}
+                  pins={flagIds.includes(PINS_PLACE) ? undefined : places.byId.get(PINS_PLACE)}
                   ties={ties}
                   onFlag={goFlag}
                   onFlagReading={(slot) =>

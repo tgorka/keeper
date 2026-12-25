@@ -104,6 +104,50 @@ describe("a flag on the bank (E06-REQ-01, 02)", () => {
   });
 });
 
+describe("Pins on the near bank", () => {
+  function wide() {
+    for (const [name, size] of [
+      ["clientWidth", 1416],
+      ["clientHeight", 910],
+    ] as const) {
+      vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-plane") ? size : 0;
+      });
+    }
+    rig();
+  }
+
+  it("comes after the five, counts the rest too and opens Pins without a menu or shortcut", async () => {
+    wide();
+    await opened({ doc: { ...docFixture(0), more: [{ kind: "place", id: "searches" }] } });
+    const pins = await screen.findByRole("button", { name: "Pins 6 pins" });
+    const buttons = within(flags()).getAllByRole("button");
+    expect(buttons.filter((button) => button.hasAttribute("aria-keyshortcuts"))).toHaveLength(5);
+    expect(buttons.at(-1)).toBe(pins);
+    expect(pins).not.toHaveAttribute("aria-keyshortcuts");
+    fireEvent.contextMenu(pins);
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(pins);
+    expect(await screen.findByRole("heading", { name: "Pins" })).toHaveFocus();
+    expect(pins).toHaveAttribute("aria-current", "location");
+  });
+
+  it("stands alone when empty and gives way to a numbered Pins flag", async () => {
+    wide();
+    const { view } = await opened({ doc: NO_PINS });
+    expect(within(flags()).getByRole("button", { name: "Pins No pins" })).toBeInTheDocument();
+    view.unmount();
+    await opened({
+      doc: { ...NO_PINS, pins: [{ kind: "place", id: "pins" }, null, null, null, null] },
+    });
+    expect(within(flags()).getByRole("button", { name: "Go to Pins" })).toHaveAttribute(
+      "aria-keyshortcuts",
+      "Alt+1",
+    );
+    expect(within(flags()).queryByRole("button", { name: "Pins 1 pin" })).toBeNull();
+  });
+});
+
 describe("a feature on its folder's stone (E06-REQ-10)", () => {
   const inNotes = (): PlaceVm[] =>
     placesFixture(0).map((place) =>
