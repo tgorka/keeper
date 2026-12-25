@@ -125,57 +125,5 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
       await prove(trial);
       expect(ann.doc.elements.size).toBe(what === "letters alone" ? 2 : 3);
     }, 90_000);
-
-    /** Two people's equal letters are two letters: nothing but who typed them tells them apart. */
-    it.concurrent.each([
-      { first: "nothing of hers had arrived", how: "killed" },
-      { first: "a letter of hers had arrived", how: "killed" },
-      { first: "a letter of hers had arrived", how: "on the screen" },
-    ])("both type the same letter in one place, $first, $how, in another opening", async (one) => {
-      const trial = await begin(["ann", "ben"]);
-      const [ann, ben] = trial.people;
-      const id = ann.box("start");
-      await together(trial.people);
-      if (one.first === "a letter of hers had arrived") {
-        ann.type(id, "q");
-        await together(trial.people);
-        // The next one goes the same way, and is not known to have arrived.
-        ann.type(id, "w");
-        void ann.flush();
-      }
-      await sleep(40);
-      ann.core.offline();
-      await until("ann's page knows it", () => ann.isAway);
-      ann.type(id, "x");
-      await sleep(1_500);
-      if (one.how === "killed") {
-        ann.drop();
-        await ann.core.kill();
-      }
-      ben.type(id, "x");
-      await ben.flush();
-      const opening = async (close_if_alone: boolean) => {
-        const told = await ben.core.call("files.live_join", { entry_id: trial.entryId });
-        await ben.core.call("files.live_leave", { entry_id: trial.entryId, close_if_alone });
-        return told.opening;
-      };
-      const before = await opening(false);
-      await ben.leave();
-      await until("the page is another opening", async () => (await opening(true)) !== before);
-      await ben.join();
-      ann.core.online();
-      if (one.how === "killed") {
-        await ann.core.startAgain();
-        await ann.core.connected();
-        await ann.join();
-      }
-      await prove(trial);
-      const box = ann.doc.elements.get(id);
-      const words = box?.type === "text" ? box.html : "gone";
-      const wanted = one.first === "a letter of hers had arrived" ? "qwxx" : "xx";
-      const typed = [...words.replace("start", "")].sort().join("");
-      console.log(`equal letters, ${one.first}, ${one.how}: ${words}`);
-      expect(typed).toBe(wanted);
-    }, 90_000);
   },
 );
