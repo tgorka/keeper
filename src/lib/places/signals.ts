@@ -44,7 +44,7 @@ import { platformStore } from "@/lib/stores/platform";
 import { useDrafted } from "@/lib/stores/proposed-drafts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { type PLACE_ORDER, showingStore } from "./published";
-import { titleOf } from "./recordings";
+import { titleOf } from "./recording-title";
 import {
   type Conflict,
   conflictsOf,

@@ -135,8 +135,8 @@ export const PRESSED_PLACES: readonly RegExp[] = [
   /\/src\/lib\/contributions\/node-open\.tsx$/,
   // What opens a node that stands for something outside keeper, and its address in that frame.
   /\/src\/lib\/sources\/(open-source\.ts|source-open\.tsx)$/,
-  // In-app file workspace with docked conversation slot (story 1.5, CV/AD-8).
-  /\/src\/components\/workspace\/(file-workspace|open-file-workspace)\.tsx$/,
+  // In-app file workspace with docked conversation and rooms slots (stories 1.5 & 6.7, CV/AD-8, CV/AD-10).
+  /\/src\/components\/workspace\/(file-workspace|open-file-workspace|file-rooms-aside)\.tsx$/,
 ];
 
 const KB = 1024;

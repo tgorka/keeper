@@ -1,7 +1,14 @@
 /**
- * Mock shell fixture for rooms (epic-rooms story 6.3, CV/AD-10): a room of
- * three people (Ana, Ben, Clara) and one agent (Helper) so the real UI can be
- * inspected in `bun run dev` without Rust. Neutral names only.
+ * Mock shell fixture for rooms (epic-rooms stories 6.3 & 6.7, CV/AD-10):
+ * - Rooms attached to the openable Harbor guide (`e-f-harbor-guide`) and to
+ *   `Alpha planning` so both standalone rooms and rooms beside a file can be
+ *   inspected in `bun run dev` without Rust.
+ * - Supports `?roomActor=ana|ben|clara|david` (default: `ana`) so two people
+ *   can be inspected side by side:
+ *   - `ana` / `ben`: may read `harbor-guide.html` and are members of its rooms;
+ *   - `clara`: may read `harbor-guide.html` and is NOT in any room of it;
+ *   - `david`: is a member of "Harbor guide review" but may NOT read the file
+ *     (`fileLink` carries no name/path/link beyond what the server gives).
  *
  * Mirrors the `rooms.*` contract shapes from `src/lib/core/gen/operations.ts`.
  * Where the fixture disagrees with `keeper-rooms`, `keeper-rooms` is right.
@@ -23,19 +30,79 @@ const AGENT_SILENCE =
 const NOW = Date.now();
 const HOUR = 60 * 60_000;
 
+export const HARBOR_GUIDE_ENTRY_ID = "e-f-harbor-guide";
+
+interface MockFileMeta {
+  entryId: string;
+  name: string;
+  path: string;
+  link: string;
+  readableBy: Set<string>;
+}
+
+const FILE_ENTRIES = new Map<string, MockFileMeta>([
+  [
+    "01J0000000000000000000F001",
+    {
+      entryId: "01J0000000000000000000F001",
+      name: "plan.md",
+      path: "notes/plan.md",
+      link: `keeper://d/${RIVER_DOMAIN.domain}/path/notes/plan.md`,
+      readableBy: new Set(["ana", "ben", "clara"]),
+    },
+  ],
+  [
+    HARBOR_GUIDE_ENTRY_ID,
+    {
+      entryId: HARBOR_GUIDE_ENTRY_ID,
+      name: "harbor-guide.html",
+      path: "notes/harbor-guide.html",
+      link: `keeper://d/${RIVER_DOMAIN.domain}/n/f-harbor-guide`,
+      // Ana, Ben, and Clara may read Harbor guide; David may NOT.
+      readableBy: new Set(["ana", "ben", "clara"]),
+    },
+  ],
+]);
+
 interface MockRoom {
   id: string;
   domain: string;
   title: string;
   entryId: string | null;
-  fileLink: RoomView["fileLink"];
   archived: boolean;
   createdByActor: string;
   createdAtMs: number;
   lastActivityMs: number;
-  members: RoomMember[];
-  messages: RoomMessage[];
-  olderMessages: RoomMessage[];
+  members: Array<{
+    actorId: string;
+    role: "owner" | "person" | "agent";
+    addedByActor: string;
+    addedAtMs: number;
+    readUntil: number | null;
+    present: boolean;
+  }>;
+  messages: Array<{
+    id: string;
+    roomId: string;
+    pageKey: string;
+    authorActor: string;
+    toActors: string[];
+    replyToId: string | null;
+    body: string;
+    metadata: unknown;
+    createdAtMs: number;
+  }>;
+  olderMessages: Array<{
+    id: string;
+    roomId: string;
+    pageKey: string;
+    authorActor: string;
+    toActors: string[];
+    replyToId: string | null;
+    body: string;
+    metadata: unknown;
+    createdAtMs: number;
+  }>;
 }
 
 const DIRECTORY: Record<string, RoomActor[]> = {
@@ -54,20 +121,147 @@ const DIRECTORY: Record<string, RoomActor[]> = {
   ],
 };
 
-const SELF_ACTOR = "ana";
+function readInitialActor(): string {
+  if (typeof window === "undefined") return "ana";
+  const raw = new URLSearchParams(window.location.search).get("roomActor")?.trim().toLowerCase();
+  if (
+    raw &&
+    DIRECTORY[RIVER_DOMAIN.domain]?.some((a) => a.actorId === raw && a.kind === "person")
+  ) {
+    return raw;
+  }
+  return "ana";
+}
+
+const selfActor = readInitialActor();
+
+export function mockRoomsActor(): string {
+  return selfActor;
+}
+
+export function mockRoomsCanReadFile(entryId: string): boolean {
+  const entry = FILE_ENTRIES.get(entryId);
+  if (!entry) return true;
+  return entry.readableBy.has(selfActor);
+}
 
 const ROOMS: MockRoom[] = [
+  {
+    id: "dev-ana.10",
+    domain: RIVER_DOMAIN.domain,
+    title: "Harbor guide review",
+    entryId: HARBOR_GUIDE_ENTRY_ID,
+    archived: false,
+    createdByActor: "ana",
+    createdAtMs: NOW - 24 * HOUR,
+    lastActivityMs: NOW - 10 * 60_000,
+    members: [
+      {
+        actorId: "ana",
+        role: "owner",
+        addedByActor: "ana",
+        addedAtMs: NOW - 24 * HOUR,
+        readUntil: NOW - 15 * 60_000,
+        present: true,
+      },
+      {
+        actorId: "ben",
+        role: "person",
+        addedByActor: "ana",
+        addedAtMs: NOW - 23 * HOUR,
+        readUntil: NOW - 12 * 60_000,
+        present: true,
+      },
+      {
+        actorId: "david",
+        role: "person",
+        addedByActor: "ana",
+        addedAtMs: NOW - 22 * HOUR,
+        readUntil: NOW - 30 * 60_000,
+        present: false,
+      },
+      {
+        actorId: "helper",
+        role: "agent",
+        addedByActor: "ana",
+        addedAtMs: NOW - 21 * HOUR,
+        readUntil: null,
+        present: false,
+      },
+    ],
+    olderMessages: [],
+    messages: [
+      {
+        id: "01J00000000000000000000101",
+        roomId: "dev-ana.10",
+        pageKey: "dev-ana.10/2026-12",
+        authorActor: "ana",
+        toActors: ["ben", "david"],
+        replyToId: null,
+        body: "Let us double-check berth 4 clearance and the winter mooring schedule before publishing.",
+        metadata: null,
+        createdAtMs: NOW - 40 * 60_000,
+      },
+      {
+        id: "01J00000000000000000000102",
+        roomId: "dev-ana.10",
+        pageKey: "dev-ana.10/2026-12",
+        authorActor: "ben",
+        toActors: ["ana"],
+        replyToId: "01J00000000000000000000101",
+        body: "Checked section 4 — the eastern walkway note looks accurate.",
+        metadata: null,
+        createdAtMs: NOW - 10 * 60_000,
+      },
+    ],
+  },
+  {
+    id: "dev-ana.11",
+    domain: RIVER_DOMAIN.domain,
+    title: "Winter mooring check",
+    entryId: HARBOR_GUIDE_ENTRY_ID,
+    archived: false,
+    createdByActor: "ana",
+    createdAtMs: NOW - 72 * HOUR,
+    lastActivityMs: NOW - 90 * 60_000,
+    members: [
+      {
+        actorId: "ana",
+        role: "owner",
+        addedByActor: "ana",
+        addedAtMs: NOW - 72 * HOUR,
+        readUntil: NOW - 60 * 60_000,
+        present: true,
+      },
+      {
+        actorId: "ben",
+        role: "person",
+        addedByActor: "ana",
+        addedAtMs: NOW - 71 * HOUR,
+        readUntil: NOW - 60 * 60_000,
+        present: false,
+      },
+    ],
+    olderMessages: [],
+    messages: [
+      {
+        id: "01J00000000000000000000111",
+        roomId: "dev-ana.11",
+        pageKey: "dev-ana.11/2026-12",
+        authorActor: "ben",
+        toActors: ["ana"],
+        replyToId: null,
+        body: "Storm lines for berths 1 to 6 are stowed in the north shed.",
+        metadata: null,
+        createdAtMs: NOW - 90 * 60_000,
+      },
+    ],
+  },
   {
     id: "dev-ana.1",
     domain: RIVER_DOMAIN.domain,
     title: "Alpha planning",
     entryId: "01J0000000000000000000F001",
-    fileLink: {
-      entryId: "01J0000000000000000000F001",
-      name: "plan.md",
-      path: "notes/plan.md",
-      link: `keeper://d/${RIVER_DOMAIN.domain}/path/notes/plan.md`,
-    },
     archived: false,
     createdByActor: "ana",
     createdAtMs: NOW - 48 * HOUR,
@@ -75,51 +269,35 @@ const ROOMS: MockRoom[] = [
     members: [
       {
         actorId: "ana",
-        displayName: "Ana",
         role: "owner",
         addedByActor: "ana",
         addedAtMs: NOW - 48 * HOUR,
         readUntil: NOW - 30 * 60_000,
-        me: true,
-        joining: false,
         present: true,
-        canRemove: false,
       },
       {
         actorId: "ben",
-        displayName: "Ben",
         role: "person",
         addedByActor: "ana",
         addedAtMs: NOW - 47 * HOUR,
         readUntil: NOW - 20 * 60_000,
-        me: false,
-        joining: false,
         present: true,
-        canRemove: true,
       },
       {
         actorId: "clara",
-        displayName: "Clara",
         role: "person",
         addedByActor: "ana",
         addedAtMs: NOW - 46 * HOUR,
         readUntil: NOW - 2 * HOUR,
-        me: false,
-        joining: false,
         present: false,
-        canRemove: true,
       },
       {
         actorId: "helper",
-        displayName: "Helper",
         role: "agent",
         addedByActor: "ana",
         addedAtMs: NOW - 45 * HOUR,
         readUntil: null,
-        me: false,
-        joining: false,
         present: false,
-        canRemove: true,
       },
     ],
     olderMessages: [
@@ -128,16 +306,11 @@ const ROOMS: MockRoom[] = [
         roomId: "dev-ana.1",
         pageKey: "dev-ana.1/2026-11",
         authorActor: "clara",
-        authorName: "Clara",
-        authorKind: "person",
-        mine: false,
         toActors: ["ana", "ben"],
-        toNames: ["Ana", "Ben"],
         replyToId: null,
         body: "Earlier notes from last month's page.",
         metadata: null,
         createdAtMs: NOW - 47 * HOUR,
-        delivery: "confirmed",
       },
     ],
     messages: [
@@ -146,58 +319,165 @@ const ROOMS: MockRoom[] = [
         roomId: "dev-ana.1",
         pageKey: "dev-ana.1/2026-12",
         authorActor: "ana",
-        authorName: "Ana",
-        authorKind: "person",
-        mine: true,
         toActors: ["ben", "clara"],
-        toNames: ["Ben", "Clara"],
         replyToId: null,
         body: "Let's review the outline in [plan.md](https://example.test/plan) before Thursday.",
         metadata: null,
         createdAtMs: NOW - 2 * HOUR,
-        delivery: "confirmed",
       },
       {
         id: "01J00000000000000000000002",
         roomId: "dev-ana.1",
         pageKey: "dev-ana.1/2026-12",
         authorActor: "ben",
-        authorName: "Ben",
-        authorKind: "person",
-        mine: false,
         toActors: ["ana"],
-        toNames: ["Ana"],
         replyToId: "01J00000000000000000000001",
         body: "Looks solid. I added two open questions under section 2.",
         metadata: null,
         createdAtMs: NOW - 45 * 60_000,
-        delivery: "confirmed",
       },
       {
         id: "01J00000000000000000000003",
         roomId: "dev-ana.1",
         pageKey: "dev-ana.1/2026-12",
         authorActor: "clara",
-        authorName: "Clara",
-        authorKind: "person",
-        mine: false,
         toActors: ["helper"],
-        toNames: ["Helper"],
         replyToId: null,
         body: "@Helper please keep track of the open questions once the bridge is online.",
         metadata: null,
         createdAtMs: NOW - 15 * 60_000,
-        delivery: "confirmed",
       },
     ],
   },
 ];
 
-let nextRoomSeq = 2;
-let nextMsgSeq = 10;
+let nextRoomSeq = 20;
+let nextMsgSeq = 200;
+let rowsRev = 1;
+
+interface RoomWatcher {
+  domain: string;
+  roomId: string | null;
+  emit: (event: Record<string, unknown>) => void;
+}
+const roomWatchers = new Set<RoomWatcher>();
+
+function notifyWatchers(domain: string, roomId: string, removed = false) {
+  rowsRev += 1;
+  for (const w of [...roomWatchers]) {
+    if (w.domain !== domain) continue;
+    if (removed && w.roomId === roomId) {
+      w.emit({
+        kind: "removed",
+        domain,
+        roomId,
+        removed: true,
+        linkState: "connected",
+        outbox: 0,
+        rowsRev,
+        presenceRev: 1,
+      });
+    } else if (w.roomId === null || w.roomId === roomId) {
+      w.emit({
+        kind: "changed",
+        domain,
+        roomId: w.roomId,
+        removed: false,
+        linkState: "connected",
+        outbox: 0,
+        rowsRev,
+        presenceRev: 1,
+      });
+    }
+  }
+}
+
+export function roomsFollow(
+  rawInput: unknown,
+  emit: (event: Record<string, unknown>) => void,
+): () => void {
+  const input = (rawInput ?? {}) as { target?: RoomTarget; room_id?: string | null };
+  const watcher: RoomWatcher = {
+    domain: input.target?.domain ?? RIVER_DOMAIN.domain,
+    roomId: typeof input.room_id === "string" ? input.room_id : null,
+    emit,
+  };
+  roomWatchers.add(watcher);
+  return () => {
+    roomWatchers.delete(watcher);
+  };
+}
+
+export function mockRevokeFileAccessForSelf(entryId = HARBOR_GUIDE_ENTRY_ID): void {
+  FILE_ENTRIES.get(entryId)?.readableBy.delete(selfActor);
+}
+
+export function mockRemoveSelfFromRoom(roomId: string): void {
+  const room = ROOMS.find((r) => r.id === roomId);
+  if (!room) return;
+  room.members = room.members.filter((m) => m.actorId !== selfActor);
+  notifyWatchers(room.domain, room.id, true);
+}
 
 function nameOf(domain: string, actorId: string): string {
   return DIRECTORY[domain]?.find((a) => a.actorId === actorId)?.displayName ?? actorId;
+}
+
+function kindOf(domain: string, actorId: string): "person" | "agent" {
+  return DIRECTORY[domain]?.find((a) => a.actorId === actorId)?.kind ?? "person";
+}
+
+function resolveFileLink(entryId: string | null): RoomView["fileLink"] {
+  if (!entryId) return null;
+  const meta = FILE_ENTRIES.get(entryId);
+  if (!meta?.readableBy.has(selfActor)) {
+    return {
+      entryId,
+      name: null,
+      path: null,
+      link: null,
+    };
+  }
+  return {
+    entryId: meta.entryId,
+    name: meta.name,
+    path: meta.path,
+    link: meta.link,
+  };
+}
+
+function toMemberVms(room: MockRoom, canManage: boolean): RoomMember[] {
+  return room.members.map((m) => ({
+    actorId: m.actorId,
+    displayName: nameOf(room.domain, m.actorId),
+    role: m.role,
+    addedByActor: m.addedByActor,
+    addedAtMs: m.addedAtMs,
+    readUntil: m.readUntil,
+    me: m.actorId === selfActor,
+    joining: false,
+    present: m.present,
+    canRemove: canManage && m.actorId !== selfActor && m.role !== "owner",
+  }));
+}
+
+function toMessageVms(room: MockRoom, list: MockRoom["messages"]): RoomMessage[] {
+  return list.map((m) => ({
+    id: m.id,
+    roomId: m.roomId,
+    pageKey: m.pageKey,
+    authorActor: m.authorActor,
+    authorName: nameOf(room.domain, m.authorActor),
+    authorKind: kindOf(room.domain, m.authorActor),
+    mine: m.authorActor === selfActor,
+    toActors: m.toActors,
+    toNames: m.toActors.map((id) => nameOf(room.domain, id)),
+    replyToId: m.replyToId,
+    body: m.body,
+    metadata: m.metadata,
+    createdAtMs: m.createdAtMs,
+    delivery: "confirmed",
+  }));
 }
 
 function resolveFixtureAddressees(
@@ -207,7 +487,7 @@ function resolveFixtureAddressees(
 ): string[] {
   const others = new Map(
     room.members
-      .filter((m) => m.actorId !== SELF_ACTOR)
+      .filter((m) => m.actorId !== selfActor)
       .map((m) => [m.actorId, m.role === "agent" ? "agent" : "person"]),
   );
   const validMentions = [...new Set(mentions.filter((id) => others.has(id)))].sort();
@@ -239,8 +519,12 @@ function summaryFor(names: string[], hasOthers: boolean): string {
 }
 
 function readersSummary(room: MockRoom): string {
-  const people = room.members.filter((m) => m.role !== "agent").map((m) => m.displayName);
-  const agents = room.members.filter((m) => m.role === "agent").map((m) => m.displayName);
+  const people = room.members
+    .filter((m) => m.role !== "agent")
+    .map((m) => nameOf(room.domain, m.actorId));
+  const agents = room.members
+    .filter((m) => m.role === "agent")
+    .map((m) => nameOf(room.domain, m.actorId));
   const parts = [
     ...(people.length > 0 ? [people.join(", ")] : []),
     ...(agents.length > 0 ? [`agents: ${agents.join(", ")}`] : []),
@@ -249,7 +533,12 @@ function readersSummary(room: MockRoom): string {
 }
 
 function findRoom(target: RoomTarget, roomId: string): MockRoom {
-  const found = ROOMS.find((r) => r.domain === target.domain && r.id === roomId);
+  const found = ROOMS.find(
+    (r) =>
+      r.domain === target.domain &&
+      r.id === roomId &&
+      r.members.some((m) => m.actorId === selfActor),
+  );
   if (!found) {
     throw {
       code: "NOT_FOUND",
@@ -273,32 +562,35 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
       const rooms = ROOMS.filter(
         (r) =>
           r.domain === target.domain &&
+          r.members.some((m) => m.actorId === selfActor) &&
           (includeArchived || !r.archived) &&
           (entryFilter === null || r.entryId === entryFilter),
-      ).map((r) => {
-        const me = r.members.find((m) => m.actorId === SELF_ACTOR);
-        return {
-          id: r.id,
-          domain: r.domain,
-          title: r.title,
-          entryId: r.entryId,
-          fileLink: r.fileLink,
-          archived: r.archived,
-          createdByActor: r.createdByActor,
-          createdAtMs: r.createdAtMs,
-          lastActivityMs: r.lastActivityMs,
-          myRole: me?.role ?? "person",
-          readUntil: me?.readUntil ?? null,
-          unread: me?.readUntil == null || r.lastActivityMs > me.readUntil,
-          memberCount: r.members.length,
-          agentCount: r.members.filter((m) => m.role === "agent").length,
-          presentCount: r.members.filter((m) => m.present).length,
-          waiting: false,
-        };
-      });
+      )
+        .map((r) => {
+          const me = r.members.find((m) => m.actorId === selfActor);
+          return {
+            id: r.id,
+            domain: r.domain,
+            title: r.title,
+            entryId: r.entryId,
+            fileLink: resolveFileLink(r.entryId),
+            archived: r.archived,
+            createdByActor: r.createdByActor,
+            createdAtMs: r.createdAtMs,
+            lastActivityMs: r.lastActivityMs,
+            myRole: me?.role ?? "person",
+            readUntil: me?.readUntil ?? null,
+            unread: me?.readUntil == null || r.lastActivityMs > me.readUntil,
+            memberCount: r.members.length,
+            agentCount: r.members.filter((m) => m.role === "agent").length,
+            presentCount: r.members.filter((m) => m.present).length,
+            waiting: false,
+          };
+        })
+        .sort((a, b) => b.lastActivityMs - a.lastActivityMs || b.id.localeCompare(a.id));
       return Promise.resolve({
         domain: target.domain,
-        selfActorId: SELF_ACTOR,
+        selfActorId: selfActor,
         linkState: "connected",
         rooms,
         actors: DIRECTORY[target.domain] ?? [],
@@ -308,25 +600,23 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
 
     case "rooms.read": {
       const room = findRoom(target, String(input.room_id));
-      const me = room.members.find((m) => m.actorId === SELF_ACTOR);
+      const me = room.members.find((m) => m.actorId === selfActor);
       const canManage = me?.role === "owner";
       const memberIds = new Set(room.members.map((m) => m.actorId));
       const defaultTo = resolveFixtureAddressees(room, [], null);
-      const defaultRecipients = defaultTo.map((id) => {
-        const m = room.members.find((x) => x.actorId === id);
-        return {
-          actorId: id,
-          displayName: nameOf(room.domain, id),
-          kind: (m?.role === "agent" ? "agent" : "person") as "person" | "agent",
-        };
-      });
-      const oldest = room.messages[0];
+      const defaultRecipients = defaultTo.map((id) => ({
+        actorId: id,
+        displayName: nameOf(room.domain, id),
+        kind: kindOf(room.domain, id),
+      }));
+      const messages = toMessageVms(room, room.messages);
+      const oldest = messages[0];
       const view: RoomView = {
         id: room.id,
         domain: room.domain,
         title: room.title,
         entryId: room.entryId,
-        fileLink: room.fileLink,
+        fileLink: resolveFileLink(room.entryId),
         archived: room.archived,
         createdByActor: room.createdByActor,
         createdAtMs: room.createdAtMs,
@@ -335,12 +625,12 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
         canManage,
         canLeave: !canManage,
         canPost: !room.archived,
-        members: room.members,
+        members: toMemberVms(room, canManage),
         inviteable: canManage
           ? (DIRECTORY[room.domain] ?? []).filter((a) => !memberIds.has(a.actorId))
           : [],
         presenceLive: true,
-        messages: room.messages,
+        messages,
         defaultToActors: defaultTo,
         defaultRecipients,
         defaultAddressingSummary: summaryFor(
@@ -362,7 +652,7 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
 
     case "rooms.page": {
       const room = findRoom(target, String(input.room_id));
-      const older = room.olderMessages;
+      const older = toMessageVms(room, room.olderMessages);
       return Promise.resolve({
         roomId: room.id,
         messages: older,
@@ -378,14 +668,11 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
       const mentions = Array.isArray(input.mentions) ? (input.mentions as string[]) : [];
       const replyToId = typeof input.reply_to_id === "string" ? input.reply_to_id : null;
       const toActors = resolveFixtureAddressees(room, mentions, replyToId);
-      const recipients = toActors.map((id) => {
-        const m = room.members.find((x) => x.actorId === id);
-        return {
-          actorId: id,
-          displayName: nameOf(room.domain, id),
-          kind: (m?.role === "agent" ? "agent" : "person") as "person" | "agent",
-        };
-      });
+      const recipients = toActors.map((id) => ({
+        actorId: id,
+        displayName: nameOf(room.domain, id),
+        kind: kindOf(room.domain, id),
+      }));
       return Promise.resolve({
         toActors,
         recipients,
@@ -400,45 +687,37 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
       const title = String(input.title ?? "").trim();
       const invite = Array.isArray(input.invite) ? (input.invite as string[]) : [];
       const opening = typeof input.opening_message === "string" ? input.opening_message : null;
-      const roomId = `dev-ana.${nextRoomSeq++}`;
+      const roomId = `dev-${selfActor}.${nextRoomSeq++}`;
       const now = Date.now();
-      const members: RoomMember[] = [
+      const members: MockRoom["members"] = [
         {
-          actorId: SELF_ACTOR,
-          displayName: nameOf(target.domain, SELF_ACTOR),
+          actorId: selfActor,
           role: "owner",
-          addedByActor: SELF_ACTOR,
+          addedByActor: selfActor,
           addedAtMs: now,
           readUntil: now,
-          me: true,
-          joining: false,
           present: true,
-          canRemove: false,
         },
-        ...invite.map((actorId) => {
-          const actor = DIRECTORY[target.domain]?.find((a) => a.actorId === actorId);
-          return {
+        ...invite
+          .filter((id) => id !== selfActor)
+          .map((actorId) => ({
             actorId,
-            displayName: actor?.displayName ?? actorId,
-            role: (actor?.kind === "agent" ? "agent" : "person") as "person" | "agent",
-            addedByActor: SELF_ACTOR,
+            role: (kindOf(target.domain, actorId) === "agent" ? "agent" : "person") as
+              | "person"
+              | "agent",
+            addedByActor: selfActor,
             addedAtMs: now,
             readUntil: null,
-            me: false,
-            joining: false,
             present: false,
-            canRemove: true,
-          };
-        }),
+          })),
       ];
       const room: MockRoom = {
         id: roomId,
         domain: target.domain,
         title,
         entryId: typeof input.entry_id === "string" ? input.entry_id : null,
-        fileLink: null,
         archived: false,
-        createdByActor: SELF_ACTOR,
+        createdByActor: selfActor,
         createdAtMs: now,
         lastActivityMs: now,
         members,
@@ -454,20 +733,16 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
           id: messageId,
           roomId,
           pageKey: `${roomId}/2026-12`,
-          authorActor: SELF_ACTOR,
-          authorName: nameOf(target.domain, SELF_ACTOR),
-          authorKind: "person",
-          mine: true,
+          authorActor: selfActor,
           toActors,
-          toNames: toActors.map((id) => nameOf(target.domain, id)),
           replyToId: null,
           body: opening,
           metadata: null,
           createdAtMs: now,
-          delivery: "confirmed",
         });
       }
       ROOMS.unshift(room);
+      notifyWatchers(room.domain, room.id);
       return Promise.resolve({
         roomId,
         commitId: `mock-${roomId}`,
@@ -504,19 +779,15 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
         id,
         roomId: room.id,
         pageKey: `${room.id}/2026-12`,
-        authorActor: SELF_ACTOR,
-        authorName: nameOf(room.domain, SELF_ACTOR),
-        authorKind: "person",
-        mine: true,
+        authorActor: selfActor,
         toActors,
-        toNames: toActors.map((a) => nameOf(room.domain, a)),
         replyToId,
         body,
         metadata: null,
         createdAtMs: now,
-        delivery: "confirmed",
       });
       room.lastActivityMs = now;
+      notifyWatchers(room.domain, room.id);
       return Promise.resolve({
         roomId: room.id,
         messageId: id,
@@ -529,12 +800,14 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
     case "rooms.rename": {
       const room = findRoom(target, String(input.room_id));
       room.title = String(input.title);
+      notifyWatchers(room.domain, room.id);
       return Promise.resolve({ roomId: room.id, delivery: "confirmed" });
     }
 
     case "rooms.archive": {
       const room = findRoom(target, String(input.room_id));
       room.archived = Boolean(input.archived);
+      notifyWatchers(room.domain, room.id);
       return Promise.resolve({ roomId: room.id, delivery: "confirmed" });
     }
 
@@ -547,17 +820,14 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
         if (!actor) continue;
         room.members.push({
           actorId: actor.actorId,
-          displayName: actor.displayName,
           role: actor.kind === "agent" ? "agent" : "person",
-          addedByActor: SELF_ACTOR,
+          addedByActor: selfActor,
           addedAtMs: Date.now(),
           readUntil: null,
-          me: false,
-          joining: false,
           present: false,
-          canRemove: true,
         });
       }
+      notifyWatchers(room.domain, room.id);
       return Promise.resolve({ roomId: room.id, delivery: "confirmed" });
     }
 
@@ -565,20 +835,20 @@ export function roomsCall(operation: string, rawInput: unknown): Promise<unknown
       const room = findRoom(target, String(input.room_id));
       const actorId = String(input.actor_id);
       room.members = room.members.filter((m) => m.actorId !== actorId);
+      notifyWatchers(room.domain, room.id);
       return Promise.resolve({ roomId: room.id, delivery: "confirmed" });
     }
 
     case "rooms.leave": {
-      const idx = ROOMS.findIndex(
-        (r) => r.domain === target.domain && r.id === String(input.room_id),
-      );
-      if (idx >= 0) ROOMS.splice(idx, 1);
-      return Promise.resolve({ roomId: String(input.room_id), delivery: "confirmed" });
+      const room = findRoom(target, String(input.room_id));
+      room.members = room.members.filter((m) => m.actorId !== selfActor);
+      notifyWatchers(room.domain, room.id, true);
+      return Promise.resolve({ roomId: room.id, delivery: "confirmed" });
     }
 
     case "rooms.mark_read": {
       const room = findRoom(target, String(input.room_id));
-      const me = room.members.find((m) => m.actorId === SELF_ACTOR);
+      const me = room.members.find((m) => m.actorId === selfActor);
       if (me && typeof input.read_until_ms === "number") {
         me.readUntil = Math.max(me.readUntil ?? 0, input.read_until_ms);
       }

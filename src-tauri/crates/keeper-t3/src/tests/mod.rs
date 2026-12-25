@@ -17,6 +17,7 @@ mod fake;
 mod far_end;
 mod hostile;
 mod inv;
+mod rooms;
 mod speech;
 mod watching;
 mod workflows;

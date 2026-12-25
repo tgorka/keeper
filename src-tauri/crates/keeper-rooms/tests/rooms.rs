@@ -1633,3 +1633,114 @@ fn offline_room_with_invite_and_followup_messages_before_reconnect() {
         keeper_ports::Delivery::Refused(ref r) if r.code == "rooms.addressee_not_member"
     ));
 }
+
+#[test]
+fn agent_silence_notice_tracks_live_bridge_presence() {
+    let server = seed_alpha();
+    let (ana_src, ana_rep) = server.device("ana", "dev-ana");
+    let (helper_src, helper_rep) = server.device("helper", "bridge-helper");
+    let (planner_src, planner_rep) = server.device("planner", "bridge-planner");
+
+    let ana = Rooms::new(ana_src);
+    ana.subscribe(T0).expect("ana subscribe");
+    helper_rep
+        .subscribe(Unit::of("room_member", "helper"))
+        .expect("helper sub");
+    planner_rep
+        .subscribe(Unit::of("room_member", "planner"))
+        .expect("planner sub");
+    server.sync_all_online();
+
+    // Room with two agents: neither has a live bridge yet -> notice shown.
+    let created = ana
+        .create(
+            &RoomCreateInput {
+                target: target("alpha"),
+                title: "Bridge presence".to_owned(),
+                entry_id: None,
+                invite: vec!["helper".to_owned(), "planner".to_owned()],
+                opening_message: None,
+                opening_mentions: vec![],
+            },
+            T0,
+        )
+        .expect("create");
+    server.sync_all_online();
+    let view = ana.read(&created.room_id, None, T0).expect("read");
+    assert_eq!(
+        view.agent_silence_notice.as_deref(),
+        Some(AGENT_SILENCE_NOTICE)
+    );
+
+    // Non-bridge presence from helper (missing `bridge: true`) does not clear notice.
+    helper_src
+        .replica
+        .set_presence(
+            &format!("room:{}", created.room_id),
+            Some(json!({ "present": true })),
+        )
+        .expect("non-bridge presence");
+    let view = ana.read(&created.room_id, None, T0).expect("read");
+    assert_eq!(
+        view.agent_silence_notice.as_deref(),
+        Some(AGENT_SILENCE_NOTICE)
+    );
+
+    // Bridge presence for helper alone: notice names only the unserved agent (Planner).
+    helper_src
+        .replica
+        .set_presence(
+            &format!("room:{}", created.room_id),
+            Some(json!({ "present": true, "bridge": true })),
+        )
+        .expect("helper bridge presence");
+    let view = ana.read(&created.room_id, None, T0).expect("read");
+    let partial = view
+        .agent_silence_notice
+        .as_deref()
+        .expect("partial notice while planner unserved");
+    assert!(partial.contains("Planner"), "notice={partial}");
+    assert!(!partial.contains("Helper"), "notice={partial}");
+
+    // Bridge presence for both agents -> notice disappears completely.
+    planner_src
+        .replica
+        .set_presence(
+            &format!("room:{}", created.room_id),
+            Some(json!({ "present": true, "bridge": true })),
+        )
+        .expect("planner bridge presence");
+    let view = ana.read(&created.room_id, None, T0).expect("read");
+    assert_eq!(view.agent_silence_notice, None);
+
+    // When Ana goes offline, live presence is unavailable so notice returns honestly.
+    ana_rep.set_online(false);
+    let offline_view = ana.read(&created.room_id, None, T0).expect("read offline");
+    assert_eq!(
+        offline_view.agent_silence_notice.as_deref(),
+        Some(AGENT_SILENCE_NOTICE)
+    );
+    ana_rep.set_online(true);
+    server.sync_all_online();
+    assert_eq!(
+        ana.read(&created.room_id, None, T0)
+            .expect("read online")
+            .agent_silence_notice,
+        None
+    );
+
+    // Bridge disconnects (clears presence) -> notice comes back.
+    helper_src
+        .replica
+        .set_presence(&format!("room:{}", created.room_id), None)
+        .expect("clear helper presence");
+    planner_src
+        .replica
+        .set_presence(&format!("room:{}", created.room_id), None)
+        .expect("clear planner presence");
+    let view = ana.read(&created.room_id, None, T0).expect("read");
+    assert_eq!(
+        view.agent_silence_notice.as_deref(),
+        Some(AGENT_SILENCE_NOTICE)
+    );
+}
