@@ -381,6 +381,9 @@ interface Tag {
   sets(): ReadonlyMap<string, string>[];
 }
 
+/** More than a merge of many people leaves behind one id; a hostile file has no more to say. */
+const MAX_ATTRIBUTES = 200;
+
 /** Attributes of a tag. Of two with one name the first counts, as in a browser. */
 function readTag(text: string, from: number, end: number): Tag {
   const values = new Map<string, string>();
@@ -392,18 +395,23 @@ function readTag(text: string, from: number, end: number): Tag {
   };
   let to = from;
   ATTRIBUTE.lastIndex = to;
+  let count = 0;
   for (let m = ATTRIBUTE.exec(text); m !== null; m = ATTRIBUTE.exec(text)) {
     add(m[1], m[2]);
     to = ATTRIBUTE.lastIndex;
+    count += 1;
+    if (count === MAX_ATTRIBUTES) break;
   }
   const close = /^\s*\/?>/.exec(text.slice(to, to + 8));
   const whole = close !== null;
   if (close !== null) {
     to += close[0].length;
   } else {
-    // Torn: take every attribute that can still be told apart before the tag's end.
-    const stop = text.slice(to, end).search(/[<>]/);
-    const last = stop < 0 ? end : to + stop;
+    // Torn: take every attribute that can still be told apart before the tag's end or the next element. No search in
+    // here goes further than that, or a hostile line would be read again from each of its beginnings.
+    const next = nextStart(text, to, end);
+    const stop = text.slice(to, next).search(/[<>]/);
+    const last = stop < 0 ? next : to + stop;
     for (const m of text.slice(to, last).matchAll(/([a-z][a-z-]*)="([^"<>]*)"?/g)) add(m[1], m[2]);
     to = stop >= 0 && text[last] === ">" ? last + 1 : last;
   }
@@ -580,11 +588,11 @@ function foundText(
   end: number,
 ): Found | Husk | null {
   const [id] = lineId.split(".");
-  const close = text.indexOf("</div>", tag.to);
   const next = nextStart(text, tag.to, end);
-  const closed = close >= 0 && close <= next;
-  const stop = closed ? close : next;
-  const to = closed ? close + 6 : stop;
+  const close = text.slice(tag.to, next).indexOf("</div>");
+  const closed = close >= 0;
+  const stop = closed ? tag.to + close : next;
+  const to = closed ? stop + 6 : stop;
   const words: Range[] = stop > tag.to ? [[tag.to, stop]] : [];
   const html = sanitizeHtml(text.slice(tag.to, stop));
   if (!closed && html === "") return null;
@@ -829,7 +837,7 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
   let title: string | null = null;
   let main: string | null = null;
   const bands: Band[] = [];
-  const bandIds = new Set<string>();
+  const bandIds = new Map<string, number>();
   const tokens: Found[] = [];
   const homes: string[] = [];
   let husks: Map<string, string[]> | null = null;
@@ -842,11 +850,12 @@ export function assemble(lines: readonly Line[], previous: PageDoc | null): Page
         tokens.push(token);
         homes.push(band);
       } else if (token.t === "open") {
-        let id = token.value;
-        for (let n = 2; id === "" || bandIds.has(id); n += 1) id = `${token.value || "band"}~${n}`;
+        const base = token.value || "band";
+        const times = (bandIds.get(base) ?? 0) + 1;
+        bandIds.set(base, times);
+        const id = times > 1 || token.value === "" ? `${base}~${times}` : base;
         const known: Band | undefined = previous?.bands[bands.length];
         bands.push(known?.id === id ? known : { id });
-        bandIds.add(id);
         band = id;
       } else if (token.t === "husk") {
         if (token.html !== "") {
