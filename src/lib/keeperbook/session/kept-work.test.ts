@@ -115,28 +115,30 @@ describe("this device", () => {
   it("17: a new entry id loses nothing where the disk fails just then", async () => {
     const shelf = window.shelf();
     const [book] = await shelf.notebooks({ ...TARGET, drive: "main" });
-    drive.offline = true;
+    // Nothing of the page is given away before the disk is broken.
+    const refuse = (operation: string) => {
+      if (operation === "files.put") throw { code: "UNAVAILABLE", reason: "offline", message: "" };
+    };
+    drive.onCall = refuse;
     const made = await shelf.createPage({ ...TARGET, drive: "main" }, book);
     const session = await shelf.open(made);
-    session.model.apply({
-      kind: "text",
-      id: "nothing",
-      html: "",
-    });
-    const { id } = session.model.doc.bands[0];
-    write(session as never, "mine", id);
-    await pass(100);
+    write(session as never, "mine", session.model.doc.bands[0].id);
+    await pass(500);
+    expect(device.disk.elements).toEqual([pid("mine")]);
     device.disk.broken = true;
-    await pass(TIMES.look + TIMES.quiet);
+    drive.offline = true;
+    drive.onCall = null;
+    await pass(TIMES.look * 2);
+    // The page has its entry now. What the disk has is still what it had.
     expect(drive.waiting).toBe(1);
     expect(device.disk.elements).toEqual([pid("mine")]);
     device.disk.broken = false;
     await pass(TIMES.look + 100);
     device.kill();
-    const [kept] = device.disk.kept;
-    expect(kept.head.entryId).toMatch(/^queued-/);
+    expect([...device.disk.headsKept.values()].map((one) => one.entryId)).toEqual([
+      expect.stringMatching(/^queued-/),
+    ]);
     expect(device.disk.elements).toEqual([pid("mine")]);
-    expect(device.disk.headsKept.size).toBe(1);
   });
 
   it("18: a page that neither drive nor device took does not end with its window's view", async () => {
@@ -509,8 +511,8 @@ describe("a live page", () => {
     drive.liveMax = start.length + stroke("crossing").length;
     const session = await window.open();
     await pass(0);
-    drive.liveEdit("p1", liveText().replace("red<", "red peer<"));
-    expect(session.model.text).toContain("red peer<");
+    // Saved by somebody without live files. Letters raise no revision: both boxes look alike old.
+    drive.outside("p1", start.replace("red<", "red peer<"));
     write(session, "crossing");
     await pass(TIMES.quiet + 1_000);
     expect(session.state.live).toBe(false);
