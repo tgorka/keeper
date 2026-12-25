@@ -294,7 +294,7 @@ pub(crate) struct LayoutLocks {
     pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
     /// By entry id: held by whoever brings a live file's draft home, from reading it until it is
     /// written anew or gone.
-    pub(crate) bringing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(crate) bringing: Mutex<HashMap<String, Arc<live_join::Bringing>>>,
 }
 
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {

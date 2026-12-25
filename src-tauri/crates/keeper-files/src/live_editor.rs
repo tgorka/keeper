@@ -63,7 +63,7 @@ const WRITERS_KEPT: usize = 32;
 /// to replicate into SQLite after a server command returns.
 const DEFAULT_SYNC_WAIT: Duration = Duration::from_secs(5);
 /// How long a page that is left waits for the server to take its last words.
-const LEAVE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const LEAVE_WAIT: Duration = Duration::from_secs(2);
 /// How long the drive's row may take to say what the server saved.
 const FILE_ROW_WAIT: Duration = Duration::from_secs(2);
 /// How long the text may take to be what the file holds.
@@ -4373,6 +4373,29 @@ impl LiveSession {
         close_if_alone: bool,
         remaining_live_keys: &[String],
     ) -> LiveLeaveAnswer {
+        self.leave_within(LEAVE_WAIT, close_if_alone, remaining_live_keys)
+    }
+
+    /// Whether everything of this device has arrived; asked at each step of a wait for it.
+    pub(crate) fn all_arrived(&mut self) -> bool {
+        self.source.replica.sync_now();
+        let _ = self.sync_from_replica(now_ms());
+        self.closed || self.took_all()
+    }
+
+    /// A page takes this session over from whoever made it: its edits go together for
+    /// `coalesce_window` from now on.
+    pub(crate) fn coalesce_for(&mut self, coalesce_window: Duration) {
+        self.coalesce_window = coalesce_window;
+    }
+
+    /// [`Self::leave`], waiting `wait` for the server to take the last words.
+    pub(crate) fn leave_within(
+        &mut self,
+        wait: Duration,
+        close_if_alone: bool,
+        remaining_live_keys: &[String],
+    ) -> LiveLeaveAnswer {
         let _ = self.flush_now();
         let scope_key = live_presence_scope_key(&self.live_key);
         let _ = self.source.replica.set_presence(&scope_key, None);
@@ -4382,7 +4405,7 @@ impl LiveSession {
 
         let link = self.source.replica.state().link;
         if self.role == LiveRole::Editor && link == LinkState::Connected {
-            let taken = self.deliver(LEAVE_WAIT);
+            let taken = self.deliver(wait);
 
             let alone = self.peers().is_empty();
             // A file closed before it has everything would refuse what still comes.

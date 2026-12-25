@@ -1465,6 +1465,120 @@ fn what_arrived_is_known_though_the_file_is_opened_anew_as_it_is_asked_for() {
     once(&said, "two");
 }
 
+/// A page that is opened while its draft is brought home in the background goes on with the session
+/// that brings it: the server is asked for the file once, and nobody waits for a second join, nor
+/// for the edits to arrive.
+#[test]
+fn a_page_takes_over_from_the_background() {
+    // Still asking for the file; and with it, waiting for the server to take the edits.
+    for asking in [true, false] {
+        let drive = Drive::new();
+        let page = joined(&drive);
+        drive.faults.no_writes.store(true, Ordering::SeqCst);
+        append(&page, "<p id=d>owed</p>");
+        page.lock().expect("session").suspend();
+        let replica = Arc::clone(&page.lock().expect("session").source().replica);
+        drop(page);
+        drive.faults.no_writes.store(false, Ordering::SeqCst);
+        {
+            let mut server = drive.live.state.lock().expect("server");
+            server.close_live("ana", &drive.page, None).expect("closed");
+            server.now_ms += 1_000;
+            server.open_live("ana", &drive.page).expect("opened anew");
+        }
+        let opened = |replica: &Arc<dyn Replica>| {
+            let row = replica.served_row("files_live", &drive.page).ok().flatten();
+            row.and_then(|row| row.values.get("opened_at_ms")?.as_i64())
+        };
+        until("the next opening is here", || {
+            replica.sync_now();
+            let now = drive.live.state.lock().expect("server").now_ms;
+            opened(&replica) == Some(now)
+        });
+        let slow = Duration::from_millis(1_200);
+        if asking {
+            *drive.faults.opens_after.lock().expect("faults") = slow;
+        } else {
+            // Taken, and never back: what it brought is on its way as long as anybody looks.
+            drive.faults.unheard.store(true, Ordering::SeqCst);
+        }
+        drive.faults.opens.store(0, Ordering::SeqCst);
+        let (took, answer, session) = std::thread::scope(|threads| {
+            let settling = threads.spawn(|| drive.files.settle_live_drafts().expect("settles"));
+            until("it has begun", || {
+                drive.faults.opens.load(Ordering::SeqCst) == 1
+            });
+            // The join itself waits up to two seconds for what is on its way; then the edits it
+            // brought are waited for, for two more.
+            std::thread::sleep(Duration::from_millis(if asking { 100 } else { 2_600 }));
+            let start = Instant::now();
+            let (answer, session) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+            let took = start.elapsed();
+            settling.join().expect("settled");
+            (took, answer, session)
+        });
+        assert_eq!(answer.status, LiveJoinStatus::Live, "{:?}", answer.message);
+        assert_eq!(
+            drive.faults.opens.load(Ordering::SeqCst),
+            1,
+            "asked once, {asking}"
+        );
+        let most = if asking { slow } else { Duration::ZERO } + Duration::from_millis(900);
+        assert!(took < most, "{took:?}, {asking}");
+        once(answer.text.as_deref().expect("a text"), "owed");
+
+        // It is the page's session like any other: it hears, it writes, and its draft goes.
+        drive.faults.unheard.store(false, Ordering::SeqCst);
+        let page = session.expect("a session");
+        append(&page, "<p id=e>and on</p>");
+        until("the server has all", || {
+            replica.sync_now();
+            tick(&page);
+            let live = drive.live.live_text(&drive.page);
+            live.is_some_and(|text| text.contains("and on"))
+        });
+        let live = drive.live.live_text(&drive.page).expect("open");
+        once(&live, "owed");
+        assert_eq!(text(&page), live);
+        let layout = Layout::under(drive.state.path());
+        until("nothing is owed", || {
+            tick(&page);
+            !keeper_files::live_draft::any_kept(&layout)
+        });
+        assert_eq!(drive.files.settle_live_drafts().expect("settles"), 0);
+    }
+}
+
+/// Nothing to take over: the page hears what the background heard, and waits no second time.
+#[test]
+fn a_page_hears_what_the_background_heard() {
+    let (server, tablet, source, _theirs, _theirs_files) = a_draft_for_another_opening();
+    {
+        let mut state = server.state.lock().expect("server");
+        state.close_live("person-b", PAGE, None).expect("closed");
+        state.openings_lost = 10;
+    }
+    let replica = Arc::clone(&source.replica);
+    until("the row is gone here as well", || {
+        replica.sync_now();
+        let row = replica.served_row("files_live", PAGE);
+        let sent = replica.row_writes("files_live", PAGE, None);
+        row.is_ok_and(|row| row.is_none()) && sent.is_ok_and(|sent| sent.pending.is_empty())
+    });
+    let files = tablet.over(source);
+    std::thread::scope(|threads| {
+        let settling = threads.spawn(|| files.settle_live_drafts().expect("settles"));
+        std::thread::sleep(Duration::from_millis(500));
+        let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+        assert_eq!(settling.join().expect("settled"), 1);
+        assert_eq!(answer.status, LiveJoinStatus::Offline);
+        assert!(session.is_none());
+    });
+    assert!(tablet.keeps_a_draft());
+    let asked = 10 - server.state.lock().expect("server").openings_lost;
+    assert_eq!(asked, 2, "once, and once more, for both of them");
+}
+
 /// Another keeper on the same folder has the draft: the background leaves it alone, and the page
 /// waits until that one is done, or gone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1950,6 +2064,9 @@ struct Faults {
     /// What others do between the question to open a file and its answer, which this device has
     /// heard of by then.
     as_it_is_opened: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How long the server takes to answer that a file is open, and how often it was asked.
+    opens_after: Mutex<Duration>,
+    opens: AtomicUsize,
 }
 
 impl Faults {
@@ -2103,6 +2220,11 @@ impl Replica for Both {
         request_id: &str,
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
+        if operation_id == "files.live_open" {
+            self.faults.opens.fetch_add(1, Ordering::SeqCst);
+            let after = *self.faults.opens_after.lock().expect("faults");
+            std::thread::sleep(after);
+        }
         if operation_id.starts_with("files.live_") {
             let others = self.faults.as_it_is_opened.lock().expect("faults").take();
             let entry = params["payload"]["entry_id"]
