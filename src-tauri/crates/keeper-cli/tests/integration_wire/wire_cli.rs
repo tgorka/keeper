@@ -606,7 +606,8 @@ async fn ac3_the_app_s_layout_without_the_marker_is_refused() {
 /// refused with exit 3, and neither the marker nor `keeper.lock` is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ac3_a_state_in_the_app_s_data_directory_is_refused() {
-    let home = tempfile::tempdir().expect("tempdir");
+    // The app's folders below it leave a socket's path no room for macOS' long temporary one.
+    let home = tempfile::tempdir_in("/tmp").expect("tempdir");
     let server = home.path().join("data/dev.tgorka.keeper/hq/servers/srv");
     fs::create_dir_all(&server).expect("app layout");
     let state = state_arg(&server);

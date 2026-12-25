@@ -11,6 +11,8 @@ use crate::FilesError;
 
 const LOCAL_STORE_SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
+/// How long between two looks at a store that another opener is creating.
+const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
 
 const SCHEMA: &str = "
 PRAGMA journal_mode=WAL;
@@ -240,19 +242,31 @@ impl LocalStore {
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
             .map_err(db_err)?;
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(db_err)?;
-        if version < LOCAL_STORE_SCHEMA_VERSION {
-            conn.execute_batch(SCHEMA).map_err(db_err)?;
-            conn.pragma_update(None, "user_version", LOCAL_STORE_SCHEMA_VERSION)
-                .map_err(db_err)?;
+        // Turning a new store to WAL answers busy at once while another opener
+        // looks at it: SQLite does not wait there, whatever its timeout. Two
+        // parts of keeper open a domain's files as it starts, so wait here.
+        let until = std::time::Instant::now() + BUSY_TIMEOUT;
+        while let Err(error) = Self::prepare(&conn) {
+            if !is_busy(&error) || std::time::Instant::now() >= until {
+                return Err(db_err(error));
+            }
+            std::thread::sleep(BUSY_AGAIN);
         }
         Ok(Self {
             conn: Mutex::new(conn),
             server: server.to_owned(),
             domain: domain.to_owned(),
         })
+    }
+
+    /// Bring the store to this schema; nothing where it has it.
+    fn prepare(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < LOCAL_STORE_SCHEMA_VERSION {
+            conn.execute_batch(SCHEMA)?;
+            conn.pragma_update(None, "user_version", LOCAL_STORE_SCHEMA_VERSION)?;
+        }
+        Ok(())
     }
 
     /// The domain this device left, if `mark_left` was called (`meta` key `left`).
@@ -2093,6 +2107,14 @@ fn parse_folder_id(value: &str, root_dev: u64) -> Option<FolderId> {
     Some((dev, ino.parse().ok()?))
 }
 
+/// Whether another connection held the store at that moment.
+fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn db_err(e: rusqlite::Error) -> FilesError {
     FilesError::Storage(format!("local: {e}"))
 }
@@ -2205,6 +2227,26 @@ mod tests {
             size_bytes: Some(4_096),
             fetch_tmp: Some("fetch.tmp".to_owned()),
             fetch_done: Some(1_024),
+        }
+    }
+
+    /// A domain's files are opened by the index and by a view as keeper starts:
+    /// where that makes the store, nobody hears that it is locked.
+    #[test]
+    fn those_who_open_a_new_store_together_all_open_it() {
+        let dir = TempDir::new().expect("local store");
+        for round in 0..40 {
+            let db = dir.path().join(format!("{round}.sqlite"));
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for _ in 0..6 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let store = LocalStore::open(&db, "https://srv.example", "dom-a");
+                        assert_eq!(store.expect("it opens").left().expect("it reads"), None);
+                    });
+                }
+            });
         }
     }
 

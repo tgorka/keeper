@@ -103,7 +103,7 @@ jobs:
         working-directory: src-tauri
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
-      - run: cargo nextest run --no-tests=pass
+      - run: cargo nextest run --no-tests=pass --no-fail-fast
         working-directory: src-tauri
       # keeperd forks to start keeper's window (command-fds, owner decision
       # 2026-12-19): no AppKit/Cocoa, no framework the allowlist does not name.
@@ -138,7 +138,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-notes -p keeper-agents -p keeper-recordings -p keeper-sessions -p keeper-runtime -p keeper-runtime-api -p keeper-app-api -p keeper-wire -p keeper-wire-api -p keeper-graph-api -p keeper-cli -p keeper-daemon -p keeperd -p keeper-web-host -p keeper-daemon-api
+      - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-notes -p keeper-agents -p keeper-recordings -p keeper-sessions -p keeper-runtime -p keeper-runtime-api -p keeper-app-api -p keeper-wire -p keeper-wire-api -p keeper-graph-api -p keeper-cli -p keeper-daemon -p keeperd -p keeper-web-host -p keeper-daemon-api --no-fail-fast
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-notes --no-default-features
       - run: cargo nextest run --manifest-path src-tauri/Cargo.toml -p keeper-graph --features module
       # The search's two crates: `keeper-cypher` holds a query to its memory by reading
@@ -194,7 +194,7 @@ jobs:
       # test binary (`target/debug/keeper-cli`, E02.2).
       - run: cargo build -p keeper-cli
         working-directory: src-tauri
-      - run: cargo nextest run -p keeper -p keeper-recorder -p keeper-companion-host --no-tests=pass
+      - run: cargo nextest run -p keeper -p keeper-recorder -p keeper-companion-host --no-tests=pass --no-fail-fast
         working-directory: src-tauri
       # The test run rewrites the ts-rs bindings of every type it exports; a
       # committed binding that differs from what the Rust says fails here.
@@ -341,7 +341,8 @@ jobs:
 
   licenses:
     name: License firewall (cargo-deny, JS)
-    runs-on: macos-latest
+    # It reads manifests, for every target: it needs no Mac, and they are few.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

@@ -315,6 +315,42 @@ describe("two texts nobody can order", () => {
     }
   });
 
+  it("know letters again where a box with strayed ones was tidied (both as recorded on a real server)", () => {
+    const at = (html: string) => page([band("b1", words("t1", html))]);
+    const typed = (...steps: string[]) =>
+      steps
+        .slice(1)
+        .map((html, i) => actBetween(parsePage(at(steps[i])), parsePage(at(html)), null));
+    const shown = (text: string) => {
+      const box = parsePage(text).elements.get(pid("t1"));
+      return box?.type === "text" ? box.html : "";
+    };
+    // Others typed where the box had stood; their letters are in what the acts saw, behind its own words.
+    const husk = `<div id="${pid("t1")}" class="u">丅万丂一丁七丄三丌不丏下丐且</div>\n`;
+    const first = at("丈丑o与丒ne丕 <b>two</b> &amp; three丆上").replace(
+      "</section>",
+      `${husk}</section>`,
+    );
+    const acts = typed(
+      "丈o与ne <b>two</b> &amp; three丆上丅万丂一丁七丄三丏下",
+      "丈o与ne <b>two</b> &amp; three丆上丅万丂一丁七丄三丏下丐",
+      "丈丑o与ne <b>two</b> &amp; three丆上丅万丂一丁七丄三丏下丐",
+      "丈丑o与丒ne <b>two</b> &amp; three丆上丅万丂一丁七丄三丏下丐",
+    );
+    expect(replay(first, acts)).toBe(first);
+    // Brought together to one line its letters stand at another place than they were typed at.
+    const second = at("下与 on不丂丌上丄万e<b>two</b> &amp; three一七丆三丏丐丑丒");
+    const more = typed(
+      "one <b>two</b> &amp; three一",
+      "one 下<b>two</b> &amp; three一",
+      "one 下与<b>two</b> &amp; three一",
+    );
+    expect(replay(second, more)).toBe(second);
+    // One more that had not arrived comes once.
+    const late = typed("one 下与<b>two</b> &amp; three一", "one 下与<b>two</b> &amp; three一且");
+    expect(shown(replay(second, [...more, ...late])).split("且")).toHaveLength(2);
+  });
+
   it("put a new word beside one that begins alike, never inside it", () => {
     const typed = (from: string, to: string, onto: string) => {
       const [was, is] = [from, to].map((html) => parsePage(page([band("b1", words("t1", html))])));
