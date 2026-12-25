@@ -16,7 +16,7 @@ export const TOOL_NAMES: Readonly<Record<ToolId, string>> = {
   text: "Text",
   picture: "Picture",
   room: "Make room",
-  hand: "Hand",
+  hand: "Move page",
   pointer: "Pointer",
 };
 
@@ -30,6 +30,12 @@ const TOOLS: readonly (ToolId & IconName)[] = [
   "room",
 ];
 
+export const PEN_ONLY = "Pen only";
+export const PEN_ONLY_WORDS = "Fingers do nothing on the page. Use the pen, or Move page.";
+/** The mark of what is in hand, or switched on. */
+const TICK =
+  "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']";
+
 export interface RailProps {
   readonly tool: ToolId;
   readonly preferences: PagePreferences;
@@ -38,10 +44,13 @@ export interface RailProps {
   readonly writable: boolean;
   /** `null` off the board; on it the rail is whole or folded to one square. */
   readonly board: "open" | "folded" | null;
+  /** The switch is there: a pen or a finger was seen on this device. */
+  readonly hands: boolean;
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   onTool(tool: ToolId, button: HTMLElement): void;
   onPen(slot: number): void;
+  onPenOnly(on: boolean): void;
   onUndo(): void;
   onRedo(): void;
   onLeaveBoard(): void;
@@ -49,7 +58,7 @@ export interface RailProps {
 }
 
 export function Rail(props: RailProps) {
-  const { tool, preferences, side, hidden, writable, board, canUndo, canRedo } = props;
+  const { tool, preferences, side, hidden, writable, board, hands, canUndo, canRedo } = props;
   const ref = useRef<HTMLDivElement>(null);
   const onKeyDown = useRoving(ref);
 
@@ -89,7 +98,13 @@ export function Rail(props: RailProps) {
       </div>
     );
   }
-  const tools: readonly (ToolId & IconName)[] = board === null ? TOOLS : [...TOOLS, "pointer"];
+  const { penOnly } = preferences;
+  const tools: readonly (ToolId & IconName)[] = [
+    ...TOOLS,
+    // No finger moves the page then, so the pen needs a way.
+    ...(penOnly ? (["hand"] as const) : []),
+    ...(board === null ? [] : (["pointer"] as const)),
+  ];
   return (
     <div
       ref={ref}
@@ -112,12 +127,8 @@ export function Rail(props: RailProps) {
           pressed={id === tool}
           data-tool={id}
           data-active={id === tool || undefined}
-          disabled={!writable && id !== "pointer"}
-          className={cn(
-            "relative size-11 p-0",
-            id === tool &&
-              "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']",
-          )}
+          disabled={!writable && id !== "pointer" && id !== "hand"}
+          className={cn("relative size-11 p-0", id === tool && TICK)}
           onClick={(event) => props.onTool(id, event.currentTarget)}
         >
           <Icon name={id} className="size-[22px]" />
@@ -156,6 +167,20 @@ export function Rail(props: RailProps) {
           </ChromeButton>
         );
       })}
+      {hands && (
+        <>
+          <div aria-hidden="true" className="mx-[7px] my-1.5 h-px w-[30px] shrink-0 bg-border" />
+          <ChromeButton
+            label={PEN_ONLY}
+            title={`${PEN_ONLY}. ${PEN_ONLY_WORDS}`}
+            pressed={penOnly}
+            className={cn("relative size-11 p-0", penOnly && TICK)}
+            onClick={() => props.onPenOnly(!penOnly)}
+          >
+            <Icon name="penOnly" className="size-[22px]" />
+          </ChromeButton>
+        </>
+      )}
       {board !== null && (
         <>
           <ChromeButton

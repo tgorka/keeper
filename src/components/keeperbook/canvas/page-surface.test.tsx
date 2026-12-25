@@ -268,6 +268,144 @@ describe("the hand beside the pen", () => {
   });
 });
 
+describe("pen only", () => {
+  const words = {
+    type: "text",
+    id: "w000000001",
+    rev: 1,
+    band: "",
+    x: 200,
+    y: 0,
+    w: 300,
+    ink: "ink",
+    size: "body",
+    html: "Words",
+  } as const;
+  const TOOL_IDS = [
+    "pen",
+    "marker",
+    "eraser",
+    "lasso",
+    "text",
+    "picture",
+    "room",
+    "hand",
+    "pointer",
+  ] as const;
+
+  it.each(TOOL_IDS)("a finger does nothing on the paper: no way, no pinch, no tap (%s)", (tool) => {
+    const model = new MemoryModel();
+    model.apply({ kind: "add", elements: [{ ...words, band: model.doc.bands[2].id }] });
+    const acts = model.acts.length;
+    const told = { onGesture: vi.fn(), onNib: vi.fn(), onPlaceText: vi.fn(), onSelection: vi.fn() };
+    mount(model, { tool, penOnly: true }, told);
+    const before = [corner(), handle.toPage(100, 100)];
+    draw("touch", 5, line(300, 500, 300, 200));
+    down("touch", 5, [500, 400]);
+    down("touch", 6, [700, 400]);
+    move("touch", 5, [300, 400]);
+    move("touch", 6, [900, 420]);
+    up("touch", 5, [300, 400]);
+    up("touch", 6, [900, 420]);
+    for (const at of [
+      [240, 100],
+      [700, 600],
+    ] as const) {
+      down("touch", 7, at);
+      wait(50);
+      up("touch", 7, at);
+    }
+    wait(1_000);
+    expect([corner(), handle.toPage(100, 100)]).toEqual(before);
+    expect(model.acts).toHaveLength(acts);
+    for (const one of Object.values(told)) expect(one).not.toHaveBeenCalled();
+  });
+
+  it("the pen writes beside a palm that came first, and a mouse writes too", () => {
+    const model = new MemoryModel();
+    mount(model, { penOnly: true });
+    down("touch", 5, [700, 600]);
+    move("touch", 5, [690, 590]);
+    draw("pen", 1, line(100, 100, 200, 100));
+    move("touch", 5, [600, 300]);
+    draw("mouse", 2, line(100, 200, 200, 200));
+    cancel("touch", 5, [600, 300]);
+    expect(strokes(model)).toHaveLength(2);
+    expect(corner().y).toBe(0);
+  });
+
+  it("the pen moves the page with the hand", () => {
+    const model = new MemoryModel();
+    mount(model, { tool: "hand", penOnly: true });
+    down("pen", 1, [500, 500]);
+    move("pen", 1, [500, 300]);
+    expect(corner().y).toBe(200);
+    up("pen", 1, [500, 300]);
+    expect(model.acts).toEqual([]);
+  });
+
+  it("switched on while a finger moves the page, that ends where it is; off, the next finger moves it", () => {
+    const model = new MemoryModel();
+    const onGesture = vi.fn();
+    const view = mount(model, {}, { onGesture });
+    down("touch", 5, [500, 500]);
+    move("touch", 5, [500, 400]);
+    expect(corner().y).toBe(100);
+    view.with({ penOnly: true });
+    expect(onGesture).toHaveBeenLastCalledWith(null);
+    move("touch", 5, [500, 200]);
+    wait(1_000);
+    expect(corner().y).toBe(100);
+    view.with({});
+    // The same finger rests until it lifts.
+    move("touch", 5, [500, 100]);
+    expect(corner().y).toBe(100);
+    up("touch", 5, [500, 100]);
+    down("touch", 6, [500, 500]);
+    move("touch", 6, [500, 450]);
+    expect(corner().y).toBe(150);
+  });
+
+  it("switched on while a finger draws keeps what it drew, and the pen's stroke goes on", () => {
+    const model = new MemoryModel();
+    const view = mount(model, { fingerDraws: true });
+    down("touch", 5, [100, 400]);
+    move("touch", 5, [200, 400]);
+    view.with({ penOnly: true });
+    move("touch", 5, [400, 400]);
+    up("touch", 5, [400, 400]);
+    expect(strokes(model).map((one) => one.points.slice(-2))).toEqual([[1000, 0]]);
+    view.with({});
+    down("pen", 1, [100, 100]);
+    move("pen", 1, [150, 100]);
+    view.with({ penOnly: true });
+    move("pen", 1, [200, 100]);
+    up("pen", 1, [200, 100]);
+    expect(strokes(model)[1].points.slice(-2)).toEqual([1000, 0]);
+  });
+
+  it("the browser makes nothing of such a touch either, but a button on the paper is one", () => {
+    const front = (
+      <>
+        <p data-testid="box">Words</p>
+        <button type="button">Try again</button>
+      </>
+    );
+    const view = mount(new MemoryModel(), { tool: "text", penOnly: true }, { front });
+    const starts = (on: Element) => {
+      down("touch", 5, [300, 300], { on });
+      const event = new Event("touchstart", { bubbles: true, cancelable: true });
+      on.dispatchEvent(event);
+      up("touch", 5, [300, 300], { on });
+      return event.defaultPrevented;
+    };
+    expect(starts(view.getByTestId("box"))).toBe(true);
+    expect(starts(view.getByRole("button", { name: "Try again" }))).toBe(false);
+    view.with({ tool: "text" });
+    expect(starts(view.getByTestId("box"))).toBe(false);
+  });
+});
+
 describe("the eraser", () => {
   const three = () => {
     const model = new MemoryModel();
