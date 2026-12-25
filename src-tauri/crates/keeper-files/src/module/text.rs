@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use keeper_accounts_api::DomainKind;
 use keeper_files_api::catalogue::{FileTextState, TextInput, READ_AS_OUTSIDE, TEXT_PAGE_MAX_CHARS};
-use keeper_files_api::drive_file::{in_a_zone, is_untrusted};
+use keeper_files_api::drive_file::{in_a_zone, is_an_inbox, is_untrusted};
 use keeper_files_api::ids::drive_key;
 use keeper_files_api::outside::{outside_for_an_agent, Domain, Facts, Node, Write};
 use keeper_files_api::rows::{Entry, Operation};
@@ -56,14 +56,33 @@ fn start(after: &str) -> Result<(&str, usize), OpError> {
         .ok_or_else(not_ours)
 }
 
-/// `files.text`: a page of the text of the live file `input` names. `own`:
-/// whether the domain is its person's own (D-86).
+/// Which files of a domain `files.text` may read (D-98, D-103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAccess {
+    /// None: not the person's own drive, and no exception was given.
+    Refused,
+    /// Any live file in the person's own drive (D-98).
+    Own,
+    /// Live files below a drive's inbox folder alone, always outside content (D-103).
+    GroupInboxOnly,
+}
+
+/// Whether a drive-relative path derived from the synced tree lies below the
+/// drive's inbox folder, using keeper's single inbox definition ([`is_an_inbox`]).
+fn in_inbox(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(top, rest)| !rest.is_empty() && is_an_inbox(top))
+}
+
+/// `files.text`: a page of the text of the live file `input` names. `access`:
+/// which files of this domain may be read (D-98, D-103).
 ///
 /// # Errors
-/// The domain is not their own; a bound or the cursor is wrong; the file changed
-/// since the page before; there is no such file.
-pub fn text(files: &Files, input: &TextInput, own: bool) -> Result<Value, OpError> {
-    if !own {
+/// The domain (or file under [`TextAccess::GroupInboxOnly`]) is not readable; a
+/// bound or the cursor is wrong; the file changed since the page before; there
+/// is no such file.
+pub fn text(files: &Files, input: &TextInput, access: TextAccess) -> Result<Value, OpError> {
+    if access == TextAccess::Refused {
         return Err(not_your_own());
     }
     let at = target(
@@ -77,10 +96,21 @@ pub fn text(files: &Files, input: &TextInput, own: bool) -> Result<Value, OpErro
     }
     let after = input.after.as_deref().map(start).transpose()?;
     let found = files.file_at(&at).map_err(|e| op_error(&e))?;
+    if access == TextAccess::GroupInboxOnly {
+        // Decide on the entry's real place in the synced tree before fetching
+        // bytes or comparing page revisions (D-103).
+        let place = files.listed(&found).map_err(|e| op_error(&e))?;
+        if !in_inbox(&place.path) {
+            return Err(not_your_own());
+        }
+    }
     let (file, read) = match read_text(files, &Target::Entry(found.id.clone()), TEXT_MAX_BYTES) {
         Ok((file, text)) => (file, Ok(text)),
         Err(why) => (files.listed(&found).map_err(|e| op_error(&e))?, Err(why)),
     };
+    if access == TextAccess::GroupInboxOnly && !in_inbox(&file.path) {
+        return Err(not_your_own());
+    }
     // Two halves of two texts would read like one.
     if after.is_some_and(|(revision, _)| revision != file.entry.revision) {
         return Err(OpError::new(
@@ -91,10 +121,15 @@ pub fn text(files: &Files, input: &TextInput, own: bool) -> Result<Value, OpErro
         ));
     }
     // Judged once its text is read: a change that came meanwhile counts too.
-    let outside = is_outside(files, &file).unwrap_or_else(|error| {
-        tracing::warn!(%error, "files: whose text a file holds is not known");
-        true
-    });
+    // Under D-103, a group's inbox text is always outside content whoever wrote it.
+    let outside = match access {
+        TextAccess::GroupInboxOnly => true,
+        TextAccess::Own => is_outside(files, &file).unwrap_or_else(|error| {
+            tracing::warn!(%error, "files: whose text a file holds is not known");
+            true
+        }),
+        TextAccess::Refused => unreachable!("refused above"),
+    };
     let mut answer = json!({
         "at": files.at(),
         "entry": file.entry.id,

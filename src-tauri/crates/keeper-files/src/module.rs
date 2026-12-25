@@ -213,6 +213,12 @@ fn entry_text(files: &Files, entry: &str, most: u64) -> EntryText {
 /// personal one that names them and nobody else (D-86). The composition says it.
 pub type Own = Arc<dyn Fn(&str, &Source) -> bool + Send + Sync>;
 
+/// Which files of a domain `files.text` may read (D-98, D-103). The composition
+/// says it.
+pub type TextPolicy = Arc<dyn Fn(&str, &Source) -> TextAccess + Send + Sync>;
+
+pub use text::TextAccess;
+
 /// The files module.
 pub struct FilesModule {
     evidence: Evidence,
@@ -220,8 +226,8 @@ pub struct FilesModule {
     live_sessions: Arc<live_file::LiveRegistry>,
     /// Whether this composition serves keeper's own window.
     editing: bool,
-    /// Which domains are the person's own; `None`: that is known of none.
-    own: Option<Own>,
+    /// Which files of each domain `files.text` may read; `None`: refused everywhere.
+    text_access: Option<TextPolicy>,
 }
 
 impl FilesModule {
@@ -233,7 +239,7 @@ impl FilesModule {
             live_sessions: Arc::new(live_file::LiveRegistry::default()),
             evidence: Evidence::Off,
             editing: false,
-            own: None,
+            text_access: None,
         }
     }
 
@@ -241,7 +247,21 @@ impl FilesModule {
     /// `files.text` hands out a file's text (D-98).
     #[must_use]
     pub fn owned_by(mut self, own: Own) -> Self {
-        self.own = Some(own);
+        self.text_access = Some(Arc::new(move |server, source| {
+            if own(server, source) {
+                TextAccess::Own
+            } else {
+                TextAccess::Refused
+            }
+        }));
+        self
+    }
+
+    /// The module told which files of each domain `files.text` may read
+    /// (D-98, D-103). Only `keeper-cli serve` passes [`TextAccess::GroupInboxOnly`].
+    #[must_use]
+    pub fn text_access(mut self, policy: TextPolicy) -> Self {
+        self.text_access = Some(policy);
         self
     }
 
@@ -785,7 +805,7 @@ pub fn answer(files: &Files, id: &str, input: Value) -> Result<Value, OpError> {
         "files.ls" => ls(files, &read(input)?),
         "files.get" => get(files, &read(input)?),
         // Whose the domain is, only a composition says.
-        "files.text" => text::text(files, &read(input)?, false),
+        "files.text" => text::text(files, &read(input)?, TextAccess::Refused),
         "files.put" => put(files, &read(input)?),
         "files.propose" => review::propose(files, &read(input)?),
         "files.hand_in" => Err(hand_in::elsewhere()),
@@ -1120,15 +1140,17 @@ impl Module for FilesModule {
         bind!(read, Read, "files.ls", LsInput, ls);
         bind!(read, Read, "files.get", GetInput, get);
         // A page of a text sends nothing that waits and runs no round.
-        let (held, own) = (Arc::clone(&self.bindings), self.own.clone());
+        let (held, text_access) = (Arc::clone(&self.bindings), self.text_access.clone());
         bindings.read(
             "files.text",
             move |_: CallContext<Read>, input: TextInput| {
-                let (held, own) = (Arc::clone(&held), own.clone());
+                let (held, text_access) = (Arc::clone(&held), text_access.clone());
                 async move {
                     opened(&held, input.target.clone(), move |files| {
-                        let own = own.is_some_and(|own| own(&files.at().server, &files.source));
-                        text::text(files, &input, own)
+                        let access = text_access.map_or(TextAccess::Refused, |policy| {
+                            policy(&files.at().server, &files.source)
+                        });
+                        text::text(files, &input, access)
                     })
                     .await
                 }

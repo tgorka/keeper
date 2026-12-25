@@ -74,6 +74,13 @@ pub struct Args {
     /// None: the socket reads no group's domain.
     #[arg(long)]
     group_domain: Vec<String>,
+    /// A group's domain whose inbox files (`inbox/` or `00-inbox/`) `files.text`
+    /// may read as outside content, on `--url`'s server (D-103); repeat it for
+    /// more. Exact domain name, never the general domain. Every program reaching
+    /// this node's socket gets this text. None: only the person's own domain
+    /// answers `files.text`.
+    #[arg(long, value_name = "DOMAIN")]
+    group_inbox_text: Vec<String>,
     /// The organisation's domain, read only to answer `app.home`: one of the
     /// `--database`s, no `--domain` and no `--group-domain`. Nothing else
     /// reaches or names it.
@@ -132,6 +139,28 @@ pub fn main(mut args: Args, printer: &Printer) -> u8 {
         if let Some(detail) = detail {
             let answer = json!({"ok": false, "error": "invalid_home", "detail": detail});
             printer.answer(&answer, |_| detail.to_owned());
+            return crate::EXIT_CONFIG;
+        }
+    }
+    for name in &args.group_inbox_text {
+        let detail = if !keeper_files_api::agent_write::is_domain_name(name) {
+            Some(format!(
+                "--group-inbox-text expects an exact domain name (3 to 56 lowercase letters and \
+                 digits, starting with a letter), not {name:?}"
+            ))
+        } else if name == keeper_accounts_api::grant::GENERAL_DOMAIN
+            || args.home.as_deref() == Some(name.as_str())
+        {
+            Some(format!(
+                "--group-inbox-text never names the organisation's general domain ({name})"
+            ))
+        } else {
+            None
+        };
+        if let Some(detail) = detail {
+            let answer =
+                json!({"ok": false, "error": "invalid_group_inbox_text", "detail": detail});
+            printer.answer(&answer, |_| detail.clone());
             return crate::EXIT_CONFIG;
         }
     }
@@ -322,6 +351,27 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
             eprintln!("warning: {name} is not served now: {why}");
         }
     }
+    let mut group_inbox_text = std::collections::BTreeSet::new();
+    for name in &args.group_inbox_text {
+        if !group_inbox_text.insert(name.clone()) {
+            continue;
+        }
+        if crate::home::kind_of(&args.state, &args.url, name) == Some(DomainKind::General) {
+            let detail = format!(
+                "{name} cannot be given to --group-inbox-text: it is the organisation's general \
+                 domain"
+            );
+            return refuse(printer, "group_inbox_text_refused", &detail);
+        }
+        let pair = DomainRef::new(&args.url, name);
+        if !held.iter().any(|h| h.domain == pair) {
+            eprintln!("warning: --group-inbox-text names {name}, which this node does not hold");
+        } else if !args.group_domain.contains(name) {
+            eprintln!(
+                "warning: --group-inbox-text names {name}, which is not listed as a --group-domain"
+            );
+        }
+    }
     let policy = WirePolicy {
         listener: Listener::Serve,
         domains: listed,
@@ -391,6 +441,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         args.node_context,
         search,
         organisation,
+        group_inbox_text,
     ) {
         Ok(dispatch) => Arc::new(dispatch),
         Err(error) => {
