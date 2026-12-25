@@ -1511,6 +1511,22 @@
   gap: 0.8em;
 }
 
+/* Whose the row is, where its acts are that drive's alone: the title gives way to it. */
+.place-row-drive {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  align-self: center;
+  gap: 0.35em;
+  max-width: 60%;
+  margin-left: 0.7em;
+  overflow: hidden;
+  color: var(--face-mist);
+  font-size: var(--place-small);
+  font-weight: 620;
+  white-space: nowrap;
+}
+
 /* `57 sec` is short and says all or nothing: the title gives way to it, never the other way round.
  * What is too long for that stands under the title (`rowLines`). */
 .place-rows[data-lines="1"] .place-row-detail {
@@ -1667,6 +1683,20 @@
     width: 1px;
     height: 1px;
     clip-path: inset(50%);
+  }
+}
+
+/* Acts that stay stand beside the words, never over them. */
+.place-row-acts[data-stay] {
+  display: flex;
+  width: auto;
+
+  & > .place-row-acts-over {
+    position: static;
+    padding-left: 8px;
+    background: none;
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 
