@@ -1,0 +1,533 @@
+{
+  "about": "Texts are lists of lines to be joined. Offsets are UTF-16 code units of the text before. In a merge `mine` is late: its change from `base` is carried over the change from `base` to `theirs`; what both put in at one place stands mine first when `map(..., true)` of CodeMirror says so.",
+  "diffs": [
+    {
+      "name": "nothing changed",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "splices": []
+    },
+    {
+      "name": "a stroke is written at the end of its band",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 129,
+          "to": 129,
+          "insert": "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n"
+        }
+      ]
+    },
+    {
+      "name": "a stroke is removed and another is written in its place: two whole lines",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 26,
+          "to": 129,
+          "insert": "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n"
+        }
+      ]
+    },
+    {
+      "name": "a stroke moves: its line is replaced as a whole",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:160px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 26,
+          "to": 129,
+          "insert": "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:160px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n"
+        }
+      ]
+    },
+    {
+      "name": "room is made: only two lines go in, closing lines are not mistaken for each other",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandn00003\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 140,
+          "to": 140,
+          "insert": "<section id=\"bandn00003\">\n</section>\n"
+        }
+      ]
+    },
+    {
+      "name": "an empty band is closed",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 140,
+          "to": 177,
+          "insert": ""
+        }
+      ]
+    },
+    {
+      "name": "one box: letters inside its words only",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one <b>two</b> &amp; three</div>\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one <b>twox</b> &lt; three</div>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 106,
+          "to": 106,
+          "insert": "x"
+        },
+        {
+          "from": 111,
+          "to": 116,
+          "insert": "&lt;"
+        }
+      ]
+    },
+    {
+      "name": "a box moves in its band: only its attributes change",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 46,
+          "to": 95,
+          "insert": " class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\""
+        }
+      ]
+    },
+    {
+      "name": "a box moves to another band: its old line becomes a husk",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\"></div>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001.x3f9a\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 46,
+          "to": 95,
+          "insert": " class=\"u\""
+        },
+        {
+          "from": 96,
+          "to": 99,
+          "insert": ""
+        },
+        {
+          "from": 143,
+          "to": 143,
+          "insert": "<div id=\"box0000001.x3f9a\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one</div>\n"
+        }
+      ]
+    },
+    {
+      "name": "loose letters before an element are no part of it",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "lost<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 26,
+          "to": 26,
+          "insert": "lost"
+        }
+      ]
+    },
+    {
+      "name": "letters beyond the first plane count as two units",
+      "before": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a😀b</div>\n",
+        "</section>\n"
+      ],
+      "after": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">a😀cb</div>\n",
+        "</section>\n"
+      ],
+      "splices": [
+        {
+          "from": 99,
+          "to": 99,
+          "insert": "c"
+        }
+      ]
+    }
+  ],
+  "merges": [
+    {
+      "name": "I write Y where I removed X while they remove X",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I write Y where I removed X while they move X",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:160px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:160px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "both write in one band",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokez003\" class=\"s\" style=\"left:300px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "<svg id=\"strokez003\" class=\"s\" style=\"left:300px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "both move one stroke: both lines stay, the reader takes the later",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:160px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:220px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:160px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokex001\" class=\"s\" data-r=\"2\" style=\"left:220px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I write in a band while they make room above it",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandn00003\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandn00003\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<svg id=\"strokex001\" class=\"s\" style=\"left:100px;top:3px\" data-p=\"346\"><path d=\"m0 0 12 8 9-3\"/></svg>\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I type while they move the box in its band",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one big two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one big two</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I type while they move the box to another band: my letters land in the husk",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one</div>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\"></div>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001.x3f9a\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"u\"> two</div>\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<div id=\"box0000001.x3f9a\" class=\"t\" data-r=\"2\" style=\"left:200px;top:10px;width:420px\">one</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "both type in one box",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two</div>\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one! two</div>\n",
+        "</section>\n"
+      ],
+      "theirs": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one two three</div>\n",
+        "</section>\n"
+      ],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "<div id=\"box0000001\" class=\"t\" style=\"left:80px;top:10px;width:420px\">one! two three</div>\n",
+        "</section>\n"
+      ]
+    },
+    {
+      "name": "I write into a band they close: the stroke stays, outside any band",
+      "base": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "</section>\n"
+      ],
+      "mine": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<section id=\"bandb00002\">\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n",
+        "</section>\n"
+      ],
+      "theirs": ["<section id=\"banda00001\">\n", "</section>\n"],
+      "merged": [
+        "<section id=\"banda00001\">\n",
+        "</section>\n",
+        "<svg id=\"strokey002\" class=\"s\" style=\"left:140px;top:3px\" data-p=\"346\"><path d=\"m4 2 11 9 8-2\"/></svg>\n"
+      ]
+    }
+  ]
+}
