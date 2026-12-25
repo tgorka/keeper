@@ -139,6 +139,11 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
         void say({ kind: "dried" });
       }
     },
+    hide: () => {
+      if (mine()) {
+        void say({ kind: "hide" });
+      }
+    },
     release: () => {
       if (mine()) {
         void say({ kind: "release" });

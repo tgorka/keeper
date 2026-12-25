@@ -86,6 +86,8 @@ pub enum WetInkStepVm {
     },
     /// The page's oldest finished stroke is on its canvas.
     Dried,
+    /// The page shows something else in place of the stroke under the pen.
+    Hide,
     /// The page closed.
     Release,
 }
@@ -130,6 +132,7 @@ mod tests {
         for (kind, step) in [
             ("start", WetInkStepVm::Start),
             ("dried", WetInkStepVm::Dried),
+            ("hide", WetInkStepVm::Hide),
             ("release", WetInkStepVm::Release),
         ] {
             assert_eq!(

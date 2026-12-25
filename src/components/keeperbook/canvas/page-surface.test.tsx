@@ -951,7 +951,13 @@ describe("the page and the view", () => {
 
 describe("the native layer", () => {
   it("gets the style before the pen comes and is told when the ink is dry", () => {
-    const native = { drawing: true, setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
+    const native = {
+      drawing: true,
+      setStyle: vi.fn(),
+      dried: vi.fn(),
+      hide: vi.fn(),
+      release: vi.fn(),
+    };
     const model = new MemoryModel();
     const view = mount(model, {}, { native });
     expect(native.setStyle.mock.lastCall?.[0].pen).toMatchObject({ width: 2.4, opacity: 1 });
@@ -1515,7 +1521,13 @@ describe("making room by keys", () => {
 
 describe("a native layer that is not there after all", () => {
   it("draws the wet stroke itself, and still tells the layer when the ink is dry", () => {
-    const native = { drawing: false, setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() };
+    const native = {
+      drawing: false,
+      setStyle: vi.fn(),
+      dried: vi.fn(),
+      hide: vi.fn(),
+      release: vi.fn(),
+    };
     const model = new MemoryModel();
     mount(model, {}, { native });
     const drawn = calls.fill;

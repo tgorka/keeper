@@ -4,4 +4,4 @@ import type { WetInkLookVm } from "./WetInkLookVm";
 /**
  * What the page asks of the layer.
  */
-export type WetInkStepVm = { "kind": "start" } | { "kind": "look", look: WetInkLookVm, } | { "kind": "dried" } | { "kind": "release" };
+export type WetInkStepVm = { "kind": "start" } | { "kind": "look", look: WetInkLookVm, } | { "kind": "dried" } | { "kind": "hide" } | { "kind": "release" };

@@ -127,6 +127,9 @@ class WetInkPlugin(private val activity: Activity) : Plugin(activity) {
   fun dried(invoke: Invoke) = step(invoke) { it.dried() }
 
   @Command
+  fun hide(invoke: Invoke) = step(invoke) { it.hide() }
+
+  @Command
   fun release(invoke: Invoke) = step(invoke) { it.release() }
 
   private fun read(args: WetInkLookArgs): WetInkLook? {

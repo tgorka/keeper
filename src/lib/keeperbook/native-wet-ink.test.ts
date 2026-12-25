@@ -218,6 +218,20 @@ describe("nativeWetInk", () => {
     expect(await nativeWetInk()).not.toBeNull();
   });
 
+  it("takes the running stroke away only from its own page", async () => {
+    const first = await nativeWetInk();
+    first?.setStyle(STYLE);
+    first?.hide();
+    await settle();
+    expect(kinds()).toEqual(["start", "look", "hide"]);
+    // The layer is still there for the next stroke.
+    expect(first?.drawing).toBe(true);
+    await nativeWetInk();
+    first?.hide();
+    await settle();
+    expect(kinds()).toEqual(["start", "look", "hide", "start"]);
+  });
+
   it("gives the layer to the page that asked last", async () => {
     const pending = nativeWetInk();
     const next = nativeWetInk();
