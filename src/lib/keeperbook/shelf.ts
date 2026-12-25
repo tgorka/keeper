@@ -3,6 +3,12 @@ import type { PageSaveState, PageSession, PageTemplate } from "./types";
 /** Folder of all notebooks in a drive (KB/AD-13). */
 export const NOTEBOOKS_FOLDER = "wiki/notebooks";
 
+/** How a page is called: by its title and by its file's name. `null` for one that was not seen. */
+export interface PageNames {
+  readonly title: string | null;
+  readonly file: string | null;
+}
+
 /** Where a page, a notebook or a note lies. Nothing on the shelf crosses a domain. */
 export interface ShelfPlace {
   readonly server: string;
@@ -75,7 +81,11 @@ export interface Shelf {
    * the page where that may be written, else in another drive of its domain; `null` where there is none.
    */
   saveCopy(session: PageSession, place: ShelfPlace, title: string): Promise<PageEntry | null>;
-  rename(item: PageEntry | Notebook, name: string): Promise<void>;
+  /**
+   * `seen`: what a page was called when the person decided. Where somebody has given it another name since, nothing is
+   * overwritten and the answer is how it is called now; `null` when it is done.
+   */
+  rename(item: PageEntry | Notebook, name: string, seen?: PageNames): Promise<PageNames | null>;
   /** Moves the page to the drive's trash, as keeper does for every file. */
   remove(page: PageEntry): Promise<void>;
   open(page: PageEntry): Promise<PageSession>;

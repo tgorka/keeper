@@ -364,7 +364,7 @@ describe("an ordinary save", () => {
     drive.folders.add("wiki/notebooks/Else");
     const file = drive.files.get("p1");
     if (file !== undefined) file.path = "wiki/notebooks/Else/One.page.html";
-    await session.rename("Two.page.html", "Two");
+    await session.rename("Two.page.html", "Two", { title: null, file: "One.page.html" });
     expect(paths()).toEqual(["wiki/notebooks/Else/Two.page.html"]);
     URL.createObjectURL = () => "blob:1";
     URL.revokeObjectURL = () => {};

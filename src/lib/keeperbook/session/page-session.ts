@@ -18,9 +18,11 @@ import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, revisionOf, type Stood, together } from "../acts";
 import { parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
-import { foldName, isConflictCopy } from "../page-name";
+import { foldName, isConflictCopy, safeName } from "../page-name";
+import type { PageNames } from "../shelf";
 import {
   PAGE_ROOMY_BYTES,
+  PAGE_SUFFIX,
   type PageDoc,
   type PageElement,
   type PageModel,
@@ -117,8 +119,11 @@ export interface OpenedPage extends PageSession {
   readonly made: Promise<string>;
   /** Where the page lies, `null` while nobody knows. */
   readonly place: PageLies | null;
-  /** Gives the page's file another name in its folder, and the page the title. */
-  rename(fileName: string, title: string): Promise<void>;
+  /**
+   * Gives the page's file another name in its folder, and the page the title, as long as both are called what was `seen`.
+   * Else answers how they are called now: the newer name stays, and the file has it too.
+   */
+  rename(fileName: string, title: string, seen: PageNames): Promise<PageNames | null>;
   /** The file behind a picture of this page, for a copy in another one; `null` where this device has none. */
   picture(src: string): Promise<Blob | null>;
   /** Whether this device's queue still has bytes of it: nobody can call them back. */
@@ -1372,19 +1377,41 @@ export class Page {
     return this.at;
   }
 
-  async rename(fileName: string, title: string): Promise<void> {
+  async rename(fileName: string, title: string, seen: PageNames): Promise<PageNames | null> {
     if (this.saving !== null) await this.saving;
     const { unborn } = this.journal.head;
     if (unborn && !this.entryId.startsWith(LOCAL)) {
       throw new FileRefusal("offline", "the page is still on its way to its drive");
     }
-    const { drive, path } = await this.whereItLies();
-    const folder = folderOf(path);
-    const next = { drive, path: folder === "" ? fileName : `${folder}/${fileName}` };
-    if (!unborn) await this.files.move(this.entryId, drive, next.path);
-    this.lies(next);
-    if (this.model.doc.meta.title !== title) this.model.apply({ kind: "meta", meta: { title } });
+    const newer = (now: string, was: string | null, mine: string) =>
+      was !== null && now !== was && now !== mine;
+    const titleNow = () => this.model.doc.meta.title;
+    const file = nameOf((await this.whereItLies()).path);
+    // Who confirmed over a title confirmed over the file that is called so, too.
+    const likeTitle = seen.title !== null && file === fileOf(seen.title);
+    const news = newer(file, seen.file, fileName) && !likeTitle;
+    if (newer(titleNow(), seen.title, title) || news) return { title: titleNow(), file };
+    if (file !== fileName) await this.callFile(fileName);
+    // The way to the drive takes its time, and somebody may have named the page in it.
+    if (newer(titleNow(), seen.title, title)) {
+      const lies = nameOf((await this.whereItLies()).path);
+      const theirs = fileOf(titleNow());
+      if (lies === fileName && theirs !== null) await this.callFile(theirs).catch(logPage);
+      return { title: titleNow(), file: this.at === null ? null : nameOf(this.at.path) };
+    }
+    if (titleNow() !== title) this.model.apply({ kind: "meta", meta: { title } });
     await this.journal.settled();
+    return null;
+  }
+
+  /** Another name for the file, in the folder it lies in. */
+  private async callFile(name: string): Promise<void> {
+    if (this.at === null) return;
+    const { drive, path } = this.at;
+    const folder = folderOf(path);
+    const next = { drive, path: folder === "" ? name : `${folder}/${name}` };
+    if (!this.journal.head.unborn) await this.files.move(this.entryId, drive, next.path);
+    this.lies(next);
   }
 
   async discard(): Promise<void> {
@@ -1487,4 +1514,10 @@ const onlyAdds = ({ elements, rows, meta }: PageAct): boolean =>
   (rows?.removed.length ?? 0) === 0 &&
   elements.every(({ before, after }) => before === null && after !== null);
 
+/** How the file of a page with this title is called, `null` where nothing of it can stand in a name. */
+const fileOf = (title: string): string | null => {
+  const name = safeName(title);
+  return name === null ? null : `${name}${PAGE_SUFFIX}`;
+};
+const nameOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
 const folderOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));

@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
@@ -12,7 +12,6 @@ export function RenamePanel({
   title,
   present,
   onRename,
-  onKeep,
   onDone,
 }: {
   readonly title: string;
@@ -20,8 +19,6 @@ export function RenamePanel({
   present(): string;
   /** Names the page if it is still called `over` when that can be written; else answers how it is called now. */
   onRename(title: string, over: string): Promise<string | null>;
-  /** Their name stays; whatever has mine already gets theirs back. */
-  onKeep(theirs: string): void;
   onDone(): void;
 }) {
   const id = useId();
@@ -29,13 +26,6 @@ export function RenamePanel({
   const [theirs, setTheirs] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const here = useRef(false);
-  useEffect(() => {
-    here.current = true;
-    return () => {
-      here.current = false;
-    };
-  }, []);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (draft === null) {
@@ -62,9 +52,7 @@ export function RenamePanel({
       const refused = await onRename(next, over);
       setBusy(false);
       if (refused === null) onDone();
-      else if (here.current) setTheirs(refused);
-      // Nobody is there to decide any more: theirs is the newer one.
-      else onKeep(refused);
+      else setTheirs(refused);
     } catch (error) {
       setBusy(false);
       if (error instanceof ShelfFailure) {
@@ -105,15 +93,7 @@ export function RenamePanel({
           {theirs === null ? "Done" : "Replace it"}
         </Button>
         {theirs !== null && (
-          <Button
-            type="button"
-            variant="outline"
-            className="h-11 px-4"
-            onClick={() => {
-              onKeep(theirs);
-              onDone();
-            }}
-          >
+          <Button type="button" variant="outline" className="h-11 px-4" onClick={onDone}>
             Keep theirs
           </Button>
         )}

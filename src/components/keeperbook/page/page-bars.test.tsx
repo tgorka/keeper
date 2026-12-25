@@ -159,10 +159,13 @@ describe("the page's bars", () => {
   });
 
   it("renames in place and keeps a name that is taken in the field", async () => {
+    const session = fakeSession();
     const onRename = vi.fn(async (name: string) => {
       if (name === "Taken") throw new ShelfFailure("name_taken", "taken");
+      session.model.apply({ kind: "meta", meta: { title: name } });
+      return null;
     });
-    const { session } = open([], { onRename });
+    open([], { onRename }, session);
     press(/^Rename page/);
     const field = screen.getByRole("textbox", { name: "Name" });
     expect(field).toHaveFocus();
@@ -184,7 +187,7 @@ describe("the page's bars", () => {
       act(() => session.elsewhere((other) => other.apply({ kind: "meta", meta: { title } })));
 
     it("is not written back by Done when nothing was typed", async () => {
-      const onRename = vi.fn(async () => undefined);
+      const onRename = vi.fn(async () => null);
       const { session } = open([], { onRename });
       press(/^Rename page/);
       rename(session, "Theirs");

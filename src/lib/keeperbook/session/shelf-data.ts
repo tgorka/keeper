@@ -15,6 +15,7 @@ import {
   type Notebook,
   type OrdinaryNote,
   type PageEntry,
+  type PageNames,
   type Shelf,
   ShelfFailure,
   type ShelfPlace,
@@ -614,17 +615,23 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     if (ruling !== null) ruledAs(book, path, ruling);
   }
 
-  async function renamePage(page: PageEntry, typed: string): Promise<void> {
+  async function renamePage(
+    page: PageEntry,
+    typed: string,
+    seen: PageNames | undefined,
+  ): Promise<PageNames | null> {
     const name = named(typed);
     const file = `${name}${PAGE_SUFFIX}`;
     const now = page.path.slice(page.path.lastIndexOf("/") + 1);
-    if (file === now) return;
+    if (file === now && seen === undefined) return null;
     const names = await namesIn(page, parentOf(page.path));
+    // Its own names are not taken by somebody else.
     names.delete(foldName(now));
+    if (seen?.file != null) names.delete(foldName(seen.file));
     if (names.has(foldName(file))) throw taken();
     const session = await open(page, page.id, page.title);
     try {
-      await session.rename(file, name);
+      return await session.rename(file, name, seen ?? { title: null, file: now });
     } finally {
       void session.close().catch(logShelf);
     }
@@ -708,10 +715,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     createNotebook,
     createPage,
     saveCopy,
-    async rename(item, name) {
+    async rename(item, name, seen) {
       try {
-        await ("title" in item ? renamePage(item, name) : renameNotebook(item, name));
+        let now: PageNames | null = null;
+        if ("title" in item) now = await renamePage(item, name, seen);
+        else await renameNotebook(item, name);
         pagesChanged();
+        return now;
       } catch (error: unknown) {
         throw failure(error);
       }

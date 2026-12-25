@@ -118,8 +118,11 @@ export interface KeeperbookPageProps {
   /** Back to the shelf. Absent where the surface around the page has the way out. */
   onClose?(): void;
   onNewPage(next: NextPage): void | Promise<void>;
-  /** Renames the file too. Without it only the page's own title changes. Rejects with a `ShelfFailure`. */
-  onRename?(title: string): Promise<void>;
+  /**
+   * Renames the page and its file if it is still called `over`, right before each is written; else answers its newer name.
+   * Without it only the page's own title changes. Rejects with a `ShelfFailure`.
+   */
+  onRename?(title: string, over: string): Promise<string | null>;
   /** Keeps this page with all unsent work as a new one. Without it that is not offered. */
   onSaveCopy?(): Promise<void>;
   readonly className?: string;
@@ -783,18 +786,12 @@ function OpenPage(props: KeeperbookPageProps) {
     if (root !== null && !root.contains(document.activeElement)) focusPage();
   }, [root]);
 
-  /** The name this page gave its file last, for as long as the page itself is not called so. */
-  const fileName = useRef<string | null>(null);
-  /** The file first, then the page's own title, if nobody has given it another one meanwhile. */
+  /** `null` when it is done, else the newer name somebody gave it. Whoever writes the file compares, and only then writes. */
   const rename = async (title: string, over: string): Promise<string | null> => {
-    if (fileName.current !== title) {
-      await props.onRename?.(title);
-      fileName.current = title;
-    }
+    if (props.onRename !== undefined) return await props.onRename(title, over);
     const now = model.doc.meta.title;
     if (now !== title && now !== over) return now;
     if (now !== title) model.apply({ kind: "meta", meta: { title } });
-    fileName.current = null;
     return null;
   };
 
@@ -1190,12 +1187,6 @@ function OpenPage(props: KeeperbookPageProps) {
                   present={() => model.doc.meta.title}
                   onDone={closeMenu}
                   onRename={(title, over) => busyWith(rename(title, over))}
-                  onKeep={(theirs) => {
-                    if (fileName.current === null || fileName.current === theirs) return;
-                    fileName.current = null;
-                    const back = Promise.resolve(props.onRename?.(theirs));
-                    void busyWith(back).catch(logFailure("keeperbook.rename.back"));
-                  }}
                 />
               )}
               {menu === "more" && (

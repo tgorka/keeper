@@ -284,7 +284,7 @@ export async function openPageSession(asked: PageSessionOptions): Promise<Opened
     get isQueued() {
       return page.isQueued;
     },
-    rename: (fileName, title) => page.rename(fileName, title),
+    rename: (fileName, title, seen) => page.rename(fileName, title, seen),
     discard: () => page.discard(),
     close() {
       leaving ??= (async () => {

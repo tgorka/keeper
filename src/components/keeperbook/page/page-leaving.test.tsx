@@ -296,50 +296,26 @@ describe("what changes between a decision and its writing", () => {
   const rename = (session: FakeSession, title: string) =>
     act(() => session.elsewhere((other) => other.apply({ kind: "meta", meta: { title } })));
 
-  it("a name somebody else gives while the file is being renamed is not overwritten", async () => {
-    const files: string[] = [];
-    let ends: () => void = () => undefined;
-    const onRename = vi.fn((name: string) => {
-      files.push(name);
-      return new Promise<void>((resolve) => {
-        ends = resolve;
-      });
-    });
+  it("hands on what was confirmed, and asks again over a newer name", async () => {
+    const answer = later<string | null>();
+    const onRename = vi.fn((_name: string, _over: string) => answer.promise);
     const { session } = open([], { onRename });
     press(/^Rename page/);
     const field = screen.getByRole("textbox", { name: "Name" });
     fireEvent.change(field, { target: { value: "Mine" } });
     press("Done");
     rename(session, "Third");
-    await act(async () => ends());
-    expect(session.model.doc.meta.title).toBe("Third");
+    await act(async () => answer.end("Third"));
     expect(await screen.findByText("Somebody else named it: Third")).toBeVisible();
-    // Decided again: the file has my name already, so only the page's own title is left to write.
-    press("Replace it");
-    await waitFor(() => expect(session.model.doc.meta.title).toBe("Mine"));
-    expect(files).toEqual(["Mine"]);
-  });
-
-  it.each([
-    "the button",
-    "closing the menu",
-  ])("gives the file their name back when the page keeps it, by %s", async (way) => {
-    const files: string[] = [];
-    const first = later<void>();
-    const onRename = vi.fn((name: string) => {
-      files.push(name);
-      return files.length === 1 ? first.promise : Promise.resolve();
-    });
-    const { session } = open([], { onRename });
-    press(/^Rename page/);
-    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Mine" } });
-    press("Done");
-    rename(session, "Third");
-    if (way === "closing the menu") press("Close");
-    await act(async () => first.end());
-    if (way === "the button") fireEvent.click(await screen.findByText("Keep theirs"));
-    await waitFor(() => expect(files).toEqual(["Mine", "Third"]));
+    // Who writes the file writes the title: the page writes nothing after it.
     expect(session.model.doc.meta.title).toBe("Third");
+    onRename.mockResolvedValue(null);
+    press("Replace it");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(onRename.mock.calls).toEqual([
+      ["Mine", "North ridge"],
+      ["Mine", "Third"],
+    ]);
   });
 
   const PNG = new File(["x"], "a.png", { type: "image/png" });
