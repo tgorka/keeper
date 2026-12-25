@@ -25,6 +25,7 @@ import type {
   StrokeElement,
   TextElement,
 } from "./types";
+import { diffTokens } from "./words";
 
 export type Random = () => number;
 
@@ -305,6 +306,7 @@ class Judge {
             (under && old.rev === now.rev && look(old, width, true) === look(now, width, true)));
         const byOthers = now === undefined || this.wroteAnother(now);
         if (!same || (old?.rev !== now?.rev && byOthers)) this.others.set(id, this.clock);
+        if (wordsChanged(old, now)) this.others.set(`words ${id}`, this.clock);
       }
       for (const key of META) {
         if (before.meta[key] !== doc.meta[key]) this.others.set(`meta ${key}`, this.clock);
@@ -321,6 +323,8 @@ class Judge {
     const name = this.calls.shift()?.name;
     if ((origin === "local") !== (name === "act")) throw this.fail(`${name} was told as ${origin}`);
     if (origin === "local") {
+      // The title is the file's name and no part of the history.
+      if (sameButTitle(before, doc)) return;
       this.undos.push({ before, after: doc, at: this.clock });
       this.redos = [];
       return;
@@ -354,6 +358,7 @@ class Judge {
           .filter((letter) => !byAct.has(letter))
           .join("");
       const letters = kept(old) === kept(now);
+      this.judgeWords(name, [was, became, old, now], since(`words ${id}`) || since(id));
       if (!changed || since(id)) {
         // Not of this act, or somebody else's by now: it stays to the last field.
         if (old === undefined || now === undefined) {
@@ -386,11 +391,22 @@ class Judge {
         if (!written && !wordsChanged(became, old))
           throw this.fail(`${name} left ${id}, which is mine`);
       }
-      if (was !== undefined && became === undefined && now === undefined) {
-        throw this.fail(`${name} did not bring ${id} back`);
+      if (was !== undefined && became === undefined) {
+        if (now === undefined) throw this.fail(`${name} did not bring ${id} back`);
+        const width = act.before.meta.width;
+        if (look(was, width, true) !== look(now, width, true)) {
+          throw this.fail(
+            `${name} brought ${id} back as another: ${look(was, width)} -> ${look(now, width)}`,
+          );
+        }
       }
-      if (was !== undefined && became !== undefined && now !== undefined) {
-        const width = Math.min(act.before.meta.width, after.meta.width);
+      const stuck = wordsChanged(was, became) && !wordsChanged(old, now);
+      if (stuck && old !== undefined && now !== undefined) {
+        // Look and words of one act go back together or not at all.
+        if (look(old, 9999) !== look(now, 9999)) throw this.fail(`${name} took back half of ${id}`);
+      } else if (was !== undefined && became !== undefined && now !== undefined) {
+        // At its own place: what comes back to a page that somebody has made narrow brings the width it needs.
+        const width = act.before.meta.width;
         const level = (it: PageElement) =>
           after.bands.findIndex(({ id }) => id === it.band) * 40 + it.y;
         const gone = !bandsNow.has(was.band) || Math.abs(level(was) - level(now)) < 0.05;
@@ -418,13 +434,46 @@ class Judge {
         throw this.fail(`${name} made row ${id} out of nothing`);
       }
     }
+    if (before.meta.title !== after.meta.title) throw this.fail(`${name} changed the title`);
     for (const key of META) {
       if (before.meta[key] === after.meta[key]) continue;
+      // Made wide again for what came back.
+      const wide = key === "width" && before.meta.width < after.meta.width;
+      const came = [...after.elements].some(
+        ([id, it]) =>
+          act.before.elements.has(id) &&
+          before.elements.get(id)?.rev !== it.rev &&
+          rightOf(it) >= before.meta.width - 10,
+      );
+      if (wide && came && after.meta.width === act.before.meta.width) continue;
       if (act.before.meta[key] === act.after.meta[key] || since(`meta ${key}`)) {
         throw this.fail(`${name} changed the page's ${key}, which is not of this act`);
       }
       if (after.meta[key] !== act.before.meta[key]) throw this.fail(`${name}: another ${key}`);
     }
+  }
+
+  /**
+   * The words are either as they were before the undo, or exactly those without this act: the same letters in and out as in
+   * the act, between the same neighbours. When nobody else has written in the box, they have to be the latter.
+   */
+  private judgeWords(
+    name: string,
+    versions: readonly (PageElement | undefined)[],
+    others: boolean,
+  ): void {
+    const [was, became, old, now] = versions.map((it) => (it?.type === "text" ? it.html : null));
+    if (old === null || now === null) return;
+    const told = JSON.stringify([was, became, old, now]);
+    if (old === now) {
+      const free = was !== null && became !== null && was !== became && !others && old === became;
+      if (free) throw this.fail(`${name} left words that are mine: ${told}`);
+      return;
+    }
+    if (was === null || became === null || was === became) {
+      throw this.fail(`${name} changed words it has nothing to do with: ${told}`);
+    }
+    if (edits(old, now) !== edits(became, was)) throw this.fail(`${name} mixed words: ${told}`);
   }
 
   private foreignLetters(element: PageElement | undefined): string[] {
@@ -447,7 +496,34 @@ interface Remembered {
   readonly at: number;
 }
 
-const META = ["title", "template", "width"] as const;
+const META = ["template", "width"] as const;
+
+const sameButTitle = (a: PageDoc, b: PageDoc) =>
+  a.bands === b.bands &&
+  a.meta.width === b.meta.width &&
+  a.meta.template === b.meta.template &&
+  a.elements.size === b.elements.size &&
+  [...a.elements].every(([id, it]) => b.elements.get(id) === it);
+
+function rightOf(element: PageElement): number {
+  if (element.type !== "stroke") return element.x + element.w;
+  return element.x + Math.max(...element.points.filter((_, i) => i % 2 === 0)) / 10;
+}
+
+/**
+ * What turns one text into another. A letter that is put in comes with those beside it: it has to be the same place. For
+ * letters that only go it is enough which; of `ab` in `aba` nobody can tell whether `ab` or `ba` went.
+ */
+function edits(before: string, after: string): string {
+  const letters = htmlTokens(before);
+  return JSON.stringify(
+    diffTokens(letters, htmlTokens(after)).map(({ from, to, insert }) =>
+      insert.length === 0
+        ? letters.slice(from, to).sort()
+        : [letters[from - 1] ?? "", letters.slice(from, to), insert, letters[to] ?? ""],
+    ),
+  );
+}
 
 /** Every field of an element but its words and its revision; `width`: on a page that wide. */
 function look(element: PageElement, width: number, anyBand = false): string {
@@ -767,9 +843,23 @@ export function play(seed: number, count: number, steps: number, rebase: Rebase)
     } else if (roll < 73 && box !== undefined) {
       const letters = htmlTokens(box.html);
       const at = random() < 0.5 ? letters.length : pick(letters.length + 1);
-      if (random() < 0.12) {
-        const from = pick(letters.length);
+      const kind = random();
+      const from = pick(letters.length);
+      if (kind < 0.12) {
         if (letters[from]?.startsWith("<") !== true) letters.splice(from, 1);
+      } else if (kind < 0.4) {
+        // Over what stands there, often what was written last: "at 10" becomes "at 11".
+        const last = random() < 0.5 ? letters.length - 1 : from;
+        const glyph = String.fromCharCode(GLYPHS_FROM + glyphs);
+        if (letters[last]?.startsWith("<") === false) {
+          letterOf.set(glyph, person.index);
+          glyphs += 1;
+          letters.splice(last, 1, ...(random() < 0.3 ? [glyph, "e"] : [glyph]));
+        }
+      } else if (kind < 0.46) {
+        // Around a word of the box, whoever wrote it.
+        const first = letters.findIndex((it, i) => i >= from && !it.startsWith("<"));
+        if (first >= 0) letters.splice(first, 1, "<i>", letters[first], "</i>");
       } else {
         for (let i = 0; i < 1 + pick(3); i += 1) {
           const glyph = String.fromCharCode(GLYPHS_FROM + glyphs);
