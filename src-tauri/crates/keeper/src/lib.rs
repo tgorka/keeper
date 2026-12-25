@@ -84,6 +84,9 @@ mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
 // asked-for foreground rounds.
 mod files_phone;
+// What a phone lends keeper's core, which binds the files module to its domains
+// (D-108).
+mod phone_core;
 // A notes vault on a keeper-files drive (119.4).
 mod notes_files;
 // The jobs of the domains this device holds (122.4): every target.
@@ -924,6 +927,9 @@ pub fn run_with(mode: Mode) {
             } else {
                 hq_ipc::init_shell();
             }
+            // Its files answer keeper's window as on a laptop (D-108).
+            #[cfg(not(desktop))]
+            phone_core::start(app.handle());
             // Forward every incoming `keeper://` deep link: `keeper://voice/talk`
             // starts a turn (Story 63.5, FR-422), an organisation account's
             // `keeper://oauth/<id>/…` callback goes to the account's own
@@ -1546,6 +1552,10 @@ pub fn run_with(mode: Mode) {
             voice_island::resumed();
             #[cfg(target_os = "ios")]
             voice_notify::resumed();
+            // An open live page finds its file again, which the server closes
+            // after five minutes without it (D-108).
+            #[cfg(not(desktop))]
+            phone_core::resumed();
             // The phone's drives refresh on foreground (Epic 66, NFR-57).
             #[cfg(not(desktop))]
             files_phone::phone_files_all(app_handle, "foreground");

@@ -103,6 +103,9 @@ pub async fn app_lifecycle_changed(
 ) -> Result<(), IpcError> {
     match phase {
         LifecyclePhase::Foreground => {
+            // Beside `RunEvent::Resumed`; whichever comes first, twice is once.
+            #[cfg(not(desktop))]
+            crate::phone_core::resumed();
             // Take-not-read: the pause instant is consumed by exactly one resume.
             let paused_at = slot_take(&state.paused_at);
             if should_restart_sync(paused_at, SystemTime::now(), STALE_RESUME_THRESHOLD) {
@@ -122,6 +125,10 @@ pub async fn app_lifecycle_changed(
             state.accounts.reassert_badge().await;
         }
         LifecyclePhase::Background => {
+            // First, for the system may end the app at any moment from now on: what the open
+            // live pages have not delivered is on the disk before anything else is waited for.
+            #[cfg(not(desktop))]
+            crate::phone_core::suspended().await;
             // Earliest-wins (Story 14.4): lifecycle reports are not guaranteed
             // strictly alternating, so a duplicate/late `Background` must never
             // overwrite (and thereby shrink) an already-recorded suspension start.

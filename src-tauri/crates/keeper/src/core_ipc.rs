@@ -39,10 +39,10 @@
 //! it ([`close_webview`], from the shell's window events), and a
 //! `core_watch` of it still waiting starts nothing.
 //!
-//! On macOS and Linux every operation that reads a binding ([`binding_free`]
+//! On macOS, Linux and phones every operation that reads a binding ([`binding_free`]
 //! says which do not) waits, bounded by `BIND_WAIT`, for the lock holder's
 //! first binding to this device's domains
-//! (`keeper_daemon::Core::follow_domains`), then dispatches — whether or not
+//! (`keeper_daemon::Core::follow_domains`; a phone's `follow_phone`), then dispatches — whether or not
 //! the start's list already holds it.
 //!
 //! A refusal keeps the module's code, reason and detail ([`CoreError`]): the
@@ -256,7 +256,7 @@ const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// binding to this device's domains (`keeper_daemon::Core::bound`): the lock
 /// holder binds as `setup` ends, so only a binding that never comes runs
 /// into it.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", not(desktop)))]
 pub(crate) const BIND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether `operation` answers the same before and after keeper binds to
@@ -287,7 +287,7 @@ const BINDING_FREE: [&str; 2] = ["app.version", "app.health"];
 /// Wait, bounded by `wait`, for `core`'s first binding to this device's
 /// domains when `operation` reads one ([`binding_free`]); at once
 /// otherwise, and at once after the first binding settled.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", not(desktop)))]
 pub(crate) async fn wait_for_binding(
     core: &keeper_daemon::Core,
     operation: &str,
@@ -331,7 +331,13 @@ pub(crate) async fn ready(operation: &str) -> Result<Transport, CoreError> {
             wait_for_binding(&core, operation, BIND_WAIT).await;
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // A phone's shell binds too (`phone_core`): a page that asks for its files as
+    // the app opens waits for the domains rather than hear that there are none.
+    #[cfg(not(desktop))]
+    if let Ok(core) = crate::shell_registry::core() {
+        wait_for_binding(&core, operation, BIND_WAIT).await;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", not(desktop))))]
     let _ = operation;
     live().map(Transport::Embedded)
 }
@@ -658,7 +664,7 @@ pub async fn core_describe(webview: tauri::Webview) -> Result<CoreDescriptionVm,
     }
     // The domains' operations join the live list at the first binding: a
     // description asked for at the start waits for it, as a call does.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", not(desktop)))]
     if let Ok(core) = crate::shell_registry::core() {
         let _ = core.bound(BIND_WAIT).await;
     }
