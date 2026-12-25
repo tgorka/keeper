@@ -29,7 +29,7 @@ use keeper_files_api::catalogue::{
     DrivesInput, EventInput, FilesWritesInput, GetInput, HandInInput, HistoryInput, LsInput,
     MkdirInput, MoveInput, OldVersionsInput, ProposalInput, ProposalsInput, ProposeInput, PutInput,
     RestoreInput, StartRemovalInput, TextInput, UnreviewedInput, VersionsInput, MODULE, OPERATIONS,
-    PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
+    PROPOSAL_RELIES_ON_NOTHING, PUT_INLINE_MAX_BYTES, WIRE_PROPOSAL_INLINE_MAX_BYTES,
 };
 use keeper_files_api::catalogue::{EvidenceInput, ReleaseInput};
 use keeper_files_api::evidence::{is_digest, Packet, Request};
@@ -48,7 +48,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::readonly::Writes;
 use crate::tree::{is_for_logs, Listed};
-use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Target};
+use crate::{Change, Files, FilesError, Proposed, PutOutcome, PutReport, Relies, Target};
 
 /// What the module adds to the interface: Files' header, acting on the
 /// current selection and given `{ sources }` (story 124.3). The `app` module
@@ -362,6 +362,8 @@ pub fn code_of(error: &FilesError) -> String {
         FilesError::Declined(_) => "declined".to_owned(),
         FilesError::Labelled(_) => "left_out".to_owned(),
         FilesError::Reentrant(_) => "reentrant".to_owned(),
+        FilesError::Changed { .. } => "files.changed".to_owned(),
+        FilesError::Exists(_) => "files.exists".to_owned(),
     }
 }
 
@@ -377,6 +379,12 @@ fn detail_of(error: &FilesError) -> Option<Value> {
         FilesError::Local(refusal) => Some(json!(refusal)),
         FilesError::Declined(declined) => Some(json!(declined)),
         FilesError::Labelled(path) => Some(json!({"path": path, "reason": "labelled"})),
+        FilesError::Changed {
+            entry_id,
+            revision,
+            waiting,
+        } => Some(json!({"entry_id": entry_id, "revision": revision, "waiting": waiting})),
+        FilesError::Exists(there) => Some(json!({"there": there})),
         _ => None,
     }
 }
@@ -399,6 +407,7 @@ pub fn failure_answer(error: &FilesError) -> Value {
 pub fn op_error(error: &FilesError) -> OpError {
     let code = match error {
         FilesError::NotFound(_) => ErrorCode::NotFound,
+        FilesError::Changed { .. } | FilesError::Exists(_) => ErrorCode::Conflict,
         FilesError::PathRefused(_)
         | FilesError::NameRefused(_)
         | FilesError::NotAFolder(_)
@@ -449,6 +458,9 @@ pub fn put_answer(report: &PutReport) -> Value {
         PutOutcome::Refused { .. } => "refused",
         PutOutcome::Dropped(_) => "dropped",
     });
+    if let Some(revision) = &report.revision {
+        answer["revision"] = json!(revision);
+    }
     match &report.outcome {
         PutOutcome::ConflictCopy { of, entry_id, name } => {
             answer["conflict"] = json!({"of": of, "entry_id": entry_id, "name": name});
@@ -776,6 +788,15 @@ fn put_as(files: &Files, input: &PutInput, wire: bool) -> Result<Value, OpError>
         input.entry.as_ref(),
         input.path.as_ref(),
     )?;
+    let relies = match (input.expected_revision.as_deref(), input.create) {
+        (None, false) => Relies::Nothing,
+        _ if input.propose => return Err(usage(PROPOSAL_RELIES_ON_NOTHING)),
+        (Some(expected), false) if input.entry.is_some() => Relies::On(expected),
+        (None, true) if input.entry.is_none() => Relies::Free,
+        (Some(_), true) => return Err(usage("give expected_revision or create, not both")),
+        (Some(_), false) => return Err(usage("expected_revision goes with entry")),
+        (None, true) => return Err(usage("create goes with drive and path")),
+    };
     let file = source_of(files, input.file.as_ref(), input.content.as_ref())?;
     if input.propose {
         let reviewers = reviewers(input.reviewers_role, &input.reviewers)?;
@@ -792,7 +813,7 @@ fn put_as(files: &Files, input: &PutInput, wire: bool) -> Result<Value, OpError>
     }
     let report = if wire {
         files
-            .put_by_a_program(&file, &at, &mut |_| {})
+            .put_relying(&file, &at, relies, (false, true), &mut |_| {})
             .map_err(|e| op_error(&e))?
             .ok_or_else(|| {
                 OpError::new(
@@ -803,8 +824,9 @@ fn put_as(files: &Files, input: &PutInput, wire: bool) -> Result<Value, OpError>
             })?
     } else {
         files
-            .put_by(&file, &at, input.written, &mut |_| {})
+            .put_relying(&file, &at, relies, (input.written, false), &mut |_| {})
             .map_err(|e| op_error(&e))?
+            .ok_or_else(|| usage("the put was not made"))?
     };
     Ok(put_answer(&report))
 }
@@ -1682,7 +1704,13 @@ mod tests {
             let cases = vectors["cases"].as_array().expect("cases");
             assert!(!cases.is_empty());
             for case in cases {
-                let output = to_proposal(&case["input"]).expect("to_proposal");
+                let made = to_proposal(&case["input"]);
+                if let Some(code) = case.get("refused") {
+                    let error = made.expect_err("no proposal is made of it");
+                    assert_eq!(error.code.as_str(), code, "{file}: {}", case["id"]);
+                    continue;
+                }
+                let output = made.expect("to_proposal");
                 assert_eq!(output, case["expect"], "{file}: {}", case["id"]);
                 assert!(output.get("propose").is_none(), "{}", case["id"]);
                 let mut fixed = output.clone();
