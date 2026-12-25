@@ -521,13 +521,20 @@ function OpenPage(props: KeeperbookPageProps) {
       if (drawing.current && nib.current !== null) clearNotice(nib.current.y);
       if (gesture !== null) closeMenu();
       if (gesture === "pan" || gesture === "zoom") keyboard.onMoved();
-      else if (lastGesture.current !== "pan" && lastGesture.current !== "zoom") {
+      // The tools fold when something was done, not under it.
+      const last = lastGesture.current;
+      if (gesture === null && last !== null && last !== "pan" && last !== "zoom") {
         setBoard((present) => (present === "open" ? "folded" : present));
       }
       lastGesture.current = gesture;
     },
     [closeMenu, keyboard.onMoved, clearNotice],
   );
+  // A box that was opened by a tap is where words are about to stand.
+  const tapped = edited !== null && (edited.isNew || edited.at !== null) ? edited.key : null;
+  useEffect(() => {
+    if (tapped !== null && nib.current !== null) clearNotice(nib.current.y);
+  }, [tapped, clearNotice]);
 
   const changeRows = useCallback(
     (rows: number) => {
@@ -938,10 +945,7 @@ function OpenPage(props: KeeperbookPageProps) {
                         }
                         onHeight={onHeight}
                         tellLine={tellLine}
-                        onCaretLine={(top, bottom) => {
-                          keyboard.onCaretLine(top, bottom);
-                          if (!pressing) clearNotice(bottom);
-                        }}
+                        onCaretLine={keyboard.onCaretLine}
                         onDone={() => {
                           const focused = document.activeElement;
                           const own = focused?.closest('[data-text-bar], [role="textbox"]') ?? null;
