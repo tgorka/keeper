@@ -268,7 +268,8 @@ export function looseTokens(text: string): string[] {
     const out: string[] = [];
     let at = 0;
     for (const m of part.matchAll(REMNANT)) {
-      out.push(...htmlTokens(part.slice(at, m.index)), m[0]);
+      for (const token of htmlTokens(part.slice(at, m.index))) out.push(token);
+      out.push(m[0]);
       at = m.index + m[0].length;
     }
     return [...out, ...htmlTokens(part.slice(at))];

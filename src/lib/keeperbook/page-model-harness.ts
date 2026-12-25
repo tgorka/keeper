@@ -933,6 +933,15 @@ export function losses(outcome: Outcome, rebase: Rebase): string[] {
     }
   }
   if (rebase === "page") {
+    // Without an end of its own a band would hold the next one in an ordinary browser.
+    let open: string | null = null;
+    for (const token of lines.flatMap((line) => line.tokens)) {
+      if (token.t !== "open" && token.t !== "close") continue;
+      if (token.t === "open" && open !== null) out.push(`band ${open} has no end`);
+      if (token.t === "close" && open === null) out.push("an end without a band");
+      open = token.t === "open" ? token.value : null;
+    }
+    if (open !== null) out.push(`band ${open} has no end`);
     for (const { unread, text } of lines) {
       if (!unread) continue;
       // Letters of the box as it was made may be typed again: by whoever takes back that they were deleted.

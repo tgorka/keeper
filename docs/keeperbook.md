@@ -89,4 +89,11 @@ What a page shows follows from its text alone: people with the same text see the
 Never compare pages letter by letter. Two strokes look alike, so such a comparison tells "one removed, another written" as an edit of the first,
 and somebody who removes the first at the same moment takes letters out of the second.
 `pageSplices` (`page-diff.ts`) compares each line with itself only, and letters only inside a text box.
+
+- A closing line belongs to its band: who replaces or closes a band takes its end with it.
+- Of several boxes with one id a line is first itself, then the one with the same attributes, then the next in order.
+- Beyond any limit of the letter comparison, what both texts have in common is still kept. Replacing the whole words instead would bring back what
+  somebody else deleted.
+- Both sides may put in the same line; it can then stand in the file twice, and the reader counts it once.
+
 `src/lib/keeperbook/testdata/page-diff.vectors.json` holds the cases for every implementation.

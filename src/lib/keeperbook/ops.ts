@@ -143,7 +143,7 @@ export function patch(
     pieces.push(text.slice(doneText, from), changed);
     for (let k = doneLines; k < first; k += 1) next.push(lines[k]);
     const fresh = splitLines(changed).map(readLine);
-    next.push(...fresh);
+    for (const line of fresh) next.push(line);
     touch(touched, fresh);
     touch(touched, lines.slice(first, last + 1));
     doneText = starts[last + 1];
