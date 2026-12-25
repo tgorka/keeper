@@ -15,7 +15,7 @@ workspace = true
 # agents server, Files' opener, the notes vaults) and the A2UI store's slot.
 #
 # Every target: the runtime and the modules a phone composes too (`app`,
-# `files` with no domain bound). iOS and Android embed it with no wire and
+# `files` over the domains the device holds). iOS and Android embed it with no wire and
 # no A2UI crate (KD/AD-14; `check:ios-graph`, `check:android-graph`).
 [features]
 native-kce = ["keeper-hq-client/native-kce"]
@@ -32,21 +32,27 @@ keeper-files = { path = "../keeper-files", features = ["module"] }
 # catalogue proxied (`headless::catalogue`).
 keeper-link-api = { path = "../keeper-link-api" }
 sha2 = { workspace = true }
+# Binding to the domains this device holds (`src/held.rs`), and the phone's
+# half of the composition (`src/phone.rs`, D-108). The app links each of them
+# on every target already.
+keeper-core = { path = "../keeper-core" }
+keeper-hq-client = { path = "../keeper-hq-client" }
+keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
+keeper-ports = { path = "../keeper-ports" }
+tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
+tracing = { workspace = true }
 
 # The desktop half (`src/desktop.rs`): the modules bound to this device's
 # domains at a switch-on, the one A2UI store's module, and the socket's
 # switch, on macOS and Linux, where the shell serves `wire.sock`.
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 keeper-agents = { path = "../keeper-agents" }
-keeper-core = { path = "../keeper-core" }
 keeper-notes = { path = "../keeper-notes" }
 keeper-sessions = { path = "../keeper-sessions" }
-keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-core-adapter = { path = "../keeper-core-adapter" }
 # `app.home`'s answer over keeper-core's home.
 keeper-settings = { path = "../keeper-settings", features = ["module"] }
 keeper-a2ui = { path = "../keeper-a2ui", features = ["module"] }
-keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-jobs = { path = "../keeper-jobs", features = ["module"] }
 # The companion module and its provider (CO/AD-3, `src/companion.rs`): its
@@ -68,13 +74,11 @@ keeper-calendar-api = { path = "../keeper-calendar-api" }
 keeper-rooms = { path = "../keeper-rooms" }
 keeper-rooms-api = { path = "../keeper-rooms-api" }
 keeper-settings-api = { path = "../keeper-settings-api" }
-keeper-ports = { path = "../keeper-ports" }
 # The OKF reader (`document_facts`): what a saved document says of itself.
 keeper-ported = { path = "../keeper-ported" }
 keeper-wire = { path = "../keeper-wire" }
 keeper-wire-api = { path = "../keeper-wire-api" }
-tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "rt", "process"] }
-tracing = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "process"] }
 # Where `wire.web`'s browser host manifests go (`settings::Manifests`,
 # story E04 S1).
 dirs = { workspace = true }

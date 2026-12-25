@@ -1,0 +1,65 @@
+import { useRef } from "react";
+import type { PageView, SurfaceHandle } from "@/lib/keeperbook/tools";
+import { cn } from "@/lib/utils";
+import { ChromeButton } from "./chrome-button";
+import { Icon } from "./icons";
+import { useRoving } from "./roving";
+
+const STEP = 1.25;
+const LEAST = 0.5;
+const MOST = 4;
+
+export function zoomBy(surface: SurfaceHandle | null, view: PageView | null, out: boolean): void {
+  if (surface === null || view === null) return;
+  const percent = view.scale / view.fit;
+  const next = Math.min(MOST, Math.max(LEAST, out ? percent / STEP : percent * STEP));
+  surface.zoomTo(next * view.fit);
+}
+
+export function ZoomStrip({
+  view,
+  hidden,
+  side,
+  onZoom,
+  onFit,
+}: {
+  readonly view: PageView | null;
+  readonly hidden: boolean;
+  readonly side: "left" | "right";
+  onZoom(out: boolean): void;
+  onFit(): void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const onKeyDown = useRoving(ref);
+  const percent = view === null ? 100 : Math.round((view.scale / view.fit) * 100);
+  return (
+    <div
+      ref={ref}
+      role="toolbar"
+      aria-label="Zoom"
+      data-keeperbook-chrome=""
+      onKeyDown={onKeyDown}
+      className={cn(
+        "absolute bottom-[calc(12px+var(--safe-bottom))] z-10 flex rounded-xl border border-border bg-card p-[3px] transition-opacity duration-[120ms] ease-out motion-reduce:transition-none",
+        side === "right"
+          ? "right-[calc(12px+var(--safe-right))]"
+          : "left-[calc(12px+var(--safe-left))]",
+        hidden && "pointer-events-none opacity-0",
+      )}
+    >
+      <ChromeButton label="Zoom out" onClick={() => onZoom(true)} disabled={percent <= LEAST * 100}>
+        <Icon name="minus" className="size-4" />
+      </ChromeButton>
+      <ChromeButton
+        label={`Fit width, ${percent}%`}
+        className="min-w-16 font-mono text-xs tabular-nums"
+        onClick={onFit}
+      >
+        {percent}%
+      </ChromeButton>
+      <ChromeButton label="Zoom in" onClick={() => onZoom(false)} disabled={percent >= MOST * 100}>
+        <Icon name="plus" className="size-4" />
+      </ChromeButton>
+    </div>
+  );
+}

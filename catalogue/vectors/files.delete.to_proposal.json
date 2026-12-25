@@ -46,6 +46,15 @@
         "delete": true,
         "reviewers_role": false
       }
+    },
+    {
+      "id": "a-delete-that-relies-on-a-revision-is-no-proposal",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "entry": "01JF0000000000000000000007",
+        "expected_revision": "12"
+      },
+      "refused": "INVALID_ARGUMENT"
     }
   ]
 }

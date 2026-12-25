@@ -672,7 +672,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     expect(list).toBeInTheDocument();
     const buttons = [...(list?.querySelectorAll("button") ?? [])];
     // The app's eleven rows here, Settings, and the graph module's River view (E02-REQ-48).
-    expect(buttons.length).toBe(13);
+    expect(buttons.length).toBe(14);
     for (const button of buttons) {
       expect(button).toHaveAccessibleName();
     }
@@ -686,6 +686,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
       "Recordings",
       "Files",
       "Notes",
+      "Keeperbook",
       "Graph",
       "River",
       "Settings",

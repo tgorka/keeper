@@ -190,7 +190,6 @@ pub(crate) fn started() -> bool {
 /// binding so it binds what the start opened and settles its wait.
 fn start_finished() {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(core) = crate::shell_registry::started_core() {
         core.nudge();
     }

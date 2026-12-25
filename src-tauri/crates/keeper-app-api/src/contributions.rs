@@ -35,6 +35,8 @@ pub enum PrimaryView {
     Files,
     /// Notes view.
     Notes,
+    /// Keeperbook: notebooks of pages one writes on by hand.
+    Keeperbook,
     /// Knowledge graph view: nodes, their connections and structure.
     Graph,
     /// Application settings view.
@@ -43,7 +45,7 @@ pub enum PrimaryView {
 
 impl PrimaryView {
     /// All primary views in declaration order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Home,
         Self::Inbox,
         Self::Archive,
@@ -55,6 +57,7 @@ impl PrimaryView {
         Self::Sync,
         Self::Files,
         Self::Notes,
+        Self::Keeperbook,
         Self::Graph,
         Self::Settings,
     ];
@@ -74,6 +77,7 @@ impl PrimaryView {
             Self::Sync => "sync",
             Self::Files => "files",
             Self::Notes => "notes",
+            Self::Keeperbook => "keeperbook",
             Self::Graph => "graph",
             Self::Settings => "settings",
         }
@@ -448,6 +452,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
         PrimaryView::Sync.id(),
         PrimaryView::Files.id(),
         PrimaryView::Notes.id(),
+        PrimaryView::Keeperbook.id(),
         PrimaryView::Graph.id(),
         // The graph module's River view (E02-REQ-48): not one of the app's
         // `PrimaryView`s, placed after Graph when the graph module is present.
@@ -562,6 +567,15 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             title: "Notes",
             icon: "notebook-pen",
             component: Some(PrimaryView::Notes.id()),
+            document_area: DocumentArea::None,
+            condition: Condition::on(CapabilityFlag::Notes),
+            web: false,
+        },
+        ViewContribution {
+            id: PrimaryView::Keeperbook.id(),
+            title: "Keeperbook",
+            icon: "library",
+            component: Some(PrimaryView::Keeperbook.id()),
             document_area: DocumentArea::None,
             condition: Condition::on(CapabilityFlag::Notes),
             web: false,
@@ -1171,10 +1185,10 @@ mod tests {
 
     #[test]
     fn contribution_counts_match_expected_totals() {
-        assert_eq!(PrimaryView::ALL.len(), 13);
-        // The app's thirteen and the graph module's River view.
-        assert_eq!(CONTRIBUTIONS.view_order.len(), 14);
-        assert_eq!(CONTRIBUTIONS.views.len(), 13);
+        assert_eq!(PrimaryView::ALL.len(), 14);
+        // The app's fourteen and the graph module's River view.
+        assert_eq!(CONTRIBUTIONS.view_order.len(), 15);
+        assert_eq!(CONTRIBUTIONS.views.len(), 14);
         assert_eq!(SettingsCategoryId::ALL.len(), 10);
         assert_eq!(CONTRIBUTIONS.category_order.len(), 10);
         assert_eq!(CONTRIBUTIONS.categories.len(), 10);

@@ -756,6 +756,10 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `WKUserContentController`), `ask` (`evaluateJavaScript:inFrame:inContentWorld:completionHandler:`
   with a block that runs once) and `address` (the view's `URL`). The Linux half,
   `view_linux.rs`, uses safe bindings only.
+- The start of HTTPS on Android (Keeperbook, story 4.2): one function-level
+  `#[allow(unsafe_code)]` in `crates/keeper/src/tls_android.rs`, with a `// SAFETY:` comment, for
+  the `no_mangle` name of the native method `Tls.start` (`gen/android`). Its body is safe:
+  `jni`'s `EnvUnowned::with_env` and `rustls_platform_verifier::android::init_with_env`.
 - iOS backup exclusion (`NSURL.setResourceValue(NSURLIsExcludedFromBackupKey)`) via
   objc2-foundation, behind `Platform::exclude_from_backup` — the single function-level
   `#[allow(unsafe_code)]` in `IosPlatform::exclude_from_backup`,

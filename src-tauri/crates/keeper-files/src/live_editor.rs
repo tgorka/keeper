@@ -10,14 +10,15 @@
 //! **Privacy invariant:** never logs a single character of file text, CRDT bytes, or splice
 //! payloads.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_files_api::live_file::{
     live_key_for, live_presence_scope_key, refusal_sentence, LiveCheckpointAnswer, LiveEditAnswer,
     LiveJoinAnswer, LiveJoinStatus, LiveLeaveAnswer, LivePeerVm, LivePresenceDoc, LiveRole,
     LiveTextSplice, LiveUnsavedDraft, EDIT_TOO_LARGE_LIVE_MESSAGE, ENTRY_DELETED_LIVE_MESSAGE,
-    FILES_LIVE_LIMITS, LIVE_SCOPE_VARIABLE, LIVE_TABLE, LIVE_YJS_TEXT_NAME,
+    FILES_LIVE_LIMITS, LIVE_SCOPE_VARIABLE, LIVE_TABLE, LIVE_YJS_HOLDS_NAME, LIVE_YJS_TEXT_NAME,
     NO_ELIGIBLE_WRITER_MESSAGE, OFFLINE_LIVE_MESSAGE, READ_ONLY_LIVE_MESSAGE, RESYNC_CODE,
     ROLE_LOST_LIVE_MESSAGE, SERVER_CMD_LIVE_CHECKPOINT, SERVER_CMD_LIVE_CLOSE,
     SERVER_CMD_LIVE_OPEN, SERVER_QUERY_LIVE_STATUS, TOO_LARGE_FOR_LIVE_MESSAGE,
@@ -27,11 +28,16 @@ use keeper_ports::{ErrorClass, LinkState, Replica, ReplicaError, RowOp, Source, 
 use serde_json::{json, Map, Value};
 use sha2::{Digest as _, Sha256};
 use ulid::Ulid;
+use yrs::block::ClientID;
+use yrs::types::Delta;
 use yrs::updates::decoder::Decode;
 use yrs::{
-    Doc, GetString, OffsetKind, Options, Origin, ReadTxn, StateVector, Text, Transact, UndoManager,
-    Update,
+    Any, Doc, GetString, Map as _, Observable as _, OffsetKind, Options, Origin, ReadTxn,
+    StateVector, Text, Transact, UndoManager, Update,
 };
+
+use crate::live_draft::{LiveDraft, LiveDrafts};
+use crate::page_lines::{bounded, is_page_name, page_ops, with_arrived, without_removed};
 
 /// Default coalescing interval for rapid local edits before pushing a Yjs delta to Syncular.
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(250);
@@ -40,10 +46,28 @@ pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(250);
 const LOCAL_ORIGIN: &str = "keeper:live:local";
 /// Remote/server transaction origin excluded from [`UndoManager`].
 const REMOTE_ORIGIN: &str = "keeper:live:remote";
+/// Origin of what this device's files bring into the page: sent like a local edit, and no
+/// step of the person's Undo.
+const FILE_ORIGIN: &str = "keeper:live:file";
+/// Origin of what is written down beside the text: no step of the person's Undo either.
+const HOLDS_ORIGIN: &str = "keeper:live:holds";
+
+/// How long an edit may be on its way over a standing connection before it is kept as a draft.
+const OWED_GRACE: Duration = Duration::from_secs(1);
+/// The least time between two drafts of one page, but for the one before the app is left.
+const DRAFT_EVERY: Duration = Duration::from_secs(1);
+/// How many writers of one page are remembered.
+const WRITERS_KEPT: usize = 32;
 
 /// How long `join` / `checkpoint` waits for a freshly opened or checkpointed `files_live` row
 /// to replicate into SQLite after a server command returns.
 const DEFAULT_SYNC_WAIT: Duration = Duration::from_secs(5);
+/// How long a page that is left waits for the server to take its last words.
+const LEAVE_WAIT: Duration = Duration::from_secs(2);
+/// How long the drive's row may take to say what the server saved.
+const FILE_ROW_WAIT: Duration = Duration::from_secs(2);
+/// How long the text may take to be what the file holds.
+const TEXT_WAIT: Duration = Duration::from_millis(500);
 
 /// Maximum Myers diff distance for line-level 3-way merge (mirrors `server/src/files/live.ts`).
 const MAX_MYERS_D: usize = 1024;
@@ -63,6 +87,10 @@ pub fn apply_splices_to_str(base: &str, splices: &[LiveTextSplice]) -> Result<St
         return Ok(base.to_owned());
     }
     let mut u16_buf: Vec<u16> = base.encode_utf16().collect();
+    // A keystroke is one splice; a comparison of two pages may be thousands.
+    if splices.len() > 1 && one_after_the_other(splices) {
+        return apply_in_order(&u16_buf, splices);
+    }
     for splice in splices {
         if splice.to < splice.from {
             return Err("live edit splice has to < from".to_owned());
@@ -96,40 +124,89 @@ pub fn apply_splices_to_str(base: &str, splices: &[LiveTextSplice]) -> Result<St
     String::from_utf16(&u16_buf).map_err(|_| "live edit produced invalid UTF-16".to_owned())
 }
 
+/// How one version of the page became the next.
 #[derive(Debug, Clone)]
-enum VersionStep {
-    Splices {
-        version: u64,
-        splices: Vec<LiveTextSplice>,
-    },
-    Snapshot {
-        version: u64,
-        text: String,
-    },
+enum Change {
+    /// The scripts that made it, one after the other: exactly what was edited.
+    Exact(Vec<Vec<TextOp>>),
+    /// Another document took its place: two texts are all there is.
+    Replaced(String),
 }
 
-impl VersionStep {
-    fn version(&self) -> u64 {
-        match self {
-            Self::Splices { version, .. } | Self::Snapshot { version, .. } => *version,
+/// Whether each of the sequential `splices` begins behind what the one before it put in, as those
+/// of a script do: then one walk through the text applies them all.
+fn one_after_the_other(splices: &[LiveTextSplice]) -> bool {
+    let mut behind = 0;
+    splices.iter().all(|splice| {
+        let after = splice.from >= behind && splice.to >= splice.from;
+        let put = u32::try_from(splice.insert.encode_utf16().count()).unwrap_or(u32::MAX);
+        behind = splice.from.saturating_add(put);
+        after
+    })
+}
+
+/// [`apply_splices_to_str`] of splices [`one_after_the_other`], with the same refusals.
+fn apply_in_order(base: &[u16], splices: &[LiveTextSplice]) -> Result<String, String> {
+    let mut out: Vec<u16> = Vec::with_capacity(base.len());
+    let mut at = 0;
+    for splice in splices {
+        let from = at + (splice.from as usize - out.len());
+        let to = from + (splice.to - splice.from) as usize;
+        if to > base.len() {
+            return Err(format!(
+                "live edit range {}..{} past text length {}",
+                splice.from,
+                splice.to,
+                out.len() + base.len() - at.min(base.len())
+            ));
         }
+        out.extend_from_slice(&base[at..from]);
+        let torn = |before: Option<&u16>, behind: Option<&u16>| {
+            before.is_some_and(|unit| is_high_surrogate(*unit))
+                && behind.is_some_and(|unit| is_low_surrogate(*unit))
+        };
+        if torn(out.last(), base.get(from)) {
+            return Err("live edit splice splits UTF-16 surrogate pair at start".to_owned());
+        }
+        let before_end = if to > from {
+            base.get(to - 1)
+        } else {
+            out.last()
+        };
+        if torn(before_end, base.get(to)) {
+            return Err("live edit splice splits UTF-16 surrogate pair at end".to_owned());
+        }
+        out.extend(splice.insert.encode_utf16());
+        at = to;
     }
+    out.extend_from_slice(&base[at..]);
+    String::from_utf16(&out).map_err(|_| "live edit produced invalid UTF-16".to_owned())
 }
 
-/// Bounded per-session version history retaining compact splice deltas on the fast typing path
-/// (O(1) per keystroke on 400 KiB files) and full snapshots on remote/undo/checkpoint merges.
+#[derive(Debug, Clone)]
+struct VersionStep {
+    version: u64,
+    change: Change,
+}
+
+/// Bounded per-session version history: the exact change that made each version, in the units of
+/// the version before it. A version that typing made costs what was typed (O(1) per keystroke on
+/// 400 KiB files), one that arrived as a Yjs update what the update changed.
 #[derive(Debug, Clone)]
 struct VersionHistory {
     cap: usize,
+    /// Whether the texts are a page's ([`page_ops`]).
+    page: bool,
     anchor_version: u64,
     anchor_text: String,
     steps: VecDeque<VersionStep>,
 }
 
 impl VersionHistory {
-    fn new(initial_version: u64, initial_text: String, cap: usize) -> Self {
+    fn new(initial_version: u64, initial_text: String, cap: usize, page: bool) -> Self {
         Self {
             cap: cap.max(1),
+            page,
             anchor_version: initial_version,
             anchor_text: initial_text,
             steps: VecDeque::new(),
@@ -144,88 +221,171 @@ impl VersionHistory {
     fn latest_version(&self) -> u64 {
         self.steps
             .back()
-            .map(VersionStep::version)
-            .unwrap_or(self.anchor_version)
+            .map_or(self.anchor_version, |step| step.version)
     }
 
-    fn push_splices(&mut self, version: u64, splices: Vec<LiveTextSplice>) {
+    fn push(&mut self, version: u64, change: Change) {
         if version <= self.latest_version() {
             return;
         }
-        self.steps
-            .push_back(VersionStep::Splices { version, splices });
-        self.trim();
-    }
-
-    fn push_snapshot(&mut self, version: u64, text: String) {
-        if version <= self.latest_version() {
-            if version == self.anchor_version && self.steps.is_empty() {
-                self.anchor_text = text;
-            }
-            return;
-        }
-        self.steps
-            .push_back(VersionStep::Snapshot { version, text });
+        self.steps.push_back(VersionStep { version, change });
         self.trim();
     }
 
     fn trim(&mut self) {
         while self.steps.len() > self.cap {
             if let Some(oldest) = self.steps.pop_front() {
-                match oldest {
-                    VersionStep::Snapshot { version, text } => {
-                        self.anchor_version = version;
-                        self.anchor_text = text;
-                    }
-                    VersionStep::Splices { version, splices } => {
-                        if let Ok(next) = apply_splices_to_str(&self.anchor_text, &splices) {
-                            self.anchor_text = next;
-                        }
-                        self.anchor_version = version;
-                    }
-                }
+                self.anchor_text = after(std::mem::take(&mut self.anchor_text), &oldest.change);
+                self.anchor_version = oldest.version;
             }
         }
     }
 
     fn contains(&self, version: u64) -> bool {
-        if version == self.anchor_version {
-            return true;
-        }
-        self.steps.iter().any(|s| s.version() == version)
+        version == self.anchor_version || self.steps.iter().any(|step| step.version == version)
     }
 
-    fn text_at(&self, target_version: u64) -> Option<String> {
-        if !self.contains(target_version) {
-            return None;
-        }
-        if target_version == self.anchor_version {
-            return Some(self.anchor_text.clone());
-        }
-        // Start from the nearest snapshot at or before `target_version`.
-        let mut start_idx = 0usize;
-        let mut base = self.anchor_text.clone();
-        for (idx, step) in self.steps.iter().enumerate() {
-            let v = step.version();
-            if v > target_version {
-                break;
-            }
-            if let VersionStep::Snapshot { text, .. } = step {
-                base = text.clone();
-                start_idx = idx + 1;
-            }
-        }
-        for step in self.steps.iter().skip(start_idx) {
-            let v = step.version();
-            if v > target_version {
-                break;
-            }
-            if let VersionStep::Splices { splices, .. } = step {
-                base = apply_splices_to_str(&base, splices).ok()?;
-            }
-        }
-        Some(base)
+    fn text_at(&self, version: u64) -> Option<String> {
+        self.contains(version).then(|| {
+            self.steps
+                .iter()
+                .take_while(|step| step.version <= version)
+                .fold(self.anchor_text.clone(), |text, step| {
+                    after(text, &step.change)
+                })
+        })
     }
+
+    /// `splices`, written on `version`, as the same edit of the latest version: carried over
+    /// every change made since, never found again by comparing texts. What two people wrote at
+    /// one place stands side by side, and what one removed takes nothing from what the other
+    /// wrote. `None`: that version is no longer kept.
+    fn carry(&self, version: u64, splices: &[LiveTextSplice]) -> Option<Vec<LiveTextSplice>> {
+        let mut text = self.text_at(version)?;
+        let mut ops = ops_of_splices(text.encode_utf16().count(), splices);
+        for step in self.steps.iter().filter(|step| step.version > version) {
+            match &step.change {
+                Change::Exact(scripts) => {
+                    for script in scripts {
+                        ops = transform(&ops, script, Same::Both);
+                    }
+                }
+                Change::Replaced(next) if self.page => {
+                    let mine = apply_splices_to_str(&text, &splices_of_ops(&ops)).ok()?;
+                    let merged = merge_texts(true, &text, &mine, next);
+                    ops = ops_of_splices(next.encode_utf16().count(), &merged);
+                }
+                Change::Replaced(next) => {
+                    ops = transform(&ops, &diff_texts(false, &text, next), Same::Once);
+                }
+            }
+            text = after(text, &step.change);
+        }
+        Some(splices_of_ops(&ops))
+    }
+}
+
+/// `text` after `change`.
+fn after(text: String, change: &Change) -> String {
+    match change {
+        Change::Replaced(next) => next.clone(),
+        Change::Exact(scripts) => scripts.iter().fold(text, |text, script| {
+            apply_splices_to_str(&text, &splices_of_ops(script)).unwrap_or(text)
+        }),
+    }
+}
+
+/// One splice as a script that says nothing of what follows it.
+fn script_of_splice(splice: &LiveTextSplice) -> Vec<TextOp> {
+    let mut ops = Vec::new();
+    push_op(&mut ops, TextOp::Equal(splice.from as usize));
+    push_op(&mut ops, TextOp::Delete((splice.to - splice.from) as usize));
+    push_op(
+        &mut ops,
+        TextOp::Insert(splice.insert.encode_utf16().collect()),
+    );
+    ops
+}
+
+/// Sequential `splices` of a text of `len` units as one script over it.
+fn ops_of_splices(len: usize, splices: &[LiveTextSplice]) -> Vec<TextOp> {
+    /// A run of the old text (from, length), or new text.
+    enum Piece {
+        Kept(usize, usize),
+        New(Vec<u16>),
+    }
+    if one_after_the_other(splices) {
+        let mut ops = Vec::new();
+        // Of the old text and of the new one: how far they are told.
+        let (mut at, mut told) = (0, 0);
+        for splice in splices {
+            let (from, to) = (splice.from as usize, splice.to as usize);
+            let put: Vec<u16> = splice.insert.encode_utf16().collect();
+            push_op(&mut ops, TextOp::Equal(from - told));
+            at += from - told + (to - from);
+            told = from + put.len();
+            push_op(&mut ops, TextOp::Insert(put));
+            push_op(&mut ops, TextOp::Delete(to - from));
+        }
+        push_op(&mut ops, TextOp::Equal(len.saturating_sub(at)));
+        return ops;
+    }
+    let mut pieces = vec![Piece::Kept(0, len)];
+    for splice in splices {
+        let (from, to) = (splice.from as usize, splice.to as usize);
+        let mut next = Vec::with_capacity(pieces.len() + 2);
+        let mut written = false;
+        let mut at = 0;
+        for piece in pieces {
+            let size = match &piece {
+                Piece::Kept(_, size) => *size,
+                Piece::New(units) => units.len(),
+            };
+            let (start, end) = (at, at + size);
+            at = end;
+            // Of this piece, what lies before the replaced range and what lies behind it.
+            let head = from.clamp(start, end) - start;
+            let tail = to.clamp(start, end).max(start + head) - start;
+            let (before, behind) = match piece {
+                Piece::Kept(old, size) => {
+                    (Piece::Kept(old, head), Piece::Kept(old + tail, size - tail))
+                }
+                Piece::New(mut units) => {
+                    let behind = units.split_off(tail);
+                    units.truncate(head);
+                    (Piece::New(units), Piece::New(behind))
+                }
+            };
+            next.push(before);
+            if !written && from <= end {
+                written = true;
+                next.push(Piece::New(splice.insert.encode_utf16().collect()));
+            }
+            next.push(behind);
+        }
+        if !written {
+            next.push(Piece::New(splice.insert.encode_utf16().collect()));
+        }
+        next.retain(|piece| match piece {
+            Piece::Kept(_, size) => *size > 0,
+            Piece::New(units) => !units.is_empty(),
+        });
+        pieces = next;
+    }
+    let mut ops = Vec::new();
+    let mut at = 0;
+    for piece in pieces {
+        match piece {
+            Piece::New(units) => push_op(&mut ops, TextOp::Insert(units)),
+            Piece::Kept(from, size) => {
+                push_op(&mut ops, TextOp::Delete(from - at));
+                push_op(&mut ops, TextOp::Equal(size));
+                at = from + size;
+            }
+        }
+    }
+    push_op(&mut ops, TextOp::Delete(len - at));
+    ops
 }
 
 /// UTF-8 SHA-256 content id (`sha256:<64 hex>`), matching `files_entries.content_id`.
@@ -262,7 +422,7 @@ pub fn link_state_word(state: LinkState) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TextOp {
+pub(crate) enum TextOp {
     Equal(usize),
     Delete(usize),
     Insert(Vec<u16>),
@@ -307,7 +467,7 @@ fn common_suffix_u16(a: &[u16], b: &[u16], prefix: usize) -> usize {
     i
 }
 
-fn push_op(ops: &mut Vec<TextOp>, op: TextOp) {
+pub(crate) fn push_op(ops: &mut Vec<TextOp>, op: TextOp) {
     match op {
         TextOp::Insert(mut units) => {
             if units.is_empty() {
@@ -473,13 +633,13 @@ fn push_token_u16(buf: &mut Vec<u16>, tok: u32) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenEdit {
+pub(crate) enum TokenEdit {
     Equal(u32),
     Delete(u32),
     Insert(u32),
 }
 
-fn myers_diff_u32(a: &[u32], b: &[u32]) -> Option<Vec<TokenEdit>> {
+pub(crate) fn myers_diff_u32(a: &[u32], b: &[u32]) -> Option<Vec<TokenEdit>> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let max = (n + m).min(MAX_CHAR_MYERS_D as isize);
@@ -596,6 +756,27 @@ fn refine_hunk_u16(ops: &mut Vec<TextOp>, del_buf: &[u16], ins_buf: &[u16]) {
     push_op(ops, TextOp::Equal(s));
 }
 
+/// How much two lists have in common at their beginning and, behind that, at their end.
+pub(crate) fn common_affix<T: PartialEq>(a: &[T], b: &[T]) -> (usize, usize) {
+    let head = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (head, tail)
+}
+
+/// The script from `a` to `b` where two texts are all there is.
+pub(crate) fn diff_texts(page: bool, a: &str, b: &str) -> Vec<TextOp> {
+    if page {
+        return page_ops(a, b);
+    }
+    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+    diff_u16(&a, &b)
+}
+
 fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
     if a == b {
         return if a.is_empty() {
@@ -662,13 +843,142 @@ fn diff_u16(a: &[u16], b: &[u16]) -> Vec<TextOp> {
     ops
 }
 
-/// Transforms `local_ops` (`ancestor -> local`) against `other_ops` (`ancestor -> other`) into an
-/// edit script over `other`, preserving both sides' non-overlapping edits and keeping both
-/// insertions at overlapping offsets.
-fn transform_against(local_ops: &[TextOp], other_ops: &[TextOp]) -> Vec<TextOp> {
+/// What two equal insertions at one place are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Same {
+    /// One change that came by two ways: all that two texts can say.
+    Once,
+    /// The same, and one of them may be the other before it was finished: some of it arrived, and
+    /// the rest did not.
+    Grown,
+    /// Some of mine is known to have come to theirs, and others may have written around it: what
+    /// both have at the place is one ([`joined`]).
+    Within,
+    /// Two people's, each of them exactly known.
+    Both,
+}
+
+/// Whether an insertion is long enough, or a whole line, for nobody else to have begun theirs with
+/// it by chance. A letter that stands twice is mended; one that is gone is not.
+fn is_telling(units: &[u16]) -> bool {
+    units.len() >= 8 || (units.len() > 1 && units.last() == Some(&u16::from(b'\n')))
+}
+
+/// `ops` over `text` with each insertion as far back as it says the same there: "\nword" before a
+/// line's end and "word\n" behind it are one insertion, and two scripts meet only at one place.
+fn slid(text: &str, ops: Vec<TextOp>) -> Vec<TextOp> {
+    let units: Vec<u16> = text.encode_utf16().collect();
     let mut result = Vec::new();
-    let mut li = 0usize;
-    let mut oi = 0usize;
+    let mut pos = 0usize;
+    let mut slid_over = 0usize;
+    let mut ops = ops.into_iter().peekable();
+    while let Some(op) = ops.next() {
+        match op {
+            TextOp::Equal(n) => {
+                let rest = n - std::mem::take(&mut slid_over);
+                pos += rest;
+                push_op(&mut result, TextOp::Equal(rest));
+            }
+            TextOp::Delete(n) => {
+                pos += n;
+                push_op(&mut result, TextOp::Delete(n));
+            }
+            TextOp::Insert(mut insert) => {
+                let room = match ops.peek() {
+                    Some(TextOp::Equal(n)) => *n,
+                    _ => 0,
+                };
+                let after_delete = matches!(result.last(), Some(TextOp::Delete(_)));
+                let ahead = units.get(pos..pos + room).unwrap_or_default();
+                let by = if after_delete || insert.is_empty() {
+                    0
+                } else {
+                    ahead
+                        .iter()
+                        .zip(insert.iter().cycle())
+                        .take_while(|(there, mine)| there == mine)
+                        .count()
+                };
+                push_op(&mut result, TextOp::Equal(by));
+                pos += by;
+                slid_over = by;
+                if !insert.is_empty() {
+                    let turn = by % insert.len();
+                    insert.rotate_left(turn);
+                }
+                push_op(&mut result, TextOp::Insert(insert));
+            }
+        }
+    }
+    result
+}
+
+/// Two insertions at one place of which one may have part of the other: a script over `theirs`
+/// that adds what only `mine` has. Within a line only a whole piece counts as the same; of several
+/// lines, each whole line.
+fn joined(mine: &[u16], theirs: &[u16]) -> Vec<TextOp> {
+    let find = |all: &[u16], part: &[u16]| {
+        all.windows(part.len().max(1))
+            .position(|there| there == part)
+    };
+    if find(theirs, mine).is_some() {
+        return vec![TextOp::Equal(theirs.len())];
+    }
+    if let Some(at) = find(mine, theirs) {
+        return vec![
+            TextOp::Insert(mine[..at].to_vec()),
+            TextOp::Equal(theirs.len()),
+            TextOp::Insert(mine[at + theirs.len()..].to_vec()),
+        ];
+    }
+    let end = u16::from(b'\n');
+    let lines = |units: &'_ [u16]| -> Vec<Vec<u16>> {
+        units
+            .split_inclusive(|unit| *unit == end)
+            .map(<[u16]>::to_vec)
+            .collect()
+    };
+    let (ours, others) = (lines(mine), lines(theirs));
+    let both = vec![TextOp::Equal(theirs.len()), TextOp::Insert(mine.to_vec())];
+    // Without a whole line in each there is nothing to tell them by.
+    if !mine.contains(&end) || !theirs.contains(&end) || ours.len() * others.len() > 1_000_000 {
+        return both;
+    }
+    // The longest run of lines both have, in order.
+    let mut most = vec![vec![0u32; others.len() + 1]; ours.len() + 1];
+    for (i, line) in ours.iter().enumerate().rev() {
+        for (j, other) in others.iter().enumerate().rev() {
+            most[i][j] = if line == other {
+                most[i + 1][j + 1] + 1
+            } else {
+                most[i + 1][j].max(most[i][j + 1])
+            };
+        }
+    }
+    if most[0][0] == 0 {
+        return both;
+    }
+    let mut ops = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < ours.len() || j < others.len() {
+        if i < ours.len() && j < others.len() && ours[i] == others[j] {
+            ops.push(TextOp::Equal(others[j].len()));
+            (i, j) = (i + 1, j + 1);
+        } else if j < others.len() && (i == ours.len() || most[i][j + 1] >= most[i + 1][j]) {
+            ops.push(TextOp::Equal(others[j].len()));
+            j += 1;
+        } else {
+            ops.push(TextOp::Insert(ours[i].clone()));
+            i += 1;
+        }
+    }
+    ops
+}
+
+/// Transforms `local_ops` against `other_ops`, both scripts over one text, into the same change of
+/// the text `other_ops` makes: both sides' edits stand, and where both insert, both insertions. A
+/// script that ends early leaves the rest as it is.
+fn transform(local_ops: &[TextOp], other_ops: &[TextOp], same: Same) -> Vec<TextOp> {
     let op_len = |op: Option<&TextOp>| -> usize {
         match op {
             None => 0,
@@ -676,81 +986,218 @@ fn transform_against(local_ops: &[TextOp], other_ops: &[TextOp]) -> Vec<TextOp> 
             Some(TextOp::Insert(u)) => u.len(),
         }
     };
+    let mut result = Vec::new();
+    let (mut li, mut oi) = (0usize, 0usize);
     let mut lrem = op_len(local_ops.first());
     let mut orem = op_len(other_ops.first());
-
-    while li < local_ops.len() || oi < other_ops.len() {
-        let l = local_ops.get(li);
-        let o = other_ops.get(oi);
-        if let Some(TextOp::Insert(other_ins)) = o {
-            if let Some(TextOp::Insert(local_ins)) = l {
-                push_op(&mut result, TextOp::Equal(other_ins.len()));
-                if local_ins != other_ins {
-                    push_op(&mut result, TextOp::Insert(local_ins.clone()));
+    loop {
+        match (local_ops.get(li), other_ops.get(oi)) {
+            (Some(TextOp::Insert(mine)), Some(TextOp::Insert(theirs))) => {
+                let (short, long) = if mine.len() < theirs.len() {
+                    (mine, theirs)
+                } else {
+                    (theirs, mine)
+                };
+                if same == Same::Within {
+                    for op in joined(mine, theirs) {
+                        push_op(&mut result, op);
+                    }
+                } else if same == Same::Grown && is_telling(short) && long.starts_with(short) {
+                    push_op(&mut result, TextOp::Equal(theirs.len()));
+                    push_op(
+                        &mut result,
+                        TextOp::Insert(mine[short.len().min(mine.len())..].to_vec()),
+                    );
+                } else {
+                    push_op(&mut result, TextOp::Equal(theirs.len()));
+                    if same == Same::Both || mine != theirs {
+                        push_op(&mut result, TextOp::Insert(mine.clone()));
+                    }
                 }
-                li += 1;
-                oi += 1;
+                (li, oi) = (li + 1, oi + 1);
                 lrem = op_len(local_ops.get(li));
                 orem = op_len(other_ops.get(oi));
-            } else {
-                push_op(&mut result, TextOp::Equal(other_ins.len()));
+            }
+            (_, Some(TextOp::Insert(theirs))) => {
+                push_op(&mut result, TextOp::Equal(theirs.len()));
                 oi += 1;
                 orem = op_len(other_ops.get(oi));
             }
-            continue;
-        }
-        if let Some(TextOp::Insert(local_ins)) = l {
-            push_op(&mut result, TextOp::Insert(local_ins.clone()));
-            li += 1;
-            lrem = op_len(local_ops.get(li));
-            continue;
-        }
-        let (Some(l), Some(o)) = (l, o) else {
-            break;
-        };
-        let step = lrem.min(orem);
-        match (l, o) {
-            (TextOp::Equal(_), TextOp::Equal(_)) => push_op(&mut result, TextOp::Equal(step)),
-            (TextOp::Delete(_), TextOp::Equal(_)) => push_op(&mut result, TextOp::Delete(step)),
-            // If `o` deleted these ancestor code units already, omit from `other` ops.
-            _ => {}
-        }
-        lrem -= step;
-        orem -= step;
-        if lrem == 0 {
-            li += 1;
-            lrem = op_len(local_ops.get(li));
-        }
-        if orem == 0 {
-            oi += 1;
-            orem = op_len(other_ops.get(oi));
+            (Some(TextOp::Insert(mine)), _) => {
+                push_op(&mut result, TextOp::Insert(mine.clone()));
+                li += 1;
+                lrem = op_len(local_ops.get(li));
+            }
+            // Nothing more of mine: the rest is theirs as it is.
+            (None, _) => break,
+            (Some(mine), theirs) => {
+                let step = match theirs {
+                    Some(_) => lrem.min(orem),
+                    None => lrem,
+                };
+                match (mine, theirs) {
+                    // They took these units out already.
+                    (_, Some(TextOp::Delete(_))) => {}
+                    (TextOp::Delete(_), _) => push_op(&mut result, TextOp::Delete(step)),
+                    _ => push_op(&mut result, TextOp::Equal(step)),
+                }
+                lrem -= step;
+                if lrem == 0 {
+                    li += 1;
+                    lrem = op_len(local_ops.get(li));
+                }
+                if theirs.is_some() {
+                    orem -= step;
+                    if orem == 0 {
+                        oi += 1;
+                        orem = op_len(other_ops.get(oi));
+                    }
+                }
+            }
         }
     }
     result
 }
 
-/// Computes UTF-16 splices that merge `(ancestor -> local)` onto `current`.
+/// Computes UTF-16 splices that merge `(ancestor -> local)` onto `current`, where the three texts
+/// are all there is.
 #[must_use]
 pub fn compute_three_way_splices(
     ancestor: &str,
     local: &str,
     current: &str,
 ) -> Vec<LiveTextSplice> {
-    if ancestor == local || local == current {
+    merge_texts(false, ancestor, local, current)
+}
+
+/// [`compute_three_way_splices`]; a `page`'s texts are compared line by line ([`page_ops`]).
+fn merge_texts(page: bool, ancestor: &str, local: &str, current: &str) -> Vec<LiveTextSplice> {
+    let same = if page { Same::Once } else { Same::Grown };
+    merge_as(same, page, ancestor, local, current)
+}
+
+/// [`merge_texts`] where some of `local` may have come to `current` before: from the last of
+/// `steps` that is there as a whole, and of what is left only the pieces that are not.
+fn merge_arrived<'a>(
+    page: bool,
+    synced: &'a str,
+    steps: impl IntoIterator<Item = &'a String>,
+    local: &str,
+    current: &str,
+) -> Vec<LiveTextSplice> {
+    let arrived = last_arrived(page, synced, steps, current);
+    if page {
+        let local = less_what_moved_on(arrived, local, current);
+        return merge_as(Same::Within, page, arrived, &local, current);
+    }
+    merge_as(Same::Within, page, arrived, local, current)
+}
+
+/// `local` less the words of a box that went on with it when somebody moved it: a move leaves the
+/// box as a husk, and makes one of its id and an ending. Looked for in the husk, words that
+/// arrived before the move are missing; they are in the box that has them now.
+fn less_what_moved_on(ground: &str, local: &str, current: &str) -> String {
+    fn words(line: &str) -> Option<(&str, &str)> {
+        let (id, rest) = line
+            .trim_end_matches('\n')
+            .strip_prefix("<div id=\"")?
+            .split_once('"')?;
+        let (_, words) = rest.split_once('>')?;
+        Some((id, words.strip_suffix("</div>")?))
+    }
+    let before: BTreeMap<&str, (&str, &str)> = ground
+        .split_inclusive('\n')
+        .filter_map(|line| words(line).map(|(id, words)| (id, (line, words))))
+        .collect();
+    let now: Vec<(&str, &str)> = current.lines().filter_map(words).collect();
+    local
+        .split_inclusive('\n')
+        .map(|line| {
+            let moved_on = || {
+                let (id, mine) = words(line)?;
+                let (there, was) = before.get(id)?;
+                let went = now.iter().any(|(other, has)| {
+                    let of_this = other
+                        .strip_prefix(id)
+                        .is_some_and(|ending| ending.starts_with('.'));
+                    let mine = mine.to_owned();
+                    of_this && last_arrived(false, was, [&mine], has) == mine
+                });
+                (mine != *was && went).then_some(*there)
+            };
+            moved_on().unwrap_or(line)
+        })
+        .collect()
+}
+
+fn merge_as(
+    same: Same,
+    page: bool,
+    ancestor: &str,
+    local: &str,
+    current: &str,
+) -> Vec<LiveTextSplice> {
+    // Two texts that are the same may still be two people's words.
+    if ancestor == local || (local == current && same != Same::Both) {
         return Vec::new();
     }
-    let anc_u16: Vec<u16> = ancestor.encode_utf16().collect();
-    let loc_u16: Vec<u16> = local.encode_utf16().collect();
-    let cur_u16: Vec<u16> = current.encode_utf16().collect();
-
-    let local_ops = diff_u16(&anc_u16, &loc_u16);
-    let ops = if current == ancestor {
-        local_ops
+    let common;
+    let ancestor = if page {
+        common = with_arrived(ancestor, local, current);
+        &common
     } else {
-        let current_ops = diff_u16(&anc_u16, &cur_u16);
-        transform_against(&local_ops, &current_ops)
+        ancestor
     };
+    let script = |to: &str| {
+        let ops = diff_texts(page, ancestor, to);
+        if page {
+            ops
+        } else {
+            slid(ancestor, ops)
+        }
+    };
+    let mut ops = script(local);
+    if current != ancestor {
+        let current_ops = script(current);
+        ops = transform(&ops, &current_ops, same);
+        if page {
+            let merged = apply_splices_to_str(current, &splices_of_ops(&ops)).unwrap_or_default();
+            if let Some(merged) = without_removed(ancestor, local, current, &merged) {
+                ops = page_ops(current, &merged);
+            }
+        }
+    }
+    if page {
+        ops = bounded(current, ops);
+    }
+    splices_of_ops(&ops)
+}
 
+/// The text of `steps`, each written after the one before it over `synced`, up to which all of it
+/// is in `current`: what this device changed after that is still to be brought there. Edits arrive
+/// in the order they were made, so the first that is not there ends it.
+fn last_arrived<'a>(
+    page: bool,
+    synced: &'a str,
+    steps: impl IntoIterator<Item = &'a String>,
+    current: &str,
+) -> &'a str {
+    let theirs = |ops: Vec<TextOp>| if page { ops } else { slid(synced, ops) };
+    let there = theirs(diff_texts(page, synced, current));
+    steps
+        .into_iter()
+        .take_while(|step| {
+            let mine = theirs(diff_texts(page, synced, step));
+            transform(&mine, &there, Same::Within)
+                .iter()
+                .all(|op| matches!(op, TextOp::Equal(_)))
+        })
+        .last()
+        .map_or(synced, String::as_str)
+}
+
+/// A script as sequential splices.
+pub(crate) fn splices_of_ops(ops: &[TextOp]) -> Vec<LiveTextSplice> {
     let mut splices = Vec::new();
     let mut pos = 0u32;
     let mut i = 0usize;
@@ -801,6 +1248,9 @@ pub fn compute_three_way_splices(
 pub struct LiveCrdtDoc {
     doc: Doc,
     undo: UndoManager,
+    /// What was changed by anything but a local edit since it was last asked: one script a
+    /// transaction, as Yjs itself tells it.
+    changes: Arc<Mutex<Vec<Vec<TextOp>>>>,
 }
 
 impl LiveCrdtDoc {
@@ -816,7 +1266,40 @@ impl LiveCrdtDoc {
         undo_opts.tracked_origins.insert(Origin::from(LOCAL_ORIGIN));
         let mut undo = UndoManager::with_options(undo_opts);
         undo.expand_scope(&doc, &ytext);
-        Self { doc, undo }
+        let changes: Arc<Mutex<Vec<Vec<TextOp>>>> = Arc::default();
+        ytext.observe("keeper:live:changes", {
+            let changes = Arc::clone(&changes);
+            move |txn, event| {
+                // Whoever makes a local edit has its splices; its script is not looked up in
+                // the whole document at every keystroke.
+                if txn.origin() == Some(&Origin::from(LOCAL_ORIGIN)) {
+                    return;
+                }
+                let mut script = Vec::new();
+                for delta in event.delta(txn) {
+                    push_op(
+                        &mut script,
+                        match delta {
+                            Delta::Retain(len, _) => TextOp::Equal(*len as usize),
+                            Delta::Deleted(len) => TextOp::Delete(*len as usize),
+                            Delta::Inserted(text, _) => {
+                                TextOp::Insert(text.clone().to_string(txn).encode_utf16().collect())
+                            }
+                        },
+                    );
+                }
+                changes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(script);
+            }
+        });
+        Self { doc, undo, changes }
+    }
+
+    /// The scripts of what changed since this was last asked, but for local edits.
+    fn take_changes(&mut self) -> Vec<Vec<TextOp>> {
+        std::mem::take(&mut *self.changes.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Loads a [`LiveCrdtDoc`] from stored server Yjs-v1 bytes.
@@ -826,6 +1309,7 @@ impl LiveCrdtDoc {
             live.apply_remote_update(bytes)?;
         }
         live.undo.clear_all();
+        live.take_changes();
         Ok(live)
     }
 
@@ -839,6 +1323,7 @@ impl LiveCrdtDoc {
             ytext.insert(&mut txn, 0, text);
         }
         live.undo.clear_all();
+        live.take_changes();
         live
     }
 
@@ -849,16 +1334,130 @@ impl LiveCrdtDoc {
         ytext.get_string(&self.doc.transact())
     }
 
+    /// Which acts of its own a page put into the text, for each of its windows the last one
+    /// ([`keeper_files_api::live_file::LiveEditInput::holds`]).
+    #[must_use]
+    pub fn holds(&self) -> BTreeMap<String, u64> {
+        let mut held = BTreeMap::new();
+        for (key, last) in self.holds_by_device() {
+            let window = key
+                .split_once('/')
+                .map_or(key.as_str(), |(_, window)| window);
+            let most: &mut u64 = held.entry(window.to_owned()).or_default();
+            *most = (*most).max(last);
+        }
+        held
+    }
+
+    /// Those that `client` wrote down.
+    fn holds_of(&self, client: &str) -> BTreeMap<String, u64> {
+        self.holds_by_device()
+            .into_iter()
+            .filter_map(|(key, last)| {
+                let window = key.strip_prefix(client)?.strip_prefix('/')?;
+                Some((window.to_owned(), last))
+            })
+            .collect()
+    }
+
+    fn holds_by_device(&self) -> Vec<(String, u64)> {
+        let map = self.doc.get_or_insert_map(LIVE_YJS_HOLDS_NAME);
+        let txn = self.doc.transact();
+        let held = map
+            .iter(&txn)
+            .filter_map(|(key, value)| match value {
+                yrs::Out::Any(Any::Number(last)) => {
+                    let last = last.as_i64().and_then(|last| u64::try_from(last).ok())?;
+                    Some((key.to_owned(), last))
+                }
+                _ => None,
+            })
+            .collect();
+        held
+    }
+
+    /// Write down that the text holds these. A device writes under its own name only: of two that
+    /// wrote one entry, the lower number could win.
+    fn note_holds(&mut self, client: &str, holds: &BTreeMap<String, u64>) {
+        let held = self.holds_of(client);
+        let map = self.doc.get_or_insert_map(LIVE_YJS_HOLDS_NAME);
+        let mut txn = self.doc.transact_mut_with(HOLDS_ORIGIN);
+        for (window, last) in holds {
+            if *last == 0 {
+                if held.contains_key(window) {
+                    map.remove(&mut txn, &format!("{client}/{window}"));
+                }
+            } else if held.get(window).is_none_or(|before| before < last) {
+                let Ok(last) = Any::try_from(*last) else {
+                    continue;
+                };
+                map.insert(&mut txn, format!("{client}/{window}"), last);
+            }
+        }
+    }
+
     /// Current state vector of the Yjs document.
     #[must_use]
     pub fn state_vector(&self) -> StateVector {
         self.doc.transact().state_vector()
     }
 
-    /// Encodes ONLY the incremental Yjs-v1 delta since `since`.
+    /// Encodes ONLY the incremental Yjs-v1 delta since `since`: what is in the document. What the
+    /// server's row has of another opening lies there with no place in it, and is not sent on.
     #[must_use]
     pub fn encode_delta_since(&self, since: &StateVector) -> Vec<u8> {
-        self.doc.transact().encode_state_as_update_v1(since)
+        self.doc.transact().encode_diff_v1(since)
+    }
+
+    /// This document with `edits` in it. `None`: they are not of this document, or cannot be read.
+    fn with(&self, edits: &[(String, Vec<u8>)]) -> Option<(Self, Vec<Sent>)> {
+        let mut all = Self::from_crdt_bytes(&self.encode_full_state()).ok()?;
+        let missed = all.misses_some();
+        let mut sent = Vec::new();
+        for (commit, edit) in edits {
+            let before = all.state_vector();
+            all.apply_remote_update(edit).ok()?;
+            let after = all.state_vector();
+            let new = after
+                .iter()
+                .find(|(client, clock)| before.get(client) < **clock)
+                .map_or((0, 0), |(client, clock)| (client.get(), *clock));
+            sent.push(Sent {
+                commit: commit.clone(),
+                client: new.0,
+                clock: new.1,
+                text: all.text(),
+            });
+        }
+        if !missed && all.misses_some() {
+            return None;
+        }
+        all.undo.clear_all();
+        all.take_changes();
+        Some((all, sent))
+    }
+
+    /// The first of `client`'s letters that lies in this document without a place: an edit of
+    /// another opening, which the server took into this one.
+    fn dead_from(&self, client: u64) -> Option<u32> {
+        let txn = self.doc.transact();
+        let first = txn.store().pending_update()?.update.state_vector_lower();
+        let client = ClientID::new(client);
+        first.contains_client(&client).then(|| first.get(&client))
+    }
+
+    /// Whether it was given edits that lean on what it does not have: another document's.
+    fn misses_some(&self) -> bool {
+        self.doc.transact().has_missing_updates()
+    }
+
+    /// Whether something that was written in `other` has its place in this document.
+    fn has_some_of(&self, other: &Self) -> bool {
+        let here = self.state_vector();
+        other
+            .state_vector()
+            .iter()
+            .any(|(client, _)| here.contains_client(client))
     }
 
     /// Encodes the full Yjs-v1 state (used for measuring full-state vs delta push).
@@ -874,6 +1473,14 @@ impl LiveCrdtDoc {
     /// splices partially applied (review Finding 2).
     /// Returns `true` when at least one character changed.
     pub fn apply_local_splices(&mut self, splices: &[LiveTextSplice]) -> Result<bool, String> {
+        self.apply_splices(splices, LOCAL_ORIGIN)
+    }
+
+    fn apply_splices(
+        &mut self,
+        splices: &[LiveTextSplice],
+        origin: &'static str,
+    ) -> Result<bool, String> {
         if splices.is_empty() {
             return Ok(false);
         }
@@ -888,7 +1495,7 @@ impl LiveCrdtDoc {
         // Phase 2: apply every splice in one transaction (all bounds already verified).
         let mut changed = false;
         {
-            let mut txn = self.doc.transact_mut_with(LOCAL_ORIGIN);
+            let mut txn = self.doc.transact_mut_with(origin);
             for splice in splices {
                 let del_len = splice.to - splice.from;
                 if del_len > 0 {
@@ -960,7 +1567,10 @@ impl Default for LiveCrdtDoc {
 struct LiveRow {
     base_revision: String,
     base_content_id: String,
+    /// The document as the server sent it.
     crdt: Vec<u8>,
+    /// The edits made here that have not come back with it, oldest first.
+    waiting: Vec<(String, Vec<u8>)>,
     opened_by_actor: String,
     opened_at_ms: i64,
     checkpoint_at_ms: Option<i64>,
@@ -973,14 +1583,12 @@ fn decode_bytes_cell(value: Option<&Value>) -> Option<Vec<u8>> {
 }
 
 fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow>, ReplicaError> {
-    let rows = replica.query(
-        "SELECT id, base_revision, base_content_id, crdt, opened_by_actor, opened_at_ms, \
-         checkpoint_at_ms, _sync_version AS row_version FROM files_live WHERE id = ?1",
-        &[Value::from(entry_id)],
-    )?;
-    let Some(row) = rows.first() else {
+    // Not the row a query sees: while an edit waits, that has the edit alone in the place of the
+    // document, and neither its letters nor what another opening has in it.
+    let Some(served) = replica.served_row(LIVE_TABLE, entry_id)? else {
         return Ok(None);
     };
+    let row = &served.values;
     let Some(crdt) = decode_bytes_cell(row.get("crdt")) else {
         return Err(ReplicaError::Client(
             "files_live row holds unreadable crdt bytes".to_owned(),
@@ -998,6 +1606,13 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
             .unwrap_or_default()
             .to_owned(),
         crdt,
+        waiting: served
+            .waiting
+            .iter()
+            .filter_map(|(commit, written)| {
+                Some((commit.clone(), decode_bytes_cell(written.get("crdt"))?))
+            })
+            .collect(),
         opened_by_actor: row
             .get("opened_by_actor")
             .and_then(Value::as_str)
@@ -1008,7 +1623,56 @@ fn read_live_row(replica: &dyn Replica, entry_id: &str) -> Result<Option<LiveRow
             .and_then(Value::as_i64)
             .unwrap_or_default(),
         checkpoint_at_ms: row.get("checkpoint_at_ms").and_then(Value::as_i64),
-        row_version: row.get("row_version").and_then(Value::as_i64),
+        row_version: served.version,
+    }))
+}
+
+/// What this device's disk says of the edits of `draft`: nobody is asked. An edit that the server
+/// took, whose row is back, while that row is still the opening it was made in, has arrived there,
+/// whatever becomes of the text. `None`: nothing new. Otherwise what is left of the draft, or
+/// nothing at all.
+pub(crate) fn less_what_arrived(
+    replica: &dyn Replica,
+    draft: &LiveDraft,
+) -> Option<Option<LiveDraft>> {
+    // What is on its way, before the row: an edit comes back with it.
+    let mut waiting = replica
+        .row_writes(LIVE_TABLE, &draft.entry_id, None)
+        .ok()?
+        .pending;
+    waiting.extend(replica.row_unheard(LIVE_TABLE, &draft.entry_id).ok()?);
+    let row = read_live_row(replica, &draft.entry_id).ok()??;
+    if row.opened_at_ms != draft.opened_at_ms || row.opened_by_actor != draft.opened_by_actor {
+        return None;
+    }
+    let arrived = |commit: &String| {
+        !waiting.contains(commit) && replica.delivery(commit) == Ok(keeper_ports::Delivery::Applied)
+    };
+    // All of it: no letter is missing there, and nothing the draft took out is there still.
+    let mut served = LiveCrdtDoc::from_crdt_bytes(&row.crdt).ok()?;
+    let has = served.state_vector();
+    let whole = hex::decode(&draft.crdt).ok()?;
+    let changes = served.apply_remote_update(&whole).ok()?;
+    let more = served
+        .state_vector()
+        .iter()
+        .any(|(client, clock)| has.get(client) < *clock);
+    if !changes && !more && draft.commits.iter().all(arrived) {
+        return Some(None);
+    }
+    let sent = draft.sent();
+    let known = sent.iter().take_while(|sent| arrived(&sent.commit)).count();
+    let last = sent[..known].last()?;
+    Some(Some(LiveDraft {
+        synced_text: last.text.clone(),
+        sent: LiveDraft::steps_of(&last.text, &sent[known..]),
+        commits: draft
+            .commits
+            .iter()
+            .filter(|commit| !arrived(commit))
+            .cloned()
+            .collect(),
+        ..draft.clone()
     }))
 }
 
@@ -1033,6 +1697,72 @@ fn read_entry_size_and_revision(
                 .to_owned(),
         )
     }))
+}
+
+/// The revision and the content the drive's row says a file has. `Ok(None)`: the row is not on this
+/// device. A file that was removed has none.
+fn read_file_content(
+    replica: &dyn Replica,
+    entry_id: &str,
+) -> Result<Option<FileContent>, ReplicaError> {
+    let rows = replica.query(
+        "SELECT revision, content_id, lifecycle FROM files_entries WHERE id = ?1",
+        &[Value::from(entry_id)],
+    )?;
+    Ok(rows.first().map(|row| {
+        let word = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or_default();
+        let live = word("lifecycle") == "live";
+        FileContent {
+            revision: word("revision").to_owned(),
+            content_id: if live { word("content_id") } else { "" }.to_owned(),
+        }
+    }))
+}
+
+/// What a file holds.
+struct FileContent {
+    revision: String,
+    content_id: String,
+}
+
+/// Ask for the rows of `units`, `live_key` among them. A unit the server took back with a closed
+/// file, in this process or an earlier one, is asked for again only as a new one.
+fn set_live_window(replica: &dyn Replica, live_key: &str, units: &[String]) {
+    let base = WindowBase::along(LIVE_SCOPE_VARIABLE);
+    let revoked = replica
+        .revoked_units(&base)
+        .is_ok_and(|revoked| revoked.iter().any(|unit| unit == live_key));
+    if revoked {
+        let others: Vec<String> = units
+            .iter()
+            .filter(|unit| *unit != live_key)
+            .cloned()
+            .collect();
+        if let Err(err) = replica.set_window(&base, &others) {
+            tracing::warn!(%err, "failed to renew files_live sync window");
+        }
+    }
+    if let Err(err) = replica.set_window(&base, units) {
+        tracing::warn!(%err, "failed to widen files_live sync window");
+    }
+}
+
+/// Whether the file is a Keeperbook page: by its name, or by what it says of itself where the
+/// name is not here.
+fn is_page(replica: &dyn Replica, entry_id: &str, text: &str) -> bool {
+    let rows = replica
+        .query(
+            "SELECT name FROM files_entries WHERE id = ?1",
+            &[Value::from(entry_id)],
+        )
+        .unwrap_or_default();
+    match rows.first().and_then(|row| row.get("name")?.as_str()) {
+        Some(name) => is_page_name(name),
+        None => text
+            .lines()
+            .take(3)
+            .any(|line| line.starts_with("<html") && line.contains(" data-keeper-page=\"")),
+    }
 }
 
 fn directory_names(replica: &dyn Replica) -> BTreeMap<String, String> {
@@ -1088,6 +1818,12 @@ fn live_command_envelope(request_id: &str, payload: Value) -> Value {
     })
 }
 
+/// Whether the letters written in `old`, over an empty text, are in `new` already: they lean on
+/// nothing of their document, so another one gives them a place.
+fn took_over_empty(synced: &str, old: &LiveCrdtDoc, new: &LiveCrdtDoc) -> bool {
+    synced.is_empty() && new.has_some_of(old)
+}
+
 fn is_empty_yjs_update(bytes: &[u8]) -> bool {
     // Yjs-v1 empty update is `[0x00, 0x00]` (0 structs, 0 delete sets).
     bytes.is_empty() || bytes == [0, 0]
@@ -1097,12 +1833,38 @@ fn is_empty_yjs_update(bytes: &[u8]) -> bool {
 // LiveSession: full lifecycle of one open live file
 // ---------------------------------------------------------------------------
 
+/// How many edits on their way are told apart. Of more, the last ones count as one.
+const SENT_KEPT: usize = 64;
+
+pub(crate) struct Sent {
+    pub(crate) commit: String,
+    /// Whose letters it has in the document, and how many of them there were with it.
+    pub(crate) client: u64,
+    pub(crate) clock: u32,
+    /// The whole text, with this edit and what had come from others by then.
+    pub(crate) text: String,
+}
+
+/// What the server says of a file whose live scope this device lost. The scope is granted while
+/// the file is open live, so losing it says nothing of the person's role yet.
+enum Standing {
+    Open,
+    Closed,
+    NoRole,
+    /// It was not reached.
+    Unheard,
+}
+
 /// Result of a sync refresh from the SQLite replica.
 #[derive(Debug, Clone)]
 pub struct LiveSyncSnapshot {
     pub doc_version: u64,
     pub last_applied_edit_id: u64,
+    pub applied: BTreeMap<String, u64>,
     pub text_changed: bool,
+    /// Moves with every change of the text that is not the page's own edit: what tells a
+    /// follower that it has not seen this text, whoever read the change first.
+    pub text_seq: u64,
     pub text: String,
     pub base_revision: String,
     pub dirty: bool,
@@ -1128,6 +1890,8 @@ pub struct LiveSession {
     doc: LiveCrdtDoc,
     pushed_sv: StateVector,
     last_synced_text: String,
+    /// The edits on their way, oldest first, each with the text that had it.
+    sent: Vec<Sent>,
     last_checkpointed_text: String,
     base_revision: String,
     base_content_id: String,
@@ -1137,7 +1901,15 @@ pub struct LiveSession {
     row_version: Option<i64>,
     doc_version: u64,
     last_applied_edit_id: u64,
+    /// The highest edit of each writer that is in the document, and the writers by when they
+    /// were last heard.
+    applied: BTreeMap<String, u64>,
+    writers: VecDeque<String>,
+    /// How many windows have the page open over this session.
+    windows: usize,
     version_history: VersionHistory,
+    /// Whether the file is a Keeperbook page.
+    page: bool,
     pending_local_edits: bool,
     last_edit_at: Option<Instant>,
     coalesce_window: Duration,
@@ -1155,6 +1927,17 @@ pub struct LiveSession {
     /// Upper-bound UTF-8 byte length tracked across local edits so normal typing on large
     /// documents (e.g. 400 KiB) avoids full-string materialization & SHA-256 on every keystroke.
     approx_utf8_len: usize,
+    /// [`LiveSyncSnapshot::text_seq`].
+    text_seq: u64,
+    /// The page was away (no connection, or the app behind others) since it last saw its file
+    /// open: a file closed meanwhile was closed on an open page, and is opened again.
+    away: bool,
+    /// The connection stood at the last look.
+    was_connected: bool,
+    /// Where unsent work is kept, and since when there is some.
+    drafts: Option<LiveDrafts>,
+    owed_since: Option<Instant>,
+    draft_kept: Option<(u64, Instant)>,
 }
 
 impl LiveSession {
@@ -1194,6 +1977,9 @@ impl LiveSession {
                     link_state: link_word,
                     peers: Vec::new(),
                     doc_version: 0,
+                    applied: BTreeMap::new(),
+                    holds: None,
+                    opening: None,
                     message: None,
                 },
                 None,
@@ -1219,6 +2005,9 @@ impl LiveSession {
                         link_state: link_word,
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(refusal_sentence("files_live.entry_not_found").to_owned()),
                     },
                     None,
@@ -1239,6 +2028,9 @@ impl LiveSession {
                         link_state: link_word,
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1262,6 +2054,9 @@ impl LiveSession {
                         link_state: link_word,
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1298,6 +2093,9 @@ impl LiveSession {
                             link_state: link_word,
                             peers: Vec::new(),
                             doc_version: 0,
+                            applied: BTreeMap::new(),
+                            holds: None,
+                            opening: None,
                             message: None,
                         },
                         None,
@@ -1319,6 +2117,9 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(TOO_LARGE_FOR_LIVE_MESSAGE.to_owned()),
                             },
                             None,
@@ -1339,6 +2140,9 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(refusal_sentence("files_live.not_text").to_owned()),
                             },
                             None,
@@ -1359,6 +2163,9 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(TOO_MANY_OPEN_LIVE_MESSAGE.to_owned()),
                             },
                             None,
@@ -1379,6 +2186,9 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: Some(
                                     refusal_sentence("files_live.agent_refused").to_owned(),
                                 ),
@@ -1413,6 +2223,9 @@ impl LiveSession {
                                             link_state: link_word,
                                             peers: Vec::new(),
                                             doc_version: 0,
+                                            applied: BTreeMap::new(),
+                                            holds: None,
+                                            opening: None,
                                             message: Some(READ_ONLY_LIVE_MESSAGE.to_owned()),
                                         },
                                         None,
@@ -1436,6 +2249,9 @@ impl LiveSession {
                                             link_state: link_word,
                                             peers: Vec::new(),
                                             doc_version: 0,
+                                            applied: BTreeMap::new(),
+                                            holds: None,
+                                            opening: None,
                                             message: None,
                                         },
                                         None,
@@ -1455,6 +2271,9 @@ impl LiveSession {
                                         link_state: link_word,
                                         peers: Vec::new(),
                                         doc_version: 0,
+                                        applied: BTreeMap::new(),
+                                        holds: None,
+                                        opening: None,
                                         message: Some(READ_ONLY_LIVE_MESSAGE.to_owned()),
                                     },
                                     None,
@@ -1495,6 +2314,9 @@ impl LiveSession {
                                     link_state: link_state_word(LinkState::Offline).to_owned(),
                                     peers: Vec::new(),
                                     doc_version: 0,
+                                    applied: BTreeMap::new(),
+                                    holds: None,
+                                    opening: None,
                                     message: Some(OFFLINE_LIVE_MESSAGE.to_owned()),
                                 },
                                 None,
@@ -1514,6 +2336,9 @@ impl LiveSession {
                                 link_state: link_word,
                                 peers: Vec::new(),
                                 doc_version: 0,
+                                applied: BTreeMap::new(),
+                                holds: None,
+                                opening: None,
                                 message: extract_server_refusal_code(&err)
                                     .map(|c| refusal_sentence(c).to_owned()),
                             },
@@ -1529,12 +2354,7 @@ impl LiveSession {
         if !units.contains(&live_key) {
             units.push(live_key.clone());
         }
-        if let Err(err) = source
-            .replica
-            .set_window(&WindowBase::along(LIVE_SCOPE_VARIABLE), &units)
-        {
-            tracing::warn!(%err, "failed to widen files_live sync window");
-        }
+        set_live_window(source.replica.as_ref(), &live_key, &units);
         source.replica.sync_now();
 
         let row = match Self::wait_for_live_row(&source, entry_id, DEFAULT_SYNC_WAIT) {
@@ -1554,6 +2374,9 @@ impl LiveSession {
                         link_state: link_state_word(source.replica.state().link).to_owned(),
                         peers: Vec::new(),
                         doc_version: 0,
+                        applied: BTreeMap::new(),
+                        holds: None,
+                        opening: None,
                         message: Some(OFFLINE_LIVE_MESSAGE.to_owned()),
                     },
                     None,
@@ -1597,7 +2420,7 @@ impl LiveSession {
         offline_resume: bool,
     ) -> (LiveJoinAnswer, Option<Self>) {
         let live_key = live_key_for(&source.database, entry_id);
-        let Ok(doc) = LiveCrdtDoc::from_crdt_bytes(&row.crdt) else {
+        let Ok(served) = LiveCrdtDoc::from_crdt_bytes(&row.crdt) else {
             return (
                 LiveJoinAnswer {
                     status: LiveJoinStatus::Unavailable,
@@ -1612,13 +2435,22 @@ impl LiveSession {
                     link_state: link_state_word(source.replica.state().link).to_owned(),
                     peers: Vec::new(),
                     doc_version: 0,
+                    applied: BTreeMap::new(),
+                    holds: None,
+                    opening: None,
                     message: Some(refusal_sentence("files_live.invalid_crdt").to_owned()),
                 },
                 None,
             );
         };
+        // What both sides have, and what this device still has over it.
+        let synced_text = served.text();
+        let (doc, sent) = served
+            .with(&row.waiting)
+            .unwrap_or_else(|| (served, Vec::new()));
         let pushed_sv = doc.state_vector();
         let server_text = doc.text();
+        let page = is_page(source.replica.as_ref(), entry_id, &server_text);
         let dirty_vs_drive = sha256_content_id(&server_text) != row.base_content_id;
         let now = now_ms();
         let last_ckpt = row.checkpoint_at_ms.unwrap_or(row.opened_at_ms);
@@ -1635,7 +2467,8 @@ impl LiveSession {
             role,
             doc,
             pushed_sv,
-            last_synced_text: server_text.clone(),
+            last_synced_text: synced_text,
+            sent,
             last_checkpointed_text: if dirty_vs_drive {
                 unsaved
                     .as_ref()
@@ -1652,11 +2485,16 @@ impl LiveSession {
             row_version: row.row_version,
             doc_version: 1,
             last_applied_edit_id: 0,
+            applied: BTreeMap::new(),
+            writers: VecDeque::new(),
+            windows: 1,
             version_history: VersionHistory::new(
                 1,
                 server_text.clone(),
                 DEFAULT_VERSION_HISTORY_CAP,
+                page,
             ),
+            page,
             pending_local_edits: false,
             last_edit_at: None,
             coalesce_window,
@@ -1677,6 +2515,14 @@ impl LiveSession {
             push_count: 0,
             pushed_crdt_bytes: 0,
             approx_utf8_len: server_text.len(),
+            text_seq: 0,
+            // Whoever has just opened the file was not seen by the last one to leave it, who may
+            // have closed it at that moment.
+            away: true,
+            was_connected: !offline_resume,
+            drafts: None,
+            owed_since: None,
+            draft_kept: None,
         };
 
         // Ordinary -> live hand-over with unsaved text: merge `(base_text -> draft_text)` into
@@ -1684,11 +2530,8 @@ impl LiveSession {
         if role == LiveRole::Editor {
             if let Some(draft) = unsaved {
                 if draft.draft_text != draft.base_text {
-                    let splices = compute_three_way_splices(
-                        &draft.base_text,
-                        &draft.draft_text,
-                        &server_text,
-                    );
+                    let splices =
+                        merge_texts(page, &draft.base_text, &draft.draft_text, &server_text);
                     if !splices.is_empty() {
                         let _ = session.edit(&splices, true);
                         session.doc.stop_undo_capture();
@@ -1700,29 +2543,416 @@ impl LiveSession {
         // Publish initial unfocused presence so other people know we joined.
         let _ = session.set_presence(None, None);
 
-        let text = session.doc.text();
-        let dirty = session.is_dirty_text(&text);
-        let peers = session.peers();
-        let answer = LiveJoinAnswer {
-            status: if role == LiveRole::Editor {
+        (session.join_answer(), Some(session))
+    }
+
+    /// What a page that joins this session is told of it.
+    #[must_use]
+    pub fn join_answer(&self) -> LiveJoinAnswer {
+        let text = self.doc.text();
+        let dirty = self.is_dirty_text(&text);
+        LiveJoinAnswer {
+            status: if self.role == LiveRole::Editor {
                 LiveJoinStatus::Live
             } else {
                 LiveJoinStatus::ReadOnly
             },
-            role,
-            live_key: Some(live_key),
+            role: self.role,
+            live_key: Some(self.live_key.clone()),
             text: Some(text),
-            base_revision: Some(session.base_revision.clone()),
+            base_revision: Some(self.base_revision.clone()),
             dirty,
-            can_undo: session.doc.can_undo(),
-            can_redo: session.doc.can_redo(),
-            no_eligible_writer: session.no_eligible_writer,
-            link_state: link_state_word(session.source.replica.state().link).to_owned(),
-            peers,
-            doc_version: session.doc_version,
-            message: session.message.clone(),
+            can_undo: self.doc.can_undo(),
+            can_redo: self.doc.can_redo(),
+            no_eligible_writer: self.no_eligible_writer,
+            link_state: link_state_word(self.source.replica.state().link).to_owned(),
+            peers: self.peers(),
+            doc_version: self.doc_version,
+            applied: self.applied.clone(),
+            holds: Some(self.doc.holds()),
+            opening: Some(format!("{}:{}", self.opened_at_ms, self.opened_by_actor)),
+            message: self.message.clone(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // A page that is left, comes back, or finds its file under another roof
+    // -----------------------------------------------------------------------
+
+    /// Keep unsent work in `drafts` from now on, and take over what an earlier session on this
+    /// file left there.
+    pub(crate) fn keep_drafts_in(&mut self, drafts: LiveDrafts) {
+        let left = drafts.load(&self.entry_id);
+        self.drafts = Some(drafts);
+        if let Some(draft) = left {
+            if self.role == LiveRole::Editor && draft.actor == self.source.actor {
+                self.take_over(&draft);
+            }
+        }
+    }
+
+    fn take_over(&mut self, draft: &LiveDraft) {
+        let same_opening = draft.opened_at_ms == self.opened_at_ms
+            && draft.opened_by_actor == self.opened_by_actor;
+        if !same_opening {
+            if let Some(row) = self.answered_row(self.opened_at_ms, &self.opened_by_actor) {
+                if self.doc.apply_remote_update(&row.crdt).unwrap_or(false) {
+                    self.text_moved();
+                }
+                self.last_synced_text = self.doc.text();
+            }
+        }
+        let mut arrived = !draft.commits.is_empty();
+        let mut standing = Vec::new();
+        for commit in &draft.commits {
+            if !matches!(
+                self.source.replica.delivery(commit),
+                Ok(keeper_ports::Delivery::Applied)
+            ) {
+                arrived = false;
+                standing.push(commit.clone());
+            }
+        }
+        // The document itself, in the opening it was written in: merged once, however often it
+        // already was.
+        let before = self.doc.state_vector();
+        let merged = same_opening
+            && hex::decode(&draft.crdt).is_ok_and(|bytes| {
+                match self.doc.apply_remote_update(&bytes) {
+                    Ok(changed) => {
+                        if changed {
+                            self.text_moved();
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+        if merged {
+            if !is_empty_yjs_update(&self.doc.encode_delta_since(&before)) {
+                self.pushed_sv = before;
+                self.pending_local_edits = true;
+            }
+        } else if !(same_opening && arrived) {
+            // Another opening is another document. That the server took the commits says nothing
+            // there: it takes them whenever the file has a row, and they find no place in it. What
+            // did arrive in the old one is in the file, and is met there as text.
+            let old = hex::decode(&draft.crdt)
+                .ok()
+                .and_then(|bytes| LiveCrdtDoc::from_crdt_bytes(&bytes).ok());
+            let there = old
+                .as_ref()
+                .is_some_and(|old| took_over_empty(&draft.synced_text, old, &self.doc));
+            let current = self.doc.text();
+            let splices = if there {
+                Vec::new()
+            } else {
+                let sent = draft.sent();
+                let unknown = sent.is_empty() && self.may_have_arrived(&draft.commits);
+                self.carried(&self.doc, &draft.synced_text, &sent, unknown, &draft.text)
+            };
+            if self.merge_in(&current, &splices).is_err() {
+                // The draft stays where it is, and no newer one takes its place.
+                self.drafts = None;
+                self.refused_code = Some("files_live.too_large".to_owned());
+                self.message = Some(EDIT_TOO_LARGE_LIVE_MESSAGE.to_owned());
+                return;
+            }
+            let held = old
+                .map(|old| old.holds_of(&self.source.client))
+                .unwrap_or_default();
+            self.doc.note_holds(&self.source.client, &held);
+            self.pending_local_edits |= !held.is_empty();
+        }
+        // It is there until what was just merged has arrived.
+        self.draft_kept = Some((0, Instant::now()));
+        // The refusals of its old commits are answered by this.
+        self.handled_refused_commits
+            .extend(draft.commits.iter().cloned());
+        // From here it is a draft of this opening and of what is known of it now, on the disk
+        // before anything is sent. Taken over once more as it was, it would be compared with what
+        // others have made of the text by then, also for what this opening's row has already.
+        self.keep_owed(true);
+        let _ = self.push(standing);
+        self.keep_owed(false);
+    }
+
+    /// Merge what a file of this device says (`base` -> `mine`) into the page: sent like an
+    /// edit, shown to the page once, and no step of its Undo. `true` once it lasts: the server
+    /// has it, or this device's disk has all of the page. `false`: it is in memory at most, and
+    /// whoever gave it keeps it.
+    pub(crate) fn take_in(&mut self, base: &str, mine: &str) -> bool {
+        if self.role != LiveRole::Editor || self.closed {
+            return false;
+        }
+        let _ = self.sync_from_replica(now_ms());
+        if self.role != LiveRole::Editor || self.closed || self.merge_text(base, mine).is_err() {
+            return false;
+        }
+        let pushed = self.push(Vec::new());
+        let kept = self.keep_owed(true);
+        // Too large to be sent: it does not wait to be sent again either.
+        kept && (pushed.is_ok() || self.pending_local_edits)
+    }
+
+    fn merge_text(&mut self, base: &str, mine: &str) -> Result<(), String> {
+        let current = self.doc.text();
+        let splices = merge_texts(self.page, base, mine, &current);
+        self.merge_in(&current, &splices)
+    }
+
+    /// Whether the server took any of `commits`, in whichever opening; also when that is not
+    /// known. What it refused, or never had, is in nobody's text.
+    fn may_have_arrived(&self, commits: &[String]) -> bool {
+        commits.is_empty()
+            || commits.iter().any(|commit| {
+                !matches!(
+                    self.source.replica.delivery(commit),
+                    Ok(keeper_ports::Delivery::Refused(_) | keeper_ports::Delivery::Pending)
+                )
+            })
+    }
+
+    /// What brings `local` onto `now`, the document of another opening. An edit that lies dead in
+    /// it, or was refused, has not arrived in its own, and neither has any after it: they are
+    /// brought in as they are. Only what is before them is looked for in the text; so is all of it
+    /// where nothing is known of the edits, if `unknown`.
+    fn carried(
+        &self,
+        now: &LiveCrdtDoc,
+        synced: &str,
+        sent: &[Sent],
+        unknown: bool,
+        local: &str,
+    ) -> Vec<LiveTextSplice> {
+        let current = now.text();
+        if sent.is_empty() && unknown {
+            let whole = local.to_owned();
+            return merge_arrived(self.page, synced, [&whole], local, &current);
+        }
+        let known = sent
+            .iter()
+            .take_while(|sent| {
+                let dead = now.dead_from(sent.client);
+                dead.is_none_or(|first| sent.clock <= first)
+                    && !matches!(
+                        self.source.replica.delivery(&sent.commit),
+                        Ok(keeper_ports::Delivery::Refused(_))
+                    )
+            })
+            .count();
+        let texts = || sent[..known].iter().map(|sent| &sent.text);
+        let arrived = texts().next_back().map_or(synced, String::as_str);
+        let mut splices = merge_arrived(self.page, synced, texts(), arrived, &current);
+        if let Ok(ground) = apply_splices_to_str(&current, &splices) {
+            splices.extend(merge_as(Same::Both, self.page, arrived, local, &ground));
+        }
+        splices
+    }
+
+    /// The row of `opening`, once the server has answered what is on its way: until then nobody
+    /// can say what lies in it. As it is, when that takes too long.
+    fn answered_row(&self, opened_at_ms: i64, opened_by_actor: &str) -> Option<LiveRow> {
+        self.wait_for_outbox_drain(LEAVE_WAIT);
+        read_live_row(self.source.replica.as_ref(), &self.entry_id)
+            .ok()
+            .flatten()
+            .filter(|row| {
+                row.opened_at_ms == opened_at_ms && row.opened_by_actor == opened_by_actor
+            })
+    }
+
+    fn merge_in(&mut self, current: &str, splices: &[LiveTextSplice]) -> Result<(), String> {
+        if splices.is_empty() {
+            return Ok(());
+        }
+        if apply_splices_to_str(current, splices)?.len() > FILES_LIVE_LIMITS.max_bytes {
+            return Err("files_live.too_large".to_owned());
+        }
+        if self.doc.apply_splices(splices, FILE_ORIGIN)? {
+            self.text_moved();
+            self.pending_local_edits = true;
+            self.last_edit_at.get_or_insert_with(Instant::now);
+        }
+        Ok(())
+    }
+
+    /// The text changed by something other than the page's own edit.
+    fn text_moved(&mut self) {
+        self.approx_utf8_len = self.doc.text().len();
+        self.text_seq = self.text_seq.saturating_add(1);
+        self.new_version(Vec::new());
+    }
+
+    /// The text is another version now: `made` by a local edit, or by what the document itself
+    /// tells of.
+    fn new_version(&mut self, made: Vec<TextOp>) {
+        let mut scripts = self.doc.take_changes();
+        if !made.is_empty() {
+            scripts.push(made);
+        }
+        self.doc_version = self.doc_version.saturating_add(1);
+        self.version_history
+            .push(self.doc_version, Change::Exact(scripts));
+    }
+
+    /// The app is being left and may be killed: everything typed goes into the outbox, and what
+    /// the server has not taken is kept as a draft, both on the disk when this returns.
+    pub fn suspend(&mut self) {
+        let _ = self.push(Vec::new());
+        self.keep_owed(true);
+    }
+
+    /// The app is in front again. The server may have closed the file meanwhile, and nobody
+    /// sees this person's cursor any more.
+    pub fn came_back(&mut self) {
+        self.away = true;
+        self.was_connected = false;
+        self.source.replica.sync_now();
+    }
+
+    /// Follow the same file on `source`: the domain's replica was opened anew over the same
+    /// file on this disk, with its outbox.
+    pub fn move_to(&mut self, source: Source) {
+        self.source = source;
+        self.came_back();
+        self.open_window();
+    }
+
+    /// The domain is no longer held here: the page hears that its file closed. Its text stays
+    /// on the screen. A replica that is closed by now is asked nothing, and nothing new is
+    /// written of a domain that may just have been left: the draft from before stays, or went
+    /// with the domain.
+    pub fn end(&mut self) {
+        self.keep_owed(true);
+        self.closed = true;
+    }
+
+    /// Ask for this file's rows beside those of every other page open in the domain.
+    fn open_window(&self) {
+        let base = WindowBase::along(LIVE_SCOPE_VARIABLE);
+        let mut units = self
+            .source
+            .replica
+            .window_state(&base)
+            .map(|window| window.units)
+            .unwrap_or_default();
+        if !units.contains(&self.live_key) {
+            units.push(self.live_key.clone());
+        }
+        set_live_window(self.source.replica.as_ref(), &self.live_key, &units);
+    }
+
+    fn ask_standing(&self) -> Standing {
+        let answer = self.source.replica.remote_query(
+            SERVER_QUERY_LIVE_STATUS,
+            json!({ "version": 1, "entry_id": self.entry_id }),
+        );
+        match answer {
+            Ok(rows) => {
+                let live = rows.first().and_then(|row| row.get("live")?.as_bool());
+                if live == Some(true) {
+                    Standing::Open
+                } else {
+                    Standing::Closed
+                }
+            }
+            Err(error) => match extract_server_refusal_code(&error) {
+                Some("files_live.not_editor" | "files_live.agent_refused" | "sync.forbidden") => {
+                    Standing::NoRole
+                }
+                Some("files_live.entry_deleted" | "files_live.entry_not_found") => Standing::Closed,
+                // Refused for a reason of its own, or not answered: nothing of this person.
+                _ => Standing::Unheard,
+            },
+        }
+    }
+
+    /// Whether `code`, which the server refused a command with, says that this person may not edit
+    /// the file. Only the server takes a role, and only by saying so.
+    fn takes_the_role(&self, code: Option<&str>) -> bool {
+        match code {
+            Some("files_live.not_editor") => true,
+            Some("sync.forbidden") => matches!(self.ask_standing(), Standing::NoRole),
+            _ => false,
+        }
+    }
+
+    /// Keep a draft of what the server has not taken, and let go of it once it has. While the
+    /// connection stands an edit arrives within moments, so nothing is written for it; `now`
+    /// writes it whatever stands. `true`: nothing is owed, or a draft of this very text is on the
+    /// disk.
+    fn keep_owed(&mut self, now: bool) -> bool {
+        let Some(drafts) = self.drafts.clone() else {
+            return false;
         };
-        (answer, Some(session))
+        // Read, not counted as none when it cannot be: a draft goes only once nothing is owed.
+        let replica = &self.source.replica;
+        // In the order a commit goes, so that none slips by between the two.
+        let (Ok(writes), Ok(unheard)) = (
+            replica.row_writes(LIVE_TABLE, &self.entry_id, None),
+            replica.row_unheard(LIVE_TABLE, &self.entry_id),
+        ) else {
+            return false;
+        };
+        let owed: Vec<String> = unheard
+            .into_iter()
+            .chain(writes.pending)
+            .chain(
+                writes
+                    .refused
+                    .into_iter()
+                    .map(|refusal| refusal.commit_id)
+                    .filter(|commit| !self.handled_refused_commits.contains(commit)),
+            )
+            .collect();
+        // What the outbox has let go of is owed until a look at the row has found it there.
+        // A role that was lost took nothing: what it refused is still only here.
+        if owed.is_empty() && !self.pending_local_edits && self.refused_code.is_some() {
+            self.owed_since = None;
+            return false;
+        }
+        if owed.is_empty() && !self.pending_local_edits && self.doc.text() == self.last_synced_text
+        {
+            self.owed_since = None;
+            if self.draft_kept.is_some() {
+                drafts.remove(&self.entry_id);
+                self.draft_kept = None;
+            }
+            return true;
+        }
+        let since = *self.owed_since.get_or_insert_with(Instant::now);
+        if !now {
+            let arriving = self.source.replica.state().link == LinkState::Connected
+                && since.elapsed() < OWED_GRACE;
+            let fresh = self.draft_kept.is_some_and(|(version, at)| {
+                version == self.doc_version || at.elapsed() < DRAFT_EVERY
+            });
+            if arriving || fresh {
+                return false;
+            }
+        }
+        let draft = LiveDraft {
+            entry_id: self.entry_id.clone(),
+            actor: self.source.actor.clone(),
+            opened_at_ms: self.opened_at_ms,
+            opened_by_actor: self.opened_by_actor.clone(),
+            synced_text: self.last_synced_text.clone(),
+            sent: LiveDraft::steps_of(&self.last_synced_text, &self.sent),
+            text: self.doc.text(),
+            crdt: hex::encode(self.doc.encode_full_state()),
+            commits: owed,
+        };
+        match drafts.save(&draft) {
+            Ok(()) => {
+                self.draft_kept = Some((self.doc_version, Instant::now()));
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not kept");
+                false
+            }
+        }
     }
 
     #[must_use]
@@ -1738,6 +2968,12 @@ impl LiveSession {
     #[must_use]
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    /// Whether this session has ended: left, or closed by the server or the domain.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     #[must_use]
@@ -1779,18 +3015,147 @@ impl LiveSession {
         sha256_content_id(text) != self.base_content_id
     }
 
-    fn outbox_pending(&self) -> u32 {
-        self.source
-            .replica
+    fn note_sent(&mut self, commit: String) {
+        let client = self.doc.doc.client_id();
+        if self.sent.len() >= SENT_KEPT {
+            self.sent.pop();
+        }
+        self.sent.push(Sent {
+            commit,
+            client: client.get(),
+            clock: self.doc.state_vector().get(&client),
+            text: self.doc.text(),
+        });
+    }
+
+    /// The commits of this file that have not arrived ([`Self::outbox_pending`]). `None`: it
+    /// cannot be read.
+    fn on_their_way(&self) -> Option<Vec<String>> {
+        let replica = &self.source.replica;
+        let mut waiting = replica
             .row_writes(LIVE_TABLE, &self.entry_id, None)
-            .map(|rw| u32::try_from(rw.pending.len()).unwrap_or(u32::MAX))
-            .unwrap_or(0)
+            .ok()?
+            .pending;
+        waiting.extend(replica.row_unheard(LIVE_TABLE, &self.entry_id).ok()?);
+        Some(waiting)
+    }
+
+    /// The row of this opening was read, and `waiting` had not arrived just before: the text both
+    /// sides have goes on to the last edit that did.
+    fn see_what_arrived(&mut self, waiting: &[String]) {
+        let arrived = self
+            .sent
+            .iter()
+            .take_while(|sent| {
+                !waiting.contains(&sent.commit)
+                    && self.source.replica.delivery(&sent.commit)
+                        == Ok(keeper_ports::Delivery::Applied)
+            })
+            .count();
+        if let Some(last) = self.sent.drain(..arrived).next_back() {
+            self.last_synced_text = last.text;
+            // The draft on the disk does not say so yet.
+            self.draft_kept = self.draft_kept.map(|(_, at)| (0, at));
+        }
+    }
+
+    /// How many commits of this file have not arrived: they wait for the server, or it took them
+    /// and the file's row is not back with them, which may be another opening's by then. One, when
+    /// that cannot be read: what is not known may be waiting.
+    fn outbox_pending(&self) -> u32 {
+        self.on_their_way().map_or(1, |waiting| {
+            u32::try_from(waiting.len()).unwrap_or(u32::MAX)
+        })
     }
 
     /// Applies local UTF-16 splices against the current `doc_version` (convenience wrapper over
     /// [`Self::edit_at`]).
     pub fn edit(&mut self, splices: &[LiveTextSplice], flush: bool) -> LiveEditAnswer {
         self.edit_at(None, 0, splices, flush)
+    }
+
+    /// [`Self::edit_by`] of a caller that names no writer.
+    pub fn edit_at(
+        &mut self,
+        base_version: Option<u64>,
+        client_edit_id: u64,
+        splices: &[LiveTextSplice],
+        flush: bool,
+    ) -> LiveEditAnswer {
+        self.edit_by(None, base_version, client_edit_id, splices, flush)
+    }
+
+    /// Edit `client_edit_id` of `writer` is in the document: of that writer alone, for two
+    /// windows count by themselves.
+    fn note_applied(&mut self, writer: Option<&str>, client_edit_id: u64) {
+        let Some(writer) = writer else {
+            self.last_applied_edit_id = self.last_applied_edit_id.max(client_edit_id);
+            return;
+        };
+        let held = self.applied.entry(writer.to_owned()).or_default();
+        *held = (*held).max(client_edit_id);
+        self.writers.retain(|heard| heard != writer);
+        self.writers.push_back(writer.to_owned());
+        while self.writers.len() > WRITERS_KEPT {
+            if let Some(oldest) = self.writers.pop_front() {
+                self.applied.remove(&oldest);
+            }
+        }
+    }
+
+    /// Whether every act an edit names is in the text already; not of one that names none.
+    fn has_all(&self, holds: &BTreeMap<String, u64>) -> bool {
+        let held = self.doc.holds();
+        let mut named = holds.iter().filter(|(_, last)| **last > 0).peekable();
+        named.peek().is_some()
+            && named.all(|(window, last)| held.get(window).is_some_and(|held| held >= last))
+    }
+
+    /// How many windows have the page open: what one of them writes is news to the others.
+    pub fn set_windows(&mut self, windows: usize) {
+        self.windows = windows;
+    }
+
+    fn tell_the_other_windows(&mut self) {
+        if self.windows > 1 {
+            self.text_seq = self.text_seq.saturating_add(1);
+        }
+    }
+
+    /// Another window opens the page over this session. `None`: the session is of no use to it
+    /// any more, and it opens the file by itself.
+    pub fn join_again(&mut self, unsaved: Option<LiveUnsavedDraft>) -> Option<LiveJoinAnswer> {
+        let _ = self.sync_from_replica(now_ms());
+        if self.closed || self.role == LiveRole::None || self.refused_code.is_some() {
+            return None;
+        }
+        if let Some(draft) = unsaved.filter(|_| self.role == LiveRole::Editor) {
+            let current = self.doc.text();
+            let splices = merge_texts(self.page, &draft.base_text, &draft.draft_text, &current);
+            if !splices.is_empty() {
+                let _ = self.edit(&splices, true);
+                self.doc.stop_undo_capture();
+            }
+        }
+        Some(self.join_answer())
+    }
+
+    /// One of several windows leaves: the others keep the page, and it takes the text with it.
+    pub fn hand_over(&mut self) -> LiveLeaveAnswer {
+        let _ = self.flush_now();
+        let text = self.doc.text();
+        let dirty = self.is_dirty_text(&text);
+        LiveLeaveAnswer {
+            saved_text: if dirty {
+                self.last_checkpointed_text.clone()
+            } else {
+                text.clone()
+            },
+            text,
+            dirty,
+            closed: false,
+            message: None,
+        }
     }
 
     /// Applies local UTF-16 splices anchored at `base_version` with full atomic pre-validation
@@ -1801,20 +3166,53 @@ impl LiveSession {
     ///   using [`compute_three_way_splices`] and returns `text: Some(merged_text)`.
     /// - Validates EVERY splice and the 512 KiB UTF-8 byte bound BEFORE mutating `self.doc` so
     ///   a refusal never partially applies splices or rolls back an earlier undo batch.
-    pub fn edit_at(
+    pub fn edit_by(
         &mut self,
+        writer: Option<&str>,
         base_version: Option<u64>,
         client_edit_id: u64,
         splices: &[LiveTextSplice],
         flush: bool,
     ) -> LiveEditAnswer {
+        self.edit_holding(
+            writer,
+            base_version,
+            client_edit_id,
+            splices,
+            &BTreeMap::new(),
+            flush,
+        )
+    }
+
+    /// [`Self::edit_by`], with which of the page's own acts the text holds then. That goes into
+    /// the document in this same call, before anything is pushed or kept: whatever is on a disk
+    /// has both, or neither.
+    pub fn edit_holding(
+        &mut self,
+        writer: Option<&str>,
+        base_version: Option<u64>,
+        client_edit_id: u64,
+        splices: &[LiveTextSplice],
+        holds: &BTreeMap<String, u64>,
+        flush: bool,
+    ) -> LiveEditAnswer {
+        if !splices.is_empty() && self.role == LiveRole::Editor && self.has_all(holds) {
+            // An edit nobody waited for any longer, behind the one that brought the same acts:
+            // it is in the text, which the call below cannot know of an edit it does not see.
+            if !self.closed {
+                self.note_applied(writer, client_edit_id);
+            }
+            let mut answer =
+                self.edit_holding(writer, None, client_edit_id, &[], &BTreeMap::new(), flush);
+            answer.text = Some(self.doc.text());
+            return answer;
+        }
         if self.role != LiveRole::Editor || self.closed {
-            let code = if self.role == LiveRole::Reader {
-                "files_live.not_editor"
-            } else {
-                self.refused_code
-                    .as_deref()
-                    .unwrap_or("files_live.not_editor")
+            // Closed is not forbidden: whoever hears of it may open the file again.
+            let code = match (self.role, self.refused_code.as_deref()) {
+                (LiveRole::Reader, _) | (LiveRole::None, None) => "files_live.not_editor",
+                (_, Some(code)) => code,
+                (LiveRole::Editor, None) => "files_live.not_open",
             };
             let msg = if self.role == LiveRole::Reader {
                 READ_ONLY_LIVE_MESSAGE.to_owned()
@@ -1824,6 +3222,7 @@ impl LiveSession {
             return LiveEditAnswer {
                 doc_version: self.doc_version,
                 last_applied_edit_id: self.last_applied_edit_id,
+                applied: self.applied.clone(),
                 accepted: false,
                 text: Some(self.doc.text()),
                 dirty: self.is_dirty(),
@@ -1847,6 +3246,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -1868,6 +3268,7 @@ impl LiveSession {
                     return LiveEditAnswer {
                         doc_version: self.doc_version,
                         last_applied_edit_id: self.last_applied_edit_id,
+                        applied: self.applied.clone(),
                         accepted: false,
                         text: Some(self.doc.text()),
                         dirty: self.is_dirty(),
@@ -1880,8 +3281,8 @@ impl LiveSession {
                     };
                 };
                 // Validate ALL splices against `base_text` atomically before any mutation.
-                let intended = match apply_splices_to_str(&base_text, splices) {
-                    Ok(t) => t,
+                match apply_splices_to_str(&base_text, splices) {
+                    Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(
                             domain = %self.source.database,
@@ -1891,6 +3292,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -1906,13 +3308,15 @@ impl LiveSession {
                     }
                 };
                 let current_text = self.doc.text();
-                let rebased = compute_three_way_splices(&base_text, &intended, &current_text);
+                // Carried over what was changed since, not found again in the texts.
+                let rebased = self.version_history.carry(bv, splices).unwrap_or_default();
                 let post_text = match apply_splices_to_str(&current_text, &rebased) {
                     Ok(t) => t,
                     Err(_) => {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(current_text),
                             dirty: self.is_dirty(),
@@ -1931,6 +3335,7 @@ impl LiveSession {
                     return LiveEditAnswer {
                         doc_version: self.doc_version,
                         last_applied_edit_id: self.last_applied_edit_id,
+                        applied: self.applied.clone(),
                         accepted: false,
                         text: Some(current_text),
                         dirty: self.is_dirty(),
@@ -1952,6 +3357,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -1967,12 +3373,13 @@ impl LiveSession {
                     }
                 }
                 self.approx_utf8_len = post_text.len();
-                self.doc_version = self.doc_version.saturating_add(1);
-                if client_edit_id > self.last_applied_edit_id {
-                    self.last_applied_edit_id = client_edit_id;
-                }
-                self.version_history
-                    .push_snapshot(self.doc_version, post_text.clone());
+                self.new_version(ops_of_splices(
+                    current_text.encode_utf16().count(),
+                    &rebased,
+                ));
+                self.note_applied(writer, client_edit_id);
+                self.doc.note_holds(&self.source.client, holds);
+                self.tell_the_other_windows();
                 rebased_reply_text = Some(post_text);
                 self.pending_local_edits = true;
                 if self.last_edit_at.is_none() {
@@ -2002,6 +3409,7 @@ impl LiveSession {
                             return LiveEditAnswer {
                                 doc_version: self.doc_version,
                                 last_applied_edit_id: self.last_applied_edit_id,
+                                applied: self.applied.clone(),
                                 accepted: false,
                                 text: Some(current_text),
                                 dirty: self.is_dirty(),
@@ -2021,6 +3429,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(current_text),
                             dirty: self.is_dirty(),
@@ -2041,6 +3450,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2067,6 +3477,7 @@ impl LiveSession {
                         return LiveEditAnswer {
                             doc_version: self.doc_version,
                             last_applied_edit_id: self.last_applied_edit_id,
+                            applied: self.applied.clone(),
                             accepted: false,
                             text: Some(self.doc.text()),
                             dirty: self.is_dirty(),
@@ -2086,19 +3497,36 @@ impl LiveSession {
                         .saturating_sub(removed_u16);
                 }
 
+                let scripts = splices.iter().map(script_of_splice).collect();
                 self.doc_version = self.doc_version.saturating_add(1);
-                if client_edit_id > self.last_applied_edit_id {
-                    self.last_applied_edit_id = client_edit_id;
-                }
+                self.note_applied(writer, client_edit_id);
+                self.doc.note_holds(&self.source.client, holds);
+                self.tell_the_other_windows();
                 self.version_history
-                    .push_splices(self.doc_version, splices.to_vec());
+                    .push(self.doc_version, Change::Exact(scripts));
                 self.pending_local_edits = true;
                 if self.last_edit_at.is_none() {
                     self.last_edit_at = Some(Instant::now());
                 }
             }
-        } else if client_edit_id > self.last_applied_edit_id {
-            self.last_applied_edit_id = client_edit_id;
+        } else {
+            // A call without an edit applies none. A window that names no writer has always
+            // counted them.
+            if writer.is_none() {
+                self.note_applied(None, client_edit_id);
+            }
+            // It says nothing of a text it did not bring; what nobody asks for any more may go.
+            let done: BTreeMap<String, u64> = self
+                .doc
+                .holds_of(&self.source.client)
+                .into_keys()
+                .filter(|window| holds.get(window) == Some(&0))
+                .map(|window| (window, 0))
+                .collect();
+            if !done.is_empty() {
+                self.doc.note_holds(&self.source.client, &done);
+                self.pending_local_edits = true;
+            }
         }
 
         let due = flush
@@ -2121,6 +3549,7 @@ impl LiveSession {
         LiveEditAnswer {
             doc_version: self.doc_version,
             last_applied_edit_id: self.last_applied_edit_id,
+            applied: self.applied.clone(),
             accepted: true,
             text: rebased_reply_text,
             dirty,
@@ -2152,6 +3581,13 @@ impl LiveSession {
     /// Immediately encodes and enqueues the incremental Yjs delta since `self.pushed_sv` into
     /// the Syncular outbox as a sparse `files_live` CRDT patch (`{ id, crdt }`, no `base_version`).
     pub fn flush_now(&mut self) -> Result<usize, String> {
+        let pushed = self.push(Vec::new());
+        self.keep_owed(false);
+        pushed
+    }
+
+    /// [`Self::flush_now`], the new commit standing in for `earlier` ones.
+    fn push(&mut self, earlier: Vec<String>) -> Result<usize, String> {
         if self.role != LiveRole::Editor || self.closed {
             return Ok(0);
         }
@@ -2174,9 +3610,14 @@ impl LiveSession {
             values,
             base_version: None,
         };
-        let commit_res = self.source.replica.mutate(vec![op]);
+        let commit_res = if earlier.is_empty() {
+            self.source.replica.mutate(vec![op])
+        } else {
+            self.source.replica.mutate_superseding(vec![op], earlier)
+        };
         match commit_res {
-            Ok(_commit_id) => {
+            Ok(commit) => {
+                self.note_sent(commit);
                 let len = delta.len();
                 self.pushed_sv = self.doc.state_vector();
                 self.push_count = self.push_count.saturating_add(1);
@@ -2195,8 +3636,12 @@ impl LiveSession {
                 let msg = err.to_string();
                 if msg.contains("sync.row_missing") {
                     self.pending_local_edits = true;
-                    let _ = self.recover_reopened_row(Vec::new());
-                    return Ok(0);
+                    self.recover_reopened_row(Vec::new())?;
+                    return if self.pending_local_edits {
+                        Err(msg)
+                    } else {
+                        Ok(0)
+                    };
                 }
                 self.pending_local_edits = true;
                 Err(msg)
@@ -2212,9 +3657,8 @@ impl LiveSession {
         let changed = self.doc.undo();
         let text = self.doc.text();
         if changed {
-            self.doc_version = self.doc_version.saturating_add(1);
-            self.version_history
-                .push_snapshot(self.doc_version, text.clone());
+            self.new_version(Vec::new());
+            self.tell_the_other_windows();
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
@@ -2230,9 +3674,8 @@ impl LiveSession {
         let changed = self.doc.redo();
         let text = self.doc.text();
         if changed {
-            self.doc_version = self.doc_version.saturating_add(1);
-            self.version_history
-                .push_snapshot(self.doc_version, text.clone());
+            self.new_version(Vec::new());
+            self.tell_the_other_windows();
             self.pending_local_edits = true;
             let _ = self.flush_now();
         }
@@ -2240,65 +3683,63 @@ impl LiveSession {
         (changed, text)
     }
 
-    /// Flushes local edits, waits briefly for outbox delivery, and asks the server to checkpoint
-    /// `files_live` through `files.put`.
+    /// Send what this device has, and wait a while for the server to take it: whether it took all
+    /// of it. What cannot be known was not taken.
+    fn deliver(&mut self, wait: Duration) -> bool {
+        let start = Instant::now();
+        let _ = self.flush_now();
+        self.wait_for_outbox_drain(wait);
+        // What came back refused is sent anew by this.
+        let _ = self.sync_from_replica(now_ms());
+        self.wait_for_outbox_drain(wait.saturating_sub(start.elapsed()));
+        self.took_all()
+    }
+
+    fn took_all(&self) -> bool {
+        !self.pending_local_edits && self.refused_code.is_none() && self.outbox_pending() == 0
+    }
+
+    /// What the file holds: the drive's row says it, or, when that row is not on this device,
+    /// what the server wrote of it into the live row. `None`: it cannot be read.
+    fn in_the_file(&self) -> Option<FileContent> {
+        read_file_content(self.source.replica.as_ref(), &self.entry_id)
+            .ok()
+            .map(|file| {
+                file.unwrap_or_else(|| FileContent {
+                    revision: self.base_revision.clone(),
+                    content_id: self.base_content_id.clone(),
+                })
+            })
+    }
+
+    /// Sends the local edits, waits briefly for their delivery, and asks the server to save the
+    /// live file through `files.put`.
+    ///
+    /// The answer is what the file holds, and not what this device has. `checkpointed`: the
+    /// server had taken everything written here, and the drive's row names a text this page had
+    /// since. `dirty`: the text answered is not what that row names.
     pub fn checkpoint(&mut self) -> Result<LiveCheckpointAnswer, String> {
         if self.role != LiveRole::Editor {
             return Err(refusal_sentence("files_live.not_editor").to_owned());
         }
-        let _ = self.flush_now();
-        self.wait_for_outbox_drain(DEFAULT_SYNC_WAIT);
-
-        // Refresh before checkpointing in case our push triggered a refusal or row-missing recovery.
-        let snap = self.sync_from_replica(now_ms());
-        if snap.role_lost {
+        if self.closed {
+            return Err(refusal_sentence("files_live.not_open").to_owned());
+        }
+        let taken = self.deliver(DEFAULT_SYNC_WAIT);
+        if self.role != LiveRole::Editor {
             return Err(ROLE_LOST_LIVE_MESSAGE.to_owned());
         }
 
-        let req_id = Ulid::new().to_string();
-        let cmd_res = self.source.replica.remote_command(
-            SERVER_CMD_LIVE_CHECKPOINT,
-            &req_id,
-            live_command_envelope(&req_id, json!({ "entry_id": self.entry_id })),
-        );
-
-        match cmd_res {
-            Ok(_) => {
-                self.source.replica.sync_now();
-                // Wait briefly for the updated base_revision/checkpoint_at_ms to pull back.
-                let deadline = Instant::now() + Duration::from_millis(500);
-                let prev_rev = self.base_revision.clone();
-                while Instant::now() < deadline {
-                    let _ = self.sync_from_replica(now_ms());
-                    if self.base_revision != prev_rev || !self.is_dirty() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let text = self.doc.text();
-                self.last_checkpointed_text = text.clone();
-                self.base_content_id = sha256_content_id(&text);
-                self.checkpoint_at_ms = Some(now_ms());
-                self.no_eligible_writer = false;
-                if self.message.as_deref() == Some(NO_ELIGIBLE_WRITER_MESSAGE) {
-                    self.message = None;
-                }
-                let merged_outside = self.base_revision != prev_rev && !prev_rev.is_empty();
-                Ok(LiveCheckpointAnswer {
-                    checkpointed: true,
-                    merged_outside,
-                    base_revision: self.base_revision.clone(),
-                    text,
-                    doc_version: self.doc_version,
-                    last_applied_edit_id: self.last_applied_edit_id,
-                    dirty: false,
-                    no_eligible_writer: false,
-                    message: None,
-                })
+        let prev_rev = self.base_revision.clone();
+        match self.ask_checkpoint() {
+            Ok(()) => {
+                let mut answer = self.after_checkpoint(taken);
+                answer.merged_outside = answer.base_revision != prev_rev && !prev_rev.is_empty();
+                Ok(answer)
             }
             Err(err) => {
                 let code = extract_server_refusal_code(&err);
-                if matches!(code, Some("files_live.not_editor" | "sync.forbidden")) {
+                if self.takes_the_role(code) {
                     self.role = LiveRole::None;
                     self.refused_code = Some("files_live.not_editor".to_owned());
                     self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
@@ -2312,37 +3753,11 @@ impl LiveSession {
                 if code == Some("files_live.not_open") {
                     // Row was closed while we were editing: reopen, merge local diff, checkpoint!
                     if self.recover_reopened_row(Vec::new()).is_ok() {
-                        self.wait_for_outbox_drain(DEFAULT_SYNC_WAIT);
-                        let retry_id = Ulid::new().to_string();
-                        if self
-                            .source
-                            .replica
-                            .remote_command(
-                                SERVER_CMD_LIVE_CHECKPOINT,
-                                &retry_id,
-                                live_command_envelope(
-                                    &retry_id,
-                                    json!({ "entry_id": self.entry_id }),
-                                ),
-                            )
-                            .is_ok()
-                        {
-                            let text = self.doc.text();
-                            self.last_checkpointed_text = text.clone();
-                            self.base_content_id = sha256_content_id(&text);
-                            self.checkpoint_at_ms = Some(now_ms());
-                            self.no_eligible_writer = false;
-                            return Ok(LiveCheckpointAnswer {
-                                checkpointed: true,
-                                merged_outside: true,
-                                base_revision: self.base_revision.clone(),
-                                text,
-                                doc_version: self.doc_version,
-                                last_applied_edit_id: self.last_applied_edit_id,
-                                dirty: false,
-                                no_eligible_writer: false,
-                                message: None,
-                            });
+                        let taken = self.deliver(DEFAULT_SYNC_WAIT);
+                        if self.ask_checkpoint().is_ok() {
+                            let mut answer = self.after_checkpoint(taken);
+                            answer.merged_outside = true;
+                            return Ok(answer);
                         }
                     }
                 }
@@ -2355,6 +3770,74 @@ impl LiveSession {
                     .unwrap_or("Could not save live changes to the drive.")
                     .to_owned())
             }
+        }
+    }
+
+    fn ask_checkpoint(&self) -> Result<(), ReplicaError> {
+        let req_id = Ulid::new().to_string();
+        self.source
+            .replica
+            .remote_command(
+                SERVER_CMD_LIVE_CHECKPOINT,
+                &req_id,
+                live_command_envelope(&req_id, json!({ "entry_id": self.entry_id })),
+            )
+            .map(|_| ())
+    }
+
+    /// The server saved the live file. Look at what the file holds then; `taken`: the server had
+    /// everything of this device when it was asked.
+    fn after_checkpoint(&mut self, taken: bool) -> LiveCheckpointAnswer {
+        // Every text since the server took all of this device's: each has all of it in it.
+        let mut texts = HashSet::from([sha256_content_id(&self.doc.text())]);
+        self.source.replica.sync_now();
+        let start = Instant::now();
+        let (in_file, text, same) = loop {
+            let _ = self.sync_from_replica(now_ms());
+            let text = self.doc.text();
+            let content_id = sha256_content_id(&text);
+            let in_file = self.in_the_file().filter(|file| {
+                taken && (file.content_id == content_id || texts.contains(&file.content_id))
+            });
+            let same = in_file
+                .as_ref()
+                .is_some_and(|file| file.content_id == content_id);
+            texts.insert(content_id);
+            // Somebody else may write on and on: the text need not meet the file at all.
+            let wait = if in_file.is_some() {
+                TEXT_WAIT
+            } else {
+                FILE_ROW_WAIT
+            };
+            if same || !taken || start.elapsed() >= wait {
+                break (in_file, text, same);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.checkpoint_at_ms = Some(now_ms());
+        self.no_eligible_writer = false;
+        if self.message.as_deref() == Some(NO_ELIGIBLE_WRITER_MESSAGE) {
+            self.message = None;
+        }
+        let checkpointed = in_file.is_some();
+        if let Some(file) = in_file {
+            self.base_revision = file.revision;
+            self.base_content_id = file.content_id;
+        }
+        if same {
+            self.last_checkpointed_text = text.clone();
+        }
+        LiveCheckpointAnswer {
+            checkpointed,
+            merged_outside: false,
+            base_revision: self.base_revision.clone(),
+            text,
+            doc_version: self.doc_version,
+            last_applied_edit_id: self.last_applied_edit_id,
+            applied: self.applied.clone(),
+            dirty: !same,
+            no_eligible_writer: false,
+            message: self.message.clone(),
         }
     }
 
@@ -2445,6 +3928,15 @@ impl LiveSession {
         let replica_state = self.source.replica.state();
         let mut text_changed = false;
         let mut role_lost = false;
+        let connected = replica_state.link == LinkState::Connected;
+        if connected && !self.was_connected {
+            // A cursor lives as long as its connection.
+            self.away = true;
+            if let Some((anchor, head)) = self.last_presence {
+                self.set_presence(anchor, head);
+            }
+        }
+        self.was_connected = connected;
 
         // Check outbox refusals for this live row.
         if let Ok(writes) = self
@@ -2462,7 +3954,17 @@ impl LiveSession {
                 } else {
                     refusal.rejection.code.as_str()
                 };
+                let standing = matches!(code, "sync.forbidden" | "sync.scope_revoked")
+                    .then(|| self.ask_standing());
                 match code {
+                    // The scope went with the closed file, not with the role.
+                    _ if matches!(standing, Some(Standing::Open | Standing::Closed)) => {
+                        self.handled_refused_commits
+                            .insert(refusal.commit_id.clone());
+                        needs_reopen.push(refusal.commit_id.clone());
+                    }
+                    // No answer: the refusal stands, and is asked about again.
+                    _ if matches!(standing, Some(Standing::Unheard)) => {}
                     "files_live.not_editor" | "sync.forbidden" | "sync.scope_revoked" => {
                         self.handled_refused_commits
                             .insert(refusal.commit_id.clone());
@@ -2473,7 +3975,8 @@ impl LiveSession {
                         self.refused_code = Some("files_live.not_editor".to_owned());
                         self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
                     }
-                    "sync.row_missing" | "files_live.open_via_command" => {
+                    // Its row went while the edit was on its way, or before.
+                    "sync.row_missing" | "sync.row_deleted" | "files_live.open_via_command" => {
                         self.handled_refused_commits
                             .insert(refusal.commit_id.clone());
                         needs_reopen.push(refusal.commit_id.clone());
@@ -2504,40 +4007,71 @@ impl LiveSession {
 
         // Check if our `files_live` scope unit was revoked by the server (e.g. role downgraded
         // to none while connected).
-        if replica_state.link == LinkState::Connected {
+        // Until it is known, or on its way here, a missing row says nothing.
+        let mut unsettled = false;
+        if replica_state.link == LinkState::Connected && self.refused_code.is_none() {
             let base = WindowBase::along(LIVE_SCOPE_VARIABLE);
             if let Ok(revoked) = self.source.replica.revoked_units(&base) {
-                if revoked.contains(&self.live_key) {
-                    if self.role == LiveRole::Editor {
-                        self.role = LiveRole::None;
-                        role_lost = true;
+                let standing = revoked
+                    .contains(&self.live_key)
+                    .then(|| self.ask_standing());
+                match standing {
+                    // The rows below say so too: they went with the scope.
+                    None | Some(Standing::Closed) => {}
+                    Some(Standing::Unheard) => unsettled = true,
+                    Some(Standing::Open) => {
+                        self.open_window();
+                        unsettled = true;
                     }
-                    self.refused_code = Some("files_live.not_editor".to_owned());
-                    self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
+                    Some(Standing::NoRole) => {
+                        if self.role == LiveRole::Editor {
+                            self.role = LiveRole::None;
+                            role_lost = true;
+                        }
+                        self.refused_code = Some("files_live.not_editor".to_owned());
+                        self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
+                    }
                 }
             }
         }
 
+        // Asked before the row is read: an edit that has arrived by now is in it, and one that
+        // arrives after may have done so in another opening.
+        let waiting = self.on_their_way();
+        let arrived = waiting.as_ref().is_some_and(Vec::is_empty) && !self.pending_local_edits;
         // Pull latest `files_live` row from SQLite and merge into our Yjs doc (idempotent!).
         match read_live_row(self.source.replica.as_ref(), &self.entry_id) {
+            // Closed and opened again while this page was not looking. The row is a new
+            // document with the whole text in it: merged as an update it would double the page.
+            Ok(Some(row))
+                if row.opened_at_ms != self.opened_at_ms
+                    || row.opened_by_actor != self.opened_by_actor =>
+            {
+                // What waits was made for the old document, and says nothing to this one.
+                let waiting = self
+                    .source
+                    .replica
+                    .row_writes(LIVE_TABLE, &self.entry_id, None)
+                    .map(|writes| writes.pending)
+                    .unwrap_or_default();
+                if let Ok(changed) = self.move_onto(row, waiting) {
+                    text_changed |= changed;
+                }
+            }
             Ok(Some(row)) => {
-                let mut remote_changed = false;
                 if let Ok(changed) = self.doc.apply_remote_update(&row.crdt) {
                     if changed {
                         text_changed = true;
-                        remote_changed = true;
-                        self.doc_version = self.doc_version.saturating_add(1);
+                        self.text_moved();
                     }
                 }
-                let outbox_empty = self.outbox_pending() == 0 && !self.pending_local_edits;
                 let current_text = self.doc.text();
                 self.approx_utf8_len = current_text.len();
-                if remote_changed {
-                    self.version_history
-                        .push_snapshot(self.doc_version, current_text.clone());
-                }
-                if outbox_empty {
+                if arrived {
                     self.last_synced_text = current_text.clone();
+                    self.sent.clear();
+                } else if let Some(waiting) = &waiting {
+                    self.see_what_arrived(waiting);
                 }
                 let checkpoint_advanced = row.base_content_id != self.base_content_id
                     || row.checkpoint_at_ms != self.checkpoint_at_ms;
@@ -2551,22 +4085,33 @@ impl LiveSession {
                     self.last_checkpointed_text = current_text;
                 }
             }
+            Ok(None) if unsettled => {}
             Ok(None) => {
                 // Row vanished from replica (closed by last peer or idle reaper).
                 if self.role == LiveRole::Editor
                     && replica_state.link == LinkState::Connected
-                    && (self.pending_local_edits
+                    && ((self.away && self.refused_code.is_none())
+                        || self.pending_local_edits
                         || self.outbox_pending() > 0
                         || self.doc.text() != self.last_synced_text)
                 {
+                    // One opening for one absence: a file closed again before this page's
+                    // eyes stays closed.
                     if let Ok(changed) = self.recover_reopened_row(Vec::new()) {
                         text_changed |= changed;
+                        self.away = false;
                     }
                 } else if replica_state.link == LinkState::Connected
                     && self.refused_code.is_none()
                     && !self.closed
                 {
-                    self.closed = true;
+                    // It may have been the row of an opening before this one: closed, opened
+                    // again, and joined before this device heard of either.
+                    match self.ask_standing() {
+                        Standing::Open => self.open_window(),
+                        Standing::Unheard => {}
+                        Standing::Closed | Standing::NoRole => self.closed = true,
+                    }
                 }
             }
             Err(_) => {}
@@ -2586,9 +4131,10 @@ impl LiveSession {
         // Recompute user-facing status message in priority order.
         if self.refused_code.is_some() {
             // Keep standing refusal message (e.g., role lost, too large, entry deleted).
-        } else if replica_state.link == LinkState::Offline
-            || replica_state.link == LinkState::Connecting
-        {
+        } else if matches!(
+            replica_state.link,
+            LinkState::Offline | LinkState::Connecting | LinkState::Closed
+        ) {
             self.message = Some(OFFLINE_LIVE_MESSAGE.to_owned());
         } else if self.no_eligible_writer {
             self.message = Some(NO_ELIGIBLE_WRITER_MESSAGE.to_owned());
@@ -2597,11 +4143,14 @@ impl LiveSession {
         } else {
             self.message = None;
         }
+        self.keep_owed(false);
 
         LiveSyncSnapshot {
             doc_version: self.doc_version,
             last_applied_edit_id: self.last_applied_edit_id,
+            applied: self.applied.clone(),
             text_changed,
+            text_seq: self.text_seq,
             text: current_text,
             base_revision: self.base_revision.clone(),
             dirty,
@@ -2623,7 +4172,6 @@ impl LiveSession {
     /// merges the local diff `(last_synced_text -> local_text)` onto the reopened Yjs doc so zero
     /// letters are lost (C6-REQ-14).
     fn recover_reopened_row(&mut self, earlier_refused: Vec<String>) -> Result<bool, String> {
-        let local_text = self.doc.text();
         let req_id = Ulid::new().to_string();
         self.source
             .replica
@@ -2633,10 +4181,12 @@ impl LiveSession {
                 live_command_envelope(&req_id, json!({ "entry_id": self.entry_id })),
             )
             .map_err(|err| {
-                if matches!(
-                    extract_server_refusal_code(&err),
-                    Some("files_live.not_editor" | "sync.forbidden")
-                ) {
+                // An answer, and no silence: the file is not to be had again (it was removed),
+                // so the page hears that it closed rather than ask for ever.
+                if extract_server_refusal_code(&err).is_some() {
+                    self.away = false;
+                }
+                if self.takes_the_role(extract_server_refusal_code(&err)) {
                     self.role = LiveRole::None;
                     self.refused_code = Some("files_live.not_editor".to_owned());
                     self.message = Some(ROLE_LOST_LIVE_MESSAGE.to_owned());
@@ -2644,10 +4194,7 @@ impl LiveSession {
                 err.to_string()
             })?;
 
-        let _ = self.source.replica.set_window(
-            &WindowBase::along(LIVE_SCOPE_VARIABLE),
-            std::slice::from_ref(&self.live_key),
-        );
+        self.open_window();
         self.source.replica.sync_now();
 
         let Some(reopened) =
@@ -2655,25 +4202,84 @@ impl LiveSession {
         else {
             return Err("reopened live row did not replicate".to_owned());
         };
+        if reopened.opened_at_ms == self.opened_at_ms
+            && reopened.opened_by_actor == self.opened_by_actor
+        {
+            // This very opening: what was refused was for one before it, or is refused again until
+            // the row of the next is here. A document knows what it has in common with itself; two
+            // texts do not.
+            return self.send_again(&reopened, earlier_refused);
+        }
+        self.move_onto(reopened, earlier_refused)
+    }
+
+    /// Send whatever the server's row of this opening does not have.
+    fn send_again(&mut self, row: &LiveRow, earlier: Vec<String>) -> Result<bool, String> {
+        let changed = self.doc.apply_remote_update(&row.crdt)?;
+        if changed {
+            self.text_moved();
+        }
+        let theirs = LiveCrdtDoc::from_crdt_bytes(&row.crdt)?;
+        let theirs = theirs.with(&row.waiting).map_or(theirs, |(all, _)| all);
+        self.pushed_sv = theirs.state_vector();
+        self.pending_local_edits = true;
+        self.push(earlier)?;
+        Ok(changed)
+    }
+
+    /// Carry what this device changed since both sides last agreed onto another opening of the
+    /// file.
+    fn move_onto(
+        &mut self,
+        reopened: LiveRow,
+        earlier_refused: Vec<String>,
+    ) -> Result<bool, String> {
+        let answered = if self.sent.is_empty() {
+            None
+        } else {
+            self.answered_row(reopened.opened_at_ms, &reopened.opened_by_actor)
+        };
+        let reopened = answered.unwrap_or(reopened);
+        let local_text = self.doc.text();
         let mut new_doc = LiveCrdtDoc::from_crdt_bytes(&reopened.crdt)?;
         let reopened_sv = new_doc.state_vector();
         let reopened_text = new_doc.text();
-        let splices =
-            compute_three_way_splices(&self.last_synced_text, &local_text, &reopened_text);
+        let splices = if took_over_empty(&self.last_synced_text, &self.doc, &new_doc) {
+            Vec::new()
+        } else {
+            self.carried(
+                &new_doc,
+                &self.last_synced_text,
+                &self.sent,
+                true,
+                &local_text,
+            )
+        };
         if !splices.is_empty() {
             new_doc.apply_local_splices(&splices)?;
         }
+        new_doc.note_holds(&self.source.client, &self.doc.holds_of(&self.source.client));
         let merged_text = new_doc.text();
         let text_changed = merged_text != local_text;
 
         let delta = new_doc.encode_delta_since(&reopened_sv);
         self.doc = new_doc;
+        self.sent.clear();
+        // Until it is written: what the new document still has to send is all of `delta`.
+        self.pushed_sv = reopened_sv;
+        self.pending_local_edits = true;
         self.base_revision = reopened.base_revision;
         self.base_content_id = reopened.base_content_id;
         self.opened_by_actor = reopened.opened_by_actor;
         self.opened_at_ms = reopened.opened_at_ms;
         self.checkpoint_at_ms = reopened.checkpoint_at_ms;
         self.row_version = reopened.row_version;
+        self.last_synced_text = reopened_text;
+        if !splices.is_empty() || self.draft_kept.is_some() {
+            // A draft on the disk is of this opening before anything is sent to it, as in
+            // [`Self::take_over`]: the one from before knows nothing of what was carried over.
+            self.keep_owed(true);
+        }
 
         if !is_empty_yjs_update(&delta) {
             let mut values = Map::new();
@@ -2691,7 +4297,8 @@ impl LiveSession {
                     .replica
                     .mutate_superseding(vec![op], earlier_refused)
             };
-            if res.is_ok() {
+            if let Ok(commit) = res {
+                self.note_sent(commit);
                 self.pushed_sv = self.doc.state_vector();
                 self.push_count = self.push_count.saturating_add(1);
                 self.pushed_crdt_bytes = self.pushed_crdt_bytes.saturating_add(delta.len() as u64);
@@ -2704,12 +4311,15 @@ impl LiveSession {
             self.pending_local_edits = false;
             self.last_edit_at = None;
         }
-        self.last_synced_text = reopened_text;
         self.approx_utf8_len = merged_text.len();
         if text_changed {
+            // The new document tells nothing of the old one.
+            self.doc.take_changes();
+            self.approx_utf8_len = merged_text.len();
             self.doc_version = self.doc_version.saturating_add(1);
+            self.text_seq = self.text_seq.saturating_add(1);
             self.version_history
-                .push_snapshot(self.doc_version, merged_text);
+                .push(self.doc_version, Change::Replaced(merged_text));
         }
         Ok(text_changed)
     }
@@ -2741,11 +4351,11 @@ impl LiveSession {
 
         let link = self.source.replica.state().link;
         if self.role == LiveRole::Editor && link == LinkState::Connected {
-            self.wait_for_outbox_drain(Duration::from_secs(2));
-            let _ = self.sync_from_replica(now_ms());
+            let taken = self.deliver(LEAVE_WAIT);
 
             let alone = self.peers().is_empty();
-            if close_if_alone && alone && !self.closed {
+            // A file closed before it has everything would refuse what still comes.
+            if close_if_alone && alone && taken && !self.closed {
                 let mut payload = Map::new();
                 payload.insert("entry_id".to_owned(), Value::from(self.entry_id.clone()));
                 if let Some(ver) = self.row_version {
@@ -2759,9 +4369,29 @@ impl LiveSession {
                 ) {
                     Ok(_) => {
                         closed_on_server = true;
+                        self.source.replica.sync_now();
                         let text = self.doc.text();
-                        self.last_checkpointed_text = text.clone();
-                        self.base_content_id = sha256_content_id(&text);
+                        let content_id = sha256_content_id(&text);
+                        let start = Instant::now();
+                        let same = loop {
+                            // Without the drive's row here, the server's word is all there is:
+                            // it had all of this and has just saved it.
+                            let same = match read_file_content(
+                                self.source.replica.as_ref(),
+                                &self.entry_id,
+                            ) {
+                                Ok(file) => file.is_none_or(|file| file.content_id == content_id),
+                                Err(_) => false,
+                            };
+                            if same || start.elapsed() >= FILE_ROW_WAIT {
+                                break same;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        if same {
+                            self.last_checkpointed_text = text;
+                            self.base_content_id = content_id;
+                        }
                     }
                     Err(err) => {
                         let code = extract_server_refusal_code(&err);
@@ -2779,6 +4409,7 @@ impl LiveSession {
             .replica
             .set_window(&WindowBase::along(LIVE_SCOPE_VARIABLE), remaining_live_keys);
 
+        self.keep_owed(true);
         self.closed = true;
         let text = self.doc.text();
         let dirty = self.is_dirty_text(&text);
@@ -2874,6 +4505,97 @@ mod tests {
         assert_eq!(doc.text(), "line 1 (unsaved)\nline 2\nline 3 (remote)\n");
     }
 
+    /// Of two edits one arrived, and its author never heard of it: it is not there twice.
+    #[test]
+    fn three_way_splices_add_only_what_has_not_arrived() {
+        for (local, server, merged) in [
+            (
+                "one\nfirst\nsecond\n",
+                "one\nfirst\n",
+                "one\nfirst\nsecond\n",
+            ),
+            (
+                "one\nfirst\nsecond\n",
+                "zero\none\nfirst\n",
+                "zero\none\nfirst\nsecond\n",
+            ),
+            (
+                "one\nfirst\n",
+                "one\nfirst\ntheirs\n",
+                "one\nfirst\ntheirs\n",
+            ),
+            ("one\nfirst\n", "one\nfirst\n", "one\nfirst\n"),
+            // Nobody can tell whose letter this is: both stay.
+            ("one\nab", "one\na", "one\naab"),
+        ] {
+            let splices = compute_three_way_splices("one\n", local, server);
+            assert_eq!(
+                apply_splices_to_str(server, &splices).as_deref(),
+                Ok(merged)
+            );
+        }
+    }
+
+    /// The edits had arrived, others wrote around them, took one of them back, and the file was
+    /// opened anew: each piece that is there is not brought again, and the rest is.
+    #[test]
+    fn what_arrived_is_told_piece_by_piece() {
+        let page = |box_words: &str, more: &str| {
+            format!(
+                "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n\
+                 <div id=\"box0000001\" class=\"t\">{box_words}</div>\n{more}</section>\n"
+            )
+        };
+        let stroke =
+            |id: &str| format!("<svg id=\"{id}\" class=\"s\"><path d=\"m0 0 1 1\"/></svg>\n");
+        let (a, b, c) = (
+            stroke("aaaaaaaaaa"),
+            stroke("bbbbbbbbbb"),
+            stroke("cccccccccc"),
+        );
+        let synced = page("one", "");
+        let first = page("oneX", &a);
+        let local = page("oneX", &format!("{a}{b}"));
+        // Others erased the first stroke, and wrote beside the letter.
+        let current = page("oneYXZ", &c);
+        let splices = merge_arrived(true, &synced, [&first, &local], &local, &current);
+        let merged = apply_splices_to_str(&current, &splices).expect("applies");
+        assert!(merged.contains(">oneYXZ<"), "{merged}");
+        for id in ["bbbbbbbbbb", "cccccccccc"] {
+            assert_eq!(merged.matches(id).count(), 1, "{merged}");
+        }
+        // Nothing of it arrived: the same letter is another person's, and both stay.
+        let splices = merge_texts(true, &synced, &first, &page("oneYXZ", &c));
+        let merged = apply_splices_to_str(&page("oneYXZ", &c), &splices).expect("applies");
+        assert_eq!(merged.matches('X').count(), 2, "{merged}");
+
+        // Moved by an edit after it: the letter is in the box that has it now. One that is not
+        // there is brought.
+        let moved = |words: &str| {
+            page("", "").replace("class=\"t\"", "class=\"u\"")
+                + &format!("<div id=\"box0000001.abc123\" class=\"t\">{words}</div>\n")
+        };
+        for (words, times) in [("oneX", 1), ("one", 1)] {
+            let current = moved(words);
+            let splices = merge_arrived(true, &synced, [&first], &first, &current);
+            let merged = apply_splices_to_str(&current, &splices).expect("applies");
+            assert_eq!(merged.matches('X').count(), times, "{merged}");
+        }
+
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        for (mine, theirs, both) in [
+            ("X", "YXZ", "YXZ"),
+            ("aXb", "X", "aXb"),
+            ("a\nb\n", "b\nc\n", "a\nb\nc\n"),
+            ("ab", "bc", "bcab"),
+            ("a\n", "b\n", "b\na\n"),
+        ] {
+            let ops = joined(&units(mine), &units(theirs));
+            let splices = splices_of_ops(&ops);
+            assert_eq!(apply_splices_to_str(theirs, &splices).as_deref(), Ok(both));
+        }
+    }
+
     #[test]
     fn three_way_splices_preserve_disjoint_edits_on_single_line_without_duplication() {
         // Exact regression for Seed 6: two disjoint edits on the same line (with emoji too).
@@ -2917,3 +4639,7 @@ mod tests {
         assert_eq!(doc.text(), "hello 😀");
     }
 }
+
+#[cfg(test)]
+#[path = "live_editor_page_tests.rs"]
+mod page_tests;

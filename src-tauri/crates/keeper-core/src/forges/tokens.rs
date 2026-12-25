@@ -66,7 +66,7 @@ fn legacy_session_key(source_id: &str) -> String {
 }
 
 fn keychain_error(error: crate::error::CoreError) -> ForgeError {
-    ForgeError::Internal(format!("The keychain could not be used: {error}"))
+    ForgeError::Internal(crate::error::secret_store_sentence(&error))
 }
 
 /// The device-flow connection for `source` and its client. Reading never

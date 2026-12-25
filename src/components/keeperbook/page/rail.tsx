@@ -1,0 +1,206 @@
+import { useEffect, useRef } from "react";
+import type { ToolId } from "@/lib/keeperbook/tools";
+import type { PagePreferences } from "@/lib/keeperbook/ui/preferences";
+import { cn } from "@/lib/utils";
+import { ChromeButton } from "./chrome-button";
+import { Icon, type IconName } from "./icons";
+import { pageColor } from "./look";
+import { useRoving } from "./roving";
+import { inkTitle } from "./tool-panels";
+
+export const TOOL_NAMES: Readonly<Record<ToolId, string>> = {
+  pen: "Pen",
+  marker: "Highlighter",
+  eraser: "Eraser",
+  lasso: "Lasso",
+  text: "Text",
+  picture: "Picture",
+  room: "Make room",
+  hand: "Move page",
+  pointer: "Pointer",
+};
+
+const TOOLS: readonly (ToolId & IconName)[] = [
+  "pen",
+  "marker",
+  "eraser",
+  "lasso",
+  "text",
+  "picture",
+  "room",
+];
+
+export const PEN_ONLY = "Pen only";
+export const PEN_ONLY_WORDS = "Fingers do nothing on the page. Use the pen, or Move page.";
+/** The mark of what is in hand, or switched on. */
+const TICK =
+  "before:absolute before:left-px before:h-[18px] before:w-[3px] before:rounded-[3px] before:bg-primary before:content-['']";
+
+export interface RailProps {
+  readonly tool: ToolId;
+  readonly preferences: PagePreferences;
+  readonly side: "left" | "right";
+  readonly hidden: boolean;
+  readonly writable: boolean;
+  /** `null` off the board; on it the rail is whole or folded to one square. */
+  readonly board: "open" | "folded" | null;
+  /** The switch is there: a pen or a finger was seen on this device. */
+  readonly hands: boolean;
+  readonly canUndo: boolean;
+  readonly canRedo: boolean;
+  onTool(tool: ToolId, button: HTMLElement): void;
+  onPen(slot: number): void;
+  onPenOnly(on: boolean): void;
+  onUndo(): void;
+  onRedo(): void;
+  onLeaveBoard(): void;
+  onUnfold(): void;
+}
+
+export function Rail(props: RailProps) {
+  const { tool, preferences, side, hidden, writable, board, hands, canUndo, canRedo } = props;
+  const ref = useRef<HTMLDivElement>(null);
+  const onKeyDown = useRoving(ref);
+
+  // In a short window the rail scrolls; the tool in hand stays in sight.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new tool or an opened rail is why it looks again
+  useEffect(() => {
+    const rail = ref.current;
+    const active = rail?.querySelector<HTMLElement>("[data-active]");
+    if (!rail || !active) return;
+    const above = active.offsetTop - rail.scrollTop;
+    const below = above + active.offsetHeight - rail.clientHeight;
+    if (above < 0) rail.scrollTop += above;
+    else if (below > 0) rail.scrollTop += below;
+  }, [tool, board]);
+
+  const frame = cn(
+    "absolute z-10 flex w-[52px] flex-col overflow-y-auto rounded-xl border border-border bg-card p-[3px] transition-opacity duration-[120ms] ease-out [scrollbar-width:none] motion-reduce:transition-none",
+    side === "left" ? "left-[calc(12px+var(--safe-left))]" : "right-[calc(12px+var(--safe-right))]",
+    board === null
+      ? "top-[calc(64px+var(--safe-top))] max-h-[calc(100%-76px-var(--safe-top)-var(--safe-bottom))]"
+      : "top-[calc(12px+var(--safe-top))] max-h-[calc(100%-24px-var(--safe-top)-var(--safe-bottom))]",
+    hidden && "pointer-events-none opacity-0",
+  );
+
+  if (board === "folded") {
+    return (
+      <div
+        ref={ref}
+        role="toolbar"
+        aria-label="Writing tools"
+        data-keeperbook-chrome=""
+        className={frame}
+      >
+        <ChromeButton label="Show tools" className="size-11 p-0" onClick={props.onUnfold}>
+          <Icon name={tool} className="size-[22px]" />
+        </ChromeButton>
+      </div>
+    );
+  }
+  const { penOnly } = preferences;
+  const tools: readonly (ToolId & IconName)[] = [
+    ...TOOLS,
+    // No finger moves the page then, so the pen needs a way.
+    ...(penOnly ? (["hand"] as const) : []),
+    ...(board === null ? [] : (["pointer"] as const)),
+  ];
+  return (
+    <div
+      ref={ref}
+      role="toolbar"
+      aria-label="Writing tools"
+      aria-orientation="vertical"
+      data-keeperbook-chrome=""
+      onKeyDown={onKeyDown}
+      className={frame}
+    >
+      {board !== null && (
+        <ChromeButton label="Leave board" className="size-11 p-0" onClick={props.onLeaveBoard}>
+          <Icon name="back" className="size-[22px]" />
+        </ChromeButton>
+      )}
+      {tools.map((id) => (
+        <ChromeButton
+          key={id}
+          label={TOOL_NAMES[id]}
+          pressed={id === tool}
+          data-tool={id}
+          data-active={id === tool || undefined}
+          disabled={!writable && id !== "pointer" && id !== "hand"}
+          className={cn("relative size-11 p-0", id === tool && TICK)}
+          onClick={(event) => props.onTool(id, event.currentTarget)}
+        >
+          <Icon name={id} className="size-[22px]" />
+        </ChromeButton>
+      ))}
+      <div aria-hidden="true" className="mx-[7px] my-1.5 h-px w-[30px] shrink-0 bg-border" />
+      {preferences.pens.map((pen, slot) => {
+        const current = slot === preferences.pen;
+        return (
+          <ChromeButton
+            // biome-ignore lint/suspicious/noArrayIndexKey: the slot is the pen's identity
+            key={slot}
+            label={`Pen ${slot + 1}, ${inkTitle(pen.ink)}, ${pen.width}`}
+            pressed={tool === "pen" && current}
+            disabled={!writable}
+            className={cn(
+              "relative size-11 flex-col gap-px p-0 hover:text-(--pen)",
+              current &&
+                "after:absolute after:right-[3px] after:bottom-1.5 after:size-[5px] after:rounded-full after:bg-current after:content-['']",
+            )}
+            style={{ color: pageColor(pen.ink), ["--pen" as string]: pageColor(pen.ink) }}
+            onClick={() => props.onPen(slot)}
+          >
+            <svg aria-hidden="true" viewBox="0 0 26 16" className="size-auto h-4 w-[26px]">
+              <path
+                d="M3 12Q9 0 13 8T23 4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={pen.width}
+                strokeLinecap="round"
+              />
+            </svg>
+            <span className={cn("font-mono text-xs tabular-nums", current && "font-semibold")}>
+              {pen.width}
+            </span>
+          </ChromeButton>
+        );
+      })}
+      {hands && (
+        <>
+          <div aria-hidden="true" className="mx-[7px] my-1.5 h-px w-[30px] shrink-0 bg-border" />
+          <ChromeButton
+            label={PEN_ONLY}
+            title={`${PEN_ONLY}. ${PEN_ONLY_WORDS}`}
+            pressed={penOnly}
+            className={cn("relative size-11 p-0", penOnly && TICK)}
+            onClick={() => props.onPenOnly(!penOnly)}
+          >
+            <Icon name="penOnly" className="size-[22px]" />
+          </ChromeButton>
+        </>
+      )}
+      {board !== null && (
+        <>
+          <ChromeButton
+            label="Undo"
+            className="size-11 p-0"
+            disabled={!canUndo}
+            onClick={props.onUndo}
+          >
+            <Icon name="undo" className="size-[22px]" />
+          </ChromeButton>
+          <ChromeButton
+            label="Redo"
+            className="size-11 p-0"
+            disabled={!canRedo}
+            onClick={props.onRedo}
+          >
+            <Icon name="redo" className="size-[22px]" />
+          </ChromeButton>
+        </>
+      )}
+    </div>
+  );
+}

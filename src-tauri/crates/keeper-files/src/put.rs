@@ -107,6 +107,20 @@ pub struct PutReport {
     /// It waits for its file's mark to go ([`crate::editor`]), not for the
     /// server: whatever waits behind it need not.
     pub held: bool,
+    /// The revision at which the file holds exactly these bytes, once the
+    /// server accepted them.
+    pub revision: Option<String>,
+}
+
+/// What a change relies on. It is refused rather than made over anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relies<'a> {
+    /// Whatever is there now.
+    Nothing,
+    /// The file is still at this revision, and nothing newer of it waits here.
+    On(&'a str),
+    /// The name is free.
+    Free,
 }
 
 pub(crate) fn mtime_ms(file: &Path) -> Option<i64> {
@@ -133,6 +147,30 @@ enum Sent {
     Answer(ReceiptRow),
     Unreached,
     Unseen,
+}
+
+impl PendingOp {
+    /// The operation on the very revision it relies on: the row may have moved
+    /// between two looks at it, for the queue's lock does not hold the replica.
+    fn at(self, relies: Relies<'_>) -> Self {
+        match (self, relies) {
+            (
+                Self::Replace {
+                    entry_id,
+                    parent_id,
+                    name,
+                    ..
+                },
+                Relies::On(expected),
+            ) => Self::Replace {
+                entry_id,
+                expected_revision: expected.to_owned(),
+                parent_id,
+                name,
+            },
+            (op, _) => op,
+        }
+    }
 }
 
 impl Files {
@@ -162,6 +200,135 @@ impl Files {
         self.guard_left()?;
         let (drive, op) = self.plan(target)?;
         self.put_planned(file, drive, op, None, written, progress, &|| true)
+    }
+
+    /// [`Files::put_by`], or for a `program` [`Files::put_by_a_program`], of a
+    /// change that `relies` on what its caller read. That is checked with the
+    /// queue's lock held as the put is planned, and again in the step that
+    /// writes it, and the server is asked to replace that very revision: no
+    /// write between, from here or elsewhere, is written over. Refused, it is
+    /// neither queued nor kept as a conflict copy.
+    ///
+    /// # Errors
+    /// [`FilesError::Changed`], [`FilesError::Exists`], and as [`Files::put`].
+    pub fn put_relying(
+        &self,
+        file: &Path,
+        target: &Target,
+        relies: Relies<'_>,
+        (written, program): (bool, bool),
+        progress: &mut dyn FnMut(Progress),
+    ) -> Result<Option<PutReport>, FilesError> {
+        self.guard_left()?;
+        let (drive, op) = {
+            let _queue_guard = self.lock_queue();
+            let (drive, op) = match self.plan(target) {
+                Err(FilesError::NotAFile(id)) if relies == Relies::Free => {
+                    return Err(FilesError::Exists(id));
+                }
+                planned => planned?,
+            };
+            self.still_relied(&op, relies)?;
+            (drive, op.at(relies))
+        };
+        if program && self.writes_over_the_inbox(&op)? {
+            return Ok(None);
+        }
+        let written = written && !program;
+        self.put_planned_relying(file, drive, op, None, written, progress, &|| true, relies)
+            .map(Some)
+    }
+
+    pub(crate) fn lock_queue(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.locks
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether what `relies` says of the place `op` writes is so now, on the
+    /// drive as this device has it and in its queue. Asked with the queue's
+    /// lock held.
+    fn still_relied(&self, op: &PendingOp, relies: Relies<'_>) -> Result<(), FilesError> {
+        match (relies, op) {
+            (Relies::Nothing, _) => Ok(()),
+            (Relies::On(expected), PendingOp::Replace { entry_id, .. }) => {
+                self.still_at(entry_id, expected)
+            }
+            (Relies::On(_), PendingOp::Create { entry_id, .. }) => Err(FilesError::Changed {
+                entry_id: entry_id.clone(),
+                revision: None,
+                waiting: false,
+            }),
+            (Relies::Free, PendingOp::Replace { entry_id, .. }) => {
+                Err(FilesError::Exists(entry_id.clone()))
+            }
+            (
+                Relies::Free,
+                PendingOp::Create {
+                    parent_id, name, ..
+                },
+            ) => {
+                let fold = keeper_paths::names::name_fold(name);
+                if let Some(there) = self.child_by_fold(parent_id, &fold)? {
+                    return Err(FilesError::Exists(there.id));
+                }
+                let waiting = self.queue.load()?;
+                match waiting.iter().find(|earlier| same_place(&earlier.op, op)) {
+                    Some(earlier) => Err(FilesError::Exists(earlier.entry_id().to_owned())),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// [`FilesError::Changed`] unless the live file `entry_id` is at
+    /// `expected` here and no put of it waits. Asked with the queue's lock held.
+    pub(crate) fn still_at(&self, entry_id: &str, expected: &str) -> Result<(), FilesError> {
+        let revision = self.revision_of(entry_id)?;
+        let waiting = self
+            .queue
+            .load()?
+            .iter()
+            .any(|earlier| earlier.entry_id() == entry_id);
+        if waiting || revision.as_deref() != Some(expected) {
+            return Err(FilesError::Changed {
+                entry_id: entry_id.to_owned(),
+                revision,
+                waiting,
+            });
+        }
+        Ok(())
+    }
+
+    fn revision_of(&self, entry_id: &str) -> Result<Option<String>, FilesError> {
+        Ok(self
+            .entry(entry_id)?
+            .filter(|entry| entry.lifecycle == Lifecycle::Live)
+            .map(|entry| entry.revision))
+    }
+
+    /// The server had another revision than the `expected` one: which, as its
+    /// refusal or by now this device says it.
+    pub(crate) fn changed_there(
+        &self,
+        entry_id: &str,
+        expected: &str,
+        detail: Option<&serde_json::Value>,
+    ) -> FilesError {
+        let told = detail
+            .and_then(|detail| detail.get("current_revision"))
+            .and_then(|revision| match revision {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
+        let here = || self.revision_of(entry_id).ok().flatten();
+        FilesError::Changed {
+            entry_id: entry_id.to_owned(),
+            revision: told.or_else(here).filter(|revision| revision != expected),
+            waiting: false,
+        }
     }
 
     /// [`Files::put`] of what is only to be made: `None`, and nothing changed, where
@@ -244,6 +411,30 @@ impl Files {
         progress: &mut dyn FnMut(Progress),
         still: &dyn Fn() -> bool,
     ) -> Result<PutReport, FilesError> {
+        self.put_planned_relying(
+            file,
+            drive,
+            op,
+            conflict_of,
+            written,
+            progress,
+            still,
+            Relies::Nothing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // One put, each part of it once.
+    fn put_planned_relying(
+        &self,
+        file: &Path,
+        drive: String,
+        op: PendingOp,
+        conflict_of: Option<String>,
+        written: bool,
+        progress: &mut dyn FnMut(Progress),
+        still: &dyn Fn() -> bool,
+        relies: Relies<'_>,
+    ) -> Result<PutReport, FilesError> {
         let mut sent = (0, 0, 0);
         let modified = mtime_ms(file);
         let changed = |op: &PendingOp, content_id: String, size: u64| PutReport {
@@ -260,6 +451,7 @@ impl Files {
             parts_sent: 0,
             parts_skipped: 0,
             held: false,
+            revision: None,
         };
         // Bytes from elsewhere that never went up may be what these were made
         // from: this put takes their place in the queue, and their word.
@@ -338,11 +530,9 @@ impl Files {
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
         // than racing it into a conflict copy of the person's own bytes.
-        let _queue_guard = self
-            .locks
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue_guard = self.lock_queue();
+        // Again, in the step that writes it: the bytes took their time.
+        self.still_relied(&pending.op, relies)?;
         let mut waiting = self.queue.load()?;
         waiting.retain(|earlier| {
             !matches!(earlier.body, Some(PendingBody::Source(_)))
@@ -355,7 +545,7 @@ impl Files {
         let here = self.here_of(&pending.drive, &pending.op);
         let record =
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
-        let mut report = self.commit(pending, may_go)?;
+        let mut report = self.commit(pending, may_go, relies)?;
         report.bytes_sent += sent.0;
         report.parts_sent += sent.1;
         report.parts_skipped += sent.2;
@@ -370,14 +560,10 @@ impl Files {
     /// put that waits for its file's mark stay queued; none stops the flush.
     pub fn flush(&self) -> Result<Vec<PutReport>, FilesError> {
         self.guard_left()?;
-        let _queue_guard = self
-            .locks
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _queue_guard = self.lock_queue();
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
-            let report = self.commit(pending, false)?;
+            let report = self.commit(pending, false, Relies::Nothing)?;
             self.record_accepted(&report)?;
             let unreached = report.outcome == PutOutcome::Queued && !report.held;
             reports.push(report);
@@ -386,6 +572,22 @@ impl Files {
             }
         }
         Ok(reports)
+    }
+
+    /// [`Files::flush`] of the waiting puts of the file `entry_id` alone: whatever large file
+    /// waits before them, a page being opened does not.
+    pub(crate) fn flush_entry(&self, entry_id: &str) -> Result<(), FilesError> {
+        self.guard_left()?;
+        let _queue_guard = self.lock_queue();
+        let waiting = self.queue.load()?;
+        for pending in waiting.into_iter().filter(|put| put.entry_id() == entry_id) {
+            let report = self.commit(pending, false, Relies::Nothing)?;
+            self.record_accepted(&report)?;
+            if matches!(report.outcome, PutOutcome::Queued | PutOutcome::Sent) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The drive and operation a put to `target` plans, from the replica.
@@ -498,8 +700,15 @@ impl Files {
 
     /// Upload what `pending` still owes the store, send its command and
     /// read its receipt; settle the queue by the answer. `unmarked`: its
-    /// file's mark was seen to be off just now.
-    fn commit(&self, mut pending: Pending, unmarked: bool) -> Result<PutReport, FilesError> {
+    /// file's mark was seen to be off just now. A conflict with what it `relies`
+    /// on is the caller's to hear, who waits for the answer; a put that waited
+    /// relies on nothing any more, and its bytes are kept.
+    fn commit(
+        &self,
+        mut pending: Pending,
+        unmarked: bool,
+        relies: Relies<'_>,
+    ) -> Result<PutReport, FilesError> {
         let mut report = PutReport {
             request_id: pending.request_id.clone(),
             entry_id: pending.entry_id().to_owned(),
@@ -510,6 +719,7 @@ impl Files {
             parts_sent: 0,
             parts_skipped: 0,
             held: false,
+            revision: None,
         };
         if pending.landed {
             return self.settle_landed(&pending, report);
@@ -674,6 +884,12 @@ impl Files {
                         self.queue.settle(&pending.request_id, None)?;
                         report.request_id.clone_from(&pending.request_id);
                         report.entry_id = pending.entry_id().to_owned();
+                        report.revision = self
+                            .entry(pending.entry_id())?
+                            .filter(|entry| {
+                                entry.content_id.as_deref() == Some(report.content_id.as_str())
+                            })
+                            .map(|entry| entry.revision);
                         report.outcome = match &pending.conflict_of {
                             Some(of) if pending.recreates => PutOutcome::Recreated {
                                 of: of.clone(),
@@ -701,6 +917,24 @@ impl Files {
                     Outcome::Rejected => {
                         self.queue.settle(&pending.request_id, None)?;
                         return Err(refusal(receipt.reason.as_deref(), receipt.detail));
+                    }
+                    Outcome::Conflict if relies != Relies::Nothing => {
+                        self.queue.settle(&pending.request_id, None)?;
+                        return Err(match relies {
+                            Relies::On(expected) => self.changed_there(
+                                pending.entry_id(),
+                                expected,
+                                receipt.detail.as_ref(),
+                            ),
+                            _ => FilesError::Exists(pending.place().1.to_owned()),
+                        });
+                    }
+                    // Somebody edits the file live: the bytes go into what
+                    // they edit, and the file they conflict with is no more.
+                    Outcome::Conflict if self.merged_live(&pending) => {
+                        self.queue.settle(&pending.request_id, None)?;
+                        report.outcome = PutOutcome::Accepted;
+                        return Ok(report);
                     }
                     Outcome::Conflict => {
                         let copy = self.conflict_copy(&pending)?;
