@@ -52,6 +52,8 @@ const GRACE: Duration = Duration::from_secs(10);
 
 /// The longest token of a window.
 const WRITER_MAX_CHARS: usize = 64;
+/// How many windows an edit may name in `holds`.
+const HOLDS_MAX: usize = 256;
 
 impl Default for LiveRegistry {
     fn default() -> Self {
@@ -501,6 +503,15 @@ pub(super) fn bind(
                     }) {
                         return Err(usage("a writer is a token of 1 to 64 characters"));
                     }
+                    if input.holds.len() > HOLDS_MAX
+                        || input.holds.keys().any(|window| {
+                            window.is_empty() || window.chars().count() > WRITER_MAX_CHARS
+                        })
+                    {
+                        return Err(usage(
+                            "`holds` names at most 256 windows, each by a token of 1 to 64 characters",
+                        ));
+                    }
                     tokio::task::spawn_blocking(move || {
                         let session = registry
                             .get(&input.target, &input.entry_id)
@@ -508,11 +519,12 @@ pub(super) fn bind(
                         let answer = session
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .edit_by(
+                            .edit_holding(
                                 input.writer.as_deref(),
                                 input.base_version,
                                 input.client_edit_id,
                                 &input.splices,
+                                &input.holds,
                                 input.flush,
                             );
                         serde_json::to_value(answer).map_err(|e| internal(&e))

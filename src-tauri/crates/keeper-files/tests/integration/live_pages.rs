@@ -374,6 +374,278 @@ fn a_page_opened_anew_by_others_is_not_doubled() {
 }
 
 // ---------------------------------------------------------------------------
+// Which acts a page's text holds, wherever the process is killed
+// ---------------------------------------------------------------------------
+
+/// Act `number` of the window `w1`: a line at the end of the page.
+fn act(session: &SharedSession, number: u64, flush: bool) {
+    let mut open = session.lock().expect("session");
+    let end = u32::try_from(open.text().encode_utf16().count()).expect("length");
+    let version = open.doc_version();
+    let answer = open.edit_holding(
+        Some("w1:here"),
+        Some(version),
+        number,
+        &[LiveTextSplice {
+            from: end,
+            to: end,
+            insert: format!("<p>act {number}.</p>\n"),
+        }],
+        &BTreeMap::from([("w1".to_owned(), number)]),
+        flush,
+    );
+    assert!(answer.accepted, "{:?}", answer.refused_code);
+}
+
+/// What the page answers to whoever joins it is so: of `w1`'s acts exactly those are in the
+/// text, once, that it names. Answers the last one.
+fn tells_the_truth(answer: &keeper_files_api::live_file::LiveJoinAnswer, acts: u64) -> u64 {
+    let page = answer.text.as_deref().expect("a text");
+    let holds = answer.holds.as_ref().expect("this core says it");
+    let last = holds.get("w1").copied().unwrap_or(0);
+    for number in 1..=acts {
+        assert_eq!(
+            page.matches(&format!("act {number}.")).count(),
+            usize::from(number <= last),
+            "act {number}, said to be up to {last}: {page}"
+        );
+    }
+    last
+}
+
+fn join(files: &Files) -> (keeper_files_api::live_file::LiveJoinAnswer, SharedSession) {
+    let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+    (answer, session.expect("a session"))
+}
+
+fn away(server: &LiveTestServer, tablet: &Tablet, page: &SharedSession) {
+    server.set_offline(&tablet.token, true);
+    until("the tablet is away", || {
+        tick(page);
+        page.lock().expect("session").source().replica.state().link != LinkState::Connected
+    });
+}
+
+/// The process is killed after each step an act takes: taken and not yet pushed, pushed and not
+/// sent, kept as a draft as well, sent and not answered, arrived. The next one says of every act
+/// whether the text has it, and it has it once.
+#[test]
+fn a_killed_page_says_which_acts_its_text_holds() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let (first, page) = join(&files);
+    assert_eq!(first.holds, Some(BTreeMap::new()));
+    act(&page, 1, true);
+    until("the server has the first", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|text| text.contains("act 1."))
+    });
+    kill(page, files);
+
+    // Arrived; then one that is only in memory.
+    let files = tablet.start(&server);
+    let (answer, session) = files.join_live(PAGE, None, Duration::from_secs(3600));
+    let page = session.expect("a session");
+    assert_eq!(tells_the_truth(&answer, 1), 1);
+    assert_eq!(answer.opening, first.opening);
+    act(&page, 2, false);
+    kill(page, files);
+
+    // It is gone, and nobody says it is there. The next is in the outbox and on no server.
+    let files = tablet.start(&server);
+    let (answer, page) = join(&files);
+    assert_eq!(tells_the_truth(&answer, 2), 1);
+    away(&server, &tablet, &page);
+    act(&page, 2, true);
+    kill(page, files);
+
+    // The same, with a draft beside the outbox.
+    let files = tablet.start_away(&server);
+    let mut joined = None;
+    until("the page opens from the device", || {
+        let (answer, session) = files.join_live(PAGE, None, Duration::ZERO);
+        joined = session.map(|session| (answer, session));
+        joined.is_some()
+    });
+    let (answer, page) = joined.expect("joined");
+    assert_eq!(tells_the_truth(&answer, 2), 2);
+    act(&page, 3, true);
+    page.lock().expect("session").suspend();
+    assert!(tablet.keeps_a_draft());
+    kill(page, files);
+
+    // Sent, and killed before anybody heard of it.
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let (answer, page) = join(&files);
+    assert_eq!(tells_the_truth(&answer, 3), 3);
+    act(&page, 4, true);
+    kill(page, files);
+    let files = tablet.start(&server);
+    let (answer, page) = join(&files);
+    assert_eq!(tells_the_truth(&answer, 4), 4);
+    until("the server has all", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|text| text.contains("act 4."))
+    });
+}
+
+/// An edit whose answer nobody waited for any longer comes after all, behind the one that brought
+/// its acts again: they are in the text once.
+#[test]
+fn an_act_that_comes_twice_is_in_the_text_once() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    act(&page, 1, true);
+    let before = text(&page);
+    let mut session = page.lock().expect("session");
+    let late = session.edit_holding(
+        Some("w1:before"),
+        Some(1),
+        7,
+        &[LiveTextSplice {
+            from: 0,
+            to: 0,
+            insert: "<p>act 1.</p>\n".to_owned(),
+        }],
+        &BTreeMap::from([("w1".to_owned(), 1)]),
+        true,
+    );
+    assert!(late.accepted);
+    assert_eq!(late.text.as_deref(), Some(before.as_str()));
+    assert_eq!(tells_the_truth(&session.join_answer(), 1), 1);
+}
+
+/// The device lost its replica after the act was sent: the server's row says it.
+#[test]
+fn what_arrived_is_known_though_the_replica_is_lost() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let page = open(&files);
+    act(&page, 1, true);
+    until("the server has it", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|text| text.contains("act 1."))
+    });
+    kill(page, files);
+    let anew = Tablet::new(&server, "person-a", "tab-9");
+    let files = anew.start(&server);
+    let (answer, page) = join(&files);
+    assert_eq!(tells_the_truth(&answer, 1), 1);
+    // Another client goes on with the same window's acts, under its own name.
+    act(&page, 2, true);
+    assert_eq!(
+        tells_the_truth(&page.lock().expect("session").join_answer(), 2),
+        2
+    );
+}
+
+/// The server closed the page before it heard of an act. The draft brings it into the new
+/// opening, and says so there; what nobody knows is left out.
+#[test]
+fn another_opening_is_told_apart_and_told_what_the_draft_brought() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let files = tablet.start(&server);
+    let (first, page) = join(&files);
+    away(&server, &tablet, &page);
+    act(&page, 1, true);
+    page.lock().expect("session").suspend();
+    kill(page, files);
+    reap(&server);
+    server.set_offline(&tablet.token, false);
+    let files = tablet.start(&server);
+    let (answer, page) = join(&files);
+    assert_ne!(answer.opening, first.opening);
+    assert_eq!(tells_the_truth(&answer, 1), 1);
+
+    // Closed while the page is on the screen: the session carries it over itself.
+    away(&server, &tablet, &page);
+    act(&page, 2, true);
+    reap(&server);
+    server.set_offline(&tablet.token, false);
+    page.lock().expect("session").came_back();
+    until("the page is open again", || {
+        tick(&page);
+        server
+            .live_text(PAGE)
+            .is_some_and(|text| text.contains("act 2."))
+    });
+    kill(page, files);
+    let files = tablet.start(&server);
+    let (answer, _page) = join(&files);
+    assert_eq!(tells_the_truth(&answer, 2), 2);
+}
+
+/// Beside a keeper that knows nothing of it, through Undo, a save and a change of the file from
+/// outside: the text never shows it, and it goes when its window is done with it.
+#[test]
+fn what_the_text_holds_is_no_part_of_the_text() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let older = Tablet::new(&server, "person-b", "tab-2");
+    let (files, theirs_files) = (tablet.start(&server), older.start(&server));
+    let (page, theirs) = (open(&files), open(&theirs_files));
+    act(&page, 1, true);
+    // It names no acts, as one from before does not.
+    append(&theirs, "<p>theirs</p>");
+    until("both have both", || {
+        tick(&page);
+        tick(&theirs);
+        [text(&page), text(&theirs)]
+            .iter()
+            .all(|page| page.contains("act 1.") && page.contains("theirs"))
+    });
+    let (undone, now) = page.lock().expect("session").undo();
+    assert!(undone);
+    assert!(!now.contains("act 1.") && now.contains("theirs"));
+    assert!(!page.lock().expect("session").undo().0, "one step, no more");
+    let (redone, now) = page.lock().expect("session").redo();
+    assert!(redone && now.contains("act 1."));
+
+    server.outside_put(PAGE, &TEXT.replace("two", "two, by another"));
+    let saved = page
+        .lock()
+        .expect("session")
+        .checkpoint()
+        .expect("it is saved");
+    assert!(saved.checkpointed);
+    let file = server.file_text(PAGE);
+    assert!(file.contains("act 1.") && !file.contains("w1"));
+    assert_eq!(
+        tells_the_truth(&theirs.lock().expect("session").join_answer(), 1),
+        1,
+        "everybody's document has it"
+    );
+
+    // Its window has nothing left to ask for.
+    let mut open = page.lock().expect("session");
+    let version = open.doc_version();
+    let mut without = |number: u64| {
+        let holds = BTreeMap::from([("w1".to_owned(), number)]);
+        let taken = open.edit_holding(Some("w1:here"), Some(version), 2, &[], &holds, true);
+        assert!(taken.accepted && taken.flushed == (number == 0));
+        open.join_answer().holds.expect("this core says it")
+    };
+    assert_eq!(
+        without(9),
+        BTreeMap::from([("w1".to_owned(), 1)]),
+        "nothing came with it"
+    );
+    assert!(without(0).is_empty());
+}
+
+// ---------------------------------------------------------------------------
 // The module, bound anew under an open page
 // ---------------------------------------------------------------------------
 
