@@ -49,6 +49,27 @@
         "path": "b.txt",
         "reviewers_role": false
       }
+    },
+    {
+      "id": "a-put-that-relies-on-a-revision-is-no-proposal",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K",
+        "entry": "01JF0000000000000000000007",
+        "expected_revision": "12"
+      },
+      "refused": "INVALID_ARGUMENT"
+    },
+    {
+      "id": "a-put-of-a-new-file-only-is-no-proposal",
+      "input": {
+        "target": { "server": "https://hq.example", "domain": "work" },
+        "content": "aGVsbG8K",
+        "drive": "notes",
+        "path": "b.txt",
+        "create": true
+      },
+      "refused": "INVALID_ARGUMENT"
     }
   ]
 }
