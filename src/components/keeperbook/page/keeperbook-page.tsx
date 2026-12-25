@@ -1159,7 +1159,7 @@ function OpenPage(props: KeeperbookPageProps) {
               onStay={stay}
               onLeave={() => {
                 stay();
-                asked.go();
+                void attempt(asked.go);
               }}
             />
           )}

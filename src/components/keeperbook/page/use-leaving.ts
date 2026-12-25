@@ -1,14 +1,17 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
-import type { PageSession } from "@/lib/keeperbook/types";
+import type { PageSaveState, PageSession } from "@/lib/keeperbook/types";
 import type { Unkept } from "./leave-dialog";
 
 /** How long a page waits for its last words to be kept before it asks the person. */
 export const LEAVE_WAIT_MS = 3000;
+/** After this a state that says "this device has it" is no older than the last words, and the network is not waited for. */
+const STATE_AFTER_MS = 500;
+const HERE: ReadonlySet<PageSaveState> = new Set(["saved", "offline", "read_only"]);
 
 export interface Leaving {
   /** Set while the person is asked. */
-  readonly asked: { readonly why: Unkept; go(): void } | null;
+  readonly asked: { readonly why: Unkept; go(): void | Promise<void> } | null;
   stay(): void;
   /** Work that has to end before the page goes: a picture that is being stored, a name on its way to the file. */
   busyWith<T>(work: Promise<T>): Promise<T>;
@@ -23,6 +26,13 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   const [asked, setAsked] = useState<Leaving["asked"]>(null);
   const waiting = useRef(false);
   const work = useRef(new Set<Promise<unknown>>());
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
   const latest = useRef(endText);
   latest.current = endText;
 
@@ -38,9 +48,14 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
 
   const unkept = useCallback(async (): Promise<Unkept | null> => {
     latest.current();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const told = () => {
+      const { save, notice } = session.state;
+      return notice !== "device_failed" && work.current.size === 0 && HERE.has(save);
+    };
     const patience = new Promise<"late">((resolve) => {
-      timer = setTimeout(() => resolve("late"), LEAVE_WAIT_MS);
+      timers.push(setTimeout(() => told() && resolve("late"), STATE_AFTER_MS));
+      timers.push(setTimeout(() => resolve("late"), LEAVE_WAIT_MS));
     });
     const kept = (async () => {
       // What it brings has to be on the page before the page is kept.
@@ -52,7 +67,7 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
       return "failed" as const;
     });
     const answer = await Promise.race([kept, patience]);
-    clearTimeout(timer);
+    for (const timer of timers) clearTimeout(timer);
     const { save, notice } = session.state;
     if (answer === "failed" || notice === "device_failed") return "failed";
     const unsure = work.current.size > 0 || save === "saving" || save === "unsaved";
@@ -63,13 +78,12 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     async (go: () => void | Promise<void>) => {
       if (waiting.current) return;
       waiting.current = true;
-      try {
-        const why = await unkept();
-        if (why === null) await go();
-        else setAsked({ why, go: () => void go() });
-      } finally {
-        waiting.current = false;
-      }
+      const why = await unkept();
+      waiting.current = false;
+      // Left another way meanwhile: what would go now is no longer this page.
+      if (!here.current) return;
+      if (why === null) await go();
+      else setAsked({ why, go });
     },
     [unkept],
   );

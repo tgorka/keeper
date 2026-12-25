@@ -173,6 +173,54 @@ describe("leaving a page", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("does not hold anybody up offline, when this device has everything", async () => {
+    vi.useFakeTimers();
+    const { session, onClose } = open();
+    vi.spyOn(session, "flush").mockReturnValue(new Promise(() => undefined));
+    act(() => session.tell({ save: "offline" }));
+    press("Shelf");
+    await act(async () => void (await vi.advanceTimersByTimeAsync(600)));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("can be left while a new page is still being made", async () => {
+    const { onClose, onNewPage } = open([], {
+      onNewPage: vi.fn(() => new Promise<void>(() => undefined)),
+    });
+    expect(onNewPage).not.toHaveBeenCalled();
+    press("More");
+    press("New page");
+    await settle();
+    press("Shelf");
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("does nothing any more when it was left another way meanwhile", async () => {
+    const { session, onClose, unmount } = open();
+    const kept = later<void>();
+    vi.spyOn(session, "flush").mockReturnValue(kept.promise);
+    press("Shelf");
+    unmount();
+    await act(async () => kept.end());
+    await settle();
+    // The shelf may have another page open by now, and that one would be closed.
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("says so when what was asked for fails after all", async () => {
+    const onNewPage = vi.fn(async () => {
+      throw new Error("no drive");
+    });
+    const { session } = open([], { onNewPage });
+    fail(session);
+    press("More");
+    press("New page");
+    fireEvent.click(await screen.findByRole("button", { name: "Leave anyway" }));
+    expect(
+      await screen.findByText("That did not work. Your page is still open here."),
+    ).toBeVisible();
+  });
+
   it("takes a picture along that is still being stored", async () => {
     vi.mocked(pictures.openPicture).mockResolvedValue({ url: "blob:a", width: 100, height: 50 });
     const { session, onClose } = open();
