@@ -232,6 +232,33 @@ describe("two texts nobody can order", () => {
     expect(lost.length).toBeLessThan(60);
   });
 
+  it("know letters again that came to the place a box had stood in", () => {
+    const model = createPageModel(page([band("b1", words("t1", "one two")), band("b2")]));
+    const box = () => model.doc.elements.get(pid("t1")) as PageElement;
+    const typed = (from: string, to: string) => {
+      const [was, is] = [from, to].map((html) =>
+        parsePage(page([band("b1", words("t1", html)), band("b2")])),
+      );
+      return actBetween(was, is, null);
+    };
+    const acts = [typed("one two", "onXe two"), typed("onXe two", "onXYe two")];
+    // Somebody moved the box: its old line stays behind, and a letter typed there meanwhile is in that.
+    model.apply({ kind: "replace", elements: [{ ...box(), band: pid("b2") }] });
+    const husk = `<div id="${pid("t1")}" class="u">`;
+    expect(model.text).toContain(husk);
+    const wordsOf = (text: string) => pageWords(parsePage(text));
+    for (const [came, more] of [
+      ["", "XY"],
+      ["X", "Y"],
+      ["XY", ""],
+    ]) {
+      const text = model.text.replace(husk, husk + came);
+      const done = wordsOf(replay(text, acts));
+      for (const letter of "XY") expect(done.split(letter), `${came}+${more}`).toHaveLength(2);
+      expect(replay(text, acts) === text).toBe(more === "");
+    }
+  });
+
   it("put a new word beside one that begins alike, never inside it", () => {
     const typed = (from: string, to: string, onto: string) => {
       const [was, is] = [from, to].map((html) => parsePage(page([band("b1", words("t1", html))])));
