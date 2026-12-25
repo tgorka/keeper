@@ -50,6 +50,7 @@ function shown(visit: Visit, { isRoot, placeIcon }: VisitListInput) {
     return { icon: placeIcon(stand.id) ?? ("pin" as const), kind: "Feature", title };
   }
   if (stand.at === "answer") return { icon: "search" as const, kind: "Search", title };
+  if (row?.connections) return { icon: "file" as const, kind: "Connections", title };
   if (request.focus === null || isRoot(request.focus)) {
     return { icon: "drive" as const, kind: "Drives", title };
   }

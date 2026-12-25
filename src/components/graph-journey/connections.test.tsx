@@ -201,6 +201,11 @@ it("scrolls a long group independently and moves the bank in threes by pointer o
   expect(group).toHaveAttribute("aria-expanded", "false");
   expect(names()).toHaveLength(1);
   expect(stones()).toHaveLength(1);
+  // The file press opened the Inspector (D-111). Escape closes that first, then Connections.
+  expect(await screen.findByRole("complementary", { name: "Inspector" })).toBeInTheDocument();
+  fireEvent.keyDown(group, { key: "Escape" });
+  expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+  expect(group).toBeInTheDocument();
   fireEvent.keyDown(group, { key: "Escape" });
   await waitFor(() => expect(row(RIVER_IDS.winterLight)).toHaveFocus());
 });
