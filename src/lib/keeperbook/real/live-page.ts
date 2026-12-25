@@ -360,7 +360,7 @@ export class SessionPage extends Someone {
     this.session = await Promise.race([opening, late]);
     this.model = this.session.model;
     if (!this.mustBeLive) return;
-    await until(`${this.core.actor} is live`, () => this.session?.state.live !== false, 20_000);
+    await until(`${this.core.actor} is live`, () => this.session?.state.live !== false, 60_000);
   }
 
   protected handOver(): void {

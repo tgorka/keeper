@@ -73,7 +73,7 @@ export async function told(
   trial: Trial,
   run: () => Promise<void>,
   people = trial.people,
-  withinMs = 60_000,
+  withinMs = 120_000,
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
