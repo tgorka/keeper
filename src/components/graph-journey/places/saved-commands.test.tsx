@@ -448,7 +448,7 @@ describe("the row Command (E02-REQ-13, 14)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close inspector" }));
     await messages();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /^Pinned\. Take the flag of Messages/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Pinned\. Unpin Messages/ }));
     });
     fireEvent.keyDown(screen.getByRole("heading", { name: "Messages" }), { key: "i" });
     expect(panel()).toBeNull();
