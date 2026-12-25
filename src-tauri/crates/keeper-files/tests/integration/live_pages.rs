@@ -1278,11 +1278,11 @@ fn a_draft_is_brought_by_one_joining_first_and_killed() {
     brought_by_one(false, 0..8, true);
 }
 
-/// Nobody opens the file while its edits arrive in their own opening, and before anybody does it is
-/// opened anew, its line gone elsewhere. The device had their row: they are not looked for. The
-/// one that never arrived is brought.
+/// Nobody opens the file while its edits arrive in their own opening, and then it is opened anew,
+/// its line gone elsewhere: they are not looked for, whether it was settled before or is joined
+/// over the row this device had. The one that never arrived is brought.
 #[test]
-fn what_arrived_while_nobody_looked_is_known_from_the_disk() {
+fn what_arrived_while_nobody_looked_is_not_brought_again() {
     let line = |id: &str, words: &str| format!("<div id=\"{id}\" class=\"t\">{words}</div>\n");
     let a_page = format!(
         "<!doctype html>\n<html data-keeper-page=\"1\">\n<section id=\"sec0000001\">\n{}</section>\n",
@@ -1411,6 +1411,58 @@ fn a_draft_that_only_takes_away_is_brought_as_well() {
         tick(&page);
         !tablet.keeps_a_draft()
     });
+}
+
+/// The file is opened anew while this device asks for it, its line gone elsewhere: when the answer
+/// is here, so is the next opening, and only the disk knew before that the edit had arrived.
+#[test]
+fn what_arrived_is_known_though_the_file_is_opened_anew_as_it_is_asked_for() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    drive.faults.unheard.store(true, Ordering::SeqCst);
+    {
+        let mut open = page.lock().expect("session");
+        let at = open.text().find("two").expect("there");
+        let at = u32::try_from(at).expect("length");
+        assert!(open.edit(&[splice_at(at, "Q")], true).accepted);
+        open.suspend();
+    }
+    let replica = Arc::clone(&page.lock().expect("session").source().replica);
+    drop(page);
+    drive.faults.unheard.store(false, Ordering::SeqCst);
+    let layout = Layout::under(drive.state.path());
+    assert!(keeper_files::live_draft::any_kept(&layout));
+    until("the edit is back with its row", || {
+        replica.sync_now();
+        let has = drive.live.live_text(&drive.page);
+        let sent = replica.row_writes("files_live", &drive.page, None);
+        let unheard = replica.row_unheard("files_live", &drive.page);
+        has.is_some_and(|text| text.contains('Q'))
+            && sent.is_ok_and(|sent| sent.pending.is_empty())
+            && unheard.is_ok_and(|unheard| unheard.is_empty())
+    });
+
+    let (server, entry) = (Arc::clone(&drive.live.state), drive.page.clone());
+    let others = move || {
+        let mut server = server.lock().expect("server");
+        let line = "<p id=b>Qtwo</p>\n";
+        let crdt = server.live.get(&entry).expect("open").crdt.clone();
+        let (_, has) = server_merge_yjs(&[], &crdt).expect("its text");
+        assert!(has.contains(line), "{has}");
+        server.checkpoint_live("ana", &entry).expect("saved");
+        let gone = has.replace(line, "") + "<p id=elsewhere>Qtwo</p>\n";
+        server.outside_put(&entry, &gone);
+        server.close_live("ana", &entry, None).expect("closed");
+        server.now_ms += 1_000;
+        server.open_live("ana", &entry).expect("opened");
+    };
+    *drive.faults.as_it_is_opened.lock().expect("faults") = Some(Box::new(others));
+    let (answer, page) = drive.files.join_live(&drive.page, None, Duration::ZERO);
+    let _page = page.expect("live");
+    let said = answer.text.expect("a text");
+    once(&said, "elsewhere");
+    once(&said, "Q");
+    once(&said, "two");
 }
 
 /// Another keeper on the same folder has the draft: the background leaves it alone, and the page
@@ -1862,6 +1914,9 @@ struct Faults {
     no_outbox: AtomicBool,
     /// The server took a commit, and its row has not come back.
     unheard: AtomicBool,
+    /// What others do between the question to open a file and its answer, which this device has
+    /// heard of by then.
+    as_it_is_opened: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Faults {
@@ -2016,7 +2071,25 @@ impl Replica for Both {
         params: Value,
     ) -> Result<CommandResult, ReplicaError> {
         if operation_id.starts_with("files.live_") {
-            self.live.remote_command(operation_id, request_id, params)
+            let others = self.faults.as_it_is_opened.lock().expect("faults").take();
+            let entry = params["payload"]["entry_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let opened = || {
+                let row = self.live.served_row("files_live", &entry).ok().flatten();
+                row.and_then(|row| row.values.get("opened_at_ms")?.as_i64())
+            };
+            let before = opened();
+            let changed = others.map(|others| others()).is_some();
+            let answer = self.live.remote_command(operation_id, request_id, params);
+            if changed {
+                until("the next opening is here", || {
+                    self.live.sync_now();
+                    opened().is_some_and(|now| Some(now) != before)
+                });
+            }
+            answer
         } else {
             self.files.remote_command(operation_id, request_id, params)
         }
