@@ -29,7 +29,8 @@ optimized_for_llm: true
 >
 > The cost is the discipline: a rule earns its place here only if breaking it is
 > expensive and the code does not already prevent it. Everything that is merely
-> useful belongs in `docs/` — `decisions.md` (D-numbered project decisions),
+> useful belongs in `docs/` — `decisions.md` (frozen archive `D-1`..`D-103`) and
+> `decisions/D-NNN-<slug>.md` (`D-104`+, checked by `bun run check:decisions`),
 > `constraints-and-limitations.md`, `sync.md`, `sessions.md`, `release.md`,
 > `settings-keys.md` — and an agent reads those on demand.
 >
