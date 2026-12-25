@@ -7,14 +7,14 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_core::Stream;
 use keeper_files_api::catalogue::DomainTarget;
 use keeper_files_api::live_file::{
     refusal_sentence, LiveCheckpointInput, LiveEditInput, LiveFollowEvent, LiveFollowInput,
-    LiveJoinInput, LiveLeaveInput, LivePresenceAnswer, LivePresenceInput, LiveUndoAnswer,
-    LiveUndoInput,
+    LiveJoinAnswer, LiveJoinInput, LiveLeaveInput, LivePresenceAnswer, LivePresenceInput,
+    LiveUndoAnswer, LiveUndoInput, LiveUnsavedDraft,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::{
@@ -30,12 +30,46 @@ type SessionKey = (String, String, String);
 
 /// The live files keeper's window has open. One for the life of the process: the modules are
 /// bound anew whenever a domain comes or goes, and an open page outlives that.
-#[derive(Default)]
 pub struct LiveRegistry {
-    sessions: Mutex<HashMap<SessionKey, Arc<Mutex<LiveSession>>>>,
+    sessions: Mutex<HashMap<SessionKey, Open>>,
+    /// One window opens a page at a time: two that open one file share its session.
+    joining: Mutex<()>,
+    grace: Duration,
+}
+
+/// One open file and the windows that have it.
+struct Open {
+    session: Arc<Mutex<LiveSession>>,
+    /// How many opened it and did not leave.
+    windows: usize,
+    /// How many follow it. Every window does; its stream ends with it, also when it crashed.
+    following: usize,
+    joined_at: Instant,
+}
+
+/// How long a window that no longer follows its page may take to follow it again.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// The longest token of a window.
+const WRITER_MAX_CHARS: usize = 64;
+
+impl Default for LiveRegistry {
+    fn default() -> Self {
+        Self::with_grace(GRACE)
+    }
 }
 
 impl LiveRegistry {
+    /// A registry that counts a window as gone `grace` after its stream ended.
+    #[must_use]
+    pub fn with_grace(grace: Duration) -> Self {
+        Self {
+            sessions: Mutex::default(),
+            joining: Mutex::default(),
+            grace,
+        }
+    }
+
     fn key(target: &DomainTarget, entry_id: &str) -> SessionKey {
         (
             target.server.clone(),
@@ -44,10 +78,13 @@ impl LiveRegistry {
         )
     }
 
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<SessionKey, Open>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn active_keys_for_domain(&self, server: &str, domain: &str) -> Vec<String> {
-        let guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .iter()
+        self.all()
+            .into_iter()
             .filter(|((s, d, _), _)| s == server && d == domain)
             .filter_map(|(_, session)| {
                 session
@@ -59,36 +96,139 @@ impl LiveRegistry {
     }
 
     fn get(&self, target: &DomainTarget, entry_id: &str) -> Option<Arc<Mutex<LiveSession>>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.map()
             .get(&Self::key(target, entry_id))
-            .cloned()
+            .map(|open| Arc::clone(&open.session))
     }
 
-    fn insert(&self, target: &DomainTarget, entry_id: &str, session: Arc<Mutex<LiveSession>>) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(Self::key(target, entry_id), session);
+    /// Open `entry_id` for one more window: over the session that is there, or else over the
+    /// one `join` makes.
+    fn open_for(
+        &self,
+        target: &DomainTarget,
+        entry_id: &str,
+        source: &Source,
+        unsaved: Option<LiveUnsavedDraft>,
+        join: impl FnOnce(Option<LiveUnsavedDraft>) -> (LiveJoinAnswer, Option<Arc<Mutex<LiveSession>>>),
+    ) -> LiveJoinAnswer {
+        let _joining = self.joining.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = Self::key(target, entry_id);
+        if let Some(there) = self.get(target, entry_id) {
+            let mut session = there.lock().unwrap_or_else(PoisonError::into_inner);
+            let same = Arc::ptr_eq(&session.source().replica, &source.replica);
+            // Counted before its unsaved words go in: they are news to the other windows.
+            let windows = same.then(|| self.count(&key, &there, |open| open.windows += 1));
+            if let Some(windows) = windows.flatten() {
+                session.set_windows(windows);
+                if let Some(answer) = session.join_again(unsaved.clone()) {
+                    return answer;
+                }
+            }
+        }
+        let (answer, session) = join(unsaved);
+        if let Some(session) = session {
+            self.map().insert(
+                key,
+                Open {
+                    session,
+                    windows: 1,
+                    following: 0,
+                    joined_at: Instant::now(),
+                },
+            );
+        }
+        answer
+    }
+
+    /// Change the counts of `session`, while it is the one open under `key`: how many windows
+    /// have it then.
+    fn count(
+        &self,
+        key: &SessionKey,
+        session: &Arc<Mutex<LiveSession>>,
+        change: impl FnOnce(&mut Open),
+    ) -> Option<usize> {
+        let mut map = self.map();
+        let open = map
+            .get_mut(key)
+            .filter(|open| Arc::ptr_eq(&open.session, session))?;
+        let before = open.windows;
+        change(open);
+        if open.windows > before {
+            open.joined_at = Instant::now();
+        }
+        open.windows = open.windows.max(open.following);
+        let windows = open.windows;
+        if windows == 0 {
+            map.remove(key);
+        }
+        Some(windows)
+    }
+
+    /// One window leaves: the session, and whether it was the last to have it.
+    fn leave(
+        &self,
+        target: &DomainTarget,
+        entry_id: &str,
+    ) -> Option<(Arc<Mutex<LiveSession>>, bool)> {
+        let key = Self::key(target, entry_id);
+        let mut map = self.map();
+        let open = map.get_mut(&key)?;
+        open.windows = open.windows.saturating_sub(1);
+        let session = Arc::clone(&open.session);
+        let last = open.windows == 0;
+        if last {
+            map.remove(&key);
+        }
+        Some((session, last))
+    }
+
+    /// A stream of `session` ended with its window still counted: after the grace, whoever does
+    /// not follow is gone, and the page is left with the last of them.
+    async fn forget_the_gone(self: Arc<Self>, key: SessionKey, session: Arc<Mutex<LiveSession>>) {
+        self.count(&key, &session, |open| {
+            open.following = open.following.saturating_sub(1);
+            // Its window counts until the grace is over, also when it was the only one.
+            open.windows = open.windows.max(1);
+        });
+        loop {
+            tokio::time::sleep(self.grace).await;
+            let fresh = self
+                .map()
+                .get(&key)
+                .is_some_and(|open| open.joined_at.elapsed() < self.grace);
+            if !fresh {
+                break;
+            }
+        }
+        let gone = tokio::task::spawn_blocking(move || {
+            let Some(windows) = self.count(&key, &session, |open| open.windows = open.following)
+            else {
+                return;
+            };
+            let mut open = session.lock().unwrap_or_else(PoisonError::into_inner);
+            open.set_windows(windows);
+            if windows == 0 {
+                let remaining = self.active_keys_for_domain(&key.0, &key.1);
+                open.leave(true, &remaining);
+            }
+        });
+        if let Err(error) = gone.await {
+            tracing::error!(%error, "a live page nobody has open was not left");
+        }
     }
 
     fn all(&self) -> Vec<(SessionKey, Arc<Mutex<LiveSession>>)> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.map()
             .iter()
-            .map(|(key, session)| (key.clone(), Arc::clone(session)))
+            .map(|(key, open)| (key.clone(), Arc::clone(&open.session)))
             .collect()
     }
 
     /// How many live files are open.
     #[must_use]
     pub fn open(&self) -> usize {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.map().len()
     }
 
     /// The device holds `held` on `server` from now on. A page whose domain was opened anew goes
@@ -108,10 +248,7 @@ impl LiveRegistry {
                 _ => {
                     open.end();
                     drop(open);
-                    self.sessions
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&key);
+                    self.map().remove(&key);
                 }
             }
         }
@@ -135,13 +272,6 @@ impl LiveRegistry {
                 .unwrap_or_else(PoisonError::into_inner)
                 .came_back();
         }
-    }
-
-    fn remove(&self, target: &DomainTarget, entry_id: &str) -> Option<Arc<Mutex<LiveSession>>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&Self::key(target, entry_id))
     }
 }
 
@@ -190,113 +320,123 @@ fn follow_stream(
             let _ = tx.send(Err(not_open())).await;
             return;
         };
-        let mut watch = {
-            let guard = session_arc.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.source().replica.watch()
-        };
-        let _ = watch.borrow_and_update();
-        // The replica `watch` is of ended: the session goes on over another one, or ends.
-        let mut replica_ended = false;
-        let mut text_seen: Option<u64> = None;
-
-        type FollowFingerprint = (
-            u64,
-            String,
-            u32,
-            bool,
-            bool,
-            Option<String>,
-            Option<String>,
-            Vec<keeper_files_api::live_file::LivePeerVm>,
-        );
-        let entry_id = input.entry_id.clone();
-        let mut last_emitted: Option<FollowFingerprint> = None;
-
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            let session_clone = Arc::clone(&session_arc);
-            let snap = match tokio::task::spawn_blocking(move || {
-                let mut locked = session_clone.lock().unwrap_or_else(PoisonError::into_inner);
-                let snap = locked.sync_from_replica(now_ms());
-                (snap, replica_ended.then(|| locked.source().replica.watch()))
-            })
-            .await
-            {
-                Ok((snap, again)) => {
-                    if let Some(again) = again {
-                        replica_ended = again.has_changed().is_err();
-                        watch = again;
-                    }
-                    snap
-                }
-                Err(_) => return,
-            };
-
-            let key = (
-                snap.doc_version,
-                snap.link_state.clone(),
-                snap.outbox_pending,
-                snap.dirty,
-                snap.no_eligible_writer,
-                snap.refused_code.clone(),
-                snap.message.clone(),
-                snap.peers.clone(),
-            );
-            // Not `text_changed`: whoever reads a change first (a save, an undo) would keep it
-            // from the page.
-            let new_text = text_seen != Some(snap.text_seq);
-            let should_send =
-                new_text || snap.closed || snap.role_lost || last_emitted.as_ref() != Some(&key);
-
-            if should_send {
-                let kind = if snap.closed {
-                    "closed"
-                } else if snap.role_lost {
-                    "role_lost"
-                } else {
-                    "sync"
-                };
-                let event = LiveFollowEvent {
-                    kind: kind.to_owned(),
-                    entry_id: entry_id.clone(),
-                    doc_version: snap.doc_version,
-                    last_applied_edit_id: snap.last_applied_edit_id,
-                    text: new_text.then(|| snap.text.clone()),
-                    base_revision: snap.base_revision.clone(),
-                    dirty: snap.dirty,
-                    role: snap.role,
-                    can_undo: snap.can_undo,
-                    can_redo: snap.can_redo,
-                    no_eligible_writer: snap.no_eligible_writer,
-                    link_state: snap.link_state.clone(),
-                    outbox_pending: snap.outbox_pending,
-                    peers: snap.peers.clone(),
-                    refused_code: snap.refused_code.clone(),
-                    message: snap.message.clone(),
-                };
-                last_emitted = Some(key);
-                text_seen = Some(snap.text_seq);
-                let val = serde_json::to_value(event).unwrap_or(Value::Null);
-                if tx.send(Ok(val)).await.is_err() || snap.closed {
-                    return;
-                }
-            }
-
-            tokio::select! {
-                () = tx.closed() => return,
-                changed = watch.changed(), if !replica_ended => {
-                    replica_ended = changed.is_err();
-                    if !replica_ended {
-                        let _ = watch.borrow_and_update();
-                    }
-                }
-                _ = tick.tick() => {}
-            }
-        }
+        let key = LiveRegistry::key(&input.target, &input.entry_id);
+        registry.count(&key, &session_arc, |open| open.following += 1);
+        follow(&tx, &session_arc, input.entry_id).await;
+        registry.forget_the_gone(key, session_arc).await;
     });
     Box::pin(Channel(rx))
+}
+
+/// Tell `tx` of every change of `session`, until it ends or nobody listens.
+async fn follow(tx: &mpsc::Sender<Reply>, session_arc: &Arc<Mutex<LiveSession>>, entry_id: String) {
+    let mut watch = {
+        let guard = session_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.source().replica.watch()
+    };
+    let _ = watch.borrow_and_update();
+    // The replica `watch` is of ended: the session goes on over another one, or ends.
+    let mut replica_ended = false;
+    let mut text_seen: Option<u64> = None;
+
+    type FollowFingerprint = (
+        u64,
+        String,
+        u32,
+        bool,
+        bool,
+        std::collections::BTreeMap<String, u64>,
+        Option<String>,
+        Option<String>,
+        Vec<keeper_files_api::live_file::LivePeerVm>,
+    );
+    let mut last_emitted: Option<FollowFingerprint> = None;
+
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        let session_clone = Arc::clone(session_arc);
+        let snap = match tokio::task::spawn_blocking(move || {
+            let mut locked = session_clone.lock().unwrap_or_else(PoisonError::into_inner);
+            let snap = locked.sync_from_replica(now_ms());
+            (snap, replica_ended.then(|| locked.source().replica.watch()))
+        })
+        .await
+        {
+            Ok((snap, again)) => {
+                if let Some(again) = again {
+                    replica_ended = again.has_changed().is_err();
+                    watch = again;
+                }
+                snap
+            }
+            Err(_) => return,
+        };
+
+        let key = (
+            snap.doc_version,
+            snap.link_state.clone(),
+            snap.outbox_pending,
+            snap.dirty,
+            snap.no_eligible_writer,
+            snap.applied.clone(),
+            snap.refused_code.clone(),
+            snap.message.clone(),
+            snap.peers.clone(),
+        );
+        // Not `text_changed`: whoever reads a change first (a save, an undo) would keep it
+        // from the page.
+        let new_text = text_seen != Some(snap.text_seq);
+        let should_send =
+            new_text || snap.closed || snap.role_lost || last_emitted.as_ref() != Some(&key);
+
+        if should_send {
+            let kind = if snap.closed {
+                "closed"
+            } else if snap.role_lost {
+                "role_lost"
+            } else {
+                "sync"
+            };
+            let event = LiveFollowEvent {
+                kind: kind.to_owned(),
+                entry_id: entry_id.clone(),
+                doc_version: snap.doc_version,
+                last_applied_edit_id: snap.last_applied_edit_id,
+                applied: snap.applied,
+                text: new_text.then(|| snap.text.clone()),
+                base_revision: snap.base_revision.clone(),
+                dirty: snap.dirty,
+                role: snap.role,
+                can_undo: snap.can_undo,
+                can_redo: snap.can_redo,
+                no_eligible_writer: snap.no_eligible_writer,
+                link_state: snap.link_state.clone(),
+                outbox_pending: snap.outbox_pending,
+                peers: snap.peers.clone(),
+                refused_code: snap.refused_code.clone(),
+                message: snap.message.clone(),
+            };
+            last_emitted = Some(key);
+            text_seen = Some(snap.text_seq);
+            let val = serde_json::to_value(event).unwrap_or(Value::Null);
+            if tx.send(Ok(val)).await.is_err() || snap.closed {
+                return;
+            }
+        }
+
+        tokio::select! {
+            () = tx.closed() => return,
+            changed = watch.changed(), if !replica_ended => {
+                replica_ended = changed.is_err();
+                if !replica_ended {
+                    let _ = watch.borrow_and_update();
+                }
+            }
+            _ = tick.tick() => {}
+        }
+    }
 }
 
 /// Registers all `files.live_*` operations on `bindings`.
@@ -324,14 +464,15 @@ pub(super) fn bind(
                     tokio::task::spawn_blocking(move || {
                         let binding = chosen(&held, &input.target)?;
                         let files = (binding.open)().map_err(|e| internal(&e))?;
-                        let (answer, session) = files.join_live(
+                        let answer = registry.open_for(
+                            &input.target,
                             &input.entry_id,
+                            &files.source,
                             input.unsaved,
-                            DEFAULT_COALESCE_WINDOW,
+                            |unsaved| {
+                                files.join_live(&input.entry_id, unsaved, DEFAULT_COALESCE_WINDOW)
+                            },
                         );
-                        if let Some(session) = session {
-                            registry.insert(&input.target, &input.entry_id, session);
-                        }
                         serde_json::to_value(answer).map_err(|e| internal(&e))
                     })
                     .await
@@ -355,6 +496,11 @@ pub(super) fn bind(
                     }
                     let input: LiveEditInput =
                         serde_json::from_value(raw).map_err(|e| usage(&e.to_string()))?;
+                    if input.writer.as_ref().is_some_and(|writer| {
+                        writer.is_empty() || writer.chars().count() > WRITER_MAX_CHARS
+                    }) {
+                        return Err(usage("a writer is a token of 1 to 64 characters"));
+                    }
                     tokio::task::spawn_blocking(move || {
                         let session = registry
                             .get(&input.target, &input.entry_id)
@@ -362,7 +508,8 @@ pub(super) fn bind(
                         let answer = session
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .edit_at(
+                            .edit_by(
+                                input.writer.as_deref(),
                                 input.base_version,
                                 input.client_edit_id,
                                 &input.splices,
@@ -506,15 +653,18 @@ pub(super) fn bind(
                     let input: LiveLeaveInput =
                         serde_json::from_value(raw).map_err(|e| usage(&e.to_string()))?;
                     tokio::task::spawn_blocking(move || {
-                        let session = registry
-                            .remove(&input.target, &input.entry_id)
+                        let (session, last) = registry
+                            .leave(&input.target, &input.entry_id)
                             .ok_or_else(not_open)?;
                         let remaining = registry
                             .active_keys_for_domain(&input.target.server, &input.target.domain);
-                        let answer = session
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .leave(input.close_if_alone, &remaining);
+                        let mut open = session.lock().unwrap_or_else(PoisonError::into_inner);
+                        let answer = if last {
+                            open.leave(input.close_if_alone, &remaining)
+                        } else {
+                            open.hand_over()
+                        };
+                        drop(open);
                         serde_json::to_value(answer).map_err(|e| internal(&e))
                     })
                     .await
