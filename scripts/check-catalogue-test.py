@@ -461,9 +461,17 @@ def main():
         # 13. The base from git: no tag, a tag before the catalogue, a legacy tag
         # with `catalogue/snapshot.json` (E01-REQ-07 fallback), a sharded tag with
         # `catalogue/modules/*.json`, missing objects, and a run outside a repository.
+        def clean_git_env(ceiling_dir, base_env=None):
+            env = {k: v for k, v in (os.environ if base_env is None else base_env).items() if not k.startswith("GIT_")}
+            env["GIT_CEILING_DIRECTORIES"] = str(ceiling_dir)
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+            env["GIT_CONFIG_SYSTEM"] = os.devnull
+            env["GIT_CONFIG_NOSYSTEM"] = "1"
+            return env
+
         repo = Path(temporary) / "git-repo"
         repo.mkdir()
-        git_env = dict(os.environ, GIT_CEILING_DIRECTORIES=temporary)
+        git_env = clean_git_env(temporary)
 
         def git(*args):
             subprocess.run(
@@ -586,6 +594,48 @@ def main():
             encoding="utf-8",
         )
         run_check(bad_root, base_path, False, "duplicate operation id 'app.alpha'", "duplicate op id RED")
+
+        # 15. Inherited GIT_* variables (such as GIT_DIR exported by a worktree git hook)
+        # must be stripped so throwaway git fixtures never touch the caller repository.
+        canary = Path(temporary) / "canary-repo"
+        scratch = Path(temporary) / "scratch-repo"
+        canary.mkdir()
+        scratch.mkdir()
+
+        def run_git_in(target, env, *args):
+            return subprocess.run(
+                ["git", "-C", str(target), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                 "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                check=True, capture_output=True, text=True, env=env,
+            ).stdout.strip()
+
+        safe_env = clean_git_env(temporary)
+        run_git_in(canary, safe_env, "init", "-q", "-b", "main")
+        (canary / "README").write_text("canary\n", encoding="utf-8")
+        run_git_in(canary, safe_env, "add", "README")
+        run_git_in(canary, safe_env, "commit", "-q", "-m", "canary base")
+        canary_head = run_git_in(canary, safe_env, "rev-parse", "HEAD")
+
+        polluted_env = dict(
+            os.environ,
+            GIT_DIR=str(canary / ".git"),
+            GIT_WORK_TREE=str(canary),
+            GIT_INDEX_FILE=str(canary / ".git" / "index"),
+        )
+        isolated_env = clean_git_env(temporary, polluted_env)
+        assert "GIT_DIR" not in isolated_env
+        assert "GIT_WORK_TREE" not in isolated_env
+        assert "GIT_INDEX_FILE" not in isolated_env
+
+        run_git_in(scratch, isolated_env, "init", "-q", "-b", "main")
+        (scratch / "probe").write_text("scratch\n", encoding="utf-8")
+        run_git_in(scratch, isolated_env, "add", "probe")
+        run_git_in(scratch, isolated_env, "commit", "-q", "-m", "scratch base")
+        run_git_in(scratch, isolated_env, "tag", "v0.9.9")
+
+        assert run_git_in(canary, safe_env, "config", "--get", "core.bare") == "false"
+        assert run_git_in(canary, safe_env, "rev-parse", "HEAD") == canary_head
+        assert run_git_in(canary, safe_env, "tag", "--list") == ""
 
     print("catalogue self-tests passed")
 

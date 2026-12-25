@@ -46,10 +46,17 @@ pre-push:
             --all-targets -- -D warnings
         fi
     - name: frontend-tests
-      run: bun run test
+      # git exports GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE into pre-push hooks
+      # (especially from linked worktrees); clear them so tests creating throwaway
+      # repositories never touch the caller's checkout.
+      run: |
+        for name in $(git rev-parse --local-env-vars); do unset "$name"; done
+        bun run test
     - name: design
       # The Keeper Room identity lives in roughly 4% of the pixels, so it cannot
       # be defended by review. This recomputes the contrast of every token
       # against every surface of its own theme and bans the patterns the palette
       # was cleaned of. It caught a shipped AA failure the first time it ran.
-      run: bun run check:design
+      run: |
+        for name in $(git rev-parse --local-env-vars); do unset "$name"; done
+        bun run check:design
