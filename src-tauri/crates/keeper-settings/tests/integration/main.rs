@@ -1,6 +1,7 @@
 mod bridge;
 mod connections;
 mod home;
+mod home_choose;
 mod identity;
 mod left_out;
 mod models_hydrate;

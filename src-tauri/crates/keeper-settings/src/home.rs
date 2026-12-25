@@ -8,17 +8,21 @@
 
 use std::collections::BTreeSet;
 
-use keeper_ports::Replica;
+use keeper_ports::{Replica, CONFLICT};
 use keeper_settings_api::home::{
     device_only_named, parse_card, parse_channels, parse_features, resolve, Card, Channel,
-    DeviceFacts, HomeFault, Layer, LayerKind, Origin, OriginKind, ResolvedFeature, Stage, CARD_KEY,
-    CHANNELS_KEY, FEATURES_KEY,
+    ChannelsDoc, DeviceFacts, Feature, FeaturesDoc, HomeFault, Layer, LayerKind, Origin,
+    OriginKind, ResolvedFeature, Stage, CARD_KEY, CHANNELS_KEY, FEATURES_KEY,
 };
+use keeper_settings_api::home_edit::HomeScope;
 use keeper_settings_api::write::DomainKind;
+use keeper_settings_api::Refusal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ts_rs::TS;
 
+use crate::left_out::is_here;
+use crate::publish::{connected, held, Target, TABLE};
 use crate::seed::row_text;
 use crate::SettingsError;
 
@@ -57,6 +61,115 @@ pub struct HomeVm {
     /// Every domain this device opens: personal, group, then general.
     pub drives: Vec<HomeDriveVm>,
     pub faults: Vec<HomeFaultVm>,
+    /// Whether and how this person may change their own channel and features
+    /// in Home (story home-2.1).
+    pub choices: HomeChoicesVm,
+}
+
+/// Whether and how this person may change their own channel and features in Home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeChoicesVm {
+    pub channels: HomeChoiceStateVm,
+    pub features: HomeChoiceStateVm,
+    /// The channel explicitly chosen in the person's own document for all devices.
+    #[ts(type = "\"latest\" | \"nightly\" | null")]
+    pub channel_all: Option<Channel>,
+    /// The channel explicitly chosen in the person's own document for this device.
+    #[ts(type = "\"latest\" | \"nightly\" | null")]
+    pub channel_device: Option<Channel>,
+    /// Features explicitly set in the person's own document (all devices and/or this device).
+    pub feature_own: Vec<HomeFeatureOwnVm>,
+}
+
+/// Explicit personal choices for one feature, by scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeFeatureOwnVm {
+    pub id: String,
+    #[ts(type = "\"latest\" | \"nightly\" | \"off\" | null")]
+    pub all: Option<Stage>,
+    #[ts(type = "\"latest\" | \"nightly\" | \"off\" | null")]
+    pub device: Option<Stage>,
+}
+
+/// Whether one of the person's own documents (`channels` or `features`) may be
+/// changed in Home right now, and how its latest change stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeChoiceStateVm {
+    pub allowed: bool,
+    /// Why it cannot be changed here; `null` when it may.
+    pub reason: Option<String>,
+    /// Waiting, publishing, or refused status of the latest change made here.
+    pub status: Option<HomeChoiceStatusVm>,
+}
+
+/// Publication state of the latest choice made in Home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum HomeChoiceStatusKind {
+    Waiting,
+    Publishing,
+    Refused,
+}
+
+/// Status line for a personal home document's latest change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeChoiceStatusVm {
+    pub state: HomeChoiceStatusKind,
+    pub sentence: String,
+}
+
+/// A settings file on the person's own drive that holds unpublished changes (P1-REQ-08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeSettingsFileVm {
+    pub domain: String,
+    /// Drive-relative path, e.g. `settings/alpha-features.toml`.
+    pub path: String,
+}
+
+/// One change a person asks for in Home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[ts(export)]
+pub enum HomeChoice {
+    Channel {
+        #[ts(type = "\"all\" | \"device\"")]
+        scope: HomeScope,
+        #[ts(type = "\"latest\" | \"nightly\" | null")]
+        channel: Option<Channel>,
+    },
+    Feature {
+        feature: String,
+        #[ts(type = "\"all\" | \"device\"")]
+        scope: HomeScope,
+        #[ts(type = "\"latest\" | \"nightly\" | \"off\" | null")]
+        stage: Option<Stage>,
+    },
+}
+
+/// What became of a person's choice in Home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HomeChoiceOutcomeVm {
+    pub accepted: bool,
+    pub sentence: Option<String>,
+    pub file: Option<HomeSettingsFileVm>,
 }
 
 impl HomeVm {
@@ -196,13 +309,30 @@ impl From<Origin> for HomeFrom {
 /// Reads keeper's home from `domains` as `device` sees it.
 #[must_use]
 pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
+    read_with_personal(domains, device, None)
+}
+
+/// Reads keeper's home from `domains` as `device` sees it, overlaying any
+/// waiting personal documents and computing whether this person may change
+/// their own channel and features in Home.
+#[must_use]
+pub fn read_with_personal(
+    domains: &[DomainSource<'_>],
+    device: &DeviceFacts,
+    personal_target: Option<&Target<'_>>,
+) -> HomeVm {
     let mut faults = Vec::new();
     let mut layers = Vec::new();
     let mut drives = Vec::new();
-    let personal = domains
+    let personal_count = domains
         .iter()
         .filter(|source| source.kind == DomainKind::Personal)
         .count();
+    let mut personal_channels: Option<ChannelsDoc> = None;
+    let mut personal_features: Option<FeaturesDoc> = None;
+    let mut personal_channels_fault: Option<String> = None;
+    let mut personal_features_fault: Option<String> = None;
+
     for source in domains {
         let kind = match source.kind {
             DomainKind::General => LayerKind::Organisation,
@@ -212,7 +342,7 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
         let rows = rows(source, &mut faults);
         // A person may be a member of someone else's personal domain, and the
         // kind does not say whose it is: of several, none is applied.
-        if kind == LayerKind::Person && personal > 1 {
+        if kind == LayerKind::Person && personal_count > 1 {
             faults.push(fault(
                 source,
                 ROWS,
@@ -220,15 +350,30 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
                     .to_owned(),
             ));
         } else {
+            let waiting = (kind == LayerKind::Person)
+                .then_some(personal_target)
+                .flatten()
+                .filter(|target| target.source.database == source.domain)
+                .map(|target| target.waiting);
+            let ch =
+                document_with_waiting(source, &rows, CHANNELS_KEY, waiting, &mut faults, |text| {
+                    parse_channels(text, kind)
+                });
+            let feat =
+                document_with_waiting(source, &rows, FEATURES_KEY, waiting, &mut faults, |text| {
+                    parse_features(text, kind)
+                });
+            if kind == LayerKind::Person {
+                personal_channels_fault = ch.1;
+                personal_features_fault = feat.1;
+                personal_channels = ch.0.clone();
+                personal_features = feat.0.clone();
+            }
             layers.push(Layer {
                 domain: source.domain.to_owned(),
                 kind,
-                channels: document(source, &rows, CHANNELS_KEY, &mut faults, |text| {
-                    parse_channels(text, kind)
-                }),
-                features: document(source, &rows, FEATURES_KEY, &mut faults, |text| {
-                    parse_features(text, kind)
-                }),
+                channels: ch.0,
+                features: feat.0,
             });
         }
         drives.push((
@@ -255,6 +400,16 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
     if organisation.is_none() {
         hidden_views.push(HOME_VIEW.to_owned());
     }
+    let choices = choices_vm(
+        organisation.is_some(),
+        personal_count,
+        personal_target,
+        device,
+        personal_channels.as_ref(),
+        personal_features.as_ref(),
+        personal_channels_fault.as_deref(),
+        personal_features_fault.as_deref(),
+    );
     HomeVm {
         organisation,
         channel: resolved.channel,
@@ -278,7 +433,176 @@ pub fn read(domains: &[DomainSource<'_>], device: &DeviceFacts) -> HomeVm {
             .map(|(source, card)| drive(source, card))
             .collect(),
         faults,
+        choices,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choices_vm(
+    has_organisation: bool,
+    personal_count: usize,
+    personal_target: Option<&Target<'_>>,
+    device: &DeviceFacts,
+    personal_channels: Option<&ChannelsDoc>,
+    personal_features: Option<&FeaturesDoc>,
+    channels_fault: Option<&str>,
+    features_fault: Option<&str>,
+) -> HomeChoicesVm {
+    let channel_all = personal_channels.and_then(ChannelsDoc::own_all);
+    let channel_device = personal_channels.and_then(|doc| doc.own_device(device));
+    let feature_own = personal_features.map_or_else(Vec::new, |doc| {
+        Feature::ALL
+            .into_iter()
+            .filter_map(|feature| {
+                let all = doc.own_all(feature);
+                let dev = doc.own_device(device, feature);
+                (all.is_some() || dev.is_some()).then(|| HomeFeatureOwnVm {
+                    id: feature.id().to_owned(),
+                    all,
+                    device: dev,
+                })
+            })
+            .collect()
+    });
+
+    let blocked = |reason: Option<&str>| {
+        let state = HomeChoiceStateVm {
+            allowed: false,
+            reason: reason.map(str::to_owned),
+            status: None,
+        };
+        HomeChoicesVm {
+            channels: state.clone(),
+            features: state,
+            channel_all,
+            channel_device,
+            feature_own: feature_own.clone(),
+        }
+    };
+
+    if !has_organisation {
+        return blocked(None);
+    }
+    if personal_count > 1 {
+        return blocked(Some(
+            "This device opens more than one personal drive, so keeper cannot tell which is yours.",
+        ));
+    }
+    let Some(target) = personal_target else {
+        let reason = if personal_count == 0 {
+            Some("You do not have a personal drive on this device yet, so you cannot change these settings here.")
+        } else {
+            None
+        };
+        return blocked(reason);
+    };
+    if target.removed {
+        return blocked(Some(
+            "This device was removed from the server and no longer syncs.",
+        ));
+    }
+    if !is_here(target.source.replica.as_ref()) {
+        return blocked(Some(
+            "Your drive's settings are not on this device yet. They come with its next sync.",
+        ));
+    }
+
+    HomeChoicesVm {
+        channels: choice_state_for_key(target, CHANNELS_KEY, channels_fault),
+        features: choice_state_for_key(target, FEATURES_KEY, features_fault),
+        channel_all,
+        channel_device,
+        feature_own,
+    }
+}
+
+fn choice_state_for_key(
+    target: &Target<'_>,
+    key: &'static str,
+    parse_fault: Option<&str>,
+) -> HomeChoiceStateVm {
+    let status = doc_status(target, key);
+    let delegated = target.delegated.iter().any(|k| k == key);
+    if !delegated {
+        let what = if key == CHANNELS_KEY {
+            "channel"
+        } else {
+            "features"
+        };
+        return HomeChoiceStateVm {
+            allowed: false,
+            reason: Some(format!(
+                "You may not change your {what}. The operator of your keeper server can allow it."
+            )),
+            status,
+        };
+    }
+    if let Some(fault) = parse_fault {
+        return HomeChoiceStateVm {
+            allowed: false,
+            reason: Some(format!("{fault} Nothing can be changed until it is fixed.")),
+            status,
+        };
+    }
+    HomeChoiceStateVm {
+        allowed: true,
+        reason: None,
+        status,
+    }
+}
+
+pub(crate) fn doc_status(target: &Target<'_>, key: &'static str) -> Option<HomeChoiceStatusVm> {
+    if held(target.waiting, key).ok().flatten().is_some() {
+        return Some(if connected(target.source) {
+            HomeChoiceStatusVm {
+                state: HomeChoiceStatusKind::Publishing,
+                sentence: "Publishing…".to_owned(),
+            }
+        } else {
+            HomeChoiceStatusVm {
+                state: HomeChoiceStatusKind::Waiting,
+                sentence: "Waiting. It is published when this device is online.".to_owned(),
+            }
+        });
+    }
+    let writes = target.source.replica.row_writes(TABLE, key, None).ok()?;
+    if !writes.pending.is_empty() {
+        return Some(if connected(target.source) {
+            HomeChoiceStatusVm {
+                state: HomeChoiceStatusKind::Publishing,
+                sentence: "Publishing…".to_owned(),
+            }
+        } else {
+            HomeChoiceStatusVm {
+                state: HomeChoiceStatusKind::Waiting,
+                sentence: "Waiting. It is published when this device is online.".to_owned(),
+            }
+        });
+    }
+    let refused = writes.refused.first()?;
+    let what = if key == CHANNELS_KEY {
+        "channel"
+    } else {
+        "features"
+    };
+    let sentence = match refused.rejection.code.as_str() {
+        CONFLICT => {
+            "Not published. These settings were changed elsewhere first. Make your change again."
+                .to_owned()
+        }
+        code if code == Refusal::ConfigNotDelegated.code()
+            || code == Refusal::ConfigWriterRefused.code() =>
+        {
+            format!(
+                "Not published. You may not change your {what}. The operator of your keeper server can allow it."
+            )
+        }
+        _ => "Not published. The server did not accept this change.".to_owned(),
+    };
+    Some(HomeChoiceStatusVm {
+        state: HomeChoiceStatusKind::Refused,
+        sentence,
+    })
 }
 
 /// The views no shown feature has, each once.
@@ -343,23 +667,45 @@ fn document<T>(
     faults: &mut Vec<HomeFaultVm>,
     parse: impl FnOnce(&str) -> Result<T, HomeFault>,
 ) -> Option<T> {
-    let row = rows
-        .iter()
-        .find(|row| row.get("key").and_then(Value::as_str) == Some(key))?;
-    let parsed = row_text(row, |blob| source.replica.cached_blob(blob))
-        .map_err(|err| {
-            tracing::debug!(domain = source.domain, key, error = %err, "home: row not read");
-            match err {
-                SettingsError::Replica(_) => "This document could not be read on this device.",
-                _ => "This document has no readable text.",
-            }
-            .to_owned()
-        })
-        .and_then(|text| {
-            parse(&text)
-                .map(|document| (document, device_only_named(&text)))
-                .map_err(|refused| refused.to_string())
-        });
+    document_with_waiting(source, rows, key, None, faults, parse).0
+}
+
+/// Like [`document`], preferring a waiting local file over the replica row when
+/// present (so offline changes made on this device are shown right away), and
+/// also returning the parse fault sentence if the document failed to parse.
+fn document_with_waiting<T>(
+    source: &DomainSource<'_>,
+    rows: &[Map<String, Value>],
+    key: &str,
+    waiting_dir: Option<&std::path::Path>,
+    faults: &mut Vec<HomeFaultVm>,
+    parse: impl FnOnce(&str) -> Result<T, HomeFault>,
+) -> (Option<T>, Option<String>) {
+    let waiting_text = waiting_dir.and_then(|dir| held(dir, key).ok().flatten().map(|w| w.text));
+    let raw: Result<String, String> = match waiting_text {
+        Some(text) => Ok(text),
+        None => {
+            let Some(row) = rows
+                .iter()
+                .find(|row| row.get("key").and_then(Value::as_str) == Some(key))
+            else {
+                return (None, None);
+            };
+            row_text(row, |blob| source.replica.cached_blob(blob)).map_err(|err| {
+                tracing::debug!(domain = source.domain, key, error = %err, "home: row not read");
+                match err {
+                    SettingsError::Replica(_) => "This document could not be read on this device.",
+                    _ => "This document has no readable text.",
+                }
+                .to_owned()
+            })
+        }
+    };
+    let parsed = raw.and_then(|text| {
+        parse(&text)
+            .map(|document| (document, device_only_named(&text)))
+            .map_err(|refused| refused.to_string())
+    });
     match parsed {
         // A device switch the document names is ignored, and named (CO/AD-2);
         // the rest of the document applies.
@@ -369,11 +715,11 @@ fn document<T>(
                     .into_iter()
                     .map(|named| fault(source, key, named.to_string())),
             );
-            Some(document)
+            (Some(document), None)
         }
         Err(sentence) => {
-            faults.push(fault(source, key, sentence));
-            None
+            faults.push(fault(source, key, sentence.clone()));
+            (None, Some(sentence))
         }
     }
 }
