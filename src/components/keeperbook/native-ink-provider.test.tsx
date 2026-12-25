@@ -16,6 +16,7 @@ function layer() {
     dried: vi.fn(),
     hide: vi.fn(),
     release: vi.fn(),
+    subscribe: vi.fn(() => () => {}),
   } satisfies NativeWetInk;
 }
 

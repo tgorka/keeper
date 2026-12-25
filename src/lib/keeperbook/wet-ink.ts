@@ -35,6 +35,11 @@ export interface NativeWetInk {
    * style, one with a pen. Read at every pen down; while it is `false` the page draws the wet stroke itself.
    */
   readonly drawing: boolean;
+  /**
+   * Hears whenever `drawing` may have become another: the layer went away or came back, refused a style, or belongs to another
+   * page now. The page draws on by itself when that happens under a stroke. Answers how to stop.
+   */
+  subscribe(listener: () => void): () => void;
   /** Sent when the tool, the zoom or the layout changes, never while the pen is down. */
   setStyle(style: WetInkStyle): void;
   /** The dry stroke is on the page's canvas: the layer clears once that frame is on the screen. */

@@ -303,6 +303,10 @@ mod catalogue_types {
         pub link_state: String,
         pub peers: Vec<LivePeerVm>,
         pub doc_version: u64,
+        /// For each writer heard (the last 32), its highest `client_edit_id` the
+        /// document holds, as long as the file stays open in this core.
+        #[serde(default)]
+        pub applied: std::collections::BTreeMap<String, u64>,
         pub message: Option<String>,
     }
 
@@ -323,6 +327,11 @@ mod catalogue_types {
         /// and RPC delivery never duplicates or drops an in-flight edit.
         #[serde(default)]
         pub client_edit_id: u64,
+        /// The window that edits: a token of its own, at most 64 characters.
+        /// `client_edit_id` then counts within it, and `applied` answers for
+        /// it; `last_applied_edit_id` is of the edits without a writer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub writer: Option<String>,
         pub splices: Vec<LiveTextSplice>,
         /// When true (blur, close, save), push coalesced edits immediately without waiting for the
         /// 250 ms coalesce window.
@@ -336,6 +345,10 @@ mod catalogue_types {
     pub struct LiveEditAnswer {
         pub doc_version: u64,
         pub last_applied_edit_id: u64,
+        /// For each writer heard (the last 32), its highest `client_edit_id` the
+        /// document holds, as long as the file stays open in this core.
+        #[serde(default)]
+        pub applied: std::collections::BTreeMap<String, u64>,
         pub accepted: bool,
         /// Present when rebased onto a newer version, refused, or `files_live.resync`; omitted on
         /// the clean fast path (`base_version == prev_doc_version`) to avoid copying large text.
@@ -389,6 +402,10 @@ mod catalogue_types {
         pub text: String,
         pub doc_version: u64,
         pub last_applied_edit_id: u64,
+        /// For each writer heard (the last 32), its highest `client_edit_id` the
+        /// document holds, as long as the file stays open in this core.
+        #[serde(default)]
+        pub applied: std::collections::BTreeMap<String, u64>,
         pub dirty: bool,
         pub no_eligible_writer: bool,
         pub message: Option<String>,
@@ -454,6 +471,10 @@ mod catalogue_types {
         pub entry_id: String,
         pub doc_version: u64,
         pub last_applied_edit_id: u64,
+        /// For each writer heard (the last 32), its highest `client_edit_id` the
+        /// document holds, as long as the file stays open in this core.
+        #[serde(default)]
+        pub applied: std::collections::BTreeMap<String, u64>,
         /// Present when the live document's materialized text changed from remote/outside merges.
         pub text: Option<String>,
         pub base_revision: String,

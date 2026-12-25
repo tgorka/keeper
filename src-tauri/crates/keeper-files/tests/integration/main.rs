@@ -15,6 +15,8 @@ mod organise;
 mod outside;
 mod phone;
 mod readers;
+#[cfg(feature = "module")]
+mod relying;
 mod review;
 mod sync_view;
 mod text;

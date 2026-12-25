@@ -735,6 +735,7 @@ mod tests {
             parts_sent: 0,
             parts_skipped: 0,
             held: false,
+            revision: None,
         };
         let t = tally(&[
             report(PutOutcome::Accepted),

@@ -13,7 +13,7 @@ import type { NativeWetInk, WetInkStyle } from "./wet-ink";
 let line: Promise<unknown> = Promise.resolve();
 
 /** The page the one layer belongs to. A page that opened later has taken it from the one before. */
-let holder: { heard(): void } | null = null;
+let holder: { heard(): void; tell(): void } | null = null;
 
 /** How the layer stands, as far as its newest word says. */
 let layer: WetInkStateVm = { on: false, seq: 0 };
@@ -80,12 +80,20 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
   /** The layer's state when the last style went out: it is sent again once for each newer one, never in a circle. */
   let askedAt = -1;
 
+  const listeners = new Set<() => void>();
+
   const self = {
+    tell: () => {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    },
     /** The layer came back by itself, from behind another app: it is given the style it may have missed. */
     heard: () => {
       if (up && layer.on && !taken && !sending && style && layer.seq !== askedAt) {
         send(style);
       }
+      self.tell();
     },
   };
   const mine = () => up && holder === self;
@@ -106,7 +114,9 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
     });
   };
 
+  const last = holder;
   holder = self;
+  last?.tell();
   // Without its later words nobody would know when the layer goes: then it is not used at all.
   const heard = await listening();
   if (!heard || holder !== self || !(await say({ kind: "start" })) || holder !== self) {
@@ -117,6 +127,10 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
     get drawing() {
       // A look without a pen is taken too, and draws nothing.
       return mine() && layer.on && taken && style?.pen != null;
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
     },
     setStyle: (next) => {
       // A page that was hidden let the layer go and takes it again, unless another page has it.
@@ -157,6 +171,7 @@ export async function nativeWetInk(): Promise<NativeWetInk | null> {
       if (holder === self) {
         holder = null;
       }
+      self.tell();
     },
   };
 }
