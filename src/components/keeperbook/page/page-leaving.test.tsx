@@ -77,6 +77,26 @@ describe("a button that is held down", () => {
     expect(keep).toBeInTheDocument();
   });
 
+  it("is followed when only its menu moves, before the finger can be lifted", async () => {
+    open();
+    press("More");
+    const button = screen.getByRole("button", { name: "Left-handed" });
+    const menu = button.closest<HTMLElement>("[data-radix-popper-content-wrapper]");
+    const shift = (of: HTMLElement) =>
+      Number.parseFloat((of.style.translate || "0").split(" ")[0] ?? "0");
+    let moved = 0;
+    vi.spyOn(button, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(900 + moved + shift(button), 100, 200, 44),
+    );
+    // No frame comes: the machine is busy.
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+    fireEvent.pointerDown(button);
+    moved = -80;
+    menu?.style.setProperty("transform", "translate(1px, 1px)");
+    await act(async () => undefined);
+    expect(button.getBoundingClientRect().x).toBe(900);
+  });
+
   it("stays under the finger while the bar around it changes", () => {
     const { session } = open();
     const undo = screen.getByRole("button", { name: "Paper, Dots" });
@@ -384,28 +404,23 @@ describe("what changes between a decision and its writing", () => {
 });
 
 describe("a notice and more than one hand", () => {
-  it("follows the pen that writes and no palm beside it", () => {
+  it("follows the place the surface tells, and no other pointer", () => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(768);
     const { session } = open();
     fail(session);
     const paper = screen.getByTestId("surface");
-    const point = (kind: "pointerDown" | "pointerMove", pointerId: number, clientY: number) => {
-      const event = createEvent[kind](paper);
-      Object.defineProperties(event, {
-        pointerId: { value: pointerId },
-        clientY: { value: clientY },
-      });
-      fireEvent(paper, event);
-    };
     const edge = () => (screen.getByRole("alert").className.includes("top-[") ? "top" : "bottom");
-    point("pointerDown", 3, 300);
+    act(() => surface.props?.onNib?.({ x: 500, y: 300 }));
     act(() => surface.props?.onGesture?.("stroke"));
-    point("pointerMove", 3, 700);
+    act(() => surface.props?.onNib?.({ x: 500, y: 700 }));
     expect(edge()).toBe("top");
-    point("pointerDown", 10, 320);
-    point("pointerMove", 10, 60);
+    for (const kind of ["pointerDown", "pointerMove"] as const) {
+      const palm = createEvent[kind](paper);
+      Object.defineProperties(palm, { pointerId: { value: 10 }, clientY: { value: 60 } });
+      fireEvent(paper, palm);
+    }
     expect(edge()).toBe("top");
-    point("pointerMove", 3, 90);
+    act(() => surface.props?.onNib?.({ x: 500, y: 90 }));
     expect(edge()).toBe("bottom");
   });
 });

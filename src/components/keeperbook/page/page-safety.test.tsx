@@ -1,6 +1,6 @@
 import { act, createEvent, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type fakeSession, strokeOn } from "./test/fake-session";
+import { type fakeSession, strokeOn, textOn } from "./test/fake-session";
 import { callsOf, surface } from "./test/fake-surface";
 import { ADA, freshDevice, key, LEO, open, press } from "./test/open-page";
 
@@ -239,21 +239,24 @@ describe("people and the board", () => {
 
   it("does not cover the box one is about to type in with a notice", () => {
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(768);
-    const { session } = open();
+    const { session } = open([textOn(5, "ab")]);
     act(() => session.tell({ save: "failed", notice: "failed" }));
     const place = () => (screen.getByRole("alert").className.includes("top-[") ? "top" : "bottom");
     key("t");
     const tap = (clientY: number) => {
-      const paper = screen.getByTestId("surface");
-      const down = createEvent.pointerDown(paper);
-      Object.defineProperty(down, "clientY", { value: clientY });
-      fireEvent(paper, down);
+      act(() => surface.props?.onNib?.({ x: 100, y: clientY }));
       act(() => surface.props?.onPlaceText?.({ x: 100, y: clientY }));
     };
     tap(300);
     expect(place()).toBe("bottom");
     tap(700);
     expect(place()).toBe("top");
+    // A box that is there already is opened by the page itself.
+    const words = screen.getByText("ab");
+    const click = createEvent.click(words);
+    Object.defineProperty(click, "clientY", { value: 90 });
+    fireEvent(words, click);
+    expect(place()).toBe("bottom");
   });
 
   it("still tells a fault on the board", () => {

@@ -529,15 +529,9 @@ function OpenPage(props: KeeperbookPageProps) {
     },
     [root],
   );
-  /** The pointer that came down on the paper last, and whether it does something there but move the page. */
-  const nib = useRef<{ readonly id: number; y: number } | null>(null);
-  const drawing = useRef(false);
-
   const lastGesture = useRef<SurfaceGesture | null>(null);
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
-      drawing.current = gesture !== null && gesture !== "pan" && gesture !== "zoom";
-      if (drawing.current && nib.current !== null) clearNotice(nib.current.y);
       if (gesture !== null) {
         doings.current += 1;
         closeMenu();
@@ -549,13 +543,16 @@ function OpenPage(props: KeeperbookPageProps) {
       }
       lastGesture.current = gesture;
     },
-    [closeMenu, clearNotice],
+    [closeMenu],
   );
-  // A box that was opened by a tap is where words are about to stand.
-  const tapped = edited !== null && (edited.isNew || edited.at !== null) ? edited.key : null;
-  useEffect(() => {
-    if (tapped !== null && nib.current !== null) clearNotice(nib.current.y);
-  }, [tapped, clearNotice]);
+  // The surface tells where a new box is put; a box that is there already is opened here.
+  const openTapped = useCallback(
+    (id: string, at: { readonly x: number; readonly y: number }) => {
+      clearNotice(at.y);
+      openBox(id, at);
+    },
+    [clearNotice, openBox],
+  );
 
   const changeRows = useCallback(
     (rows: number) => {
@@ -871,21 +868,11 @@ function OpenPage(props: KeeperbookPageProps) {
             onDown(event.target);
             const { target } = event;
             if (!(target instanceof Element)) return;
-            const paper = target.closest('[aria-label="Writing area"]') !== null;
-            // While something is drawn, whatever else comes down is a palm or another finger.
-            if (!drawing.current && paper && target.closest('button, [role="textbox"]') === null) {
-              nib.current = { id: event.pointerId, y: event.clientY };
-            }
             if (!editing || !root?.contains(target)) return;
             const own = target.closest(
               '[data-text-bar], [data-keeperbook-stays], [role="textbox"]',
             );
             if (own === null) commitText.current?.();
-          }}
-          onPointerMoveCapture={(event) => {
-            if (nib.current?.id !== event.pointerId) return;
-            nib.current.y = event.clientY;
-            if (drawing.current) clearNotice(event.clientY);
           }}
           onPointerMove={(event) => {
             if (event.pointerType !== "mouse" || event.buttons !== 0 || !hidden || root === null)
@@ -967,6 +954,7 @@ function OpenPage(props: KeeperbookPageProps) {
                 onSelectionBounds={setSelectionBox}
                 onSelectionLost={() => tell("This selection changed. Select it again.")}
                 onSay={tell}
+                onNib={({ y }) => clearNotice(y)}
                 onGesture={onGesture}
                 onRoom={(rows) => say(rowsWords(rows))}
                 onView={setView}
@@ -1038,7 +1026,7 @@ function OpenPage(props: KeeperbookPageProps) {
                       element={element}
                       top={topOf(doc, element)}
                       opens={tool === "text" && writable}
-                      onOpen={openBox}
+                      onOpen={openTapped}
                       onHeight={onHeight}
                     />
                   ),

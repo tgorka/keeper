@@ -75,6 +75,11 @@ export function usePress(): {
       settle();
       frame = requestAnimationFrame(follow);
     });
+    // A menu is placed a moment after it was drawn. Its own move is followed at once, for on a busy machine the finger may
+    // be lifted before the next frame.
+    const menu = pressed.closest("[data-radix-popper-content-wrapper]");
+    const moves = new MutationObserver(settle);
+    if (menu !== null) moves.observe(menu, { attributes: true, attributeFilter: ["style"] });
     const end = (after: number) => {
       clearTimeout(timer.current);
       timer.current = setTimeout(() => {
@@ -90,6 +95,7 @@ export function usePress(): {
     window.addEventListener("blur", over);
     return () => {
       cancelAnimationFrame(frame);
+      moves.disconnect();
       window.removeEventListener("pointerup", lifted, true);
       window.removeEventListener("pointercancel", over, true);
       window.removeEventListener("click", over, true);
