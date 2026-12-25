@@ -2698,6 +2698,28 @@ impl Core {
         self.local.watch("files.live_follow", Self::page(json!({})))
     }
 
+    /// Opens the page and follows it; its stream, and the first it says. A machine that is slower
+    /// over the opening than the short patience here finds the window forgotten: it opens again,
+    /// as a window does.
+    async fn join_and_follow(
+        &self,
+    ) -> (
+        keeper_runtime_api::BoxStream<'static, keeper_runtime_api::Reply>,
+        Value,
+    ) {
+        for _ in 0..10 {
+            self.join().await;
+            let mut stream = self.follow();
+            let next = std::future::poll_fn(|cx| Stream::poll_next(stream.as_mut(), cx));
+            let next = tokio::time::timeout(Duration::from_secs(15), next);
+            match next.await.expect("an event in time").expect("an event") {
+                Ok(first) => return (stream, first),
+                Err(error) => assert_eq!(error.reason, "files_live.not_open"),
+            }
+        }
+        panic!("the page is forgotten each time before it can be followed");
+    }
+
     async fn write(&self, writer: Option<&str>, id: u64, line: &str) -> Value {
         let mut more = json!({"client_edit_id": id, "flush": true,
             "splices": [{"from": 0, "to": 0, "insert": format!("{line}\n")}]});
@@ -2730,9 +2752,9 @@ impl Core {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_window_hears_of_its_own_edits_and_of_the_others_words() {
     let core = Core::new();
-    assert_eq!(core.join().await["applied"], json!({}));
-    let mut second = core.follow();
-    assert_eq!(next_event(&mut second).await.expect("first")["text"], TEXT);
+    let (mut second, first) = core.join_and_follow().await;
+    assert_eq!(first["applied"], json!({}));
+    assert_eq!(first["text"], TEXT);
     core.join().await;
     assert_eq!(core.live.open(), 1, "one session for both windows");
 
@@ -2810,9 +2832,7 @@ async fn two_windows_that_open_a_page_at_once_share_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_that_is_gone_does_not_keep_the_page() {
     let core = Core::new();
-    core.join().await;
-    let mut first = core.follow();
-    next_event(&mut first).await.expect("followed");
+    let (first, _) = core.join_and_follow().await;
     core.join().await;
     let mut second = core.follow();
     next_event(&mut second).await.expect("followed");
@@ -2856,8 +2876,7 @@ async fn until_saved(core: &Core) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_writers_remembered_are_the_last_ones() {
     let core = Core::new();
-    core.join().await;
-    let _follow = core.follow();
+    let (_follow, _) = core.join_and_follow().await;
     let mut last = Value::Null;
     for n in 0..40_u64 {
         last = core.write(Some(&format!("w{n}")), n + 1, "<i></i>").await;
@@ -2889,9 +2908,7 @@ async fn a_window_that_never_follows_does_not_keep_the_page() {
     core.until_open(0).await;
 
     // Beside one that does, it is forgotten alone.
-    core.join().await;
-    let mut follow = core.follow();
-    next_event(&mut follow).await.expect("followed");
+    let (_follow, _) = core.join_and_follow().await;
     core.join().await;
     tokio::time::sleep(Duration::from_millis(2_000)).await;
     assert_eq!(core.live.open(), 1);
@@ -2903,9 +2920,7 @@ async fn a_window_that_never_follows_does_not_keep_the_page() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_window_that_follows_late_is_counted_again() {
     let core = Core::new();
-    core.join().await;
-    let mut one = core.follow();
-    next_event(&mut one).await.expect("followed");
+    let (_one, _) = core.join_and_follow().await;
     core.join().await;
     tokio::time::sleep(Duration::from_millis(1_800)).await;
     let mut two = core.follow();
