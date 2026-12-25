@@ -16,7 +16,6 @@ import {
   restoreBands,
   sameContent,
   samePlace,
-  takeBack,
 } from "./ops";
 import { newElementId } from "./page-model";
 import { htmlTokens, sanitizeHtml } from "./sanitize";
@@ -318,15 +317,17 @@ function again(
   }
   // Somebody took away what I changed: a change beats a removal.
   if (now === null) return after;
-  let [from, to] = [before, after];
-  if (from.type === "text" && to.type === "text" && now.type === "text") {
-    // The words by themselves, the rest of the box as any other element.
-    const html = arrived ? now.html : carryWords(from.html, to.html, now.html);
-    now = { ...now, html };
-    from = { ...from, html };
-    to = { ...to, html };
-  }
-  return takeBack(to, from, now) ?? now;
+  // As the model takes back only what is still this person's, as a whole (KB/AD-9): an element somebody changed since at
+  // least as often is theirs in place, shape and look, and the act does not pick parts out of it.
+  const whole = after.rev > now.rev ? after : now;
+  if (before.type !== "text" || after.type !== "text" || now.type !== "text") return whole;
+  // The words go for themselves: they are merged letter by letter, and raise no revision.
+  const html =
+    arrived || before.html === after.html
+      ? now.html
+      : carryWords(before.html, after.html, now.html);
+  if (html === (whole as typeof now).html) return whole;
+  return Object.assign(withRev(whole, whole.rev), { html });
 }
 
 export interface Replay {

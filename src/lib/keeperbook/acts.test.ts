@@ -74,14 +74,18 @@ describe("acts done again", () => {
     expect(ids(replay(moved.text, mine.acts))).toContain(pid("s1"));
   });
 
-  it("change what I changed and leave what somebody else did to the same element", () => {
+  it("judge an element as a whole, as undo does: the higher revision, theirs where both are alike", () => {
     const mine = writing(red("red", stroke("s1")));
     const now = mine.model.doc.elements.get(pid("s1")) as PageElement;
     mine.act({ kind: "replace", elements: [{ ...now, ink: "red" } as PageElement] });
     const theirs = createPageModel(red("red", stroke("s1")));
     theirs.apply({ kind: "replace", elements: [strokeElement("s1", "b2")] });
-    const both = parsePage(replay(theirs.text, mine.acts)).elements.get(pid("s1"));
-    expect(both).toMatchObject({ ink: "red", band: pid("b2") });
+    const kept = () => parsePage(replay(theirs.text, mine.acts)).elements.get(pid("s1"));
+    expect(kept()).toMatchObject({ ink: "blue", band: pid("b2"), rev: 2 });
+    // Changed once more here it is the newer one, and no part of the other is picked into it.
+    const again = mine.model.doc.elements.get(pid("s1")) as PageElement;
+    mine.act({ kind: "replace", elements: [{ ...again, ink: "green" } as PageElement] });
+    expect(kept()).toMatchObject({ ink: "green", band: pid("b1"), rev: 3 });
     // Removed by them, changed by me: a change beats a removal.
     expect(ids(replay(red(), mine.acts))).toContain(pid("s1"));
   });

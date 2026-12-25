@@ -16,12 +16,13 @@ import type { LiveFileSession } from "@/components/viewers/live/live-session";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { type Erased, type PageAct, replay, revisionOf, type Stood, together } from "../acts";
-import { parsePage, writeElement } from "../format";
+import { parsePage, withRev, writeElement } from "../format";
 import { sameContent, samePlace } from "../ops";
 import { foldName, isConflictCopy } from "../page-name";
 import {
   PAGE_ROOMY_BYTES,
   type PageDoc,
+  type PageElement,
   type PageModel,
   type PageNotice,
   type PagePeer,
@@ -503,15 +504,15 @@ export class Page {
   private mend(was: PageDoc): void {
     const { doc, text } = this.inner;
     if (this.recent.length === 0 || doc === was || !this.writable) return;
-    const mine = new Map<string, Stood>();
+    const mine = new Set<string>();
     for (const { act } of this.recent) {
       for (const { id, after } of act.elements) {
         if (after === null) mine.delete(id);
-        else mine.set(id, after);
+        else mine.add(id);
       }
     }
     const elements: PageAct["elements"][number][] = [];
-    for (const [id, after] of mine) {
+    for (const id of mine) {
       const [before, now] = [was.elements.get(id), doc.elements.get(id)];
       if (before === undefined || before === now) continue;
       // Gone without a trace somebody erased it; letters of it left behind, a merge did.
@@ -524,8 +525,9 @@ export class Page {
         !(samePlace(now, before) && sameContent(now, before));
       if (!torn && !mixed) continue;
       delete this.erased[id];
-      const stood = now === undefined ? null : { band: now.band, line: writeElement(now) };
-      elements.push({ id, before: stood, after });
+      const its = (one: PageElement): Stood => ({ band: one.band, line: writeElement(one) });
+      const mended = now === undefined ? before : withRev(before, now.rev + 1);
+      elements.push({ id, before: now === undefined ? null : its(now), after: its(mended) });
     }
     if (elements.length === 0) return;
     const act: PageAct = { elements };
