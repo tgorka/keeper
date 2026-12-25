@@ -5282,6 +5282,11 @@ impl ExportReceiptVm {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum ConfigTierVm {
+    /// `<drive>/settings/keeper.toml` — this person's own drive, every device.
+    DriveShared,
+    /// `<drive>/settings/keeper.toml` `[device.<id or name>]` — this person's
+    /// own drive, this device.
+    DriveDevice,
     /// `~/.keeper/keeper.toml` — this user, every machine, every folder.
     UserGlobal,
     /// `~/.keeper/keeper.<host>.toml` — this user, this machine only.
@@ -5418,11 +5423,12 @@ impl ConfigLayersVm {
             .into_iter()
             .map(|(key, source)| {
                 let tier = ConfigTierVm::of(source.tier);
+                let phrase = tier.phrase(&key, &source);
                 ConfigOverrideVm {
                     key,
                     tier,
                     path: source.path.display().to_string(),
-                    source: tier.phrase(&source),
+                    source: phrase,
                     folder: source.folder,
                 }
             })
@@ -5474,6 +5480,8 @@ impl ConfigTierVm {
     fn of(tier: crate::config::LayerTier) -> Self {
         use crate::config::LayerTier;
         match tier {
+            LayerTier::DriveShared => Self::DriveShared,
+            LayerTier::DriveDevice => Self::DriveDevice,
             LayerTier::UserGlobal => Self::UserGlobal,
             LayerTier::UserGlobalMachine => Self::UserGlobalMachine,
             LayerTier::AccountShared => Self::AccountShared,
@@ -5497,9 +5505,11 @@ impl ConfigTierVm {
     /// account layer names the account and where the file lives in its
     /// repository — host and path — and says the clone on disk is not the
     /// place to edit: every sync puts the repository's copy back.
-    fn phrase(self, source: &crate::config::LayerSource) -> String {
+    fn phrase(self, key: &str, source: &crate::config::LayerSource) -> String {
         let folder = source.folder.as_deref();
         match (self, folder) {
+            (Self::DriveShared, _) => drive_phrase(key, "for every device"),
+            (Self::DriveDevice, _) => drive_phrase(key, "for this device"),
             (Self::UserGlobal, _) => "your settings file, for every machine and folder".to_owned(),
             (Self::UserGlobalMachine, _) => "your settings file for this machine".to_owned(),
             (Self::AccountShared, _) => account_phrase(source, "for every device"),
@@ -5530,6 +5540,14 @@ impl ConfigTierVm {
                 "a folder's own settings file, for this machine".to_owned()
             }
         }
+    }
+}
+
+fn drive_phrase(key: &str, reach: &str) -> String {
+    if keeper_settings_api::keys::applies_at_next_start(key) {
+        format!("settings/keeper.toml on your drive, {reach} (applies at the next start)")
+    } else {
+        format!("settings/keeper.toml on your drive, {reach}")
     }
 }
 
@@ -5591,6 +5609,7 @@ fn fault_kind(kind: &crate::config::LayerFaultKind) -> &'static str {
         K::MainFolderMissing => "mainFolderMissing",
         K::MainFolderNotADirectory => "mainFolderNotADirectory",
         K::MainFolderNotAProfile => "mainFolderNotAProfile",
+        K::MultiplePersonalDomains => "multiplePersonalDomains",
     }
 }
 
@@ -9519,6 +9538,60 @@ mod tests {
             let folded =
                 ConfigLayersVm::new(Vec::new(), Vec::new(), None).with_folder_faults(Vec::new());
             assert_eq!(plain, folded);
+        }
+
+        #[test]
+        fn drive_layers_name_the_file_reach_and_startup_only_note() {
+            let vm = ConfigLayersVm::new(
+                vec![
+                    (
+                        "recording.fps".to_owned(),
+                        source(
+                            LayerTier::DriveShared,
+                            "alpha/settings/keeper.toml",
+                            Some("alpha"),
+                        ),
+                    ),
+                    (
+                        "debug.mode".to_owned(),
+                        source(
+                            LayerTier::DriveShared,
+                            "alpha/settings/keeper.toml",
+                            Some("alpha"),
+                        ),
+                    ),
+                    (
+                        "hotkey.global".to_owned(),
+                        source(
+                            LayerTier::DriveDevice,
+                            "alpha/settings/keeper.toml",
+                            Some("alpha"),
+                        ),
+                    ),
+                ],
+                vec![LayerFault::late(
+                    LayerFaultKind::MultiplePersonalDomains,
+                    PathBuf::from("settings/keeper.toml"),
+                    "This device opens more than one personal drive, so settings/keeper.toml is not read from any of them.".to_owned(),
+                )],
+                None,
+            );
+            assert_eq!(vm.overrides[0].tier, ConfigTierVm::DriveShared);
+            assert_eq!(
+                vm.overrides[0].source,
+                "settings/keeper.toml on your drive, for every device"
+            );
+            assert_eq!(vm.overrides[1].tier, ConfigTierVm::DriveShared);
+            assert_eq!(
+                vm.overrides[1].source,
+                "settings/keeper.toml on your drive, for every device (applies at the next start)"
+            );
+            assert_eq!(vm.overrides[2].tier, ConfigTierVm::DriveDevice);
+            assert_eq!(
+                vm.overrides[2].source,
+                "settings/keeper.toml on your drive, for this device (applies at the next start)"
+            );
+            assert_eq!(vm.faults[0].kind, "multiplePersonalDomains");
         }
     }
 }

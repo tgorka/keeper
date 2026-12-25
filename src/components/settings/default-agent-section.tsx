@@ -23,6 +23,7 @@ import { FileControlled } from "@/components/settings/config-source-section";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { useAgentSessionsStore } from "@/lib/stores/agent-sessions";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { defaultAgentStore, useDefaultAgentStore } from "@/lib/stores/default-agent";
 
 export const DEFAULT_AGENT_TITLE = "Default agent";
@@ -38,6 +39,7 @@ export function DefaultAgentSection({ open }: { open: boolean }) {
   const readError = useDefaultAgentStore((s) => s.readError);
   const saveError = useDefaultAgentStore((s) => s.saveError);
   const saving = useDefaultAgentStore((s) => s.saving);
+  const locked = useSettingLocked("agents.default");
   const agents = useAgentSessionsStore((s) =>
     [...new Set(s.rows.map((row) => row.agentActor))].join("\n"),
   );
@@ -89,7 +91,7 @@ export function DefaultAgentSection({ open }: { open: boolean }) {
           void defaultAgentStore.getState().choose(value === NONE ? null : value);
         }}
         aria-label={DEFAULT_AGENT_TITLE}
-        disabled={saving}
+        disabled={saving || locked}
         className="gap-2"
       >
         <div className="flex items-center gap-2">

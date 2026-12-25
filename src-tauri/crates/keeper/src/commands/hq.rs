@@ -8,6 +8,7 @@ command_domain! {
         hq_ipc::hq_domains_unsubscribe,
         hq_ipc::home_subscribe,
         hq_ipc::home_unsubscribe,
+        home_choose_ipc::home_choose,
         jobs_ipc::jobs_subscribe,
         jobs_ipc::jobs_unsubscribe,
         jobs_ipc::jobs_placement,

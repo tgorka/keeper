@@ -23,6 +23,7 @@ import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
 import { acceleratorFromEvent, formatAccelerator } from "@/lib/hotkey";
 import type { HotkeyVm } from "@/lib/ipc/client";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 /** The unset-state label: the binding ships unset — no chord is registered
@@ -136,6 +137,7 @@ export function UnsetShortcutRow({
   };
 
   const unset = hotkey !== undefined && hotkey.accelerator === "";
+  const locked = useSettingLocked(settingKey);
 
   return (
     <>
@@ -179,7 +181,7 @@ export function UnsetShortcutRow({
             variant="outline"
             size="xs"
             aria-label={`Change ${noun} shortcut`}
-            disabled={hotkey === undefined || capturing}
+            disabled={hotkey === undefined || capturing || locked}
             onClick={() => {
               setError(null);
               setCapturing(true);
@@ -192,7 +194,7 @@ export function UnsetShortcutRow({
             variant="outline"
             size="xs"
             aria-label={`Clear ${noun} shortcut`}
-            disabled={hotkey === undefined || unset || capturing}
+            disabled={hotkey === undefined || unset || capturing || locked}
             onClick={() => applyWrite(clear())}
           >
             Clear

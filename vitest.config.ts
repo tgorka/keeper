@@ -3,6 +3,15 @@ import path from "node:path";
 import react from "@vitejs/plugin-react";
 import { configDefaults, defineConfig } from "vitest/config";
 
+// `git push` runs the hooks with the repository's own address in the environment, and from a linked
+// worktree that address is absolute. A test that makes a repository of its own would then commit to,
+// and reconfigure, the one that is being pushed. The workers take their environment from here.
+for (const name of Object.keys(process.env)) {
+  if (/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|COMMON_DIR|PREFIX|NAMESPACE)$/.test(name)) {
+    delete process.env[name];
+  }
+}
+
 // Vitest 4 does not read `VITEST_MAX_WORKERS` natively; honor it here and cap the
 // default below raw core count so high-core machines do not spawn dozens of heavy
 // jsdom workers concurrently.

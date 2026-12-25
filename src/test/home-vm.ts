@@ -1,4 +1,15 @@
-import type { HomeVm } from "@/lib/ipc/client";
+import type { HomeChoicesVm, HomeVm } from "@/lib/ipc/client";
+
+export function homeChoices(parts: Partial<HomeChoicesVm> = {}): HomeChoicesVm {
+  return {
+    channels: { allowed: false, reason: null, status: null },
+    features: { allowed: false, reason: null, status: null },
+    channelAll: null,
+    channelDevice: null,
+    featureOwn: [],
+    ...parts,
+  };
+}
 
 /** The home of a device in an organisation: nothing hidden, no drives. A test names what differs. */
 export function homeVm(parts: Partial<HomeVm> = {}): HomeVm {
@@ -11,6 +22,7 @@ export function homeVm(parts: Partial<HomeVm> = {}): HomeVm {
     hiddenViews: [],
     drives: [],
     faults: [],
+    choices: homeChoices(),
     ...parts,
   };
 }

@@ -579,6 +579,13 @@ fn the_view_serializes_in_the_shape_the_window_reads() {
                 "key": "keeper/features.toml",
                 "sentence": "The stage of \"notes\" must be \"latest\", \"nightly\" or \"off\".",
             }],
+            "choices": {
+                "channels": { "allowed": false, "reason": "You do not have a personal drive on this device yet, so you cannot change these settings here.", "status": null },
+                "features": { "allowed": false, "reason": "You do not have a personal drive on this device yet, so you cannot change these settings here.", "status": null },
+                "channelAll": null,
+                "channelDevice": null,
+                "featureOwn": [],
+            },
         })
     );
     assert_eq!(features.as_array().map(Vec::len), Some(12));

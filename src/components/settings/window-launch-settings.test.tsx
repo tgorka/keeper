@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { WindowLaunchSettings } from "@/components/settings/window-launch-settings";
 import type { StartView } from "@/lib/ipc/client";
+import { configLayersStore } from "@/lib/stores/config-layers";
 import { openFilesPrefStore, resetOpenFilesPrefForTest } from "@/lib/stores/open-files-pref";
 
 const startViewGet = vi.hoisted(() => vi.fn<() => Promise<StartView>>());
@@ -23,6 +24,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
 
 beforeEach(() => {
   resetOpenFilesPrefForTest();
+  configLayersStore.setState({ layers: null, error: null });
   startViewGet.mockReset().mockResolvedValue("journey");
   startViewSet.mockReset().mockResolvedValue(undefined);
   startFullscreenGet.mockReset().mockResolvedValue(true);
@@ -72,5 +74,35 @@ describe("WindowLaunchSettings (C1-REQ-08, C1-REQ-12)", () => {
 
     const riverRadio = await screen.findByRole("radio", { name: "River" });
     await waitFor(() => expect(riverRadio).toBeChecked());
+  });
+
+  it("names settings/keeper.toml and offers no change when the drive file decides a launch setting (E04-REQ-17)", async () => {
+    configLayersStore.setState({
+      layers: {
+        overrides: [
+          {
+            key: "ui.start_fullscreen",
+            tier: "driveShared",
+            path: "alpha/settings/keeper.toml",
+            folder: "alpha",
+            source:
+              "settings/keeper.toml on your drive, for every device (applies at the next start)",
+          },
+        ],
+        faults: [],
+        mainFolder: null,
+        summary: "1 setting is set by a file.",
+      },
+      error: null,
+    });
+    render(<WindowLaunchSettings open />);
+
+    const fullscreenSwitch = screen.getByRole("switch", { name: "Start full screen" });
+    const windowSwitch = screen.getByRole("switch", { name: "Open files in a separate window" });
+    await waitFor(() => expect(windowSwitch).toBeEnabled());
+    expect(fullscreenSwitch).toBeDisabled();
+    const badge = screen.getByText("Set by settings/keeper.toml");
+    expect(badge.getAttribute("aria-label")).toContain("alpha/settings/keeper.toml");
+    expect(badge.getAttribute("aria-label")).toContain("applies at the next start");
   });
 });

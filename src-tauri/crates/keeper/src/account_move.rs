@@ -26,10 +26,14 @@ use keeper_core::registry;
 use keeper_files::log::{LogSent, LogWait};
 use keeper_files::readonly::Writes;
 use keeper_hq_client::Hq;
+use keeper_ports::Unit;
 use keeper_settings::move_once::{self, Input, Records};
+use keeper_settings::records::VALUES;
+use keeper_settings::seed::{self, SeedOutcome};
 use keeper_settings::{bridge, device, identity, moved, Settings};
 use keeper_settings_api::record::{Device, OfferKind};
 use keeper_settings_api::travel::Travel;
+use tauri::AppHandle;
 
 use crate::account_ipc::{manifest_base, DRIVES_MANIFEST, MATRIX_MANIFEST, PROVIDERS_MANIFEST};
 use crate::account_settings::{Mine, RecordCatalog, RecordTable};
@@ -51,6 +55,86 @@ fn now_ms() -> i64 {
 /// commits nothing more there.
 pub(crate) fn has_moved(data_dir: &Path, account_id: &str) -> bool {
     move_once::has_moved(&RecordTable { data_dir }, account_id)
+}
+
+/// Whether this device has finished (or been adopted past) one-time
+/// organisation template seeding for `account_id`.
+pub(crate) fn has_seeded(data_dir: &Path, account_id: &str) -> bool {
+    seed::has_seeded(&RecordTable { data_dir }, account_id)
+}
+
+/// Mark a new device as waiting for organisation templates so an interrupted
+/// sign-in or delayed template pull is never mistaken for an upgraded device.
+pub(crate) fn mark_pending(data_dir: &Path, account_id: &str) {
+    if let Err(error) = seed::mark_pending(&RecordTable { data_dir }, account_id) {
+        tracing::warn!(%error, "seed: could not record pending seed state");
+    }
+}
+
+/// Mark an account that was already in use before this release as seeded
+/// (P2-REQ-04), without touching a new device already marked pending.
+pub(crate) fn adopt_existing(data_dir: &Path, account_id: &str, already_in_use: bool) {
+    match seed::adopt_existing(&RecordTable { data_dir }, account_id, already_in_use) {
+        Ok(true) => {
+            tracing::info!(
+                account_id,
+                "seed: existing device marked seeded without altering settings"
+            );
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "seed: could not mark existing device as seeded");
+        }
+    }
+}
+
+/// Clear the device-local seed mark on sign-out so a later sign-in on this
+/// device may seed missing keys.
+pub(crate) fn clear_seeded(data_dir: &Path, account_id: &str) {
+    let key = seed::marker(account_id);
+    if let Err(error) = registry::delete_setting(data_dir, &key) {
+        tracing::warn!(%error, %key, "seed: the seed mark was not cleared on sign-out");
+    }
+}
+
+/// Cheap readiness check for the `Hq::changes()` watcher: returns `true` only
+/// when `account_id` still needs either its initial move or its one-time
+/// template seeding AND the required replica grants have arrived. When no
+/// general domain exists yet, returns `false` once moved so unrelated replica
+/// ticks never trigger redundant syncs.
+pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> bool {
+    if has_seeded(data_dir, account_id) {
+        return false;
+    }
+    let Some((domain, _)) = personal(hq) else {
+        return false;
+    };
+    let Some(link) = hq.domain_link(&domain) else {
+        return false;
+    };
+    let source = &link.source;
+    // Subscribe the person's settings unit if needed so its first pull arrives.
+    if let Err(error) = source
+        .replica
+        .subscribe(Unit::of("settings_owner", &source.actor))
+    {
+        tracing::warn!(%error, "seed: could not subscribe personal settings unit");
+        return false;
+    }
+    let personal_ready = source
+        .replica
+        .granted(VALUES, "settings_owner")
+        .is_ok_and(|owners| owners.iter().any(|owner| owner == &source.actor));
+    if !personal_ready {
+        return false;
+    }
+    if !has_moved(data_dir, account_id) {
+        return true;
+    }
+    let Some(general) = hq.general_source() else {
+        return false;
+    };
+    seed::templates_here(general.replica.as_ref(), &general.database).unwrap_or(false)
 }
 
 /// A synced setting changed on this device (the settings observer): once
@@ -214,12 +298,66 @@ fn catalog_of(
     }
 }
 
+/// Run one-time organisation template seeding when both the person's records
+/// and the general domain's `config_values` are wholly here, then drive live
+/// in-memory state for any newly applied keys.
+fn try_seed(
+    app: Option<&AppHandle>,
+    hq: &Hq,
+    linked: &Linked,
+    platform: &Arc<dyn Platform>,
+    data_dir: &Path,
+    catalog: &settings_sync::Catalog,
+    account_id: &str,
+) {
+    let table = RecordTable { data_dir };
+    if seed::has_seeded(&table, account_id) {
+        return;
+    }
+    let tr = RecordCatalog(catalog);
+    let general = hq.general_source();
+    let general_ref = general
+        .as_ref()
+        .map(|g| (g.replica.as_ref(), g.database.as_str()));
+    let class = crate::account_ipc::device_class().as_str();
+    let now = now_ms();
+    let outcome = registry::with_observer_suppressed(|| {
+        seed::seed_once(
+            &linked.settings,
+            general_ref,
+            &table,
+            &tr,
+            account_id,
+            class,
+            now,
+        )
+    });
+    match outcome {
+        Ok(SeedOutcome::Seeded(seeded)) => {
+            tracing::info!(
+                person = seeded.person,
+                device = seeded.device,
+                pins = seeded.pins,
+                applied = seeded.applied.len(),
+                "seed: seeded missing settings from organisation templates"
+            );
+            crate::account_settings::apply_live_effects(app, platform, data_dir, &seeded.applied);
+        }
+        Ok(SeedOutcome::Already | SeedOutcome::Waiting) => {}
+        Err(error) => {
+            tracing::warn!(%error, "seed: organisation templates could not be seeded; trying again later");
+        }
+    }
+}
+
 /// A moved device's record work on every sync (blocking), which needs no
 /// forge: run before the repository is reached, so a device whose forge is
 /// unreachable still writes its records. Its noted changes are written,
-/// then the records applied (never heard as changes of its own), then its
+/// then the records applied (never heard as changes of its own), then
+/// one-time organisation templates seeded if still pending, then its
 /// drives, providers, Matrix accounts and drive roles kept as records.
 pub(crate) fn records(
+    app: Option<&AppHandle>,
     platform: &Arc<dyn Platform>,
     data_dir: &Path,
     account_id: &str,
@@ -244,11 +382,17 @@ pub(crate) fn records(
     let synced = registry::with_observer_suppressed(|| {
         moved::sync(&linked.settings, &table, &tr, account_id, now)
     });
+    match synced {
+        Ok(applied) => {
+            crate::account_settings::apply_live_effects(app, platform, data_dir, &applied.applied);
+            try_seed(app, &hq, &linked, platform, data_dir, &catalog, account_id);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "move: this device's records were not synced");
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     crate::wire::agent_settings_maybe_changed();
-    if let Err(error) = synced {
-        tracing::warn!(%error, "move: this device's records were not synced");
-    }
     if let Some(mine) = &mine {
         write_offers(&linked, data_dir, account_id, slug, mine, now);
     }
@@ -477,14 +621,15 @@ fn keep_device_restore(
     }
 }
 
-/// Forget this device's move state for `account_id` when another person
-/// signs in on it: they move their own part of their own repository.
+/// Forget this device's move and seed state for `account_id` when another
+/// person signs in on it or the account is forgotten.
 pub(crate) fn forget(data_dir: &Path, account_id: &str) {
     for key in [
         move_once::marker(account_id),
         moved::changed_key(account_id),
         bridge::base_key(account_id),
         bound_key(account_id),
+        seed::marker(account_id),
     ] {
         if let Err(error) = registry::delete_setting(data_dir, &key) {
             tracing::warn!(%error, %key, "account: the previous person's move state stayed");
@@ -495,9 +640,12 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
 /// Converge's step 5b (blocking): move this device's part into the person's
 /// domain from the clone already on disk if it has not moved (keeper no
 /// longer fetches the repository, and the bridge from older devices has
-/// ended). `None` when no personal domain is linked here yet, or the move
+/// ended), then seed missing settings from the organisation's templates once
+/// available. `None` when no personal domain is linked here yet, or the move
 /// did not complete (it runs again next sync).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
+    app: Option<&AppHandle>,
     platform: &Arc<dyn Platform>,
     data_dir: &Path,
     clone: &Path,
@@ -511,11 +659,15 @@ pub(crate) fn step(
     let catalog = catalog_of(platform, data_dir, account_id, None)?;
     let table = RecordTable { data_dir };
     let settings = &linked.settings;
+    let now = now_ms();
 
     if !move_once::has_moved(&table, account_id) {
+        // Record pending seed state BEFORE `move_once::run` sets `moved = "1"`
+        // so an interrupted sign-in or delayed template pull is never mistaken
+        // for an existing device upgraded from an older release.
+        mark_pending(data_dir, account_id);
         let tr = RecordCatalog(&catalog);
         let travel = Travel::contract();
-        let now = now_ms();
         // Read before the restore applies the records over the table: an
         // unpushed change here is this device's own, and wins (D-26).
         let (local, base) = local_and_base(data_dir, &catalog, account_id);
@@ -538,12 +690,17 @@ pub(crate) fn step(
         let restored = registry::with_observer_suppressed(|| {
             crate::account_restore::restore_records(settings, data_dir, &catalog, account_id)
         });
+        match &restored {
+            Ok(done) => {
+                crate::account_settings::apply_live_effects(app, platform, data_dir, &done.applied);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "move: the records could not be restored first");
+                return None;
+            }
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::wire::agent_settings_maybe_changed();
-        if let Err(error) = restored {
-            tracing::warn!(%error, "move: the records could not be restored first");
-            return None;
-        }
         if first {
             let marker = keeper_settings::restore::marker(account_id);
             if let Err(error) = registry::delete_setting(data_dir, &marker) {
@@ -581,12 +738,26 @@ pub(crate) fn step(
         if let Err(error) = settings.reconcile(now) {
             tracing::warn!(%error, "move: refused writes were not reconciled");
         }
-        if let Err(error) = registry::with_observer_suppressed(|| settings.apply(&table, &tr)) {
-            tracing::warn!(%error, "move: the records were not applied");
+        match registry::with_observer_suppressed(|| settings.apply(&table, &tr)) {
+            Ok(applied) => {
+                crate::account_settings::apply_live_effects(
+                    app,
+                    platform,
+                    data_dir,
+                    &applied.applied,
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "move: the records were not applied");
+            }
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::wire::agent_settings_maybe_changed();
     }
+
+    // Seed missing keys from the organisation's templates once both the
+    // person's records and the general domain's `config_values` are here.
+    try_seed(app, &hq, &linked, platform, data_dir, &catalog, account_id);
 
     // A device with a `settings_devices` record moved: never older, for
     // itself or for the others, whatever its frozen repository file says.
@@ -697,5 +868,120 @@ pub(crate) fn send_log(data_dir: &Path, account_id: &str, bundle: &[u8]) -> LogU
         Ok(LogSent::Waiting(LogWait::Cutover)) => LogUploadVm::waits_for_cutover(),
         Ok(LogSent::Waiting(LogWait::NoDrive)) => LogUploadVm::waits_for_drive(),
         Err(error) => failed(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use keeper_ports::Replica;
+    use keeper_settings::seed::{self, SeedOutcome, SeedState, SETTINGS};
+    use keeper_settings::Table;
+    use keeper_testkit::hub::Hub;
+    use serde_json::{Map, Value};
+
+    fn put_template(hub: &Hub, key: &str, toml_text: &str) {
+        let mut row = Map::new();
+        row.insert("key".to_owned(), Value::String(key.to_owned()));
+        row.insert("dir".to_owned(), Value::String("alpha".to_owned()));
+        row.insert(
+            "value".to_owned(),
+            Value::String(serde_json::to_string(toml_text).expect("encode json")),
+        );
+        row.insert("value_blob".to_owned(), Value::Null);
+        row.insert("revision".to_owned(), Value::from(1));
+        row.insert("issuer".to_owned(), Value::String("admin".to_owned()));
+        row.insert("updated_at_ms".to_owned(), Value::from(1_000));
+        hub.put("config_values", row);
+    }
+
+    #[test]
+    fn shell_seed_lifecycle_marks_pending_adopts_existing_and_clears_on_sign_out_and_forget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = RecordTable {
+            data_dir: dir.path(),
+        };
+
+        // Upgraded device: moved on an older release, unmarked -> adopted as Done.
+        table.set(&move_once::marker("old"), "1").expect("moved");
+        adopt_existing(dir.path(), "old", true);
+        assert!(has_seeded(dir.path(), "old"));
+
+        // Sign-out clears the seeded mark.
+        clear_seeded(dir.path(), "old");
+        assert!(!has_seeded(dir.path(), "old"));
+        assert_eq!(seed::state(&table, "old"), SeedState::Unmarked);
+
+        // New device: marked pending before move, survives restart adoption,
+        // and cleared completely by forget.
+        mark_pending(dir.path(), "fresh");
+        table.set(&move_once::marker("fresh"), "1").expect("moved");
+        adopt_existing(dir.path(), "fresh", true);
+        assert_eq!(seed::state(&table, "fresh"), SeedState::Pending);
+        assert!(!has_seeded(dir.path(), "fresh"));
+
+        forget(dir.path(), "fresh");
+        assert!(!has_moved(dir.path(), "fresh"));
+        assert_eq!(seed::state(&table, "fresh"), SeedState::Unmarked);
+    }
+
+    #[test]
+    fn shell_seeding_coerces_shapes_skips_malformed_values_and_updates_live_debug_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let platform: Arc<dyn Platform> = Arc::new(crate::ipc::DesktopPlatform);
+        let table = RecordTable {
+            data_dir: dir.path(),
+        };
+        let catalog = settings_sync::Catalog::default();
+        let tr = RecordCatalog(&catalog);
+
+        let org = Hub::new();
+        put_template(
+            &org,
+            SETTINGS,
+            "[settings]\n\
+             \"debug.mode\" = true\n\
+             \"honor_remote_deletions\" = true\n\
+             \"recording.fps\" = \"not-a-choice\"\n",
+        );
+        let (_org_src, org_rep) = org.source("alpha", "ana", "desk.1");
+        org_rep.subscribe(Unit::of("dir", "alpha")).expect("sub");
+        Replica::sync_now(org_rep.as_ref());
+
+        let personal = Hub::new();
+        let (personal_src, personal_rep) = personal.owner_source("beta", "ana", "desk.1");
+        Replica::sync_now(personal_rep.as_ref());
+        let settings = Settings::linked(personal_src, "01DEV".to_owned());
+
+        crate::debug_log::set_enabled(false);
+        mark_pending(dir.path(), "acct");
+
+        let outcome = registry::with_observer_suppressed(|| {
+            seed::seed_once(
+                &settings,
+                Some((org_rep.as_ref(), "alpha")),
+                &table,
+                &tr,
+                "acct",
+                "desktop",
+                1_000,
+            )
+        })
+        .expect("seed_once");
+
+        let SeedOutcome::Seeded(seeded) = outcome else {
+            panic!("expected Seeded, got {outcome:?}");
+        };
+        crate::account_settings::apply_live_effects(None, &platform, dir.path(), &seeded.applied);
+
+        // Live debug.mode updated immediately without a restart.
+        assert!(crate::debug_log::enabled());
+        assert!(registry::get_debug_mode(dir.path()).expect("read"));
+        // FlagOnOff boolean landed in the "on" spelling its getter reads.
+        assert_eq!(table.get("honor_remote_deletions").as_deref(), Some("on"));
+        // Malformed choice value was skipped while valid keys seeded.
+        assert_eq!(table.get("recording.fps"), None);
+        assert!(has_seeded(dir.path(), "acct"));
     }
 }

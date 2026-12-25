@@ -77,6 +77,7 @@ import {
 } from "@/lib/ipc/client";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
+import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useEncryptionStatus } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { keyBackupStore, useKeyBackupStatus } from "@/lib/stores/key-backup";
@@ -290,6 +291,7 @@ function HonorRemoteDeletionsRow() {
   // Monotonic token so a failed persist only reverts when no newer toggle has
   // superseded it — prevents a stale-closure revert clobbering a rapid re-toggle.
   const writeId = useRef(0);
+  const honorDeletionsLocked = useSettingLocked("honor_remote_deletions");
 
   const onCheckedChange = (next: boolean) => {
     writeId.current += 1;
@@ -314,7 +316,7 @@ function HonorRemoteDeletionsRow() {
           <Switch
             id="honor-remote-deletions"
             checked={enabled ?? false}
-            disabled={enabled === undefined}
+            disabled={enabled === undefined || honorDeletionsLocked}
             onCheckedChange={onCheckedChange}
           />
         </div>
@@ -465,6 +467,8 @@ export function NotificationsSection({ open }: { open: boolean }) {
   // The OS notification-permission state (Story 14.3). `undefined` = still loading; the
   // persistent "off" surface renders only when this resolves to `"denied"`.
   const [permission, setPermission] = useState<NotificationPermission | undefined>(undefined);
+  const previewsLocked = useSettingLocked("notify.previews_enabled");
+  const appBadgeLocked = useSettingLocked("notify.dock_badge_mode");
 
   useEffect(() => {
     if (!open) {
@@ -563,7 +567,7 @@ export function NotificationsSection({ open }: { open: boolean }) {
           <Switch
             id="notify-previews"
             checked={enabled ?? false}
-            disabled={enabled === undefined}
+            disabled={enabled === undefined || previewsLocked}
             onCheckedChange={onCheckedChange}
           />
         </div>
@@ -587,7 +591,7 @@ export function NotificationsSection({ open }: { open: boolean }) {
                   <RadioGroupItem
                     id={`app-badge-${option.value}`}
                     value={option.value}
-                    disabled={badgeMode === undefined}
+                    disabled={badgeMode === undefined || appBadgeLocked}
                   />
                   <Label htmlFor={`app-badge-${option.value}`} className="font-normal">
                     {option.label}
@@ -663,6 +667,8 @@ export function BackgroundSection({ open }: { open: boolean }) {
   const [launch, setLaunch] = useState<boolean | undefined>(undefined);
   const launchWriteId = useRef(0);
   const [menuBar, setMenuBar] = useState<boolean | undefined>(undefined);
+  const dockBadgeLocked = useSettingLocked("notify.dock_badge_mode");
+  const menuBarLocked = useSettingLocked("system.menu_bar_presence");
   const menuBarWriteId = useRef(0);
 
   useEffect(() => {
@@ -781,7 +787,7 @@ export function BackgroundSection({ open }: { open: boolean }) {
               <RadioGroupItem
                 id={`dock-badge-${option.value}`}
                 value={option.value}
-                disabled={mode === undefined}
+                disabled={mode === undefined || dockBadgeLocked}
               />
               <Label htmlFor={`dock-badge-${option.value}`} className="font-normal">
                 {option.label}
@@ -813,7 +819,7 @@ export function BackgroundSection({ open }: { open: boolean }) {
             <Switch
               id="menu-bar-presence"
               checked={menuBar ?? false}
-              disabled={menuBar === undefined}
+              disabled={menuBar === undefined || menuBarLocked}
               onCheckedChange={onMenuBarChange}
             />
           </div>
@@ -834,6 +840,9 @@ export function BackgroundSection({ open }: { open: boolean }) {
 export function PrivacySection({ open }: { open: boolean }) {
   // `undefined` = still loading; otherwise the resolved global default.
   const [enabled, setEnabled] = useState<boolean | undefined>(undefined);
+  const incognitoLocked = useSettingLocked("incognito.global");
+  const undoSendLocked = useSettingLocked("undo_send.window");
+  const undoSendAgentLocked = useSettingLocked("undo_send.agent_window");
 
   useEffect(() => {
     if (!open) {
@@ -909,7 +918,7 @@ export function PrivacySection({ open }: { open: boolean }) {
           <Switch
             id="incognito-global"
             checked={enabled ?? false}
-            disabled={enabled === undefined}
+            disabled={enabled === undefined || incognitoLocked}
             onCheckedChange={onCheckedChange}
           />
         </div>
@@ -926,7 +935,7 @@ export function PrivacySection({ open }: { open: boolean }) {
             max={UNDO_SEND_WINDOW_MAX}
             className="w-20"
             value={chatWindow.value ?? ""}
-            disabled={!chatWindow.ready}
+            disabled={!chatWindow.ready || undoSendLocked}
             onChange={(e) => chatWindow.onChange(e.target.value)}
           />
         </div>
@@ -948,7 +957,7 @@ export function PrivacySection({ open }: { open: boolean }) {
             max={UNDO_SEND_WINDOW_MAX}
             className="w-20"
             value={agentWindow.value ?? ""}
-            disabled={!agentWindow.ready}
+            disabled={!agentWindow.ready || undoSendAgentLocked}
             onChange={(e) => agentWindow.onChange(e.target.value)}
           />
         </div>
@@ -1051,6 +1060,7 @@ export function ShortcutsSection({ open }: { open: boolean }) {
   // The last reassignment error (OS refused / malformed), or `null`.
   const [error, setError] = useState<string | null>(null);
   const writeId = useRef(0);
+  const globalHotkeyLocked = useSettingLocked("hotkey.global");
 
   useEffect(() => {
     if (!open) {
@@ -1143,7 +1153,7 @@ export function ShortcutsSection({ open }: { open: boolean }) {
             type="button"
             variant="outline"
             size="xs"
-            disabled={hotkey === undefined || capturing}
+            disabled={hotkey === undefined || capturing || globalHotkeyLocked}
             onClick={() => {
               setError(null);
               setCapturing(true);
@@ -1155,7 +1165,7 @@ export function ShortcutsSection({ open }: { open: boolean }) {
             type="button"
             variant="outline"
             size="xs"
-            disabled={hotkey === undefined || hotkey.isDefault}
+            disabled={hotkey === undefined || hotkey.isDefault || globalHotkeyLocked}
             onClick={() => assign(DEFAULT_GLOBAL_HOTKEY)}
           >
             Reset to default

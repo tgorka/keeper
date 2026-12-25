@@ -24,7 +24,12 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
-import { type ConfigLayersVm, type ConfigOverrideVm, configLayers } from "@/lib/ipc/client";
+import {
+  type ConfigLayersVm,
+  type ConfigOverrideVm,
+  type ConfigTierVm,
+  configLayers,
+} from "@/lib/ipc/client";
 
 /**
  * Shown when the read itself fails — the one case where the section cannot say
@@ -95,7 +100,20 @@ export function overrideFor(state: ConfigLayersState, key: string): ConfigOverri
   return state.layers?.overrides.find((entry) => entry.key === key) ?? null;
 }
 
+/** Whether `tier` is the person's own drive `settings/keeper.toml` layer. */
+export function isDriveTier(tier: ConfigTierVm): boolean {
+  return tier === "driveShared" || tier === "driveDevice";
+}
+
 /** React hook form of {@link overrideFor}, for a control marking itself. */
 export function useSettingOverride(key: string): ConfigOverrideVm | null {
   return useConfigLayersStore((state) => overrideFor(state, key));
+}
+
+/**
+ * Whether a settings file decides `key`, so Settings offers no change while
+ * the file decides it (E04-REQ-17).
+ */
+export function useSettingLocked(key: string): boolean {
+  return useSettingOverride(key) !== null;
 }

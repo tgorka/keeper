@@ -137,7 +137,7 @@ pub enum NotPublished {
 }
 
 impl NotPublished {
-    fn sentence(&self) -> String {
+    pub(crate) fn sentence(&self) -> String {
         match self {
             Self::NoSuchDrive => {
                 "Not published. This file's name does not start with the name of a drive you \

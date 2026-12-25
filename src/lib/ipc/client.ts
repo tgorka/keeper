@@ -603,6 +603,15 @@ export type { HeldFileVm } from "./gen/HeldFileVm";
 export type { HeldReplyVm } from "./gen/HeldReplyVm";
 export type { HeldRestoreVm } from "./gen/HeldRestoreVm";
 export type { HeldSendVm } from "./gen/HeldSendVm";
+export type { HomeChoice } from "./gen/HomeChoice";
+export type { HomeChoiceOutcomeVm } from "./gen/HomeChoiceOutcomeVm";
+export type { HomeChoiceStateVm } from "./gen/HomeChoiceStateVm";
+export type { HomeChoiceStatusKind } from "./gen/HomeChoiceStatusKind";
+export type { HomeChoiceStatusVm } from "./gen/HomeChoiceStatusVm";
+export type { HomeChoicesVm } from "./gen/HomeChoicesVm";
+export type { HomeFeatureOwnVm } from "./gen/HomeFeatureOwnVm";
+export type { HomeFrom } from "./gen/HomeFrom";
+export type { HomeSettingsFileVm } from "./gen/HomeSettingsFileVm";
 export type { HomeVm } from "./gen/HomeVm";
 export type { HotkeyVm } from "./gen/HotkeyVm";
 export type { HqDatabaseState } from "./gen/HqDatabaseState";
@@ -931,6 +940,8 @@ import type { EncryptionStatusBatch } from "./gen/EncryptionStatusBatch";
 import type { ExportProgressVm } from "./gen/ExportProgressVm";
 import type { ExportRequestVm } from "./gen/ExportRequestVm";
 import type { HeldRestoreVm } from "./gen/HeldRestoreVm";
+import type { HomeChoice } from "./gen/HomeChoice";
+import type { HomeChoiceOutcomeVm } from "./gen/HomeChoiceOutcomeVm";
 import type { HomeVm } from "./gen/HomeVm";
 import type { HotkeyVm } from "./gen/HotkeyVm";
 import type { HqEnrolmentVm } from "./gen/HqEnrolmentVm";
@@ -7696,6 +7707,14 @@ export async function homeSubscribe(onVm: (vm: HomeVm) => void): Promise<string>
 /** Stop following this device's home. */
 export async function homeUnsubscribe(subscriptionId: string): Promise<void> {
   await invoke<void>("home_unsubscribe", { subscriptionId });
+}
+
+/**
+ * Apply a person's channel or feature choice in Home to their own personal
+ * document (all devices or this device, or taking a choice back).
+ */
+export async function homeChoose(choice: HomeChoice): Promise<HomeChoiceOutcomeVm> {
+  return await invoke<HomeChoiceOutcomeVm>("home_choose", { choice });
 }
 
 /**
