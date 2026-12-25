@@ -23,7 +23,7 @@
  *   the server, so it needs the control): these run only when asked for, each by itself.
  */
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -365,6 +365,13 @@ export class RealCore {
       const there = await this.call("files.ls", at).catch(() => null);
       return there !== null && (await this.state()).link === "Connected";
     });
+  }
+
+  /** What the core left on this device's disk of live pages it still owed the server something of. */
+  drafts(): Record<string, unknown>[] {
+    const dir = path.join(this.dir, "files", "live-drafts");
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir).map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")));
   }
 
   offline(): void {
