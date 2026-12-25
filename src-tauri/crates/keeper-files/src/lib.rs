@@ -69,7 +69,9 @@ mod keep;
 #[cfg(feature = "module")]
 pub mod live;
 #[cfg(feature = "module")]
+pub mod live_draft;
 pub mod live_editor;
+pub mod live_join;
 mod live_tree;
 pub mod local;
 pub mod log;
@@ -275,6 +277,8 @@ impl Layout {
 pub(crate) struct LayoutLocks {
     pub(crate) queue: Mutex<()>,
     pub(crate) follow: Mutex<()>,
+    /// The live files this process has open in the domain, by entry id.
+    pub(crate) live: Mutex<HashMap<String, std::sync::Weak<Mutex<live_editor::LiveSession>>>>,
 }
 
 fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
@@ -288,6 +292,7 @@ fn layout_locks(local_db: &Path) -> Arc<LayoutLocks> {
             Arc::new(LayoutLocks {
                 queue: Mutex::new(()),
                 follow: Mutex::new(()),
+                live: Mutex::new(HashMap::new()),
             })
         })
         .clone()

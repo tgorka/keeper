@@ -217,6 +217,7 @@ pub type Own = Arc<dyn Fn(&str, &Source) -> bool + Send + Sync>;
 /// says it.
 pub type TextPolicy = Arc<dyn Fn(&str, &Source) -> TextAccess + Send + Sync>;
 
+pub use live_file::LiveRegistry;
 pub use text::TextAccess;
 
 /// The files module.
@@ -241,6 +242,13 @@ impl FilesModule {
             editing: false,
             text_access: None,
         }
+    }
+
+    /// The module over the live files `open` holds, which outlive this binding.
+    #[must_use]
+    pub fn over_live(mut self, open: Arc<LiveRegistry>) -> Self {
+        self.live_sessions = open;
+        self
     }
 
     /// The module told which domains are the person's own: in those alone

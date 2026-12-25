@@ -16,6 +16,7 @@ use keeper_files_api::live_file::{
     LiveJoinInput, LiveLeaveInput, LivePresenceAnswer, LivePresenceInput, LiveUndoAnswer,
     LiveUndoInput,
 };
+use keeper_ports::Source;
 use keeper_runtime_api::{
     Bindings, BoxStream, CallContext, Decide, ErrorCode, OpError, Read, Reply,
 };
@@ -27,7 +28,8 @@ use crate::live_editor::{now_ms, LiveSession, DEFAULT_COALESCE_WINDOW};
 
 type SessionKey = (String, String, String);
 
-/// Holds open [`LiveSession`] instances for a [`super::FilesModule`].
+/// The live files keeper's window has open. One for the life of the process: the modules are
+/// bound anew whenever a domain comes or goes, and an open page outlives that.
 #[derive(Default)]
 pub struct LiveRegistry {
     sessions: Mutex<HashMap<SessionKey, Arc<Mutex<LiveSession>>>>,
@@ -64,18 +66,75 @@ impl LiveRegistry {
             .cloned()
     }
 
-    fn insert(
-        &self,
-        target: &DomainTarget,
-        entry_id: &str,
-        session: LiveSession,
-    ) -> Arc<Mutex<LiveSession>> {
-        let arc = Arc::new(Mutex::new(session));
+    fn insert(&self, target: &DomainTarget, entry_id: &str, session: Arc<Mutex<LiveSession>>) {
         self.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(Self::key(target, entry_id), Arc::clone(&arc));
-        arc
+            .insert(Self::key(target, entry_id), session);
+    }
+
+    fn all(&self) -> Vec<(SessionKey, Arc<Mutex<LiveSession>>)> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(key, session)| (key.clone(), Arc::clone(session)))
+            .collect()
+    }
+
+    /// How many live files are open.
+    #[must_use]
+    pub fn open(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// The device holds `held` on `server` from now on. A page whose domain was opened anew goes
+    /// on over the new replica; one whose domain is gone, or is another person's by now, ends.
+    /// Blocking.
+    pub fn hold(&self, server: &str, held: &[Source]) {
+        for (key, session) in self.all() {
+            let source = held
+                .iter()
+                .find(|source| key.0 == server && key.1 == source.database);
+            let mut open = session.lock().unwrap_or_else(PoisonError::into_inner);
+            match source {
+                Some(source) if Arc::ptr_eq(&source.replica, &open.source().replica) => {}
+                Some(source) if source.actor == open.source().actor => {
+                    open.move_to(source.clone());
+                }
+                _ => {
+                    open.end();
+                    drop(open);
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&key);
+                }
+            }
+        }
+    }
+
+    /// The app goes behind others and may be killed there ([`LiveSession::suspend`]). Blocking.
+    pub fn suspend(&self) {
+        for (_, session) in self.all() {
+            session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .suspend();
+        }
+    }
+
+    /// The app is in front again ([`LiveSession::came_back`]). Blocking.
+    pub fn came_back(&self) {
+        for (_, session) in self.all() {
+            session
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .came_back();
+        }
     }
 
     fn remove(&self, target: &DomainTarget, entry_id: &str) -> Option<Arc<Mutex<LiveSession>>> {
@@ -136,6 +195,9 @@ fn follow_stream(
             guard.source().replica.watch()
         };
         let _ = watch.borrow_and_update();
+        // The replica `watch` is of ended: the session goes on over another one, or ends.
+        let mut replica_ended = false;
+        let mut text_seen: Option<u64> = None;
 
         type FollowFingerprint = (
             u64,
@@ -157,11 +219,18 @@ fn follow_stream(
             let session_clone = Arc::clone(&session_arc);
             let snap = match tokio::task::spawn_blocking(move || {
                 let mut locked = session_clone.lock().unwrap_or_else(PoisonError::into_inner);
-                locked.sync_from_replica(now_ms())
+                let snap = locked.sync_from_replica(now_ms());
+                (snap, replica_ended.then(|| locked.source().replica.watch()))
             })
             .await
             {
-                Ok(snap) => snap,
+                Ok((snap, again)) => {
+                    if let Some(again) = again {
+                        replica_ended = again.has_changed().is_err();
+                        watch = again;
+                    }
+                    snap
+                }
                 Err(_) => return,
             };
 
@@ -175,10 +244,11 @@ fn follow_stream(
                 snap.message.clone(),
                 snap.peers.clone(),
             );
-            let should_send = snap.text_changed
-                || snap.closed
-                || snap.role_lost
-                || last_emitted.as_ref() != Some(&key);
+            // Not `text_changed`: whoever reads a change first (a save, an undo) would keep it
+            // from the page.
+            let new_text = text_seen != Some(snap.text_seq);
+            let should_send =
+                new_text || snap.closed || snap.role_lost || last_emitted.as_ref() != Some(&key);
 
             if should_send {
                 let kind = if snap.closed {
@@ -193,11 +263,7 @@ fn follow_stream(
                     entry_id: entry_id.clone(),
                     doc_version: snap.doc_version,
                     last_applied_edit_id: snap.last_applied_edit_id,
-                    text: if snap.text_changed || last_emitted.is_none() {
-                        Some(snap.text.clone())
-                    } else {
-                        None
-                    },
+                    text: new_text.then(|| snap.text.clone()),
                     base_revision: snap.base_revision.clone(),
                     dirty: snap.dirty,
                     role: snap.role,
@@ -211,6 +277,7 @@ fn follow_stream(
                     message: snap.message.clone(),
                 };
                 last_emitted = Some(key);
+                text_seen = Some(snap.text_seq);
                 let val = serde_json::to_value(event).unwrap_or(Value::Null);
                 if tx.send(Ok(val)).await.is_err() || snap.closed {
                     return;
@@ -219,11 +286,11 @@ fn follow_stream(
 
             tokio::select! {
                 () = tx.closed() => return,
-                changed = watch.changed() => {
-                    if changed.is_err() {
-                        return;
+                changed = watch.changed(), if !replica_ended => {
+                    replica_ended = changed.is_err();
+                    if !replica_ended {
+                        let _ = watch.borrow_and_update();
                     }
-                    let _ = watch.borrow_and_update();
                 }
                 _ = tick.tick() => {}
             }
@@ -257,14 +324,10 @@ pub(super) fn bind(
                     tokio::task::spawn_blocking(move || {
                         let binding = chosen(&held, &input.target)?;
                         let files = (binding.open)().map_err(|e| internal(&e))?;
-                        let active = registry
-                            .active_keys_for_domain(&input.target.server, &input.target.domain);
-                        let (answer, session) = LiveSession::join(
-                            files.source.clone(),
+                        let (answer, session) = files.join_live(
                             &input.entry_id,
                             input.unsaved,
                             DEFAULT_COALESCE_WINDOW,
-                            &active,
                         );
                         if let Some(session) = session {
                             registry.insert(&input.target, &input.entry_id, session);
