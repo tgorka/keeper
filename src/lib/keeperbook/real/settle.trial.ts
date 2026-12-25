@@ -9,13 +9,15 @@ import { begin, prove, together } from "./trial";
 
 afterAll(endAll);
 
-const EVERY = 2_000;
-const waits = Array.from({ length: 12 }, (_, i) => EVERY - 300 + i * 100);
+/** So long after the core began with it, or before it does at all. */
+const waits = [-1, 0, 0, 10, 20, 40, 60, 80, 120, 160, 200, 300];
 
 describe.skipIf(missing !== null || THROUGH !== "session")(
   `brought home by the core and by the page${missing ? ` (${missing})` : ""}`,
   () => {
-    it.concurrent.each(waits)("the page is opened %i ms after the core started", async (wait) => {
+    it.concurrent.each(
+      waits,
+    )("the page is asked for %i ms after the core began, case %#", async (wait) => {
       const trial = await begin(["ann", "ben"]);
       const [ann, ben] = trial.people;
       const id = ann.box("start");
@@ -38,10 +40,15 @@ describe.skipIf(missing !== null || THROUGH !== "session")(
         await until("the page is another opening", async () => (await opening(true)) !== before);
         await ben.join();
         ann.core.online();
-        const from = performance.now();
+        const settles = ann.core.settles();
         await ann.core.startAgain();
         await ann.core.connected();
-        await sleep(Math.max(0, wait - (performance.now() - from)));
+        if (wait >= 0) {
+          await Promise.race([settles, sleep(10_000)]);
+          await sleep(wait);
+          // The page reads the file and its versions first; this is what it then asks for.
+          await ann.core.call("files.live_join", { entry_id: trial.entryId });
+        }
         await ann.join();
         await prove(trial);
       }

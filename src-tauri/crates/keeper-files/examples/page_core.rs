@@ -57,11 +57,13 @@ struct Core {
 fn settle_drafts(replica: Arc<dyn Replica>, layout: Layout, open: Opener) {
     std::thread::spawn(move || loop {
         if any_kept(&layout) && replica.state().link == LinkState::Connected {
+            // Said on the error output, which a trial keeps beside what page and core said.
+            eprintln!("settling begins");
+            let from = std::time::Instant::now();
             let settled =
                 open().and_then(|files| files.settle_live_drafts().map_err(|e| e.to_string()));
-            if let Err(error) = settled {
-                eprintln!("unsent work of live pages was not sent: {error}");
-            }
+            let took = from.elapsed().as_millis();
+            eprintln!("settling took {took} ms: {settled:?} live pages still owe their server");
         }
         std::thread::sleep(DRAFTS_EVERY);
     });

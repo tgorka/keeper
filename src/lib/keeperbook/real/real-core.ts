@@ -174,10 +174,11 @@ class Process {
   /** What it said on its error output. */
   said = "";
 
-  constructor(args: readonly string[]) {
+  constructor(args: readonly string[], heard: (part: string) => void) {
     this.child = spawn(BINARY, args, { stdio: "pipe" });
     this.child.stderr.on("data", (part) => {
       this.said += String(part);
+      heard(String(part));
       if (process.env.KEEPERBOOK_TRACE) console.log(String(part));
     });
     // Whoever was killed is written to no more.
@@ -343,9 +344,29 @@ export class RealCore {
     });
   }
 
+  private readonly hearing = new Set<(part: string) => void>();
+
+  /** The next time the core brings home in the background what it owed. */
+  async settles(): Promise<void> {
+    let hear = (_: string) => {};
+    await new Promise<void>((resolve) => {
+      hear = (part) => {
+        if (part.includes("settling begins")) resolve();
+      };
+      this.hearing.add(hear);
+    });
+    this.hearing.delete(hear);
+  }
+
   private spawn(): Process {
     const { relay, actor, clientId, dir } = this;
-    return new Process([relay.url, DOMAIN, actor, clientId, path.join(dir, "token"), dir]);
+    return new Process(
+      [relay.url, DOMAIN, actor, clientId, path.join(dir, "token"), dir],
+      (part) => {
+        this.note("said", part);
+        for (const hear of this.hearing) hear(part);
+      },
+    );
   }
 
   call(operation: string, input: object = {}): Promise<Record<string, unknown>> {
