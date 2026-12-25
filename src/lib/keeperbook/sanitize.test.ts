@@ -102,12 +102,8 @@ describe("a hostile text", () => {
     growsWithLength(sanitizeHtml, part);
   });
 
-  // Each of these takes 16 times as long for four times the length: `sanitizeHtml` looks through the whole text for each.
-  it.skip.each([
-    "<!--",
-    "&copy;",
-    "&amp;copy;",
-  ])("takes no longer than its length for %j", (part) => {
+  // Once, `sanitizeHtml` looked through the whole text for each of these: 16 times as long for four times the length.
+  it.each(["<!--", "&copy;", "&amp;copy;"])("takes no longer than its length for %j", (part) => {
     growsWithLength(sanitizeHtml, part);
   });
 });
