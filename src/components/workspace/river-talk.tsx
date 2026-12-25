@@ -37,6 +37,13 @@ import {
 /** The map's own thread, kept beside those of the files (`file-conversation-storage.ts`). */
 export const RIVER_THREAD = "keeper://river";
 
+/** Text on its way into the draft, as a file's comments; `done` says it is there, or why it is not. */
+export interface TalkDraft {
+  id: string;
+  text: string;
+  done(why: string | null): void;
+}
+
 export interface RiverTalkProps {
   /** Where the map gives it room. */
   bounds: CSSProperties;
@@ -44,6 +51,7 @@ export interface RiverTalkProps {
   onSubjectRemoved(): void;
   dictate: number;
   asked: number;
+  draft?: TalkDraft | null;
   onFold(): void;
 }
 
@@ -51,7 +59,7 @@ const openThread = (target: { threadId?: string; environmentId?: string; prompt?
   void companionOpen(target).catch(logFailure("journey.talk.open"));
 
 export function RiverTalk(props: RiverTalkProps) {
-  const { bounds, subject, onSubjectRemoved, dictate, asked, onFold } = props;
+  const { bounds, subject, onSubjectRemoved, dictate, asked, draft = null, onFold } = props;
   const [state, setState] = useState<CompanionLoadState>({ kind: "checking" });
   const [threadId, setThreadId] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
@@ -92,6 +100,27 @@ export function RiverTalk(props: RiverTalkProps) {
   useEffect(() => {
     if (asked > 0) panel.current?.focus();
   }, [asked]);
+
+  // It has to have somewhere to go, and is not lost where there is nothing: whoever sent it keeps it.
+  const nowhere =
+    state.kind === "unavailable"
+      ? "Your agent is not here just now, so nothing was put into the conversation."
+      : state.kind === "ready" && threadId === null
+        ? "Choose a conversation first, then put your comments in."
+        : null;
+  useEffect(() => {
+    if (draft === null) return;
+    if (nowhere !== null) {
+      setPicking(true);
+      draft.done(nowhere);
+    } else setPicking(false);
+  }, [draft, nowhere]);
+  const held = useRef(draft);
+  held.current = draft;
+  useEffect(
+    () => () => held.current?.done("The conversation was folded before your comments were in it."),
+    [],
+  );
 
   const choose = (id: string) => {
     writeFileConversation(RIVER_THREAD, id);
@@ -196,7 +225,15 @@ export function RiverTalk(props: RiverTalkProps) {
             onOpenInCompanion={openThread}
             onRefreshThreads={refresh}
             refreshing={refreshing}
-            draftHandover={null}
+            draftHandover={draft}
+            onDraftHandoverApplied={(id) => {
+              if (draft?.id !== id) return;
+              draft.done(null);
+              chat.current?.focusComposer();
+            }}
+            onChatLoadError={() =>
+              draft?.done("keeper could not open the conversation. Try again.")
+            }
             chatRef={chat}
             chat={{ docked: true, subject, onSubjectRemoved, dictate }}
           />

@@ -72,6 +72,21 @@ pub struct JobsVm {
     pub domains: Vec<DomainJobsVm>,
 }
 
+impl JobsVm {
+    /// Whether `self` and `other` show the same state to a viewer: `as_of_ms`
+    /// on a connected (`JobsFreshness::Current`) domain is only the read's
+    /// wall clock and is not rendered, so it moving alone is no change.
+    #[must_use]
+    pub fn same_display(&self, other: &Self) -> bool {
+        let Self { domains } = self;
+        domains.len() == other.domains.len()
+            && domains
+                .iter()
+                .zip(&other.domains)
+                .all(|(a, b)| a.same_display(b))
+    }
+}
+
 /// One domain's jobs, from its replica, and the commands this device still owes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +105,30 @@ pub struct DomainJobsVm {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<String>>")]
     pub capabilities: Vec<String>,
+}
+
+impl DomainJobsVm {
+    #[must_use]
+    pub fn same_display(&self, other: &Self) -> bool {
+        let Self {
+            domain,
+            freshness,
+            as_of_ms,
+            jobs,
+            pending,
+            capabilities,
+        } = self;
+        let same_as_of = match (*freshness, other.freshness) {
+            (JobsFreshness::Current, JobsFreshness::Current) => true,
+            _ => *as_of_ms == other.as_of_ms,
+        };
+        same_as_of
+            && *domain == other.domain
+            && *freshness == other.freshness
+            && *jobs == other.jobs
+            && *pending == other.pending
+            && *capabilities == other.capabilities
+    }
 }
 
 /// A pending question reported in a `workflow.run` job's note (`docs/jobs.md`).
@@ -707,4 +746,56 @@ pub fn pending_vm(entry: &Entry, shown: Option<&Job>) -> Option<PendingVm> {
         code: entry.code.clone(),
         queued_at_ms: entry.queued_at_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainJobsVm, JobsFreshness, JobsVm};
+
+    fn domain(freshness: JobsFreshness, as_of_ms: Option<u64>) -> DomainJobsVm {
+        DomainJobsVm {
+            domain: "own".to_owned(),
+            freshness,
+            as_of_ms,
+            jobs: Vec::new(),
+            pending: Vec::new(),
+            capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn same_display_ignores_as_of_ms_only_for_current_domains() {
+        let a = JobsVm {
+            domains: vec![domain(JobsFreshness::Current, Some(1_000))],
+        };
+        let b = JobsVm {
+            domains: vec![domain(JobsFreshness::Current, Some(9_000))],
+        };
+        assert!(
+            a.same_display(&b),
+            "connected wall-clock ticks alone are not a display change"
+        );
+
+        let offline_a = JobsVm {
+            domains: vec![domain(JobsFreshness::Offline, Some(1_000))],
+        };
+        let offline_b = JobsVm {
+            domains: vec![domain(JobsFreshness::Offline, Some(9_000))],
+        };
+        assert!(
+            !offline_a.same_display(&offline_b),
+            "offline as_of_ms changes must still emit"
+        );
+
+        assert!(
+            !a.same_display(&offline_a),
+            "freshness transitions must emit"
+        );
+
+        let mut with_cap = b.clone();
+        with_cap.domains[0]
+            .capabilities
+            .push("connection".to_owned());
+        assert!(!a.same_display(&with_cap), "capability changes must emit");
+    }
 }

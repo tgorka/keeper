@@ -222,7 +222,7 @@ fn read(path: &Path) -> Option<LiveDraft> {
 
 /// Where the drafts of the domain whose files state `layout` names are kept.
 pub(crate) fn dir_of(layout: &Layout) -> PathBuf {
-    layout.queue_file.with_file_name("live-drafts")
+    layout.live_drafts_dir()
 }
 
 /// Whether the domain whose files state is `layout` keeps a draft: one look at a folder, so it

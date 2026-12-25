@@ -27,6 +27,7 @@ import {
   History,
   Loader2,
   MessageSquarePlus,
+  Minimize2,
   Pencil,
   RefreshCw,
   Save,
@@ -42,6 +43,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { safeHref } from "@/components/viewers/html-view";
 import type {
@@ -79,6 +81,7 @@ import type {
   PutCommentsInChat,
 } from "@/lib/viewers/comment-types";
 import { readOnlyFileUrl } from "@/lib/viewers/file-asset-url";
+import type { FileFrame } from "@/lib/viewers/file-frame";
 import { readsBody } from "@/lib/viewers/from-cache";
 import { leafViewerKind } from "@/lib/viewers/leaf-kind";
 import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewers/pdf-canvas";
@@ -100,6 +103,8 @@ import {
 import { actionErrorSentence, describeAnew, saveFileText } from "./drive-actions";
 import { BothTexts, FileOrigin, useOrigin } from "./file-origin";
 import type { JourneyActionOutcome, JourneyActionRequest } from "./journey-action-dialog";
+import type { HostFrame, HostStand } from "./open-file/frame-store";
+import { type LeafActs, leafSays } from "./open-file/leaf-says";
 import { RiverContextMenu } from "./river-menu";
 import type { JourneyFilesShell } from "./shell-port";
 
@@ -516,7 +521,15 @@ export interface LeafViewerProps {
   onFileResolved?: (info: { entryId: string | null; fileName?: string }) => void;
   /** Called when the person's read access to this open file ends (story 6.7). */
   onFileAccessLost?: (sentence?: string) => void;
+  /**
+   * The frame it stands in on the map (D-115): where its bar stands, this draws no head, path or foot and
+   * says there what they would. Absent in a window of its own.
+   */
+  frame?: HostFrame;
 }
+
+const NEVER = () => () => {};
+const NOWHERE = () => null;
 
 /** What a link the file holds does when clicked: the webview itself never navigates. */
 export type LinkAction =
@@ -610,6 +623,8 @@ function Body({
   onSave,
   onRetry,
   onPassageSelect,
+  views,
+  fileFrame,
 }: {
   shown: Shown;
   title: string;
@@ -620,6 +635,9 @@ function Body({
   onSave(next: string): Promise<void>;
   onRetry(): void;
   onPassageSelect(selection: PassageSelection | null): void;
+  /** Where the views of a text stand in the frame's bar. */
+  views: HTMLElement | null;
+  fileFrame?: FileFrame;
 }) {
   switch (shown.kind) {
     case "loading":
@@ -672,6 +690,7 @@ function Body({
             editor={TextEditorSurface}
             onPassageSelect={onPassageSelect}
             live={live}
+            viewsInto={views}
           />
         </div>
       );
@@ -680,7 +699,7 @@ function Body({
       const { Component } = shown;
       return (
         <div className="flex h-full min-h-0 flex-1 flex-col">
-          <Component file={shown.file} entry={shown.entry} />
+          <Component file={shown.file} entry={shown.entry} fileFrame={fileFrame} />
         </div>
       );
     }
@@ -698,7 +717,11 @@ type PendingNav =
   | { kind: "window" }
   | { kind: "reload" }
   | { kind: "jump"; node: GraphRiverNodeVm; depth: number }
-  | { kind: "link"; link: string };
+  | { kind: "link"; link: string }
+  /** The frame asks whether the file may go; where to is the frame's. */
+  | { kind: "leave"; answer(may: boolean): void }
+  /** The window whose map this is closes. */
+  | { kind: "shut" };
 
 export function LeafViewer({
   domain,
@@ -718,7 +741,13 @@ export function LeafViewer({
   commentDestinationLabel,
   onFileResolved,
   onFileAccessLost,
+  frame,
 }: LeafViewerProps) {
+  const stand = useSyncExternalStore<HostStand | null>(
+    frame?.subscribe ?? NEVER,
+    frame?.stand ?? NOWHERE,
+  );
+  const barred = stand?.bar === true;
   const client = useMemo<CoreClient>(() => coreClient(), []);
   const [shown, setShown] = useState<Shown>({ kind: "loading", phase: "resolving" });
   const [draft, setDraft] = useState("");
@@ -726,7 +755,17 @@ export function LeafViewer({
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [pendingNav, setPendingNav] = useState<PendingNav | null>(null);
+  const [pendingNav, showNav] = useState<PendingNav | null>(null);
+  const navRef = useRef<PendingNav | null>(null);
+  /** The question over unsaved text, or none. A frame whose question another one replaced hears no. */
+  const setPendingNav = useCallback((nav: PendingNav | null) => {
+    const before = navRef.current;
+    navRef.current = nav;
+    showNav(nav);
+    if (before?.kind === "leave" && before !== nav) before.answer(false);
+  }, []);
+  /** The frame asked while the text was being saved: it hears what became of that. */
+  const [leaving, setLeaving] = useState<{ answer(may: boolean): void } | null>(null);
   const [displayNameOverride, setDisplayNameOverride] = useState<string | null>(null);
   const [actionDialog, setActionDialog] = useState<JourneyActionRequest | null>(null);
   const [external, setExternal] = useState<string | null>(null);
@@ -762,6 +801,8 @@ export function LeafViewer({
   const refreshingRef = useRef(false);
   const loadGenRef = useRef(0);
   const dirtyRef = useRef(false);
+  /** The person wrote here since it was last kept: what others write in a live file is not theirs to save. */
+  const wroteRef = useRef(false);
   const draftRef = useRef("");
   const savedTextRef = useRef("");
   const baseTextRef = useRef("");
@@ -837,6 +878,7 @@ export function LeafViewer({
   useEffect(() => {
     let live = true;
     loadGenRef.current += 1;
+    wroteRef.current = false;
     setShown({ kind: "loading", phase: "resolving" });
     setSaveMessage(null);
     setSaveError(null);
@@ -862,6 +904,7 @@ export function LeafViewer({
             ? null
             : leafDraftsStore.getState().getDraft(domain.domain, next.entryId);
           if (kept !== null && kept.draft !== next.text) {
+            wroteRef.current = kept.others !== true;
             baseTextRef.current = kept.baseText;
             overChangedRef.current = kept.baseText !== next.text;
             draftRef.current = kept.draft;
@@ -913,7 +956,7 @@ export function LeafViewer({
     return () => {
       live = false;
     };
-  }, [client, domain.server, domain.domain, node.id, attempt, nodeId]);
+  }, [client, domain.server, domain.domain, node.id, attempt, nodeId, setPendingNav]);
 
   useEffect(() => {
     if (!standalone) (embedded ? embeddedRef.current : containerRef.current)?.focus();
@@ -1168,6 +1211,7 @@ export function LeafViewer({
           name: nameRef.current,
           draft: localText,
           baseText: savedTextRef.current,
+          others: !wroteRef.current,
         });
       }
     };
@@ -1197,6 +1241,7 @@ export function LeafViewer({
               name: nameRef.current,
               draft: text,
               baseText: savedBase,
+              others: !wroteRef.current,
             });
           }
         };
@@ -1227,7 +1272,15 @@ export function LeafViewer({
     if (!liveActive || liveSessionRef.current === null || liveRoleLost) return null;
     // Re-snapshot bridge whenever `liveState` (peers/role/closed) updates.
     void liveState;
-    return liveSessionRef.current.bridge();
+    const bridge = liveSessionRef.current.bridge();
+    return {
+      ...bridge,
+      // Told of what is written here alone; the editor's `onChange` hears of everybody's.
+      onEditChange: (change) => {
+        wroteRef.current = true;
+        bridge.onEditChange(change);
+      },
+    };
   }, [liveActive, liveState, liveRoleLost]);
 
   const savable =
@@ -1262,28 +1315,50 @@ export function LeafViewer({
   const { publication, saved } = useSettingsPublication(edited, savedText);
   const canSave = dirty || (savable && publication?.again === true);
 
-  // In standalone OS windows, intercept the window close button / Cmd+W while edits are unsaved, and
-  // only then: while the page holds the close it is the page's to finish, so a window with nothing
-  // to lose is closed by the system alone, whatever state the page is in.
+  // In standalone OS windows, and in a node's own window with its map, intercept the window close
+  // button / Cmd+W while edits are unsaved, and only then: while the page holds the close it is the
+  // page's to finish, so a window with nothing to lose is closed by the system alone, whatever state
+  // the page is in.
+  const shut = standalone ? onClose : frame?.closeWindow;
   useEffect(() => {
-    if (!standalone || !dirty || !("__TAURI_INTERNALS__" in window)) return;
+    if (shut === undefined || !dirty || !("__TAURI_INTERNALS__" in window)) return;
+    const nav: PendingNav = standalone ? { kind: "close" } : { kind: "shut" };
     journeyHoldClose(() => {
       const s = liveSessionRef.current;
       if (s !== null) {
         void s.flushNow().finally(() => {
-          if (dirtyRef.current) setPendingNav({ kind: "close" });
-          else onClose();
+          if (dirtyRef.current) setPendingNav(nav);
+          else shut();
         });
       } else if (dirtyRef.current) {
-        setPendingNav({ kind: "close" });
+        setPendingNav(nav);
       } else {
-        onClose();
+        shut();
       }
     }).catch(logLeafFailure);
     return () => {
       journeyHoldClose(null).catch(logLeafFailure);
     };
-  }, [standalone, dirty, onClose]);
+  }, [standalone, dirty, shut, setPendingNav]);
+
+  // The frame asks at every way off the file. With nothing unsaved the answer is at once yes; what is
+  // being saved is waited for; else the person is asked as at any way out of a file.
+  const canLeave = useCallback(
+    () =>
+      new Promise<boolean>((answer) => {
+        if (!savingRef.current && !dirtyRef.current) answer(true);
+        else setLeaving({ answer });
+      }),
+    [],
+  );
+  useEffect(() => {
+    if (leaving === null || saving) return;
+    setLeaving(null);
+    // Only read while others wrote in it live: their words go on there, and the draft keeps them too.
+    const theirs = liveActive && !wroteRef.current;
+    if (dirty && !theirs) setPendingNav({ kind: "leave", answer: leaving.answer });
+    else leaving.answer(true);
+  }, [leaving, saving, dirty, liveActive, setPendingNav]);
 
   useEffect(() => {
     if (pendingNav !== null) {
@@ -1324,6 +1399,7 @@ export function LeafViewer({
           savedTextRef.current = res.text;
           // Preserve any letters typed while `checkpoint()` was in flight (Finding 3)!
           draftRef.current = res.viewText;
+          wroteRef.current = res.viewText !== res.text;
           overChangedRef.current = false;
           setDiskConflict(null);
           setSavedText(res.text);
@@ -1339,6 +1415,7 @@ export function LeafViewer({
                 name: nameRef.current,
                 draft: res.viewText,
                 baseText: res.text,
+                others: !wroteRef.current,
               });
             }
           }
@@ -1389,6 +1466,7 @@ export function LeafViewer({
         // Advance `savedText` without overwriting `draft`, preserving any characters typed in flight.
         baseTextRef.current = nextText;
         savedTextRef.current = nextText;
+        wroteRef.current = draftRef.current !== nextText;
         overChangedRef.current = false;
         setDiskConflict(null);
         setSavedText(nextText);
@@ -1403,6 +1481,7 @@ export function LeafViewer({
               name: nameRef.current,
               draft: draftRef.current,
               baseText: nextText,
+              others: !wroteRef.current,
             });
           }
         }
@@ -1436,8 +1515,13 @@ export function LeafViewer({
       }
       overChangedRef.current = false;
       dirtyRef.current = false;
+      if (navRef.current === nav) navRef.current = null;
       setPendingNav(null);
-      if (nav.kind === "close") {
+      if (nav.kind === "leave") {
+        nav.answer(true);
+      } else if (nav.kind === "shut") {
+        shut?.();
+      } else if (nav.kind === "close") {
         onClose();
       } else if (nav.kind === "window") {
         onOpenInWindow?.();
@@ -1450,7 +1534,7 @@ export function LeafViewer({
         onKeeperLink?.(nav.link);
       }
     },
-    [domain.domain, onClose, onJump, onKeeperLink, onOpenInWindow, standalone],
+    [domain.domain, onClose, onJump, onKeeperLink, onOpenInWindow, standalone, shut, setPendingNav],
   );
 
   const guardNav = useCallback(
@@ -1461,7 +1545,7 @@ export function LeafViewer({
       }
       if (!savingRef.current) runNav(nav);
     },
-    [dirty, runNav],
+    [dirty, runNav, setPendingNav],
   );
 
   const onLinkClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -1561,7 +1645,8 @@ export function LeafViewer({
       setCommentsOpen(false);
       return;
     }
-    if (standalone) return;
+    // On the map the frame knows where Escape leads, and asks here first.
+    if (standalone || frame !== undefined) return;
     event.preventDefault();
     event.stopPropagation();
     guardNav({ kind: "close" });
@@ -1733,131 +1818,224 @@ export function LeafViewer({
 
   const modalLocked = actionDialog !== null;
 
+  const acts = useRef<LeafActs | null>(null);
+  acts.current = {
+    save: () => void save(draft),
+    versions: toggleVersions,
+    comment: () => {
+      setCommentsOpen(true);
+      setCommentComposing(true);
+    },
+    comments: () => setCommentsOpen((open) => !open),
+    reload: () => guardNav({ kind: "reload" }),
+    rename: () => setActionDialog({ kind: "rename", node, currentName: name }),
+    remove: () => setActionDialog({ kind: "delete", node }),
+    window: () => guardNav({ kind: "window" }),
+  };
+  const said = useMemo(() => {
+    const act = (what: keyof LeafActs) => () => acts.current?.[what]();
+    return leafSays(
+      {
+        title: displayNameOverride ?? node.title,
+        fileName: name,
+        text: shown.kind === "text",
+        savable,
+        canSave,
+        dirty,
+        saving,
+        refused: saveError !== null,
+        live: liveState,
+        managed: canManageFile,
+        versionsOpen,
+        commentsOpen,
+        comments: comments.length,
+        selected: passageSelection !== null,
+        windows: onOpenInWindow !== undefined,
+        modal: modalLocked,
+        // Its tools have no place on the rock yet: then it stands there as any file (Keeperbook).
+        onlyFull: shown.kind === "asset" && shown.entry.viewer === "keeperbook-page",
+      },
+      {
+        save: act("save"),
+        versions: act("versions"),
+        comment: act("comment"),
+        comments: act("comments"),
+        reload: act("reload"),
+        rename: act("rename"),
+        remove: act("remove"),
+        window: act("window"),
+      },
+    );
+  }, [
+    displayNameOverride,
+    node.title,
+    name,
+    shown,
+    savable,
+    canSave,
+    dirty,
+    saving,
+    saveError,
+    liveState,
+    canManageFile,
+    versionsOpen,
+    commentsOpen,
+    comments.length,
+    passageSelection,
+    onOpenInWindow,
+    modalLocked,
+  ]);
+  useEffect(() => frame?.say({ ...said, canLeave }), [frame, said, canLeave]);
+  // Gone before it answered: whoever waits is not kept waiting.
+  const waiting = useRef(leaving);
+  waiting.current = leaving;
+  useEffect(
+    () => () => {
+      waiting.current?.answer(false);
+      if (navRef.current?.kind === "leave") navRef.current.answer(false);
+    },
+    [],
+  );
+
   const content = (
     <>
-      <header className="journey-viewer-head" inert={modalLocked}>
-        <span className="journey-viewer-brand">keeper</span>
-        <span className="journey-viewer-name">
-          <FileText className="size-4 shrink-0" aria-hidden />
-          <span className="truncate">{name}</span>
-          {dirty && <span className="journey-viewer-dirty">Unsaved</span>}
-        </span>
-        <div className="journey-viewer-actions">
-          {savable && (
-            <button
-              type="button"
-              className="journey-viewer-button journey-viewer-save"
-              disabled={!canSave || saving}
-              onClick={() => void save(draft)}
-            >
-              {saving ? (
-                <Loader2 className="size-3.5 journey-spin" aria-hidden />
-              ) : !dirty && saveMessage !== null ? (
-                <Check className="size-3.5" aria-hidden />
-              ) : (
-                <Save className="size-3.5" aria-hidden />
-              )}
-              {saving ? "Saving…" : "Save"}
-            </button>
-          )}
-          {shown.kind === "text" && (
-            <>
+      {!barred && (
+        <header className="journey-viewer-head" inert={modalLocked}>
+          <span className="journey-viewer-brand">keeper</span>
+          <span className="journey-viewer-name">
+            <FileText className="size-4 shrink-0" aria-hidden />
+            <span className="truncate">{name}</span>
+            {dirty && <span className="journey-viewer-dirty">Unsaved</span>}
+          </span>
+          <div className="journey-viewer-actions">
+            {savable && (
               <button
                 type="button"
-                className="journey-viewer-button"
-                aria-label="Comment on selection"
-                aria-keyshortcuts="Alt+Shift+C"
-                disabled={passageSelection === null}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  setCommentsOpen(true);
-                  setCommentComposing(true);
-                }}
+                className="journey-viewer-button journey-viewer-save"
+                disabled={!canSave || saving}
+                onClick={() => void save(draft)}
               >
-                <MessageSquarePlus className="size-3.5" aria-hidden />
-                Comment
+                {saving ? (
+                  <Loader2 className="size-3.5 journey-spin" aria-hidden />
+                ) : !dirty && saveMessage !== null ? (
+                  <Check className="size-3.5" aria-hidden />
+                ) : (
+                  <Save className="size-3.5" aria-hidden />
+                )}
+                {saving ? "Saving…" : "Save"}
               </button>
-              <button
-                type="button"
-                className="journey-viewer-button"
-                aria-expanded={commentsOpen}
-                onClick={() => setCommentsOpen((open) => !open)}
-              >
-                Comments{comments.length > 0 ? ` (${comments.length})` : ""}
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="journey-viewer-button"
-            aria-expanded={versionsOpen}
-            disabled={!canManageFile}
-            onClick={toggleVersions}
-          >
-            <History className="size-3.5" aria-hidden />
-            Versions
-          </button>
-          <button
-            type="button"
-            className="journey-viewer-button"
-            aria-label="Rename file"
-            disabled={!canManageFile}
-            onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
-          >
-            <Pencil className="size-3.5" aria-hidden />
-            Rename
-          </button>
-          <button
-            type="button"
-            className="journey-viewer-button"
-            aria-label="Delete file"
-            disabled={!canManageFile}
-            onClick={() => setActionDialog({ kind: "delete", node })}
-          >
-            <Trash2 className="size-3.5" aria-hidden />
-            Delete
-          </button>
-          {onOpenInWindow !== undefined && !standalone && (
+            )}
+            {shown.kind === "text" && (
+              <>
+                <button
+                  type="button"
+                  className="journey-viewer-button"
+                  aria-label="Comment on selection"
+                  aria-keyshortcuts="Alt+Shift+C"
+                  disabled={passageSelection === null}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setCommentsOpen(true);
+                    setCommentComposing(true);
+                  }}
+                >
+                  <MessageSquarePlus className="size-3.5" aria-hidden />
+                  Comment
+                </button>
+                <button
+                  type="button"
+                  className="journey-viewer-button"
+                  aria-expanded={commentsOpen}
+                  onClick={() => setCommentsOpen((open) => !open)}
+                >
+                  Comments{comments.length > 0 ? ` (${comments.length})` : ""}
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="journey-viewer-button"
-              aria-label="Open in a window"
-              onClick={() => guardNav({ kind: "window" })}
+              aria-expanded={versionsOpen}
+              disabled={!canManageFile}
+              onClick={toggleVersions}
             >
-              <AppWindow className="size-3.5" aria-hidden />
-              Open in window
+              <History className="size-3.5" aria-hidden />
+              Versions
             </button>
-          )}
-          {standalone ? (
             <button
               type="button"
               className="journey-viewer-button"
-              aria-label="Reload file"
-              onClick={() => guardNav({ kind: "reload" })}
+              aria-label="Rename file"
+              disabled={!canManageFile}
+              onClick={() => setActionDialog({ kind: "rename", node, currentName: name })}
             >
-              <RefreshCw className="size-3.5" aria-hidden />
-              Reload
+              <Pencil className="size-3.5" aria-hidden />
+              Rename
             </button>
-          ) : (
             <button
               type="button"
-              className="journey-viewer-close"
-              aria-label="Close viewer"
-              onClick={() => guardNav({ kind: "close" })}
+              className="journey-viewer-button"
+              aria-label="Delete file"
+              disabled={!canManageFile}
+              onClick={() => setActionDialog({ kind: "delete", node })}
             >
-              <X className="size-4" aria-hidden />
+              <Trash2 className="size-3.5" aria-hidden />
+              Delete
             </button>
-          )}
+            {onOpenInWindow !== undefined && !standalone && (
+              <button
+                type="button"
+                className="journey-viewer-button"
+                aria-label="Open in a window"
+                onClick={() => guardNav({ kind: "window" })}
+              >
+                <AppWindow className="size-3.5" aria-hidden />
+                Open in window
+              </button>
+            )}
+            {stand?.rooms.includes("stone") && (
+              <button
+                type="button"
+                className="journey-viewer-button"
+                onClick={() => frame?.requestRoom("stone")}
+              >
+                <Minimize2 className="size-3.5" aria-hidden />
+                Back to the stone
+              </button>
+            )}
+            {standalone ? (
+              <button
+                type="button"
+                className="journey-viewer-button"
+                aria-label="Reload file"
+                onClick={() => guardNav({ kind: "reload" })}
+              >
+                <RefreshCw className="size-3.5" aria-hidden />
+                Reload
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="journey-viewer-close"
+                aria-label="Close viewer"
+                onClick={() => guardNav({ kind: "close" })}
+              >
+                <X className="size-4" aria-hidden />
+              </button>
+            )}
+          </div>
+        </header>
+      )}
+      {!barred && (
+        <div className="journey-viewer-crumbs" inert={modalLocked}>
+          <Breadcrumb
+            path={path}
+            row={displayNameOverride === null ? node : { ...node, title: displayNameOverride }}
+            domain={domain.domain}
+            onJump={(crumb, depth) => guardNav({ kind: "jump", node: crumb, depth })}
+          />
         </div>
-      </header>
-      <div className="journey-viewer-crumbs" inert={modalLocked}>
-        <Breadcrumb
-          path={path}
-          row={displayNameOverride === null ? node : { ...node, title: displayNameOverride }}
-          domain={domain.domain}
-          onJump={(crumb, depth) => guardNav({ kind: "jump", node: crumb, depth })}
-        />
-      </div>
+      )}
       {origin !== null && (
         <div inert={modalLocked}>
           <FileOrigin
@@ -2105,6 +2283,7 @@ export function LeafViewer({
                 live={liveBridge}
                 liveReadOnly={liveReadOnly}
                 onChange={(next) => {
+                  if (liveBridge === null) wroteRef.current = true;
                   draftRef.current = next;
                   setDraft(next);
                   setSaveMessage(null);
@@ -2124,6 +2303,7 @@ export function LeafViewer({
                         name: nameRef.current,
                         draft: next,
                         baseText: baseTextRef.current,
+                        others: !wroteRef.current,
                       });
                     } else if (!overChangedRef.current) {
                       leafDraftsStore.getState().clearDraft(domain.domain, shown.entryId);
@@ -2135,6 +2315,8 @@ export function LeafViewer({
                 }}
                 onRetry={() => setAttempt((n) => n + 1)}
                 onPassageSelect={setPassageSelection}
+                views={stand?.views ?? null}
+                fileFrame={frame?.viewer}
               />
             </div>
             {commentsOpen && shown.kind === "text" && CommentsPanelView !== null && (
@@ -2161,7 +2343,7 @@ export function LeafViewer({
           </div>
         </WithVersions>
       </div>
-      {!standalone && (
+      {!standalone && !barred && (
         <footer className="journey-viewer-foot" inert={modalLocked}>
           <button
             type="button"

@@ -20,6 +20,11 @@ export interface KeptLeafDraft {
   draft: string;
   /** The text the file held when editing began. */
   baseText: string;
+  /**
+   * Others wrote it in the live file and this person nothing: it is kept, so that no word is lost, and
+   * nobody is asked to save what is not theirs.
+   */
+  others?: boolean;
 }
 
 /** Unsaved passage comments waiting beside one drive file in this run (story 1.4, CV/AD-9). */
