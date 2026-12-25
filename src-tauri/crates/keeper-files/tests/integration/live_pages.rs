@@ -1052,6 +1052,30 @@ fn a_checkpoint_is_true_while_somebody_else_writes_on() {
     b.source().replica.close();
 }
 
+/// F6: an ordinary file hears its windows apart, as a page does.
+#[test]
+fn an_ordinary_file_counts_each_writer_by_itself() {
+    let server = LiveTestServer::start("alpha");
+    let token = server.add_actor("person-a", "dev-a", "person", "owner", "Anna");
+    server.add_file(PAGE, "start\n");
+    let dir = TempDir::new().expect("dir");
+    let source = server.open_sqlite_client(&dir, "person-a", "dev-a", &token);
+    let (joined, note) = LiveSession::join(source, PAGE, None, Duration::ZERO, &[]);
+    let mut note = note.expect("live");
+    note.set_windows(2);
+    let base = Some(joined.doc_version);
+    note.edit_by(Some("one"), base, 1, &[splice_at(0, "one ")], true);
+    // The other window has not heard of it yet.
+    let answer = note.edit_by(Some("two"), base, 1, &[splice_at(6, "two\n")], true);
+    assert_eq!(answer.text.as_deref(), Some("one start\ntwo\n"));
+    let seen: Vec<_> = answer.applied.into_iter().collect();
+    assert_eq!(seen, [("one".to_owned(), 1), ("two".to_owned(), 1)]);
+    let saved = note.checkpoint().expect("saves");
+    assert!(saved.checkpointed && !saved.dirty);
+    assert_eq!(server.file_text(PAGE), saved.text);
+    note.source().replica.close();
+}
+
 /// F4, the way through a file the server closed meanwhile.
 #[test]
 fn a_checkpoint_of_a_reopened_page_does_not_call_saved_what_never_left_this_device() {
@@ -1100,6 +1124,24 @@ fn a_page_that_is_left_does_not_call_saved_what_never_left_this_device() {
     assert!(left.dirty, "{left:?}");
     assert!(left.text.contains("only here"));
     assert!(!left.saved_text.contains("only here"), "{left:?}");
+}
+
+/// F5: a call without an edit applies none, and an outbox nobody can read is not empty.
+#[test]
+fn nothing_is_said_of_what_is_not_known() {
+    let drive = Drive::new();
+    let page = joined(&drive);
+    let mut open = page.lock().expect("session");
+    let empty = open.edit_by(Some("w"), None, 5, &[], true);
+    assert!(!empty.applied.contains_key("w"), "{:?}", empty.applied);
+    let edit = [splice_at(0, "<p id=d>x</p>\n")];
+    let answer = open.edit_by(Some("w"), None, 6, &edit, true);
+    assert_eq!(answer.applied.get("w"), Some(&6));
+    drive.faults.no_outbox.store(true, Ordering::SeqCst);
+    let blind = open.edit_by(Some("w"), None, 7, &[], true);
+    assert_ne!(blind.outbox_pending, 0, "unknown is not zero");
+    assert_eq!(blind.applied.get("w"), Some(&6));
+    assert_ne!(open.sync_from_replica(now_ms()).outbox_pending, 0);
 }
 
 fn splice_at(at: u32, insert: &str) -> LiveTextSplice {

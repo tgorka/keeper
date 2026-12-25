@@ -2411,12 +2411,13 @@ impl LiveSession {
         sha256_content_id(text) != self.base_content_id
     }
 
+    /// How many commits of this file wait for the server. One, when that cannot be read: what is
+    /// not known may be waiting.
     fn outbox_pending(&self) -> u32 {
         self.source
             .replica
             .row_writes(LIVE_TABLE, &self.entry_id, None)
-            .map(|rw| u32::try_from(rw.pending.len()).unwrap_or(u32::MAX))
-            .unwrap_or(0)
+            .map_or(1, |rw| u32::try_from(rw.pending.len()).unwrap_or(u32::MAX))
     }
 
     /// Applies local UTF-16 splices against the current `doc_version` (convenience wrapper over
@@ -2818,8 +2819,10 @@ impl LiveSession {
                     self.last_edit_at = Some(Instant::now());
                 }
             }
-        } else {
-            self.note_applied(writer, client_edit_id);
+        } else if writer.is_none() {
+            // A call without an edit applies none. A window that names no writer has always
+            // counted them.
+            self.note_applied(None, client_edit_id);
         }
 
         let due = flush
