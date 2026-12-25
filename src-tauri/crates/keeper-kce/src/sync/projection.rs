@@ -175,6 +175,9 @@ struct Binding {
     vector: String,
 }
 
+/// Bring the stage to `doc`. Each batch is kept as it comes, so that a refresh that
+/// is interrupted need not ask for it again; what the whole must hold is checked at
+/// the end, before anything of it can be published.
 pub(super) fn apply(
     db: &mut Connection,
     meta: &Meta,
@@ -216,6 +219,7 @@ pub(super) fn apply(
         INVALID
     );
     let changed = changed_entries(&tx, &doc.files)?;
+    tx.commit()?;
     let mut pending = changed.as_slice();
     while !pending.is_empty() {
         let mut count = 1;
@@ -225,9 +229,10 @@ pub(super) fn apply(
             count += 1;
         }
         let (batch, rest) = pending.split_at(count);
-        fetch(&tx, doc.version, &meta.epoch, batch, query)?;
+        fetch(db, doc.version, &meta.epoch, batch, query)?;
         pending = rest;
     }
+    let tx = db.transaction()?;
     replace_memories(&tx, doc.memories)?;
     rules::replace(&tx, doc.rules)?;
     tx.execute(
@@ -354,7 +359,7 @@ fn changed_entries<'a>(db: &Connection, files: &'a [Entry]) -> Result<Vec<&'a En
 }
 
 fn fetch(
-    db: &Connection,
+    db: &mut Connection,
     version: u8,
     epoch: &str,
     files: &[&Entry],
@@ -371,12 +376,14 @@ fn fetch(
             && batch.files.len() == files.len(),
         INVALID
     );
+    let tx = db.transaction()?;
     let mut expected: HashMap<_, _> = files.iter().map(|f| (&f.pin.entry_id, f)).collect();
     for doc in batch.files {
         let file = expected.remove(&doc.pin.entry_id).context(INVALID)?;
         ensure!(doc.pin == file.pin && doc.text.len() == file.size, INVALID);
-        doc.save(db)?;
+        doc.save(&tx)?;
     }
+    tx.commit()?;
     Ok(())
 }
 
