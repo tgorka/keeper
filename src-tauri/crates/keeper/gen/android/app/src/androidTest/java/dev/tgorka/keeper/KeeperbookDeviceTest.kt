@@ -307,6 +307,35 @@ class KeeperbookDeviceTest {
     assertTrue("the next stroke", isInk(800, 1_000))
   }
 
+  /** The page grows or shrinks under the pen, as when a keyboard opens: Android cancels nothing. */
+  @Test
+  fun aStrokeCutByAResizeIsToldToThePage() {
+    wetPage()
+    js("window.states = []")
+    ask(
+      "plugin:event|listen",
+      "{event:'wet-ink://state',target:{kind:'Any'}," +
+        "handler:window.__TAURI_INTERNALS__.transformCallback((e) => states.push(e.payload))}",
+    )
+    val pen = Pen(PEN)
+    pen.down(400f, 800f)
+    pen.to(1_200f, 800f)
+    until("wet ink") { isInk(800, 800) }
+    instrumentation.runOnMainSync {
+      val page = web()!!
+      page.layoutParams = page.layoutParams.also { it.height = page.height - 400 }
+    }
+    until("the page hears that its stroke was cut") {
+      js("states.map((s) => s.on).join()") == "\"false,true\""
+    }
+    until("the cut stroke is gone", 500) { !isInk(800, 800) }
+    pen.to(1_200f, 1_000f)
+    assertTrue("the layer draws no more of it", !isInk(1_200, 900))
+    pen.up()
+    stroke(PEN, 0, 400f to 600f, 1_200f to 600f)
+    assertTrue("the next stroke", isInk(800, 600))
+  }
+
   @Test
   fun aTurnedTabletHasInkWhereThePenIs() {
     wetPage()
