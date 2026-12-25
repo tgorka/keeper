@@ -11000,6 +11000,13 @@
         "additionalProperties": false,
         "description": "`files.ls`' input: a folder by drive and path, or by entry id; with\nneither, the domain's read-only roots (118.4).",
         "properties": {
+          "after": {
+            "description": "The `next` cursor from the previous page; the first page when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drive": {
             "description": "The drive's name.",
             "type": [
@@ -11024,6 +11031,15 @@
               }
             ],
             "description": "The domain's `files_writes` as discovery names it; unknown is\ntreated as fenced. Read only when no drive or entry is named."
+          },
+          "limit": {
+            "description": "Maximum entries to return in one page (1 to 2000).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "path": {
             "description": "The drive-relative path (`\"\"` is the drive's root).",
@@ -11086,8 +11102,24 @@
                 "type": "array"
               },
               "folder": true,
+              "next": {
+                "description": "Cursor for the next page of entries when the folder has more than one page.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "round": true,
-              "round_error": true
+              "round_error": true,
+              "total": {
+                "description": "Total live entries in the folder when paginated (`next` or `after` is set).",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
             },
             "required": [
               "at",
@@ -11137,7 +11169,11 @@
         "description": "`files.ls`' answer.",
         "title": "LsAnswer"
       },
-      "page": null,
+      "page": {
+        "cursor": "/after",
+        "limit": "/limit",
+        "next": "/next"
+      },
       "proposal": "none",
       "scope": {
         "domain": "/target"
