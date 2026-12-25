@@ -269,6 +269,10 @@ export class PointerInput {
         return true;
       }
     }
+    if (!erasing && tool === "text" && e.pointerType === "touch") {
+      // This finger may be about to move the page: what it asks for is known when it lifts (`tap`).
+      return false;
+    }
     if (page.x < 0 || page.x > stage.doc.meta.width || page.y < 0) {
       // The desk beside the paper.
       stage.select([]);
@@ -549,19 +553,24 @@ export class PointerInput {
     const tap = !touch.moved && now - touch.since < TAP_MS && gesture.single;
     // What the system takes away soon after it came was a palm.
     const palm = how === "overtaken" && now - gesture.holder.since < YOUNG_MS;
+    // Read before the page springs back to its rest: this is what the finger pointed at.
+    const page = this.stage.toPage(touch.x, touch.y);
     this.stage.endGesture(palm || tap ? "cancel" : how);
     if (tap && how === "commit") {
-      this.tap(touch);
+      this.tap(touch, page);
     }
   }
 
-  /** A finger that does not draw may still point at things. */
-  private tap(touch: Touch): void {
+  /** A finger that drew nothing may still point at things. */
+  private tap(touch: Touch, page: { readonly x: number; readonly y: number }): void {
     const { stage } = this;
     const { tool } = stage.input.tools;
-    const page = stage.toPage(touch.startX, touch.startY);
-    if (tool === "text" && stage.input.writable && page.x >= 0 && page.x <= stage.doc.meta.width) {
-      stage.input.onPlaceText?.(page);
+    if (tool === "text" && stage.input.writable) {
+      stage.select([]);
+      if (page.x >= 0 && page.x <= stage.doc.meta.width && page.y >= 0) {
+        this.tellNib({ x: touch.startX, y: touch.startY, p: null });
+        stage.input.onPlaceText?.(page);
+      }
     } else if (tool === "lasso") {
       const hit = hitAt(stage, page.x, page.y);
       stage.select(hit ? [hit] : []);
