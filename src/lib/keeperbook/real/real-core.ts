@@ -249,7 +249,11 @@ export class RealCore {
     const transport: CoreTransport = {
       call: async (call, input) => {
         this.note(`ask ${call}`, input);
-        const answer = await this.process.ask({ call, input });
+        const asked = `${call} since ${Math.round(performance.now())}`;
+        this.unanswered.push(asked);
+        const answer = await this.process.ask({ call, input }).finally(() => {
+          this.unanswered.splice(this.unanswered.indexOf(asked), 1);
+        });
         this.note(`answer ${call}`, answer);
         return answer;
       },
@@ -279,6 +283,8 @@ export class RealCore {
     return core;
   }
 
+  /** What the core was asked and has not answered. */
+  readonly unanswered: string[] = [];
   /** Everything said here so far; empty unless it is kept. */
   readonly trace: Said[] = [];
 

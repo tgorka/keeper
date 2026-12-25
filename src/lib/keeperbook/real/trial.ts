@@ -1,5 +1,5 @@
 /** Test only: what every trial begins and ends with: a new page several people open, and the proof at its end. */
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { expect } from "vitest";
 import { newPageText, parsePage } from "../format";
 import type { PageTemplate } from "../types";
@@ -65,11 +65,30 @@ export async function together(people: readonly Someone[], withinMs = 45_000): P
  * all that somebody wrote and nobody removed, once.
  */
 export async function prove(trial: Trial, people = trial.people): Promise<void> {
+  await told(trial, () => proveNow(trial, people), people);
+}
+
+/** Runs `run`; if it fails, or is not over in time, what everybody said is written down before it is told. */
+export async function told(
+  trial: Trial,
+  run: () => Promise<void>,
+  people = trial.people,
+  withinMs = 90_000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const open = trial.people.map(({ core, told: how }) => {
+        return `${core.actor}: waits for ${core.unanswered.join(", ") || "nothing"}; ${how}`;
+      });
+      reject(new Error(`not over in ${withinMs} ms\n${open.join("\n")}`));
+    }, withinMs);
+  });
   try {
-    await proveNow(trial, people);
+    await Promise.race([run(), late]);
   } catch (error) {
     const dir = process.env.KEEPERBOOK_TRACE;
-    if (dir) {
+    if (dir && !existsSync(`${dir}/${trial.entryId}.json`)) {
       const all = trial.people.flatMap(({ core }) => core.trace).sort((a, b) => a.ms - b.ms);
       writeFileSync(`${dir}/${trial.entryId}.json`, JSON.stringify(all));
       // At once: a run that is cut off tells its reasons nowhere else.
@@ -78,6 +97,8 @@ export async function prove(trial: Trial, people = trial.people): Promise<void> 
       writeFileSync(`${dir}/${trial.entryId}.txt`, why);
     }
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

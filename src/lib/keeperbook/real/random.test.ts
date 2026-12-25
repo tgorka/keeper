@@ -10,7 +10,7 @@ import { randomFrom } from "../page-model-harness";
 import { type Someone, THROUGH } from "./live-page";
 import { randomAct } from "./random-act";
 import { endAll, missing, sleep } from "./real-core";
-import { begin, prove, type Trial } from "./trial";
+import { begin, prove, type Trial, told } from "./trial";
 
 const list = (value: string | undefined, otherwise: number[]) =>
   value ? value.split(",").map(Number) : otherwise;
@@ -58,9 +58,11 @@ describe.skipIf(missing !== null)(
       SEEDS.flatMap((seed) => [2, 3].map((people) => ({ seed, people }))),
     )("nobody loses anything: seed $seed, $people people", async ({ seed, people }) => {
       const trial = await begin(["ann", "ben", "cid"].slice(0, people));
-      await Promise.all(
-        trial.people.map((page, i) => live(trial, page, randomFrom(seed * 1000 + i))),
-      );
+      await told(trial, async () => {
+        await Promise.all(
+          trial.people.map((page, i) => live(trial, page, randomFrom(seed * 1000 + i))),
+        );
+      });
       const { ledger } = trial;
       await prove(trial).finally(() => {
         const { acts, written } = ledger;
