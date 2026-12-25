@@ -38,6 +38,14 @@ function file(name: string, kind: RecordingNoteTargetKind): ViewerFile {
 }
 
 describe("resolveViewer — a registered kind resolves to its viewer", () => {
+  it("a page of Keeperbook is a page, a conflict copy of one too, and other HTML is not", () => {
+    for (const name of ["Tuesday.page.html", "a.page.sync-conflict-20261225-101112-t.html"]) {
+      expect(resolveViewer(file(name, "file")).viewer, name).toBe("keeperbook-page");
+    }
+    expect(resolveViewer(file("page.html", "file")).format).toBe("html");
+    expect(resolveViewer(file("Tuesday.page.html", "folder")).viewer).toBe("folder");
+  });
+
   it.each([
     ["screen-0000.mov", "video", "video", "video"],
     ["whiteboard.png", "image", "image", "image"],

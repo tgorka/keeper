@@ -27,6 +27,7 @@ import {
   settingsPublish,
 } from "@/lib/ipc/client";
 import type { ConnectionOriginVm } from "@/lib/ipc/gen/ConnectionOriginVm";
+import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
 import { readOnlyFileUrl, resolveViewer, UNKNOWN_VIEWER_TESTID } from "@/lib/viewers";
 import { chosenFixture, conflictFixture } from "@/test/connections-fixture";
 import {
@@ -912,6 +913,44 @@ describe("what the viewer offers when it cannot show a file", () => {
     );
     expect(await screen.findByText(NOT_HERE_SENTENCE)).toBeInTheDocument();
     expect(filesReadonlyText).not.toHaveBeenCalled();
+  });
+
+  it("opens a page of Keeperbook as a page, from its entry, not as HTML (K3-REQ-04)", async () => {
+    const client = {
+      async call(operation: string, input: unknown) {
+        if (operation !== "graph.view_node") {
+          throw { code: "NOT_FOUND", reason: "unknown_operation", message: "", retryable: false };
+        }
+        const answer = riverViewNode({ ...(input as ViewNode), node: "f-2026-0" });
+        return { ...answer, locator: { ...answer.locator, entry_id: "e-page", format: "html" } };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(client as unknown as CoreClient);
+    vi.mocked(filesReadonlyGet).mockResolvedValue({
+      name: "Tuesday.page.html",
+      media_type: "text/html",
+      size_bytes: 900,
+      fetched: false,
+    });
+    vi.mocked(filesReadonlyText).mockResolvedValue({
+      text: page([band("b1", words("t1", "Words of the page"))], "Tuesday"),
+      truncated: false,
+    });
+    render(
+      <LeafViewer
+        domain={RIVER_DOMAIN}
+        node={rowNode("f-2026-0")}
+        path={year().path}
+        onClose={() => {}}
+        onJump={() => {}}
+      />,
+    );
+    expect(await screen.findByText(/Words of the page/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Tuesday" })).toBeInTheDocument();
+    // The page saves by itself: the viewer around it offers no Save of a text.
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
   });
 
   it("acts on a link's parsed address, never on credentials", () => {
