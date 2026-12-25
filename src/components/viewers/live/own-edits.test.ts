@@ -159,3 +159,22 @@ it("F12: a host waits a while for an answer, hears at once that it may not write
   // The bound is the class's own business, and the only way to see that it holds.
   expect((session as unknown as { heldEvents: unknown[] }).heldEvents.length).toBeLessThan(70);
 });
+
+it.each([
+  ["a host's", "w"],
+  ["an ordinary", undefined],
+])("an edit on a file that was closed just then ends %s session, and says nothing of the role", async (_, writer) => {
+  answer = (edit) =>
+    taken(edit, { accepted: false, flushed: false, refused_code: "files_live.not_open" });
+  const { session, put } = await join(writer);
+  put(" LOCAL");
+  await vi.advanceTimersByTimeAsync(1);
+  expect(state).toMatchObject({
+    closed: true,
+    roleLost: false,
+    role: "editor",
+    refusedPending: false,
+  });
+  expect(session.viewText()).toBe("note LOCAL");
+  expect(session.hasLocalPending()).toBe(true);
+});

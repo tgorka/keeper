@@ -383,6 +383,23 @@ describe("windows and disks", () => {
     expect(liveText().split(` id="${pid("mine")}"`)).toHaveLength(2);
   });
 
+  it("joins again when its edit meets a file that was closed just then", async () => {
+    const session = await window.open();
+    await pass(1_000);
+    drive.refuses = "files_live.not_open";
+    write(session, "mine");
+    await pass(TIMES.together + 5);
+    drive.refuses = null;
+    await pass(5_000);
+    expect(session.state).toMatchObject({
+      live: true,
+      writable: true,
+      save: "saved",
+      notice: null,
+    });
+    expect(liveText().split(` id="${pid("mine")}"`)).toHaveLength(2);
+  });
+
   it("F13: a join that comes after the page was left is given back", async () => {
     const release = drive.hold("files.live_join");
     const session = await window.open();
