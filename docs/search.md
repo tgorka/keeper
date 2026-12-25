@@ -368,7 +368,7 @@ have, such as `Concept`, and one `Tag` for each tag in use. A file that is not o
 | `name`, `title` | its name; both say the same |
 | `path` | the folders down to it: `Notes/Journal/2026/Harbor walk` |
 | `description` | when it has one |
-| `extension` | a file's, in small letters: `'md'` |
+| `extension` | a file's, in small letters: `'md'`; `'page'` for a page of Keeperbook (`*.page.html`) |
 | `date` | as text: `'2026-12-18'` |
 | `priority` | `'high'`, `'normal'` or `'low'`: 0–33, 34–66 or 67–99 of its `keeper:priority`, and `'normal'` without one. The number itself is `` n.`keeper:priority` `` |
 | `tags` | a list of texts, empty when there are none |

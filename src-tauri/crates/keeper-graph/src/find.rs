@@ -656,9 +656,14 @@ fn file_extensions(
         .collect())
 }
 
-/// The lowercase extension of a file called `name`. A hidden basename or an
-/// arbitrary suffix is not a format hint.
+/// The lowercase extension of a file called `name`; `page` for a page of
+/// Keeperbook (`*.page.html`), whose node is called as the page is, so that
+/// nothing else in a row says what it is. A hidden basename or an arbitrary
+/// suffix is not a format hint.
 pub(crate) fn extension_of(name: &str) -> Option<String> {
+    if keeper_files_api::names::is_page(name) {
+        return Some("page".to_owned());
+    }
     let (stem, ext) = name.rsplit_once('.')?;
     (!stem.is_empty()
         && (1..=12).contains(&ext.len())
