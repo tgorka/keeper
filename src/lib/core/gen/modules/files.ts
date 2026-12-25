@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/files.json` these types were generated from. */
-export const MODULE_DIGEST = "874e2b77483b75e5ae088b98b42ecee2dcf0a68b7650dc883e49bf777504756c";
+export const MODULE_DIGEST = "eeef8e10a797beed020145f9badc7433995591e6d069606395fd4b8602989468";
 
 /**
  * `files.acknowledge`' answer.
@@ -274,6 +274,12 @@ export type DeleteInput = {
    * An entry's id, in place of a drive and path.
    */
   entry?: string | null;
+  /**
+   * The revision the caller read. The delete is refused (`files.changed`)
+   * when this device has the entry at another one, or a put of it still
+   * waits here, and the server is asked to delete that very revision.
+   */
+  expected_revision?: string | null;
   /**
    * The proposal's expiry, in milliseconds since the Unix epoch.
    */
@@ -859,6 +865,11 @@ export type LineEnds = "none" | "lf" | "crlf" | "cr" | "mixed";
  * `files.live_checkpoint` answer.
  */
 export type LiveCheckpointAnswer = {
+  /**
+   * For each writer heard (the last 32), its highest `client_edit_id` the
+   * document holds, as long as the file stays open in this core.
+   */
+  applied?: Record<string, number>;
   base_revision: string;
   checkpointed: boolean;
   dirty: boolean;
@@ -883,6 +894,11 @@ export type LiveCheckpointInput = {
  */
 export type LiveEditAnswer = {
   accepted: boolean;
+  /**
+   * For each writer heard (the last 32), its highest `client_edit_id` the
+   * document holds, as long as the file stays open in this core.
+   */
+  applied?: Record<string, number>;
   can_redo: boolean;
   can_undo: boolean;
   dirty: boolean;
@@ -924,12 +940,23 @@ export type LiveEditInput = {
   flush?: boolean;
   splices: Array<LiveTextSplice>;
   target: FilesDomainTarget;
+  /**
+   * The window that edits: a token of its own, at most 64 characters.
+   * `client_edit_id` then counts within it, and `applied` answers for
+   * it; `last_applied_edit_id` is of the edits without a writer.
+   */
+  writer?: string | null;
 };
 
 /**
  * One event emitted by `files.live_follow`.
  */
 export type LiveFollowEvent = {
+  /**
+   * For each writer heard (the last 32), its highest `client_edit_id` the
+   * document holds, as long as the file stays open in this core.
+   */
+  applied?: Record<string, number>;
   base_revision: string;
   can_redo: boolean;
   can_undo: boolean;
@@ -966,6 +993,11 @@ export type LiveFollowInput = {
  * `files.live_join` answer.
  */
 export type LiveJoinAnswer = {
+  /**
+   * For each writer heard (the last 32), its highest `client_edit_id` the
+   * document holds, as long as the file stays open in this core.
+   */
+  applied?: Record<string, number>;
   base_revision?: string | null;
   can_redo: boolean;
   can_undo: boolean;
@@ -1497,6 +1529,10 @@ export type PutAnswer = {
   recreated?: unknown;
   refused?: unknown;
   request_id: unknown;
+  /**
+   * The revision the file has with exactly these bytes, once accepted.
+   */
+  revision?: string | null;
   round?: unknown;
   round_error?: unknown;
   size: unknown;
@@ -1519,6 +1555,12 @@ export type PutInput = {
    */
   content?: string | null;
   /**
+   * Only make a new file, with `drive` and `path`: refused
+   * (`files.exists`) when that name is taken there, on the drive or by a
+   * put that waits here. Names are compared as the drive compares them.
+   */
+  create?: boolean;
+  /**
    * The drive's name.
    */
   drive?: string | null;
@@ -1526,6 +1568,13 @@ export type PutInput = {
    * An entry's id, in place of a drive and path.
    */
   entry?: string | null;
+  /**
+   * The revision whose bytes these were made from, with `entry`. The put
+   * is refused (`files.changed`) when this device has the file at another
+   * one, or another put of it still waits here, and the server is asked to
+   * replace that very revision.
+   */
+  expected_revision?: string | null;
   /**
    * The proposal's expiry, in milliseconds since the Unix epoch.
    */

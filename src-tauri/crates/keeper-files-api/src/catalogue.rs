@@ -294,6 +294,17 @@ pub struct PutInput {
     /// so: from any other caller it counts as false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written: bool,
+    /// The revision whose bytes these were made from, with `entry`. The put
+    /// is refused (`files.changed`) when this device has the file at another
+    /// one, or another put of it still waits here, and the server is asked to
+    /// replace that very revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    /// Only make a new file, with `drive` and `path`: refused
+    /// (`files.exists`) when that name is taken there, on the drive or by a
+    /// put that waits here. Names are compared as the drive compares them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
     /// Submit the change as a proposal instead of applying it directly.
     #[serde(default)]
     pub propose: bool,
@@ -443,6 +454,9 @@ answer!(
         bytes_sent: Value,
         parts_sent: Value,
         parts_skipped: Value,
+        /// The revision the file has with exactly these bytes, once accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conflict: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,6 +648,11 @@ pub struct DeleteInput {
     /// The drive-relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The revision the caller read. The delete is refused (`files.changed`)
+    /// when this device has the entry at another one, or a put of it still
+    /// waits here, and the server is asked to delete that very revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
     /// Submit the change as a proposal instead of applying it directly.
     #[serde(default)]
     pub propose: bool,
@@ -1068,6 +1087,10 @@ pub enum CommittedOrProposedAnswer {
     Proposed(ProposedAnswer),
 }
 
+/// Why a proposal takes neither `expected_revision` nor `create`.
+pub const PROPOSAL_RELIES_ON_NOTHING: &str =
+    "expected_revision and create are for a change made at once, not for a proposal";
+
 fn decoded<T: serde::de::DeserializeOwned>(input: &Value) -> Result<T, OpError> {
     serde_json::from_value(input.clone()).map_err(|e| OpError::invalid_argument("", e.to_string()))
 }
@@ -1084,6 +1107,10 @@ fn encoded(proposal: &ProposeInput) -> Result<Value, OpError> {
 /// `INVALID_ARGUMENT`: `input` is not a put's.
 pub fn put_to_proposal(input: &Value) -> Result<Value, OpError> {
     let put: PutInput = decoded(input)?;
+    // Never dropped in silence: whoever set it relies on it.
+    if put.expected_revision.is_some() || put.create {
+        return Err(OpError::invalid_argument("", PROPOSAL_RELIES_ON_NOTHING));
+    }
     encoded(&ProposeInput {
         target: put.target,
         file: put.file,
@@ -1154,6 +1181,9 @@ pub fn move_to_proposal(input: &Value) -> Result<Value, OpError> {
 /// `INVALID_ARGUMENT`: `input` is not a delete's.
 pub fn delete_to_proposal(input: &Value) -> Result<Value, OpError> {
     let deleted: DeleteInput = decoded(input)?;
+    if deleted.expected_revision.is_some() {
+        return Err(OpError::invalid_argument("", PROPOSAL_RELIES_ON_NOTHING));
+    }
     encoded(&ProposeInput {
         target: deleted.target,
         file: None,
