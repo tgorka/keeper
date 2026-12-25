@@ -40,7 +40,7 @@ fn store(dir: &Path, key: [u8; KEY_LEN]) -> SecretFile<Fixed> {
 /// is recognised by its own rendering, never by a fragment of prose.
 fn refused(error: CoreError, expected: Refusal) -> bool {
     match error {
-        CoreError::Platform(PlatformError::Keychain(message)) => message == expected.to_string(),
+        CoreError::Platform(PlatformError::Keystore(message)) => message == expected.to_string(),
         other => panic!("expected a keychain error, got {other:?}"),
     }
 }

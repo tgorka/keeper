@@ -16,6 +16,7 @@ import { edgePath } from "./layout";
 import { LocationFlag } from "./stone";
 import { Boulder } from "./stone-face";
 import type { WritingLayout } from "./writing-layout";
+import type { StoneDrawing } from "./writing-stone";
 import "./connections.css";
 
 const failed = logFailure("journey.connections");
@@ -98,11 +99,6 @@ export interface LinkPosition {
   group?: string;
   offset: number;
 }
-export interface LinkDrawing {
-  face: ReactNode;
-  side: ReactNode;
-  edges: ReactNode;
-}
 interface Props {
   atlas: Atlas;
   file: GraphRiverNodeVm;
@@ -116,7 +112,7 @@ interface Props {
   onOpen?(): void;
   onVisit(hit: FinderHit): void;
   onMenu(event: MouseEvent<HTMLElement>): void;
-  children(drawing: LinkDrawing): ReactNode;
+  children(drawing: StoneDrawing): ReactNode;
 }
 
 export function Connections({

@@ -114,6 +114,7 @@ import { accountStatusStore, useShellOffline } from "@/lib/stores/account-status
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { detailStore, useDetailStore } from "@/lib/stores/detail-ui";
 import { useHiddenViews } from "@/lib/stores/home";
+import { keeperbookStore, useKeeperbook } from "@/lib/stores/keeperbook";
 import { leadingDrawerStore, useLeadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { usePrimaryView } from "@/lib/stores/primary-view";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
@@ -371,6 +372,10 @@ export function PhoneShell() {
     }
   }
   const settingsCategoryOpen = surfaceOpen && settingsShowing && settingsCategory !== null;
+  // A page open in Keeperbook is, like a Settings category, a place inside its level: the stack's
+  // back pops it first. It has the whole level: a swipe zone at its edge would take the pen's strokes
+  // there (KB/AD-8). Keeperbook draws its own bar, over the shelf too.
+  const keeperbookPageOpen = useKeeperbook((s) => s.page !== null) && surface === "keeperbook";
 
   // One visible level, derived purely from existing state:
   //   selected -> Room (1) or, with Detail open, Detail (2);
@@ -421,6 +426,10 @@ export function PhoneShell() {
     }
     if (settingsCategoryOpen) {
       setSettingsCategory(null);
+      return;
+    }
+    if (keeperbookPageOpen) {
+      keeperbookStore.getState().back();
       return;
     }
     goToRootView();
@@ -1055,19 +1064,21 @@ export function PhoneShell() {
         onFocusCapture={captureFocusFor(1)}
         className="absolute inset-0 z-10"
       >
-        {level === 1 && edgeSwipeZone}
+        {level === 1 && !keeperbookPageOpen && edgeSwipeZone}
         {shownSurface === "notes" ? (
           <NotesPhoneList onBack={onBack} backRef={surfaceBack1Ref} onOpen={pushNotes} />
         ) : shownSurface !== null ? (
           <>
-            <PhoneBackBar
-              backLabel={
-                settingsCategoryOpen ? SETTINGS_PHONE_BACK_TO_LIST : `Back to ${rootTitle}`
-              }
-              backTitle={settingsCategoryOpen ? SETTINGS_BACK_LABEL : rootTitle}
-              onBack={onBack}
-              backRef={surfaceBack1Ref}
-            />
+            {shownSurface !== "keeperbook" && (
+              <PhoneBackBar
+                backLabel={
+                  settingsCategoryOpen ? SETTINGS_PHONE_BACK_TO_LIST : `Back to ${rootTitle}`
+                }
+                backTitle={settingsCategoryOpen ? SETTINGS_BACK_LABEL : rootTitle}
+                onBack={onBack}
+                backRef={surfaceBack1Ref}
+              />
+            )}
             <div className="flex min-h-0 min-w-0 flex-1">
               {shownSurface === "settings" ? (
                 <SettingsPane
@@ -1085,6 +1096,8 @@ export function PhoneShell() {
                 <DrivesSyncPane />
               ) : shownSurface === "files" ? (
                 <FilesPhonePane />
+              ) : shownSurface === "keeperbook" ? (
+                <VIEWS.keeperbook />
               ) : (
                 // Exhaustive: a `PhoneSurface` member with no pane here is a
                 // type error, not a blank level.

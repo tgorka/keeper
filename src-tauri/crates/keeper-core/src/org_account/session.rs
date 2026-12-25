@@ -194,7 +194,7 @@ pub(crate) fn forge_key(account_id: &str) -> String {
 }
 
 fn keychain_error(error: crate::error::CoreError) -> AccountError {
-    AccountError::Internal(format!("The keychain could not be used: {error}"))
+    AccountError::Internal(crate::error::secret_store_sentence(&error))
 }
 
 fn read_item<T: for<'de> Deserialize<'de>>(

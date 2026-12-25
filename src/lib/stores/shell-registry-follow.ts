@@ -8,6 +8,7 @@
  * two reads and an older answer never lands after a newer one. When the view on screen left the
  * registry, the shell falls back to its default view (the Inbox).
  */
+import { domainsMoved } from "@/lib/domains-moved";
 import { logFailure } from "@/lib/failure";
 import { type ShellRegistryVm, shellRegistry, shellRegistryFollow } from "@/lib/ipc/client";
 import { purgeDrafts } from "@/lib/kept-drafts";
@@ -63,6 +64,7 @@ export function followShellRegistry(): void {
   shellRegistryFollow(() => {
     // It moves whenever this device's domains change.
     purgeDrafts();
+    domainsMoved();
     void refreshShellRegistry();
   }).catch(logFailure("app.shellRegistryFollow"));
 }

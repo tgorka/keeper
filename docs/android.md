@@ -7,19 +7,19 @@ it reads and writes your Matrix rooms and the drive folders it syncs, it never
 runs an agent, and it is installed by sideloading a signed APK — there is no
 Play Store or F-Droid build (DW-407).
 
-**What is proved where.** Nothing Android runs on keeper's Linux dev host and
-no Android device has run keeper yet:
+**What is proved where.** No tablet or phone has run keeper yet; an emulator has:
 
 - **CI's `Android (compile and debug APK)` job** (`.github/workflows/ci.yml`,
   `ubuntu-latest`) is the gate: it type-checks `keeper`, `keeper-core`
   and `keeper-agent` for `aarch64-linux-android` with the NDK,
   builds a debug APK (signed with the runner's throwaway debug key, as every
   debug build is — not an installable release), scans what Gradle resolved
-  for it (below) and uploads the APK as an artifact. **Its first green run is
-  owed on this rung's pull request**; until then the Android half has been
-  type-checked locally only, and neither Gradle nor `tauri android build` has
-  run anywhere. The macOS job and the iOS compile check must stay green on the
-  same change.
+  for it (below) and uploads the APK as an artifact. The macOS job and the iOS
+  compile check must stay green on the same change.
+- **In an emulator** (2026-12-25, Android 17 with WebView 145, x86_64, 2560×1600 at 320 dpi):
+  keeper installs, starts and draws its first page, and the
+  [device tests](#device-tests) pass — both icons cold and warm, the pen's button, the wet
+  stroke. Nobody was signed in, so nothing behind the first page has been seen there.
 - **On Linux:** the secret file's format (`keeper_core::secret_file`, the
   `android_secret_store` tests), the Android dependency graph
   (`bun run check:android-graph`) and the Gradle licence scan's rules and
@@ -29,8 +29,7 @@ no Android device has run keeper yet:
 
 ## Prerequisites
 
-On the machine that builds (not this repository's Linux container, which has no
-JDK, SDK or NDK):
+On the machine that builds:
 
 - A JDK 17 (`JAVA_HOME`).
 - The Android SDK (`ANDROID_HOME`) with `platforms;android-36`, a recent
@@ -64,11 +63,15 @@ once by `tauri android init` (tauri-cli 2.11.4) and committed, like
   exclude every domain from cloud backup and device transfer) and the
   `keeper://` / `dev.tgorka.keeper:` deep link, in the block the deep-link
   plugin's build script rewrites from `tauri.conf.json` on every Android build.
-- `app/build.gradle.kts` declares no test dependencies: the project has no
-  Android tests to run them.
+- `app/src/androidTest` holds the device tests ([below](#device-tests)); their two
+  libraries go into the tests' own APK, never into keeper's.
+- Keeperbook's half ([below](#keeperbook)): the `KeeperbookLauncher` alias in the
+  manifest, `PenButton.kt`, `WetInkLayer.kt` and `WetInkPlugin.kt`.
+- The launcher icons are drawn here as vectors: `ic_launcher_*` is keeper's mark
+  from `icons/mark.svg`, `ic_keeperbook_*` a sheet with a line of the pen.
 
-**Permissions.** The committed manifest asks for `INTERNET` only; Gradle merges
-the libraries' manifests into the APK's. The merged release manifest (read from
+**Permissions.** The committed manifest asks for `INTERNET`, `RECORD_AUDIO` (voice) and `CAMERA`
+(reading a setup code, asked for when you choose to scan); Gradle merges the libraries' manifests into the APK's. The merged release manifest (read from
 a Gradle `processUniversalReleaseMainManifest` run on 2026-10-12) asks for:
 
 - `INTERNET` — needed: Matrix, sync, sign-in.
@@ -102,7 +105,7 @@ checks before keeper sees anything. `PushActionReceiver` is not exported.
 Also merged in, from AndroidX: `androidx.startup`'s `InitializationProvider`
 (not exported) and `profileinstaller`'s `ProfileInstallReceiver`, which is
 exported but guarded by `android.permission.DUMP`, so only `adb` and the
-system can send to it. No location, contacts, storage, camera or microphone
+system can send to it. No location, contacts or storage
 permission is in the build.
 
 `src-tauri/crates/keeper/tauri.android.conf.json` is merged over
@@ -123,6 +126,64 @@ bun run android:build    # release APKs (unsigned) for every Android target
 `tauri android build` drives Gradle, whose `rust` plugin calls back into the
 Tauri CLI to build `libkeeper_lib.so` for each ABI. The unsigned release APK
 lands under `gen/android/app/build/outputs/apk/`.
+
+### Debug build
+
+```sh
+scripts/build-android-debug.sh                  # arm64: a tablet or a phone
+scripts/build-android-debug.sh x86_64 --tests   # an emulator on a PC, and the device tests
+```
+
+It reads the environment from `$KEEPER_ANDROID_ENV` or `~/android/env.sh` (JDK 17, SDK,
+NDK, the keystore's path) and signs with one kept **debug** key outside the
+repository, so each build installs over the last one and keeps keeper's data. A debug
+build and a release of yours carry different keys: going from one to the other means
+uninstalling, which removes that data.
+
+## Device tests
+
+```sh
+scripts/test-android.sh keeper-debug-x86_64.apk keeper-debug-tests.apk
+```
+
+`KeeperbookDeviceTest` runs on an emulator or a device `adb` sees. Its pen events go
+in through Android's input, as a digitiser's do, and it reads the real page and the
+real screen. Each case has a process of its own. It is not a CI job.
+
+## Keeperbook
+
+Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.2).
+
+- **Its icon.** `KeeperbookLauncher` is an `activity-alias` of `MainActivity`. A launcher's
+  intent carries no address, so `MainActivity` turns a start through that name into
+  `keeper://view/keeperbook`, which goes the way of every `keeper://` link, on a cold and
+  on a warm start. An activity Android puts back (a saved state) opens nothing again.
+- **A new note.** The alias also answers `android.intent.action.CREATE_NOTE`, which Android 14
+  and later send for a stylus's "new note". It opens the shelf, not a new page: a `view`
+  link takes no word but `focus`. Nothing asks to show over the lock screen, so Android has
+  you unlock first.
+- **The pen's button.** Android's WebView reports a touching pen as `buttons` 1 whether its
+  button is held or not, and an eraser as 32. `PenButton` passes a pen that goes down with
+  its button held on as an eraser until it lifts. Samsung's own four action codes for that
+  gesture become the ordinary ones.
+- **The wet stroke.** From Android 10, `WetInkLayer` draws the stroke in a transparent surface
+  above the WebView, straight into the display's front buffer
+  (`androidx.graphics:graphics-core`), from the same events the page gets. Only a stylus
+  draws. The page says colour, width, opacity, where ink may show and which bars it must
+  leave free (`src/lib/keeperbook/native-wet-ink.ts`, the `wet_ink` command); the width follows
+  the page's `pressureFactor`; the highlighter is an even line, and all its marks lie in one
+  flat layer. The predicted end of a stroke is drawn, taken back and never kept.
+- **When it is hidden.** In place of a stroke held still the page may show a shape: it says `hide`,
+  the layer takes the stroke under the pen away, and draws again from the next pen down.
+- **When it clears.** The page draws the stroke dry and says so; the layer forgets it once the
+  WebView has shown that frame, or after two seconds without a word. A cancelled gesture,
+  leaving the app, a resize, a rotation and closing the page clear it at once.
+- **Where there is none.** Below Android 10, or where the surface or its renderer cannot be
+  made within 1.5 s, the layer stays off and the page draws the wet stroke itself.
+- **When it goes by itself.** Behind another app Android takes the surface away, and a front
+  buffer can fail. Each answer of `wet_ink` and the event `wet-ink://state` say whether a stroke
+  that begins now would show, with a number that rises: the page believes the higher one,
+  and draws the wet stroke itself while the layer is off.
 
 ## Sign and sideload
 
@@ -193,6 +254,15 @@ keeper's data on the device.
 - **Links** ("Open in browser") open in a Custom Tab through the opener plugin.
   The plugin's free `open_url` is the `open` crate, which on Android spawns a
   desktop opener that does not exist, so keeper never calls it there.
+
+## HTTPS
+
+Every HTTPS call of keeper's Rust half — sign-in, pairing, the agents server, Matrix — has the
+server's certificate judged by Android itself, through `rustls-platform-verifier`. On Android that
+library needs two things, or every connection fails: its Kotlin class in the app (the Gradle
+dependency, taken from the crate Cargo fetched) and the app's context before the first call
+(`Tls.kt`, `tls_android.rs`, first thing in `MainActivity.onCreate`). The device test
+`rustReachesAServerWhoseCertificateIsGood` holds both.
 
 ## Push
 
@@ -366,6 +436,60 @@ while text-to-speech plays — is story 98.4 #10, owed until its row is in
 - **No backups.** The manifest excludes everything; a restored copy would be
   bytes nobody could open anyway, because no backup carries a Keystore key.
 
+## Files and live pages
+
+A tablet (and a phone) binds keeper's files module to the domains it holds (D-108): `files.*` and `files.live_*` answer
+keeper's own window as on a laptop. Nothing else is bound: no graph, search, notes, jobs or sessions operations, and
+`app.home` is unavailable.
+
+**Which domains are held.** `app.domains` answers them; `files.drives` lists one domain's drives. A call made while keeper
+starts waits for the first binding, thirty seconds at most. `shell_registry_follow` moves its number each time the domains
+were bound anew (a pairing, a sign-out, the server reached after a start without it). The registry itself does not change
+on a phone, so a page that shows the domains asks `app.domains` again on each move.
+
+**A page that is open live** goes on when its domain is bound anew. When its domain goes, its stream says `closed`.
+
+**When keeper is left.** Android may end it there without a word. On this disk are then:
+
+| What | Where | From when |
+|---|---|---|
+| every edit the page handed to keeper | the outbox of the domain's replica | within half a second of the edit, or at once with `flush` |
+| the page with all its unsent work | `live-drafts/` in the domain's files state | when the page says it is hidden; without a connection about once a second |
+| a file saved with `files.put` | the put queue | when the call answers |
+
+What the page itself holds back (an edit not yet given to `files.live_edit`) is not on the disk: a page flushes when it is
+hidden. After a new start, keeper sends what waits as soon as the server is reached, also when nobody opens the page.
+
+**When keeper comes back** an open page finds its file. The server closes a file nobody is present on after five minutes;
+keeper opens it again, and what was changed on either side is in it once.
+
+**The folder rounds beside it.** A live page is saved by the server, and the round brings that version into the folder. A
+change of the file in the folder, or a put that waited, goes into the live page when its base is an older version. A file
+nobody has open live keeps the rule below: a conflict copy.
+
+**Without a connection since the start** a file on this tablet opens and is edited as an ordinary file, and its puts wait.
+It goes live once the server was reached.
+
+No device has run this yet.
+
+## How keeper ends
+
+keeper's process ends with its last window. First it stops every account's sync (at most three
+seconds) and settles the sign-in (at most five), as on every other system. Then it ends itself
+with the signal Android's own `Process.killProcess` sends (`android::end_process`), not with an
+ordinary `exit`: that runs the C++ destructors of every library in the process, Android's
+`libhwui.so` and `libjavacore.so` among them, while Android's UI thread still runs in them, and
+four of ten closings ended in "pthread_mutex_lock called on a destroyed mutex" (Android 17,
+2026-12-25). The `exit` is `tao`'s (`EventLoop::run`, `platform_impl/android/mod.rs`).
+
+**What is on disk then.** Everything keeper has answered for: rows committed to `keeper.db`,
+`archive.db`, the Matrix stores and the drives' replicas (SQLite's log is the system's once
+written, and the next start reads it), the secret file (replaced whole), and files in the drives'
+folders. A Keeperbook page saves when the window is hidden, which comes before it closes. An ordinary
+note saves 400 ms after the last key and not on hiding, so what was typed in that moment before the
+last window closes is lost, as it was with the ordinary `exit`: neither end saves what the page has
+not yet handed over.
+
 ## Limitations
 
 These are the lines keeper shows in-app under **Settings → About → "On this
@@ -373,7 +497,7 @@ tablet"** (on an Android phone the same lines say "phone"):
 
 - No agent runs on this tablet: your agents run on the agents server you run, and keeper here talks to them.
 - Each drive lives in a folder inside keeper's private files directory on this tablet (no backups): it holds the notes vault and sessions board plus what you open, and fetches other files when you open them, up to a 2 GB budget for files that are not pinned, past which keeper refuses the next download and deletes nothing.
-- Drives sync only while keeper is in front (when you open it, return to it or pull to refresh), never in the background; nothing is merged on this tablet — when this tablet and another device both change a file, the other version is kept as a conflict copy beside it.
+- Drives sync only while keeper is in front (when you open it, return to it, save a note or pull to refresh), never in the background. A Keeperbook page you have open is merged with what others write on it, as on a computer; of any other file nothing is merged — when this tablet and another device both change it, the other version is kept as a conflict copy beside it.
 - The sessions board is here: read a session's cards and move one with Move to…, and an agent's approvals are decided in Agents; creating and archiving sessions stays on your Mac.
 - No screen recording and no transcription on this tablet.
 - keeper syncs and notifies about messages only while it is open. With a UnifiedPush distributor whose server is also a Matrix push gateway, your agents' approval requests and your own agent's answers reach this tablet while keeper runs in the background, read on this tablet (nothing else shows, and only ids pass through that server, never words); once Android has stopped keeper, a push only says that something arrived.
@@ -454,8 +578,11 @@ file declares any more fails too. Bumping a version means updating its row.
 | `androidx.activity:activity-ktx:1.10.1` | Apache-2.0 | `gen/android` app |
 | `androidx.appcompat:appcompat:1.7.1` | Apache-2.0 | `gen/android` app |
 | `androidx.browser:browser:1.10.0` | Apache-2.0 | `gen/android` app (Auth Tab) |
+| `androidx.graphics:graphics-core:1.0.4` | Apache-2.0 | `gen/android` app (the wet ink layer's front buffer; its classes need Android 10) |
+| `androidx.input:input-motionprediction:1.0.1` | Apache-2.0 | `gen/android` app (where the pen will be when a frame shows) |
 | `androidx.lifecycle:lifecycle-process:2.10.0` | Apache-2.0 | `gen/android` app |
 | `androidx.webkit:webkit:1.14.0` | Apache-2.0 | `gen/android` app |
+| `rustls:rustls-platform-verifier:0.1.1` | MIT OR Apache-2.0 | `gen/android` app (HTTPS from Rust; it comes inside the crate, not from a repository) |
 | `org.unifiedpush.android:connector:2.5.0` | Apache-2.0 | `gen/android` app (push) |
 | `com.google.android.material:material:1.12.0` | Apache-2.0 | `gen/android` app |
 | `com.android.tools.build:gradle:8.11.0` | Apache-2.0 | `gen/android` build script, `buildSrc` (build tooling) |
@@ -503,3 +630,4 @@ the report; the job's first run is what confirms it on CI's runner.
 | `org.jetbrains.kotlinx` | Apache-2.0 | `kotlinx-coroutines-*`, `kotlinx-serialization-*`, via AndroidX |
 | `org.jspecify` | Apache-2.0 | `jspecify`, via AndroidX |
 | `org.unifiedpush.android` | Apache-2.0 | `connector` — the app (push) |
+| `rustls` | MIT OR Apache-2.0 | `rustls-platform-verifier` — the app (HTTPS from Rust) |

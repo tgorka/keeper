@@ -38,6 +38,7 @@ export type {
   ViewerComponent,
   ViewerEntry,
   ViewerFile,
+  ViewerFileEntry,
   ViewerFormat,
   ViewerId,
   ViewerProps,

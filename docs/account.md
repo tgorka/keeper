@@ -334,8 +334,8 @@ confirmation.
    camera access, with the same sentence recording uses. If you refused, the scanner names
    the System Settings pane and offers to open it; a camera that stops mid-scan says so.
 
-   *Scan a QR code* appears only where the window can reach a camera: on the Mac, not in
-   the iOS app. On an iPhone, point the Camera app at the code, which opens the link in
+   *Scan a QR code* appears only where the window can reach a camera: on the Mac and on
+   Android, not in the iOS app. On an iPhone, point the Camera app at the code, which opens the link in
    keeper.
 
 keeper then shows **one confirmation sheet**:

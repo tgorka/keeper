@@ -15,6 +15,7 @@ import {
   FolderTree,
   Hexagon,
   House,
+  Library,
   type LucideIcon,
   MessageSquare,
   MonitorDot,
@@ -57,6 +58,8 @@ export const ICONS: Readonly<Record<string, LucideIcon>> = {
   "folder-sync": FolderSync,
   "folder-tree": FolderTree,
   "notebook-pen": NotebookPen,
+  // Keeperbook: a shelf of notebooks, beside the one notebook Notes is.
+  library: Library,
   waypoints: Waypoints,
   // The graph module's River view (journey E02): the drive walked as a river.
   // lucide's `waves` is an alias of this one; the map holds icons by their own name.
