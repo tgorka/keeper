@@ -128,6 +128,8 @@ export interface OpenedPage extends PageSession {
   picture(src: string): Promise<Blob | null>;
   /** Whether this device's queue still has bytes of it: nobody can call them back. */
   readonly isQueued: boolean;
+  /** Whether whoever it was opened for is at work still. */
+  still(): boolean;
   /** The page was deleted on purpose: nothing of it is kept here, and nothing sent any more. */
   discard(): Promise<void>;
 }
@@ -139,7 +141,7 @@ interface Live {
   state: LiveFileState;
 }
 
-export type Trouble = "gone" | "lost" | "not_held" | "conflict" | "failed" | null;
+export type Trouble = "gone" | "lost" | "not_held" | "outdated" | "conflict" | "failed" | null;
 
 /** What a page begins with. */
 export interface Opening {
@@ -185,7 +187,7 @@ export class Page {
   private live: Live | null = null;
   private joining = false;
   private rejoins = 0;
-  private readonly readOnly: boolean;
+  private readOnly: boolean;
 
   /** The version of the file that is in the page. */
   private revision: string | null;
@@ -302,8 +304,9 @@ export class Page {
       store: parts.store,
       owners: () => this.journal.owners,
       tools: options.pictureTools,
-      folder: async () => {
-        const { drive, path } = await this.whereItLies();
+      folder: async (now) => {
+        if (now && !this.journal.head.unborn) this.lies(await this.files.stat(this.entryId));
+        const { drive, path } = now && this.at !== null ? this.at : await this.whereItLies();
         return { drive, path: folderOf(path) };
       },
     });
@@ -318,6 +321,14 @@ export class Page {
     window.addEventListener("pagehide", this.onHidden);
     window.addEventListener("online", this.onOnline);
     void this.start();
+  }
+
+  /** Somebody opened it who may write here, after one who may only read. */
+  admitWriter(): void {
+    if (!this.readOnly) return;
+    this.readOnly = false;
+    this.tell();
+    void this.look();
   }
 
   private get writable(): boolean {
@@ -377,6 +388,7 @@ export class Page {
     if (this.trouble === "gone") return "deleted";
     if (this.tooLarge) return "too_large";
     if (this.trouble === "not_held") return unsent ? "not_held" : null;
+    if (this.trouble === "outdated") return "outdated";
     if (this.trouble === "conflict") return "conflict";
     if (this.trouble === "failed") return "failed";
     if (this.live?.state.noEligibleWriter === true) return "no_writer";
@@ -1020,7 +1032,7 @@ export class Page {
       this.wasOffline = true;
     } else if (kind === "forbidden") this.trouble = "lost";
     else if (kind === "gone" && !this.journal.head.unborn) this.isGone();
-    else if (kind === "not_held") this.trouble = "not_held";
+    else if (kind === "not_held" || kind === "outdated") this.trouble = kind;
     else this.trouble = "failed";
   }
 
@@ -1428,9 +1440,7 @@ export class Page {
   }
 
   async retry(): Promise<void> {
-    if (this.trouble === "failed" || this.trouble === "conflict" || this.trouble === "not_held") {
-      this.trouble = null;
-    }
+    if (this.trouble !== "gone" && this.trouble !== "lost") this.trouble = null;
     this.unheard = 0;
     this.proposed = -1;
     await this.look();
@@ -1467,9 +1477,46 @@ export class Page {
   async suspend(): Promise<void> {
     if (this.closed) return;
     const { live } = this;
+    if (live !== null) [this.revision, this.ahead] = [this.stand("").revision, true];
     this.live = null;
     this.end();
     if (live !== null) await live.session.abandon();
+  }
+
+  /** Writes down what the disk has not taken of a page that ended; whether it has everything now. */
+  keep(): Promise<boolean> {
+    this.keeping ??= (async () => {
+      await this.journal.settled();
+      await this.journal.again(this.stand(this.inner.text));
+      this.letGo();
+      this.keeping = null;
+      return this.journal.kept;
+    })();
+    return this.keeping;
+  }
+  private keeping: Promise<boolean> | null = null;
+
+  /** Its name among the writers stays taken while the disk lacks some of it: nobody takes up a part. */
+  private letGo(): void {
+    if (this.released || !this.journal.kept) return;
+    this.released = true;
+    this.parts.release();
+  }
+  private released = false;
+
+  /** A page that ended before a disk took it, for the same person's next opening of it. */
+  get left(): Orphan {
+    const { head, unsent, latest } = this.journal;
+    return {
+      head: { ...head, within: latest, erased: {} },
+      text: { ...this.stand(this.inner.text), id: head.id },
+      acts: unsent.map((one) => ({ journal: head.id, ...one })),
+      // Called once somebody has all of it.
+      release: () => {
+        if (!this.released) this.parts.release();
+        this.released = true;
+      },
+    };
   }
 
   private end(): void {
@@ -1483,7 +1530,7 @@ export class Page {
     this.pictures.close();
     this.tell();
     this.listeners.clear();
-    void this.journal.settled().then(this.parts.release);
+    void this.journal.settled().then(() => this.letGo());
   }
 }
 
