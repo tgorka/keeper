@@ -43,6 +43,10 @@ pub fn facts(device: Device) -> Option<AndroidVm> {
         ),
         background_sync_title: format!("Syncing on this {noun}"),
         background_sync: android_push_line(noun),
+        camera_denied: format!(
+            "keeper can't use the camera. Allow it in this {noun}'s Settings › Apps › keeper › \
+             Permissions › Camera, or paste the link instead."
+        ),
     })
 }
 

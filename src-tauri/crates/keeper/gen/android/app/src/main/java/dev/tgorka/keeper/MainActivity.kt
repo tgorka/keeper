@@ -28,6 +28,8 @@ class MainActivity : TauriActivity() {
       true,
     )
     Os.setenv("KEEPER_ANDROID_MODEL", Build.MODEL ?: "", true)
+    // Before the first HTTPS call, which keeper's Rust half may make at once.
+    Tls.start(applicationContext)
     // Before super.onCreate: the deep-link plugin reads the activity's intent
     // when the webview is made. An activity Android puts back (a saved state)
     // opens nothing again: the person may be somewhere else by now.

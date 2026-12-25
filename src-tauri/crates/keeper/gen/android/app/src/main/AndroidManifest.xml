@@ -10,6 +10,13 @@
       visibility).
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!--
+      Reading a setup code (`setup-code-scanner.tsx`), inside keeper's own page.
+      Asked for when the person chooses to scan, never at launch. A device
+      without a camera still installs keeper.
+    -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />

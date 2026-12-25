@@ -170,6 +170,42 @@ class KeeperbookDeviceTest {
     throw AssertionError("keeper's process outlived its last window by 15 s")
   }
 
+  // --- the way in -----------------------------------------------------------
+
+  /**
+   * keeper's Rust half reaches a server over HTTPS, and only one whose certificate
+   * Android accepts. Without it nobody signs in. It needs the internet, and asks
+   * public pages that hold no setup for anyone.
+   */
+  @Test
+  fun rustReachesAServerWhoseCertificateIsGood() {
+    tap(KEEPER)
+    page()
+    for (host in listOf("example.com", "letsencrypt.org")) {
+      val answer = ask("account_setup_resolve", "{input:'https://$host/keeper.json'}")
+      assertTrue("$host: $answer", answer.contains("$host answered 404"))
+    }
+    val expired = ask("account_setup_resolve", "{input:'https://expired.badssl.com/keeper.json'}")
+    assertTrue(expired, expired.contains("could not reach expired.badssl.com"))
+  }
+
+  @Test
+  fun aSetupCodeCanBeScanned() {
+    instrumentation.uiAutomation.grantRuntimePermission(
+      app.packageName,
+      "android.permission.CAMERA",
+    )
+    tap(KEEPER)
+    page()
+    js(
+      "window.camera = undefined; navigator.mediaDevices.getUserMedia({video:true}).then(" +
+        "(s) => { camera = s.getVideoTracks()[0].readyState; s.getTracks().forEach((t) => t.stop()) }," +
+        "(e) => { camera = e.name })"
+    )
+    until("the camera's answer") { js("window.camera") != "null" }
+    assertEquals("\"live\"", js("window.camera"))
+  }
+
   // --- the pen --------------------------------------------------------------
 
   @Test

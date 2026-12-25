@@ -388,4 +388,9 @@ dispatch2 = { workspace = true }
 [target.'cfg(target_os = "android")'.dependencies]
 # The process's last act (`android::end_process`). Already in the tree.
 rustix = { workspace = true }
+# The start of `reqwest`'s certificate verifier, which asks Android over JNI
+# (`src/tls_android.rs`). Both are in the tree through it, at these versions;
+# MIT OR Apache-2.0.
+jni = { version = "0.22", default-features = false }
+rustls-platform-verifier = { version = "0.7", default-features = false }
 chacha20poly1305 = { workspace = true }

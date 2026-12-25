@@ -187,6 +187,10 @@ mod push_android;
 // on every target, answering "no layer" off Android.
 #[cfg(target_os = "android")]
 mod ink_android;
+// The one start `reqwest`'s certificate verifier needs on Android, before the
+// first HTTPS call (story 4.2).
+#[cfg(target_os = "android")]
+mod tls_android;
 #[cfg(target_os = "android")]
 mod voice_android;
 #[cfg(target_os = "ios")]
