@@ -10,7 +10,12 @@ import { WetInkContext } from "./canvas/wet-ink-context";
 import { NativeInkProvider } from "./native-ink-provider";
 
 function layer() {
-  return { setStyle: vi.fn(), dried: vi.fn(), release: vi.fn() } satisfies NativeWetInk;
+  return {
+    drawing: true,
+    setStyle: vi.fn(),
+    dried: vi.fn(),
+    release: vi.fn(),
+  } satisfies NativeWetInk;
 }
 
 function Page() {

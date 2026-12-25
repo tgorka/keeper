@@ -126,6 +126,20 @@ describe("a page's pictures", () => {
     expect(await pictures("other").url("assets/none.png")).toBeNull();
   });
 
+  it("gives the file itself for a copy: from the drive, from what waits, or nothing", async () => {
+    const own = pictures();
+    const src = await own.add(blobOf(50, "image/png"));
+    await own.send();
+    const read = await pictures("other").blob(src);
+    expect(read).toMatchObject({ type: "image/png" });
+    expect(read?.size).toBeGreaterThan(0);
+    drive.offline = true;
+    const waiting = await own.add(blobOf(60, "image/webp"));
+    expect(await own.blob(waiting)).toMatchObject({ size: 60, type: "image/webp" });
+    expect(await own.blob("assets/none.png")).toBeNull();
+    expect(await own.blob("https://x/a.png")).toBeNull();
+  });
+
   it("keeps one added offline, shows it after a restart, and sends it later", async () => {
     drive.offline = true;
     const src = await pictures().add(blobOf(50, "image/png"));

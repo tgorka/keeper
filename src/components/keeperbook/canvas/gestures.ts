@@ -20,12 +20,7 @@ import { newElementId } from "@/lib/keeperbook/ink/id";
 import { type RecognisedShape, recognise } from "@/lib/keeperbook/ink/recognise";
 import { strokeShape } from "@/lib/keeperbook/ink/stroke-shape";
 import type { PenPreset, SurfaceGesture } from "@/lib/keeperbook/tools";
-import {
-  BAND_HEIGHT,
-  type PageElement,
-  type PageOp,
-  type StrokeElement,
-} from "@/lib/keeperbook/types";
+import { BAND_HEIGHT, type PageOp, type StrokeElement } from "@/lib/keeperbook/types";
 import { pressureFactor } from "@/lib/keeperbook/wet-ink";
 import type { PlacedStroke } from "./ink-layer";
 import { tenth } from "./layout";
@@ -115,11 +110,14 @@ export class StrokeGesture extends Base {
     stage: Stage,
     first: Reading,
     private readonly marker: boolean,
-    /** A native layer draws the wet stroke. */
+    /** A native layer is there and may have drawn: it is told when the ink is dry. */
     private readonly native: boolean,
+    /** It draws this stroke for certain, so the page does not. */
+    drawing: boolean,
   ) {
     super(stage, "stroke", {
-      at: () => this.pageY(this.samples[this.samples.length - 1]?.y ?? 0),
+      // The band of the first touch is the stroke's: it stays where it is, whatever comes in between (KB/AD-17).
+      at: () => this.pageY(this.samples[0]?.y ?? 0),
       paint: (ctx) => this.paintShape(ctx),
     });
     const { tools } = stage.input;
@@ -128,7 +126,7 @@ export class StrokeGesture extends Base {
     this.start = stage.view;
     this.options = { width: preset.width, scale: stage.view.scale };
     this.holdAt = first;
-    const ctx = native ? null : stage.openWet(marker);
+    const ctx = drawing ? null : stage.openWet(marker);
     this.wet = ctx
       ? new WetStroke(ctx, stage.view, stage.ratio, stage.colour(preset.ink), this.options)
       : null;
@@ -226,13 +224,14 @@ export class StrokeGesture extends Base {
     const { stage, shape } = this;
     const preset = this.preset;
     const done = finishStroke(this.samples, this.options);
+    // Before the gesture ends: a turned device or another paper waits for that, and would move the page under the ink.
+    const dx = stage.view.x - this.start.x;
+    const dy = stage.view.y - this.start.y;
     this.close();
     if (!done) {
       stage.closeWet(this.native);
       return;
     }
-    const dx = stage.view.x - this.start.x;
-    const dy = stage.view.y - this.start.y;
     const element: StrokeElement = {
       type: "stroke",
       id: newElementId(),
@@ -247,12 +246,15 @@ export class StrokeGesture extends Base {
       pressure: this.marker ? null : done.pressure,
     };
     try {
-      const [added] = stage.put([{ element, y: done.y + dy }], "add");
+      const put = stage.put([{ element, y: done.y + dy }], "add", true);
+      const added = put?.elements[0];
       if (shape && added?.type === "stroke") {
         // An act of its own: the first undo gives the stroke back as it was written (design §2).
-        stage.put([asShape(added, shape, dx, dy)], "replace");
+        stage.put([asShape(added, shape, dx, dy)], "replace", true);
       }
-      stage.input.onTouch?.(element.id);
+      if (put && !put.kept) {
+        stage.input.onTouch?.(element.id);
+      }
       const box = stage.boxOf(element.id);
       if (box) {
         stage.followAfter(box.y1);
@@ -389,8 +391,7 @@ export class EraseGesture extends Base {
       }
     }
     stage.clearRests();
-    if (ops.length > 0) {
-      stage.apply(ops);
+    if (ops.length > 0 && stage.apply(ops) !== null) {
       stage.input.onTouch?.(null);
     }
   }
@@ -646,8 +647,10 @@ export class CarryGesture extends Base {
       this.hold === "move"
         ? moved(this.loose, this.dx, this.dy)
         : scaled(this.loose, this.by, this.fixed[0], this.fixed[1]);
-    const placed: PageElement[] = stage.put(next, "replace");
-    stage.input.onTouch?.(placed[0]?.id ?? null);
+    const put = stage.put(next, "replace");
+    if (put) {
+      stage.input.onTouch?.(put.elements[0].id);
+    }
   }
 
   drop(): void {
@@ -658,10 +661,21 @@ export class CarryGesture extends Base {
   }
 }
 
+/** Puts rows in or takes them out, and tells what really happened: the page may have kept some of them. */
+export function changeRoom(stage: Stage, op: PageOp): number {
+  const before = stage.doc.bands.length;
+  stage.apply(op);
+  const rows = stage.doc.bands.length - before;
+  if (rows !== 0) {
+    stage.input.onRoom?.(rows);
+  }
+  return rows;
+}
+
 /** Pushing everything below a line down, or closing empty rows above it (design §3). */
 export class RoomGesture extends Base {
   private readonly from: number;
-  private readonly before: string | null;
+  private before: string | null;
   private placed: readonly Placed[];
   private cut: number;
   private dragged = false;
@@ -670,15 +684,19 @@ export class RoomGesture extends Base {
   private readonly label: HTMLDivElement;
   private gone = false;
 
-  constructor(stage: Stage, first: Reading) {
+  /** From where a pointer pressed, or at a row boundary for the keyboard. */
+  constructor(stage: Stage, start: Reading | { readonly cut: number }) {
     super(stage, "room", {
       paint: (ctx, px) => this.paint(ctx, px),
       changed: () => this.refresh(),
     });
-    this.from = first.y;
     this.placed = stage.placed();
     const bands = stage.doc.bands;
-    this.cut = nearestCut(stage.toPage(first.x, first.y).y, bands.length, this.placed);
+    this.from = "cut" in start ? 0 : start.y;
+    this.cut =
+      "cut" in start
+        ? Math.max(0, Math.min(bands.length, start.cut))
+        : nearestCut(stage.toPage(start.x, start.y).y, bands.length, this.placed);
     this.before = bands[this.cut]?.id ?? null;
     this.label = stage.dom.notes.ownerDocument.createElement("div");
     this.label.className = "font-semibold text-title";
@@ -720,6 +738,36 @@ export class RoomGesture extends Base {
     this.dragged ||= Math.abs(dy) > TAP_TRAVEL;
     this.wanted = this.dragged ? Math.round(dy / this.stage.view.scale / BAND_HEIGHT) + 0 : 1;
     this.update();
+  }
+
+  /** The keyboard's way: the boundary by rows, each where it is asked for, clear or not. */
+  step(rows: number): void {
+    const { bands } = this.stage.doc;
+    const cut = Math.max(0, Math.min(bands.length, this.cut + rows));
+    if (cut === this.cut) {
+      return;
+    }
+    this.cut = cut;
+    this.before = bands[cut]?.id ?? null;
+    this.liftBelow();
+    this.update();
+    this.tellRow();
+  }
+
+  /** And how many rows come or go there. */
+  count(by: number): void {
+    this.wanted += by;
+    this.update();
+    this.tellRow();
+    // Asked for more than there is: the next key counts from what is shown.
+    this.wanted = this.state.rows;
+  }
+
+  tellRow(): void {
+    const { stage } = this;
+    stage.showRow((this.cut + Math.max(0, this.state.rows)) * BAND_HEIGHT);
+    this.update();
+    stage.dom.spoken.textContent = `Row ${this.cut + 1}. ${this.label.textContent}`;
   }
 
   private update(): void {
@@ -775,6 +823,7 @@ export class RoomGesture extends Base {
   private close(): void {
     this.gone = true;
     this.label.remove();
+    this.stage.dom.spoken.textContent = "";
     this.end();
     this.stage.drop();
   }
@@ -784,19 +833,24 @@ export class RoomGesture extends Base {
       return;
     }
     // `placed` follows every change, so this counts against the page as it is now.
-    const { rows } = this.state;
+    const { rows, blocked } = this.state;
     const { stage, before, cut } = this;
     this.close();
+    const nothing = roomLabel({ rows: 0, blocked: true, crosses: false });
     if (rows === 0) {
+      if (blocked) {
+        stage.say(nothing);
+      }
       return;
     }
     if (rows > 0) {
-      stage.apply({ kind: "room", before, count: rows });
-    } else {
-      const bands = stage.doc.bands.slice(cut + rows, cut).map((b) => b.id);
-      stage.apply({ kind: "close", bands });
+      changeRoom(stage, { kind: "room", before, count: rows });
+      return;
     }
-    stage.input.onRoom?.(rows);
+    const bands = stage.doc.bands.slice(cut + rows, cut).map((b) => b.id);
+    if (changeRoom(stage, { kind: "close", bands }) === 0) {
+      stage.say(nothing);
+    }
   }
 
   drop(): void {

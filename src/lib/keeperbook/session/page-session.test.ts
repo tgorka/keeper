@@ -361,6 +361,38 @@ describe("what a page may not or cannot do", () => {
     expect(drafts.kept.get(KEY)?.text).toContain(stroke("mine"));
   });
 
+  it("a stroke under the pen when the role is lost stays here, and is sent to nobody", async () => {
+    const session = await open();
+    await pass(0);
+    drive.follow("p1", { kind: "role_lost", role: "none" });
+    await pass(1_000);
+    const lifted = { kind: "add", elements: [strokeElement("lifted")] } as const;
+    expect(session.model.apply(lifted)).toEqual([]);
+    expect(session.model.text).not.toContain(stroke("lifted"));
+    expect(session.model.keep?.(lifted)).not.toEqual([]);
+    await pass(TIMES.look + TIMES.quiet + 1_000);
+    expect(session.state).toMatchObject({ save: "read_only", notice: "role_lost" });
+    expect(session.model.text).toContain(stroke("lifted"));
+    expect(drafts.kept.get(KEY)?.text).toContain(stroke("lifted"));
+    expect(liveText() + onDrive()).not.toContain(pid("lifted"));
+    expect(drive.count("files.put")).toBe(0);
+  });
+
+  it("so it does when the live file makes one a reader, whatever others write after", async () => {
+    drive.role = "reader";
+    const session = await open();
+    await pass(0);
+    expect(session.state.writable).toBe(false);
+    session.model.keep?.({ kind: "add", elements: [strokeElement("lifted")] });
+    drive.liveEdit("p1", liveText().replace("</section>", `${stroke("theirs")}\n</section>`));
+    await pass(TIMES.look + 2_000);
+    expect(session.model.text).toContain(stroke("lifted"));
+    expect(session.model.text).toContain(stroke("theirs"));
+    expect(session.state.notice).toBe("role_lost");
+    expect(drafts.kept.get(KEY)?.text).toContain(stroke("lifted"));
+    expect(liveText() + onDrive()).not.toContain(pid("lifted"));
+  });
+
   it("a save the drive forbids does the same", async () => {
     drive.knowsLive = false;
     drive.mayWrite = false;

@@ -198,7 +198,10 @@ class Model implements PageModel {
   }
 
   apply(op: PageOp | readonly PageOp[]): readonly TextSplice[] {
-    const ops: readonly PageOp[] = "kind" in op ? [op] : op;
+    const given: readonly PageOp[] = "kind" in op ? [op] : op;
+    // Rows at the end first: whatever the act puts beyond the page as it was finds its own band there.
+    const isEnd = (it: PageOp) => it.kind === "room" && it.before === null;
+    const ops = [...given.filter(isEnd), ...given.filter((it) => !isEnd(it))];
     const before = this.state.doc;
     const splices = this.run(
       ops.map((it) => (state: PageState) => opSplices(state, it, this.context)),
