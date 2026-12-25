@@ -13,7 +13,7 @@
  * asserted instead is the **prop boundary** — that each branch hands its own
  * note, and its own capture key, to the thing below it.
  */
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
@@ -143,6 +143,48 @@ describe("CapturePanel", () => {
       expect(draftProps).toHaveBeenCalledWith({ captureKey: DRAFT_CAPTURE_KEY });
       expect(documentProps).not.toHaveBeenCalled();
       view.unmount();
+    }
+  });
+
+  it("defers prewarming the hidden draft window for 1.5 s and wakes immediately when shown", () => {
+    vi.useFakeTimers();
+    const original = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    try {
+      const first = render(<CapturePanel search="" />);
+      expect(draftProps).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(1_499);
+      });
+      expect(draftProps).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(draftProps).toHaveBeenCalledWith({ captureKey: DRAFT_CAPTURE_KEY });
+      first.unmount();
+
+      draftProps.mockClear();
+      const second = render(<CapturePanel search="" />);
+      expect(draftProps).not.toHaveBeenCalled();
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: "visible",
+      });
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(draftProps).toHaveBeenCalledWith({ captureKey: DRAFT_CAPTURE_KEY });
+      second.unmount();
+    } finally {
+      if (original) {
+        Object.defineProperty(document, "visibilityState", original);
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      vi.useRealTimers();
     }
   });
 });

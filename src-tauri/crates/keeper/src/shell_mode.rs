@@ -61,8 +61,19 @@ static SETTLED: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
 /// The last `agents.server_url` sent to `keeperd`.
 static SENT_SERVER: Mutex<Option<Option<String>>> = Mutex::new(None);
 
-/// How often the shell looks whether its domains or vaults changed.
-const REPORT_EVERY: Duration = Duration::from_secs(2);
+/// Safety fallback interval when no explicit change notification arrives.
+const REPORT_FALLBACK: Duration = Duration::from_secs(60);
+
+/// Wakes [`follow_report`] whenever the window's vaults, drives or settings
+/// mirror change.
+static REPORT_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Notify the attached shell report loop that hosted vaults or mirrored
+/// settings changed.
+pub(crate) fn notify_report() {
+    REPORT_NOTIFY.notify_one();
+}
 
 /// How long the attach waits for the first binding to this device's domains
 /// (the agents server's start), so the first report names them.
@@ -339,6 +350,7 @@ pub(crate) fn mirror_server_url() {
     }
     channel.server_url(value.clone());
     *sent = Some(value);
+    notify_report();
 }
 
 /// What runs `keeperd`'s relays in this window.
@@ -357,6 +369,11 @@ impl RelayHost for Window {
             let Some(local) = crate::shell_registry::local() else {
                 return Err(keeper_daemon::shell::window_closed());
             };
+            if matches!(caller, Relayed::Wire(_)) {
+                if let (Ok(core), Some(channel)) = (crate::shell_registry::core(), channel()) {
+                    core.set_ticked_vaults(keeperds_vaults(&channel).await);
+                }
+            }
             local.relayed(caller, &operation, input).await
         })
     }
@@ -466,6 +483,7 @@ async fn attach_now(app: &AppHandle, data_dir: &Path) -> Result<Arc<ShellChannel
     crate::files_drives::daemon::keeperds::on_change(move || {
         crate::notes_vault::refresh(&rescan);
         crate::sessions_root::refresh(&rescan);
+        notify_report();
     });
     if let Err(error) = crate::files_drives::daemon::refresh_held().await {
         tracing::warn!(target: "keeper::shell", message = %error.message, "keeper's background service did not list its drives");
@@ -540,21 +558,30 @@ async fn keeperds_vaults(channel: &ShellChannel) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// While attached, at every tick: follow keeperd's ticked vaults (the notes
-/// reach) and `agents.server_url` (keeperd's mirror, deduplicated; a settings
-/// layer may move it with no command), and send `keeperd` a new report when
-/// the vaults or the hosted modules change.
+/// While attached, react immediately when vaults, drives, runtime bindings or
+/// mirrored settings notify ([`notify_report`], [`keeper_daemon::Core::registry_changes`]),
+/// with a slow [`REPORT_FALLBACK`] safety check instead of a 2 s poll loop.
 fn follow_report(channel: Arc<ShellChannel>, data_dir: PathBuf, first: AttachReport) {
     tauri::async_runtime::spawn(async move {
+        let Ok(core) = crate::shell_registry::core() else {
+            return;
+        };
+        let mut runtime_changes = core.registry_changes();
         let mut last = first;
         loop {
-            tokio::time::sleep(REPORT_EVERY).await;
+            tokio::select! {
+                () = channel.closed() => return,
+                () = REPORT_NOTIFY.notified() => {}
+                changed = runtime_changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep(REPORT_FALLBACK) => {}
+            }
             if channel.is_closed() {
                 return;
             }
-            let Ok(core) = crate::shell_registry::core() else {
-                return;
-            };
             mirror_server_url();
             core.set_ticked_vaults(keeperds_vaults(&channel).await);
             let current = report(&data_dir, &core.runtime());
@@ -730,5 +757,20 @@ mod tests {
                 .is_err()
         );
         drop((window, data));
+    }
+
+    /// Event-driven report notifications wake waiters immediately without a 2 s
+    /// poll.
+    #[tokio::test]
+    async fn report_notify_wakes_immediately() {
+        let waited = tokio::spawn(async {
+            super::REPORT_NOTIFY.notified().await;
+        });
+        tokio::task::yield_now().await;
+        super::notify_report();
+        tokio::time::timeout(Duration::from_millis(200), waited)
+            .await
+            .expect("notified immediately without 2s poll")
+            .unwrap();
     }
 }

@@ -146,6 +146,7 @@ pub fn provider_save(
         providers::delete_provider_token(state.platform.as_ref(), &id).map_err(to_ipc_error)?;
     }
     let row = provider_of(&dir, &id)?;
+    crate::notes_vault::embedding_provider_changed();
     // The provider travels in the person's providers file (Epic 84, AD-325).
     crate::account_ipc::note_local_change();
     Ok(vm_of(&state, &row))
@@ -163,6 +164,7 @@ pub fn provider_remove(state: State<'_, AppState>, provider_id: String) -> Resul
     store::delete_provider(&dir, &provider_id).map_err(to_ipc_error)?;
     providers::delete_provider_token(state.platform.as_ref(), &provider_id)
         .map_err(to_ipc_error)?;
+    crate::notes_vault::embedding_provider_changed();
     crate::account_ipc::note_local_change();
     Ok(())
 }

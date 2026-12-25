@@ -160,20 +160,17 @@ enum Word {
     Nothing,
     /// It came forward.
     Came,
-    /// The person closed it.
+    /// The person closed it; its process stays warm, hidden.
+    Hidden,
+    /// The window ended.
     Closed,
 }
-
-/// How long after it came forward a window may still say that it was closed before:
-/// the system tells it of a close by another way than keeper tells it to come, and on a
-/// busy machine the later of the two may arrive first. No person closes a window so
-/// soon after they saw it come.
-const CROSSES: Duration = Duration::from_millis(400);
 
 /// The companion window: one at most.
 #[derive(Default)]
 pub struct Windows {
     state: tokio::sync::Mutex<State>,
+    sweeping: Arc<tokio::sync::Mutex<()>>,
     waits: Waits,
 }
 
@@ -232,7 +229,14 @@ impl Windows {
             *open = None;
         }
         let fresh = *anew || place.fresh;
-        let (now, there) = self.start(host, place, fresh).await?;
+        let (now, there) = match self.start(host, place, fresh).await {
+            Ok(started) => started,
+            Err(failed) => {
+                let (lingering, error) = *failed;
+                *open = lingering;
+                return Err(error);
+            }
+        };
         let now = open.insert(now);
         let there = tokio::time::timeout(self.waits.ready, there).await;
         if !matches!(there, Ok(Ok(()))) {
@@ -249,69 +253,128 @@ impl Windows {
     }
 
     /// Start a window at `place`, on web data of its own when it is `fresh`;
-    /// the receiver is told when it is there.
+    /// the receiver is told when it is there. When `place.fresh` is true, the
+    /// child process boots in parallel with minting the initial `/pair` code
+    /// so the window navigates directly to `/pair#token=…`.
     async fn start<H: Host>(
         &self,
         host: &H,
         place: Place,
         fresh: bool,
-    ) -> Result<(Open, oneshot::Receiver<()>), OpError> {
-        let Some(data_dir) = host.data_dir() else {
-            tracing::warn!("companion: no data directory for the window's web data");
-            return Err(window_failed());
-        };
-        let at = data_dir.clone();
-        let store = blocking(move || {
-            // A first window needs nothing of what is there, whatever it is.
-            let kept = if fresh { None } else { data::current(&at)? };
-            kept.map_or_else(|| data::make(&at), Ok)
-        });
-        let store = store.await.map_err(|error| {
-            tracing::warn!(%error, "companion: no private web data for the window");
-            window_failed()
-        })?;
-        // What earlier connections left goes now if it can; it is not used
-        // either way.
-        sweep(host, &data_dir, Some(store)).await;
-        let program = host.program().map_err(|error| {
-            tracing::warn!(%error, "companion: keeper's own program was not found");
-            window_failed()
-        })?;
-        let at = data_dir.clone();
-        let geometry = blocking(move || Ok(data::geometry(&at))).await;
-        let start = Start {
-            web_data: store.at(&data_dir),
-            geometry: geometry.ok().flatten(),
-            decorated: host.decorated(),
-        };
-        let first = [
-            // keeper's own look follows the desktop's, always.
-            ToWindow::Theme { look: Look::System },
-            ToWindow::Go {
-                url: place.url.as_str().to_owned(),
-            },
-        ];
-        let (heard, there, said) = listener();
-        let process =
-            Process::start(&program, &start, first, self.waits, heard).map_err(|error| {
-                tracing::warn!(%error, "companion: the window's process did not start");
+    ) -> Result<(Open, oneshot::Receiver<()>), Box<(Option<Open>, OpError)>> {
+        let pre_mint = place.fresh;
+        let initial_url = (!pre_mint).then(|| place.url.as_str().to_owned());
+        let boot = async {
+            let Some(data_dir) = host.data_dir() else {
+                tracing::warn!("companion: no data directory for the window's web data");
+                return Err(window_failed());
+            };
+            let at = data_dir.clone();
+            let store = blocking(move || {
+                // A first window needs nothing of what is there, whatever it is.
+                let kept = if fresh { None } else { data::current(&at)? };
+                kept.map_or_else(|| data::make(&at), Ok)
+            });
+            let store = store.await.map_err(|error| {
+                tracing::warn!(%error, "companion: no private web data for the window");
                 window_failed()
             })?;
-        let pairing = Arc::new(Mutex::new(Pairing::new(place.origin.clone(), place.url)));
-        let (at, word) = (said.stands.clone(), said.word.clone());
-        let window = Window {
-            host: host.clone(),
-            to: process.teller(),
-            at: at.clone(),
+            // What earlier connections left goes in the background so it never
+            // holds up starting the window; it is not used either way.
+            let (sweep_host, sweep_dir, sweeping) =
+                (host.clone(), data_dir.clone(), Arc::clone(&self.sweeping));
+            tokio::spawn(async move {
+                let _guard = sweeping.lock().await;
+                sweep(&sweep_host, &sweep_dir, Some(store)).await;
+            });
+            let program = host.program().map_err(|error| {
+                tracing::warn!(%error, "companion: keeper's own program was not found");
+                window_failed()
+            })?;
+            let at = data_dir.clone();
+            let geometry = blocking(move || Ok(data::geometry(&at))).await;
+            let start = Start {
+                web_data: store.at(&data_dir),
+                geometry: geometry.ok().flatten(),
+                decorated: host.decorated(),
+            };
+            // keeper's own look follows the desktop's, always.
+            let first = std::iter::once(ToWindow::Theme { look: Look::System })
+                .chain(initial_url.map(|url| ToWindow::Go { url }));
+            let (heard, there, said) = listener();
+            let process =
+                Process::start(&program, &start, first, self.waits, heard).map_err(|error| {
+                    tracing::warn!(%error, "companion: the window's process did not start");
+                    window_failed()
+                })?;
+            Ok((process, data_dir, there, said))
         };
-        follow(window, Arc::clone(&pairing), data_dir, said, process.over());
-        let open = Open {
+        let mint = async {
+            if !pre_mint {
+                return Ok(None);
+            }
+            match tokio::time::timeout(self.waits.ready, host.sign_in(false)).await {
+                Ok(Ok(answer)) => Ok(Some(answer)),
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        code = %error.code.as_str(),
+                        reason = %error.reason,
+                        "companion: the window could not be signed in"
+                    );
+                    Err(error)
+                }
+                Err(_) => {
+                    tracing::warn!("companion: signing the window in timed out");
+                    Err(window_failed())
+                }
+            }
+        };
+        // Spawn the child process first so any local boot error (`data_dir`,
+        // `data::make`, `program`, `Process::start`) fails before minting a
+        // one-time `/pair` code (avoiding unconsumed tokens or false 30-day
+        // `WindowSession::Holds` state). Once spawned, the child boots WebKit /
+        // WKWebView concurrently in the OS while `host.sign_in(false)` runs.
+        let (process, data_dir, there, said) =
+            boot.await.map_err(|error| Box::new((None, error)))?;
+        let minted = mint.await;
+        let mut pairing = Pairing::new(place.origin.clone(), place.url.clone());
+        let first_go = match minted {
+            Ok(Some(SignIn::At(code))) => match pairing.pre_sign(&code) {
+                Some(pair_url) => Ok(Some(pair_url.as_str().to_owned())),
+                None => Err(window_failed()),
+            },
+            Ok(Some(SignIn::AskFirst)) => Ok(Some(place.url.as_str().to_owned())),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let pairing = Arc::new(Mutex::new(pairing));
+        let (at, word) = (said.stands.clone(), said.word.clone());
+        let mut open = Open {
             process,
             origin: place.origin,
-            pairing,
-            at,
+            pairing: Arc::clone(&pairing),
+            at: at.clone(),
             word,
         };
+        let go_url = match first_go {
+            Ok(url) => url,
+            Err(error) => {
+                let lingering = (!open.process.stop().await).then_some(open);
+                return Err(Box::new((lingering, error)));
+            }
+        };
+        if let Some(url) = go_url {
+            if !open.process.tell(ToWindow::Go { url }) {
+                let lingering = (!open.process.stop().await).then_some(open);
+                return Err(Box::new((lingering, window_failed())));
+            }
+        }
+        let window = Window {
+            host: host.clone(),
+            to: open.process.teller(),
+            at,
+        };
+        follow(window, pairing, data_dir, said, open.process.over());
         Ok((open, there))
     }
 
@@ -333,6 +396,7 @@ impl Windows {
             }
             state.open = None;
         }
+        let _guard = self.sweeping.lock().await;
         if !sweep(host, &data_dir, None).await {
             return Err(data_left());
         }
@@ -353,6 +417,7 @@ impl Windows {
         let Some(data_dir) = host.data_dir().filter(|_| state.open.is_none()) else {
             return;
         };
+        let _guard = self.sweeping.lock().await;
         let at = data_dir.clone();
         match blocking(move || data::current(&at)).await {
             Ok(kept) => {
@@ -404,10 +469,10 @@ async fn blocking<T: Send + 'static>(
 
 impl Open {
     /// Take the window to `place` and bring it forward; `false` when it is
-    /// over or closed, or is before it did that, and when it does not do it
+    /// over or closed, or ends before it did that, and when it does not do it
     /// `within`.
     async fn show(&mut self, place: &Place, within: Duration) -> bool {
-        if *self.word.borrow_and_update() == Word::Closed {
+        if !self.process.runs() || *self.word.borrow_and_update() == Word::Closed {
             return false;
         }
         // Opened as it is, unless it waits to be signed in.
@@ -422,17 +487,25 @@ impl Open {
             return false;
         }
         let mut over = self.process.over();
-        let spoke = tokio::select! {
-            // An error is that it can say nothing more.
-            spoke = self.word.changed() => spoke.is_ok(),
+        let came = async {
+            while self.word.changed().await.is_ok() {
+                match *self.word.borrow_and_update() {
+                    Word::Came => return true,
+                    Word::Closed => return false,
+                    Word::Nothing | Word::Hidden => {}
+                }
+            }
+            false
+        };
+        let shown = tokio::select! {
+            shown = came => shown,
             _ = over.wait_for(|over| *over) => false,
             () = tokio::time::sleep(within) => {
                 tracing::warn!("companion: the window does not come forward");
                 false
             }
         };
-        let closed = self.word.wait_for(|word| *word == Word::Closed);
-        spoke && tokio::time::timeout(CROSSES, closed).await.is_err()
+        shown && !*over.borrow() && *self.word.borrow() != Word::Closed
     }
 }
 
@@ -506,8 +579,12 @@ fn listener() -> (
         FromWindow::Geometry(geometry) => {
             stands_so.send_replace(Some(geometry));
         }
+        FromWindow::Hidden {} => {
+            tracing::debug!("companion: the person hid the window");
+            speaks.send_replace(Word::Hidden);
+        }
         FromWindow::Closed {} => {
-            tracing::debug!("companion: the person closed the window");
+            tracing::debug!("companion: the window closed");
             speaks.send_replace(Word::Closed);
         }
     };

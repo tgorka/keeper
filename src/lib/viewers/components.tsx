@@ -22,13 +22,37 @@
  * called from a render path, and a line per frame is a line nobody reads.
  */
 
-import { TranscriptFileViewer } from "@/components/transcription/transcript-viewer";
+import { lazy, Suspense } from "react";
 import { DocumentViewer } from "@/components/viewers/document-viewer";
 import { MediaViewer } from "@/components/viewers/media-viewer";
 import { TextFileViewer } from "@/components/viewers/text-file-viewer";
 import { resolveViewer } from "./registry";
-import type { ViewerComponent, ViewerEntry, ViewerFile, ViewerId } from "./types";
+import type { ViewerComponent, ViewerEntry, ViewerFile, ViewerId, ViewerProps } from "./types";
 import { UnknownViewer } from "./unknown-viewer";
+
+const LazyTranscriptFileViewer = lazy(() =>
+  import("@/components/transcription/transcript-viewer").then((module) => ({
+    default: module.TranscriptFileViewer,
+  })),
+);
+
+function TranscriptViewerSlot(props: ViewerProps) {
+  return (
+    <Suspense
+      fallback={
+        <div
+          role="status"
+          aria-busy="true"
+          className="flex h-full min-h-24 items-center justify-center p-4 text-muted-foreground text-xs"
+        >
+          Loading transcript…
+        </div>
+      }
+    >
+      <LazyTranscriptFileViewer {...props} />
+    </Suspense>
+  );
+}
 
 /**
  * The bindings. **Add your viewer here and nowhere else.**
@@ -55,7 +79,7 @@ export const VIEWER_COMPONENTS: Partial<Record<ViewerId, ViewerComponent>> = Obj
   // bounded projection for DOCX, PPTX and XLSX, and degrades to the unknown
   // viewer — with the reason Rust worded — for anything it cannot read.
   document: DocumentViewer,
-  transcript: TranscriptFileViewer,
+  transcript: TranscriptViewerSlot,
   unknown: UnknownViewer,
 });
 

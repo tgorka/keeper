@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """On-disk acceptance tests. --ci runs the complete CI guard suite per case.
 
-Fixtures use real Cargo resolution, never mocked metadata or tree output. The
-core mutations restore original bytes on exceptions, SIGINT, SIGTERM and SIGHUP.
+Fixtures use real Cargo resolution, never mocked metadata or tree output.
+Core-frozen cases run against an isolated temporary tree so parallel test runs
+never mutate or race on src-tauri/crates/keeper-core/src/lib.rs.
 """
 import argparse
 import json
@@ -21,10 +22,10 @@ CI.add_argument("--ci", action="store_true")
 ARGS = CI.parse_args()
 
 
-def run(label, guard, expected=None, env=None):
-    command = (["bash", str(SCRIPTS / "check-crate-graph.sh")] if ARGS.ci else
-               [sys.executable, str(SCRIPTS / guard)])
-    result = subprocess.run(command, cwd=ROOT, env=env, text=True,
+def run(label, guard, expected=None, env=None, scripts_dir=SCRIPTS, cwd=ROOT):
+    command = (["bash", str(scripts_dir / "check-crate-graph.sh")] if ARGS.ci else
+               [sys.executable, str(scripts_dir / guard)])
+    result = subprocess.run(command, cwd=cwd, env=env, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(f"=== {label}: exit {result.returncode} ===\n{result.stdout}", flush=True)
     if expected is None:
@@ -40,26 +41,69 @@ def stop(number, _frame):
 for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(number, stop)
 
-core = ROOT / "src-tauri/crates/keeper-core/src"
-lib = core / "lib.rs"
-original = lib.read_bytes()
-scratch = core / "scratch.rs"
-directory = core / "scratch"
-assert not scratch.exists() and not directory.exists(), "scratch fixture already exists"
-try:
+with tempfile.TemporaryDirectory(prefix="keeper-core-frozen-") as temporary:
+    temp_root = Path(temporary)
+    for entry in ROOT.iterdir():
+        if entry.name not in {"scripts", "src-tauri"}:
+            (temp_root / entry.name).symlink_to(entry)
+
+    temp_scripts = temp_root / "scripts"
+    temp_scripts.mkdir()
+    for entry in SCRIPTS.iterdir():
+        if entry.name in {"check-core-frozen.py", "check-crate-graph.sh"}:
+            shutil.copy2(entry, temp_scripts / entry.name)
+        else:
+            (temp_scripts / entry.name).symlink_to(entry)
+
+    temp_tauri = temp_root / "src-tauri"
+    temp_tauri.mkdir()
+    for entry in (ROOT / "src-tauri").iterdir():
+        if entry.name != "crates":
+            (temp_tauri / entry.name).symlink_to(entry)
+
+    temp_crates = temp_tauri / "crates"
+    temp_crates.mkdir()
+    for entry in (ROOT / "src-tauri/crates").iterdir():
+        if entry.name != "keeper-core":
+            (temp_crates / entry.name).symlink_to(entry)
+
+    temp_keeper_core = temp_crates / "keeper-core"
+    temp_keeper_core.mkdir()
+    for entry in (ROOT / "src-tauri/crates/keeper-core").iterdir():
+        if entry.name != "src":
+            (temp_keeper_core / entry.name).symlink_to(entry)
+
+    core = temp_keeper_core / "src"
+    core.mkdir()
+    for entry in (ROOT / "src-tauri/crates/keeper-core/src").iterdir():
+        if entry.name == "lib.rs":
+            shutil.copy2(entry, core / "lib.rs")
+        else:
+            (core / entry.name).symlink_to(entry)
+
+    lib = core / "lib.rs"
+    original = lib.read_bytes()
+    scratch = core / "scratch.rs"
+    directory = core / "scratch"
+    assert not scratch.exists() and not directory.exists(), "scratch fixture already exists"
+
     scratch.write_text("")
     lib.write_bytes(original + b"\npub mod scratch;\n")
-    run("core module + file RED", "check-core-frozen.py", "scratch")
-finally:
+    run("core module + file RED", "check-core-frozen.py", "scratch",
+        scripts_dir=temp_scripts, cwd=temp_root)
+
     lib.write_bytes(original)
     scratch.unlink(missing_ok=True)
-run("core module reverted GREEN", "check-core-frozen.py")
-try:
+    run("core module reverted GREEN", "check-core-frozen.py",
+        scripts_dir=temp_scripts, cwd=temp_root)
+
     directory.mkdir()
-    run("core bare directory RED", "check-core-frozen.py", "scratch")
-finally:
+    run("core bare directory RED", "check-core-frozen.py", "scratch",
+        scripts_dir=temp_scripts, cwd=temp_root)
+
     directory.rmdir()
-run("core directory reverted GREEN", "check-core-frozen.py")
+    run("core directory reverted GREEN", "check-core-frozen.py",
+        scripts_dir=temp_scripts, cwd=temp_root)
 
 with tempfile.TemporaryDirectory(prefix="keeper-module-guards-") as temporary:
     root = Path(temporary)

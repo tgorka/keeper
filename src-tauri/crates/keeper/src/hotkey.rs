@@ -383,18 +383,16 @@ pub(crate) fn voice_shortcut(accelerator: &str) -> Option<Shortcut> {
 /// 63.5). Reads `hotkey.voice` (absent/empty ⇒ unset: register **nothing**),
 /// parses it, and attaches [`on_voice_shortcut_event`].
 ///
-/// Gated first on the one runtime answer every voice surface reads (AD-179):
-/// where `voice_availability` says `unsupported` nothing is registered even
-/// if a chord is stored, because a chord that opens no microphone is the dead
-/// control AD-27 forbids — and the Settings row that could have set it is
-/// absent there too. Best-effort exactly like the other three installs.
+/// Short-circuits immediately when `hotkey.voice` is unset (the default), and
+/// when a chord is stored, probes [`crate::voice_reach::present`] (AD-179) on
+/// a background thread so macOS 63-locale `SFSpeechRecognizer` discovery never
+/// blocks `setup()` on the main thread: where `voice_availability` says
+/// `unsupported` nothing is registered even if a chord is stored, because a
+/// chord that opens no microphone is the dead control AD-27 forbids.
+/// Best-effort exactly like the other three installs.
 pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
     if let Some(reason) = session_refusal() {
         tracing::info!(%reason, "hotkey: voice shortcut not registered in this session");
-        return;
-    }
-    if !crate::voice_reach::present() {
-        tracing::debug!("hotkey: voice unsupported in this build; voice hotkey absent");
         return;
     }
     let data_dir = match app.state::<crate::ipc::AppState>().platform.data_dir() {
@@ -425,16 +423,63 @@ pub fn install_voice<R: Runtime>(app: &AppHandle<R>) {
         }
         return;
     };
-    match app
-        .global_shortcut()
-        .on_shortcut(shortcut, on_voice_shortcut_event)
-    {
-        Ok(()) => {
-            tracing::info!(accelerator, "hotkey: registered global voice shortcut");
-        }
-        Err(error) => {
-            tracing::warn!(%error, accelerator, "hotkey: OS refused to register voice shortcut");
-        }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("keeper-voice-hotkey".to_owned())
+        .spawn(move || {
+            if !crate::voice_reach::present() {
+                tracing::debug!("hotkey: voice unsupported in this build; voice hotkey absent");
+                return;
+            }
+            let inner = handle.clone();
+            if let Err(error) = handle.run_on_main_thread(move || {
+                // Re-read the persisted accelerator on the main thread so a
+                // `voice_hotkey_clear` / `voice_hotkey_set` that landed while
+                // `voice_reach::present()` ran off-thread is never overwritten.
+                match keeper_core::registry::get_voice_hotkey(&data_dir) {
+                    Ok(current) if current == accelerator => {}
+                    Ok(_) => {
+                        tracing::debug!(
+                            accelerator,
+                            "hotkey: voice accelerator changed during boot probe; skipping stale registration"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "hotkey: could not re-read stored voice accelerator; skipping registration"
+                        );
+                        return;
+                    }
+                }
+                match inner
+                    .global_shortcut()
+                    .on_shortcut(shortcut, on_voice_shortcut_event)
+                {
+                    Ok(()) => {
+                        tracing::info!(accelerator, "hotkey: registered global voice shortcut");
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            accelerator,
+                            "hotkey: OS refused to register voice shortcut"
+                        );
+                    }
+                }
+            }) {
+                tracing::warn!(
+                    %error,
+                    "hotkey: could not reach main thread to register voice shortcut"
+                );
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(
+            %error,
+            "hotkey: could not spawn voice hotkey probe; voice hotkey inactive"
+        );
     }
 }
 

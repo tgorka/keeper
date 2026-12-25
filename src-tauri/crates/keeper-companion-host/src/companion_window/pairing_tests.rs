@@ -287,3 +287,61 @@ fn an_arrival_is_counted_however_late_it_is_looked_at() {
     stands.at(PAIR.to_owned(), now);
     assert_eq!(pairing.seen(&stands), Step::SignIn);
 }
+
+/// A fresh window pre-mints its `/pair` code while booting: the initial `/pair`
+/// arrival asks for no second code, leaving `/pair` goes once to the target
+/// place, a foreign code is refused, and a later session revocation still signs
+/// in again (even if the initial `/pair` redirected before its path was observed).
+#[test]
+fn pre_signed_first_open_skips_second_code_and_navigates_to_target() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let foreign = WindowSignInVm {
+        url: format!("http://127.0.0.1:2/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+    let good = WindowSignInVm {
+        url: format!("{ORIGIN}/pair#token={WINDOW_CODE}"),
+        origin: ORIGIN.to_owned(),
+    };
+
+    let mut pairing = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/thread/t1"));
+    assert_eq!(pairing.pre_sign(&foreign), None);
+
+    let pair_url = pairing.pre_sign(&good).expect("same origin");
+    assert_eq!(pair_url.as_str(), good.url);
+
+    let mut stands = Stands::default();
+    stands.at(PAIR.to_owned(), start);
+    assert_eq!(
+        pairing.seen(&stands),
+        Step::Nothing,
+        "initial pre-signed /pair arrival must not mint a second code"
+    );
+    stands.at("/".to_owned(), after(100));
+    assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t1")));
+    assert_eq!(pairing.seen(&stands), Step::Nothing);
+
+    // Later revocation after staying on another conversation: signs in and returns there.
+    stands.at("/thread/t9".to_owned(), after(200));
+    assert_eq!(pairing.seen(&stands), Step::Nothing);
+    stands.at(PAIR.to_owned(), after(10_000));
+    assert_eq!(pairing.seen(&stands), Step::SignIn);
+    assert!(pairing.code(&good).is_some());
+    stands.at("/".to_owned(), after(10_200));
+    assert_eq!(pairing.seen(&stands), Step::Go(at("/thread/t9")));
+
+    // Fast sign-in where "/" is the first observed path before any "/pair" observation.
+    let mut fast = Pairing::new(Url::parse(ORIGIN).expect("o"), at("/new?prompt=hi"));
+    assert!(fast.pre_sign(&good).is_some());
+    let mut fast_stands = Stands::default();
+    fast_stands.at("/".to_owned(), start);
+    assert_eq!(fast.seen(&fast_stands), Step::Go(at("/new?prompt=hi")));
+    fast_stands.at("/thread/t4".to_owned(), after(100));
+    assert_eq!(fast.seen(&fast_stands), Step::Nothing);
+    fast_stands.at(PAIR.to_owned(), after(10_000));
+    assert_eq!(fast.seen(&fast_stands), Step::SignIn);
+    assert!(fast.code(&good).is_some());
+    fast_stands.at("/".to_owned(), after(10_200));
+    assert_eq!(fast.seen(&fast_stands), Step::Go(at("/thread/t4")));
+}

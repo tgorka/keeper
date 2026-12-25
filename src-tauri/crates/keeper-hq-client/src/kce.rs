@@ -153,12 +153,19 @@ const PATIENCE: Duration = Duration::from_millis(400);
 /// takes seconds.
 const LONG: Duration = Duration::from_secs(60);
 
+/// How long an idle encoder stays resident before its ~860–910 MB ONNX session
+/// is released; the next caller transparently reloads it.
+const IDLE_TTL: Duration = Duration::from_secs(120);
+
 /// The embedding model installed on this device. It is read when it is first
-/// wanted and then stays: one encoder a process, lent to one at a time,
-/// whoever asks (JS/AD-8).
+/// wanted, lent to one at a time, whoever asks (JS/AD-8), and unloaded once it
+/// has stood idle for [`IDLE_TTL`].
 pub struct Model {
     dir: PathBuf,
     library: PathBuf,
+    idle_ttl: Duration,
+    #[cfg(test)]
+    loader: Option<Box<dyn Fn() -> Result<Loaded> + Send + Sync>>,
     desk: Mutex<Desk>,
     /// Told when anything on the desk changed.
     moved: Condvar,
@@ -169,6 +176,42 @@ struct Desk {
     /// Those who wait for it. A passage has all the time there is, so it is
     /// not begun before them.
     waiting: usize,
+    /// When the encoder last arrived on the desk (`Place::Here` installed or
+    /// returned from a [`Loan`]).
+    last_used: Instant,
+}
+
+enum Loaded {
+    Real(Box<Encoder>),
+    #[cfg(test)]
+    Fake {
+        _live: Arc<()>,
+        vector: Vec<f32>,
+    },
+}
+
+impl Loaded {
+    fn query(&mut self, text: &str) -> Result<Vec<f32>> {
+        match self {
+            Self::Real(encoder) => encoder.query(text),
+            #[cfg(test)]
+            Self::Fake { vector, .. } => {
+                let _ = text;
+                Ok(vector.clone())
+            }
+        }
+    }
+
+    fn passage(&mut self, text: &str) -> Result<Vec<f32>> {
+        match self {
+            Self::Real(encoder) => encoder.passage(text),
+            #[cfg(test)]
+            Self::Fake { vector, .. } => {
+                let _ = text;
+                Ok(vector.clone())
+            }
+        }
+    }
 }
 
 /// Where the encoder is.
@@ -176,7 +219,7 @@ enum Place {
     NotYet,
     /// Being read, or about to be.
     Wanted,
-    Here(Box<Encoder>),
+    Here(Loaded),
     Lent,
     Broken(Instant),
 }
@@ -185,7 +228,7 @@ enum Place {
 /// panics.
 struct Loan<'a> {
     model: &'a Model,
-    encoder: Option<Box<Encoder>>,
+    encoder: Option<Loaded>,
 }
 
 impl Loan<'_> {
@@ -201,13 +244,27 @@ impl Loan<'_> {
 impl Drop for Loan<'_> {
     fn drop(&mut self) {
         let mut desk = self.model.desk();
-        desk.encoder = self.encoder.take().map_or(Place::NotYet, Place::Here);
+        if let Some(encoder) = self.encoder.take() {
+            desk.last_used = Instant::now();
+            desk.encoder = Place::Here(encoder);
+        } else {
+            desk.encoder = Place::NotYet;
+        }
         drop(desk);
         self.model.moved.notify_all();
     }
 }
 
 impl Model {
+    fn spawn_reader(model: &Arc<Self>) {
+        let reader = Arc::clone(model);
+        let thread = std::thread::Builder::new().name("keeper-model".to_owned());
+        if let Err(error) = thread.spawn(move || reader.read()) {
+            tracing::warn!(%error, "the embedding model cannot be read");
+            model.desk().encoder = Place::Broken(Instant::now());
+        }
+    }
+
     /// The process's one model under `home`, if any was put there.
     fn shared(home: &Path) -> Arc<Self> {
         static MODEL: OnceLock<Arc<Model>> = OnceLock::new();
@@ -220,23 +277,43 @@ impl Model {
             let model = Arc::new(Self {
                 dir: home.join("model"),
                 library: home.join(library),
+                idle_ttl: IDLE_TTL,
+                #[cfg(test)]
+                loader: None,
                 desk: Mutex::new(Desk {
                     encoder: Place::NotYet,
                     waiting: 0,
+                    last_used: Instant::now(),
                 }),
                 moved: Condvar::new(),
             });
             // Made here and not when the model is first wanted: the runtime's
             // threads take the priority of the one that loads it, and the
             // index wants it from a thread that stands behind all others.
-            let reader = Arc::clone(&model);
-            let thread = std::thread::Builder::new().name("keeper-model".to_owned());
-            if let Err(error) = thread.spawn(move || reader.read()) {
-                tracing::warn!(%error, "the embedding model cannot be read");
-                model.desk().encoder = Place::Broken(Instant::now());
-            }
+            Self::spawn_reader(&model);
             model
         }))
+    }
+
+    #[cfg(test)]
+    fn with_test_loader(
+        idle_ttl: Duration,
+        loader: impl Fn() -> Result<Loaded> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let model = Arc::new(Self {
+            dir: PathBuf::new(),
+            library: PathBuf::new(),
+            idle_ttl,
+            loader: Some(Box::new(loader)),
+            desk: Mutex::new(Desk {
+                encoder: Place::NotYet,
+                waiting: 0,
+                last_used: Instant::now(),
+            }),
+            moved: Condvar::new(),
+        });
+        Self::spawn_reader(&model);
+        model
     }
 
     /// The process's one model; `None` where none is installed.
@@ -311,33 +388,71 @@ impl Model {
         }
     }
 
-    /// The thread that reads the model, each time it is wanted.
+    /// The thread that reads the model each time it is wanted, and drops it
+    /// outside the mutex once it has stood idle for [`Self::idle_ttl`].
     fn read(&self) {
         loop {
-            let mut desk = self.desk();
-            while !matches!(desk.encoder, Place::Wanted) {
-                desk = self
-                    .moved
-                    .wait(desk)
-                    .unwrap_or_else(PoisonError::into_inner);
+            let mut evicted: Option<Loaded> = None;
+            {
+                let mut desk = self.desk();
+                loop {
+                    match &desk.encoder {
+                        Place::Wanted => break,
+                        Place::Here(_) if desk.waiting == 0 => {
+                            let left = self.idle_ttl.saturating_sub(desk.last_used.elapsed());
+                            if left.is_zero() {
+                                if let Place::Here(encoder) =
+                                    std::mem::replace(&mut desk.encoder, Place::NotYet)
+                                {
+                                    evicted = Some(encoder);
+                                }
+                                break;
+                            }
+                            desk = self
+                                .moved
+                                .wait_timeout(desk, left)
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .0;
+                        }
+                        Place::NotYet | Place::Here(_) | Place::Lent | Place::Broken(_) => {
+                            desk = self
+                                .moved
+                                .wait(desk)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                    }
+                }
             }
-            drop(desk);
+            if let Some(encoder) = evicted {
+                drop(encoder);
+                tracing::info!("the embedding model was unloaded after idle");
+                continue;
+            }
             let began = Instant::now();
-            let load = || Encoder::load(&self.dir, &self.library);
+            let load = || -> Result<Loaded> {
+                #[cfg(test)]
+                if let Some(loader) = &self.loader {
+                    return loader();
+                }
+                Encoder::load(&self.dir, &self.library)
+                    .map(|encoder| Loaded::Real(Box::new(encoder)))
+            };
             let loaded = catch_unwind(AssertUnwindSafe(load))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the runtime panicked")));
-            let encoder = match loaded {
+            let mut desk = self.desk();
+            desk.encoder = match loaded {
                 Ok(encoder) => {
                     let took_ms = began.elapsed().as_millis();
                     tracing::info!(took_ms, "the embedding model is loaded");
-                    Place::Here(Box::new(encoder))
+                    desk.last_used = Instant::now();
+                    Place::Here(encoder)
                 }
                 Err(error) => {
                     tracing::warn!(%error, "the embedding model could not be loaded");
                     Place::Broken(Instant::now())
                 }
             };
-            self.desk().encoder = encoder;
+            drop(desk);
             self.moved.notify_all();
         }
     }
@@ -1432,5 +1547,54 @@ mod tests {
         assert!(matches!(model.desk().encoder, Place::Broken(_)));
         assert!(model.query("another").is_none());
         assert!(began.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn an_idle_model_unloads_after_its_ttl_and_reloads_on_next_use() {
+        use std::sync::atomic::AtomicUsize;
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let tokens: Arc<Mutex<Vec<Weak<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let loads_for_loader = Arc::clone(&loads);
+        let tokens_for_loader = Arc::clone(&tokens);
+        let model = Model::with_test_loader(Duration::from_millis(50), move || {
+            let n = loads_for_loader.fetch_add(1, Ordering::SeqCst) + 1;
+            let live = Arc::new(());
+            tokens_for_loader
+                .lock()
+                .expect("tokens")
+                .push(Arc::downgrade(&live));
+            Ok(Loaded::Fake {
+                _live: live,
+                vector: vec![n as f32],
+            })
+        });
+
+        assert_eq!(model.query("first"), Some(vec![1.0]));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        let first_token = tokens.lock().expect("tokens")[0].clone();
+        assert!(
+            first_token.upgrade().is_some(),
+            "resident immediately after use"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while first_token.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "idle model did not unload");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(model.desk().encoder, Place::NotYet),
+            "desk returns to NotYet once unloaded"
+        );
+
+        // Next call transparently transitions NotYet -> Wanted and reloads.
+        assert_eq!(model.query("second"), Some(vec![2.0]));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        let second_token = tokens.lock().expect("tokens")[1].clone();
+        assert!(
+            second_token.upgrade().is_some(),
+            "reloaded instance is live"
+        );
     }
 }

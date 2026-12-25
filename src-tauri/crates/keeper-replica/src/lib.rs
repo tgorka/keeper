@@ -52,8 +52,10 @@ use keeper_ports::{
     WindowBase, WindowState, CONFLICT, CREDENTIAL_REFUSED,
 };
 
-/// A round at least this often while linked, socket or not.
+/// A round at least this often while linked without a live WebSocket.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
+/// A round at least this often while linked with a connected realtime WebSocket.
+pub const CONNECTED_HEARTBEAT: Duration = Duration::from_secs(60);
 /// One HTTP request's deadline; a firewalled server costs a round at most this.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// One round's deadline across every request it makes.
@@ -466,13 +468,21 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
-    fn heartbeat_due(&self, now: Instant) -> bool {
-        self.last_round
-            .is_none_or(|last| now.saturating_duration_since(last) >= HEARTBEAT)
+    fn heartbeat(connected: bool) -> Duration {
+        if connected {
+            CONNECTED_HEARTBEAT
+        } else {
+            HEARTBEAT
+        }
     }
 
-    pub(crate) fn round_due(&self, now: Instant, wanted: bool) -> bool {
-        !self.refused && self.http.ready(now) && (wanted || self.heartbeat_due(now))
+    fn heartbeat_due(&self, now: Instant, connected: bool) -> bool {
+        self.last_round
+            .is_none_or(|last| now.saturating_duration_since(last) >= Self::heartbeat(connected))
+    }
+
+    pub(crate) fn round_due(&self, now: Instant, wanted: bool, connected: bool) -> bool {
+        !self.refused && self.http.ready(now) && (wanted || self.heartbeat_due(now, connected))
     }
 
     pub(crate) fn round_done(&mut self, verdict: &RoundVerdict, now: Instant) {
@@ -508,13 +518,14 @@ impl Schedule {
         if self.refused {
             return None;
         }
+        let heartbeat = Self::heartbeat(connected);
         let round = if !self.http.ready(now) {
             self.http.wait(now)
         } else if wanted {
             Duration::ZERO
         } else {
             self.last_round.map_or(Duration::ZERO, |last| {
-                (last + HEARTBEAT).saturating_duration_since(now)
+                (last + heartbeat).saturating_duration_since(now)
             })
         };
         let socket = (!connected && self.http.failures == 0).then(|| self.socket.wait(now));
@@ -1373,7 +1384,6 @@ impl Owner {
                     .subscribe(unit.scopes)
                     .map(|_| ())
                     .map_err(ReplicaError::Client);
-                self.dirty |= outcome.is_ok();
                 let _ = reply.send(outcome);
             }
             Command::SetWindow(base, units, reply) => {
@@ -1633,7 +1643,10 @@ impl Owner {
             .any(|intent| !matches!(intent, SyncIntent::None));
         self.absorb_changes();
         let wanted = asked || self.dirty || self.client.sync_needed();
-        if self.schedule.round_due(Instant::now(), wanted) {
+        if self
+            .schedule
+            .round_due(Instant::now(), wanted, self.connected())
+        {
             self.round();
         }
         self.ask_presence();
@@ -3101,7 +3114,7 @@ pub(crate) mod tests {
         let mut now = Instant::now();
         let mut waits = Vec::new();
         for _ in 0..7 {
-            assert!(schedule.round_due(now, true));
+            assert!(schedule.round_due(now, true, false));
             schedule.round_done(&RoundVerdict::Answered, now);
             assert!(
                 schedule.socket_due(now),
@@ -3123,6 +3136,15 @@ pub(crate) mod tests {
         schedule.round_done(&RoundVerdict::Answered, now);
         assert_eq!(schedule.link(true), LinkState::Connected);
         assert_eq!(schedule.socket.failures, 0);
+        // Connected WebSocket domains heartbeat every 60s instead of 5s.
+        assert_eq!(
+            schedule.next_wake(now, false, true),
+            Some(CONNECTED_HEARTBEAT)
+        );
+        assert!(!schedule.round_due(now + HEARTBEAT, false, true));
+        assert!(schedule.round_due(now + HEARTBEAT, false, false));
+        assert!(schedule.round_due(now + CONNECTED_HEARTBEAT, false, true));
+        assert!(schedule.round_due(now + HEARTBEAT, true, true));
     }
 
     #[test]
@@ -3133,7 +3155,7 @@ pub(crate) mod tests {
         schedule.round_done(&RoundVerdict::Unreachable("x".to_owned()), now);
         assert_eq!(schedule.link(false), LinkState::Offline);
         assert!(
-            !schedule.round_due(now, true),
+            !schedule.round_due(now, true, false),
             "a wanted round waits for the backoff"
         );
         assert!(!schedule.socket_due(now), "no socket while HTTP fails");
@@ -3143,7 +3165,7 @@ pub(crate) mod tests {
         );
         schedule.round_done(&RoundVerdict::Refused, now + Duration::from_secs(2));
         assert_eq!(schedule.link(false), LinkState::Refused);
-        assert!(!schedule.round_due(now + MAX_BACKOFF, true));
+        assert!(!schedule.round_due(now + MAX_BACKOFF, true, false));
         assert_eq!(schedule.next_wake(now, true, false), None);
     }
 

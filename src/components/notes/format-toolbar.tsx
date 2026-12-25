@@ -46,8 +46,8 @@ import { type MouseEvent, useCallback, useEffect, useId, useMemo, useRef, useSta
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
-import { type EmojiMatch, emojiFor, matchEmoji } from "@/lib/emoji/match";
-import { EMOJI_TABLE } from "@/lib/emoji/table";
+import type { EmojiMatch } from "@/lib/emoji/match";
+import { logFailure } from "@/lib/failure";
 import { INSERT_WIDGET_LABEL, NOTE_WIDGETS, type NoteWidgetChoice } from "@/lib/notes/widgets";
 import { cn } from "@/lib/utils";
 import type { FormatAction } from "./editor/format-commands";
@@ -136,6 +136,46 @@ const EMOJI_OPENING: readonly string[] = [
   "chart_with_upwards_trend",
 ];
 
+interface LoadedEmoji {
+  readonly opening: readonly EmojiMatch[];
+  readonly matchEmoji: (query: string, limit?: number) => EmojiMatch[];
+}
+
+let emojiCache: LoadedEmoji | null = null;
+let emojiPromise: Promise<LoadedEmoji> | null = null;
+
+function loadEmoji(): Promise<LoadedEmoji> {
+  if (emojiCache !== null) {
+    return Promise.resolve(emojiCache);
+  }
+  if (emojiPromise === null) {
+    emojiPromise = Promise.all([import("@/lib/emoji/table"), import("@/lib/emoji/match")])
+      .then(([{ EMOJI_TABLE }, { emojiFor, matchEmoji }]) => {
+        // The whole table, not a curated forty-eight: `EMOJI_OPENING` leads,
+        // and the rest of the table follows without repeating them.
+        const lead = EMOJI_OPENING.flatMap((shortcode) => {
+          const character = emojiFor(shortcode);
+          return character === undefined ? [] : [{ shortcode, emoji: character }];
+        });
+        const led = new Set(lead.map((entry) => entry.shortcode));
+        const rest = EMOJI_TABLE.flatMap(([shortcode, character]) =>
+          led.has(shortcode) ? [] : [{ shortcode, emoji: character }],
+        );
+        const loaded: LoadedEmoji = {
+          opening: [...lead, ...rest],
+          matchEmoji,
+        };
+        emojiCache = loaded;
+        return loaded;
+      })
+      .catch((error: unknown) => {
+        emojiPromise = null;
+        throw error;
+      });
+  }
+  return emojiPromise;
+}
+
 const HEADING_LEVELS = [1, 2, 3, 4, 5, 6] as const;
 
 /** The straight-through buttons, in the order the toolbar shows them.
@@ -178,6 +218,7 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
   // guaranteed to be the only one on the page.
   const ids = useId();
   const [emojiQuery, setEmojiQuery] = useState("");
+  const [loadedEmoji, setLoadedEmoji] = useState<LoadedEmoji | null>(() => emojiCache);
   const [rows, setRows] = useState(3);
   const [columns, setColumns] = useState(2);
   const [header, setHeader] = useState(true);
@@ -195,31 +236,43 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
     [onAction],
   );
 
+  const preloadEmoji = useCallback(() => {
+    if (emojiCache !== null) {
+      return;
+    }
+    void loadEmoji().catch(logFailure("toolbar.emojiPreload"));
+  }, []);
+
+  useEffect(() => {
+    if (panel !== "emoji" || loadedEmoji !== null) {
+      return;
+    }
+    let cancelled = false;
+    void loadEmoji()
+      .then((loaded) => {
+        if (!cancelled) {
+          setLoadedEmoji(loaded);
+        }
+      })
+      .catch(logFailure("toolbar.emojiLoad"));
+    return () => {
+      cancelled = true;
+    };
+  }, [panel, loadedEmoji]);
+
   // `matchEmoji` over the same vocabulary `:shortcode:` completion searches —
   // the picker is a second door into it, not a second copy. An empty query is
   // the whole table's head rather than nothing, so the panel opens showing
   // emoji instead of an instruction to type.
-  const emoji: EmojiMatch[] = useMemo(() => {
-    if (emojiQuery.trim() === "") {
-      // The whole table, not a curated forty-eight. The forty-eight were a good
-      // first row and a bad only row: a person who does not know the shortcode
-      // for the emoji they want cannot type their way to it, and browsing was
-      // the reason to open a picker rather than type `:`. The grid scrolls, so
-      // the cost of the rest is scrolling past it, and the familiar ones are
-      // still first — `EMOJI_OPENING` leads, and the table follows without
-      // repeating them.
-      const lead = EMOJI_OPENING.flatMap((shortcode) => {
-        const character = emojiFor(shortcode);
-        return character === undefined ? [] : [{ shortcode, emoji: character }];
-      });
-      const led = new Set(lead.map((entry) => entry.shortcode));
-      const rest = EMOJI_TABLE.flatMap(([shortcode, character]) =>
-        led.has(shortcode) ? [] : [{ shortcode, emoji: character }],
-      );
-      return [...lead, ...rest];
+  const emoji: readonly EmojiMatch[] = useMemo(() => {
+    if (loadedEmoji === null) {
+      return [];
     }
-    return matchEmoji(emojiQuery, EMOJI_PICKER_LIMIT);
-  }, [emojiQuery]);
+    if (emojiQuery.trim() === "") {
+      return loadedEmoji.opening;
+    }
+    return loadedEmoji.matchEmoji(emojiQuery, EMOJI_PICKER_LIMIT);
+  }, [emojiQuery, loadedEmoji]);
 
   const openPanel = useCallback((which: Exclude<Panel, null>) => {
     setPanel((open) => {
@@ -310,6 +363,8 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
           variant="ghost"
           aria-label="Emoji"
           aria-expanded={panel === "emoji"}
+          onPointerEnter={preloadEmoji}
+          onFocus={preloadEmoji}
           onMouseDown={keepCaret}
           onClick={() => openPanel("emoji")}
         >
@@ -356,7 +411,7 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
         </fieldset>
       ) : null}
 
-      {panel === "emoji" ? (
+      {panel === "emoji" && loadedEmoji !== null ? (
         <fieldset
           // Named apart from the button that opens it, as "Heading level" and
           // "Insert table" are: two things answering to "Emoji" is ambiguous to

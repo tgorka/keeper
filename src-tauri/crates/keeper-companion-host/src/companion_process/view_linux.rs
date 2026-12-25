@@ -155,20 +155,53 @@ impl View {
         })
     }
 
-    /// Take the page to `url`, as a document that loads.
+    /// Take the page to `url`, moving in place when the client is already loaded.
     pub(super) fn go(&self, url: &Url) {
         let held = &self.held;
+        held.stands();
         let next = held.next.borrow_mut().take();
+        let loading = held
+            .wanted
+            .borrow()
+            .as_ref()
+            .map(|(wanted, _)| wanted.clone());
+        if next.is_none()
+            && url.fragment().is_none()
+            && loading.as_ref().is_some_and(|wanted| wanted == url)
+        {
+            return;
+        }
         let now = held.page.uri().and_then(|at| Url::parse(&at).ok());
         // On its way to another address already: that one is not wanted now.
-        let now = if next.is_some() { None } else { now };
+        let now = if next.is_some() || loading.is_some() {
+            None
+        } else {
+            now
+        };
         match guard::way(now.as_ref(), url, held.broken.get()) {
             Way::There => {}
+            Way::Navigate => {
+                if let Some(script) = guard::navigate_script(url) {
+                    *held.wanted.borrow_mut() = None;
+                    held.page.evaluate_javascript(
+                        &script,
+                        None,
+                        None,
+                        gio::Cancellable::NONE,
+                        |_| {},
+                    );
+                    held.tell_at(url);
+                } else {
+                    *held.wanted.borrow_mut() = Some((url.clone(), 0));
+                    held.page.load_uri(url.as_str());
+                }
+            }
             Way::Load => {
                 *held.wanted.borrow_mut() = Some((url.clone(), 0));
                 held.page.load_uri(url.as_str());
             }
             Way::Anew => {
+                *held.wanted.borrow_mut() = None;
                 *held.next.borrow_mut() = Some(url.clone());
                 held.page.load_uri(EMPTY);
             }
@@ -325,7 +358,11 @@ impl Held {
         let Some(at) = self.page.uri().and_then(|at| Url::parse(&at).ok()) else {
             return;
         };
-        if !guard::same_origin(&at, &self.origin) || *self.at.borrow() == at.path() {
+        self.tell_at(&at);
+    }
+
+    fn tell_at(&self, at: &Url) {
+        if !guard::same_origin(at, &self.origin) || *self.at.borrow() == at.path() {
             return;
         }
         *self.at.borrow_mut() = at.path().to_owned();

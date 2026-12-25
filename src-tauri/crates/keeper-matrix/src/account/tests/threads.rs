@@ -301,6 +301,7 @@ async fn a_held_reply_goes_to_its_thread_though_its_original_is_deleted() {
     old.reply_to = Some(registry::HeldReply::unshown("$m14:h"));
     delete(&server, &client, 2, "$m14:h").await;
     registry::insert_held(&data_dir, &old).expect("held");
+    person.manager.notify_outbox(ACCOUNT).await;
     let held = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT).expect("the outbox");
     assert!(
         held.iter().all(|row| row.thread_root.is_none()),
@@ -324,6 +325,7 @@ async fn a_held_reply_goes_to_its_thread_though_its_original_is_deleted() {
     old.id = "another".to_owned();
     old.reply_to = Some(registry::HeldReply::unshown("$m11:h"));
     registry::insert_held(&data_dir, &old).expect("held");
+    person.manager.notify_outbox(ACCOUNT).await;
     lands_in(&messages_sent(&server, 3).await[2], ROOT);
 }
 
@@ -349,6 +351,7 @@ async fn a_reply_from_before_finds_where_an_original_nobody_loaded_stands() {
 
     server.refuse("/event/", 500, "M_UNKNOWN", "not now");
     registry::insert_held(&data_dir, &row("waits", 0)).expect("held");
+    manager.notify_outbox(ACCOUNT).await;
     let shown = || crate::account::outbox_snapshot(&data_dir, ACCOUNT, ROOM).rows;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while shown().first().map(|row| row.stuck) != Some(Some(HeldStuck::AnsweredUnread)) {
@@ -553,6 +556,7 @@ async fn a_message_taken_back_while_it_is_on_its_way_does_not_leave() {
     let mut row = AccountManager::held_row(ACCOUNT, ROOM, "not that", 0);
     row.reply_to = Some(registry::HeldReply::unshown("$m5:h"));
     registry::insert_held(&data_dir, &row).expect("held");
+    person.manager.notify_outbox(ACCOUNT).await;
     server.until_asked("/event/", 1).await;
     let platform = person.platform();
     let undone = person
@@ -578,6 +582,7 @@ async fn a_held_send_is_in_one_hand_at_a_time() {
     );
     let hand = crate::account::in_hand::take(&first.id).await;
     registry::insert_held(&data_dir, &first).expect("held");
+    person.manager.notify_outbox(ACCOUNT).await;
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     registry::delete_outbox(&data_dir, &first.id).expect("taken back");
     drop(hand);
@@ -617,8 +622,10 @@ async fn an_original_that_is_gone_is_asked_for_once() {
     };
     // Unknown to the server; and one it knows and cannot give for now.
     hold("$nowhere:h");
+    person.manager.notify_outbox(ACCOUNT).await;
     server.refuse("later", 500, "M_UNKNOWN", "not now");
     hold("$later:h");
+    person.manager.notify_outbox(ACCOUNT).await;
     let stuck = || {
         let rows = registry::list_outbox_rows_for_account(&data_dir, ACCOUNT);
         let rows = rows.expect("the outbox").into_iter();

@@ -10,7 +10,7 @@ const parsedMaxWorkers = Number(process.env.VITEST_MAX_WORKERS);
 const maxWorkers =
   Number.isInteger(parsedMaxWorkers) && parsedMaxWorkers > 0
     ? parsedMaxWorkers
-    : Math.min(Math.max(os.availableParallelism() - 1, 1), 8);
+    : Math.min(Math.max(os.availableParallelism() - 1, 1), 4);
 
 // Pure Node test suites that never touch DOM APIs or `src/test/setup.ts`.
 // Running them in a dedicated `node` project skips jsdom + Testing Library boot.

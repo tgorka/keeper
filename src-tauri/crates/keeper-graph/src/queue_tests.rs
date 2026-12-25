@@ -1255,3 +1255,63 @@ fn two_devices_that_name_versions_at_once_lose_no_name() {
         json!([{"revision": "3", "name": "sent"}, {"revision": "5", "name": "signed"}])
     );
 }
+
+#[cfg(feature = "module")]
+#[test]
+fn readonly_overlay_reads_existing_queue_without_wal_or_file_writes() {
+    use crate::ui::Graph;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let src = source(dir.path(), "ana", "dev1");
+    let client = GraphClient::new(src.clone());
+    let prepared = minted(&client);
+    let queue_path = crate::ui::queue_file(dir.path(), DB);
+    {
+        let mut queue =
+            GraphQueue::open(&queue_path, binding(SERVER, "ana", "dev1")).expect("opens");
+        queue.enqueue(&prepared, 42).expect("queued");
+    }
+    // Checkpoint and switch to DELETE journal mode so there are no `-wal`/`-shm`
+    // sidecars on disk; a read-only overlay read must neither recreate WAL sidecars
+    // nor modify the file's bytes.
+    {
+        let conn = rusqlite::Connection::open(&queue_path).expect("raw");
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+            .expect("delete mode");
+    }
+    let wal_path = queue_path.with_extension("graph-queue-wal");
+    let shm_path = queue_path.with_extension("graph-queue-shm");
+    assert!(!wal_path.exists() && !shm_path.exists());
+    let before_bytes = std::fs::read(&queue_path).expect("queue bytes before");
+
+    let intents = GraphQueue::read_intents_readonly(&queue_path, binding(SERVER, "ana", "dev1"))
+        .expect("readonly intents");
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].request_id, prepared.request().request_id);
+    assert_eq!(intents[0].state, State::Queued);
+
+    let graph = Graph::new(src.replica.as_ref(), DB);
+    let overlay = crate::river::overlay(&graph, &src, dir.path(), SERVER);
+    assert!(overlay.unreadable.is_none());
+    let shown = crate::ui::node_vm(&graph, &overlay, "01JF0000000000000000000001", &|_| None)
+        .expect("node_vm");
+    assert!(
+        shown.is_some(),
+        "overlay surfaces the queued node via read-only queue read"
+    );
+    assert!(
+        !wal_path.exists() && !shm_path.exists(),
+        "read-only overlay must not create WAL/SHM sidecars"
+    );
+    assert_eq!(
+        std::fs::read(&queue_path).expect("queue bytes after"),
+        before_bytes,
+        "read-only overlay must not modify the queue file"
+    );
+
+    // Foreign binding still refuses with ForeignFile (`foreign_request`).
+    assert_eq!(
+        GraphQueue::read_intents_readonly(&queue_path, binding(SERVER, "bob", "dev1")),
+        Err(QueueError::ForeignFile)
+    );
+}

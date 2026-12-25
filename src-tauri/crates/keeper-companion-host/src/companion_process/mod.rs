@@ -363,6 +363,7 @@ struct Open {
     // The page is dropped before the window it is in.
     view: view::View,
     window: Rc<Window>,
+    visible: bool,
 }
 
 struct App {
@@ -391,11 +392,11 @@ impl App {
                 ..
             } => return Go::End,
             #[cfg(target_os = "linux")]
-            Event::UserEvent(Told::Shut) => return self.closed(),
+            Event::UserEvent(Told::Shut) => self.hide(),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => return self.closed(),
+            } => self.hide(),
             #[cfg(target_os = "macos")]
             Event::UserEvent(Told::Look) => {
                 if let Some(open) = &self.open {
@@ -405,7 +406,7 @@ impl App {
             Event::WindowEvent {
                 event: WindowEvent::Moved(_) | WindowEvent::Resized(_),
                 ..
-            } if !self.moving => {
+            } if !self.moving && self.open.as_ref().is_some_and(|open| open.visible) => {
                 self.moving = true;
                 let wake = self.wake.clone();
                 std::thread::spawn(move || {
@@ -416,6 +417,25 @@ impl App {
             _ => {}
         }
         Go::On
+    }
+
+    fn hide(&mut self) {
+        self.say_geometry();
+        if let Some(open) = &mut self.open {
+            open.visible = false;
+            open.window.set_visible(false);
+            #[cfg(target_os = "macos")]
+            open.view.set_visible(false);
+        }
+        self.out.say(&FromWindow::Hidden {});
+    }
+
+    fn show_window(open: &mut Open) {
+        open.visible = true;
+        #[cfg(target_os = "macos")]
+        open.view.set_visible(true);
+        open.window.set_minimized(false);
+        open.window.set_visible(true);
     }
 
     fn closed(&mut self) -> Go {
@@ -441,15 +461,15 @@ impl App {
                     self.open = Some(open);
                     self.out.say(&FromWindow::Ready {});
                 }
-                if let Some(open) = &self.open {
+                if let Some(open) = &mut self.open {
+                    Self::show_window(open);
                     open.view.go(&url);
                 }
             }
             ToWindow::Raise {} => {
-                if let Some(Open { window, .. }) = &self.open {
-                    window.set_minimized(false);
-                    window.set_visible(true);
-                    window.set_focus();
+                if let Some(open) = &mut self.open {
+                    Self::show_window(open);
+                    open.window.set_focus();
                     self.out.say(&FromWindow::Raised {});
                 }
             }
@@ -459,7 +479,7 @@ impl App {
                     follow(window, look, was);
                 }
             }
-            ToWindow::Close {} => return Go::End,
+            ToWindow::Close {} => return self.closed(),
         }
         Go::On
     }
@@ -499,13 +519,22 @@ impl App {
             wake: self.wake.clone(),
         };
         let view = view::View::new(&window, page)?;
-        Some(Open { view, window })
+        Some(Open {
+            view,
+            window,
+            visible: true,
+        })
     }
 
     /// Tell keeper the window's size and place, when they are not what it was
     /// told. A maximized window keeps the size it goes back to.
     fn say_geometry(&mut self) {
-        let Some(Open { window, .. }) = &self.open else {
+        let Some(Open {
+            window,
+            visible: true,
+            ..
+        }) = &self.open
+        else {
             return;
         };
         let was = self.told.or(self.start.geometry);

@@ -10,7 +10,7 @@
  * reads the store (`stores/companion.ts`), which waits for changes only while a person can see the
  * place. While the companion is switched off it asks nothing and publishes nothing.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useStore } from "zustand";
 import type {
@@ -114,6 +114,8 @@ export interface CompanionPlaceState
   sessions?: CompanionSessions | null;
   /** Graph index of saved conversation files, keyed by `(t3_environment, t3_project, t3_thread)`. */
   savedNodes?: SavedNodesIndex | null;
+  /** Conversation currently being opened in the companion window, for instant row feedback. */
+  openingThreadId?: string | null;
   /** The drives' sessions folders. */
   folders: readonly DriveFolder[];
   /** What Messages says now; `null` while it is not on the map. */
@@ -530,7 +532,9 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
     const folder = showProjectHeaders ? null : row.project.title.trim() || row.project.folder;
     const quick = isQuickPinnedRow(row);
     const quickBadge = quick && quickPinned !== null ? `Quick open: ${quickPinned.label}` : null;
+    const opening = up && state.openingThreadId === row.id;
     const detail = [
+      opening ? "Opening…" : null,
       says(row, nowMs),
       folder,
       tagsOf(row.tags),
@@ -546,7 +550,7 @@ export function companionVm(state: CompanionPlaceState): PlaceVm | null {
       ...(savedState?.kind === "node" ? { drive: { domain: savedState.domain } } : {}),
       ...(inset ? { inset: true } : {}),
       // What was so when the list was read is not shown as going on.
-      tone: up ? TONE[row.state] : undefined,
+      tone: up ? (opening ? (TONE[row.state] ?? "live") : TONE[row.state]) : undefined,
       atMs: row.updatedAtMs,
       target: up ? { to: "elsewhere", run: () => go.open(row.id) } : undefined,
       acts: actsOf(row, up, saves, acting.includes(row.id), quick, savedState, go),
@@ -907,6 +911,31 @@ export function CompanionPlace() {
     };
   }, [missed]);
 
+  const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
+  const openSeqRef = useRef(0);
+  const placeGo = useMemo<CompanionGo>(
+    () => ({
+      ...go,
+      open(threadId) {
+        openSeqRef.current += 1;
+        const seq = openSeqRef.current;
+        setOpeningThreadId(threadId);
+        companionShell
+          .open({ threadId })
+          .then(
+            (opened) => opened || toast(NOT_OPENED),
+            sayFailure("places.companion.open", NOT_OPENED),
+          )
+          .finally(() => {
+            setOpeningThreadId((current) =>
+              openSeqRef.current === seq && current === threadId ? null : current,
+            );
+          });
+      },
+    }),
+    [],
+  );
+
   const vm = useMemo(
     () =>
       companionVm({
@@ -920,10 +949,11 @@ export function CompanionPlace() {
         folders,
         sessions,
         savedNodes,
+        openingThreadId,
         messages,
         pinned,
         nowMs,
-        go,
+        go: placeGo,
       }),
     [
       on,
@@ -936,9 +966,11 @@ export function CompanionPlace() {
       folders,
       sessions,
       savedNodes,
+      openingThreadId,
       messages,
       pinned,
       nowMs,
+      placeGo,
     ],
   );
   const loading = on === true && !looked;

@@ -171,6 +171,8 @@ pub async fn follow(hq: Arc<Hq>, class: DeviceClass, mut send: impl FnMut(&HomeV
             changed = changes.changed() => if changed.is_err() { return },
             () = tokio::time::sleep(RETRY), if unread => continue,
         }
-        tokio::time::sleep(SETTLE).await;
+        if shown.is_some() {
+            tokio::time::sleep(SETTLE).await;
+        }
     }
 }

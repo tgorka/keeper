@@ -360,11 +360,23 @@ export function AboutSection({ open }: { open: boolean }) {
         });
     };
     refreshEgress();
-    const egressTimer = setInterval(refreshEgress, 2_000);
+    const egressTimer = setInterval(() => {
+      if (document.visibilityState === "hidden") {
+        return;
+      }
+      refreshEgress();
+    }, 2_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "hidden") {
+        refreshEgress();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("keeper-telemetry-consent-changed", refreshEgress);
     return () => {
       cancelled = true;
       clearInterval(egressTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("keeper-telemetry-consent-changed", refreshEgress);
     };
   }, [open, inAppUpdater]);

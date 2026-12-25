@@ -118,6 +118,11 @@ pub fn overwrites_what_it_deletes(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "secure_delete", "ON")
 }
 
+/// Schema version stamped on `keeper.db` (`PRAGMA user_version`) once WAL mode,
+/// all registry tables, additive column checks, and one-time key retirements have
+/// run, so subsequent `open()` calls skip DDL and `table_info` round-trips.
+const REGISTRY_SCHEMA_VERSION: i64 = 1;
+
 /// Open `keeper.db` in WAL mode, ensuring the data dir and `accounts` schema
 /// exist. Every call is idempotent (`CREATE TABLE IF NOT EXISTS`).
 ///
@@ -138,111 +143,135 @@ fn open(data_dir: &Path) -> Result<Connection, CoreError> {
     // connection, so concurrent draft/pin/settings writes contend routinely.
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| CoreError::Internal(format!("could not set busy timeout: {e}")))?;
-    // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
     overwrites_what_it_deletes(&conn)
         .map_err(|e| CoreError::Internal(format!("could not set secure_delete: {e}")))?;
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS accounts(\
-            account_id TEXT PRIMARY KEY, \
-            user_id TEXT NOT NULL, \
-            homeserver_url TEXT NOT NULL, \
-            device_id TEXT NOT NULL, \
-            created_ts INTEGER NOT NULL\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure accounts schema: {e}")))?;
-    // App-wide key/value settings (Story 2.6). Holds the non-secret `sdk_encryption`
-    // posture; never any secret material (passphrases live only in the Keychain).
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS settings(\
-            key TEXT PRIMARY KEY, \
-            value TEXT NOT NULL\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure settings schema: {e}")))?;
-    // Local pin membership + user-controlled order (Story 4.3). Pins have no
-    // Matrix representation (no standard *notable* tag), so they persist locally,
-    // keyed by (account, room), ordered by `sort_order` ascending across accounts.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS pins(\
-            account_id TEXT NOT NULL, \
-            room_id TEXT NOT NULL, \
-            sort_order INTEGER NOT NULL, \
-            PRIMARY KEY(account_id, room_id)\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure pins schema: {e}")))?;
-    // Persistent per-chat composer drafts (Story 7.1, AD-15). Unsent text is durable,
-    // keyed by (account, room), so switching chats / force-quitting / crashing never
-    // loses a half-written message. Never any secret material; draft bodies are never
-    // logged. Mirrors the `pins` precedent for per-(account, room) keeper-local state.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS drafts(\
-            account_id TEXT NOT NULL, \
-            room_id TEXT NOT NULL, \
-            body TEXT NOT NULL, \
-            updated_ts INTEGER NOT NULL, \
-            PRIMARY KEY(account_id, room_id)\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure drafts schema: {e}")))?;
-    // Per-chat Incognito override (Story 8.1). Tri-state: a present row's `enabled`
-    // (0/1) overrides the account/global scopes for `(account, room)`; an absent row
-    // means "inherit the next-broader scope". Mirrors the `drafts`/`pins` precedent
-    // for per-(account, room) keeper-local state. Never any secret material.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS chat_incognito(\
-            account_id TEXT NOT NULL, \
-            room_id TEXT NOT NULL, \
-            enabled INTEGER NOT NULL, \
-            PRIMARY KEY(account_id, room_id)\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure chat_incognito schema: {e}")))?;
-    // Persistent held-send outbox (Story 8.3, Undo-Send Window). An approved send with
-    // a positive Undo-Send window is written here instead of the SDK send queue, then
-    // dispatched by the per-account scheduler once `dispatch_at_ts` elapses. Durable in
-    // WAL so a crash/restart never silently loses a held message (NFR-8). Unlike drafts
-    // there can be MANY rows per (account, room), so the primary key is a unique `id`
-    // (a fresh `TransactionId`), not `(account, room)`. Bodies are never logged.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS outbox(\
-            id TEXT PRIMARY KEY, \
-            account_id TEXT NOT NULL, \
-            room_id TEXT NOT NULL, \
-            body TEXT NOT NULL, \
-            held_at_ts INTEGER NOT NULL, \
-            dispatch_at_ts INTEGER NOT NULL\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure outbox schema: {e}")))?;
-    ensure_outbox_columns(&conn)?;
-    // Per-Network mute set (Story 10.2, FR-52). A present row mutes every Chat bridged
-    // to that Network's label across all accounts; an absent row means "not muted".
-    // Matrix has no "network" concept, so this is keeper-local (evaluated in the notify
-    // decision and at inbox emit). Keyed by the Network's display label — the same
-    // cross-account identifier the Networks sidebar selects on. Never any secret material.
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS muted_networks(\
-            network_id TEXT PRIMARY KEY\
-        )",
-        [],
-    )
-    .map_err(|e| CoreError::Internal(format!("could not ensure muted_networks schema: {e}")))?;
-    ensure_hue_index_column(&conn)?;
-    ensure_provider_column(&conn)?;
-    ensure_incognito_column(&conn)?;
-    retire_bots(&conn)?;
-    retire_view_flags(&conn)?;
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| CoreError::Internal(format!("could not read keeper.db user_version: {e}")))?;
+    if version < REGISTRY_SCHEMA_VERSION {
+        // WAL for crash resilience (NFR-8). `pragma_update` runs the PRAGMA.
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| CoreError::Internal(format!("could not set WAL mode: {e}")))?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS accounts(\
+                account_id TEXT PRIMARY KEY, \
+                user_id TEXT NOT NULL, \
+                homeserver_url TEXT NOT NULL, \
+                device_id TEXT NOT NULL, \
+                created_ts INTEGER NOT NULL\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure accounts schema: {e}")))?;
+        // App-wide key/value settings (Story 2.6). Holds the non-secret `sdk_encryption`
+        // posture; never any secret material (passphrases live only in the Keychain).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings(\
+                key TEXT PRIMARY KEY, \
+                value TEXT NOT NULL\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure settings schema: {e}")))?;
+        // Local pin membership + user-controlled order (Story 4.3). Pins have no
+        // Matrix representation (no standard *notable* tag), so they persist locally,
+        // keyed by (account, room), ordered by `sort_order` ascending across accounts.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS pins(\
+                account_id TEXT NOT NULL, \
+                room_id TEXT NOT NULL, \
+                sort_order INTEGER NOT NULL, \
+                PRIMARY KEY(account_id, room_id)\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure pins schema: {e}")))?;
+        // Persistent per-chat composer drafts (Story 7.1, AD-15). Unsent text is durable,
+        // keyed by (account, room), so switching chats / force-quitting / crashing never
+        // loses a half-written message. Never any secret material; draft bodies are never
+        // logged. Mirrors the `pins` precedent for per-(account, room) keeper-local state.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS drafts(\
+                account_id TEXT NOT NULL, \
+                room_id TEXT NOT NULL, \
+                body TEXT NOT NULL, \
+                updated_ts INTEGER NOT NULL, \
+                PRIMARY KEY(account_id, room_id)\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure drafts schema: {e}")))?;
+        // Per-chat Incognito override (Story 8.1). Tri-state: a present row's `enabled`
+        // (0/1) overrides the account/global scopes for `(account, room)`; an absent row
+        // means "inherit the next-broader scope". Mirrors the `drafts`/`pins` precedent
+        // for per-(account, room) keeper-local state. Never any secret material.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_incognito(\
+                account_id TEXT NOT NULL, \
+                room_id TEXT NOT NULL, \
+                enabled INTEGER NOT NULL, \
+                PRIMARY KEY(account_id, room_id)\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure chat_incognito schema: {e}")))?;
+        // Persistent held-send outbox (Story 8.3, Undo-Send Window). An approved send with
+        // a positive Undo-Send window is written here instead of the SDK send queue, then
+        // dispatched by the per-account scheduler once `dispatch_at_ts` elapses. Durable in
+        // WAL so a crash/restart never silently loses a held message (NFR-8). Unlike drafts
+        // there can be MANY rows per (account, room), so the primary key is a unique `id`
+        // (a fresh `TransactionId`), not `(account, room)`. Bodies are never logged.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS outbox(\
+                id TEXT PRIMARY KEY, \
+                account_id TEXT NOT NULL, \
+                room_id TEXT NOT NULL, \
+                body TEXT NOT NULL, \
+                held_at_ts INTEGER NOT NULL, \
+                dispatch_at_ts INTEGER NOT NULL\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure outbox schema: {e}")))?;
+        ensure_outbox_columns(&conn)?;
+        // Per-Network mute set (Story 10.2, FR-52). A present row mutes every Chat bridged
+        // to that Network's label across all accounts; an absent row means "not muted".
+        // Matrix has no "network" concept, so this is keeper-local (evaluated in the notify
+        // decision and at inbox emit). Keyed by the Network's display label — the same
+        // cross-account identifier the Networks sidebar selects on. Never any secret material.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS muted_networks(\
+                network_id TEXT PRIMARY KEY\
+            )",
+            [],
+        )
+        .map_err(|e| CoreError::Internal(format!("could not ensure muted_networks schema: {e}")))?;
+        ensure_hue_index_column(&conn)?;
+        ensure_provider_column(&conn)?;
+        ensure_incognito_column(&conn)?;
+        retire_bots(&conn)?;
+        retire_view_flags(&conn)?;
+        conn.pragma_update(None, "user_version", REGISTRY_SCHEMA_VERSION)
+            .map_err(|e| {
+                CoreError::Internal(format!("could not stamp keeper.db user_version: {e}"))
+            })?;
+    }
     Ok(conn)
+}
+
+/// Every acknowledged note revision (`notes.read.<note_id>`) stored on this
+/// device, keyed by `note_id`, read in one query.
+pub fn notes_read_marks_map(
+    data_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
+    const PREFIX: &str = "notes.read.";
+    Ok(stored_settings_by_prefix(data_dir, PREFIX)?
+        .into_iter()
+        .filter_map(|(key, rev)| {
+            let id = key.strip_prefix(PREFIX)?;
+            (!id.is_empty() && !rev.trim().is_empty()).then(|| (id.to_owned(), rev))
+        })
+        .collect())
 }
 
 /// The `settings` row that records [`retire_bots`] ran on this install.
@@ -1179,7 +1208,13 @@ fn ensure_sealed_outbox(conn: &Connection) -> Result<(), CoreError> {
         )",
     )
     .map_err(|e| CoreError::Internal(format!("could not ensure sealed outbox schema: {e}")))?;
-    // A build between marked them where they were.
+    move_sealed_outbox_rows(conn)
+}
+
+/// Move any `outbox` or `thread_outbox` rows marked `stuck = 'not encrypted'` by an
+/// earlier build into `sealed_outbox`. Uses a read-only `EXISTS` probe first so empty
+/// or already-migrated outboxes never take a SQLite write lock.
+fn move_sealed_outbox_rows(conn: &Connection) -> Result<(), CoreError> {
     let failed = |e| CoreError::Internal(format!("could not move what is held back: {e}"));
     let marked = "stuck = 'not encrypted'";
     let there = format!(
@@ -4615,6 +4650,7 @@ fn list_held(
     params: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<OutboxRow>, CoreError> {
     let conn = open(data_dir)?;
+    move_sealed_outbox_rows(&conn)?;
     let mut stmt = conn
         .prepare(&format!("{select} ORDER BY held_at_ts ASC"))
         .map_err(|e| CoreError::Internal(format!("could not prepare outbox list: {e}")))?;

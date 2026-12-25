@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use keeper_files::writeback::{Cards, WriteBack, WriteBackVm};
@@ -27,23 +27,97 @@ use keeper_ports::LinkState;
 
 /// How often the success edge is looked for.
 pub const ROUND_POLL: Duration = Duration::from_secs(30);
-/// How often write-back asks whether a pass is due.
+/// Legacy tick constant; write-back now parks on a `Condvar` until woken,
+/// `next_settle_ms`, or [`WRITE_BACK_SWEEP`].
 pub const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
-/// The longest write-back goes without a full look.
+/// The longest write-back goes without a full look while domains are held.
 pub const WRITE_BACK_SWEEP: Duration = Duration::from_secs(60);
 /// How long the stop waits for a write-back pass under way.
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+struct WriteBackQueue {
+    woken: HashSet<String>,
+    nudged: bool,
+    stopping: bool,
+}
+
+#[derive(Default)]
+struct WriteBackSignal {
+    state: Mutex<WriteBackQueue>,
+    ready: Condvar,
+}
+
+impl WriteBackSignal {
+    fn wake(&self, domain: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.woken.insert(domain.to_owned());
+        self.ready.notify_all();
+    }
+
+    fn nudge(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.nudged = true;
+        self.ready.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopping = true;
+        self.ready.notify_all();
+    }
+
+    fn take_wake(&self, domain: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .woken
+            .remove(domain)
+    }
+
+    fn clear_nudge(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .nudged = false;
+    }
+
+    /// Park until woken by `wake`, `nudge` or `stop`, or until `timeout`
+    /// elapses (`None` parks indefinitely). Returns `false` once stopping.
+    fn wait(&self, timeout: Option<Duration>) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = |s: &WriteBackQueue| s.stopping || s.nudged || !s.woken.is_empty();
+        let mut guard = match timeout {
+            Some(Duration::ZERO) => guard,
+            Some(duration) => {
+                self.ready
+                    .wait_timeout_while(guard, duration, |s| !pending(s))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            }
+            None => self
+                .ready
+                .wait_while(guard, |s| !pending(s))
+                .unwrap_or_else(PoisonError::into_inner),
+        };
+        if guard.stopping {
+            return false;
+        }
+        guard.nudged = false;
+        true
+    }
+}
+
 /// The drives' drivers, and what they share with the window's commands.
 pub struct Drives {
     cards: Mutex<HashMap<String, Cards>>,
-    wake: Mutex<HashSet<String>>,
+    signal: WriteBackSignal,
     stopping: Arc<AtomicBool>,
     /// Wakes the round driver's wait at the stop.
     stop_round: tokio::sync::watch::Sender<bool>,
     round: Mutex<Option<tokio::task::JoinHandle<()>>>,
     write_back: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// How often each driver looks ([`ROUND_POLL`], [`WRITE_BACK_TICK`]).
+    /// How often each driver looks ([`ROUND_POLL`], [`WRITE_BACK_SWEEP`]).
     every: (Duration, Duration),
     /// Rounds run (tests).
     rounds: std::sync::atomic::AtomicU64,
@@ -51,22 +125,22 @@ pub struct Drives {
 
 impl Default for Drives {
     fn default() -> Self {
-        Self::with_intervals(ROUND_POLL, WRITE_BACK_TICK)
+        Self::with_intervals(ROUND_POLL, WRITE_BACK_SWEEP)
     }
 }
 
 impl Drives {
-    /// The drivers looking every `round` and `tick`.
+    /// The drivers looking every `round` and `sweep`.
     #[must_use]
-    pub fn with_intervals(round: Duration, tick: Duration) -> Self {
+    pub fn with_intervals(round: Duration, sweep: Duration) -> Self {
         Self {
             cards: Mutex::new(HashMap::new()),
-            wake: Mutex::new(HashSet::new()),
+            signal: WriteBackSignal::default(),
             stopping: Arc::new(AtomicBool::new(false)),
             stop_round: tokio::sync::watch::channel(false).0,
             round: Mutex::new(None),
             write_back: Mutex::new(None),
-            every: (round, tick),
+            every: (round, sweep),
             rounds: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -99,17 +173,11 @@ impl Drives {
 
     /// *Sync now* asked for a write-back pass of `domain`.
     pub fn wake(&self, domain: &str) {
-        self.wake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(domain.to_owned());
+        self.signal.wake(domain);
     }
 
     fn take_wake(&self, domain: &str) -> bool {
-        self.wake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(domain)
+        self.signal.take_wake(domain)
     }
 
     /// Start both drivers over `hq`. Must run inside a tokio runtime.
@@ -138,10 +206,23 @@ impl Drives {
 
     async fn round_loop(&self, hq: Arc<Hq>) {
         let mut stop = self.stop_round.subscribe();
+        let mut domains = Some(hq.domains());
+        let mut status = Some(hq.status());
+        let mut next_round = tokio::time::Instant::now() + self.every.0;
         loop {
             tokio::select! {
-                () = tokio::time::sleep(self.every.0) => {}
+                () = tokio::time::sleep_until(next_round) => {
+                    next_round = tokio::time::Instant::now() + self.every.0;
+                }
                 _ = stop.wait_for(|stopping| *stopping) => return,
+                () = watch_changed(&mut domains) => {
+                    self.signal.nudge();
+                    continue;
+                }
+                () = watch_changed(&mut status) => {
+                    self.signal.nudge();
+                    continue;
+                }
             }
             if self.stopping.load(Ordering::Acquire) {
                 return;
@@ -176,10 +257,10 @@ impl Drives {
     fn write_back_loop(&self, hq: &Arc<Hq>) {
         let mut domains: HashMap<String, (WriteBack, Option<Instant>)> = HashMap::new();
         loop {
-            std::thread::sleep(self.every.1);
             if self.stopping.load(Ordering::Acquire) {
                 return;
             }
+            self.signal.clear_nudge();
             let names = held(hq);
             domains.retain(|name, _| names.contains(name));
             self.cards().retain(|name, _| names.contains(name));
@@ -188,6 +269,11 @@ impl Drives {
                     return;
                 }
                 self.write_back_domain(hq, &domain, &mut domains);
+            }
+            let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
+            let wait = next_write_back_wait(&domains, now_ms, self.every.1);
+            if !self.signal.wait(wait) {
+                return;
             }
         }
     }
@@ -198,6 +284,7 @@ impl Drives {
         domain: &str,
         domains: &mut HashMap<String, (WriteBack, Option<Instant>)>,
     ) {
+        let sweep = self.every.1;
         let (wb, last) = domains.entry(domain.to_owned()).or_insert_with(|| {
             let wb = WriteBack::new();
             self.cards().insert(domain.to_owned(), wb.cards());
@@ -207,15 +294,26 @@ impl Drives {
         let due = self.take_wake(domain)
             || wb.wait(Duration::ZERO)
             || wb.next_settle_ms(now_ms).is_some_and(|at| at <= now_ms)
-            || last.is_none_or(|at| at.elapsed() >= WRITE_BACK_SWEEP);
+            || last.is_none_or(|at| at.elapsed() >= sweep);
         if !due {
             return;
         }
         *last = Some(Instant::now());
         let ran = crate::ports::open_files(hq, domain)
             .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()));
-        if let Err(error) = ran {
-            tracing::debug!(target: "keeper::daemon", %error, "files: a write-back pass did not run");
+        match ran {
+            Ok(_) if wb.wait(Duration::ZERO) && !self.stopping.load(Ordering::Acquire) => {
+                *last = Some(Instant::now());
+                if let Err(error) = crate::ports::open_files(hq, domain)
+                    .and_then(|files| files.write_back(wb).map_err(|error| error.to_string()))
+                {
+                    tracing::debug!(target: "keeper::daemon", %error, "files: a write-back pass did not run");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::debug!(target: "keeper::daemon", %error, "files: a write-back pass did not run");
+            }
         }
     }
 
@@ -227,6 +325,7 @@ impl Drives {
     /// replicas unseen once it is handed back (INV-1).
     pub async fn stop(&self) -> bool {
         self.stopping.store(true, Ordering::Release);
+        self.signal.stop();
         self.stop_round.send_replace(true);
         let until = tokio::time::Instant::now() + STOP_WAIT;
         let mut stopped = true;
@@ -271,4 +370,103 @@ fn held(hq: &Hq) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+async fn watch_changed<T>(rx: &mut Option<tokio::sync::watch::Receiver<T>>) {
+    match rx {
+        Some(inner) => {
+            if inner.changed().await.is_err() {
+                *rx = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn next_write_back_wait(
+    domains: &HashMap<String, (WriteBack, Option<Instant>)>,
+    now_ms: i64,
+    sweep: Duration,
+) -> Option<Duration> {
+    if domains.is_empty() {
+        return None;
+    }
+    let mut wait = sweep;
+    for (wb, last) in domains.values() {
+        if let Some(at_ms) = wb.next_settle_ms(now_ms) {
+            let due_ms = u64::try_from(at_ms.saturating_sub(now_ms).max(0)).unwrap_or(0);
+            wait = wait.min(Duration::from_millis(due_ms));
+        }
+        let sweep_due = last.map_or(Duration::ZERO, |at| sweep.saturating_sub(at.elapsed()));
+        wait = wait.min(sweep_due);
+    }
+    Some(wait)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::{next_write_back_wait, Drives, WriteBack, WriteBackSignal, WRITE_BACK_SWEEP};
+
+    #[test]
+    fn write_back_signal_wakes_immediately_on_enqueue_and_shuts_down_cleanly() {
+        let signal = Arc::new(WriteBackSignal::default());
+        let worker = Arc::clone(&signal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            while worker.wait(None) {
+                if worker.take_wake("tgdrive") {
+                    tx.send("flushed").expect("sent");
+                }
+            }
+            tx.send("stopped").expect("sent");
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "idle queue performs zero wakeups"
+        );
+
+        let enqueued = Instant::now();
+        signal.wake("tgdrive");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).expect("woken"),
+            "flushed"
+        );
+        assert!(enqueued.elapsed() < Duration::from_millis(250));
+
+        let stopping = Instant::now();
+        signal.stop();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).expect("stopped"),
+            "stopped"
+        );
+        thread.join().expect("joined");
+        assert!(stopping.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn next_write_back_wait_is_indefinite_when_empty_and_caps_at_sweep() {
+        let mut domains = HashMap::new();
+        assert_eq!(
+            next_write_back_wait(&domains, 1_000, WRITE_BACK_SWEEP),
+            None
+        );
+
+        domains.insert(
+            "tgdrive".to_owned(),
+            (WriteBack::new().without_watcher(), Some(Instant::now())),
+        );
+        let wait = next_write_back_wait(&domains, 1_000, WRITE_BACK_SWEEP).expect("bounded");
+        assert!(wait <= WRITE_BACK_SWEEP && wait > Duration::from_secs(50));
+
+        let drives = Drives::default();
+        drives.wake("tgdrive");
+        assert!(drives.take_wake("tgdrive"));
+        assert!(!drives.take_wake("tgdrive"));
+    }
 }
