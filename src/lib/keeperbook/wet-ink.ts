@@ -1,0 +1,41 @@
+/**
+ * The wet stroke of a native layer (KB/AD-7, KB/AD-16). On Android a transparent surface in front of the
+ * page draws the stroke while the pen is down; the same pen events reach the page, which builds the stroke, draws it
+ * dry and then asks the layer to clear. Everywhere else `nativeWetInk()` answers `null` and the page draws the wet stroke.
+ */
+
+export interface WetInkStyle {
+  /** `null`: the layer draws nothing (eraser, lasso, text, hand). */
+  readonly pen: {
+    /** `#rrggbb` as it is on the present paper. */
+    readonly color: string;
+    /** Width in CSS pixels at the present zoom, at full pressure factor 1. */
+    readonly width: number;
+    readonly opacity: number;
+  } | null;
+  /** Where the layer may draw, in CSS pixels of the window. */
+  readonly area: WetInkRect;
+  /** Bars and menus over the page: a stroke that begins there is no ink. */
+  readonly holes: readonly WetInkRect[];
+}
+
+export interface WetInkRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface NativeWetInk {
+  /** Sent when the tool, the zoom or the layout changes, never while the pen is down. */
+  setStyle(style: WetInkStyle): void;
+  /** The dry stroke is on the page's canvas: the layer clears once that frame is on the screen. */
+  dried(): void;
+  /** The page is closed or hidden: the layer goes away. */
+  release(): void;
+}
+
+/** The width factor for a pressure of 0..1. The native layer uses the same formula. */
+export function pressureFactor(pressure: number): number {
+  return 0.45 + 0.85 * Math.min(1, Math.max(0, pressure)) ** 0.7;
+}
