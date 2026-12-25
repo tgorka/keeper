@@ -206,6 +206,11 @@ class WetInkLayer(private val activity: Activity, private val webView: WebView) 
 
   private fun down(event: MotionEvent) {
     val index = event.actionIndex
+    val lost = current
+    if (lost != null && event.actionMasked == MotionEvent.ACTION_DOWN && event.deviceId == device) {
+      // A gesture whose end never came: a new one from the same pen ends it.
+      drop(listOf(lost))
+    }
     if (current != null || event.getToolType(index) != MotionEvent.TOOL_TYPE_STYLUS) {
       return
     }
